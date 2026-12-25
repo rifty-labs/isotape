@@ -190,8 +190,8 @@ export class Run {
   }
 
   #note(name: string, error: unknown): void {
-    // The result has the list already, and belongs to the caller.
-    if (this.settled || this.#hostErrors.length === MAX_HOST_ERRORS) return;
+    // The result has the list already, and belongs to the caller. And a function may well fail because its run was cancelled.
+    if (this.settled || this.unwanted || this.#hostErrors.length === MAX_HOST_ERRORS) return;
     this.#hostErrors.push({ name, error });
   }
 

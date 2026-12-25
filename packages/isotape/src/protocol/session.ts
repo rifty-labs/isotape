@@ -377,6 +377,8 @@ export class Session {
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
       (type === "not-begun" && this.#takesMore) ||
+      // Those that come later would go on being sent there.
+      (type === "limit" && outcome.limit === "process-memory-of-all" && this.#takesMore) ||
       (type === "limits-too-small" && !needsMore(outcome, work.environmentIn)) ||
       (work.called && nothingRan.has(type)) ||
       (ended.stays && !ofStopped.has(type)) ||

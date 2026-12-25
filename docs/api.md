@@ -570,7 +570,7 @@ export type RunResult =
 
 export interface ResultBase {
   readonly output: Output;
-  /** Failures of your own host functions in this run, the first 16. */
+  /** Failures of your own host functions in this run until it ended or you cancelled it, the first 16. */
   readonly hostErrors: readonly HostError[];
   /**
    * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had
@@ -1133,7 +1133,8 @@ const result = await isotape.run({
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
-  learns.
+  learns. The same goes for a run that you have cancelled, from the abort on: a function that fails because its work was
+  cancelled with it is not in `hostErrors`.
 - **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
   not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
   `hostErrors` either. Those that are left when you have cancelled the run are not started. A program gets at most `hostCalls`
@@ -2086,7 +2087,7 @@ export interface CloseOptions {
   stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
   free. If the run had already ended, its result stands. In any case isotape calls none of your host functions from the abort on:
   [`callsNotSent`](#calls-that-were-never-sent) is how many calls came too late, and can be above 0 with `'ok'` too. What functions that still go
-  on return goes nowhere.
+  on return or throw goes nowhere, so it is not in `hostErrors` either.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process, and so do those of a [spare one](#isotape) that never was up. Nothing has to be reset.
