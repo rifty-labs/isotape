@@ -529,6 +529,9 @@ fn what_cannot_cross_is_refused_with_its_place() {
     run("const a = []; a.push(a); export default a").assert_error("TypeError: ");
     run("Array.prototype[1] = 2; export default [[1, undefined, 3], { a: undefined }]")
         .assert_value(r#"[[1,undefined,3],{"a":undefined}]"#);
+    // Long enough that not each element is asked for any more.
+    run("Array.prototype[1] = 2; export default [Array.from({ length: 20 }, () => 0), [1, , 3]]")
+        .assert_error("TypeError: `[1][1]` is a hole in an array.");
     // Of an element nobody asks this.
     run("export default Object.defineProperty([1, 2], 1, { enumerable: false })")
         .assert_value("[1,2]");
