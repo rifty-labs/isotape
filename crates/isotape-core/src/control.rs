@@ -373,7 +373,7 @@ impl Control {
         let state = self.lock();
         state
             .asked
-            .filter(|_| matches!(state.phase, Phase::Running))
+            .filter(|_| matches!(state.phase, Phase::Running) && !self.is_stopped())
     }
 
     pub(crate) fn has_collected(&self) {

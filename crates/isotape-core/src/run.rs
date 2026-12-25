@@ -2090,12 +2090,13 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_large_heap_in_pages_of_others_is_not_asked_to_collect() {
-        // So that V8 makes no full collection of its own accord, after which everything would be counted.
-        let flag = "--initial-old-space-size=512";
+        // So that V8 makes no full collection of its own accord, after which everything would be counted, and closes no page
+        // that it keeps, however slow the machine is.
+        let flags = "--initial-old-space-size=512 --memory-pool-timeout=100000";
         if !is_alone_with(
             "run::tests::a_large_heap_in_pages_of_others_is_not_asked_to_collect",
             engine::abort,
-            || v8::V8::set_flags_from_string(flag),
+            || v8::V8::set_flags_from_string(flags),
         ) {
             return;
         }

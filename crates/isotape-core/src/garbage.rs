@@ -323,6 +323,7 @@ mod tests {
         assert!(runs[2].control.ask_to_collect(now));
         let thrown = GuestError::ours("Error", "left a job".into());
         runs[2].control.fail(thrown);
+        assert_eq!(runs[2].control.asked_at(), None);
         assert!(!runs[2].control.ask_to_collect(now));
         assert_eq!(ask_one(&runs, now), None);
     }
