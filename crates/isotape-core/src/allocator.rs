@@ -294,7 +294,7 @@ mod tests {
     use crate::counts;
     use crate::isolate::{Blank, RunIsolate, watched};
     use crate::program::Program;
-    use crate::run::tests::{is_alone, on_a_thread};
+    use crate::run::tests::{is_alone, on_a_thread, running};
     use std::sync::mpsc;
 
     /// Whether V8 gets bytes that were in a buffer before, where it asks for one that it means to fill: a small one, and
@@ -335,9 +335,13 @@ mod tests {
         {
             return;
         }
-        for (is_ahead, is_shared) in [(false, false), (false, true), (true, false), (true, true)] {
-            let (says, said) = mpsc::channel();
-            on_a_thread(move |running| {
+        let cases = [(false, false), (false, true), (true, false), (true, true)];
+        let (says, said) = mpsc::channel();
+        // One after another on the same thread. An isolate that goes on another one frees so many blocks that nothing old may
+        // be left between two steps of `has_old_bytes`.
+        on_a_thread(move |_| {
+            for (is_ahead, is_shared) in cases {
+                let (running, _hears) = running(0);
                 let mut program = Program::new("");
                 if is_shared {
                     program = program.among_strangers();
@@ -357,7 +361,9 @@ mod tests {
                 let before = has_old_bytes(scope);
                 let ours = budget.without_zeros(|| has_old_bytes(scope));
                 says.send([before, ours, has_old_bytes(scope)]).unwrap();
-            });
+            }
+        });
+        for (is_ahead, is_shared) in cases {
             let [before, ours, after] = said.recv().unwrap();
             // The system's `malloc` on macOS may clear what it gets back, so there one of the two is enough.
             let is_old = |found: [bool; 2]| {
