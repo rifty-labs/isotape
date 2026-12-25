@@ -826,10 +826,11 @@ Whole numbers:
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter counts with all the steps it had, until it is
   gone: what is free behind it is of little use to others. So 400 arrays of one number each take 3.2 GiB if they had
-  8 MiB before. V8 also does that itself: `Object.keys` of a long array with few elements begins with room for all of them. A
+  8 MiB before. V8 also does that itself, to arrays and strings: `Object.keys` of a long array with few elements begins with room for all of
+  them, and `toLocaleLowerCase('tr')` with room for the text as it was. A
   program ends with `'memory'` below its `heapMiB` if that is more than the other programs in the process leave,
   or than 3.5 GiB. Mostly the process goes on, but it can end as above. A program that has the process to itself comes to that
-  only at 3.5 GiB. In a full one this program ends so with a `heapMiB` of 128, though its arrays hold no more than 60 MiB:
+  only at about 3.5 GiB. In a full one this program ends so with a `heapMiB` of 128, though its arrays hold no more than 60 MiB:
 
   ```js
   const all = [];

@@ -1173,7 +1173,7 @@ scenes! {
             program.gone();
             neighbour.go(call);
             call = neighbour.waits().unwrap();
-            assert_eq!(Actor::start(256 * MIB, "return 1").end(), ended("1"));
+            assert_eq!(Actor::start(256 * MIB, "return 1").end_for_good(), ended("1"));
         }
         neighbour.run.cancel();
         neighbour.end();
