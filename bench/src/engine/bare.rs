@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::Side;
-use crate::scenarios::{self, Measure, Scenario};
+use crate::scenarios::{self, Scenario};
 use crate::sys::{self, SharedBytes};
 
 pub struct Bare {
@@ -170,7 +170,7 @@ impl Bare {
 
 /// The baseline for isotape as a service sees it. The service has its result before the isolate is taken
 /// down, so here the time ends there, too. And as isotape makes an isolate before there is a run for it, this one does so
-/// too where it has the time: in the pause of [`Measure::RunAfterPause`].
+/// too where it has the time: in the pause before each run, if the scenario [has those](scenarios::Measure::has_pauses).
 pub struct UntilResult {
     bare: Bare,
     makes_ahead: bool,
@@ -204,7 +204,7 @@ impl UntilResult {
     fn of(bare: Bare, scenario: &Scenario) -> Self {
         Self {
             bare,
-            makes_ahead: matches!(scenario.measure, Measure::RunAfterPause),
+            makes_ahead: scenario.measure.has_pauses(),
             ahead: None,
         }
     }
@@ -356,12 +356,16 @@ mod tests {
     #[test]
     fn after_a_pause_the_isolate_is_there_before_the_run() {
         LazyLock::force(&SIDE);
-        for (id, is_ready) in [("empty", false), ("empty-after-pause", true)] {
+        for (id, is_ready) in [
+            ("empty", false),
+            ("empty-after-pause", true),
+            ("native-call", true),
+        ] {
             let scenario = scenarios::all().into_iter().find(|one| one.id == id);
             let scenario = scenario.unwrap();
             let bare = Bare {
                 limits: Default::default(),
-                has_clock: false,
+                has_clock: scenario.has_clock,
                 snapshot: None,
             };
             let mut side = UntilResult::of(bare, &scenario);

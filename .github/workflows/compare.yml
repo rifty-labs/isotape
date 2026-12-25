@@ -14,9 +14,9 @@ permissions:
   contents: read
 
 jobs:
-  compare:
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,11 +34,31 @@ jobs:
       - name: The harness has no type errors
         working-directory: bench/compare
         run: node node_modules/typescript/bin/tsc
-      - name: Hints
-        if: inputs.figures
-        run: node bench/compare/compare.ts
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.figures
+
+  # Together the two parts can take longer than a job may.
+  hints:
+    if: inputs.figures
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cost, protection]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: hints
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+      - run: rustup toolchain install
+      - run: |
+          sudo apt-get update && sudo apt-get install --yes bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: rm -r bench/compare/results # those that are committed
+      - run: node bench/compare/compare.ts ${{ matrix.part }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hints-${{ matrix.part }}
           path: bench/compare/results/

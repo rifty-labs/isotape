@@ -38,6 +38,8 @@ pub struct Counts {
     pub long_copies: u32,
     /// Objects of programs that were read without asking V8 for their names: others made like them had been read before.
     pub known_names: u32,
+    /// Objects of a message made in one call into V8. Any other takes one call, and two for each property.
+    pub objects_at_once: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -54,6 +56,7 @@ static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 static KNOWN_NAMES: AtomicU32 = AtomicU32::new(0);
+static OBJECTS_AT_ONCE: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -72,11 +75,16 @@ pub fn counts() -> Counts {
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
         known_names: KNOWN_NAMES.load(Relaxed),
+        objects_at_once: OBJECTS_AT_ONCE.load(Relaxed),
     }
 }
 
 pub(crate) fn long_copy() {
     LONG_COPIES.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn objects_at_once(count: u32) {
+    OBJECTS_AT_ONCE.fetch_add(count, Relaxed);
 }
 
 pub(crate) fn spare_dropped() {

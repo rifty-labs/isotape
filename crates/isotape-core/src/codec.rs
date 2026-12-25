@@ -21,6 +21,7 @@ use crate::file::{self, BytesFile};
 use crate::heap;
 use crate::in_place::Message;
 use crate::malloc;
+use crate::shapes::{self, Shapes};
 use crate::shared_bytes::{self, SharedBytesById};
 
 /// Longer names of classes are cut in the text of a refusal.
@@ -570,9 +571,13 @@ pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) in_place: Option<&'a Message>,
     /// Where long bytes lie that are not in the message.
     pub(crate) file: Option<&'a BytesFile>,
+    /// For objects whose names came before, and the context to make them in.
+    pub(crate) shapes: Option<(&'a Shapes, v8::Local<'a, v8::Context>)>,
+    /// Inside a list of so many values that it pays to look for names that come again.
+    pub(crate) in_long_list: bool,
 }
 
-impl Maker<'_, '_, '_> {
+impl<'s> Maker<'_, 's, '_> {
     /// V8 goes a little over its limit while it stops, and must not be asked for more then. Before the
     /// program starts nobody stops it for what it holds outside the heap, so we look ourselves.
     fn go_on(&self) -> Result<(), NoRoom> {
@@ -581,6 +586,54 @@ impl Maker<'_, '_, '_> {
         } else {
             Ok(())
         }
+    }
+
+    /// Makes all values, and then the object: in one call if its names came before.
+    fn object_at_once(
+        &mut self,
+        members: &mut Members<'_, '_>,
+        (shapes, context): (&Shapes, v8::Local<'_, v8::Context>),
+    ) -> Result<v8::Local<'s, v8::Value>, DecodeError<NoRoom>> {
+        // On the stack for most objects. The message can have 100 of them one inside the other.
+        const FEW: usize = 8;
+        let count = members.left() as usize;
+        v8::escapable_handle_scope!(let scope, self.scope);
+        let object = {
+            let (mut few_names, mut many_names) = ([Str::OneByte(&[]); FEW], Vec::new());
+            let (mut few_values, mut many_values) = ([None; FEW], Vec::new());
+            let (names, values) = if count <= FEW {
+                (&mut few_names[..count], &mut few_values[..count])
+            } else {
+                many_names.resize(count, Str::OneByte(&[]));
+                many_values.resize(count, None);
+                (&mut many_names[..], &mut many_values[..])
+            };
+            let mut inner = Maker {
+                scope,
+                control: self.control,
+                shared_bytes: self.shared_bytes,
+                in_place: self.in_place,
+                file: self.file,
+                shapes: self.shapes,
+                in_long_list: self.in_long_list,
+            };
+            for (name, value) in names.iter_mut().zip(values.iter_mut()) {
+                let (its_name, its_value) = members.next(&mut inner)?.expect("we counted them");
+                (*name, *value) = (its_name, Some(its_value));
+                inner.go_on().map_err(DecodeError::Sink)?;
+            }
+            match shapes.object(inner.scope, context, names, values) {
+                Some(object) => object,
+                None => {
+                    let object = v8::Object::new(inner.scope);
+                    for (&name, value) in names.iter().zip(values.iter().flatten()) {
+                        inner.set(object, name, *value).map_err(DecodeError::Sink)?;
+                    }
+                    object
+                }
+            }
+        };
+        Ok(scope.escape(object).into())
     }
 
     /// Defines a property, whatever setters there are, and whatever its name is.
@@ -747,6 +800,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
                 shared_bytes: self.shared_bytes,
                 in_place: self.in_place,
                 file: self.file,
+                shapes: self.shapes,
+                in_long_list: self.in_long_list || elements.left() >= shapes::LONG_LIST,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -764,6 +819,12 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         members: &mut Members<'_, '_>,
     ) -> Result<Self::Value, DecodeError<NoRoom>> {
         self.go_on().map_err(DecodeError::Sink)?;
+        if self.in_long_list
+            && let Some(shapes) = self.shapes
+            && shapes.0.may_have(members.left() as usize)
+        {
+            return self.object_at_once(members, shapes);
+        }
         let object = v8::Object::new(self.scope);
         v8::scope!(let scope, self.scope);
         let mut inner = Maker {
@@ -772,6 +833,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             shared_bytes: self.shared_bytes,
             in_place: self.in_place,
             file: self.file,
+            shapes: self.shapes,
+            in_long_list: self.in_long_list,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;
