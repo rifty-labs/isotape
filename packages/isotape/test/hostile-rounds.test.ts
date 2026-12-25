@@ -156,7 +156,9 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
         const isRight = /^[\x20-\x7e]{1,500}$/.test(ours) && /^[\x20-\x7e]{0,300}$/.test(its);
         if (!isRight) wrong.push(`${token}: odd reason: ${JSON.stringify(result.reason.slice(0, 2000))}`);
       }
-      if (calls === 0 && (result.callsNotSent ?? 0) > 0) wrong.push(`${token} left calls unsent, and sent none`);
+      // Its first call may have come too late, if it was cancelled.
+      const noneCame = calls === 0 && !controller.signal.aborted;
+      if (noneCame && (result.callsNotSent ?? 0) > 0) wrong.push(`${token} left calls unsent, and sent none`);
       const { stdout, stderr } = result.output;
       const hasOutput = result.status !== "lost" && result.status !== "cancelled";
       if ((hasOutput || stdout + stderr !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {

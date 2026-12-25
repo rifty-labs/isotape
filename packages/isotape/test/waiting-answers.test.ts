@@ -12,6 +12,7 @@ import type { Run } from "../src/run.ts";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { WorkerProcess } from "../src/process.ts";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { ANSWER_WINDOW, Kind } from "../src/protocol/messages.ts";
 import { Starter } from "../src/starter.ts";
@@ -206,9 +207,10 @@ test("an answer that comes after the run was cancelled does not wait", time, asy
   await last.promise;
   await until(() => one!.heldAnswers.length === 61);
   stop.abort();
+  const answers = t.mock.method(WorkerProcess.prototype, "answer");
   gate.resolve();
   // Not longer: the worker must not have said the end yet.
-  while (one!.openCalls > one!.unsent + one!.heldAnswers.length) await null;
+  while (answers.mock.callCount() === 0) await null;
   assert.equal(one!.settled, false);
   assert.equal(one!.heldAnswers.length, 0);
   assert.equal((await result).status, "cancelled");

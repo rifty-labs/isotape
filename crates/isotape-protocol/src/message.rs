@@ -254,7 +254,8 @@ fn read_limits(reader: &mut Reader<'_>) -> Result<SetupLimits, Violation> {
     })
 }
 
-/// The first message, before any program runs. Kind [`Kind::Hello`], id 0.
+/// The first message, before any program runs. From a worker it says that programs can run in it, and one where they
+/// cannot sends [`write_unavailable`] instead. Kind [`Kind::Hello`], id 0.
 pub fn write_hello() -> Vec<u8> {
     [GREETING.as_slice(), &PROTOCOL_VERSION.to_le_bytes()].concat()
 }
@@ -268,8 +269,8 @@ pub enum Unavailable {
     Other,
 }
 
-/// The last message of a worker that cannot run programs. `message` names the missing feature or
-/// has the system's reason. Kind [`Kind::Unavailable`], id 0.
+/// The only message of a worker that cannot run programs, instead of its greeting. `message` names the missing
+/// feature or has the system's reason. Kind [`Kind::Unavailable`], id 0.
 pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
     let mut body = vec![what as u8];
     put_text(&mut body, message, MAX_ERROR_TEXT);
