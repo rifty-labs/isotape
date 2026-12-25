@@ -624,11 +624,16 @@ Whole numbers:
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
   the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
   A process that has not made a [compiled form](#calling-the-same-function-many-times) within a minute is ended too.
-- **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
-  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
+- **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as
+  `JSON.parse` of a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it
+  passes the limit and does not come to its end soon after, V8 has no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
-  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
+  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.
+  Nobody waits the 5 seconds for a program that goes on taking memory after it was stopped, for whatever reason, if it has
+  more than its part and the others in the process could soon find less than their `heapMiB`: then the process takes no new
+  runs from that moment, and the others in it have 10 seconds to finish. The same happens to a program that was stopped
+  and goes on making large strings or arrays, once they come to 1 GiB over its limit, whoever needs the room. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
@@ -638,8 +643,20 @@ Whole numbers:
   the program already holds ends the run with `'memory'`, also if the program would drop it at once. With the
   default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
   of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
-  at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
-  `heapMiB`.
+  at the same time: a `Map` of numbers has room for 4 million entries. A program that goes on adding to an object,
+  an array or a `Map` ends with `'memory'` too, if not one of its time limits comes first, and its process keeps
+  running. Only if the other programs of the process need the room that the larger place takes, the process ends as above. With a large `heapMiB` a bound of V8's own
+  can come first, such as 16 million entries for a `Map`: that is a `RangeError`, and the run goes on. The end needs time:
+  V8 may collect all garbage of the full heap twice before the program sees that it is stopped, and if that takes
+  more than 5 seconds, the process ends. In `'shared-process'` it is one second, see [Placement](#placement). In our
+  tests, all with 5 seconds, no process was lost with a `heapMiB` of up to 1024 on a machine with nothing else to do, and
+  some were with 2048.
+- **With a small part of a processor, such as `cpu: 200m` in Kubernetes, a full heap can cost the process.** The 5
+  seconds above are real time, and collecting the garbage takes five times as long there. In our tests with a fifth of a
+  processor that happened to an object with number keys at the default `heapMiB`, and to more kinds of programs at 256
+  and 512. The run still ends with `'memory'`. The last line of the process says `did-not-stop`, and the next run gets
+  another process. In `'shared-process'` the time is one second, so it happens sooner, and the other runs in the process
+  have 10 seconds to finish. A larger part of a processor helps, and mostly a smaller `heapMiB`: there is less to collect.
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
@@ -662,6 +679,10 @@ Whole numbers:
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
   bound, and one of the eight ends.
+  It can also happen through the [heaps](#placement) of a process, though rarely: when several programs with a large
+  `heapMiB` fill it and one of them is already past its own, another that keeps to its `heapMiB` can end with `'memory'`,
+  and the process ends as above. In the default placement these are all one tenant's. Otherwise fewer runs in a process
+  (`maxRuns`) or a smaller `heapMiB` make it less likely.
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
@@ -1291,6 +1312,10 @@ next `input`.
   A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further. Behind
   so many it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
   customer come under many names.
+- **In `'shared-process'` a program that takes more than its part of the heaps interrupts the others for a moment,** once less than
+  128 MiB is left beside the parts of all: isotape asks V8 what each of them has. That is about one question to each of them
+  for every 256 KiB that such a program takes, for as long as it runs. It may also take less than its `heapMiB` in all and
+  never be stopped. In a test written for this each of seven others was asked 332 times.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant

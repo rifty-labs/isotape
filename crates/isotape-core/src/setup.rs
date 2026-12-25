@@ -205,7 +205,7 @@ fn evaluate(
     isolate: &mut v8::Isolate,
     setup: &Setup,
     running: &Arc<Running>,
-    is_made: impl FnOnce(&v8::Isolate),
+    is_made: impl FnOnce(&mut v8::Isolate),
 ) -> Option<(Finish, Left)> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
