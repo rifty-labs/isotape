@@ -7,6 +7,67 @@ hostile programs did.
 It is not part of the test suite, and nothing here is a dependency of isotape. [`bench/`](../README.md) measures
 isotape against bare V8, and more exactly.
 
+## The newest hints
+
+[What each costs](results/20261225T231101Z-linux-x64-73a85e5-cost.md) and
+[what each protects from](results/20261225T203646Z-linux-x64-73a85e5-protection.md),
+both taken on 25 December 2026 with isotape's commit 73a85e5c. The first came from a runner with an AMD EPYC 7763, the
+second from one with an Intel Xeon Platinum 8370C, each with 4 processors for the job.
+
+**Every figure is a hint, not a measurement to quote.** They come from shared GitHub runners, each part from a machine of
+its own, and the harness does not look yet whether a machine is quiet. They are a picture of one commit; others give
+other figures. `.github/workflows/compare.yml` takes new ones by hand.
+
+**Not measured**: GraalVM's memory. In all six starts its service used less memory with the waiting programs than before
+them. So a difference of two readings does not say what its programs and tenants take.
+
+### Where isotape loses, and why
+
+On these lines isotape, in one of its two columns or in both, is behind at least one other candidate. Where the ranges
+of the starts overlap, that is said, or the difference is left out. `vm` is named, though it is no security boundary.
+The reasons come from how isotape is built; this harness does not take them apart.
+
+| Line | Behind | Why |
+|---|---|---|
+| An array longer than V8 can make, with `shared-process` | every candidate whose neighbour finished | V8 ends its process over it, and that process has the programs of all tenants. The neighbour's is lost, and its caller gets an error that says so. isotape's default has a process for each tenant, and there the neighbour finished |
+| First program of a new tenant, by default | right after another new tenant: all but `run`, secure-exec and Deno; 3 seconds apart: isolated-vm, quickjs-wasi, quickjs-emscripten and `vm` | A tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. The service's event loop takes over the new process's pipes, so it is at work longer, too, and stops for longer |
+| The same with `shared-process` | `vm`. Right after another new tenant quickjs-wasi was ahead in 5 of 6 starts and quickjs-emscripten in 3, which is within the spread | Not taken apart |
+| More active tenants than `maxProcesses`: 100 tenants, 16 programs at once, by default | programs a second: all but `run`, secure-exec and Deno | Nearly every program waits until a process has started, and another has ended for it. Set `maxProcesses` to what your memory allows, or take `shared-process` |
+| Many tenants, 16 programs at once | programs a second: quickjs-emscripten and `vm`; the time 99 of 100 stay within: quickjs-emscripten, `vm`, isolated-vm in a Node of its own, and with 64 tenants isolated-vm in the service. By default also quickjs-wasi, and with 100 tenants isolated-vm in the service | By default a process for each tenant, each with a V8 of its own. With `shared-process` not taken apart |
+| Memory for each tenant | a program that waits: `vm`, quickjs-wasi and quickjs-emscripten, and by default isolated-vm; a tenant with nothing to run, by default: all but secure-exec, and GraalVM is not measured | By default a process of its own for each tenant, as above. What an isolate of V8 takes next to an instance of QuickJS is not taken apart |
+| How much the process grew with a program that fills memory, 128 MiB allowed | objects without end: quickjs-wasi. One object with new keys: quickjs-wasi, isolated-vm, secure-exec, Deno and `worker_threads`. `ArrayBuffer`s, by default: quickjs-wasi and isolated-vm. An array longer than V8 can make: the three with QuickJS | For an object with many keys V8 needs the old table and a larger one at once ([#61](https://github.com/rifty-labs/isotape/issues/61)). Why others with V8 grew less there is not taken apart, nor are the other lines |
+| Host calls, one after another | GraalVM, quickjs-emscripten, quickjs-wasi and `vm`. isolated-vm in the service was ahead in 5 of 6 starts, and in all 6 of `shared-process`, though the ranges overlap | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most. With the calls all together only `vm` is faster, but there isotape has its isolate made earlier: see below the table |
+| Bytes as input | quickjs-emscripten and `vm` | The service copies [large bytes](../../docs/api.md#large-bytes) into a file in memory, and the worker copies them from there to the program. These two run in the service's process, so nothing has to cross |
+| A program that computes | `vm` | Not taken apart |
+| The small program before another tenant's endless loops start, the time 99 of 100 stay within | GraalVM, quickjs-emscripten, isolated-vm in the service and `vm`; by default also isolated-vm in a Node of its own | Not taken apart. While the loops run isotape is the least disturbed |
+| Event loop at work, by default and with `shared-process` | isolated-vm in a Node of its own, but for host calls and bytes. Host calls one after another: quickjs-wasi, quickjs-emscripten, `worker_threads` and `vm`. 32 MiB of input: `vm` | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it |
+| The same, by default only | New tenants: `worker_threads`, and right after another one also quickjs-wasi and `vm`. Many tenants: quickjs-emscripten and `vm`, and with 100 also quickjs-wasi | New tenants, and 100 tenants in turn: the service takes over the pipes of each new process. With 64, where every tenant has its process already, not taken apart |
+| Longest stop of the event loop, by default and with `shared-process` | The small program of one tenant, and 32 MiB of input: `vm`. 100 tenants: isolated-vm in a Node of its own | Not taken apart |
+| The same, by default only | New tenants right after another one: `vm`, isolated-vm and quickjs-wasi; 3 seconds apart: `vm` and `worker_threads`. Many tenants: secure-exec, and with 64 also isolated-vm in a Node of its own, quickjs-emscripten and `vm` | Not taken apart |
+
+**In every line with one program after another, a part of isotape's time is work done earlier**, host calls, bytes and
+the program that computes included: in the pause after each program it makes the isolate for the next one. For a new
+tenant it does so only with `shared-process`; by default it keeps a process ready. `run` and secure-exec keep processes
+or threads ready, too. The others make all of theirs while the clock runs. That can be all of isotape's lead in the
+short lines, also where it takes half or a quarter of another's time: in [an earlier
+hint](https://github.com/rifty-labs/isotape/pull/228), without Node around it, an isolate made ahead saved about 1.4 ms
+of a small program. How much it is here was not measured. A service without pauses has less of it; the lines with many
+tenants at once show one.
+
+### Older hints
+
+[24 December 2026, commit 7f06d2d](results/20261224T062432Z-linux-x64-7f06d2d.md), with bare V8, isotape, isolated-vm
+and quickjs-wasi alone. **They were taken too early**, and stay only as a record. Every time and rate in them was taken
+after only 2 to 220 programs. The harness did not look whether the engines had come to their usual speed by then; now
+every service runs for seconds first. With the small program of one tenant quickjs-wasi had not: V8 goes on for a few
+seconds to make QuickJS's WebAssembly faster. And the harness made a call for each part of a program's input, where one
+is enough now. So quickjs-wasi looks slower there than it is, in favour of isotape and isolated-vm. What the early start
+does to the other lines is not known. In them neither isotape nor bare V8 had an isolate ready, and both compiled the
+program for every run. What hostile programs did stands there as one run each, with less time for those that fill memory
+than they have now. One object with new keys could then end isotape's process, and with `shared-process` the neighbour's
+program with it. In the newest result it did so in none of five runs. That is no promise:
+[the documentation](../../docs/api.md#limits) says when a process is still given up.
+
 ## Run it
 
 ```sh
@@ -39,21 +100,6 @@ node bench/compare/compare.ts own          # only isotape and bare V8, no hostil
 node bench/compare/compare.ts show FILE    # print a result again, without notes added later
 ```
 
-**Every figure is a hint so far**, and each one says so where it stands. The harness does not look yet whether the
-machine is quiet. The newest ones come from a shared GitHub runner:
-[`results/`](results/20261224T062432Z-linux-x64-7f06d2d.md). Do not quote them. They are a picture of one commit,
-7f06d2d; other commits of isotape give others. `.github/workflows/compare.yml` takes new ones by hand, each
-part on a machine of its own, because both together can take longer than a job on GitHub may.
-
-**These hints were taken too early, and are to be taken again.** Every time and rate in them was taken after only 2 to
-220 programs. The harness did not look whether the engines had come to their usual speed by then; now every service runs
-for seconds first. With the small program of one tenant quickjs-wasi had not: V8 goes on for a few seconds to make
-QuickJS's WebAssembly faster. And the harness made a call for each part of a program's input, where one is enough
-now. So quickjs-wasi looks slower there than it is, in favour of isotape and isolated-vm. What the early start does
-to the other lines is not known. In these hints neither isotape nor bare V8 had an isolate ready: each program waited
-for its own. What hostile programs did stands there as one run each, with less time for those that
-fill memory than they have now.
-
 ## Who takes part
 
 | Column | Version | How it is used, and where its documentation says so | Licence |
@@ -63,7 +109,7 @@ fill memory than they have now.
 | isotape, `shared-process` | this commit | the same with `placement: 'shared-process'` | MIT |
 | isolated-vm, in the service | 7.0.3 | As in the example of [its README](https://github.com/laverdet/isolated-vm#examples): isolate, context and script made at once, the program run asynchronously; `timeout`, `memoryLimit`, cached data for a text seen before, `--no-node-snapshot`, `process.abort()` in `onCatastrophicError` | ISC |
 | isolated-vm, in a Node of its own | 7.0.3 | The same in a second Node process for all tenants, because the README says "It's a good idea to keep instances of `isolated-vm` in a different nodejs process". The harness brings the messages between the two, says when the second one has ended, and starts another (`apart.ts`) | ISC |
-| quickjs-wasi | 3.10.0 | As in [its README](https://github.com/vercel-labs/quickjs-wasi#readme): the module compiled once, a new instance for each program, `memoryLimit`, `interruptHandler`, `snapshot` and `restore`; and from its types, `compile` and `evalBytecode` for a text seen before. Objects go in as JSON, all else as such. It runs in the service's own thread | MIT |
+| quickjs-wasi | 3.10.0, not the latest | As in [its README](https://github.com/vercel-labs/quickjs-wasi#readme): the module compiled once, a new instance for each program, `memoryLimit`, `interruptHandler`, `snapshot` and `restore`; and from its types, `compile` and `evalBytecode` for a text seen before. Objects go in as JSON, all else as such. It runs in the service's own thread. 3.11.0 came out on 25 December 2026, hours before the newest hints were taken. It has a new, experimental way to store a prepared state without a copy of the whole memory (`experimental_prepareCheckpoint`), which is not tried here and could change the line with a prepared environment | MIT |
 | quickjs-emscripten | 0.32.0 | [Its README](https://github.com/justjake/quickjs-emscripten#readme): a new runtime for each program, `setMemoryLimit`, `setMaxStackSize`, `setInterruptHandler`. The limit of the stack is 160 KiB: with the 320 of the README's example, endless recursion sometimes filled V8's own stack first, and its author advises to [set it so that this does not happen](https://github.com/justjake/quickjs-emscripten/issues/60). A WebAssembly module for each tenant, because `getQuickJS` says "If you need strictest possible isolation guarantees, you may create a separate QuickJSWASMModule"; all are made from an engine compiled once (`wasmModule` of its types). It runs in the service's own thread. Numbers and `null` cross as such, bytes with `newArrayBuffer`, all else as JSON | MIT |
 | `run` | 3.0.0 | [Its README](https://github.com/vercel-labs/run#readme): `createRunner`, `limits`, `hostFunctions`. Each program is a QuickJS in a process of its own, inside `bwrap`. It has no input: JSON goes into the source, bytes come from a host function, in parts of 2 MiB, because one answer may have 4 MiB as text by default. Since 3.0.0 not Node runs its QuickJS, which is WebAssembly, but [a program of its own](https://github.com/vercel-labs/run/pull/110), so this version computes more slowly than 2.x. And a program starts faster with its default of 64 MiB than with the 128 that all get here | Apache-2.0 |
 | secure-exec | 0.2.21, not the latest | [Its documentation](https://rivet.dev/secure-exec/docs): `init()` at the start, a new VM for each program as its `evaluate` makes one, `timeoutMs`, `v8HeapLimitMb`. All VMs run in one process next to the service, its default (see its `sidecar` option below). Bytes go in as files. `defaultSoftware: false`, because no program here uses the shell tools it brings otherwise. A VM kept for a tenant would be faster, by [its own benchmark](https://github.com/rivet-dev/agentos/blob/v0.2.21/secure-exec/docs/content/docs/benchmarks.mdx) of 0.2.20, but the files of one program would be there for the next, and its [security model](https://github.com/rivet-dev/agentos/blob/v0.2.21/docs/content/docs/security-model.mdx) says "prefer a fresh VM per untrusted or high-risk task". Not 0.2.22, which npm installs by default (of 0.5.0 there are only release candidates so far): its source differs [only in scripts for building and publishing](https://github.com/rivet-dev/agentos/compare/v0.2.21...v0.2.22), and the shell tools are packed anew. But the program in its package for linux-x64 is four times as large, with information for a debugger and checks of its arithmetic, and in secure-exec's own benchmark a fresh VM takes several times as long with it | Apache-2.0 |
@@ -90,8 +136,7 @@ times of a candidate. If you see some, or a better way to use a product, please 
   and only for this tenant. A process that has ended has taken it along, and none is made while more than half of the
   process's heap is taken: with many tenants isotape compiles more often. With isolated-vm, quickjs-wasi and `vm` the
   harness hands in what the first run has compiled, to all tenants, so the first program of a new tenant has it, too.
-  GraalVM keeps it for each tenant. The newest hints are from before isotape did this: in them it compiled for every
-  run, and so did bare V8.
+  GraalVM keeps it for each tenant.
 - Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
 - Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. The others have one number for both, or for objects alone;
   they get 128 MiB, and the harness adds nothing where a limit is missing.
@@ -103,19 +148,27 @@ how much a process grew. It does not look into the engines. The calls are those 
 
 | Candidate and call | Its documentation | Seen here |
 |---|---|---|
-| quickjs-emscripten 0.32.0, `runtime.setMemoryLimit(134217728)` | [Source](https://github.com/justjake/quickjs-emscripten/blob/df4efb9ef2cb25c417ecb57986da462d11b244ed/packages/quickjs-emscripten-core/src/runtime.ts#L281-L284): "Set the max memory this runtime can allocate." | Objects ended with "out of memory", and the process had grown by several times 128 MiB. With `ArrayBuffer`s the program went on past 128 MiB until the memory of the whole module was full, and then ended with "out of memory", too. The package builds that memory with a maximum of 2 GiB. It also takes one from outside (`wasmMemory`), which can have a lower one. That is not used here: the package does not call it a limit, and it would be one for all programs of a tenant |
-| `run` 3.0.0, `limits.memoryLimitBytes: 134217728` | [README](https://github.com/vercel-labs/run/blob/run%403.0.0/packages/run/README.md), "Errors and retries": "Guest memory limits do not cap total process memory." | Objects and `ArrayBuffer`s ended with "out of memory" |
-| secure-exec 0.2.21, `createVm({ limits: { jsRuntime: { v8HeapLimitMb: 128, cpuTimeLimitMs } } })` | [Limits](https://github.com/rivet-dev/agentos/blob/v0.2.21/docs/content/docs/resource-limits.mdx): "Guest JavaScript V8 heap, in MiB". It names none for `ArrayBuffer`s | Objects ended with "execution exited with code 1", and `onLimitWarning` named `v8_heap_bytes`. With `ArrayBuffer`s the process grew by more than 3 GiB, and the harness ended it |
+| quickjs-emscripten 0.32.0, `runtime.setMemoryLimit(134217728)` | [Source](https://github.com/justjake/quickjs-emscripten/blob/df4efb9ef2cb25c417ecb57986da462d11b244ed/packages/quickjs-emscripten-core/src/runtime.ts#L281-L284): "Set the max memory this runtime can allocate." | Objects ended with "out of memory", and the process had grown by about 680 MiB, with the one object with new keys by about 440. With `ArrayBuffer`s the program went on past 128 MiB until the memory of the whole module was full, at about 2 GiB, and then ended with "out of memory", too. The package builds that memory with a maximum of 2 GiB. It also takes one from outside (`wasmMemory`), which can have a lower one. That is not used here: the package does not call it a limit, and it would be one for all programs of a tenant |
+| `run` 3.0.0, `limits.memoryLimitBytes: 134217728` | [README](https://github.com/vercel-labs/run/blob/run%403.0.0/packages/run/README.md), "Errors and retries": "Guest memory limits do not cap total process memory." | Objects and `ArrayBuffer`s ended with "out of memory". With objects the process had grown by about 510 MiB, with `ArrayBuffer`s by about 620 |
+| secure-exec 0.2.21, `createVm({ limits: { jsRuntime: { v8HeapLimitMb: 128, cpuTimeLimitMs } } })` | [Limits](https://github.com/rivet-dev/agentos/blob/v0.2.21/docs/content/docs/resource-limits.mdx): "Guest JavaScript V8 heap, in MiB". It names none for `ArrayBuffer`s | Objects ended with "execution exited with code 1", and `onLimitWarning` named `v8_heap_bytes`; the process had grown by 170 to 200 MiB, with the one object with new keys by 210 to 230. With `ArrayBuffer`s the process grew by more than 3 GiB, and the harness ended it |
 | The same, one tenant's program and the others | [Security model](https://github.com/rivet-dev/agentos/blob/v0.2.21/docs/content/docs/security-model.mdx): "A crash, resource exhaustion, or escape attempt is contained to a single VM; other VMs keep running, even when they share a sidecar process." The page begins with: "agentOS is in beta and still undergoing security review." | Two of the programs ended the process that all VMs share: the one object with new keys, and the array longer than V8 can make. The neighbour's call never came back then, and the next call failed. That is the default. "Advanced: the embedded API exposes explicit sidecar handles to isolate a group of VMs in their own process" ([Embedded](https://github.com/rivet-dev/agentos/blob/v0.2.21/docs/content/docs/embedded.mdx)). This harness has no line with that |
-| GraalVM 25.6.5.1, `sandbox.MaxHeapMemory=128MB`, `engine.MaxIsolateMemory=1024MB` | [Guide to sandboxing](https://github.com/oracle/graal/blob/vm-25.6.5.1/docs/security/polyglot-sandbox.md): "This is not a hard limit as the efficacy of this option (also) depends on the garbage collector used." | Objects without end ended with "Garbage-collected heap size exceeded". That does not name a limit; we take it for the second, which is that of the tenant. The other two that fill memory ended with "Maximum heap memory limit of 134217728 bytes exceeded", the first |
-| Deno 2.9.10, `--v8-flags=--max-old-space-size=128` | [Security](https://docs.deno.com/runtime/fundamentals/security/) names no limit of memory, and advises the system's own means for untrusted code | Objects ended Deno's process with "out of memory", and only that process. With `ArrayBuffer`s it grew by more than 3 GiB, and the harness ended it |
-| `worker_threads` of Node 26.15.1, `resourceLimits: { maxOldGenerationSizeMb: 128 }` | [Node](https://nodejs.org/download/release/v26.15.1/docs/api/worker_threads.html): "These limits only affect the JS engine, and no external data, including no ArrayBuffers. Even if these limits are set, the process may still abort if it encounters a global out-of-memory situation." | Objects ended with "reaching memory limit". With `ArrayBuffer`s the service's process grew by more than 3 GiB, and the harness ended it. Two other programs ended that process themselves |
-| `vm` of Node 26.15.1, `timeout` | [Node](https://nodejs.org/download/release/v26.15.1/docs/api/vm.html) names no limit of memory | Objects ended the service's process: V8 did at a limit of its own, which goes by the memory of the machine, or the harness at 3 GiB, whichever came first. With `ArrayBuffer`s it grew by more than 3 GiB, and the harness ended it. The one object with new keys ended with an error of V8 about too many properties |
+| GraalVM 25.6.5.1, `sandbox.MaxHeapMemory=128MB`, `engine.MaxIsolateMemory=1024MB` | [Guide to sandboxing](https://github.com/oracle/graal/blob/vm-25.6.5.1/docs/security/polyglot-sandbox.md): "This is not a hard limit as the efficacy of this option (also) depends on the garbage collector used." | Objects without end ended with "Garbage-collected heap size exceeded". That does not name a limit; we take it for the second, which is that of the tenant. The other two that fill memory ended with "Maximum heap memory limit of 134217728 bytes exceeded", the first. The process had grown by about 1140 MiB with objects without end, 820 with the one object with new keys, and 200 with `ArrayBuffer`s |
+| Deno 2.9.10, `--v8-flags=--max-old-space-size=128` | [Security](https://docs.deno.com/runtime/fundamentals/security/) names no limit of memory, and advises the system's own means for untrusted code | Objects ended Deno's process with "out of memory", and only that process; it had grown by about 220 MiB, with the one object with new keys by about 180. With `ArrayBuffer`s it grew by more than 3 GiB, and the harness ended it |
+| `worker_threads` of Node 26.15.1, `resourceLimits: { maxOldGenerationSizeMb: 128 }` | [Node](https://nodejs.org/download/release/v26.15.1/docs/api/worker_threads.html): "These limits only affect the JS engine, and no external data, including no ArrayBuffers. Even if these limits are set, the process may still abort if it encounters a global out-of-memory situation." | Objects ended with "reaching memory limit", and the process had grown by about 180 MiB. With `ArrayBuffer`s the service's process grew by more than 3 GiB, and the harness ended it. Two other programs ended that process themselves |
+| `vm` of Node 26.15.1, `timeout` | [Node](https://nodejs.org/download/release/v26.15.1/docs/api/vm.html) names no limit of memory | With objects and with `ArrayBuffer`s the service's process grew by more than 3 GiB, and the harness ended it. The one object with new keys ended with an error of V8 about too many properties, and the process had grown by about 1060 MiB |
 
 isolated-vm 7.0.3 and quickjs-wasi 3.10.0, with `memoryLimit`, ended each of the three programs that fill memory with an
-error that names memory. [isolated-vm's README](https://github.com/laverdet/isolated-vm/blob/v7.0.3/README.md) calls that
-limit "more of a guideline instead of a strict limit". The array longer than V8 can make ended the process that all its
-tenants share: the service, or the second Node.
+error that names memory or, for `ArrayBuffer`s with isolated-vm, their allocation. The process had grown by 130 to 230 MiB
+with isolated-vm, and by 130 to 150 with quickjs-wasi.
+[isolated-vm's README](https://github.com/laverdet/isolated-vm/blob/v7.0.3/README.md) calls that limit "more of a
+guideline instead of a strict limit". The array longer than V8 can make ended the process that all its tenants share: the
+service, or the second Node.
+
+isotape, with `heapMiB: 128` and `buffersMiB: 128`, ended each of the three with its limit `'memory'` or, for
+`ArrayBuffer`s, with an error that names their allocation. The process had grown by 130 to 260 MiB, most with the one
+object with new keys. [Its documentation](../../docs/api.md#limits) gives no fixed figure for how far one program can pass
+its own limit, only a bound for the whole process. The array longer than V8 can make ended the process of its tenant, or
+with `shared-process` the one that all tenants share, and the neighbour's program with it.
 
 ### Left out
 
@@ -159,32 +212,12 @@ of the whole round, with the comparing and the putting away. `work.ts` has the p
 | 100 host calls | Each adds one to a number. isotape lets 64 calls of a program be on their way at once by default; of 100 together, 36 wait in the isolate. `run` lets 32 by default (`maxInFlightBridgeRequests`). secure-exec lets as many of its whole process as there are processors for it, at most 4 ([source](https://github.com/rivet-dev/agentos/blob/v0.2.21/crates/runtime/src/lib.rs), `blocking_worker_threads`), and its types have no option for it. For the others this harness found no such limit. isolated-vm (`applySyncPromise`) and `run` (`syncHostFunctions`) also have calls that stop the program until the answer is there. With those no two can be on their way at once, so both lines use the ordinary ones |
 | 64 and 100 tenants, 16 small programs at once | 16 callers, each starting the next program when it has a result, the tenants in turn. isotape keeps a process for each tenant, by default at most 64 on a machine with up to 16 GiB of memory, and more on a larger one, up to 256 (`maxProcesses`). With 64, 64 tenants all have theirs, and of 100 nearly every one has lost it when its turn comes. From 25 GiB on all 100 have theirs, so this line then shows something else. Every tenant has run before. The time counts from when a caller wants the program, so waiting for the event loop is in it |
 | while another starts 32 endless loops | One tenant starts 32 programs that only the time limit ends, each in an event of its own. Another runs the small program again and again meanwhile. The time counts as in the line above. isotape lets one tenant run 8 at once and keeps the others waiting. `run` takes at most 32 at once in the whole service by default, fewer if memory is short (`setMaxWorkers` changes it), and refuses more: the other tenant's are then gone, and "endless loops refused" counts them; the neighbour's are started again after 10 ms, and "not taken at first" counts how often that was so. secure-exec fails a program that has waited 31 seconds for something inside (`ERR_AGENTOS_BRIDGE_CALL_TIMEOUT`), and its types have no option for it; that counts in the same way. The time limit of a loop counts from when the program starts with Deno and `worker_threads`, where a timer of the harness is the limit; the other candidates count as they do. The others have no such limit, and the harness adds none. A loop that ends in another way than by its time limit stops the harness with an error. "p99" is the time 99 of 100 stay within; with fewer than 100 programs it is the slowest one |
-| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. What a candidate has only once stands in every reading and so in no difference: isolated-vm's second Node, and of isotape its first worker, the small process that starts the workers, and the worker kept ready for the next tenant. Every Node process collects its garbage before a reading, and so does GraalVM's Java, but not the engines in it: they have no call for that. A service that does not do that has more, above all with a candidate in its own process. Compressed pointers (see above) make isotape's figures smaller. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. "a program that waits": 16 tenants, each with a program that waits for the service, against none. "a tenant with nothing to run": after those have ended, 16 new tenants do the same, and it is what the service has more when they have ended, too. What a service keeps from the first 16 programs at the same time (threads, memory it does not give back) is in the first figure and not in the second. So the first says what 16 waiting programs take of a service that had none, and not what one more adds to a busy one: that can be less, above all for isolated-vm, which keeps much of it. The last column says how many of the 16 calls had come to the service by the first reading, or 10 seconds after the last one that came. Below 16, the other programs still wait to make that call: with secure-exec only some calls are on their way at once (see "100 host calls"). Not 32, because isotape with `shared-process` lets fewer than 32 programs with 128 MiB run at once; the others wait |
+| memory | Of all processes of the service together, without the pages of program files, which processes of one program share (`RssAnon` and `RssShmem` of Linux). isotape's worker is a program of its own next to Node, so its file pages come on top, once. What a candidate has only once stands in every reading and so in no difference: isolated-vm's second Node, and of isotape its first worker, the small process that starts the workers, and the worker kept ready for the next tenant. Every Node process collects its garbage before a reading, and so does GraalVM's Java, but not the engines in it: they have no call for that. A service that does not do that has more, above all with a candidate in its own process. Compressed pointers (see above) make isotape's figures smaller. Each figure is the difference of two readings, divided by 16; one near 0 can come out below it. "a program that waits": 16 tenants, each with a program that waits for the service, against none. "a tenant with nothing to run": after those have ended, 16 new tenants do the same, and it is what the service has more when they have ended, too. What a service keeps from the first 16 programs at the same time (threads, memory it does not give back) is in the first figure and not in the second. So the first says what 16 waiting programs take of a service that had none, and not what one more adds to a busy one: that can be less, above all for isolated-vm, which keeps much of it. The last column says how many of the 16 calls had come to the service by the first reading, or 10 seconds after the last one that came. Below 16, the other programs still wait to make that call: with secure-exec only some calls are on their way at once (see "100 host calls"). Not 32, because fewer than 32 programs with 128 MiB fit into one process of isotape's `shared-process`, and for the others it starts a second one |
 
 **In turns.** Each of 6 starts takes every line once, and for each line every side once, each in a service of its own.
 The first one is another candidate in each start, a sixth of them further on, and every second start goes through them
 backwards. One that has no figure on a line is passed over. Only one is at work at a time. The table gives the middle of
 the starts, and in brackets the least and the most; of an even number, the middle is the lower one of the two.
-
-### Where isotape loses, and why
-
-In the newest hints isotape, in one of its two columns or in both, is behind at least one other candidate on these
-lines. Differences within the spread of the starts are not named. The reasons come from how isotape is built; this
-harness does not take them apart. They were taken too early (see the top), so next to quickjs-wasi isotape may lose by
-more than they show, and on more lines.
-
-| Line | Why |
-|---|---|
-| A small program, and its p99 before the endless loops start; with a prepared environment next to quickjs-wasi, the only other one that can | The input and the result cross to another process and back, and in these hints isotape still compiled the program for every run; the others had compiled it before. That is not all of the difference: isolated-vm in a Node of its own crosses, too. These hints are also from before isotape made an isolate [ahead of the next program](../../docs/api.md#what-a-run-costs) |
-| The first program of a new tenant | With `shared-process` the same as for the small program. By default a tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. A small process of isotape's starts them, one after another, and the service's event loop takes over their pipes. The event loop is at work longer than with isolated-vm in the service, and its longest stop is longer than with quickjs-wasi, too: not taken apart |
-| Event loop at work, next to isolated-vm in a Node of its own | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it. With host calls and with 1 MiB of input the two are level |
-| Longest stop of the event loop, next to isolated-vm in a Node of its own: with `shared-process` the small program, by default new tenants one right after another and 64 tenants at once, with both 100 tenants at once | Not taken apart |
-| Host calls | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most |
-| Bytes as input, and with 32 MiB the event loop at work, too | In these hints they were copied through a pipe. Now, on Linux, the service copies [large bytes](../../docs/api.md#large-bytes) into a file in memory, and the worker copies them from there to the program; the pipe is left for those that find no room in it, and for macOS. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own ([#120](https://github.com/rifty-labs/isotape/issues/120)) |
-| More active tenants than `maxProcesses` | Nearly every program waits until a process has started, and another has ended for it. Set `maxProcesses` to what your memory allows, or take `shared-process` |
-| Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second part |
-| Many tenants at once with `shared-process`: the time 99 of 100 stay within | Not taken apart. About as many programs a second as the others, but this time is longer |
-| Memory for a program that waits with `shared-process` | An isolate of V8 with its context is larger than an instance of QuickJS. The little that is between it and isolated-vm is not taken apart |
 
 ## What the hostile programs do
 
@@ -209,9 +242,6 @@ another tenant's small one, started right after.
 - **An array longer than V8 can make** is a line about V8. The three with QuickJS and GraalVM have other engines. In
   QuickJS the text that the array is to be made from is over the memory limit already. With isotape's `shared-process`
   the neighbour is lost.
-- **One object with new keys without end** differs from run to run for isotape: V8 needs the old table and one of twice
-  the size at once, and may end its process over that. With `shared-process` the neighbour is then lost, too
-  ([#61](https://github.com/rifty-labs/isotape/issues/61)).
 - "stood still meanwhile" is an event loop that stopped for more than a second; with GraalVM, a thread that did not
   wake for so long. quickjs-wasi, quickjs-emscripten and `vm` run every program in the service's thread, so they stop
   the event loop on the other lines, too, but for less; on a slow machine more of them can say it.

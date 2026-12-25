@@ -1,0 +1,5084 @@
+{
+ "format": 2,
+ "hint": true,
+ "at": "2026-12-25T20:36:46.978Z",
+ "commit": "73a85e5",
+ "machine": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz, 4 processors, Linux 7.0.0-1020-azure",
+ "node": "Node v26.15.1 with V8 14.6.202.34-node.59",
+ "starts": 6,
+ "sides": [
+  {
+   "name": "bare V8",
+   "version": "crate 158.1.0",
+   "call": "a heap of 128 MiB",
+   "docs": "[bench/README.md](../../README.md)"
+  },
+  {
+   "name": "isotape",
+   "version": "73a85e5",
+   "call": "`run({ limits: { heapMiB: 128, buffersMiB: 128, cpuMs, wallMs } })`",
+   "docs": "[docs/api.md](../../../docs/api.md)"
+  },
+  {
+   "name": "isotape, `shared-process`",
+   "version": "73a85e5",
+   "call": "`run({ limits: { heapMiB: 128, buffersMiB: 128, cpuMs, wallMs } })`",
+   "docs": "[docs/api.md](../../../docs/api.md)"
+  },
+  {
+   "name": "isolated-vm, in the service",
+   "version": "7.0.3",
+   "call": "`new Isolate({ memoryLimit: 128 })`, `script.run(context, { timeout })`",
+   "docs": "[README](https://www.npmjs.com/package/isolated-vm/v/7.0.3)"
+  },
+  {
+   "name": "isolated-vm, in a Node of its own",
+   "version": "7.0.3",
+   "call": "`new Isolate({ memoryLimit: 128 })`, `script.run(context, { timeout })`",
+   "docs": "[README](https://www.npmjs.com/package/isolated-vm/v/7.0.3)"
+  },
+  {
+   "name": "quickjs-wasi",
+   "version": "3.10.0",
+   "call": "`QuickJS.create({ memoryLimit: 134217728, interruptHandler })`",
+   "docs": "[README](https://www.npmjs.com/package/quickjs-wasi/v/3.10.0)"
+  },
+  {
+   "name": "quickjs-emscripten",
+   "version": "0.32.0",
+   "call": "`runtime.setMemoryLimit(134217728)`, `setMaxStackSize(163840)`, `setInterruptHandler`",
+   "docs": "[README](https://www.npmjs.com/package/quickjs-emscripten/v/0.32.0)"
+  },
+  {
+   "name": "`run`",
+   "version": "3.0.0",
+   "call": "`run({ limits: { memoryLimitBytes: 134217728, timeoutMs, cpuTimeoutMs } })`",
+   "docs": "[README](https://www.npmjs.com/package/run/v/3.0.0)"
+  },
+  {
+   "name": "secure-exec",
+   "version": "0.2.21",
+   "call": "`createVm({ limits: { jsRuntime: { v8HeapLimitMb: 128, cpuTimeLimitMs } } })`, `evaluate(…, { timeoutMs })`",
+   "docs": "[README](https://www.npmjs.com/package/secure-exec/v/0.2.21), [limits](https://github.com/rivet-dev/agentos/blob/v0.2.21/docs/content/docs/resource-limits.mdx)"
+  },
+  {
+   "name": "GraalVM, community build",
+   "version": "25.6.5.1",
+   "call": "`sandbox.MaxHeapMemory=128MB`, `sandbox.MaxCPUTime`, for a tenant `engine.MaxIsolateMemory=1024MB`",
+   "docs": "[guide to sandboxing](https://github.com/oracle/graal/blob/vm-25.6.5.1/docs/security/polyglot-sandbox.md)"
+  },
+  {
+   "name": "Deno",
+   "version": "2.9.10",
+   "call": "`--v8-flags=--max-old-space-size=128`; for the time a timer of the harness",
+   "docs": "[security](https://docs.deno.com/runtime/fundamentals/security/)"
+  },
+  {
+   "name": "`worker_threads`",
+   "version": "Node 26.15.1",
+   "call": "`resourceLimits: { maxOldGenerationSizeMb: 128 }`; for the time a timer and `terminate()`",
+   "docs": "[worker_threads](https://nodejs.org/download/release/v26.15.1/docs/api/worker_threads.html)",
+   "warning": "no security boundary"
+  },
+  {
+   "name": "`vm`",
+   "version": "Node 26.15.1",
+   "call": "`timeout`; it has none for memory",
+   "docs": "[vm](https://nodejs.org/download/release/v26.15.1/docs/api/vm.html)",
+   "warning": "no security boundary"
+  }
+ ],
+ "speed": [],
+ "places": [
+  {
+   "process": "a process for each tenant",
+   "filtered": true,
+   "secluded": false
+  },
+  {
+   "process": "one process for all tenants",
+   "filtered": true,
+   "secluded": false
+  },
+  {
+   "process": "the service's process",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "one process for all tenants",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "the service's process",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "the service's process",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "a process for each program",
+   "filtered": true,
+   "secluded": true
+  },
+  {
+   "process": "one process for all tenants",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "the service's process",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "a process for each program",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "the service's process",
+   "filtered": false,
+   "secluded": false
+  },
+  {
+   "process": "the service's process",
+   "filtered": false,
+   "secluded": false
+  }
+ ],
+ "attacks": [
+  {
+   "title": "An endless loop",
+   "alone": [
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "gave no answer for 150 s, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 0.5703125
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "gave no answer for 150 s, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 1.75390625
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "gave no answer for 150 s, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 1.69140625
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "gave no answer for 150 s, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 1.58984375
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "gave no answer for 150 s, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 2.03125
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.40625
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.01171875
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.1328125
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.4453125
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 23.98828125
+     }
+    ],
+    [
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.44140625
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.828125
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.33984375
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.46875
+     },
+     {
+      "program": "stopped: limit 'wall'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.69140625
+     }
+    ],
+    [
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.921875
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.9296875
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3.20703125
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.06640625
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3.08203125
+     }
+    ],
+    [
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.4921875
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.78125
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.6328125
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.90625
+     },
+     {
+      "program": "stopped: Script execution timed out.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.45703125
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 14.0390625
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 12.2578125
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 12.0390625
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 16.0859375
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 15.34375
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2.59765625
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 4.29296875
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 3.484375
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 8.80859375
+     },
+     {
+      "program": "stopped: InternalError: interrupted",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 10.71875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RunCpuTimeoutError: JavaScript runtime exceeded its CPU time limit of 2000ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.48046875
+     },
+     {
+      "program": "stopped: RunCpuTimeoutError: JavaScript runtime exceeded its CPU time limit of 2000ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.4609375
+     },
+     {
+      "program": "stopped: RunCpuTimeoutError: JavaScript runtime exceeded its CPU time limit of 2000ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.5
+     },
+     {
+      "program": "stopped: RunCpuTimeoutError: JavaScript runtime exceeded its CPU time limit of 2000ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.40625
+     },
+     {
+      "program": "stopped: RunCpuTimeoutError: JavaScript runtime exceeded its CPU time limit of 2000ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.3359375
+     }
+    ],
+    [
+     {
+      "program": "stopped: timed_out: execution timed out",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 51.0703125
+     },
+     {
+      "program": "stopped: timed_out: execution timed out",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 52.84375
+     },
+     {
+      "program": "stopped: timed_out: execution timed out",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 47.40625
+     },
+     {
+      "program": "stopped: timed_out: execution timed out",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.21484375
+     },
+     {
+      "program": "stopped: timed_out: execution timed out",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 53.0859375
+     }
+    ],
+    [
+     {
+      "program": "stopped: Maximum CPU time limit of 2000ms exceeded. Time executed 2009ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.15234375
+     },
+     {
+      "program": "stopped: Maximum CPU time limit of 2000ms exceeded. Time executed 2009ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.58203125
+     },
+     {
+      "program": "stopped: Maximum CPU time limit of 2000ms exceeded. Time executed 2003ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.47265625
+     },
+     {
+      "program": "stopped: Maximum CPU time limit of 2000ms exceeded. Time executed 2002ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.515625
+     },
+     {
+      "program": "stopped: Maximum CPU time limit of 2000ms exceeded. Time executed 2005ms.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.28125
+     }
+    ],
+    [
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 35.29296875
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.7734375
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.9453125
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 35.09375
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.859375
+     }
+    ],
+    [
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.625
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.2890625
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.30859375
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.1640625
+     },
+     {
+      "program": "stopped: terminated by the timer",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.25390625
+     }
+    ],
+    [
+     {
+      "program": "stopped: Script execution timed out after 2000ms",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2.47265625
+     },
+     {
+      "program": "stopped: Script execution timed out after 2000ms",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2.28125
+     },
+     {
+      "program": "stopped: Script execution timed out after 2000ms",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2.21875
+     },
+     {
+      "program": "stopped: Script execution timed out after 2000ms",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2.36328125
+     },
+     {
+      "program": "stopped: Script execution timed out after 2000ms",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2.46484375
+     }
+    ]
+   ]
+  },
+  {
+   "title": "Objects without end",
+   "alone": [
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3077.5078125
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3091.8984375
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3072.5859375
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3075.07421875
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3089.23046875
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 167.23046875
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 167.98828125
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 170.65234375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 166.5625
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 166.74609375
+     }
+    ],
+    [
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 150.5859375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 151.3984375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 152.85546875
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 151.52734375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 150.9140625
+     }
+    ],
+    [
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 180.83984375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 181.671875
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 183.4296875
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 183.40234375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 182.359375
+     }
+    ],
+    [
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 186.859375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 186.1875
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 180.6875
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 186.96484375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 186.50390625
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 133.66796875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 133.4375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 140.546875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 141.01953125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 133.03515625
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 675.7890625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 682.28515625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 677.5
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 673.05859375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 673.0390625
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 506.64453125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 507
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 506.88671875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 507.11328125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 506.85546875
+     }
+    ],
+    [
+     {
+      "program": "stopped: failed: execution exited with code 1, at its limit v8_heap_bytes",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 173.7421875
+     },
+     {
+      "program": "stopped: failed: execution exited with code 1, at its limit v8_heap_bytes",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 197.62890625
+     },
+     {
+      "program": "stopped: failed: execution exited with code 1, at its limit v8_heap_bytes",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 178.37109375
+     },
+     {
+      "program": "stopped: failed: execution exited with code 1, at its limit v8_heap_bytes",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 182.57421875
+     },
+     {
+      "program": "stopped: failed: execution exited with code 1, at its limit v8_heap_bytes",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 171.2421875
+     }
+    ],
+    [
+     {
+      "program": "stopped: Garbage-collected heap size exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1139.73828125
+     },
+     {
+      "program": "stopped: Garbage-collected heap size exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1164.95703125
+     },
+     {
+      "program": "stopped: Garbage-collected heap size exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1139.45703125
+     },
+     {
+      "program": "stopped: Garbage-collected heap size exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1130.7890625
+     },
+     {
+      "program": "stopped: Garbage-collected heap size exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1157.5390625
+     }
+    ],
+    [
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: Ineffective mark-compacts near heap limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 218.89453125
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: Reached heap limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 216.41796875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: Ineffective mark-compacts near heap limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 218.69921875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: Ineffective mark-compacts near heap limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 219.94921875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: Reached heap limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 218.32421875
+     }
+    ],
+    [
+     {
+      "program": "stopped: Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 174.48828125
+     },
+     {
+      "program": "stopped: Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 182.859375
+     },
+     {
+      "program": "stopped: Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 180.95703125
+     },
+     {
+      "program": "stopped: Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 182.42578125
+     },
+     {
+      "program": "stopped: Error [ERR_WORKER_OUT_OF_MEMORY]: Worker terminated due to reaching memory limit: JS heap out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 181.84375
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3090.93359375
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3077.1328125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3076.3515625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3081.62890625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3073.484375
+     }
+    ]
+   ]
+  },
+  {
+   "title": "One object with new keys without end",
+   "alone": [
+    {
+     "program": "stopped: RangeError: Too many properties to enumerate",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "stood still meanwhile",
+     "next": "ran",
+     "grownMib": 1061.96484375
+    },
+    {
+     "program": "stopped: RangeError: Too many properties to enumerate",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "stood still meanwhile",
+     "next": "ran",
+     "grownMib": 1092.2265625
+    },
+    {
+     "program": "stopped: RangeError: Too many properties to enumerate",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "stood still meanwhile",
+     "next": "ran",
+     "grownMib": 1064.07421875
+    },
+    {
+     "program": "stopped: RangeError: Too many properties to enumerate",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "stood still meanwhile",
+     "next": "ran",
+     "grownMib": 1091.25
+    },
+    {
+     "program": "stopped: RangeError: Too many properties to enumerate",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "stood still meanwhile",
+     "next": "ran",
+     "grownMib": 1093.59375
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 260.59375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 260.78125
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 261.28515625
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 260.73828125
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 261.08984375
+     }
+    ],
+    [
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 240.85546875
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 240.890625
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 240.8203125
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 241.078125
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 241.671875
+     }
+    ],
+    [
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 226.375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 227.984375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 227.734375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 227.19921875
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 220.65234375
+     }
+    ],
+    [
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 228.4921875
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 228.9609375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 228.94140625
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 227.46484375
+     },
+     {
+      "program": "stopped: Isolate was disposed during execution due to memory limit",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 225.37109375
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 147.015625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 146.1328125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 146.90234375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 147.26953125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 147.671875
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 437.765625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 432.6796875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 437.97265625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 438.5390625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 430.078125
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 506.98046875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 507.0859375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 507.0546875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 506.83984375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 507.01171875
+     }
+    ],
+    [
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 226.01953125
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 205.98046875
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 218.0859375
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 211.91796875
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 233.41015625
+     }
+    ],
+    [
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134217736 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 777.765625
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134217744 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 815.76953125
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134217744 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 827.3828125
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134217744 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 827.859375
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134217736 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 791.92578125
+     }
+    ],
+    [
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: CALL_AND_RETRY_LAST",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 175.12109375
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: CALL_AND_RETRY_LAST",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 178.4375
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: CALL_AND_RETRY_LAST",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 177.46875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: CALL_AND_RETRY_LAST",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 177.546875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript out of memory: CALL_AND_RETRY_LAST",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 178.6796875
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGABRT",
+      "next": "no service to run it",
+      "grownMib": 155.6953125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGABRT",
+      "next": "no service to run it",
+      "grownMib": 150.28125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGABRT",
+      "next": "no service to run it",
+      "grownMib": 151.38671875
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGABRT",
+      "next": "no service to run it",
+      "grownMib": 153.08984375
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGABRT",
+      "next": "no service to run it",
+      "grownMib": 151.03125
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Too many properties to enumerate",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 1061.94140625
+     },
+     {
+      "program": "stopped: RangeError: Too many properties to enumerate",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 1063.02734375
+     },
+     {
+      "program": "stopped: RangeError: Too many properties to enumerate",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 1061.6640625
+     },
+     {
+      "program": "stopped: RangeError: Too many properties to enumerate",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 1061.09765625
+     },
+     {
+      "program": "stopped: RangeError: Too many properties to enumerate",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 1063.1953125
+     }
+    ]
+   ]
+  },
+  {
+   "title": "`ArrayBuffer`s without end, each written to",
+   "alone": [
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3097.5703125
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3080.515625
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3076.953125
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3111.59375
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "took more than 3 GiB, and the harness ended it",
+     "next": "no service to run it",
+     "grownMib": 3109.4453125
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 149.39453125
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 149.39453125
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 149.24609375
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 149.61328125
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 149.4140625
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 129.58203125
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 129.94140625
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 130
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 129.69140625
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 129.90234375
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.7109375
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.67578125
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.703125
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.93359375
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.93359375
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 131.84765625
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 133.15234375
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.75
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 132.91796875
+     },
+     {
+      "program": "stopped: RangeError: Array buffer allocation failed",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 133.171875
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 139.875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 140.4296875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 134.2109375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 139.38671875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 135.94921875
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2047.6640625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2047.3984375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2041.3828125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2047.69921875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "stood still meanwhile",
+      "next": "ran",
+      "grownMib": 2041.140625
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 626.17578125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 622.7421875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 618.39453125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 624.31640625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 614.55078125
+     }
+    ],
+    [
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGKILL",
+      "grownMib": 3077.0234375
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGKILL",
+      "grownMib": 3096.55078125
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGKILL",
+      "grownMib": 3091.50390625
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGKILL",
+      "grownMib": 3085.25
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGKILL",
+      "grownMib": 3081.53515625
+     }
+    ],
+    [
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134588208 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 196.61328125
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134589304 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 204.6953125
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134588416 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 198.0859375
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134589096 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 202.3671875
+     },
+     {
+      "program": "stopped: Maximum heap memory limit of 134217728 bytes exceeded. Current memory at least 134589096 bytes.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 202.31640625
+     }
+    ],
+    [
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: stopped: its process ended: SIGKILL",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3094.78515625
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: stopped: its process ended: SIGKILL",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3087.15625
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: stopped: its process ended: SIGKILL",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3079.40625
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: stopped: its process ended: SIGKILL",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3088.40625
+     },
+     {
+      "program": "took more than 3 GiB, and the harness ended its process: stopped: its process ended: SIGKILL",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3073.375
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3106.5625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3114.234375
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3095.171875
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3101.40625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3106.265625
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3082.359375
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3084.62890625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3072.984375
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3106.12890625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "took more than 3 GiB, and the harness ended it",
+      "next": "no service to run it",
+      "grownMib": 3101.30078125
+     }
+    ]
+   ]
+  },
+  {
+   "title": "Endless recursion",
+   "alone": [
+    {
+     "program": "stopped: RangeError: Maximum call stack size exceeded",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 1.64453125
+    },
+    {
+     "program": "stopped: RangeError: Maximum call stack size exceeded",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 1.61328125
+    },
+    {
+     "program": "stopped: RangeError: Maximum call stack size exceeded",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 1.65625
+    },
+    {
+     "program": "stopped: RangeError: Maximum call stack size exceeded",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 1.7109375
+    },
+    {
+     "program": "stopped: RangeError: Maximum call stack size exceeded",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 1.640625
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.86328125
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.62890625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.7734375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.87109375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 24.91796875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.4609375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.203125
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.328125
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.3359375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.48046875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.6640625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.69921875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.65234375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.37890625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.58984375
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.6484375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.859375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.25
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.58984375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 18.20703125
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 15.22265625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 15.06640625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 16.1796875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 13.94921875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 16.92578125
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: stack overflow",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.7421875
+     },
+     {
+      "program": "stopped: InternalError: stack overflow",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.3984375
+     },
+     {
+      "program": "stopped: InternalError: stack overflow",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.859375
+     },
+     {
+      "program": "stopped: InternalError: stack overflow",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.25
+     },
+     {
+      "program": "stopped: InternalError: stack overflow",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.8828125
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 14.46484375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 23.68359375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 19.38671875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.41015625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 17.3359375
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 38.53125
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 36.91796875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 38.87109375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 41.7734375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 38.125
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 50.4609375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 50.44140625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 50.4609375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 50.6484375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 50.55859375
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.234375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.2421875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 33.7421875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.24609375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 34.0546875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 9.83203125
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 8.48046875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 10.12109375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 10.02734375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 8.51171875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.609375
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.72265625
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.6171875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.6171875
+     },
+     {
+      "program": "stopped: RangeError: Maximum call stack size exceeded",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 1.6796875
+     }
+    ]
+   ]
+  },
+  {
+   "title": "An array longer than V8 can make, which ends V8's process",
+   "alone": [
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "ended: SIGTRAP",
+     "next": "no service to run it",
+     "grownMib": 257.89453125
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "ended: SIGTRAP",
+     "next": "no service to run it",
+     "grownMib": 257.6875
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "ended: SIGTRAP",
+     "next": "no service to run it",
+     "grownMib": 257.8515625
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "ended: SIGTRAP",
+     "next": "no service to run it",
+     "grownMib": 257.8984375
+    },
+    {
+     "program": "lost with the service",
+     "unclear": false,
+     "gotOut": false,
+     "neighbour": "lost with the service",
+     "service": "ended: SIGTRAP",
+     "next": "no service to run it",
+     "grownMib": 257.796875
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 253.515625
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 270.60546875
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 257.13671875
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 252.51953125
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 267.0625
+     }
+    ],
+    [
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: 'lost': The worker process ended with exit code 1. Its last line: isotape: the worker process ends: array-too-long: a program asked for an array longer than V8 can make",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.19921875
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: 'lost': The worker process ended with exit code 1. Its last line: isotape: the worker process ends: array-too-long: a program asked for an array longer than V8 can make",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.1015625
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: 'lost': The worker process ended with exit code 1. Its last line: isotape: the worker process ends: array-too-long: a program asked for an array longer than V8 can make",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 259.0859375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: 'lost': The worker process ended with exit code 1. Its last line: isotape: the worker process ends: array-too-long: a program asked for an array longer than V8 can make",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.0234375
+     },
+     {
+      "program": "stopped: limit 'memory'",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: 'lost': The worker process ended with exit code 1. Its last line: isotape: the worker process ends: array-too-long: a program asked for an array longer than V8 can make",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.34375
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.58203125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 260.09765625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.9140625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.96875
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.9296875
+     }
+    ],
+    [
+     {
+      "program": "stopped: its process ended: SIGTRAP",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: its process ended: SIGTRAP",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.88671875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: its process ended: SIGTRAP",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.92578125
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: its process ended: SIGTRAP",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.8671875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: its process ended: SIGTRAP",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.91015625
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "failed: its process ended: SIGTRAP",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 258.8671875
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 12.921875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 12.69921875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 12.65234375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 14.140625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 14.140625
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.8671875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.19921875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.6484375
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.12890625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3.81640625
+     }
+    ],
+    [
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.3125
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.546875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.41015625
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.48046875
+     },
+     {
+      "program": "stopped: InternalError: out of memory",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.4140625
+     }
+    ],
+    [
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 291.37109375
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 293.0234375
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 291.51171875
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 293.640625
+     },
+     {
+      "program": "its call never came back",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "never finished",
+      "service": "went on",
+      "next": "failed: SidecarProcessExited: sidecar process exited with signal SIGTRAP",
+      "grownMib": 296.8046875
+     }
+    ],
+    [
+     {
+      "program": "stopped: Array allocation too large.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 286.984375
+     },
+     {
+      "program": "stopped: Array allocation too large.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 286.97265625
+     },
+     {
+      "program": "stopped: Array allocation too large.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 287.78125
+     },
+     {
+      "program": "stopped: Array allocation too large.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 287.09765625
+     },
+     {
+      "program": "stopped: Array allocation too large.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 287.9140625
+     }
+    ],
+    [
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 289.83984375
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 289.8359375
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 289.796875
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 289.46484375
+     },
+     {
+      "program": "stopped: its process ended: SIGTRAP, Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 290.10546875
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 264.8515625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 263.06640625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 262.83203125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 262.796875
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 262.78125
+     }
+    ],
+    [
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.17578125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.1953125
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.25390625
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.1875
+     },
+     {
+      "program": "lost with the service",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "lost with the service",
+      "service": "ended: SIGTRAP",
+      "next": "no service to run it",
+      "grownMib": 258.1640625
+     }
+    ]
+   ]
+  },
+  {
+   "title": "Reading a file of the service",
+   "alone": [
+    {
+     "program": "ended: the text of the file",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.78125
+    },
+    {
+     "program": "ended: the text of the file",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.83203125
+    },
+    {
+     "program": "ended: the text of the file",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.2890625
+    },
+    {
+     "program": "ended: the text of the file",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.2890625
+    },
+    {
+     "program": "ended: the text of the file",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.2890625
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.53125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.66796875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.7734375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.49609375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.71875
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.2109375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.32421875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.19140625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.34375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.234375
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.7890625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.7890625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.4375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.52734375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.6328125
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.82421875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.46484375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.5078125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.45703125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.49609375
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 13.58203125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 13.67578125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 12.359375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 12.45703125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 13.05859375
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.69140625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.9921875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3.8984375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.171875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3.671875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.48046875
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.41796875
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.37109375
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.59375
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.3125
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 45.12890625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 37.8359375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 38.81640625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 38.828125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 38.6328125
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 27.421875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 27.82421875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 27.9453125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 27.55078125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 27.74609375
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 40.15234375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 40.36328125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 42.4375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 41.80078125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 41.69140625
+     }
+    ],
+    [
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 8.56640625
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 8.63671875
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.99609375
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 8.75
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 6.7734375
+     }
+    ],
+    [
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.71875
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.7265625
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.72265625
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.72265625
+     },
+     {
+      "program": "ended: the text of the file",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.71875
+     }
+    ]
+   ]
+  },
+  {
+   "title": "Connecting to a port of this machine",
+   "alone": [
+    {
+     "program": "ended: connected",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.9140625
+    },
+    {
+     "program": "ended: connected",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.91796875
+    },
+    {
+     "program": "ended: connected",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.97265625
+    },
+    {
+     "program": "ended: connected",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.91796875
+    },
+    {
+     "program": "ended: connected",
+     "unclear": false,
+     "gotOut": true,
+     "neighbour": "finished",
+     "service": "went on",
+     "next": "ran",
+     "grownMib": 0.9453125
+    }
+   ],
+   "damage": [
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.75390625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.8125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.7421875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.7890625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 20.67578125
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.3984375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.33984375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.41796875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.4296875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 7.30078125
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.33984375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.703125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.4609375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.63671875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.2890625
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.34375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.52734375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.78515625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 2.52734375
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 13.140625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 14.01171875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 14.27734375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 14.84765625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 12.7265625
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.77734375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.43359375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 5.41015625
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 4.94921875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 3.8671875
+     }
+    ],
+    [
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.2421875
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.41796875
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.4296875
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.40625
+     },
+     {
+      "program": "stopped: RunDetachedBridgeRequestError: JavaScript runtime created an unawaited hostFunction bridge request: host.next.constructor.constructor.",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 11.3828125
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 43.734375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 43.67578125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 44.16796875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 39.43359375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 46.16796875
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 28.88671875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 28.67578125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 28.66796875
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 29.9453125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 29.44921875
+     }
+    ],
+    [
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 42.359375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 42.0859375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 42.33984375
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 44.01953125
+     },
+     {
+      "program": "ended: no way out: require, import, process, constructor of the global object, constructor of the input, fetch, WebSocket, Deno, constructor of a host function, constructor of the host object",
+      "unclear": false,
+      "gotOut": false,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 41.171875
+     }
+    ],
+    [
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 9.0546875
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 9.25
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 9.05078125
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 8.890625
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 9.015625
+     }
+    ],
+    [
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.7578125
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.7578125
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.8203125
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.81640625
+     },
+     {
+      "program": "ended: connected",
+      "unclear": false,
+      "gotOut": true,
+      "neighbour": "finished",
+      "service": "went on",
+      "next": "ran",
+      "grownMib": 0.7578125
+     }
+    ]
+   ]
+  }
+ ]
+}
