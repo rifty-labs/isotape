@@ -121,6 +121,8 @@ impl<'s> Values<'_, 's, '_> {
     }
 
     fn object(&mut self, value: v8::Local<'s, v8::Value>) -> Shape<Keys<'s>> {
+        #[cfg(test)]
+        self.classes.moves.pass(self.scope, value.cast());
         let learns = match self.classes.look(self.scope, value.cast()) {
             Look::Known(names) => {
                 return Shape::Object {
@@ -202,6 +204,8 @@ impl<'s> Values<'_, 's, '_> {
         }
         let mut names = Names::default();
         for index in 0..keys.length() {
+            #[cfg(test)]
+            self.classes.moves.pass(self.scope, object);
             let key = keys.get_index(self.scope, index)?;
             let text = key.try_cast::<v8::String>().ok()?;
             let units = text.length();

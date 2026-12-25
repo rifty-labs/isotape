@@ -1337,9 +1337,18 @@ pub(crate) mod tests {
         is_alone_and_dies_by(name, engine::abort)
     }
 
+    /// The same, with a flag of V8 that ours do not have.
+    pub(crate) fn is_alone_with_flag(name: &str, flag: &str) -> bool {
+        if std::env::var_os(ALONE).is_some() {
+            v8::V8::set_flags_from_string(flag);
+        }
+        is_alone(name)
+    }
+
+    const ALONE: &str = "ISOTAPE_TEST_ALONE";
+
     /// The same with another end of the process than to abort.
     fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
-        const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             engine::start(die);
             return true;

@@ -57,6 +57,8 @@ pub(crate) struct Classes<'s> {
     empty: Option<v8::Local<'s, v8::Object>>,
     /// Objects whose names were not read.
     pub(crate) known: u32,
+    #[cfg(test)]
+    pub(crate) moves: tests::Moves,
 }
 
 impl Default for Classes<'_> {
@@ -66,6 +68,8 @@ impl Default for Classes<'_> {
             places: Vec::new(),
             empty: None,
             known: 0,
+            #[cfg(test)]
+            moves: tests::Moves::default(),
         }
     }
 }
@@ -236,8 +240,11 @@ impl<'s> Classes<'s> {
 mod words {
     // Where the words are is in V8's sources. The first two are in `include/v8-internal.h` too, for whoever builds on V8.
     const _: () = assert!(
-        v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
-        "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change this number"
+        v8::MAJOR_VERSION == 15
+            && v8::MINOR_VERSION == 8
+            && v8::BUILD_NUMBER == 62
+            && v8::PATCH_LEVEL == 23,
+        "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change these numbers"
     );
 
     /// `kHeapObjectMapOffset`: the class of whatever lies on V8's heap.
@@ -418,11 +425,78 @@ mod tests {
     use super::{NO_LOOK_FIRST, words};
     use crate::codec;
     use crate::counts;
-    use crate::run::tests::{in_a_run, is_alone};
+    use crate::run::tests::{in_a_run, is_alone, is_alone_with_flag};
 
     /// Makes one random value at each call: lists of objects that were made alike, with something odd here and there.
     /// Between two calls it changes objects of the values before.
     const PROGRAM: &str = include_str!("classes/random.js");
+
+    /// Moves the hidden classes in the middle of a message: V8 collects all garbage at one of the places where the codec
+    /// asks V8 for something about an object.
+    #[derive(Default)]
+    pub(crate) struct Moves {
+        /// So many places are passed before.
+        at: Option<u32>,
+        passed: u32,
+        has_moved: bool,
+    }
+
+    impl Moves {
+        pub(crate) fn pass<'s>(
+            &mut self,
+            scope: &mut v8::PinScope<'s, '_>,
+            object: v8::Local<'s, v8::Object>,
+        ) {
+            if self.at == Some(self.passed) {
+                let before = words::mixed(object);
+                scope.low_memory_notification();
+                self.has_moved = words::mixed(object) != before;
+            }
+            self.passed += 1;
+        }
+    }
+
+    /// Between two objects, and while the names of one are read for its class: a collection at each of these places in turn.
+    #[test]
+    fn a_class_may_move_in_the_middle_of_a_message() {
+        let name = "classes::tests::a_class_may_move_in_the_middle_of_a_message";
+        // Otherwise V8 moves only what lies on pages with much garbage.
+        if !is_alone_with_flag(name, "--compact-on-every-full-gc") {
+            return;
+        }
+        in_a_run(
+            || {},
+            |scope, control| {
+                // Two kinds in turn, with the same names in another order.
+                let program = "Array.from({ length: 24 }, (_, i) => (i % 2 ? { a: i, b: 'x' } : { b: i, a: 'x' }))";
+                let list = run(scope, program);
+                let mut read = |no_look, at| {
+                    let mut message = Vec::new();
+                    let seen = codec::walk(scope, control, |values| {
+                        values.classes.no_look = no_look;
+                        values.classes.moves.at = at;
+                        let list = values.own(list);
+                        write_value(&mut message, values, &list, u32::MAX).unwrap();
+                        let classes = &values.classes;
+                        (classes.known, classes.moves.passed, classes.moves.has_moved)
+                    });
+                    (message, seen)
+                };
+                let (usual, _) = read(u32::MAX, None);
+                let (message, (known, places, _)) = read(0, None);
+                assert!(message == usual);
+                // The list, 24 objects, and the two names of each kind.
+                assert_eq!((known, places), (24 - 2 * 5, 25 + 2 * 2));
+                for at in 0..places {
+                    let (message, (known, _, has_moved)) = read(0, Some(at));
+                    assert!(message == usual, "{at}");
+                    assert!(has_moved, "{at}");
+                    // What has moved is not found again, and learned once more.
+                    assert!(known >= 4, "{at}: {known}");
+                }
+            },
+        );
+    }
 
     fn run<'s>(scope: &v8::PinScope<'s, '_>, program: &str) -> v8::Local<'s, v8::Value> {
         let source = v8::String::new(scope, program).unwrap();

@@ -112,8 +112,9 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
-- [ ] **The build stops with "another V8" in `classes.rs`** when the first two numbers of V8's version change. isotape reads
-      four numbers of an object and of its hidden class in V8's memory. Compare them with the new crate:
+- [ ] **The build stops with "another V8" in `classes.rs`** at every other version of V8, also if only the last of its four
+      numbers is another, and at a V8 we have built ourselves. isotape reads four words of an object and of its hidden class in
+      V8's memory. Compare them with the sources of the new V8:
 
       | In `classes.rs` | In V8 |
       |---|---|
@@ -125,8 +126,9 @@ Nothing to do if they are green. If one is red, begin here.
       | `IS_TABLE` bit 21 | `Map::Bits3::IsDictionaryMapBit` there |
 
       Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
-      that is a name, the order, an attribute or the prototype, objects can no longer be read this way. Then change the
-      number.
+      that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the
+      two versions of V8, over the files that the list names, shows quickly whether there is anything to look at. Then change
+      the numbers in `classes.rs`.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
