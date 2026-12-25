@@ -16,12 +16,14 @@
 //! - Where it lies: a collection moves it. So we keep an object that has it, never its address.
 //! - The list of enumerable names, once somebody has asked for it (`InitializeFastPropertyEnumCache`). A copy.
 //! - The list behind its own properties: a new class adds one there (`ShareDescriptor`), and what only classes that are gone
-//!   had is cut off (`TrimDescriptorArray`).
+//!   had is cut off (`TrimDescriptorArray`). V8 then sorts its index of the names anew, by which it searches. The
+//!   properties themselves stay in their places.
 //! - Which list it has: a copy with more room, the same up to its number (`EnsureDescriptorSlack`).
 //! - What kinds of values a field may hold, that it is no constant any more, that the class is out of date
 //!   (`UpdateFieldType`, `ReplaceDescriptors`, `set_is_deprecated`). For that somebody has to write to an object. No
-//!   program does meanwhile, only V8 itself when it makes the text of an error's `stack`. Even then names, order, attributes
-//!   and whether it is a getter stay: `UpdateFieldType` checks that the property is a value, and all else makes a new class.
+//!   program does meanwhile, only V8 itself when it makes the text of an error's `stack`, and [`check`] to objects of its own,
+//!   before any class is known. Even then names, order, attributes and whether it is a getter stay: `UpdateFieldType` checks
+//!   that the property is a value, and all else makes a new class.
 //! - The size of its objects, once enough of a constructor's were made (`CompleteInobjectSlackTracking`), and what V8 keeps
 //!   about it for itself: which classes came from it, what compiled code relies on it, whose the list is. Nothing of that is
 //!   about its properties.
@@ -612,6 +614,45 @@ mod tests {
             },
         );
         assert!(known > 200, "only {known} of 400 classes have moved");
+    }
+
+    /// V8 keeps objects with the same getter or setter under one class. Here each lies in the next, so the names of the fifth
+    /// would be learned before anybody has read its `last`. A setter alone would then be read as `undefined`.
+    #[test]
+    fn a_class_with_a_name_that_does_not_cross_is_not_learned() {
+        if !is_alone("classes::tests::a_class_with_a_name_that_does_not_cross_is_not_learned") {
+            return;
+        }
+        in_a_run(
+            || {},
+            |scope, control| {
+                for last in [
+                    "{ set: runs, enumerable: true }",
+                    "{ get: runs, enumerable: true }",
+                    "{ value: 1, enumerable: false }",
+                ] {
+                    let program = format!(
+                        "(() => {{ const runs = () => {{}}; let it = null; for (let i = 0; i < 20; i++) {{ \
+                         it = {{ a: 1, inner: it }}; Object.defineProperty(it, 'last', {last}); }} return it; }})()"
+                    );
+                    let value = run(scope, &program);
+                    let object = value.cast::<v8::Object>();
+                    let inner = v8::String::new(scope, "inner").unwrap().into();
+                    let next = object.get(scope, inner).unwrap().cast();
+                    assert!(words::have_one_class(object, next), "{last}");
+                    let mut read = |no_look| {
+                        codec::walk(scope, control, |values| {
+                            values.classes.no_look = no_look;
+                            let value = values.own(value);
+                            let end = write_value(&mut Vec::new(), values, &value, u32::MAX);
+                            // It names the place, which is the innermost.
+                            format!("{:?}", end.unwrap_err())
+                        })
+                    };
+                    assert_eq!(read(u32::MAX), read(0), "{last}");
+                }
+            },
+        );
     }
 
     /// The pages that V8 fills before a program starts never move, and have room left. This takes it: each prototype has a
