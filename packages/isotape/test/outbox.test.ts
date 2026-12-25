@@ -141,6 +141,15 @@ test("nothing is written after `close`", { timeout: 20_000 }, async (t) => {
   assert.equal(pipe.bytesWritten, 0);
 });
 
+test("nor what waited for the message that was going out when it was closed", { timeout: 20_000 }, async () => {
+  const { outbox, taken, take } = slow();
+  const first = outbox.send(byte(1), [], () => outbox.close());
+  const second = outbox.send(byte(2), [first]);
+  await take();
+  await take();
+  assert.deepEqual([taken.flat(), first.sent, second.sent, outbox.waiting], [[1], true, false, []]);
+});
+
 /** A pipe that takes something only when it is told to: then all it was given. */
 function slow() {
   const taken: number[][] = [];

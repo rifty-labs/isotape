@@ -122,6 +122,8 @@ export class Outbox {
   }
 
   #toTheBack(entry: Entry): void {
+    // `onSent`, or a hook of the service, can close it in the middle of a write.
+    if (this.#closed) return;
     entry.isInTurn = true;
     entry.before = this.#last;
     if (this.#last === undefined) this.#first = entry;
