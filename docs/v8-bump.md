@@ -103,6 +103,7 @@ Nothing to do if they are green. If one is red, begin here.
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
+| V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
@@ -112,6 +113,12 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
+- [ ] **The build stops with "another V8" in `malloc/partition_alloc.rs`** when the first two numbers of V8's version change.
+      isotape calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the compiler nor the linker sees
+      when their fields change. Compare three declarations in `third_party/partition_alloc/src/partition_alloc` of the new crate
+      with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
+      `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Look at the type of each argument, too: a class
+      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so. Then change the number.
 - [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
       `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance` of the crate allocates
       twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
