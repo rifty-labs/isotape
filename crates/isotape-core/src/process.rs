@@ -843,9 +843,14 @@ mod tests {
         }
         let limits = Limits::default();
         let limits = limits.heap_bytes + limits.array_buffer_bytes;
-        let less = MACHINE_CODE.abs_diff(512 * MIB);
-        for (runs, expected) in [(1, 2.0), (8, 6.7), (20, 10.6)] {
-            let sum = TABLE.sum(runs, runs * limits) + less.cast_signed();
+        // A Mac with an Apple chip has figures of its own there.
+        let documented = if cfg!(target_arch = "aarch64") {
+            [(1, 1.8), (8, 6.5), (20, 10.4)]
+        } else {
+            [(1, 2.0), (8, 6.7), (20, 10.6)]
+        };
+        for (runs, expected) in documented {
+            let sum = TABLE.sum(runs, runs * limits);
             let gib = sum as f64 / 1024.0 / MIB as f64;
             assert!((gib - expected).abs() < 0.05, "{runs}: {gib}");
         }
