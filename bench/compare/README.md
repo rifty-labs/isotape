@@ -7,6 +7,57 @@ hostile programs did.
 It is not part of the test suite, and nothing here is a dependency of isotape. [`bench/`](../README.md) measures
 isotape against bare V8, and more exactly.
 
+## The newest hints
+
+[What each costs](results/20261225T231101Z-linux-x64-73a85e5-cost.md) and
+[what each protects from](results/20261225T203646Z-linux-x64-73a85e5-protection.md),
+both taken on 25 December 2026 with isotape's commit 73a85e5c. The first came from a runner with an AMD EPYC 7763, the
+second from one with an Intel Xeon Platinum 8370C, each with 4 processors for the job.
+
+**Every figure is a hint, not a measurement to quote.** They come from shared GitHub runners, each part from a machine of
+its own, and the harness does not look yet whether a machine is quiet. They are a picture of one commit; others give
+other figures. `.github/workflows/compare.yml` takes new ones by hand.
+
+**Not measured**: GraalVM's memory for a program that waits. Its Java holds memory from before, so the difference of two
+readings says nothing about the program.
+
+### Where isotape loses, and why
+
+On these lines isotape, in one of its two columns or in both, is behind at least one other candidate. Differences within
+the spread of the starts are not named. `vm` is, though it is no security boundary. The reasons come from how isotape is
+built; this harness does not take them apart.
+
+| Line | Behind | Why |
+|---|---|---|
+| An array longer than V8 can make, with `shared-process` | every candidate whose neighbour finished | V8 ends its process over it, and that process has the programs of all tenants. The neighbour's is lost, and its caller gets an error that says so. isotape's default has a process for each tenant, and there the neighbour finished |
+| First program of a new tenant, by default | right after another new tenant: all but `run`, secure-exec and Deno; 3 seconds apart: isolated-vm, quickjs-wasi, quickjs-emscripten and `vm` | A tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. The service's event loop takes over the new process's pipes, so it is at work longer, too, and stops for longer |
+| The same with `shared-process` | `vm`; right after another new tenant, in most starts, also quickjs-wasi and quickjs-emscripten | Not taken apart |
+| More active tenants than `maxProcesses`: 100 tenants at once, by default | all but `run`, secure-exec and Deno | Nearly every program waits until a process has started, and another has ended for it. Set `maxProcesses` to what your memory allows, or take `shared-process` |
+| Many tenants at once | programs a second: quickjs-emscripten and `vm`; the time 99 of 100 stay within: quickjs-emscripten, `vm` and isolated-vm, and by default quickjs-wasi | By default a process for each tenant, each with a V8 of its own. With `shared-process` not taken apart |
+| Memory for each tenant | a program that waits: `vm`, quickjs-wasi and quickjs-emscripten, and by default isolated-vm; a tenant with nothing to run, by default: all but GraalVM and secure-exec | The same process for each tenant. An isolate of V8 with its context is larger than an instance of QuickJS |
+| Host calls, one after another | GraalVM, quickjs-emscripten, quickjs-wasi and `vm`; in the middle of the starts isolated-vm in the service, too | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most. How much that costs goes by the processor: on a runner with a newer one isotape and isolated-vm in the service were nearly level. All together only `vm` is faster |
+| Bytes as input | quickjs-emscripten and `vm` | The service copies [large bytes](../../docs/api.md#large-bytes) into a file in memory, and the worker copies them from there to the program. These two run in the service's process, so nothing has to cross |
+| A program that computes | `vm` | Not taken apart |
+| The slowest small programs before the endless loops start | GraalVM, quickjs-emscripten, isolated-vm and `vm` | Not taken apart. While the loops run isotape is the least disturbed |
+| Event loop at work | isolated-vm in a Node of its own, but for host calls and bytes; with host calls one after another quickjs-wasi, quickjs-emscripten, `worker_threads` and `vm`; with 32 MiB of input `vm`; by default with new tenants `worker_threads`, right after another one also quickjs-wasi and `vm`; by default with many tenants quickjs-emscripten and `vm`, with 100 also quickjs-wasi | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it |
+| Longest stop of the event loop | with many tenants isolated-vm in a Node of its own, and by default secure-exec, with 64 also quickjs-emscripten and `vm`; by default with new tenants `vm`, right after another one also isolated-vm and quickjs-wasi, 3 seconds apart `worker_threads`; with the small program of one tenant and with 32 MiB of input `vm` | Not taken apart |
+
+**Where isotape is ahead with the small program and with a prepared environment, a part of that is work done earlier**:
+in the pause after each program it makes the isolate for the next one. The others make theirs while the clock runs. A
+service without pauses has less of that; the lines with many tenants at once show one.
+
+### Older hints
+
+[24 December 2026, commit 7f06d2d](results/20261224T062432Z-linux-x64-7f06d2d.md), with bare V8, isotape, isolated-vm
+and quickjs-wasi alone. **They were taken too early**, and stay only as a record. Every time and rate in them was taken
+after only 2 to 220 programs. The harness did not look whether the engines had come to their usual speed by then; now
+every service runs for seconds first. With the small program of one tenant quickjs-wasi had not: V8 goes on for a few
+seconds to make QuickJS's WebAssembly faster. And the harness made a call for each part of a program's input, where one
+is enough now. So quickjs-wasi looks slower there than it is, in favour of isotape and isolated-vm. What the early start
+does to the other lines is not known. In them neither isotape nor bare V8 had an isolate ready, and both compiled the
+program for every run. What hostile programs did stands there as one run each, with less time for those that fill memory
+than they have now.
+
 ## Run it
 
 ```sh
@@ -38,21 +89,6 @@ node bench/compare/compare.ts check deno   # the same for candidates/deno.ts alo
 node bench/compare/compare.ts own          # only isotape and bare V8, no hostile programs; in the CI of every PR
 node bench/compare/compare.ts show FILE    # print a result again, without notes added later
 ```
-
-**Every figure is a hint so far**, and each one says so where it stands. The harness does not look yet whether the
-machine is quiet. The newest ones come from a shared GitHub runner:
-[`results/`](results/20261224T062432Z-linux-x64-7f06d2d.md). Do not quote them. They are a picture of one commit,
-7f06d2d; other commits of isotape give others. `.github/workflows/compare.yml` takes new ones by hand, each
-part on a machine of its own, because both together can take longer than a job on GitHub may.
-
-**These hints were taken too early, and are to be taken again.** Every time and rate in them was taken after only 2 to
-220 programs. The harness did not look whether the engines had come to their usual speed by then; now every service runs
-for seconds first. With the small program of one tenant quickjs-wasi had not: V8 goes on for a few seconds to make
-QuickJS's WebAssembly faster. And the harness made a call for each part of a program's input, where one is enough
-now. So quickjs-wasi looks slower there than it is, in favour of isotape and isolated-vm. What the early start does
-to the other lines is not known. In these hints neither isotape nor bare V8 had an isolate ready: each program waited
-for its own. What hostile programs did stands there as one run each, with less time for those that
-fill memory than they have now.
 
 ## Who takes part
 
@@ -90,8 +126,7 @@ times of a candidate. If you see some, or a better way to use a product, please 
   and only for this tenant. A process that has ended has taken it along, and none is made while more than half of the
   process's heap is taken: with many tenants isotape compiles more often. With isolated-vm, quickjs-wasi and `vm` the
   harness hands in what the first run has compiled, to all tenants, so the first program of a new tenant has it, too.
-  GraalVM keeps it for each tenant. The newest hints are from before isotape did this: in them it compiled for every
-  run, and so did bare V8.
+  GraalVM keeps it for each tenant.
 - Every program gets a fresh isolate, or the candidate's equal of one. Nothing of an earlier run is there.
 - Limits: 128 MiB for objects and 128 MiB for `ArrayBuffer`s. The others have one number for both, or for objects alone;
   they get 128 MiB, and the harness adds nothing where a limit is missing.
@@ -166,26 +201,6 @@ The first one is another candidate in each start, a sixth of them further on, an
 backwards. One that has no figure on a line is passed over. Only one is at work at a time. The table gives the middle of
 the starts, and in brackets the least and the most; of an even number, the middle is the lower one of the two.
 
-### Where isotape loses, and why
-
-In the newest hints isotape, in one of its two columns or in both, is behind at least one other candidate on these
-lines. Differences within the spread of the starts are not named. The reasons come from how isotape is built; this
-harness does not take them apart. They were taken too early (see the top), so next to quickjs-wasi isotape may lose by
-more than they show, and on more lines.
-
-| Line | Why |
-|---|---|
-| A small program, and its p99 before the endless loops start; with a prepared environment next to quickjs-wasi, the only other one that can | The input and the result cross to another process and back, and in these hints isotape still compiled the program for every run; the others had compiled it before. That is not all of the difference: isolated-vm in a Node of its own crosses, too. These hints are also from before isotape made an isolate [ahead of the next program](../../docs/api.md#what-a-run-costs) |
-| The first program of a new tenant | With `shared-process` the same as for the small program. By default a tenant gets a process of its own. One stands ready; whoever comes before the next one does waits for a start. A small process of isotape's starts them, one after another, and the service's event loop takes over their pipes. The event loop is at work longer than with isolated-vm in the service, and its longest stop is longer than with quickjs-wasi, too: not taken apart |
-| Event loop at work, next to isolated-vm in a Node of its own | isotape's client writes and reads the messages of its own protocol in JavaScript, and takes what comes back for hostile. The harness's bridge to the second Node uses Node's channel and trusts it. With host calls and with 1 MiB of input the two are level |
-| Longest stop of the event loop, next to isolated-vm in a Node of its own: with `shared-process` the small program, by default new tenants one right after another and 64 tenants at once, with both 100 tenants at once | Not taken apart |
-| Host calls | Each call and each answer crosses to another process. In the service's process it crosses to another thread at most |
-| Bytes as input, and with 32 MiB the event loop at work, too | In these hints they were copied through a pipe. Now, on Linux, the service copies [large bytes](../../docs/api.md#large-bytes) into a file in memory, and the worker copies them from there to the program; the pipe is left for those that find no room in it, and for macOS. Bytes that many programs read can go to a process once with `shareBytes`; here every program brings its own ([#120](https://github.com/rifty-labs/isotape/issues/120)) |
-| More active tenants than `maxProcesses` | Nearly every program waits until a process has started, and another has ended for it. Set `maxProcesses` to what your memory allows, or take `shared-process` |
-| Many tenants at once, and memory for each tenant | A process for each tenant, each with a V8 of its own. `shared-process` has one for all, and protects tenants less from each other: see the second part |
-| Many tenants at once with `shared-process`: the time 99 of 100 stay within | Not taken apart. About as many programs a second as the others, but this time is longer |
-| Memory for a program that waits with `shared-process` | An isolate of V8 with its context is larger than an instance of QuickJS. The little that is between it and isolated-vm is not taken apart |
-
 ## What the hostile programs do
 
 Each runs 5 times with each candidate, each time in a new service, two services at work at a time. If the outcome was not
@@ -209,9 +224,6 @@ another tenant's small one, started right after.
 - **An array longer than V8 can make** is a line about V8. The three with QuickJS and GraalVM have other engines. In
   QuickJS the text that the array is to be made from is over the memory limit already. With isotape's `shared-process`
   the neighbour is lost.
-- **One object with new keys without end** differs from run to run for isotape: V8 needs the old table and one of twice
-  the size at once, and may end its process over that. With `shared-process` the neighbour is then lost, too
-  ([#61](https://github.com/rifty-labs/isotape/issues/61)).
 - "stood still meanwhile" is an event loop that stopped for more than a second; with GraalVM, a thread that did not
   wake for so long. quickjs-wasi, quickjs-emscripten and `vm` run every program in the service's thread, so they stop
   the event loop on the other lines, too, but for less; on a slow machine more of them can say it.
