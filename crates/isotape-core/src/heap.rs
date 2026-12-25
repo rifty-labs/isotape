@@ -133,8 +133,8 @@ const LARGEST_OBJECT: usize = 1 << 30;
 struct Heap {
     /// Of the runs whose end was not said yet.
     claimed: usize,
-    /// How many isolates of runs have gone.
-    gone: u64,
+    /// How often the isolate of a run has gone and no other was there.
+    all_gone: u64,
     /// Of the isolates that exist, but not that of [`warm_up`](crate::warm_up), which is small and has no
     /// share. Can hold a run more than `claimed`: its end was said, but its isolate is still there.
     taken: usize,
@@ -209,14 +209,6 @@ impl Heap {
             .any(|it| it.ended.is_some_and(&ended))
     }
 
-    /// `None` while the isolate of a run is there. Else how many have gone.
-    fn all_have_gone(&self) -> Option<u64> {
-        self.tenants
-            .iter()
-            .all(Option::is_none)
-            .then_some(self.gone)
-    }
-
     /// Whether a program goes on, or is about to begin.
     fn has_running(&self) -> bool {
         self.tenants.iter().flatten().any(|it| it.ended.is_none())
@@ -235,7 +227,7 @@ enum Leaving {
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
     claimed: 0,
-    gone: 0,
+    all_gone: 0,
     taken: 0,
     awaited: 0,
     tenants: [const { None }; SLOTS],
@@ -493,13 +485,15 @@ impl Claim {
         let addresses = self.addresses;
         let mut let_go = Some(let_go);
         // What was nobody's when the run had tried all it can to make that less, what of that programs had `BEYOND` their shares,
-        // and `GIVEN_UP` and `all_have_gone` before it did. `None` also if it may have tried too early.
+        // and `GIVEN_UP` and `all_gone` before it did. `None` also if it may have tried too early.
         // `BEYOND` alone can become less: then V8 keeps what a program had, and the sum is the same.
         // The first two can be the same though the store is not empty. A program gets pages from it and gives them back before it
         // was counted. Or V8 opens as much for a collection of garbage as it leaves after it, and the program is charged for the
         // same as before. Or one gives back as much as another is found to have more, before the run has looked. While a program
         // goes on, the run is sent away for that after `FREED_WITHIN`. Once all have gone nobody else sees to those pages, so it
         // tries once more. `kept_pages` cannot do it: it needs room, and so much is awaited already.
+        // Known gap, for which there is no test: if so many pages are kept then that the range has no room even for the isolate
+        // that empties the store, nothing is done, and the run waits until V8 has closed enough of them.
         let mut tried = None;
         // Whether it has emptied the store when only the piece was missing, and if that was the last time. It does so at once, and
         // once more when those that it waits for have gone. Not for others: beside many short runs that would have no end.
@@ -558,7 +552,7 @@ impl Claim {
             }
             if may_begin {
                 let given_up = GIVEN_UP.load(Ordering::Relaxed);
-                let all_have_gone = heap.all_have_gone();
+                let all_gone = heap.all_gone;
                 if !is_short && spare_goes.is_some_and(|before| before != given_up) {
                     drop(heap);
                     spare_goes = look_at_spare();
@@ -567,7 +561,7 @@ impl Claim {
                 }
                 let left = || (nobodys(), BEYOND.load(Ordering::Acquire));
                 let to_empty = if is_short {
-                    tried != Some((left(), given_up, all_have_gone))
+                    tried != Some((left(), given_up, all_gone))
                 } else {
                     emptied.is_none_or(|is_last| !is_last && !one_goes && spare_goes.is_none())
                 };
@@ -586,7 +580,7 @@ impl Claim {
                     let left = left();
                     // Read last: `charge` adds to it before `nobodys` can show what it gave back.
                     let is_all = GIVEN_BACK.load(Ordering::Relaxed) == given_back;
-                    tried = is_all.then_some((left, given_up, all_have_gone));
+                    tried = is_all.then_some((left, given_up, all_gone));
                     // Anything may have changed meanwhile.
                     heap = lock();
                     continue;
@@ -1284,7 +1278,7 @@ impl Drop for Share {
         self.charge(0);
         let mut heap = lock();
         let gone = heap.tenants[self.slot].take();
-        heap.gone += 1;
+        heap.all_gone += u64::from(heap.tenants.iter().all(Option::is_none));
         for asked in &mut heap.asked {
             *asked &= !(1 << self.slot);
         }
@@ -3745,20 +3739,39 @@ pub(crate) mod tests {
         });
     }
 
-    /// One can come and go before the run has looked, and leave pages all the same.
+    /// Each time there would be an isolate for nothing beside a program that goes on.
     #[test]
-    fn a_run_that_has_come_and_gone_is_seen() {
-        if !is_alone("heap::tests::a_run_that_has_come_and_gone_is_seen") {
+    fn a_run_that_waits_does_not_try_again_whenever_others_come_and_go() {
+        if !is_alone("heap::tests::a_run_that_waits_does_not_try_again_whenever_others_come_and_go")
+        {
             return;
         }
-        let before = lock().all_have_gone();
-        let (claim, program) = running(64 * MIB);
-        assert_eq!(lock().all_have_gone(), None);
-        claim.release();
-        assert_eq!(lock().all_have_gone(), None, "its isolate is there");
-        drop(program);
-        let after = lock().all_have_gone();
-        assert!(before.is_some() && after.is_some() && before != after);
+        empty_the_store();
+        let waits = accepted(2048 * MIB);
+        let others = [(); 2].map(|()| accepted(64 * MIB));
+        // One piece too many for the one that waits.
+        let open = ROOM - 2048 * MIB + PIECE;
+        STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+        thread::scope(|threads| {
+            let run = threads.spawn(move || {
+                let taken = waits.take(&Arc::default(), || false, || ());
+                taken.map(drop)
+            });
+            while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            // Now it sleeps: it had the lock until then.
+            drop(lock());
+            let before = counts::counts().isolates;
+            let begin = |claim: &Claim| claim.take(&Arc::default(), || false, || ()).unwrap();
+            let stays = begin(&others[0]);
+            drop(begin(&others[1]));
+            assert_eq!(nobodys(), open);
+            // It was woken each time, and has waited beside the one that stays for as long as it may.
+            assert_eq!(run.join().unwrap(), Err(Refused::NoRoom));
+            assert_eq!(counts::counts().isolates, before);
+            drop(stays);
+        });
     }
 
     /// It could wait for ever for those that end after it has come, one after another.
