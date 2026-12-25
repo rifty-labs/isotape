@@ -299,7 +299,8 @@ const attacks: Record<string, () => void> = {
   /** The same with its first run. */
   "worn out by another": () => {
     send(Kind.hello, 0, writeHello);
-    onStart((_, tenant) => wearOut(tenant ^ 1));
+    // Not a negative number: that would break the protocol in another way.
+    onStart((_, tenant) => wearOut((tenant ^ 1) >>> 0));
   },
   /** Its second run ends. With the third it is worn out by the tenant of the second, as an honest worker may be. */
   "worn out by one that is gone": () => {
