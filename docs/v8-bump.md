@@ -203,6 +203,7 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.
+- [ ] **How long a full collection takes.** `SLOW` and `LARGEST` in `garbage.rs` go by it. The maintainers have a check.
 - [ ] **System calls on rare ways.** A forbidden one ends the worker with a line that names it. Look for that line in the
       output of all test runs, also green ones.
 - [ ] **Reasons that may be gone.** Several flags work around something in V8; each names its issue.
