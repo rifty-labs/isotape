@@ -609,23 +609,32 @@ scenes! {
     /// the last below the mark, so they need more than there is before anybody can be told to stop. Without the wait of
     /// `code.rs` a thread is lost in one round of three.
     fn large_expressions_at_the_same_moment_cost_no_thread() {
-        let before = if cfg!(target_arch = "aarch64") { 2 } else { 4 };
-        let body = format!("const large = i => {{
-                const it = new RegExp('\\\\p{{L}}'.repeat(3550) + i, 'u');
-                const text = '\\u{{44f}}'.repeat(3600) + i;
-                for (let k = 0; k < 3; k++) it.test(text);
-                all.push(it);
-            }};
-            for (let i = 0; i < {before}; i++) large(i);
-            await host.go();
-            large({before});
-            return 'whole'");
+        let with_large = |count: usize| {
+            with_code(1, &format!("const large = i => {{
+                    const it = new RegExp('\\\\p{{L}}'.repeat(3550) + i, 'u');
+                    const text = '\\u{{44f}}'.repeat(3600) + i;
+                    for (let k = 0; k < 3; k++) it.test(text);
+                    all.push(it);
+                }};
+                for (let i = 0; i < {count}; i++) large(i);
+                await host.go();
+                large({count});
+                return 'whole'"))
+        };
+        let alone = with_large(1);
+        alone.waits().unwrap();
+        // How much one is differs between processors.
+        let one = isotape_core::javascript_code();
+        alone.stop();
+        let mark = isotape_core::javascript_code_reserved() / 8 * 7;
+        let fit = mark / one;
         for _ in 0..4 {
-            let programs: Vec<_> = (0..5).map(|_| with_code(1, &body)).collect();
-            let calls: Vec<_> = programs.iter().map(Actor::waits).collect();
-            assert!(isotape_core::javascript_code() > 5 * before * 20 * MIB);
+            let programs: Vec<_> = (0..5).map(|at| with_large((fit + at) / 5)).collect();
+            let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
+            let open = isotape_core::javascript_code();
+            assert!(open <= mark && open > mark - 2 * one, "{open} of {mark}, {one} each");
             for (program, call) in programs.iter().zip(calls) {
-                program.go(call.unwrap());
+                program.go(call);
             }
             end_filling(programs);
         }
@@ -672,6 +681,32 @@ scenes! {
         honest.go(call);
         honest.waits().unwrap();
         honest.stop();
+    }
+
+    /// V8 does not say what it collects garbage for a last time, so one that has filled its own heap waits too, though it needs no
+    /// room there. For longer than half a second, it would count as one that does not stop.
+    fn whoever_fills_its_heap_while_others_fill_the_range_for_code_keeps_its_thread() {
+        let mark = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB / 8 * 7;
+        // Each can be asked to collect, and does not hear it. The last one passes the mark.
+        let deaf = format!("{}; await host.go(); {ENDLESS}", hold(mark / 4 / STEP + 4));
+        let deaf: Vec<_> = (0..3).map(|_| with_code_and_heap(1, 256, &deaf)).collect();
+        for call in deaf.iter().map(|it| it.waits().unwrap()).collect::<Vec<_>>().iter().zip(&deaf) {
+            call.1.go(*call.0);
+        }
+        let rest = (mark + 6 * MIB - isotape_core::javascript_code()) / STEP;
+        let last = with_code_and_heap(1, 256, &format!("{}; await host.go()", hold(rest)));
+        last.waits().unwrap();
+        assert!(isotape_core::javascript_code() > mark);
+        let fills = program(16 * MIB, "const all = []; for (;;) all.push(new Array(1000).fill(1.5))");
+        let neighbour = Actor::of(fills.tenant(2).among_strangers());
+        assert_eq!(neighbour.end_for_good(), ended("memory"));
+        assert!(isotape_core::javascript_code() > mark);
+        for it in &deaf {
+            it.run.cancel();
+        }
+        for it in deaf {
+            assert_eq!(it.end_for_good().lost, Some(Lost::DidNotStop));
+        }
     }
 
     /// V8 cannot stop this one. Its code stays until the process ends, so others have to go instead.

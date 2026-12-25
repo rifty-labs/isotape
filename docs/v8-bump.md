@@ -179,7 +179,7 @@ Nothing to do if they are green. If one is red, begin here.
 | V8 keeps the first 16 MiB of the range that all heaps share for objects that never change (`V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB`), and gives what it does not need of them to nobody | `READ_ONLY` in `heap.rs` | none: look at V8's own number |
 | Machine code of JavaScript is in the areas `code_space` and `code_large_object_space`, and V8 opens its range in steps of 256 KiB (`kRegularPageSize`). If not, programs count with too little or too much of it | `Share::spaces` in `heap.rs`, `PIECE` there | `programs_that_fill_the_range_for_code_cost_no_thread` and `whoever_has_dropped_its_code_is_asked_to_collect_it_and_goes_on` in `isotape-core/tests/heap_range.rs` |
 | That range has 512 MiB, and 256 on arm64 (`kMaximalCodeRangeSize` in `src/common/globals.h`). If not, the process ends when it makes its first isolate, and says so | `RANGE_BYTES` in `code.rs` | any test that runs a program |
-| If V8 finds no room for a piece of machine code it collects garbage a last time, says so with the flag `kGCCallbackFlagLastResort`, holds none of its locks then, and tries once more (`AllocateRawSlowPath` in `src/heap/heap-allocator.cc`). If not, a program whose code finds no room is lost though others are about to leave | `collected` in `isolate.rs`, `wait_for_room` in `code.rs` | `whoever_finds_no_room_for_machine_code_waits_for_one_that_leaves` in `run.rs` |
+| If V8 finds no room for a piece of machine code it calls `near_heap_limit`, collects garbage two to seven times, each time with the flag `kGCCallbackFlagLastResort` and without a lock of its ranges, and tries once more (`CollectAllAvailableGarbage` in `src/heap/heap.cc`). If not, a program whose code finds no room is lost though others are about to leave | `near_heap_limit` and `collected` in `isolate.rs`, `wait_for_room` in `code.rs` | `whoever_finds_no_room_for_machine_code_waits_for_one_that_leaves` in `run.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
@@ -259,7 +259,7 @@ Nothing to do if they are green. If one is red, begin here.
       - A step that V8 has opened never begins with two words that are zero: `MemoryChunk` in `src/heap/memory-chunk.h` has its
         flags there, and the address of what V8 knows about it. If both could be zero, a step in use would count as closed.
       - Of those two words the first has a flag for a piece with one long function, `LARGE_PAGE`, from the beginning on (`LargePage` in
-        `large-page.cc`). `LARGE_PAGE` in `code.rs` has to be the same bit. `machine_code_beyond_the_part_is_counted_to_the_step` in
+        `large-page.cc`). `LARGE_PAGE` in `code.rs` has to be the same bit. `machine_code_is_counted_to_the_step` in
         `run.rs` goes red if it is not.
       - V8 closes a page of machine code at once and keeps none for later: `PagedSpaceBase::TearDown` in `paged-spaces.cc`,
         `ReleasePage` and `SweepLargeSpace` in `mark-compact.cc`. One that it kept would count for nobody.

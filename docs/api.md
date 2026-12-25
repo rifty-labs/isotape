@@ -1441,7 +1441,8 @@ next `input`.
   more while there is room. When the room gets short, those with more than their part make way, one after the other: first
   the tenant whose programs have the most beyond their parts together, and of those the program with the most. So a program within
   its part is never ended for the others, with the gaps below. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
-  programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost, and
+  programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost. One
+  that does not hear that for a second, since it is in one long call of V8, is passed over, and ended if the others have none. And
   a tenant can bring that about again and again: each time the room gets short after 80 MiB of it were free, or 40 on arm64. Two kinds of programs end without that: one with more than 128 MiB on its heap, or
   that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
   meanwhile. There the others with more than their part are asked first. And any program, if the room fills faster than it can collect. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
@@ -1449,7 +1450,7 @@ next `input`.
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
   The same can happen if several programs compile regular expressions with many MiB of machine code at the same moment, since V8 does not
-  hear while it compiles one. A program that finds no room then waits up to half a second for those that were told to stop, also for another tenant's.
+  hear while it compiles one. A program that finds no room then waits up to half a second for those that were told to stop, or for one that takes its room first, also for another tenant's. So does one that has come to its own `heapMiB` while the room is short.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with
   up to twice what it has left, and be ended for that.
 - **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans

@@ -309,6 +309,7 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // of the range calls `out_of_memory`.
         return current;
     }
+    watched.share.may_need_room_for_code();
     if watched.share.is_full(current) {
         watched.stop();
     }

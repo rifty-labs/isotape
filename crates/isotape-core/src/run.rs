@@ -995,7 +995,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::allocator::Budget;
     #[cfg(feature = "ptrcomp")]
-    use crate::code::tests::ONCE_IT_WAITS;
+    use crate::code::tests::{ONCE_IT_WAITS, WAITS};
     use crate::codec::Maker;
     #[cfg(feature = "ptrcomp")]
     use crate::control::tests::BEFORE_IT_FORGETS;
@@ -2296,6 +2296,26 @@ pub(crate) mod tests {
         body(scope);
     }
 
+    /// V8 collects garbage a last time for a buffer too. That needs no room here, and who has filled the range is no reason to wait.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_waits_for_room_for_machine_code_that_needs_a_buffer() {
+        if !is_alone("run::tests::nobody_waits_for_room_for_machine_code_that_needs_a_buffer") {
+            return;
+        }
+        let (other, _hears) = running(1);
+        collects_in(|scope, _| {
+            other.control.memory.javascript.fill_for_tests();
+            assert!(code::open() > code::reserved_bytes() / 8 * 7);
+            evaluate(
+                scope,
+                "let is_refused = false; try { new ArrayBuffer(2 ** 32) } catch { is_refused = true }
+                if (!is_refused) throw 0",
+            );
+            assert_eq!(WAITS.get(), 0);
+        });
+    }
+
     /// V8 tries once more after its last collection, and then the thread is lost. The other one leaves only when it hears that
     /// this one waits.
     #[test]
@@ -2354,6 +2374,8 @@ pub(crate) mod tests {
                     leave.wait();
                 })));
                 evaluate(scope, "make(3550); make(3550)");
+                // V8 has collected at least twice for that.
+                assert_eq!(WAITS.get(), 1);
             });
         });
         // It would say that its thread is lost.
@@ -2366,8 +2388,8 @@ pub(crate) mod tests {
     /// Else a program that keeps exactly to its part counts as one with more, and is ended for its neighbours.
     #[test]
     #[cfg(feature = "ptrcomp")]
-    fn machine_code_beyond_the_part_is_counted_to_the_step() {
-        if !is_alone("run::tests::machine_code_beyond_the_part_is_counted_to_the_step") {
+    fn machine_code_is_counted_to_the_step() {
+        if !is_alone("run::tests::machine_code_is_counted_to_the_step") {
             return;
         }
         collects_in(|scope, running| {
@@ -2386,20 +2408,24 @@ pub(crate) mod tests {
                     return it;
                 };
                 for (let i = 0; i < 50; i++) make(i);
-                const all = Array.from({ length: 100 }, (_, i) => make(i)); 0",
+                const all = Array.from({ length: 60 }, (_, i) => make(i)); 0",
             );
             ask_for_code(running);
             isolate::collect_if_asked(scope);
-            let small = (0..scope.number_of_heap_spaces())
-                .filter_map(|at| scope.get_heap_space_statistics(at))
-                .find(|space| space.space_name().to_bytes() == b"code_space")
-                .unwrap()
-                .space_size();
-            assert!(small > 0);
-            assert_eq!(
-                code::open() / heap::PIECE,
-                100 + small.div_ceil(heap::PIECE)
-            );
+            // And with each that comes after it was counted, below the part and beyond.
+            for large in 60..100 {
+                let small = (0..scope.number_of_heap_spaces())
+                    .filter_map(|at| scope.get_heap_space_statistics(at))
+                    .find(|space| space.space_name().to_bytes() == b"code_space")
+                    .unwrap()
+                    .space_size();
+                assert!(small > 0);
+                assert_eq!(
+                    code::open() / heap::PIECE,
+                    large + small.div_ceil(heap::PIECE)
+                );
+                evaluate(scope, "all.push(make(all.length))");
+            }
         });
     }
 
@@ -2463,6 +2489,20 @@ pub(crate) mod tests {
             assert_eq!(running.control.asked_at(), None);
         });
         assert_eq!(collects, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_to_stop_collects_nothing_for_others() {
+        if !is_alone("run::tests::whoever_has_to_stop_collects_nothing_for_others") {
+            return;
+        }
+        let collects = collects_in(|scope, running| {
+            ask_for_code(running);
+            running.control.stop(Stop::Cancelled);
+            isolate::collect_if_asked(scope);
+        });
+        assert_eq!(collects, 0);
     }
 
     #[test]
