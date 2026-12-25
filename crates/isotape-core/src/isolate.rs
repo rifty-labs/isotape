@@ -44,6 +44,15 @@ impl Watched {
         self.running.control.stop(Stop::Limit(Limit::Memory));
     }
 
+    /// V8 is about to collect garbage, of the whole heap if `is_full`.
+    fn collecting(&self, is_full: bool) {
+        self.array_buffers.collecting();
+        self.share.collecting();
+        if is_full {
+            self.running.control.collection_begins();
+        }
+    }
+
     /// V8 gets its limit back if it is done with what it had another for.
     fn lower_limit(&self, isolate: &mut v8::Isolate) {
         if let Some(limit) = self.share.lowered() {
@@ -307,13 +316,11 @@ unsafe extern "C" fn collecting(
 ) {
     // SAFETY: as in `near_heap_limit`.
     let watched = unsafe { &*data.cast::<Watched>() };
-    watched.array_buffers.collecting();
     // The other kinds are only parts of one: between them the program goes on.
     if COLLECTIONS.contains(&kind) {
-        watched.share.collecting();
-    }
-    if kind == FULL_COLLECTION {
-        watched.running.control.collection_begins();
+        watched.collecting(kind == FULL_COLLECTION);
+    } else {
+        watched.array_buffers.collecting();
     }
 }
 
@@ -329,14 +336,21 @@ unsafe extern "C" fn collected(
     // SAFETY: V8 passes the isolate that calls, and lets it be asked for its figures here.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     let is_full = kind == FULL_COLLECTION;
-    match watched.share.collected(&mut isolate, is_full) {
+    let mut after = watched.share.collected(&mut isolate, is_full);
+    if after == After::CollectAllNow {
+        // V8 lets a callback collect garbage, and calls none of ours for that.
+        watched.collecting(true);
+        isolate.low_memory_notification();
+        after = watched.share.collected_now(&mut isolate);
+        watched.running.control.collection_ends();
+    }
+    match after {
         After::Enough => {}
         After::Stop => watched.stop(),
         // V8 gives up here too when it finds no room while it collects.
         After::Lose => lose_this_thread(Lost::OutOfMemory),
-        After::CollectAll => {
-            // No collection can begin inside another one. A call of V8's own code goes on meanwhile, and V8 collects
-            // the garbage itself when it is refused more.
+        After::CollectAll | After::CollectAllNow => {
+            // Between two steps of the program it costs least: less is alive then than inside a call.
             let handle = isolate.thread_safe_handle();
             handle.request_interrupt(collect_all, ptr::null_mut());
         }

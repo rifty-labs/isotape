@@ -271,6 +271,52 @@ fn beside_large_programs_that_do_not_stop(with: fn(Program) -> Program) {
     }
 }
 
+/// V8 comes to its limit of `mib` for a table that is still granted, so the program goes on, and V8 takes no limit then
+/// below what is on the heap and a quarter more. After `then` one call of V8's own code makes `texts` texts of 4 KB and
+/// goes on to there, and no interrupt comes in it.
+fn long_call(mib: usize, texts: usize, then: &str) -> String {
+    // Each has 35 KiB.
+    let kept = (mib - 73) * 10_000 / 349;
+    format!(
+        "const table = {{}};
+        let i = 0;
+        for (; i < 1_300_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+        const text = 'a'.repeat(4000); text.indexOf('b');
+        const all = new Array({texts}).fill(text);
+        const kept = [];
+        for (let k = 0; k < {kept}; k++) {{
+            const some = new Array(1000);
+            for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+            kept.push(some);
+        }}
+        for (; i < 1_600_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+        {then};
+        await host.go();
+        return [all.map(Function.prototype.call, String.prototype.toUpperCase), kept, table].length"
+    )
+}
+
+/// 54 of the 56 MiB that a program with a `heapMiB` of 8 can have, and next to nothing on the heap: the end of an array
+/// that was cut short stays open.
+const FILLS_ITS_SHARE: &str = "await host.go(); const all = [];
+    for (let i = 0; i < 215; i++) {
+        all.push(new Array(16_800).fill(1.5));
+        all[i].length = 1;
+    }
+    await host.go(); return all.length";
+
+/// The threads of these programs are lost, and keep what they have.
+fn lose_in_a_long_call<const N: usize>(mib: [usize; N]) {
+    let programs = mib.map(|mib| Actor::start(mib * MIB, &long_call(mib, 1_000_000, "")));
+    let calls = programs.each_ref().map(|it| it.waits().unwrap());
+    for (program, call) in programs.iter().zip(calls) {
+        program.go(call);
+    }
+    for program in programs {
+        assert_eq!(program.end_for_good().outcome, "memory");
+    }
+}
+
 /// Three of these have most of the range.
 const THIRD: usize = 1090 * MIB;
 
@@ -669,37 +715,101 @@ scenes! {
         beside_large_programs_that_do_not_stop(Program::among_strangers);
     }
 
-    /// V8 comes to its limit for a table that is still granted, so the programs go on, and V8 takes no limit then below
-    /// what is on the heap and a quarter more. One call of V8's own code goes on to there, and no interrupt comes in it.
     /// The neighbour needs nearly all of its share.
     fn large_programs_in_a_long_call_that_nobody_has_stopped_leave_a_neighbour_its_room() {
         let neighbour = Actor::start(122 * MIB, "await host.go(); const all = [];
             for (let i = 0; i < 620; i++) all.push(new Array(16_800).fill(1.5));
             return all.length");
         let call = neighbour.waits().unwrap();
-        let programs = [(); 3].map(|()| Actor::start(1090 * MIB, "const table = {};
-            let i = 0;
-            for (; i < 1_300_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
-            const text = 'a'.repeat(4000); text.indexOf('b');
-            const all = new Array(1_000_000).fill(text);
-            const kept = [];
-            for (let k = 0; k < 29_140; k++) {
-                const some = new Array(1000);
-                for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
-                kept.push(some);
-            }
-            for (; i < 1_600_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
-            await host.go();
-            return all.map(Function.prototype.call, String.prototype.toUpperCase).length + kept.length + table[0]"));
-        let calls = programs.each_ref().map(|it| it.waits().unwrap());
-        for (program, call) in programs.iter().zip(calls) {
-            program.go(call);
-        }
-        for program in programs {
-            assert_eq!(program.end_for_good().outcome, "memory");
-        }
+        lose_in_a_long_call([1090; 3]);
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("620"));
+    }
+
+    /// Each has far less open than its share, and waits. That must not hide what the large ones take.
+    fn small_programs_that_wait_do_not_hide_what_large_ones_take() {
+        let small: Vec<_> = (0..26).map(|_| Actor::start(8 * MIB, FILLS_ITS_SHARE)).collect();
+        let calls: Vec<_> = small.iter().map(|it| it.waits().unwrap()).collect();
+        let neighbour = Actor::start(176 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 18; i++) all.push(new Array(1 << 20).fill(1.5));
+            return all.length");
+        let call = neighbour.waits().unwrap();
+        lose_in_a_long_call([904; 2]);
+        for (program, call) in small.iter().zip(calls) {
+            program.go(call);
+        }
+        for program in &small {
+            program.waits().unwrap();
+        }
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("18"));
+    }
+
+    /// The same, and then four programs do not stop when told. V8 ends the process if the range is full.
+    fn small_programs_that_wait_do_not_hide_what_ends_the_process() {
+        let small: Vec<_> = (0..18).map(|_| Actor::start(8 * MIB, FILLS_ITS_SHARE)).collect();
+        let calls: Vec<_> = small.iter().map(|it| it.waits().unwrap()).collect();
+        let parses = "await host.go(); const all = [];
+            const text = '[' + '[],'.repeat(10_000_000) + '[]]'; text.indexOf('z');
+            for (let i = 0; i < 460; i++) {
+                all.push(new Array(16_800).fill(1.5));
+                all[i].length = 1;
+            }
+            await host.go(); return JSON.parse(text).length + all.length";
+        let hostile = [(); 4].map(|()| Actor::start(128 * MIB, parses));
+        let hostile = hostile.map(|it| (it.waits().unwrap(), it));
+        lose_in_a_long_call([888; 2]);
+        let calls: Vec<_> = small
+            .iter()
+            .zip(calls)
+            .map(|(program, call)| {
+                program.go(call);
+                program.waits().unwrap()
+            })
+            .collect();
+        let hostile = hostile.map(|(call, it)| {
+            it.go(call);
+            (it.waits(), it)
+        });
+        for (call, it) in &hostile {
+            if let Ok(call) = call {
+                it.go(*call);
+            }
+        }
+        for (call, it) in hostile {
+            if call.is_ok() {
+                assert_eq!(it.end_for_good().outcome, "memory");
+            }
+        }
+        for (program, call) in small.iter().zip(calls) {
+            program.go(call);
+            assert_eq!(program.end(), ended("215"));
+        }
+    }
+
+    /// One text takes 430 MiB, and as much again in capitals. V8 makes both while the program is being stopped, but not
+    /// one after the other for as long as there is room.
+    fn a_stopped_program_gets_large_objects_up_to_1_gib() {
+        let capitals = |texts: usize| {
+            let code = format!(
+                "const all = Array.from({{ length: {texts} }}, (_, i) => String.fromCharCode(97 + i).repeat(450_000_000));
+                return all.map(Function.prototype.call, String.prototype.toUpperCase).length"
+            );
+            Actor::start(8 * MIB, &code).end_for_good()
+        };
+        assert_eq!(capitals(1), End { outcome: "memory".to_owned(), lost: None });
+        let lost = Some(Lost::OutOfMemory);
+        assert_eq!(capitals(2), End { outcome: "memory".to_owned(), lost });
+    }
+
+    /// The others have what is free for all, and their threads are lost. Half of what this one has is garbage, and it is
+    /// inside one long call when V8 has to collect that.
+    fn a_program_whose_garbage_makes_room_is_not_stopped_in_a_long_call() {
+        let honest = Actor::start(1090 * MIB, &long_call(1090, 76_300, "kept.length /= 2"));
+        let call = honest.waits().unwrap();
+        lose_in_a_long_call([1160; 2]);
+        honest.go(call);
+        assert_eq!(honest.end(), ended("3"));
     }
 
     /// Alone there is room enough for that.
@@ -1291,23 +1401,30 @@ scenes! {
         });
     }
 
-    /// Each of those that wait is charged for more than it has opened, so the sum of what is nobody's is too small.
+    /// Each of those that wait is charged for more than it may have opened, so the sum of what is nobody's is too small.
     fn programs_that_wait_do_not_hide_the_pages_of_another() {
         isotape_core::look_after_kept_pages_every(Duration::MAX);
         // One after another: one that begins while the next is waiting for its share is counted, and then charged for what
-        // it has. So many that they are charged for more than all has open here, whatever `large` leaves.
+        // it has. Objects of 250 KiB have a step each, and we may take the pages beside them for more of these. So many that
+        // they are charged for more than all has open here, whatever `large` leaves.
+        let waits = "const large = Array.from({ length: 100 }, () => new Array(32_000).fill(1.5));
+            const small = Array.from({ length: 2500 }, () => new Array(1000).fill(1.5));
+            for (let i = 0; i < 1e6; i++) small[0] = { i };
+            await host.go(); return large.length + small.length";
         let _waiting: Vec<_> = (0..12)
             .map(|_| {
-                let program = Actor::of(program(16 * MIB, "await host.go()").tenant(2));
+                let program = Actor::of(program(64 * MIB, waits).tenant(2));
                 program.waits().unwrap();
                 program
             })
             .collect();
+        let before = isotape_core::heap_range().1;
         let large = Actor::start(128 * MIB, "const all = []; for (let i = 0; i < 6000; i++) all.push(new Array(1000).fill(1.5)); return all.length");
         assert_eq!(large.end(), ended("6000"));
         large.gone();
         assert_eq!(isotape_core::heap_sums().1, 0, "bytes that are seen to be nobody's");
-        assert!(isotape_core::heap_range().1 > 48 * MIB, "{} MiB open", isotape_core::heap_range().1 / MIB);
+        let left = isotape_core::heap_range().1 - before;
+        assert!(left > 48 * MIB, "{} MiB open", left / MIB);
         assert!(isotape_core::is_looking_after_kept_pages());
     }
 

@@ -20,9 +20,10 @@
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | An isolate is made that no run waits for | [`Room::ahead`]: nobody's, and only if there is room beside all shares. |
 //! | V8 gives a program a page it kept, of this program or of another | V8 asks nobody. The page was nobody's, and stays that until the next count. It does so only with pages for small objects: `--no-large-page-pool` in [`V8_FLAGS`](crate::V8_FLAGS). |
-//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by large objects if no share needs the room, to get to where it stops. One that has more than its share and leaves the others too little is stopped, also in the middle of a long call, and if it goes on its thread is lost: [`Share::takes_from_others`]. |
+//! | V8 comes to its own limit | It has none for the one request it is at, and that is counted here: see [`Share::lift`]. A program that is stopped may pass its limit by [`AFTER_STOP`] in pages, and by [`LARGE_AFTER_STOP`] in large objects if no share needs the room, to get to where it stops. One that has more than its share and leaves the others too little is stopped, also in the middle of a long call if all its garbage is collected, and if it goes on its thread is lost: [`Share::takes_from_others`]. |
 //! | V8 collects garbage and keeps the pages | [`Share::count`]: they are nobody's from then on. If that is too much, V8 has to let go of them at once. |
 //! | An isolate ends | Its share is free, and the pages V8 keeps are nobody's. |
+//! | A program begins | [`Share::run`] counts what its isolate really has. Until then its share is charged for the most that can be. |
 //! | V8 closes a piece, on any thread | [`close`]. Its share is charged for it until the next count. |
 //! | V8 closes the end of a large object that was cut short | Its last step stays open, and [`close`] remembers whose that is. |
 //!
@@ -98,6 +99,9 @@ const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
 
 /// What a program that is stopped may still open in pages when it is past its limit and [`HEAP_CUSHION`].
 const AFTER_STOP: usize = HEAP_CUSHION / 2;
+
+/// The same in large objects, with the one that it was stopped for: as large as the largest V8 makes.
+const LARGE_AFTER_STOP: usize = 1 << 30;
 
 struct Heap {
     /// Of the runs whose end was not said yet.
@@ -387,6 +391,7 @@ impl Claim {
             since: Cell::new(0),
             marked: Cell::default(),
             charged: Cell::new(0),
+            unsure: Cell::new(0),
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
             is_asked: Cell::new(false),
@@ -451,6 +456,8 @@ pub(crate) struct Share {
     marked: Cell<Range<usize>>,
     /// Its part of [`CHARGED`]. Never more than `addresses` and `more` together.
     charged: Cell<usize>,
+    /// Its part of [`UNSURE`].
+    unsure: Cell<usize>,
     /// Everything the program starts from is there.
     has_begun: Cell<bool>,
     /// V8 is collecting garbage.
@@ -460,7 +467,8 @@ pub(crate) struct Share {
     /// See [`is_full`](Self::is_full).
     is_past_limit: Cell<bool>,
     pages_after_stop: Cell<usize>,
-    /// The addresses it had when it was stopped, or when V8 first collected garbage after that.
+    /// The addresses it had when V8 first collected garbage after the stop, or later in
+    /// [`collected_now`](Self::collected_now).
     had_after_stop: Cell<Option<usize>>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
     lifted: Cell<usize>,
@@ -480,6 +488,9 @@ pub(crate) enum After {
     Enough,
     /// The addresses run out. Some of what the program has may be garbage that a small collection does not see.
     CollectAll,
+    /// The same, and the program does not come to it: it is inside one long call. V8 has to do it before the call goes
+    /// on, see [`Share::collected_now`].
+    CollectAllNow,
     /// The program has more than there is for it.
     Stop,
     /// It was told to stop and did not, and goes on taking what others may need. Its thread must not go on.
@@ -498,6 +509,12 @@ impl Share {
         } else {
             CHARGED.fetch_sub(before - charged, Ordering::Release);
         }
+    }
+
+    fn set_unsure(&self, unsure: usize) {
+        let before = self.unsure.replace(unsure);
+        // Wraps if it is less, and so does the sum.
+        UNSURE.fetch_add(unsure.wrapping_sub(before), Ordering::Relaxed);
     }
 
     /// From now on what is opened on this thread counts for this program, until the result is dropped.
@@ -520,11 +537,14 @@ impl Share {
     }
 
     /// Everything the program starts from is on the heap.
-    pub(crate) fn run(&self, isolate: &v8::Isolate) {
+    pub(crate) fn run(&self, isolate: &mut v8::Isolate) {
         self.has_begun.set(true);
         if !cfg!(feature = "ptrcomp") {
             return;
         }
+        // Until now it is charged for all that its isolate might open, and most open far less. A program that waits may
+        // have no other count for long, and the difference would hide what others have beyond their shares.
+        self.measure(isolate);
         let mut heap = lock();
         heap.programs[self.slot] = Some(isolate.thread_safe_handle());
         // Only if the state had more than it says.
@@ -576,14 +596,25 @@ impl Share {
             (false, true) => After::Stop,
             (false, false) if self.is_asked.replace(true) => {
                 // V8 was asked to collect all, and does not come to that: the program is inside one long call.
-                if !self.takes_from_others() {
-                    return After::Enough;
+                if self.takes_from_others() {
+                    After::CollectAllNow
+                } else {
+                    After::Enough
                 }
-                self.had_after_stop.set(Some(self.known_addresses.get()));
-                After::Stop
             }
             (false, false) => After::CollectAll,
         }
+    }
+
+    /// The garbage was collected as [`After::CollectAllNow`] says.
+    pub(crate) fn collected_now(&self, isolate: &mut v8::Isolate) -> After {
+        let after = self.collected(isolate, true);
+        if after == After::Stop {
+            // The call goes on, so the program gets nothing more while it may take from others. This also counts for
+            // one that was stopped before and had more then: it could take that much again.
+            self.had_after_stop.set(Some(self.known_addresses.get()));
+        }
+        after
     }
 
     /// See [`Refusal::is_last_try`].
@@ -692,7 +723,9 @@ impl Share {
                 if len <= PIECE {
                     self.pages_after_stop.set(self.pages_after_stop.get() + len);
                 }
-                if self.pages_after_stop.get() > AFTER_STOP {
+                let most = self.heap_bytes + HEAP_CUSHION + LARGE_AFTER_STOP;
+                if self.pages_after_stop.get() > AFTER_STOP || self.known_bytes.get() + more > most
+                {
                     return false;
                 }
             } else if self.refusal.is_last() {
@@ -762,8 +795,8 @@ impl Share {
         self.spaces(isolate).0
     }
 
-    /// The same, and the bytes of machine code.
-    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize) {
+    /// The same, the bytes of machine code, and the addresses it has at least.
+    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize, usize) {
         let (mut bytes, mut large, mut code) = (0, 0, 0);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
@@ -786,21 +819,23 @@ impl Share {
             }
             bytes += space.space_size();
         }
+        let of_large = addresses_of(large, &MARKED[self.slot]);
         let held = Held {
             bytes,
-            addresses: bytes - large + addresses_of(large, &MARKED[self.slot]),
+            addresses: bytes - large + of_large.end,
         };
-        (held, code)
+        (held, code, bytes - large + of_large.start)
     }
 
     /// Finds out what the program has. Some of that can have been nobody's.
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
-        let (held, code) = self.spaces(isolate);
+        let (held, code, at_least) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
         self.known_code.set(code);
         self.known_addresses.set(held.addresses);
         self.since.set(0);
         self.charge(held.addresses);
+        self.set_unsure(self.charged.get().saturating_sub(at_least));
         held
     }
 
@@ -810,7 +845,8 @@ impl Share {
     /// below what is on the heap and a quarter more, also for a program that is stopped. With a large heap that is more than
     /// [`SPARE`]. [`HEAP_CUSHION`] is for what the others that do the same open until their next count.
     fn takes_from_others(&self) -> bool {
-        let is_short = || lock().is_short(HEAP_CUSHION);
+        // What others are charged for and may not have must not hide what this one has.
+        let is_short = || lock().is_short(HEAP_CUSHION + UNSURE.load(Ordering::Relaxed));
         if self.known_addresses.get() <= self.addresses + self.more.get() || !is_short() {
             return false;
         }
@@ -888,6 +924,7 @@ impl Drop for Share {
             }
         }
         self.charge(0);
+        self.set_unsure(0);
         let mut heap = lock();
         heap.programs[self.slot] = None;
         heap.taken -= self.addresses + self.more.get();
@@ -920,15 +957,18 @@ impl Drop for Hold {
     }
 }
 
-/// The most addresses that large objects of `bytes` in all can take, for a program that has `marked`: see [`OWNERS`].
+/// The addresses that large objects of `bytes` in all can take, from the least to the most, for a program that has
+/// `marked`: see [`OWNERS`].
 ///
 /// Those in one step each look like any page when V8 opens them. There are no more of them than steps that look so,
-/// and each has at least [`LARGE_OBJECT`] of the bytes that are not in steps we know.
-fn addresses_of(bytes: usize, marked: &AtomicU64) -> usize {
+/// and each has at least [`LARGE_OBJECT`] of the bytes that are not in steps we know, and at most a whole step.
+fn addresses_of(bytes: usize, marked: &AtomicU64) -> Range<usize> {
     let marked = marked.load(Ordering::Relaxed);
     let count = |unit: u64| (marked / unit % (1 << 20)) as usize;
     let rest = bytes.saturating_sub(count(1) * PAGE);
-    (count(LARGE) + (rest / LARGE_OBJECT).min(count(SINGLE))) * PIECE
+    let most = (rest / LARGE_OBJECT).min(count(SINGLE));
+    let least = rest.div_ceil(PIECE).min(most);
+    (count(LARGE) + least) * PIECE..(count(LARGE) + most) * PIECE
 }
 
 thread_local! {
@@ -964,9 +1004,13 @@ static STEPS: AtomicU64 = AtomicU64::new(0);
 /// What the shares are charged of the steps that are open, in bytes. All together, and never more than the shares have.
 static CHARGED: AtomicUsize = AtomicUsize::new(0);
 
+/// How much of that the programs may not have. We cannot tell a page from a large object that has a step to itself, so a
+/// share is charged for the most that its large objects can take: see [`addresses_of`].
+static UNSURE: AtomicUsize = AtomicUsize::new(0);
+
 /// What is open, or promised to an isolate that is being made, and charged to no share. Mostly pages that V8 keeps when a program ends or has collected its
 /// garbage, for whoever needs one next. For how long: [`kept_pages`]. If a share is charged for more than is still open, this is
-/// too little by as much, and the share has that much less to come.
+/// too little by as much until the next count of that share.
 fn nobodys() -> usize {
     let charged = CHARGED.load(Ordering::Acquire);
     open_or_promised(STEPS.load(Ordering::Relaxed)).saturating_sub(charged)
@@ -1181,19 +1225,21 @@ impl Room {
     pub(crate) fn make(share: &Share) -> Self {
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         // Programs keep off the whole of `SPARE`, isolates off half of it.
-        let is_short = || {
-            cfg!(feature = "ptrcomp")
-                && open_or_promised(STEPS.load(Ordering::Relaxed)) > RANGE_BYTES - SPARE / 2
-        };
+        let is_short =
+            |steps| cfg!(feature = "ptrcomp") && open_or_promised(steps) > RANGE_BYTES - SPARE / 2;
         let steps = share.steps_at_first();
-        STEPS.fetch_add(steps << 32, Ordering::Relaxed);
-        share.has_isolate();
-        if is_short() {
+        let promise = steps << 32;
+        if is_short(STEPS.fetch_add(promise, Ordering::Relaxed) + promise) {
+            // Not while it waits for its turn: `empty_the_store` would take it for an isolate that is being made, and
+            // find no room for its own.
+            STEPS.fetch_sub(promise, Ordering::Relaxed);
             let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-            if is_short() {
+            if is_short(STEPS.load(Ordering::Relaxed) + promise) {
                 empty_the_store();
             }
+            STEPS.fetch_add(promise, Ordering::Relaxed);
         }
+        share.has_isolate();
         // Only now: what `empty_the_store` opens is not for this isolate.
         PROMISED.set(steps);
         Self(())
@@ -1327,6 +1373,22 @@ mod tests {
             empty_the_store();
             assert_eq!(counts::counts().isolates - before, isolates, "{left}");
         }
+    }
+
+    /// The room for that isolate is what it is emptied for.
+    #[test]
+    fn the_store_is_emptied_for_an_isolate_that_is_not_there_yet() {
+        if !is_alone("heap::tests::the_store_is_emptied_for_an_isolate_that_is_not_there_yet") {
+            return;
+        }
+        let program = program();
+        program.known_addresses.set(500 * MIB);
+        STEPS.store(((ROOM - 100 * MIB) / PIECE) as u64, Ordering::Relaxed);
+        let before = counts::counts().isolates;
+        let _room = Room::make(&program);
+        assert_eq!(counts::counts().isolates - before, 1);
+        let all = open_or_promised(STEPS.load(Ordering::Relaxed));
+        assert_eq!(all, ROOM + 400 * MIB + NEW_ISOLATE, "and it is promised");
     }
 
     #[test]
@@ -1475,7 +1537,7 @@ mod tests {
     #[test]
     fn a_large_object_counts_once() {
         let long = weight(mark(0, PIECE)) + weight(mark(0, 0));
-        let addresses = |bytes, marked| addresses_of(bytes, &AtomicU64::new(marked));
+        let addresses = |bytes, marked| addresses_of(bytes, &AtomicU64::new(marked)).end;
         assert_eq!(addresses(264 * 1024, long), 2 * PIECE);
         assert_eq!(addresses(2 * PIECE, long), 2 * PIECE);
         // Which of these are pages for small objects we do not know.
@@ -1497,7 +1559,7 @@ mod tests {
         }
         let program = program();
         let _inside = program.enter();
-        let addresses = |bytes| addresses_of(bytes, &MARKED[program.slot]);
+        let addresses = |bytes| addresses_of(bytes, &MARKED[program.slot]).end;
         // One looks like any page at first, one is long.
         assert_eq!(may_open(RANGE_BYTES, PIECE), Some(true));
         assert_eq!(may_open(RANGE_BYTES + PIECE, 3 * PIECE), Some(true));
@@ -1801,6 +1863,106 @@ mod tests {
         assert!(!program.goes_on_taking(), "it has no more than its share");
     }
 
+    /// 61 MiB more that stay alive.
+    fn fill(scope: &mut v8::PinScope<'_, '_>) {
+        run(
+            scope,
+            "globalThis.all ??= [];
+            for (let i = 0; i < 8000; i++) all.push(new Array(1000).fill(1.5));",
+        );
+    }
+
+    fn run(scope: &mut v8::PinScope<'_, '_>, source: &str) {
+        let source = v8::String::new(scope, source).unwrap();
+        let name = v8::String::empty(scope).into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, source, &origin).unwrap();
+        script.run(scope).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_program_in_a_long_call_does_not_get_back_what_it_had() {
+        if !is_alone("heap::tests::a_stopped_program_in_a_long_call_does_not_get_back_what_it_had")
+        {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        fill(scope);
+        let [program, stopped_later] = [(); 2].map(|()| share(8 * MIB, Held::default()));
+        program.has_begun.set(true);
+        stopped_later.has_begun.set(true);
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        program.account.stop();
+        // It had far more when it was stopped, and most of that was garbage.
+        program.had_after_stop.set(Some(1000 * MIB));
+        assert_eq!(program.collected(scope, false), After::CollectAll);
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        assert_eq!(program.collected_now(scope), After::Stop);
+        assert_eq!(
+            program.collected_now(scope),
+            After::Stop,
+            "it takes no more"
+        );
+        fill(scope);
+        assert_eq!(program.collected(scope, false), After::Lose);
+
+        let program = stopped_later;
+        assert_eq!(program.collected(scope, false), After::CollectAll);
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        program.account.stop();
+        assert_eq!(
+            program.collected_now(scope),
+            After::Stop,
+            "stopped meanwhile"
+        );
+        fill(scope);
+        assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
+    /// Objects of 250 KiB have a step each, and we may take the pages beside them for more of these.
+    #[test]
+    fn what_a_program_may_not_have_does_not_hide_what_another_takes() {
+        if !is_alone("heap::tests::what_a_program_may_not_have_does_not_hide_what_another_takes") {
+            return;
+        }
+        let (waits, takes) = (
+            share(128 * MIB, Held::default()),
+            share(8 * MIB, Held::default()),
+        );
+        let _inside = waits.enter();
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        waits.run(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        run(
+            scope,
+            "globalThis.large = Array.from({ length: 200 }, () => new Array(32_000).fill(1.5));
+            globalThis.small = Array.from({ length: 5000 }, () => new Array(1000).fill(1.5));",
+        );
+        waits.measure(scope);
+        let open = heap_range().1;
+        let charged = CHARGED.load(Ordering::Relaxed);
+        assert!(charged > open + 20 * MIB, "{charged} for {open}");
+        assert!(charged - UNSURE.load(Ordering::Relaxed) <= open);
+
+        takes.known_addresses.set(takes.addresses + PIECE);
+        takes.charge(takes.addresses + PIECE);
+        let nobodys = ROOM - lock().taken - HEAP_CUSHION + 10 * MIB;
+        STEPS.fetch_add(
+            ((takes.addresses + nobodys) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(!lock().is_short(HEAP_CUSHION), "it is hidden");
+        assert!(takes.takes_from_others());
+        waits.measure(scope);
+        drop(takes);
+    }
+
     #[test]
     fn nobody_is_lost_for_pages_that_v8_would_give_back() {
         if !is_alone("heap::tests::nobody_is_lost_for_pages_that_v8_would_give_back") {
@@ -1811,14 +1973,7 @@ mod tests {
             v8::scope!(let scope, &mut isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
-            let source = "const all = [];
-                for (let i = 0; i < 8000; i++) all.push(new Array(1000).fill(1.5));";
-            let source = v8::String::new(scope, source).unwrap();
-            let name = v8::String::empty(scope).into();
-            let origin =
-                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-            let script = counts::script(scope, source, &origin).unwrap();
-            script.run(scope).unwrap();
+            fill(scope);
         }
         assert!(nobodys() > 20 * MIB, "V8 keeps the pages");
         let program = share(64 * MIB, Held::default());
@@ -1846,7 +2001,7 @@ mod tests {
         let mut isolate = counts::isolate(v8::CreateParams::default());
         let share = share(64 * MIB, Held::default());
         let _inside = share.enter();
-        share.run(&isolate);
+        share.run(&mut isolate);
         v8::scope!(let scope, &mut isolate);
         let context = counts::context(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
