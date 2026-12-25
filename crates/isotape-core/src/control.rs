@@ -136,6 +136,13 @@ impl Still {
         let since = self.since.map(|since| now.saturating_duration_since(since));
         MOST_STILL.min(self.before + since.unwrap_or_default())
     }
+
+    fn end(&mut self, now: Instant) {
+        *self = Self {
+            before: self.until(now),
+            since: None,
+        };
+    }
 }
 
 /// `wall` and `cpu` are 0 if no guest code has run.
@@ -419,9 +426,13 @@ impl Control {
     /// stands meanwhile, and so does the time it has to stop: it cannot come back before, and all others would lose the process.
     /// For [`MOST_STILL`] in all, and not once it is [`overdue`](Self::overdue).
     pub(crate) fn stand_still<R>(&self, wait: impl FnOnce() -> R) -> R {
-        self.lock().still.since = Some(Instant::now());
+        // The clock is read under the lock. Else what was read before a stop could be written after it.
+        let mut state = self.lock();
+        state.still.since = Some(Instant::now());
+        drop(state);
         let result = wait();
-        self.goes_on(Instant::now());
+        let mut state = self.lock();
+        state.still.end(Instant::now());
         result
     }
 
@@ -435,14 +446,6 @@ impl Control {
     pub(crate) fn stands_still_from(&self, at: Instant) {
         let since = &mut self.lock().still.since;
         assert!(since.replace(at).is_some());
-    }
-
-    fn goes_on(&self, now: Instant) {
-        let still = &mut self.lock().still;
-        *still = Still {
-            before: still.until(now),
-            since: None,
-        };
     }
 
     /// A full collection begins, on the run's own thread.
@@ -585,11 +588,15 @@ impl Control {
     /// `hold` until the thread is.
     pub(crate) fn overdue(&self, hold: Hold) -> Option<Finish> {
         let mut state = self.lock();
+        self.overdue_in(&mut state, hold, Instant::now())
+    }
+
+    fn overdue_in(&self, state: &mut State, hold: Hold, now: Instant) -> Option<Finish> {
         let Phase::Stopped { why, mut told } = state.phase else {
             return None;
         };
         // From here on its time goes on also while it stands still: the service, and a run that waits for `hold`, count on it.
-        told.at += state.still.until(Instant::now()).saturating_sub(told.still);
+        told.at += state.still.until(now).saturating_sub(told.still);
         let times = self.times(&state);
         let finish = state.finish(Some(why), times);
         state.phase = Phase::Overdue(told, hold);
@@ -906,7 +913,7 @@ mod tests {
         let over = start + 100 * SECOND + before;
         begin(start);
         assert!(is_later(start + before, over));
-        control.goes_on(start + before);
+        control.lock().still.end(start + before);
         assert!(is_later(over - SECOND, over));
         assert!(is_later(over, over + STOP_GRACE));
         // The time to stop stands for what is left. It is not looked at in a loop, however near the end is.
@@ -915,7 +922,7 @@ mod tests {
         let now = nearly + SECOND / 2;
         assert!(is_later(now, now + OFTEN));
         let now = nearly + SECOND;
-        control.goes_on(now);
+        control.lock().still.end(now);
         assert!(is_later(now, now + Duration::from_nanos(1)));
         // The program can bring about more of them after the stop too. Then the others would never have their time to end.
         begin(now);
@@ -957,19 +964,60 @@ mod tests {
         let control = Control::new(100 * SECOND, Duration::MAX, Account::default());
         let isolate = crate::counts::isolate(Default::default());
         let start = control.attach(isolate.thread_safe_handle()).unwrap();
-        let over = start + 100 * SECOND;
+        // A second before the stop, and one after it that is not over when its end is said.
+        control.lock().still.since = Some(start);
+        control.lock().still.end(start + SECOND);
+        let over = start + 101 * SECOND;
         assert!(matches!(control.look(over), Look::Later(_)));
-        control.lock().still.since = Some(over);
-        control.goes_on(over + SECOND);
-        let told = over + SECOND;
-        assert!(matches!(control.look(told + STOP_GRACE), Look::Overdue(_)));
-        assert!(control.overdue(Hold::new()).is_some());
+        let since = over + STOP_GRACE - Duration::from_nanos(1);
+        control.lock().still.since = Some(since);
+        let now = since + SECOND;
+        let told = now - STOP_GRACE + Duration::from_nanos(1);
+        let said = control.overdue_in(&mut control.lock(), Hold::new(), now);
+        assert!(said.is_some());
 
-        control.lock().still.since = Some(told + STOP_GRACE);
         let last = told + LOST_AFTER;
         let nearly = last - Duration::from_nanos(1);
         assert!(matches!(control.look(nearly), Look::Later(at) if at == last));
         assert!(matches!(control.look(last), Look::Stuck));
+    }
+
+    /// A thread can come to the lock long after it has read the clock. This never fails without a reason, but may not notice one.
+    #[test]
+    fn a_wait_begins_and_ends_when_its_thread_has_the_lock() {
+        let control = endless();
+        let (says, said) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel();
+        let is_next_at_the_lock = || {
+            said.recv().unwrap();
+            for _ in 0..10_000 {
+                std::thread::yield_now();
+            }
+            Instant::now()
+        };
+        let (begun, since, ended) = std::thread::scope(|threads| {
+            let state = control.lock();
+            let control = &control;
+            threads.spawn(move || {
+                says.send(()).unwrap();
+                control.stand_still(|| {
+                    says.send(()).unwrap();
+                    may_go.recv().unwrap();
+                    says.send(()).unwrap();
+                });
+            });
+            let begun = is_next_at_the_lock();
+            drop(state);
+            said.recv().unwrap();
+            let state = control.lock();
+            let since = state.still.since.unwrap();
+            go.send(()).unwrap();
+            let ended = is_next_at_the_lock();
+            drop(state);
+            (begun, since, ended)
+        });
+        assert!(since >= begun);
+        assert!(control.lock().still.before >= MOST_STILL.min(ended - since));
     }
 
     /// [`Control::finish`] goes by these too. No clock has to be right for it.
@@ -1007,7 +1055,7 @@ mod tests {
             assert!(!control.is_stopped());
             control.lock().still.since = Some(now);
             now += SECOND / 2;
-            control.goes_on(now);
+            control.lock().still.end(now);
             control.look(now);
         }
         assert_eq!(now - start, 100 * SECOND + MOST_STILL);
