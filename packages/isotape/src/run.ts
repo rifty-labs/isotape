@@ -227,7 +227,8 @@ export class Run {
             "ISOTAPE_INPUT_TOO_LARGE",
             `The input does not fit into the program's memory: \`limits.heapMiB\` is ${limits.heapMiB}, ` +
               `\`limits.buffersMiB\` is ${limits.buffersMiB}. Raise the one it needs. ` +
-              "If that does not help, it reached a bound that is fixed: split large arrays and objects, and join small `Uint8Array`s.",
+              "If that does not help, it reached a bound that is fixed: split large arrays and objects, and join small `Uint8Array`s. " +
+              "If the same input has fitted before, the process had no large piece of its heaps left just then: call again.",
           ),
         );
       case "limits-too-small":

@@ -228,15 +228,16 @@ hostile ones. More: [What is in the sum for one process?](memory.md#what-is-in-t
 
 An example, a server with 8 GB, which can be as little as 7.4 GiB. 6 GiB are for the service and its workers, the rest
 is for the system. With `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 335 MiB +
-4 × 576 MiB + 1.1 GiB = 4.7 GiB, which leaves 1.3 GiB for the service and all that comes on top. In the default
-placement the tenants then take turns with the one process, and a turn can last up to the `wallMs` of its runs, and
-longer if the process has to start or to read much. So keep `wallMs` and what runs are given small: [how long others can
-wait](neighbours.md#for-a-process). In `'shared-process'` this is not enough once a process of all has come past its
-bound: then there can be [up to `maxRuns + 1` processes](neighbours.md#by-the-memory-of-the-process). Honest programs
-need much less, so more processes are fine for them. With hostile ones each process more makes it likelier that memory
-runs out, and a second one can be there for a while even so. So put a [limit](#a-limit-around-your-service) of 6 GiB
-around the service and its workers, in any case: when it is reached, the system ends a worker, and its runs are
-`'lost'`. It can also end your service, so see to it that something [starts it again](#when-memory-runs-out).
+4 × 576 MiB + 1.1 GiB = 4.7 GiB, which leaves 1.3 GiB for the service and all that comes on top. Here `maxRuns` and
+`maxRunsPerTenant` may be equal: in the default placement the one process belongs to one tenant at a time. The tenants
+then take turns with it, and a turn can last up to the `wallMs` of its runs, and longer if the process has to start or
+to read much. So keep `wallMs` and what runs are given small: [how long others can wait](neighbours.md#for-a-process).
+In `'shared-process'` this is not enough once a process of all has come past its bound: then there can be [up to
+`maxRuns + 1` processes](neighbours.md#by-the-memory-of-the-process). Honest programs need much less, so more processes
+are fine for them. With hostile ones each process more makes it likelier that memory runs out, and a second one can be
+there for a while even so. So put a [limit](#a-limit-around-your-service) of 6 GiB around the service and its workers,
+in any case: when it is reached, the system ends a worker, and its runs are `'lost'`. It can also end your service, so
+see to it that something [starts it again](#when-memory-runs-out).
 
 **All processes together:**
 
