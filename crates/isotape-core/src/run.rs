@@ -520,7 +520,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         });
         return None;
     }
-    // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
+    // If it has to wait, or the range is short, the isolate that is here goes first, unless the process is leaving. The run makes one when there is room.
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
             counts::spare_dropped();
@@ -551,9 +551,10 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 let is_cancelled = || running.control.is_stopped();
                 // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
                 // be about to close what the isolate made ahead had in it. That is little, and leaves enough on one side of it.
+                // A thread can be lost while it waits, and mostly that isolate goes for just that reason: see `heap::For`.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
-                    && !spare::wait_until_it_is_gone()
+                    && (!spare::wait_until_it_is_gone() || heap::is_leaving())
                 {
                     heap::wait_until_it_is_said(is_cancelled);
                     running.end_unstarted(Outcome::NotBegun);

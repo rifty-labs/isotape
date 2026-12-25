@@ -294,7 +294,8 @@ pub(crate) fn is_going() -> bool {
 /// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
 /// If a run was just handed it: returns when it is that run's, or gone. Until then it counts as nobody's, beside the share of the
-/// run. That takes next to no time: a run that has to wait for others gives it up before.
+/// run. That takes next to no time: a run that has to wait for others gives it up before. Only while the process says that it is
+/// leaving the run keeps it until that is said.
 ///
 /// `false` if it is still there [some time](heap::FREED_WITHIN) after a thread was lost. It may never go then, and the process
 /// ends soon.
@@ -716,12 +717,24 @@ pub(crate) mod tests {
         }
     }
 
-    /// It has not touched its state yet, so another process can take it.
     #[test]
     fn a_run_that_waits_for_a_place_in_vain_has_not_begun() {
-        if !is_alone("spare::tests::a_run_that_waits_for_a_place_in_vain_has_not_begun") {
-            return;
+        if is_alone("spare::tests::a_run_that_waits_for_a_place_in_vain_has_not_begun") {
+            has_not_begun_if_a_thread_is_lost(false);
         }
+    }
+
+    /// There is a place then, but to begin it would go into V8, where it could wait for a lock of the lost thread.
+    #[test]
+    fn nor_has_one_that_gets_its_place_when_a_thread_is_lost() {
+        if is_alone("spare::tests::nor_has_one_that_gets_its_place_when_a_thread_is_lost") {
+            has_not_begun_if_a_thread_is_lost(true);
+        }
+    }
+
+    /// A run waits for the isolate made ahead to go, and a thread is lost meanwhile. `goes`: whether that isolate still goes. The
+    /// run has not touched its state yet, so another process can take it.
+    fn has_not_begun_if_a_thread_is_lost(goes: bool) {
         let state = crate::snapshot::tests::large();
         pretend_one_that_goes();
         heap::tests::leave_one_place(0);
@@ -732,9 +745,21 @@ pub(crate) mod tests {
         // The service would take "not begun" for a mistake before it hears that the process is leaving.
         let (says, may_be_said) = mpsc::channel();
         let may_be_said = Mutex::new(may_be_said);
-        let leaving = move |_| may_be_said.lock().unwrap().recv().unwrap();
+        let (begins, is_being_said) = mpsc::channel();
+        let leaving = move |_| {
+            begins.send(()).unwrap();
+            may_be_said.lock().unwrap().recv().unwrap();
+        };
         assert!(LEAVING.set(Box::new(leaving)).is_ok());
+        if goes {
+            // Or the time for that could be over before.
+            lock().goes_by = Some(Instant::now() + std::time::Duration::from_secs(10_000));
+        }
         let _lost = std::thread::spawn(|| is_lost(Lost::OutOfMemory));
+        is_being_said.recv().unwrap();
+        if goes {
+            drop(reserved(None));
+        }
         while heap::tests::WAIT_TO_BE_SAID.load(Ordering::Relaxed) == 0 {
             assert!(ended.try_recv().is_err(), "it did not wait for that");
             std::thread::yield_now();

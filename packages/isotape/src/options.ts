@@ -9,6 +9,7 @@ import { MAX_VALUE_BYTES } from "./protocol/names.ts";
 import { isGone, isPlain } from "./protocol/value.ts";
 import { byteLength, MAX_BODY, MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
+import type { TextRoom } from "./text-room.ts";
 import type { CloseOptions, HostFunction, IsotapeOptions, Limits, PrepareOptions, RunOptions } from "./types.ts";
 
 /** The longest a timer of Node can wait. */
@@ -58,8 +59,8 @@ const prepareNames = ["trustedCode", "modules", "limits"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
-/** `mostTenants` is for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly keepsReady: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number } & { readonly [name in keyof typeof poolRanges]: number };
+/** `mostTenants` and `textRoom` are for tests: see process.ts. */
+export type PoolOptions = { readonly shared: boolean; readonly keepsReady: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
