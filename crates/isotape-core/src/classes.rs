@@ -10,20 +10,26 @@
 //! code of the program, and dropped after it. So nobody can change an object between the look at a class and its use.
 //!
 //! **What V8 itself may change on a class meanwhile,** in place and without making a new one, by its sources
-//! (`objects/map.h`, `map.cc`, `map-updater.cc`, `keys.cc`, `heap/mark-compact.cc`):
+//! (`objects/map.h`, `map.cc`, `map-updater.cc`, `keys.cc`, `heap/mark-compact.cc`). Classes that come from one another share
+//! one list of properties, and each has the number of those that are its own:
 //!
 //! - Where it lies: a collection moves it. So we keep an object that has it, never its address.
 //! - The list of enumerable names, once somebody has asked for it (`InitializeFastPropertyEnumCache`). A copy.
-//! - The rest of a list of properties it shares with classes that are gone (`TrimDescriptorArray`): those behind its own.
+//! - The list behind its own properties: a new class adds one there (`ShareDescriptor`), and what only classes that are gone
+//!   had is cut off (`TrimDescriptorArray`).
+//! - Which list it has: a copy with more room, the same up to its number (`EnsureDescriptorSlack`).
 //! - What kinds of values a field may hold, that it is no constant any more, that the class is out of date
 //!   (`UpdateFieldType`, `ReplaceDescriptors`, `set_is_deprecated`). For that somebody has to write to an object, and
 //!   nobody does. Even then names, order, attributes and whether it is a getter stay: `UpdateFieldType` checks that the
 //!   property is a value, and all else makes a new class.
-//! - Its size, while the first objects of a constructor are made. None are.
+//! - The size of its objects, once enough of a constructor's were made (`CompleteInobjectSlackTracking`), and what V8 keeps
+//!   about it for itself: which classes came from it, what compiled code relies on it, whose the list is. Nothing of that is
+//!   about its properties.
 //!
 //! Its names, their order, their attributes and its prototype are never changed in place. Another prototype, another name
-//! or a getter instead of a value is another class. Reading a value does not move an object to another class: only a write
-//! does (`JSObject::MigrateInstance`).
+//! or a getter instead of a value is another class. Reading a value does not move an object to another class: a write does
+//! (`JSObject::MigrateInstance`), and the first look at one of V8's own properties that are made only then, as `globalThis` has
+//! them (`ReplaceAccessorWithDataProperty`). We read the class of each object anew, so that would be another one from then on.
 
 use std::rc::Rc;
 use std::sync::Once;
@@ -62,10 +68,15 @@ pub(crate) struct Classes<'s> {
     pub(crate) moves: tests::Moves,
 }
 
-impl Default for Classes<'_> {
-    fn default() -> Self {
+impl Classes<'_> {
+    /// Before the first in a process, the words are tried: see [`check`].
+    pub(crate) fn new(scope: &mut v8::PinScope<'_, '_>) -> Self {
         Self {
-            no_look: NO_LOOK_FIRST,
+            no_look: if check(scope) {
+                NO_LOOK_FIRST
+            } else {
+                u32::MAX
+            },
             places: Vec::new(),
             empty: None,
             known: 0,
@@ -76,7 +87,7 @@ impl Default for Classes<'_> {
 }
 
 struct Seen<'s> {
-    /// The last one that was read the usual way. It has the class, wherever that is now.
+    /// One that was read the usual way. It has the class, wherever that is now.
     object: v8::Local<'s, v8::Object>,
     names: Is<'s>,
 }
@@ -341,13 +352,13 @@ mod words {
     }
 }
 
+static CHECK: Once = Once::new();
+
 /// Ends the process if the words are not where we read them. Once for a process, before the first is used, with objects of
-/// our own.
-pub(crate) fn check(scope: &mut v8::PinScope<'_, '_>) {
-    static CHECK: Once = Once::new();
+/// our own. `false` if there was no room for those: then nobody may read a word yet.
+fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
     if words::ARE_READ && !CHECK.is_completed() {
         v8::scope!(let scope, scope);
-        // Without room for the objects the run is being stopped, and nothing more is read.
         if let Some(wrong) = what_is_wrong(scope) {
             if let Some(wrong) = wrong {
                 engine::die(format!(
@@ -358,6 +369,7 @@ pub(crate) fn check(scope: &mut v8::PinScope<'_, '_>) {
             CHECK.call_once(|| {});
         }
     }
+    CHECK.is_completed()
 }
 
 /// `None` if V8 has no room for the objects.
@@ -606,6 +618,7 @@ mod tests {
                 (known, written, refused)
             },
         );
+        assert!(super::CHECK.is_completed(), "nobody tried the words");
         assert!(
             known > 20_000 && written > 1000 && refused > 1000,
             "{known} {written} {refused}"

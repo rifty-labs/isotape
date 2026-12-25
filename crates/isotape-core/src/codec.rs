@@ -14,7 +14,7 @@ use isotape_protocol::{
     ALIGNED_FROM, DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str,
 };
 
-use crate::classes::{self, Classes, Look, Names};
+use crate::classes::{Classes, Look, Names};
 use crate::control::Control;
 use crate::counts;
 use crate::file::{self, BytesFile};
@@ -55,13 +55,13 @@ pub(crate) fn walk<R>(
     read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
 ) -> R {
     without_code(scope, |scope| {
-        classes::check(scope);
+        let classes = Classes::new(scope);
         let mut values = Values {
             scope,
             control,
             prototypes: [None; 4],
             arrays_inherit: None,
-            classes: Classes::default(),
+            classes,
         };
         let result = read(&mut values);
         counts::known_names(values.classes.known);
