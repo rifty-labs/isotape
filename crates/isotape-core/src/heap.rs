@@ -512,8 +512,10 @@ impl Share {
         drop(heap);
         if is_short {
             make_room(0);
-        } else if is_awaited {
-            // Whoever waits could not have us counted while the state was loaded, and may wait for just that.
+        }
+        if is_awaited {
+            // Whoever waits could not have us counted while the state was loaded, and may wait for just that. Also if the
+            // range was short: when V8 has let go of pages it no longer need be, and then nobody was asked.
             isolate
                 .thread_safe_handle()
                 .request_interrupt(count_now, ptr::null_mut());
@@ -1400,6 +1402,57 @@ mod tests {
         drop(first);
         let heap = lock();
         assert_eq!((heap.awaited(), heap.taken), (0, 0));
+    }
+
+    fn evaluate(isolate: &mut v8::OwnedIsolate, code: &str) {
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let source = v8::String::new(scope, code).unwrap();
+        let script = v8::Script::compile(scope, source, None).unwrap();
+        script.run(scope).unwrap();
+    }
+
+    /// The range is short when the program begins, and no longer when V8 has let go of pages it had kept. That tells the
+    /// run that waits nothing about the program, and it could not ask for that before.
+    #[test]
+    fn a_program_that_begins_while_a_run_waits_is_counted_whatever_v8_keeps() {
+        if !is_alone(
+            "heap::tests::a_program_that_begins_while_a_run_waits_is_counted_whatever_v8_keeps",
+        ) {
+            return;
+        }
+        crate::engine::start(crate::engine::abort);
+        let program = share(64 * MIB, Held::default());
+        let _waits = accepted(100 * MIB);
+        let room = Room::make(&program);
+        let _inside = program.enter();
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        drop(room);
+        // V8 keeps the pages of this one.
+        INSIDE.set(ptr::null());
+        let mut other = counts::isolate(v8::CreateParams::default());
+        evaluate(
+            &mut other,
+            "Array.from({ length: 10_000 }, () => new Array(200).fill(1.5))",
+        );
+        drop(other);
+        INSIDE.set(Rc::as_ptr(&program));
+        // With them there is one step too little.
+        let open = open_or_promised(STEPS.load(Ordering::Relaxed));
+        let others = (ROOM + PIECE + program.charged.get() - program.addresses - open) / PIECE;
+        STEPS.fetch_add(others as u64, Ordering::Relaxed);
+        assert!(lock().is_short(0));
+
+        let before = program.known_addresses.get();
+        program.run(&isolate);
+        assert!(!lock().is_short(0));
+        evaluate(&mut isolate, "for (let i = 0; i < 10; i++);");
+        assert_ne!(
+            program.known_addresses.get(),
+            before,
+            "nobody has counted it"
+        );
     }
 
     #[test]
