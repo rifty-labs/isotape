@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use isotape_protocol::{Code, DecodeError, EncodedValue};
@@ -8,6 +9,7 @@ use crate::file::BytesFile;
 use crate::in_place::Message;
 use crate::kept_text::KeptText;
 use crate::limits::Limits;
+use crate::shapes::Shapes;
 use crate::shared_bytes::SharedBytesById;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
@@ -108,13 +110,21 @@ impl Input {
         scope: &mut v8::PinScope<'s, '_>,
         control: &Control,
     ) -> Result<v8::Local<'s, v8::Value>, DecodeError<NoRoom>> {
-        EncodedValue::at(&self.message, self.at).read(&mut Maker {
+        let shapes = scope.get_slot::<Rc<Shapes>>().cloned();
+        let context = scope.get_current_context();
+        let value = EncodedValue::at(&self.message, self.at).read(&mut Maker {
             scope,
             control,
             shared_bytes: &self.shared_bytes,
             in_place: self.in_place.as_ref(),
             file: self.file.as_ref(),
-        })
+            shapes: shapes.as_deref().map(|shapes| (shapes, context)),
+            in_long_list: false,
+        });
+        if let Some(shapes) = shapes {
+            shapes.message_is_over();
+        }
+        value
     }
 }
 
@@ -207,6 +217,8 @@ impl Program {
     /// - Every clock the program can read goes in steps of 0.1 ms.
     /// - No run waits for its thread. One that is not back [`STOP_GRACE`](crate::STOP_GRACE) after the
     ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
+    /// - The thread of the program gives back the memory that it has kept before it takes another program. Else that
+    ///   stays for the next one, or for a second.
     ///
     /// ```
     /// # use isotape_core::Program;

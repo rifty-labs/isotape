@@ -146,8 +146,11 @@ such an `ended` is late. One that says `leaving` is late 10 seconds after that o
 service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
-text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
+text for each. A process says it once: for the first thread that is lost, and of two lost at almost the same
 moment, for either.
+
+The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
+[ahead of the next run](api.md#what-a-run-costs). Then the name is `out-of-memory`, and no `ended` belongs to it. All else is the same.
 
 | Name | What the program did |
 |---|---|

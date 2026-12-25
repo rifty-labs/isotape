@@ -1,5 +1,5 @@
 //! What an isolate that is made ahead saves, and what it costs: isotape's core with and without it, under more and more
-//! load. Apart from the scenarios, because bare V8 has nothing like it to compare with.
+//! load. Apart from the scenarios, because there only one run is at work at a time.
 //!
 //! The times are never a valid result: nothing here looks at whether the machine is quiet. The counts are exact.
 
@@ -46,12 +46,12 @@ const LOADS: [Load; 4] = [
         pauses: false,
     },
     Load {
-        title: "as many callers as processors",
+        title: "a caller for each processor",
         callers_each: 1,
         pauses: false,
     },
     Load {
-        title: "four times as many",
+        title: "four callers for each processor, 60 at most",
         callers_each: 4,
         pauses: false,
     },
@@ -92,7 +92,7 @@ pub fn report() -> Result<(), String> {
                 }
             }
             let [without, with] = &sides;
-            println!("  {id}: {}", load.title);
+            println!("  {id}: {}, {callers} at a time", load.title);
             for (name, side) in [("without", without), ("with", with)] {
                 println!(
                     "    {name:<8} to the result {:>8.3} ms  {:>8.0} runs/s [NOT VALID]   of 100 runs {:>3.0} made \

@@ -96,12 +96,15 @@ Nothing to do if they are green. If one is red, begin here.
 |---|---|---|
 | V8 knows each flag we set; one it does not know it skips | `V8_FLAGS` in `isotape-core/src/engine.rs` | `isotape-core/tests/flags.rs` |
 | The words V8 prints before it gives up on an array that is too long | `HEADER`, `TOO_LONG` in `engine.rs` | `isotape-worker/tests/hostile.rs` |
-| How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `isotape-core/tests/snapshots.rs` |
+| How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `objects_that_v8_would_store_empty_are_refused` in `isotape-worker/tests/setups.rs` |
 | The names V8 adds only when a program starts | `WATCHER` in `late_names.rs` | `isotape-core/tests/snapshots.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
 | For a buffer it is asked for, V8 collects young ones at 64 MiB, and all garbage before it refuses (`Heap::AllocateExternalBackingStore`) | `Place::array` in `in_place.rs` | `isotape-core/tests/counts.rs`, `isotape-core/tests/in_place.rs` |
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
+| V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
+| V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
+| `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
@@ -110,12 +113,42 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
+- [ ] **The build stops with "another V8" in `malloc/partition_alloc.rs`** when the first two numbers of V8's version change.
+      isotape calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the compiler nor the linker sees
+      when their fields change. Compare three declarations in `third_party/partition_alloc/src/partition_alloc` of the new crate
+      with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
+      `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Look at the type of each argument, too: a class
+      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so. Then change the number.
+- [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
+      `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance` of the crate allocates
+      twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
+      `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
+      granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
+      and from how many on its objects are of another kind (128). `Local` is still a
+      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number. Then change
+      the number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
       `compile`, `instantiate` and `validate`: see the head of `isotape-core/src/wasm.rs`. Look in `src/wasm/wasm-js.cc` of
       the new version for another way in, and in `src/wasm/canonical-types.h` whether `kMaxCanonicalTypes` is still the
       number in `V8S_TYPES`.
+- [ ] **The build stops with "another V8" in `views.rs` and `snapshot.rs`** at every other version of V8, also if only the last
+      of its four numbers is another.
+      For `views.rs`: compare its line in the next table, and look in `src/objects/js-array-buffer.h` whether a view still
+      keeps the plain address of its bytes, in `data_pointer_` and `external_pointer_`.
+      For `has_lost_contents` in `snapshot.rs`: change the numbers, and run
+      `objects_that_v8_would_store_empty_are_refused` in `isotape-worker/tests/setups.rs`. It is red if V8 writes other bytes
+      for such an object.
+- [ ] **V8's structures that we have written down again.** A function that V8 renamed does not link. A structure that V8 changed
+      does, and the tests above see only a write past the end of two of them. So compare each with V8's own:
+
+      | Ours | V8's | What no test sees |
+      |---|---|---|
+      | `Registers` in `isolate.rs` | `RegisterState` in `include/v8-unwinder.h` | V8 only reads it. If it has grown, V8 reads past the end of ours |
+      | `Sample` in `isolate.rs` | `SampleInfo` in the same file | a new field that fits into the last five bytes, or that V8 does not write in the test |
+      | `Look`, `Methods` and `Objects` in `views.rs` | `QueryObjectPredicate` in `include/v8-profiler.h`, and `std::vector` | V8 only calls the methods, by their order: two destructors, then `Filter`. If that is no longer the third, V8 calls something else, at worst what lies behind our list. The vector has to be three words, all zero while it is empty, and V8 may not touch it while `Filter` says no |
+      | `Dispatch` in `malloc/partition_alloc.rs` | `AllocatorDispatch` in `allocator_dispatch.h` of PartitionAlloc | two functions of one kind that changed places, one with other arguments, or a new one after `next` that V8 leaves empty in its own table. `install` notices only if one we need is missing, or a usual one no longer counts |
 - [ ] **Licences that are only a link.** Packing takes each notice in V8's files, but not a text it only links to. Run
       `grep -rnIE -A8 "Copyright.*(Authors|authors)" v8/src v8/include | grep -E "LICENSE file.*\[|https?://.*LICENSE"` in the
       folder of the new crate, under `~/.cargo/registry/src`. Today that is Go and Dart. Another one needs a text

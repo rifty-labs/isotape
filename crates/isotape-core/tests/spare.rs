@@ -101,6 +101,32 @@ scenes! {
         assert_eq!(after.compiles - before.compiles, 6);
     }
 
+    /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.
+    fn its_thread_gives_back_what_the_run_has_left_before_it_makes_one() {
+        warm();
+        assert_eq!(counts().caches_emptied, 1);
+        for made in 2..5 {
+            assert_eq!(cost(program("export default 1")).1, FOUND_ONE);
+            assert_eq!(counts().caches_emptied, made);
+        }
+    }
+
+    /// The next run there can be another tenant's.
+    fn among_strangers_each_thread_gives_back_what_the_run_has_left() {
+        for run in 1..5 {
+            // Other limits each time, so none is made ahead.
+            let limits = Limits { heap_bytes: (16 + run as usize) * MIB, ..small() };
+            let (_, cost, has_one) = cost(program("export default 1").limits(limits).among_strangers());
+            assert_eq!((cost, has_one), (MADE_ITS_OWN, false));
+            // Nobody waits for the thread, so the test has to.
+            let began = Instant::now();
+            while counts().caches_emptied < run && began.elapsed() < Duration::from_secs(20) {
+                std::thread::yield_now();
+            }
+            assert_eq!(counts().caches_emptied, run);
+        }
+    }
+
     fn it_is_for_the_limits_it_was_made_with() {
         warm();
         let other = |heap: usize, buffers: usize| {
@@ -332,6 +358,25 @@ scenes! {
         run(&large);
         run(&large);
         assert_eq!(run(&less).1, FOUND_ONE);
+    }
+
+    /// V8 stores a row of the same value as one number.
+    fn none_is_made_from_a_state_that_is_large_only_when_it_is_loaded() {
+        let of = |rows: usize| {
+            let state = bytes_from(roomy(&format!(
+                "globalThis.all = Array.from({{ length: {rows} }}, () => new Array(4 << 20).fill(null))"
+            )));
+            assert!(state.len() < MIB);
+            from_bytes(&state)
+        };
+        let has_one = |state: &Snapshot| {
+            (0..2).any(|_| {
+                let program = program("export default all.length").limits(large());
+                cost(program.snapshot(state)).2
+            })
+        };
+        assert!(!has_one(&of(4)));
+        assert!(has_one(&of(3)));
     }
 
     /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not

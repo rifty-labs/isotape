@@ -1,7 +1,8 @@
 //! The measured process: one side, one scenario. It reads the scenario as the first line of
 //! stdin and then one command per line, and answers each with one line of JSON:
 //!
-//! - a number `n`: takes `n` samples and gives them as nanoseconds;
+//! - a number `n`: runs the program `n` times and gives the nanoseconds of each run;
+//! - `without n`: the same with the other program of [`Measure::PerOperation`];
 //! - `identity`: says which V8 this process runs;
 //! - `ended`: says when the time of the last run ended, on [the clock of the system](crate::sys::now). What came
 //!   after it, such as taking the isolate down and this answer, is no part of a first run.
@@ -37,7 +38,7 @@ trait Side: Sized {
 
     fn program(&self, scenario: &Scenario, program: &Program) -> Self::Program;
 
-    /// The measured part. The isolate is gone when it returns the result as JSON, `None` for
+    /// The measured part. The isolate of this run is gone when it returns the result as JSON, `None` for
     /// `undefined`. If the time of the side ends sooner, it gives that moment of [`sys::now`], too.
     fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Duration>);
 }
@@ -86,9 +87,17 @@ fn serve_as<S: Side>() -> Result<(), String> {
             let ended = sampler.ended.ok_or("nothing has run yet")?;
             serde_json::to_string(&ended)
         } else {
-            let count = line.parse().map_err(|_| format!("no command: {line}"))?;
-            let samples: Vec<f64> = (0..count).map(|_| sampler.sample(&mut side)).collect();
-            serde_json::to_string(&samples)
+            let (count, program) = match line.strip_prefix("without ") {
+                Some(count) => (count, sampler.without.as_ref()),
+                None => (line.as_str(), Some(&sampler.program)),
+            };
+            let (Ok(count), Some(program)) = (count.parse::<usize>(), program) else {
+                return Err(format!("no command: {line}"));
+            };
+            let times: Vec<f64> = (0..count)
+                .map(|_| time(&mut side, program, &mut sampler.ended))
+                .collect();
+            serde_json::to_string(&times)
         };
         let answer = answer.map_err(|error| error.to_string())?;
         writeln!(io::stdout(), "{answer}").map_err(broken)?;
@@ -98,9 +107,7 @@ fn serve_as<S: Side>() -> Result<(), String> {
 
 struct Sampler<S: Side> {
     program: (S::Program, Value),
-    without: Option<(u32, (S::Program, Value))>,
-    /// Which of the two programs of a sample goes first, in turns.
-    without_first: bool,
+    without: Option<(S::Program, Value)>,
     /// When the time of the last run ended, by [`sys::now`].
     ended: Option<Duration>,
 }
@@ -114,27 +121,11 @@ impl<S: Side> Sampler<S> {
         Self {
             program: make(&scenario.program),
             without: match &scenario.measure {
-                Measure::PerOperation { count, without } => Some((*count, make(without))),
+                Measure::PerOperation { without, .. } => Some(make(without)),
                 Measure::Run | Measure::RunAfterPause | Measure::NewProcess => None,
             },
-            without_first: false,
             ended: None,
         }
-    }
-
-    fn sample(&mut self, side: &mut S) -> f64 {
-        let Some((count, without)) = &self.without else {
-            return time(side, &self.program, &mut self.ended);
-        };
-        self.without_first = !self.without_first;
-        let (with, less) = if self.without_first {
-            let less = time(side, without, &mut self.ended);
-            (time(side, &self.program, &mut self.ended), less)
-        } else {
-            let with = time(side, &self.program, &mut self.ended);
-            (with, time(side, without, &mut self.ended))
-        };
-        (with - less) / f64::from(*count)
     }
 }
 
