@@ -317,15 +317,18 @@ return.
 | [`SharedBytes`](#shared-bytes), only from the service to the program | a `Uint8Array` |
 
 Everything else is refused, never dropped or converted: functions, symbols (as values or keys), `Map`,
-`Set`, class instances, other typed arrays, promises, proxies, getters and setters, arrays with holes,
-cycles, nesting deeper than 100, and keys longer than 16 383 characters, as `length` counts them. There
-are three exceptions, because to look for them would cost a check of every element or object:
+`Set`, class instances, other typed arrays, promises, proxies, getters and setters, properties that are
+not enumerable, arrays with holes, cycles, nesting deeper than 100, and keys longer than 16 383 characters,
+as `length` counts them. There are four exceptions, because to look for them would cost a check of every
+element or object:
 
 - Properties given to an array, a `Date`, a `Uint8Array` or a `SharedBytes`, such as `index` on the result of
   `match`, stay behind without an error, also those with a symbol as key.
 - In your service a getter at an array index is read, and must not change the value it belongs to. A hole
   is seen only if reading it gives `undefined`: an element put on `Array.prototype` or `Object.prototype`
   arrives in its place. In the program both are refused.
+- An element of an array crosses also if it is not enumerable. A property of an object that is not
+  enumerable is refused.
 - An object without a prototype, or that was given `Object.prototype`, can pass for a plain one. It then
   arrives as a plain object with its own properties only, often `{}`. A `Map`, `Date` and most other built-in
   objects are still refused, but not all: an array iterator, a `FinalizationRegistry` or an `Intl` object

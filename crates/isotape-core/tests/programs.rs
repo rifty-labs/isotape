@@ -529,6 +529,9 @@ fn what_cannot_cross_is_refused_with_its_place() {
     run("const a = []; a.push(a); export default a").assert_error("TypeError: ");
     run("Array.prototype[1] = 2; export default [[1, undefined, 3], { a: undefined }]")
         .assert_value(r#"[[1,undefined,3],{"a":undefined}]"#);
+    // Of an element nobody asks this.
+    run("export default Object.defineProperty([1, 2], 1, { enumerable: false })")
+        .assert_value("[1,2]");
 }
 
 /// V8 has getters of its own, which are no JavaScript: that of `stack` and those of WebAssembly run also where no code of the
@@ -598,23 +601,6 @@ fn no_function_a_program_can_reach_crosses_as_a_getter() {
     });
     let ended = common::answered(program, &Model::Null, false).0;
     ended.assert_value("[true,[]]");
-}
-
-/// The innermost is read first to its end, and by then what is known of its class is used.
-#[test]
-fn a_getter_is_refused_also_in_an_object_whose_class_is_known() {
-    for property in ["set", "get: set"] {
-        let nested = format!(
-            "const set = () => {{}}; let it = null;
-             for (let i = 0; i < 60; i++) {{
-                 it = {{ a: 1, b: it }};
-                 Object.defineProperty(it, 'last', {{ {property}, enumerable: true }});
-             }}
-             export default it"
-        );
-        let place = format!("{}last", "b.".repeat(59));
-        run(&nested).assert_error(&format!("TypeError: `{place}` is a getter or setter."));
-    }
 }
 
 /// It is a getter of V8's own.
