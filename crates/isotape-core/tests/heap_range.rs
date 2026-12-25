@@ -717,6 +717,38 @@ scenes! {
         }
     }
 
+    /// How long an isolate takes to go is up to its program. What it has of the range is not free before, and others open more meanwhile.
+    fn programs_that_go_slowly_cost_no_neighbour_its_thread() {
+        let reserved = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB;
+        // Within their part, and each with many buffers to give back.
+        let steps = reserved * 3 / 10 / 5 / STEP;
+        let slow = format!("{}; const buffers = [];
+            for (let i = 0; i < 1.6e6; i++) buffers.push(new ArrayBuffer(1));
+            await host.go(); all.forEach(use); return buffers.length", hold(steps));
+        let slow: Vec<_> = (0..5).map(|_| with_code_and_heap(1, 230, &slow)).collect();
+        let slow_calls: Vec<_> = slow.iter().map(|it| it.waits().unwrap()).collect();
+        let steps = (reserved * 43 / 50 - isotape_core::javascript_code()) / 6 / STEP;
+        // V8 keeps the code of an expression for the next one with the same words.
+        let body = format!("{}; await host.go();
+            for (let i = 0; i < 160; i++) all.push(make(1000 + i));
+            return 'whole'", hold(steps));
+        let others: Vec<_> = (0..6).map(|i| with_code_and_heap(2 + i, 200, &body)).collect();
+        let calls: Vec<_> = others.iter().map(|it| it.waits().unwrap()).collect();
+        for (program, call) in slow.iter().zip(slow_calls) {
+            program.go(call);
+        }
+        for program in &slow {
+            assert_eq!(program.waits().unwrap_err(), ended("1600000"));
+        }
+        for (program, call) in others.iter().zip(calls) {
+            program.go(call);
+        }
+        assert!(end_filling(others) > 0);
+        for program in slow {
+            program.gone();
+        }
+    }
+
     /// V8 cannot stop this one. Its code stays until the process ends, so others have to go instead.
     fn a_program_that_does_not_stop_is_not_taken_for_gone() {
         // Nothing begins any more in a process that has lost a thread.
