@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::holes::{self, Past, Picture};
-use crate::malloc::{self, Account};
+use crate::malloc::{self, Account, Block};
 use crate::{engine, heap, pages, threads};
 
 const MIB: usize = 1024 * 1024;
@@ -504,17 +504,7 @@ pub(crate) fn look(now: Instant) -> Option<Looked> {
     match bound.excess() {
         Ok(excess) => {
             let has_to = bound.has_to_draw(excess, malloc::left(), now);
-            let picture = has_to.then(|| {
-                let (programs, past) = {
-                    let here = lock(&HERE);
-                    let here = here.as_ref();
-                    here.map_or_else(Default::default, |it| {
-                        (it.accounts.clone(), it.past.clone())
-                    })
-                };
-                // Without the lock, for which starts and ends wait.
-                Picture::draw(programs, &past, |show| malloc::each_block(show))
-            });
+            let picture = has_to.then(|| draw(|show| malloc::each_block(show)));
             Some(Looked::Found {
                 excess,
                 gone,
@@ -525,6 +515,18 @@ pub(crate) fn look(now: Instant) -> Option<Looked> {
             "the system does not say how much memory the process has: {error}"
         )),
     }
+}
+
+/// A [`Picture`] of now. Nobody waits for it but the watchdog: starts and ends need the lock, so it is free by then.
+fn draw(blocks: impl FnOnce(&mut dyn FnMut(Block))) -> Picture {
+    let (programs, past) = {
+        let here = lock(&HERE);
+        let here = here.as_ref();
+        here.map_or_else(Default::default, |it| {
+            (it.accounts.clone(), it.past.clone())
+        })
+    };
+    Picture::draw(programs, &past, blocks)
 }
 
 /// The process takes no more runs.
@@ -563,13 +565,9 @@ pub(crate) fn act(
     }
     let is_leaving = here.gone != gone || here.is_anybody_leaving();
     let (step, next) = bound.step(excess, is_leaving, now);
-    let picture = match picture {
-        Some(picture) => picture,
-        None if step == Step::Nothing => return (Some(next), None),
-        // `has_to_draw` knows before each step. If it did not, this is slower and as right.
-        None => Picture::draw(here.accounts.clone(), &here.past, |show| {
-            malloc::each_block(show);
-        }),
+    // There is one before each step, see `has_to_draw`. It is never drawn here: starts and ends wait for these locks.
+    let Some(picture) = picture else {
+        return (Some(next), None);
     };
     let room = bound.mark + ALLOWED.load(Ordering::Relaxed).cast_signed();
     // Whoever is above its part is on its way out, all of it. What comes on top then comes from there, and it would not help if
@@ -824,7 +822,81 @@ mod tests {
         Looked::Found {
             excess,
             gone,
-            picture: None,
+            picture: Some(draw(|show| malloc::each_block(show))),
+        }
+    }
+
+    /// Two tenants: whatever the one has the watchdog read, programs of the other begin and end meanwhile, and take and free
+    /// blocks, also one that is just being looked at.
+    #[test]
+    fn nobody_waits_while_a_picture_is_drawn() {
+        const BLOCKS: usize = 100;
+        /// All are counted.
+        const SIZE: usize = 5000;
+        if !is_alone("process::tests::nobody_waits_while_a_picture_is_drawn") {
+            return;
+        }
+        fn take() -> Vec<usize> {
+            // SAFETY: plain use of `malloc`.
+            let take = |_| unsafe { libc::malloc(SIZE) }.expose_provenance();
+            (0..BLOCKS).map(take).collect()
+        }
+        fn give(block: usize) {
+            // SAFETY: `take` got it, and nobody else frees it.
+            unsafe { libc::free(std::ptr::with_exposed_provenance_mut(block)) };
+        }
+        assert!(malloc::install());
+        let hostile = program(1, 128, 120, 60);
+        let _is_here = Allowed::new(&hostile.0, 0);
+        let honest = Arc::new(Account::of(2));
+        let mut blocks = {
+            let _owner = malloc::Owner::enter(honest.clone());
+            take()
+        };
+        let mut met = 0;
+        let picture = draw(|show| {
+            malloc::each_block(&mut |block| {
+                let address = block.address;
+                show(block);
+                let Some(at) = blocks.iter().position(|other| *other == address) else {
+                    return;
+                };
+                blocks.swap_remove(at);
+                met += 1;
+                let (says, hears) = std::sync::mpsc::channel();
+                let honest = honest.clone();
+                std::thread::spawn(move || {
+                    let is_here = Allowed::new(&honest, 0);
+                    give(address);
+                    let _owner = malloc::Owner::enter(honest);
+                    take().into_iter().for_each(give);
+                    drop(is_here);
+                    says.send(()).unwrap();
+                });
+                let is_done = hears.recv_timeout(Duration::from_secs(60));
+                is_done.expect("the other tenant waits for the picture");
+            });
+        });
+        assert_eq!(met, BLOCKS);
+        assert!(picture.of(&hostile.0).keeps > 0.0);
+    }
+
+    /// Whatever a tenant does, there is no picture at two looks one after the other:
+    /// one look finds it too much, and the next one draws.
+    #[test]
+    fn a_tenant_can_have_a_picture_drawn_at_every_other_look_at_most() {
+        // Each bit: whether a program is on its way out at that look, and whether much has come on top.
+        for pattern in 0..1_u32 << 16 {
+            let (mut bound, now) = (bound(), Instant::now());
+            let (mut was_drawn, mut excess) = (false, 1);
+            for look in 0..8 {
+                let bits = pattern >> (2 * look);
+                excess += isize::from(bits & 2 > 0) * 2 * NOT_FAR;
+                let is_drawn = bound.has_to_draw(excess, 0, now);
+                assert!(!(was_drawn && is_drawn), "{pattern:b} at look {look}");
+                was_drawn = is_drawn;
+                bound.step(excess, bits & 1 > 0, now);
+            }
         }
     }
 
