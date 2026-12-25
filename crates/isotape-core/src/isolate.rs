@@ -371,7 +371,7 @@ unsafe extern "C" fn collected(
         After::CollectAll | After::CollectAllNow => {
             // Between two steps of the program it costs least: less is alive then than inside a call.
             let handle = isolate.thread_safe_handle();
-            handle.request_interrupt(collect_all, ptr::null_mut());
+            heap::interrupt(&handle, collect_all, ptr::null_mut());
         }
     }
     // After V8 has come to its limit it collects garbage first, with this flag, and then makes what it came to it for.
@@ -386,15 +386,6 @@ unsafe extern "C" fn collected(
     if is_full {
         control.collection_ends();
     }
-}
-
-/// The program is about to sleep, and nobody can ask it then what it holds. V8 is asked once, for `heap` and for `garbage`.
-pub(crate) fn sleeps(isolate: &mut v8::Isolate) {
-    heap::sleeps(isolate);
-    let watched = watched(isolate);
-    let garbage = &watched.running.control.garbage;
-    garbage.grown(watched.share.known());
-    garbage.tell();
 }
 
 /// Collects the garbage of the program if it was asked to, see `garbage`. For its own thread, between two steps.

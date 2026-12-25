@@ -271,6 +271,35 @@ fn a_program_that_takes_and_gives_back_does_not_wake_the_watchdog_each_time() {
     holds.assert_ends_with("100");
 }
 
+/// What it has made since its last small collection is no reason to ask it: the next one takes that for much less.
+#[test]
+fn a_program_is_not_asked_each_time_for_what_it_has_just_dropped() {
+    let _alone = alone();
+    let holds = Actor::start(
+        1,
+        "const buffer = new ArrayBuffer(70 << 20); await host.go(); return buffer.byteLength",
+    );
+    let call = holds.waits();
+    let before = collected();
+    let drops = Actor::start(
+        1,
+        "const make = () => Array.from({ length: 80_000 }, (_, i) => ({ a: i, b: [i, i + 1] }));
+        let n = 0;
+        for (let i = 0; i < 200; i++) { n += make().length; await host.go(); }
+        return n",
+    );
+    for _ in 0..200 {
+        drops.go(drops.waits());
+    }
+    drops.assert_ends_with("16000000");
+    // Two. If all it has made before each wait counted, more than 60. With other sizes it can be asked about 60 times anyway:
+    // when a small collection comes while all of it is alive, each time.
+    let asked = collected() - before;
+    assert!(asked < 20, "{asked}");
+    holds.go(call);
+    holds.assert_ends_with("73400320");
+}
+
 /// It hears that only after the collections, and has a second for it among strangers. Else its thread is lost, and with it
 /// the process: `Line::leaving`. The arrays, one inside the other, come in one step, so nobody asks for less of them. V8 cannot
 /// share the work of such a chain between its threads. There are only as many as take a tenth of that second or less: most of what the

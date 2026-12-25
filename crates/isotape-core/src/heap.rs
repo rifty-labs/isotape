@@ -360,11 +360,11 @@ impl Claim {
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
         let mut let_go = Some(let_go);
-        // What was nobody's when the run had tried all it can to make that less, and `GIVEN_UP` before it did. `None` also if
-        // it may have tried too early.
-        // Known gap, for which there is no test: both numbers can be the same though the store is not empty. A program gets
+        // What was nobody's when the run had tried all it can to make that less, and `GIVEN_UP` and `GIVEN_BACK` before it did.
+        // If one of these has changed the store may have pages again, also if that came while the run emptied it.
+        // Known gap, for which there is no test: all three can be the same though the store is not empty. A program gets
         // pages from it and gives them back before it was counted. Or V8 opens as much for a collection of garbage as it leaves
-        // after it, and the program is charged for the same as before. The run waits until one of the numbers changes.
+        // after it, and the program is charged for the same as before. The run waits until one of them changes.
         let mut tried = None;
         let mut heap = lock();
         loop {
@@ -386,15 +386,16 @@ impl Claim {
                 continue;
             }
             if may_begin {
-                let given_up = GIVEN_UP.load(Ordering::Relaxed);
-                if tried != Some((nobodys(), given_up)) {
+                let left = nobodys();
+                // Read after that: `charge` adds to it before `nobodys` can show what it gave back.
+                let given = (
+                    GIVEN_UP.load(Ordering::Relaxed),
+                    GIVEN_BACK.load(Ordering::Relaxed),
+                );
+                if tried != Some((left, given)) {
                     drop(heap);
-                    let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
-                    let left = nobodys();
-                    // Read last: `charge` adds to it before `nobodys` can show what it gave back.
-                    let is_all = GIVEN_BACK.load(Ordering::Relaxed) == given_back;
-                    tried = is_all.then_some((left, given_up));
+                    tried = Some((nobodys(), given));
                     // Anything may have changed meanwhile.
                     heap = lock();
                     continue;
@@ -609,9 +610,7 @@ impl Share {
             make_room(0);
         } else if is_awaited {
             // Whoever waits could not have us counted while the state was loaded, and may wait for just that.
-            isolate
-                .thread_safe_handle()
-                .request_interrupt(count_now, ptr::null_mut());
+            interrupt(&isolate.thread_safe_handle(), count_now, ptr::null_mut());
         }
     }
 
@@ -753,7 +752,7 @@ impl Share {
     ) {
         let program = lock().programs[self.slot].clone();
         if let Some(program) = program {
-            program.request_interrupt(callback, data);
+            interrupt(&program, callback, data);
         }
     }
 
@@ -904,7 +903,12 @@ impl Share {
         let before = counted();
         self.measure(isolate);
         let is_held = if only_looks && self.beyond.get() > 0 {
-            !lock().is_short(0)
+            let has_room = || !lock().is_short(0);
+            // That can be pages of programs that have ended, and is not its fault.
+            has_room() || {
+                empty_the_store();
+                has_room()
+            }
         } else {
             self.hold(0)
         };
@@ -1101,8 +1105,8 @@ static CHARGED: AtomicUsize = AtomicUsize::new(0);
 static BEYOND: AtomicUsize = AtomicUsize::new(0);
 
 /// How often a program was charged for less than before: it is over or has collected garbage, and V8 has got pages of it.
-/// If that comes while a run empties V8's store, it may be too late for that, and has to be done once more. Later the run sees
-/// it by [`nobodys`].
+/// So a run that waits empties V8's store once more. [`nobodys`] need not show it: other programs can have as much
+/// [`BEYOND`] their shares, or what this one gave back was nobody's before.
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// How often [`give_up`] was called. [`nobodys`] never shows that.
@@ -1393,12 +1397,21 @@ fn ask_all(question: Question) {
         if program.is_some() {
             heap.asked[question as usize] |= 1 << slot;
         }
-        // V8 allocates for the rest.
         drop(heap);
         if let Some(program) = program.filter(|_| !is_asked) {
-            program.request_interrupt(question.callback(), ptr::null_mut());
+            interrupt(&program, question.callback(), ptr::null_mut());
         }
     }
+}
+
+/// V8 calls `callback` between two steps of `program`. It takes memory for that under locks of the program that the watchdog
+/// needs too, so whoever asks must not be lost there.
+pub(crate) fn interrupt(
+    program: &v8::IsolateHandle,
+    callback: unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void),
+    data: *mut c_void,
+) {
+    malloc::uncounted(|| program.request_interrupt(callback, data));
 }
 
 /// What V8 has a program do for [`ask_all`].
@@ -2167,6 +2180,51 @@ mod tests {
         });
     }
 
+    /// It had more than its share, and what is nobody's was as much without that. So the sum does not show that V8 keeps these
+    /// pages now.
+    #[test]
+    fn a_run_that_waits_hears_of_what_a_program_gives_back() {
+        if !is_alone("heap::tests::a_run_that_waits_hears_of_what_a_program_gives_back") {
+            return;
+        }
+        empty_the_store();
+        let least = nobodys();
+        let other = share(64 * MIB, Held::default());
+        // One piece too many for the run.
+        let waits = accepted(2048 * MIB);
+        let beyond = ROOM - other.addresses - 2048 * MIB + PIECE;
+        other.charge(other.addresses + beyond);
+        let more = other.addresses + beyond - least;
+        STEPS.fetch_add((more / PIECE) as u64, Ordering::Relaxed);
+        assert_eq!(nobodys(), beyond);
+        thread::scope(|threads| {
+            let looks = || {
+                LOOKS.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            let run = threads.spawn(move || waits.take(&Arc::default(), looks, || ()).is_some());
+            while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            // Now it sleeps: it had the lock until then.
+            drop(lock());
+            LOOKS.store(0, Ordering::Relaxed);
+            let before = counts::counts().isolates;
+            other.charge(other.addresses + beyond - PIECE);
+            assert_eq!(nobodys(), beyond);
+            wake();
+            while LOOKS.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
+            // It has looked, and either sleeps again or empties the store.
+            drop(lock());
+            STEPS.fetch_sub(1, Ordering::Relaxed);
+            wake();
+            assert!(run.join().unwrap());
+            assert_eq!(counts::counts().isolates - before, 1);
+        });
+    }
+
     /// Two programs could take turns with what no share needs, and a run that needs it would never begin.
     #[test]
     fn what_a_run_waits_for_goes_to_no_program() {
@@ -2520,12 +2578,75 @@ mod tests {
         assert!(beyond > MIB, "{beyond}");
         assert_eq!(lock().taken, taken);
 
-        let short_from = (CHARGED.load(Ordering::Relaxed) + ROOM - taken) / PIECE;
-        let open = STEPS.swap(short_from as u64, Ordering::Relaxed);
+        let short_from = ((CHARGED.load(Ordering::Relaxed) + ROOM - taken) / PIECE) as u64;
+        let open = STEPS.swap(short_from, Ordering::Relaxed);
         assert!(program.recount(scope, true));
-        STEPS.store(short_from as u64 + 1, Ordering::Relaxed);
+        // What V8 keeps of others is not its fault.
+        STEPS.store(short_from + 1, Ordering::Relaxed);
+        THEN.set(Some(Box::new(move || {
+            STEPS.store(short_from, Ordering::Relaxed);
+        })));
+        assert!(program.recount(scope, true));
+        THEN.set(Some(Box::new(move || {
+            STEPS.store(short_from + 1, Ordering::Relaxed);
+        })));
+        STEPS.store(short_from + 1, Ordering::Relaxed);
         assert!(!program.recount(scope, true));
         STEPS.store(open, Ordering::Relaxed);
+    }
+
+    /// The question is the first thing its neighbour hears, and V8 takes memory for that under a lock of the neighbour. If whoever
+    /// asks were lost there, nobody could stop the neighbour any more.
+    #[test]
+    fn whoever_asks_is_not_lost_with_a_lock_of_a_neighbour() {
+        if !is_alone("heap::tests::whoever_asks_is_not_lost_with_a_lock_of_a_neighbour") {
+            return;
+        }
+        let neighbour = program();
+        let _inside = neighbour.enter();
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        neighbour.run(scope);
+        let _scope = &mut v8::ContextScope::new(scope, context);
+        let is_back = Arc::new(AtomicBool::new(false));
+        let is_over = is_back.clone();
+        let hears = crate::run::tests::on_a_thread(move |running| {
+            let account = running.control.memory.clone();
+            malloc::without_room(&account, || ask_all(Question::Look));
+            is_over.store(true, Ordering::Release);
+        });
+        while !is_back.load(Ordering::Acquire) {
+            assert_ne!(hears.try_recv(), Ok("leaving"));
+            thread::yield_now();
+        }
+        assert_eq!(lock().asked[Question::Look as usize], 1 << neighbour.slot);
+    }
+
+    #[test]
+    fn the_next_program_in_a_slot_is_asked_too() {
+        if !is_alone("heap::tests::the_next_program_in_a_slot_is_asked_too") {
+            return;
+        }
+        let mut slots = Vec::new();
+        for _ in 0..2 {
+            let program = program();
+            slots.push(program.slot);
+            ask_all(Question::Look);
+            assert_eq!(lock().asked, [0; 2], "it has not begun");
+            let _inside = program.enter();
+            let mut isolate = counts::isolate(v8::CreateParams::default());
+            v8::scope!(let scope, &mut isolate);
+            let context = counts::context(scope);
+            program.run(scope);
+            let _scope = &mut v8::ContextScope::new(scope, context);
+            // It ends without an answer.
+            ask_all(Question::Look);
+            ask_all(Question::Count);
+            assert_eq!(lock().asked, [1 << program.slot; 2]);
+        }
+        assert_eq!(slots[0], slots[1]);
+        assert_eq!(lock().asked, [0; 2]);
     }
 
     #[test]

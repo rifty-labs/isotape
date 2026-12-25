@@ -675,6 +675,10 @@ Whole numbers:
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
   bound, and one of the eight ends.
+  It can also happen through the [heaps](#placement) of a process, though rarely: when several programs with a large
+  `heapMiB` fill it and one of them is already past its own, another that keeps to its `heapMiB` can end with `'memory'`,
+  and the process ends as above. In the default placement these are all one tenant's. Otherwise fewer runs in a process
+  (`maxRuns`) or a smaller `heapMiB` make it less likely.
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
@@ -1305,8 +1309,9 @@ next `input`.
   so many it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
   customer come under many names.
 - **In `'shared-process'` a program that takes more than its part of the heaps interrupts the others for a moment,** once less than
-  128 MiB is left beside the parts of all: isotape asks V8 what each of them has. That is at most one question to each of them
-  for every 256 KiB that the one takes, and in our worst case each of seven others was asked 31 times before the one was ended.
+  128 MiB is left beside the parts of all: isotape asks V8 what each of them has. That is about one question to each of them
+  for every 256 KiB that such a program takes, for as long as it runs. It may also take less than its `heapMiB` in all and
+  never be stopped. In a test written for this each of seven others was asked 332 times.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant

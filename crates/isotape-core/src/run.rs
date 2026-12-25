@@ -890,10 +890,13 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         // Under a lock that others wait for.
         malloc::uncounted(|| state.borrow().running.outlet.waits());
     }
+    // Only what small collections have left counts there. What the program has made since then may be garbage that the next
+    // one takes, and a full one for that would come at each wait.
+    control.garbage.tell();
     loop {
         // Each time: it may have collected its garbage meanwhile.
         if !called {
-            isolate::sleeps(scope);
+            heap::sleeps(scope);
         }
         match control.wait(due) {
             News::Stopped => return Err(End::Stopped),
