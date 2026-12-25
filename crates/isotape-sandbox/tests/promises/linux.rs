@@ -29,6 +29,7 @@ pub fn main() -> ExitCode {
             orphan,
             wakes,
             waits,
+            interrupted_waits,
             many_threads,
             early_thread,
             late_thread,
@@ -67,6 +68,7 @@ pub fn main() -> ExitCode {
             it_ends_with_its_parent,
             it_cannot_wake_others,
             an_answered_wait_leaves_the_error_number_alone,
+            an_answered_wait_lets_other_calls_be_answered,
             many_threads_have_random_numbers,
             threads_may_read_files_during_the_lock,
             a_file_open_during_the_lock_shares_its_number_with_nobody,
@@ -757,19 +759,78 @@ fn it_cannot_wake_others() {
 
 fn waits(_: &[String]) {
     lock(&[]);
-    // SAFETY: the place is that of this thread.
-    let errno = unsafe { &mut *libc::__errno_location() };
-    *errno = 77;
+    // SAFETY: the place is that of this thread, and nobody has a reference to it.
+    unsafe { libc::__errno_location().write(77) };
     // Nobody wakes it. It is told to look again.
     let place = &raw const IN_THE_FILE as u64;
     let wait = libc::FUTEX_WAIT as u64;
     assert_eq!(call(libc::SYS_futex, [place, wait, 7, 0, 0, 0]).unwrap(), 0);
-    say(&errno.to_string());
+    say(&io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap()
+        .to_string());
 }
 
 /// The handler runs between two steps of an honest thread.
 fn an_answered_wait_leaves_the_error_number_alone() {
     run("waits", &[]).assert_ok("77\n");
+}
+
+static TICKS: AtomicU32 = AtomicU32::new(0);
+
+/// Makes a call that has to be answered.
+extern "C" fn tick(_: c_int) {
+    // SAFETY: the place is that of this thread, and nobody has a reference to it.
+    let before = unsafe { libc::__errno_location().read() };
+    wake_shared();
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: as above.
+    unsafe { libc::__errno_location().write(before) };
+}
+
+fn interrupted_waits(_: &[String]) {
+    let moment = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 500,
+    };
+    let often = libc::itimerval {
+        it_interval: moment,
+        it_value: moment,
+    };
+    // The one that Rust makes has no room for a handler inside a handler.
+    let room = Vec::leak(vec![0_u8; 256 * 1024]);
+    let stack = libc::stack_t {
+        ss_sp: room.as_mut_ptr().cast(),
+        ss_flags: 0,
+        ss_size: room.len(),
+    };
+    // SAFETY: `tick` does only what a signal handler may do, `often` and `stack` live until the calls are over, and nobody
+    // else uses `room`, which stays.
+    unsafe {
+        assert_eq!(libc::sigaltstack(&stack, std::ptr::null_mut()), 0);
+        assert_ne!(
+            libc::signal(libc::SIGALRM, tick as *const () as usize),
+            libc::SIG_ERR
+        );
+        assert_eq!(
+            libc::setitimer(libc::ITIMER_REAL, &often, std::ptr::null_mut()),
+            0
+        );
+    }
+    lock(&[]);
+    let place = &raw const IN_THE_FILE as u64;
+    while TICKS.load(Ordering::Relaxed) < 100 {
+        let _ = call(
+            libc::SYS_futex,
+            [place, libc::FUTEX_WAIT as u64, 7, 0, 0, 0],
+        );
+    }
+    say("done");
+}
+
+/// The wait is one inside the handler of the lock, and another signal may come then.
+fn an_answered_wait_lets_other_calls_be_answered() {
+    run("interrupted_waits", &[]).assert_ok("done\n");
 }
 
 fn many_threads(_: &[String]) {

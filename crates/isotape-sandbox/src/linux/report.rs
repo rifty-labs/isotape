@@ -51,8 +51,9 @@ pub(super) fn install() -> io::Result<()> {
     // SAFETY: a zeroed `sigaction` is a valid value; the fields that matter are set below.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = on_refused as *const () as usize;
-    // On the thread's signal stack if it has one: the stack may be nearly full.
-    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    // On the thread's signal stack if it has one: the stack may be nearly full. And SIGSYS is not blocked meanwhile: the
+    // handler can wait for another thread, and what comes for this one then may make a call that has to be answered too.
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
     // SAFETY: `on_refused` has the signature SA_SIGINFO asks for and only does what a signal
     // handler may do. The set holds SIGSYS alone; it is written before it is read.
     unsafe {
@@ -182,15 +183,18 @@ fn futex_within_the_process(arguments: [u64; 6]) -> Option<c_int> {
 /// What the kernel answers to a call: a value, or an error number below zero. Leaves `errno` as the thread had it, which
 /// this handler has interrupted and which may still want to read it.
 fn result_of(call: impl FnOnce() -> c_long) -> c_int {
-    // SAFETY: the place is that of this thread, and lives as long as it does.
-    let errno = unsafe { &mut *libc::__errno_location() };
-    let before = *errno;
-    let result = match call() {
-        -1 => -*errno,
-        result => result as c_int,
-    };
-    *errno = before;
-    result
+    // SAFETY: the place is that of this thread and lives as long as it does. The C library writes there during the call, so
+    // there is no reference to it.
+    unsafe {
+        let errno = libc::__errno_location();
+        let before = errno.read();
+        let result = match call() {
+            -1 => -errno.read(),
+            result => result as c_int,
+        };
+        errno.write(before);
+        result
+    }
 }
 
 const TCGETS2: u64 = 0x802c_542a;
