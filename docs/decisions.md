@@ -67,9 +67,8 @@ ways to its compiler have to be looked through again.
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
 document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand on
 the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is no OS
-sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file, a socket, a
-call to the kernel's Mach part and a message to it are refused and that threads still work, and refuses to
-run, by name, if not. A break in any other rule only our tests on that version show, so each new macOS needs a
+sandbox on macOS. Cost: a new macOS may break it. So it is tried out, see "On macOS a process of its own" below, and isotape
+refuses to run, by name, if it does not work. A break in any other rule only our tests on that version show, so each new macOS needs a
 run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
 
 ## 2026-12-24 A small process starts the workers
@@ -122,6 +121,16 @@ a hostile one. So where tenants share a process, all its runs end past the bound
 itself and is known. A process near its bound takes no more runs. The price: a hostile tenant can end the runs of the others in its process once, and under new names again and again.
 It costs no run a wait for a process, because processes for one run hold no place in `maxProcesses`. Where all programs are of one tenant, they go one by one, by a plain count of what each has let go. That a locked worker may ask costs one descriptor on Linux,
 of its own `/proc/self/status`, opened before the lock, and `pread64` for that alone. On macOS a process may ask for its own footprint (#57).
+
+## 2026-12-25 On macOS a process of its own shows that the sandbox works
+
+Manager, on probes on GitHub's Macs. A forbidden call now ends a worker by SIGKILL, as the kernel sends it, and no longer by SIGSYS,
+which our own handler turned into a line with the name of the call. A process can neither handle nor block SIGKILL. Cost: the name of the call is only in the log of macOS, which
+only an administrator reads. And a worker can no longer try out in itself whether the signal comes. So a checker does, once for each
+starter and before a worker is used: it starts three processes that lock themselves as workers do, each does one forbidden thing, and
+each has to be ended for it. If that is not shown, for whatever reason, there is no worker. It is not the starter itself: to keep macOS from writing three crash reports at
+each start, somebody has to hold a right by which the kernel tells of the ends of processes, and no process that lives while programs
+run should have one. Cost: four short processes more at the first start.
 
 ## 2026-12-24 In `'shared-process'` there are as many processes as the heaps of the runs need
 

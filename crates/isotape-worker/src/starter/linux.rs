@@ -6,6 +6,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use super::NotShown;
+
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 
@@ -347,6 +349,19 @@ impl FirstToEnd {
     /// After it, or the starter would be among the first too.
     pub fn end(&self) -> io::Result<()> {
         self.file.write_all_at(&self.own, 0)
+    }
+}
+
+/// The lock of a worker finds out by itself here whether it works.
+pub enum Checker {}
+
+impl Checker {
+    pub fn start(_: Option<&str>) -> Option<Self> {
+        None
+    }
+
+    pub fn verdict(self) -> Result<(), NotShown> {
+        match self {}
     }
 }
 

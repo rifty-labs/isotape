@@ -99,8 +99,8 @@ service kills the process, and the runs it was meant for reject with `ISOTAPE_WO
 does so after about 5 seconds, and the runs go to a process started for them, also after an `unavailable`. They do that
 only if it never said `hello`. Both times count from when the starter
 says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
-A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
-too new for isotape just that may hang. There is no message to shut
+A time limit of the worker's own would not do: before `hello` it tries out on macOS whether its sandbox lets threads
+work, and on a version too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
 between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the
 end of the service still ends it, by way of [the starter](#the-starter).
@@ -323,8 +323,8 @@ Why like this:
 The service does not start workers itself. `isotape-worker start <program> <runs>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. Tests alone also say `start <program> <runs> <MiB> <file>`, which stands in for half of the machine's memory
-and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB or runs that are no number end the starter with a
+give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. Tests alone also say `start <program> <runs> <MiB> <file> <checker>`, which stands in for half of the machine's memory,
+for the system's level, see "Memory on Linux" and "on macOS" below, and for the checker, see "The checker"; what comes last may be left out. MiB or runs that are no number end the starter with a
 line that says so.
 
 **Orders** come on descriptor 0, each of 12 bytes, three `u32`: what to do, the number of the worker, and the number that
@@ -341,7 +341,28 @@ missing for 30 seconds, the service kills the starter. So the starter need not n
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
 A starter that cannot lock itself says `{"unavailable":"…"}`, with what the system lacks, and ends without an answer to any
-order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`.
+order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`. On macOS the same is said if the checker does
+not say that all is well.
+
+**The checker**, only on macOS. The kernel ends a worker by SIGKILL when it does something forbidden. Whether this macOS does so
+cannot be tried in a worker, which would be gone. So the starter runs `isotape-worker check` once, beside
+the first worker, and gives the service nothing of that worker, not even its number, before the checker has ended with `yes` on
+its descriptor 1. Anything else that it says there is the reason why no worker is used. If it says nothing, ends in another
+way or is not done after 15 seconds, the starter says that it could not be shown that the sandbox works. All workers end then, and the starter.
+
+`no room` is a word of its own: the system lets this user have no more processes or threads now, which says nothing about the sandbox. Then, and if there
+was no room for the checker itself, the starter ends that first worker, and refuses the order as it does if there is no room for a
+worker. With the next order it runs the checker again.
+
+- The checker starts three processes at once, `isotape-worker check <act>`. Each locks itself as a worker does and makes one
+  forbidden call: a system call (`call`), a call to the kernel's Mach part (`mach-call`), a routine called by message
+  (`routine`). There is a list of what is allowed for each of the three, and none of these calls has a rule of its own. So each shows
+  that the kernel goes by one list.
+- Such a process writes `1` when it is locked, or `0` and the reason if that fails. If it is still there after the call it writes `2`
+  (refused), `3` (went through) or `4` (failed for another reason). Only `1` and an end by SIGKILL is right.
+- macOS writes a crash report about a process that ends so, unless somebody answers the kernel's question about it. The
+  checker does that, and lets the three keep the one port the question goes by. A worker gives that port up, so for a worker that was ended macOS writes one, unless many processes crash at the same time.
+- The three end by SIGALRM after 10 seconds, and the checker after 12, if something hangs.
 
 **Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line
 each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the

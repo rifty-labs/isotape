@@ -43,8 +43,8 @@
 //! 2. Make sure that no signal mask blocks SIGSYS. A program inherits the mask of whoever
 //!    starts it, and a thread that of the thread that made it. Under a blocked SIGSYS a call
 //!    that would be reported, or answered with an error, ends the process without a word.
-//!    [`lock_down`] can unblock it for its own thread only. On macOS [`close_inherited`] does this,
-//!    and for faults, too: a thread whose fault is blocked repeats it there for ever.
+//!    [`lock_down`] can unblock it for its own thread only. macOS does not use SIGSYS. There [`close_inherited`]
+//!    unblocks the signals of faults: a thread whose fault is blocked repeats it for ever.
 //! 3. Give V8 a source of random numbers, `v8::V8::set_entropy_source` with `getrandom` behind
 //!    it. By default V8 opens `/dev/urandom` for every new isolate. The sandbox forbids that,
 //!    and V8 on its own would take the clock instead and say nothing. On macOS it asks the C library,
@@ -156,11 +156,16 @@
 //!
 //! macOS has no filter that a process writes for itself, but a sandbox with rules by name,
 //! `sandbox_init`. Browsers stand on it. Apple calls it deprecated, does not document its language and does
-//! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
-//! lock out before it returns: a file, a socket, a call to the kernel's Mach part and a message to it have to be
-//! refused, and for all but the socket SIGSYS has to come as well; a new thread has to be able to sleep, and to
-//! handle a fault. **That may hang** where macOS has changed. Whoever starts this process has to wait for its word
-//! with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
+//! not support rules of others, so a new version of macOS may break it. That is why the lock is tried out:
+//!
+//! - in the process itself, by [`lock_down`] before it returns: a socket has to be refused; a new thread has to be able to
+//!   sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has to wait for
+//!   its word with a time limit and end it then;
+//! - in three processes that lock themselves in the same way, by `check`, which exists only on macOS. A system call, a call to
+//!   the kernel's Mach part and a message to it have to be refused, and the kernel has to end the process for it. **Do not use a
+//!   locked process before `check` has said once that all is well**: [`lock_down`] cannot know it.
+//!
+//! macOS 15.8 is the oldest version it accepts.
 //!
 //! The lock consists of
 //!
@@ -169,7 +174,8 @@
 //! - **rights to send messages** to services of the system. A process has some from its start, and the
 //!   rules do not take them. [`close_inherited`] gives them back, and [`lock_down`] fails if one is there;
 //! - **descriptors and the environment**, as on Linux. One variable stays: `TZ=UTC`;
-//! - **no core dump**. The system's crash reporter still writes its report, with registers and stacks.
+//! - **no core dump**. The system's crash reporter still writes its report, with registers and stacks, but none
+//!   about the three processes of `check`.
 //!
 //! What an owned process can do there and not on Linux:
 //!
@@ -183,9 +189,8 @@
 //!
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
 //!
-//! A forbidden call ends the process by SIGSYS and one line, as on Linux. The line has no path, and it
-//! can be wrong about the call: macOS tells the process and not the thread that made it. The log of the
-//! system has it right, and the line has the command that asks it. Some acts only get an error, because
+//! A forbidden call ends the process by SIGKILL and without a line: the kernel does it. The log of the system
+//! has the call, and docs/api.md the command that asks it. Some acts only get an error, because
 //! the call itself is needed or macOS does not ask about it by its number: a signal to another process,
 //! a question about another process. For a process that does not exist `kill` answers just that.
 //! `sendto` gets an error, too: the C library complains to the system's log by it. So does `socket`: the lock
@@ -198,13 +203,19 @@
 //! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
 //! calls for each. The lock: compiling the rules, a list of the open descriptors, one connection to the
 //! system's log, a list of the rights again, one thread. After that the kernel looks at its rules before
-//! each system call.
+//! each system call. `check` costs four short processes, once for all that are started later.
 
-#[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod line;
+
+/// Only on macOS, where the lock has to be tried out in processes of their own.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use system::{Act, NotShown, check, try_out};
+
+/// For the tests of `check`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[doc(hidden)]
+pub use system::{do_and_tell, end_within};
 
 #[cfg_attr(
     all(target_os = "linux", target_arch = "x86_64"),
@@ -244,7 +255,7 @@ pub struct Closed {
 /// started with. Libraries that want such a service later (notifications, users, network names) get an
 /// error or, once the lock is on, may end the process by a forbidden call. A crash reporter that the
 /// service has set for itself and its programs hears nothing of this process any more. And it fixes the time
-/// zone to UTC, and makes sure that SIGSYS and the signals of faults are neither blocked nor ignored.
+/// zone to UTC, and makes sure that the signals of faults are neither blocked nor ignored.
 ///
 /// Where isotape has no sandbox this does nothing, and [`lock_down`] says so.
 ///
@@ -258,7 +269,12 @@ pub struct Closed {
 /// not even to close it. Nothing uses a pointer into the environment that is older than the call.
 pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {
     // SAFETY: the contract is the same.
-    unsafe { system::close_inherited(keep)? };
+    unsafe {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        system::close_inherited(keep, system::Crashes::ToldToNobody)?;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        system::close_inherited(keep)?;
+    }
     Ok(Closed {
         kept: keep.iter().map(AsRawFd::as_raw_fd).collect(),
     })
