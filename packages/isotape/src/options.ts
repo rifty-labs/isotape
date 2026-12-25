@@ -37,14 +37,14 @@ const limitRanges = {
   hostCalls: [64, 1, 1024],
 } satisfies { readonly [name in keyof Limits]-?: readonly number[] };
 
-const poolNames = [...Object.keys(poolRanges), "placement", "cacheDirectory"];
+const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory"];
 const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
 const prepareNames = ["trustedCode", "modules", "limits"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
 /** `mostTenants` is for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number } & { readonly [name in keyof typeof poolRanges]: number };
+export type PoolOptions = { readonly shared: boolean; readonly keepsReady: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -64,15 +64,17 @@ export interface RunRequest {
 
 export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   checkNames(options, "The options of `new Isotape`", "", poolNames);
-  const { placement = "process-per-tenant", cacheDirectory } = options;
+  const { placement = "process-per-tenant", keepReady = "auto", cacheDirectory } = options;
   if (placement !== "process-per-tenant" && placement !== "shared-process") {
     throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
   }
+  if (keepReady !== "nothing" && keepReady !== "auto") throw wrong("keepReady", keepReady, "'nothing' or 'auto'");
   if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
     throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
   }
   return {
     shared: placement === "shared-process",
+    keepsReady: keepReady === "auto",
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
     ...readNumbers(options, "", poolRanges),

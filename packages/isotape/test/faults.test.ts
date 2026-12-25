@@ -91,7 +91,7 @@ test("a process killed in the middle of a call, and of an answer", time, async (
 });
 
 test("cancel during a loop, during a call, and as the run ends", time, async (t) => {
-  const { run, busy } = open(t, { maxProcesses: 1 });
+  const { run, busy } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const cancelled = async (start: (signal: AbortSignal) => Promise<RunResult>, ms: number) => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), ms);
@@ -214,7 +214,7 @@ test("a cancel is not held up by a large answer", time, async (t) => {
 });
 
 test("a run after a large answer that nobody read has a clean pipe", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const result = await run("a", {
     code: "export default async (_, host) => { host.large(); await host.small(); return 1; }",
     // Bytes would go by a file.
@@ -254,7 +254,7 @@ test("a stopped process with large answers: they wait here, and the socket holds
 const DEAF = "export default () => [].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
 
 test("a program that ignores its stop costs its process, but not the runs beside it or after it", time, async (t) => {
-  const { run, held } = open(t, { maxProcesses: 2 });
+  const { run, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   const beside = await held("a");
   const [left] = workers();
   // Processor time, or on a busy machine it could be stopped before it gets there.
@@ -326,7 +326,7 @@ for (const placement of ["shared-process", "process-per-tenant"] as const) {
   });
 
   test(`with \`maxProcesses: 1\` a process that was lost keeps nobody waiting: ${placement}`, time, async (t) => {
-    const { run, held } = open(t, { placement, maxProcesses: 1 });
+    const { run, held } = open(t, { placement, maxProcesses: 1, keepReady: "nothing" });
     const beside = await held("hostile");
     const [lost] = workers();
     assert.equal((await run("hostile", { code: DEAF, limits: { cpuMs: 100 } })).status, "limit");
@@ -425,13 +425,13 @@ test("the worker processes end with a thread of Node that ends without `close`",
       .then(([{ Isotape }, { starters, workers }]) => {
         const code = "export default (_, host) => { host.begins(); for (;;); }";
         const host = { begins: () => parentPort.postMessage([...starters(), ...workers()]) };
-        return new Isotape({ maxProcesses: 1 }).run({ tenant: "a", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
+        return new Isotape({ keepReady: "nothing" }).run({ tenant: "a", code, host, limits: { cpuMs: 60000, wallMs: 60000 } });
       });
   `;
   const thread = new Worker(script, { eval: true });
   t.after(() => thread.terminate());
   const [ids] = (await once(thread, "message")) as [number[]];
-  // With one place there is no spare one.
+  // The one that starts them, and the one of `a`.
   assert.equal(ids.length, 2);
   await thread.terminate();
   // Not `isKnown`: nobody in that thread looks any more how its child ended, so the system still knows that.
