@@ -29,7 +29,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,7 @@ struct Bound {
     steps: usize,
     /// The least that was found since the process came past the bound, and since the last of them had to stop.
     least: Option<[Found; 2]>,
-    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, see [`BACK`].
+    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, see [`BACK`], or has had no program for a while.
     waited: Duration,
     /// As much of that went past the bound. The rest went near it.
     waited_past: Duration,
@@ -173,8 +173,8 @@ static IS_BOUND: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 static LIMITS: AtomicUsize = AtomicUsize::new(0);
 
-/// Isolates whose program has ended.
-static LEAVING: AtomicUsize = AtomicUsize::new(0);
+/// Isolates whose program has ended. For a moment it can be one too few: the isolate can be gone before [`one_leaves`] is through.
+static LEAVING: AtomicIsize = AtomicIsize::new(0);
 /// How many isolates are gone, of all.
 static GONE: AtomicUsize = AtomicUsize::new(0);
 
@@ -269,7 +269,8 @@ impl Place {
         // `array_buffer_bytes` can be any number, and here they are added up: more than 1 TiB is no limit.
         let limits = limits.heap_bytes + limits.array_buffer_bytes.min(1 << 40);
         LIMITS.fetch_add(limits, Ordering::Relaxed);
-        RUNS.fetch_add(1, Ordering::Relaxed);
+        // Whoever sees the run has to see its limits.
+        RUNS.fetch_add(1, Ordering::Release);
         Self {
             limits,
             is_over: AtomicBool::new(false),
@@ -302,6 +303,10 @@ pub(crate) fn places() -> (usize, usize) {
 /// The program of an isolate that is there has ended.
 pub(crate) fn one_leaves() {
     LEAVING.fetch_add(1, Ordering::Relaxed);
+}
+
+fn is_anybody_leaving() -> bool {
+    LEAVING.load(Ordering::Acquire) > 0
 }
 
 /// An isolate is gone. `had_ended`: [`one_leaves`] was called for it.
@@ -430,8 +435,9 @@ impl Bound {
         are_strangers: bool,
         now: Instant,
     ) -> (Step, Instant) {
-        // Nobody was there for a while, so the last look says nothing. But short programs, one after the other, do not
-        // put the second look off, and neither does a look that comes late.
+        // Nobody was there for a while, so the last look says nothing, and whoever comes now is not to pay for it. We cannot know
+        // whether the process was past its bound all that time. What that leaves open: docs/memory.md, "How far can a process be above it?".
+        // But short programs, one after the other, do not put the second look off, and neither does a look that comes late.
         let is_new = self
             .next
             .zip(self.began)
@@ -612,7 +618,7 @@ pub(crate) fn act(
         kept_pages::give_back(gone);
     }
     // In this order: see `one_is_gone`.
-    let is_anybody_leaving = LEAVING.load(Ordering::Acquire) > 0;
+    let is_anybody_leaving = is_anybody_leaving();
     let leaves = if is_anybody_leaving || GONE.load(Ordering::Acquire) != gone || !is_given_back {
         Leaves::Ended
     } else if running.iter().any(|account| account.is_leaving()) {
@@ -620,6 +626,7 @@ pub(crate) fn act(
     } else {
         Leaves::Nobody
     };
+    let least = bound.least;
     let (step, next) = bound.step(found, leaves, are_strangers, now);
     let all_go = match step {
         Step::Nothing => return (Some(next), None),
@@ -629,7 +636,14 @@ pub(crate) fn act(
                 goes.stop_for_all();
                 return (Some(next), None);
             }
-            None => true,
+            None => {
+                // As after `Step::All`: nobody waits for one that goes.
+                bound.is_worn_out = true;
+                bound.was = Where::Past;
+                bound.steps -= 1;
+                bound.least = least.map(|least| least.map(|least| least.least(found)));
+                true
+            }
         },
         Step::All => true,
     };
@@ -1378,6 +1392,71 @@ mod tests {
         assert_eq!(looks(Some(later), later), None);
         let all_go = Some(WornOut { all_go: true });
         assert_eq!(looks(Some(later), later + SOON), all_go);
+    }
+
+    /// When the only program of a tenant has to go, that is the end of the process, as when all have to.
+    #[test]
+    fn whoever_comes_after_the_last_one_had_to_go_goes_with_the_process() {
+        if !is_alone(
+            "process::tests::whoever_comes_after_the_last_one_had_to_go_goes_with_the_process",
+        ) {
+            return;
+        }
+        bound_process(|| Ok(1 << 50));
+        let start = Instant::now();
+        let looks = |at_look| {
+            let now = start + at_look * SOON;
+            act(look(now).unwrap(), &[&Arc::new(Account::of(1))], None, now).1
+        };
+        assert_eq!(looks(0), None);
+        for at_look in 1..4 {
+            assert_eq!(looks(at_look), Some(WornOut { all_go: true }), "{at_look}");
+            assert!(lock(&BOUND).as_ref().unwrap().is_worn_out);
+        }
+    }
+
+    /// Nobody was chosen, so the others wait no longer for that one, and what has come on top stays on top.
+    #[test]
+    fn nobody_gets_more_patience_for_a_last_one_that_had_to_go() {
+        if !is_alone("process::tests::nobody_gets_more_patience_for_a_last_one_that_had_to_go") {
+            return;
+        }
+        static HELD: AtomicUsize = AtomicUsize::new(1 << 50);
+        bound_process(|| Ok(HELD.load(Ordering::Relaxed) as u64));
+        let start = Instant::now();
+        let looks = |at_look, running: &[&Arc<Account>]| {
+            let now = start + at_look * SOON;
+            act(look(now).unwrap(), running, None, now).1
+        };
+        let [last, next, after_that] = [(); 3].map(|()| Arc::new(Account::of(1)));
+        assert_eq!(looks(0, &[&last]), None);
+        HELD.fetch_add(MEANWHILE.cast_unsigned() + MIB, Ordering::Relaxed);
+        let all_go = Some(WornOut { all_go: true });
+        assert_eq!(looks(1, &[&last]), all_go);
+        assert_eq!(lock(&BOUND).as_ref().unwrap().steps, 0);
+        // It has not heard that yet when one comes that was on its way.
+        last.stop_for_all();
+        assert_eq!(looks(2, &[&last, &next]), all_go);
+        // The least there was is known also if it is from a look that chose nobody.
+        HELD.fetch_sub(2 * MEANWHILE.cast_unsigned(), Ordering::Relaxed);
+        assert_eq!(looks(3, &[&next]), all_go);
+        HELD.fetch_add(MEANWHILE.cast_unsigned() + MIB, Ordering::Relaxed);
+        next.stop_for_all();
+        assert_eq!(looks(4, &[&next, &after_that]), all_go);
+    }
+
+    /// One thread says that a program has ended, and another that its isolate is gone.
+    #[test]
+    fn an_isolate_can_be_gone_before_it_is_said_that_it_leaves() {
+        if !is_alone("process::tests::an_isolate_can_be_gone_before_it_is_said_that_it_leaves") {
+            return;
+        }
+        one_is_gone(true);
+        assert!(!is_anybody_leaving());
+        one_leaves();
+        assert!(!is_anybody_leaving());
+        one_leaves();
+        assert!(is_anybody_leaving());
     }
 
     /// V8 may keep its pages for a while, and nobody is to go for those.

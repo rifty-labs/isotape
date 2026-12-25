@@ -206,7 +206,8 @@ them](memory.md#what-are-the-small-blocks-that-threads-keep)
 
 **This sum is also [the bound](#a-whole-process-has-a-bound) of the process,** for the runs that it has at that moment.
 The process can pass it for a moment, and a hostile tenant can keep it above for [some
-seconds](memory.md#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256.
+seconds](memory.md#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256, with one exception
+that is told there.
 
 To this add what you give the process: the source texts and prepared states it keeps, with their compiled forms, its
 shared bytes, in full for each run that gets them, and the environment that it keeps loaded for the next run. The bound
@@ -1478,8 +1479,9 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 - **All processes together can take more than the machine has.** Neither [`maxProcesses`](#memory-to-plan-for) nor the
   bound of one process prevents it: put [a limit around your service](#a-limit-around-your-service). Whose runs are lost
   then [may not be fair](#when-memory-runs-out), and your service can end too.
-- **A process can be above its bound** for [some seconds](memory.md#how-far-can-a-process-be-above-it), and one program
-  can pass its own `heapMiB` or working memory by [no fixed figure](#memory-of-a-program).
+- **A process can be above its bound** for [some seconds](memory.md#how-far-can-a-process-be-above-it), with one
+  exception that is told there, and one program can pass its own `heapMiB` or working memory by [no fixed
+  figure](#memory-of-a-program).
 - **A program that does not stop** keeps a processor and all its memory for [up to 15
   seconds](#programs-that-do-not-stop) after the stop, 20 in a rare case, and a tenant can bring new ones.
 - **Not all that a run causes counts toward its limits:** what it writes to [shared bytes](#shared-bytes), the time in
