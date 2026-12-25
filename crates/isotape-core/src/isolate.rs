@@ -486,26 +486,41 @@ pub(crate) fn lose_in_malloc() -> ! {
 
 /// Whether V8 has this thread in `Atomics.wait`, or in what WebAssembly has like it.
 ///
+/// Can be called inside `malloc`, as `sample_this_thread` can.
+pub(crate) fn is_in_atomics_wait() -> bool {
+    /// Of `v8::StateTag`. V8 promises that the numbers stay.
+    const ATOMICS_WAIT: u16 = 7;
+    let mut of_us = Sample::default();
+    // SAFETY: `of_us` is a whole `Sample`.
+    unsafe { sample_this_thread(&mut of_us) };
+    of_us.state == ATOMICS_WAIT
+}
+
+/// `v8::SampleInfo`. V8 writes as much as its own has, whatever the size of this one is.
+#[repr(C)]
+#[derive(Default)]
+struct Sample {
+    _frames: [usize; 4],
+    state: u16,
+    _embedder: [u16; 3],
+}
+
+/// Has V8 say in `into` what this thread does. Does nothing if no isolate is entered here.
+///
 /// Can be called inside `malloc`: V8 made this for profilers that interrupt a thread anywhere, so it neither
 /// allocates nor waits for a lock. It goes on to walk the stack, also where no frame is asked for, and that
 /// it must not do here: `NO_STACK` keeps it from the first step.
-pub(crate) fn is_in_atomics_wait() -> bool {
+///
+/// # Safety
+///
+/// `into` can be written to for the size of a `Sample`.
+unsafe fn sample_this_thread(into: *mut Sample) {
     /// `v8::RegisterState`: `pc`, `sp`, `fp`, `lr`, and a pointer that may be null.
     #[repr(C)]
     struct Registers([usize; 5]);
     /// V8 reads the stack only from `sp` up to where it was entered. From here up there is nothing.
     /// With 0 every address was on the stack for it, and it read at 0.
     const NO_STACK: Registers = Registers([0, usize::MAX, 0, 0, 0]);
-    /// `v8::SampleInfo`
-    #[repr(C)]
-    #[derive(Default)]
-    struct Sample {
-        _frames: [usize; 4],
-        state: u16,
-        _embedder: [u16; 3],
-    }
-    /// Of `v8::StateTag`. V8 promises that the numbers stay.
-    const ATOMICS_WAIT: u16 = 7;
     unsafe extern "C" {
         // The `v8` crate does not have these. Should V8 rename them, this does not link.
         #[link_name = "_ZN2v87Isolate13TryGetCurrentEv"]
@@ -521,15 +536,13 @@ pub(crate) fn is_in_atomics_wait() -> bool {
     }
     // SAFETY: reads a variable of this thread.
     let isolate = unsafe { current() };
-    let mut of_us = Sample::default();
     if !isolate.is_null() {
         // SAFETY: the isolate is entered on this thread, so nobody else takes it down meanwhile. While this thread
         // does, or makes it, it runs no program and has no context, and V8 stops before it looks at one. V8 only
         // reads the registers, finds no address between `sp` and the end of the stack, so it reads none, writes no
-        // frame, as there is room for none, and fills the sample.
-        unsafe { sample(isolate, &NO_STACK, ptr::null_mut(), 0, &mut of_us) };
+        // frame, as there is room for none, and fills the sample. That is no larger than `Sample`: a test looks.
+        unsafe { sample(isolate, &NO_STACK, ptr::null_mut(), 0, into) };
     }
-    of_us.state == ATOMICS_WAIT
 }
 
 /// No program is at fault, so there is nobody to report to.
@@ -609,5 +622,77 @@ mod tests {
         drop(isolate);
         assert_ne!(collections.full.get(), 0, "it has to be tried");
         assert_eq!(collections.began_beside_the_program.get(), 0);
+    }
+
+    thread_local! {
+        static IN_FRONT: Cell<Option<InFront>> = const { Cell::new(None) };
+    }
+
+    /// A `Sample` with memory behind it that nobody has a reason to write to.
+    #[repr(C)]
+    struct InFront {
+        sample: Sample,
+        behind: [u8; 256],
+    }
+
+    /// V8 writes as much as a `v8::SampleInfo` has in its own headers. If this fails after an update of V8, compare
+    /// `Sample` with that.
+    #[test]
+    fn v8_writes_nothing_behind_a_sample() {
+        // A field V8 adds is most likely 0 or null here.
+        const UNTOUCHED: u8 = 0xA5;
+        // Of `v8::StateTag`: a program runs, and a function that it calls is part of that. No state is `NONE`.
+        const JS: u16 = 0;
+        const NONE: u16 = u16::MAX;
+        engine::start(engine::abort);
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        // Called by a program, as in `Atomics.wait`: without one V8 stops earlier.
+        let function = v8::Function::builder(
+            |_: &mut v8::PinScope<'_, '_>,
+             _: v8::FunctionCallbackArguments<'_>,
+             _: v8::ReturnValue<'_, v8::Value>| {
+                let mut in_front = InFront {
+                    sample: Sample {
+                        state: NONE,
+                        ..Sample::default()
+                    },
+                    behind: [UNTOUCHED; 256],
+                };
+                // SAFETY: a `Sample` is the first in there. The pointer is one to all of it, so that what V8 may write
+                // behind the sample is still ours.
+                unsafe { sample_this_thread((&raw mut in_front).cast()) };
+                IN_FRONT.set(Some(in_front));
+            },
+        )
+        .build(scope)
+        .unwrap();
+        let name = v8::String::new(scope, "look").unwrap();
+        let global = context.global(scope);
+        global.set(scope, name.into(), function.into()).unwrap();
+        let source = v8::String::new(scope, "look()").unwrap();
+        let origin = v8::ScriptOrigin::new(
+            scope,
+            name.into(),
+            0,
+            0,
+            false,
+            0,
+            None,
+            false,
+            false,
+            false,
+            None,
+        );
+        let script = counts::script(scope, source, &origin).unwrap();
+        script.run(scope).unwrap();
+        let InFront { sample, behind } = IN_FRONT.take().expect("the program has called it");
+        assert_eq!(
+            sample.state, JS,
+            "V8 has filled it, and this is in its place"
+        );
+        assert_eq!(behind, [UNTOUCHED; 256]);
     }
 }
