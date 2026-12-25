@@ -2551,8 +2551,16 @@ pub(crate) mod tests {
     /// An isolate in which code can run, for a run that has begun.
     #[cfg(feature = "ptrcomp")]
     fn in_an_isolate(running: &Arc<Running>, body: impl FnOnce(&mut v8::PinScope<'_, '_>)) {
+        in_an_isolate_of(&Program::new(""), running, body);
+    }
+
+    fn in_an_isolate_of(
+        program: &Program,
+        running: &Arc<Running>,
+        body: impl FnOnce(&mut v8::PinScope<'_, '_>),
+    ) {
         let share = running.share().unwrap();
-        let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+        let mut isolate = RunIsolate::new(program, running.clone(), share);
         v8::scope!(let scope, &mut isolate.isolate);
         let context = counts::context(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
@@ -2610,6 +2618,31 @@ pub(crate) mod tests {
                 other
             })
             .collect()
+    }
+
+    /// The same, and one more that has taken all but a step or two and waits itself.
+    #[cfg(feature = "ptrcomp")]
+    fn fill_the_range_to_the_end(
+        leave: &Arc<std::sync::Barrier>,
+    ) -> Vec<std::thread::JoinHandle<()>> {
+        let mut others = fill_the_range(leave);
+        let (fills, has_filled) = mpsc::channel();
+        let leaves = leave.clone();
+        others.push(std::thread::spawn(move || {
+            let (running, _hears) = running(1);
+            in_an_isolate(&running, |scope| {
+                evaluate(scope, MAKE);
+                ONCE_IT_WAITS.set(Some(Box::new(move || {
+                    fills.send(()).unwrap();
+                    leaves.wait();
+                })));
+                while WAITS.get() == 0 {
+                    evaluate(scope, "make(20)");
+                }
+            });
+        }));
+        has_filled.recv().unwrap();
+        others
     }
 
     /// V8 collects garbage a last time for a buffer too. That needs no room here, and who has filled the range is no reason to wait.
@@ -2758,6 +2791,101 @@ pub(crate) mod tests {
         }
     }
 
+    /// V8 has a limit for old objects alone, and that is less than `heapMiB`. The room for new ones, also if it is empty, is no reason to
+    /// tell a program that its heap is full.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_with_a_large_heap_that_is_not_full_waits_for_room_for_machine_code_too() {
+        if !is_alone(
+            "run::tests::a_program_with_a_large_heap_that_is_not_full_waits_for_room_for_machine_code_too",
+        ) {
+            return;
+        }
+        let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
+        let others = fill_the_range_to_the_end(&leave);
+        let (says, waited) = mpsc::channel();
+        let hears = on_a_thread(move |running| {
+            in_an_isolate(running, |scope| {
+                evaluate(scope, MAKE);
+                // 104 of the 112 MiB that V8 lets old objects have.
+                evaluate(
+                    scope,
+                    "const held = Array.from({ length: 13312 }, () => new Array(1000).fill(1.5)); 0",
+                );
+                ONCE_IT_WAITS.set(Some(Box::new(move || {
+                    leave.wait();
+                })));
+                evaluate(scope, "make(450); make(450)");
+                says.send((running.control.is_stopped(), WAITS.get()))
+                    .unwrap();
+            });
+        });
+        assert_eq!(hears.recv().ok(), None);
+        assert_eq!(waited.try_recv(), Ok((false, 1)));
+        for other in others {
+            other.join().unwrap();
+        }
+    }
+
+    /// With small objects V8 comes to its limit bit by bit. Then the program is told to stop and does not wait. A large object, or a table that
+    /// grows, goes far beyond the limit in one request, while the heap is not full yet. Then it may wait, and is stopped after that.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_whose_heap_is_full_is_stopped_also_if_others_have_the_room_for_machine_code() {
+        if !is_alone(
+            "run::tests::a_program_whose_heap_is_full_is_stopped_also_if_others_have_the_room_for_machine_code",
+        ) {
+            return;
+        }
+        let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
+        let others = fill_the_range_to_the_end(&leave);
+        const LIST: &str = "let all; for (;;) all = { all, b: 1.5 }";
+        const ARRAYS: &str = "const all = []; for (;;) all.push(new Array(1000).fill(1.5))";
+        const LARGE: &str = "const all = []; for (;;) all.push(new Array(400000).fill(1.5))";
+        const TABLE: &str = "const all = new Map(); for (let i = 0; ; i++) all.set(i, i)";
+        const ONE: &str = "const all = []; for (;;) all.push(1.5)";
+        for (heap_mib, is_bit_by_bit, fills) in [
+            (8, true, LIST),
+            (8, true, ARRAYS),
+            (8, false, LARGE),
+            (8, false, TABLE),
+            (8, false, ONE),
+            (128, true, ARRAYS),
+            (128, false, LARGE),
+            (128, false, ONE),
+        ] {
+            let limits = Limits {
+                heap_bytes: heap_mib << 20,
+                ..Limits::default()
+            };
+            let (running, hears) = running_within(&limits, 0);
+            let mut program = Program::new("");
+            program.limits = limits;
+            let (says, ended) = mpsc::channel();
+            threads::run(Box::new(move || {
+                isolate::guarded(&running, || {
+                    in_an_isolate_of(&program, &running, |scope| {
+                        // The thread may have had another one before.
+                        WAITS.set(0);
+                        let ends = comes_to_its_end(scope, fills);
+                        let waits = is_bit_by_bit && WAITS.get() > 0;
+                        says.send((ends, running.control.is_stopped(), waits))
+                            .unwrap();
+                    });
+                });
+            }))
+            .unwrap();
+            // Nothing is said if the thread is not lost.
+            assert_eq!(hears.recv().ok(), None, "{heap_mib} MiB: {fills}");
+            let ended = ended.try_recv();
+            assert_eq!(ended, Ok((false, true, false)), "{heap_mib} MiB: {fills}");
+        }
+        leave.wait();
+        for other in others {
+            other.join().unwrap();
+        }
+    }
+
     /// V8 needs machine code for each function that a WebAssembly module exports with a signature of its own. If it finds no room for that it
     /// collects garbage twice, says nothing of a last time, and gives the thread up. Here there is hardly a step left, until this one
     /// waits.
@@ -2785,23 +2913,7 @@ pub(crate) mod tests {
                 section(10, each(() => [2, 0, 11])),
             ].flat())))); 0";
         let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
-        let mut others = fill_the_range(&leave);
-        let (fills, has_filled) = mpsc::channel();
-        let leaves = leave.clone();
-        others.push(std::thread::spawn(move || {
-            let (running, _hears) = running(1);
-            in_an_isolate(&running, |scope| {
-                evaluate(scope, MAKE);
-                ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    fills.send(()).unwrap();
-                    leaves.wait();
-                })));
-                while WAITS.get() == 0 {
-                    evaluate(scope, "make(20)");
-                }
-            });
-        }));
-        has_filled.recv().unwrap();
+        let others = fill_the_range_to_the_end(&leave);
         let (says, waited) = mpsc::channel();
         let hears = on_a_thread(move |running| {
             in_an_isolate(running, |scope| {

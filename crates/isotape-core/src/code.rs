@@ -145,10 +145,12 @@ struct OutOfReach {
     /// The steps that it has, and above [`STEPS`] since when its isolate is about to go, in microseconds after [`BEGAN`], or 0 if it is not.
     /// In one number, so nobody sees the one without the other. 0 if there is no such program.
     what: AtomicU64,
-    tenant: AtomicU32,
-    /// What it has beyond its part. That still counts for its tenant.
-    counts: AtomicUsize,
+    /// The steps that it has beyond its part, and above [`TENANT`] the tenant they still count for. In one number: the next program in this
+    /// slot can be of another tenant.
+    counts: AtomicU64,
 }
+
+const TENANT: u32 = 32;
 
 const STEPS: u32 = (RANGE_BYTES / PIECE).ilog2() + 1;
 
@@ -391,7 +393,7 @@ fn is_news(before: usize, all: usize) -> bool {
 
 fn unmark(mark: u8) {
     if let Some(slot) = usize::from(mark & !FOLLOWS).checked_sub(1) {
-        MARKED[slot].fetch_sub(1, Ordering::Relaxed);
+        MARKED[slot].fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -442,8 +444,13 @@ impl Code {
         }
         self.set(steps * PIECE);
         // Its thread may only have been late, or its isolate still has something to do.
-        let guaranteed = self.guaranteed.load(Ordering::Relaxed);
-        OUT_OF_REACH[slot].has(steps, (steps * PIECE).saturating_sub(guaranteed));
+        OUT_OF_REACH[slot].has(steps, self.beyond_its_part(steps * PIECE));
+    }
+
+    /// See [`OutOfReach::counts`].
+    fn beyond_its_part(&self, open: usize) -> u64 {
+        let beyond = open.saturating_sub(self.guaranteed.load(Ordering::Relaxed));
+        u64::from(self.tenant.load(Ordering::Relaxed)) << TENANT | (beyond / PIECE) as u64
     }
 
     /// Only the thread of the program changes it.
@@ -528,15 +535,11 @@ impl Code {
             return;
         }
         let place = &OUT_OF_REACH[self.slot.load(Ordering::Relaxed)];
-        let guaranteed = self.guaranteed.load(Ordering::Relaxed);
-        place
-            .tenant
-            .store(self.tenant.load(Ordering::Relaxed), Ordering::Relaxed);
         let since = goes_since() << STEPS;
         loop {
             place
                 .counts
-                .store(open.saturating_sub(guaranteed), Ordering::Relaxed);
+                .store(self.beyond_its_part(open), Ordering::Relaxed);
             // Nothing at all if it is gone: `since` is 0 whenever another thread can say this.
             let what = since | (open / PIECE) as u64;
             place.what.store(what, Ordering::SeqCst);
@@ -556,7 +559,8 @@ impl Code {
             OUT_OF_REACH[slot].what.store(0, Ordering::SeqCst);
         }
         has_taken(slot);
-        if MARKED[slot].load(Ordering::Relaxed) == 0 {
+        // Whoever has this slot next sees that the last mark is gone, as we do.
+        if MARKED[slot].load(Ordering::Acquire) == 0 {
             return;
         }
         for owner in &OWNERS {
@@ -577,8 +581,7 @@ impl OutOfReach {
     const fn new() -> Self {
         Self {
             what: AtomicU64::new(0),
-            tenant: AtomicU32::new(0),
-            counts: AtomicUsize::new(0),
+            counts: AtomicU64::new(0),
         }
     }
 
@@ -586,8 +589,8 @@ impl OutOfReach {
         self.what.load(Ordering::SeqCst) == 0
     }
 
-    /// If there is such a program here, it has `steps` now, and `counts` beyond its part.
-    fn has(&self, steps: usize, counts: usize) {
+    /// If there is such a program here, it has `steps` now. `counts`: see there.
+    fn has(&self, steps: usize, counts: u64) {
         if self.is_empty() {
             return;
         }
@@ -610,8 +613,8 @@ impl OutOfReach {
             self.counts.load(Ordering::Relaxed)
         };
         Err(Holds::out_of_reach(
-            self.tenant.load(Ordering::Relaxed),
-            counts,
+            (counts >> TENANT) as u32,
+            counts as u32 as usize * PIECE,
         ))
     }
 }
@@ -1235,6 +1238,13 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [true]);
     }
 
+    fn counts_of_what_stays(slot: usize) -> usize {
+        match OUT_OF_REACH[slot].look(Instant::now(), PATIENCE) {
+            Ok(_) => panic!("it goes"),
+            Err(stays) => stays.counts,
+        }
+    }
+
     /// No order reaches that program any more, whatever the reason. Its tenant has the most, but the other one has the largest
     /// program that can still be stopped.
     fn a_tenant_pays_for(cannot_be_stopped: impl Fn(&Arc<Running>)) {
@@ -1289,7 +1299,7 @@ pub(crate) mod tests {
                 PIECE
             ));
             let beyond = code.open.load(Ordering::Relaxed) - guaranteed(128 * MIB);
-            assert_eq!(OUT_OF_REACH[slot].counts.load(Ordering::Relaxed), beyond);
+            assert_eq!(counts_of_what_stays(slot), beyond);
         });
     }
 
@@ -1339,6 +1349,44 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [false, false, true]);
     }
 
+    /// The watchdog looks while one program goes and the next one gets its slot.
+    #[test]
+    fn a_tenant_does_not_pay_for_the_program_that_had_the_slot_before() {
+        if !is_alone("code::tests::a_tenant_does_not_pay_for_the_program_that_had_the_slot_before")
+        {
+            return;
+        }
+        let beyond = [(1, 200), (2, 100)];
+        let are_done = AtomicBool::new(false);
+        let mut seen = [0; 2];
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                for _ in 0..500_000 {
+                    for (tenant, beyond) in beyond {
+                        let code = Code::default();
+                        code.begin(0, tenant, 128 * MIB);
+                        code.set(guaranteed(128 * MIB) + beyond * PIECE);
+                        code.stays();
+                        code.end(0);
+                    }
+                }
+                are_done.store(true, Ordering::Relaxed);
+            });
+            while !are_done.load(Ordering::Relaxed) {
+                let Err(stays) = OUT_OF_REACH[0].look(Instant::now(), PATIENCE) else {
+                    panic!("it does not go");
+                };
+                if stays.counts == 0 {
+                    continue;
+                }
+                let is_there = (stays.tenant, stays.counts / PIECE);
+                let at = beyond.iter().position(|&it| it == is_there);
+                seen[at.unwrap_or_else(|| panic!("{is_there:?}"))] += 1;
+            }
+        });
+        assert!(seen.iter().all(|&times| times > 0), "{seen:?}");
+    }
+
     /// Whoever gives a program up does so on another thread, and it can come to its end at that moment.
     #[test]
     fn a_tenant_does_not_pay_for_a_program_that_ends_while_it_is_given_up() {
@@ -1356,7 +1404,7 @@ pub(crate) mod tests {
             0
         });
         let beyond = 50 * MIB - guaranteed(128 * MIB);
-        assert_eq!(OUT_OF_REACH[slot].counts.load(Ordering::Relaxed), beyond);
+        assert_eq!(counts_of_what_stays(slot), beyond);
         assert!(!OUT_OF_REACH[slot].is_empty());
         OUT_OF_REACH[slot].what.store(0, Ordering::Relaxed);
         code.is_out_of_reach(|| {
