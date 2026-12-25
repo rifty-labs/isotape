@@ -229,7 +229,7 @@ static ENOUGH_BELOW: AtomicUsize = AtomicUsize::new(0);
 /// there by then, a program may have it, which can last as long as that one. [`waits_in_vain`](crate::Counts::waits_in_vain) says how often
 /// that was so. No test of this module depends on how long that is: there it is
 /// over in a moment, and a wait that lost its bound would never be.
-const FREED_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 250 });
+pub(crate) const FREED_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 250 });
 
 /// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: in a
 /// build that does not count, a lost thread may keep its lock, and then nobody could say that the process
@@ -275,12 +275,27 @@ pub(crate) fn leave(say: impl FnOnce()) {
     CHANGED.notify_all();
 }
 
-/// The same, because of a thread that never comes back. So nobody waits any more for what it may have.
+/// The same, because of a thread that never comes back. So nobody waits without a bound any more for what it may have.
 pub(crate) fn leave_with_a_lost_thread(say: impl FnOnce()) {
-    lock().has_lost_a_thread = true;
+    {
+        let mut heap = lock();
+        heap.has_lost_a_thread = true;
+        if heap.leaving == Leaving::No {
+            heap.leaving = Leaving::BeingSaid;
+        }
+    }
     EMPTIED.notify_all();
     spare::a_thread_is_lost();
     leave(say);
+}
+
+/// Returns when the service knows that this process is leaving, or if `is_cancelled` says so; see [`wake`]. No run may end as
+/// "not begun" before that.
+pub(crate) fn wait_until_it_is_said(is_cancelled: impl Fn() -> bool) {
+    let mut heap = lock();
+    while heap.leaving != Leaving::Said && !is_cancelled() {
+        heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// Whether what live isolates may take, and what the runs need that wait, is no more than half of the heap. Then the
@@ -1801,7 +1816,8 @@ pub(crate) fn empty_the_store() {
 }
 
 /// The same for a program that is refused or stopped if this is not enough. That must not be for what the isolate that no run
-/// waits for still holds, so that one is gone before. What it leaves goes with the rest.
+/// waits for still holds, so that one is gone before. What it leaves goes with the rest. For the exception see
+/// [`spare::wait_until_it_is_gone`].
 fn empty_the_store_and_wait() {
     spare::let_go();
     spare::wait_until_it_is_gone();

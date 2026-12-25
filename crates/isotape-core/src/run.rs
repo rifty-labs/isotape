@@ -541,14 +541,17 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
+                let is_cancelled = || running.control.is_stopped();
+                // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
+                // be about to close what the isolate made ahead had in it. That is little, and leaves enough on one side of it.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
+                    && !spare::wait_until_it_is_gone()
                 {
-                    // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
-                    // be about to close what that isolate had in it. That is little, and leaves enough on one side of it.
-                    spare::wait_until_it_is_gone();
+                    heap::wait_until_it_is_said(is_cancelled);
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
                 }
-                let is_cancelled = || running.control.is_stopped();
                 let Some(room) = Room::make(&share, is_cancelled) else {
                     running.end_unstarted(Outcome::NotBegun);
                     return false;

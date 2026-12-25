@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use crate::heap::{self, Room};
 use crate::isolate::{self, Blank};
@@ -152,9 +153,9 @@ struct State {
     is_state_seen: bool,
     /// The isolate was ready then already.
     is_spare_seen: bool,
-    /// V8 lost a thread. If it was the one with the isolate, that never goes, and else it may wait for a lock of the lost one.
-    /// The process is leaving.
-    is_lost: bool,
+    /// V8 lost a thread, and the process is leaving. If it was the one with the isolate, that never goes. If not, its thread may
+    /// wait for a lock of the lost one, but most likely it goes as always. After this nobody waits for that any more.
+    goes_by: Option<Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -168,7 +169,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     job: None,
     is_state_seen: false,
     is_spare_seen: false,
-    is_lost: false,
+    goes_by: None,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -289,13 +290,27 @@ pub(crate) fn let_go() {
 ///
 /// If a run was just handed it: returns when it is that run's, or gone. Until then it counts as nobody's, beside the share of the
 /// run. That takes next to no time: a run that has to wait for others gives it up before.
-pub(crate) fn wait_until_it_is_gone() {
+///
+/// `false` if it is still there [some time](heap::FREED_WITHIN) after a thread was lost. It may never go then, and the process
+/// ends soon.
+pub(crate) fn wait_until_it_is_gone() -> bool {
     let mut state = lock();
-    while matches!(state.place, Place::Unwanted | Place::Taken) && !state.is_lost {
+    while matches!(state.place, Place::Unwanted | Place::Taken) {
+        let left = (state.goes_by).map(|by| by.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left.is_zero()) {
+            return false;
+        }
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
+        state = match left {
+            None => CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
+            Some(left) => {
+                let woken = CHANGED.wait_timeout(state, left);
+                woken.unwrap_or_else(PoisonError::into_inner).0
+            }
+        };
     }
+    true
 }
 
 /// V8 could not go on with an isolate that no run waited for. Its thread never comes back, and may hold a lock of V8's.
@@ -307,9 +322,10 @@ pub(crate) fn is_lost(why: Lost) {
     heap::leave_with_a_lost_thread(|| leaving(why));
 }
 
-/// It may be the one that has the isolate, or have a lock of V8's that this one waits for.
+/// Whoever waits for the isolate to go does so for a while only from now on. The first loss counts: after that none is made.
 pub(crate) fn a_thread_is_lost() {
-    lock().is_lost = true;
+    let by = Instant::now() + heap::FREED_WITHIN;
+    lock().goes_by.get_or_insert(by);
     CHANGED.notify_all();
 }
 
@@ -658,12 +674,38 @@ pub(crate) mod tests {
         }];
         for lose in lost {
             for place in [Place::Unwanted, Place::Taken] {
-                lock().is_lost = false;
+                lock().goes_by = None;
                 let hears = waits(place);
                 lose();
                 hears.recv().unwrap();
             }
         }
+        // Mostly it goes all the same, and very soon. As if the time for that were not over.
+        for place in [Place::Unwanted, Place::Taken] {
+            lock().goes_by = Some(Instant::now() + std::time::Duration::from_secs(10_000));
+            let hears = waits(place);
+            drop(reserved(None));
+            hears.recv().unwrap();
+        }
+    }
+
+    /// It has not touched its state yet, so another process can take it.
+    #[test]
+    fn a_run_that_waits_for_a_place_in_vain_has_not_begun() {
+        if !is_alone("spare::tests::a_run_that_waits_for_a_place_in_vain_has_not_begun") {
+            return;
+        }
+        let state = crate::snapshot::tests::large();
+        pretend_one_that_goes();
+        heap::tests::leave_one_place(0);
+        let (says, ended) = mpsc::channel();
+        let program = Program::new("export default m.size").snapshot(&state);
+        let _run = crate::start(program, OnCall(says, || ())).unwrap();
+        somebody_waits(&ended);
+        let (lost, _hears) = run::tests::running(0);
+        lost.lose(Lost::OutOfMemory);
+        const NOT_BEGUN: u8 = 8;
+        assert_eq!(ended.recv(), Ok(NOT_BEGUN));
     }
 
     /// How often somebody went to sleep in [`wait_until_it_is_gone`].
