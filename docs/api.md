@@ -1093,7 +1093,8 @@ functions that run had called; V8 compiles others when they are first called, in
 none is made. A run that begins before the form is ready compiles too.
 
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
-  small objects. The prepared environment, the input and the program's own data count too. A program that always has
+  small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more than
+  160 MiB of [working memory](#limits) then: V8 needs some for the form, and could not go on without it. A program that always has
   more is compiled in each run, as if it were new. A form that is there is used, whatever a run has on its heap.
 - **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the same
   text from others compile it each time, until you release that environment. If a text takes turns between two from the
@@ -1360,7 +1361,8 @@ next `input`.
   a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more
   threads at work than that. And while more than half is taken, no tenant gets a new form; with the default
-  `heapMiB` that is from 11 runs at once on. Forms that are there stay in use.
+  `heapMiB` that is from 11 runs at once on. The same goes while the programs there have more than some 1.9 GiB of
+  [working memory](#limits) together. Forms that are there stay in use.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:
   - *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all memory. Other

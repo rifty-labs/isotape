@@ -1655,6 +1655,65 @@ pub(crate) mod tests {
         process.says(Said::Ended("takes", OK));
     }
 
+    /// A thread that is lost while it makes a form costs the process, and its neighbours with it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_form_is_made_if_the_process_could_be_lost_for_it() {
+        struct Holds(usize, mpsc::Sender<Said>);
+        impl Outlet for Holds {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                let running = isolate::running_here().unwrap();
+                malloc::hold(&running.control.memory, self.0);
+            }
+            fn leaving(&self, _: Lost) {
+                self.1.send(Said::Leaving("it")).unwrap();
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.1.send(Said::Ended("it", body[0])).unwrap();
+            }
+            fn back(&self) {
+                self.1.send(Said::Back("it")).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::no_form_is_made_if_the_process_could_be_lost_for_it") {
+            return;
+        }
+        let run = |code: &KeptText, bytes: usize| {
+            let (says, said) = mpsc::channel();
+            let program = Program::new(code.clone()).host_function("go");
+            drop(start(program, Holds(bytes, says)).unwrap());
+            said
+        };
+        const MIB: usize = 1 << 20;
+        // The next bytes are too many for the program itself, or for all programs together.
+        for (own, all) in [(255 * MIB, 3200 * MIB), (0, 2040 * MIB)] {
+            let functions = "()=>{},".repeat(40_000);
+            let code = format!(
+                "const all = [{functions}]; export default (_, {{ go }}) => {{ go(); return {own} }}"
+            );
+            let code = KeptText::from(code.as_str());
+            let made = counts().forms_made;
+            assert_eq!(
+                run(&code, 0).iter().collect::<Vec<_>>(),
+                [Said::Ended("it", OK)]
+            );
+            malloc::while_others_hold(all, || {
+                let said = run(&code, own);
+                assert_eq!(said.recv(), Ok(Said::Ended("it", OK)));
+                assert_eq!(said.recv().ok(), None);
+            });
+            assert_eq!(counts().forms_made, made);
+            // It is not given up.
+            let said: Vec<_> = run(&code, 0).iter().collect();
+            assert_eq!(said, [Said::Ended("it", OK), Said::Back("it")]);
+            assert_eq!(counts().forms_made, made + 1);
+        }
+    }
+
     /// Whoever hears of the end of a run may start the next one at once, also in this process. That one
     /// must not pay for a thread that is not back yet: not with its time, and not with its life.
     #[test]

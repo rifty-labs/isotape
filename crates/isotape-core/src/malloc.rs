@@ -309,6 +309,21 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
     result
 }
 
+/// For tests: does `body` while programs that are not there hold `bytes`.
+#[cfg(test)]
+pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R {
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    let result = body();
+    TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+    result
+}
+
+/// For tests: the program of `account` holds `bytes` more from now on.
+#[cfg(test)]
+pub(crate) fn hold(account: &Account, bytes: usize) {
+    account.add(bytes);
+}
+
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
 /// others are within bounds. Returns whether they do.
 ///
@@ -709,6 +724,12 @@ pub(crate) fn would_fit(bytes: usize) -> bool {
     // SAFETY: as above.
     let account = unsafe { owner::get().as_ref() };
     account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
+}
+
+/// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
+/// is held in all. Nobody can stop such a program any more.
+pub(crate) fn would_fit_after_the_end(bytes: usize) -> bool {
+    would_fit(bytes) && TOTAL.load(Ordering::Relaxed).saturating_add(bytes) <= PROCESS_STOP_AT
 }
 
 /// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
