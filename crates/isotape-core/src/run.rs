@@ -516,15 +516,19 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other.
     let by = if malloc::too_much_left() {
-        Some(malloc::who_left_the_most())
+        Some(malloc::who_left_the_most().map(Some))
     } else if pages::too_much_code_left() {
         Some(pages::who_left_the_most_code())
     } else {
         None
     };
     if let Some(by) = by {
-        // If nobody is found, it has been given back meanwhile.
-        running.outlet.worn_out(by.unwrap_or(running.tenant()));
+        // If nothing is found, it has been given back meanwhile.
+        match by.unwrap_or(Some(running.tenant())) {
+            Some(by) => running.outlet.worn_out(by),
+            // The service ends a process that names a tenant it was never sent, and any number could be one.
+            None => running.leave(Lost::UnknownOwner),
+        }
         spare::keep_none();
     }
     let has_snapshot = program.snapshot.is_some();

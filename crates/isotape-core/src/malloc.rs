@@ -154,17 +154,17 @@ pub(crate) fn who_left_the_most() -> Option<u32> {
 }
 
 /// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
-pub(crate) fn most(tenants: impl IntoIterator<Item = (u32, usize)>) -> Option<u32> {
+pub(crate) fn most<T: Copy + Ord>(tenants: impl IntoIterator<Item = (T, usize)>) -> Option<T> {
     let most = tenants
         .into_iter()
         .max_by_key(|&(tenant, amount)| (amount, tenant));
     most.map(|(tenant, _)| tenant)
 }
 
-/// Whose program runs on this thread. 0 if none does.
-pub(crate) fn tenant() -> u32 {
+/// Whose program runs on this thread. `None` if none does, or if what it does now is [`uncounted`].
+pub(crate) fn tenant() -> Option<u32> {
     // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
-    unsafe { owner::get().as_ref() }.map_or(0, Account::tenant)
+    unsafe { owner::get().as_ref() }.map(Account::tenant)
 }
 
 /// What one program holds.

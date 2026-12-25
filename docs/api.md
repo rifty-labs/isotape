@@ -517,7 +517,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
   the process together, and then the program may have held little itself. One that filled its heap can be behind
   the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
-  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. And a program that
+  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. `unknown-owner` is a
+  mistake in isotape, and no program's doing: please report it. And a program that
   broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 
 ### Calls that were never sent
