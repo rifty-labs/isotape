@@ -609,14 +609,14 @@ mod tests {
 /// other runs must not be lost with it.
 #[cfg(all(test, feature = "ptrcomp"))]
 mod without_room {
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
 
     use isotape_protocol::Violation;
 
     use super::*;
-    use crate::heap::tests::{IS_FULL, pretend_open};
-    use crate::run::tests::{is_alone, on_a_thread};
-    use crate::{Outlet, kept_pages};
+    use crate::heap::tests::{NO_END, STEPS_LEFT, pretend_open};
+    use crate::run::tests::{is_alone, is_alone_and_dies_by, on_a_thread};
+    use crate::{Outlet, counts, kept_pages, threads};
 
     #[derive(Debug, PartialEq)]
     enum Said {
@@ -661,10 +661,10 @@ mod without_room {
         spare::keep_a_spare(move |why| leaves.send(Said::Leaving(why)).unwrap());
         let (neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
         assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
-        IS_FULL.store(true, Ordering::Relaxed);
+        STEPS_LEFT.store(0, Ordering::Relaxed);
         let left = make().unwrap_or(left);
         assert_eq!(left.recv(), Ok(Said::Leaving(Lost::OutOfMemory)));
-        IS_FULL.store(false, Ordering::Relaxed);
+        STEPS_LEFT.store(NO_END, Ordering::Relaxed);
         assert!(ends.try_recv().is_err());
         neighbour.cancel();
         assert_eq!(ends.recv(), Ok(CANCELLED));
@@ -723,5 +723,85 @@ mod without_room {
             says.send(Said::Leaving(Lost::OutOfMemory)).unwrap();
             Some(said)
         });
+    }
+
+    /// Wherever the room ends while V8 makes the isolate.
+    #[test]
+    fn that_has_room_for_a_part_of_it() {
+        const STEPS: &str = "ISOTAPE_TEST_STEPS";
+        const MANY: usize = 1000;
+        let name = "isolate::without_room::that_has_room_for_a_part_of_it";
+        let empty = || drop(counts::isolate(v8::CreateParams::default()));
+        let spare = || drop(Blank::ahead(Limits::MIN_HEAP_BYTES, 0, None));
+        let makers: [fn(); 2] = [empty, spare];
+        let Ok(given) = std::env::var(STEPS) else {
+            let with = |maker: usize, steps: usize| {
+                let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(STEPS, format!("{maker} {steps}"))
+                    .output()
+                    .unwrap();
+                assert!(ended.status.success(), "{maker} {steps}: {ended:?}");
+                String::from_utf8(ended.stdout).unwrap()
+            };
+            for maker in 0..makers.len() {
+                let said = with(maker, MANY);
+                let taken = said.lines().find_map(|line| line.strip_prefix("taken: "));
+                let taken: usize = taken.unwrap().parse().unwrap();
+                assert!((2..100).contains(&taken), "{taken}");
+                for steps in 0..taken {
+                    with(maker, steps);
+                }
+            }
+            return;
+        };
+        engine::start(engine::abort);
+        let (maker, steps) = given.split_once(' ').unwrap();
+        let make_one = makers[maker.parse::<usize>().unwrap()];
+        let steps = steps.parse().unwrap();
+        let (says, made) = mpsc::channel();
+        let make = move || {
+            STEPS_LEFT.store(steps, Ordering::Relaxed);
+            threads::run(Box::new(move || {
+                for_no_run(make_one);
+                says.send(()).unwrap();
+            }))
+            .unwrap();
+        };
+        if steps == MANY {
+            let (_neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+            assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
+            make();
+            made.recv().unwrap();
+            println!("\ntaken: {}", MANY - STEPS_LEFT.load(Ordering::Relaxed));
+        } else {
+            a_neighbour_goes_on(|| {
+                make();
+                None
+            });
+        }
+    }
+
+    /// Or it would hang: nothing begins any more in a process that has lost a thread.
+    #[test]
+    fn that_nobody_wants_to_hear_of() {
+        static WHY: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
+        fn say_so(why: &str) -> ! {
+            let says = WHY.lock().unwrap().take();
+            says.unwrap().send(why.to_owned()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let name = "isolate::without_room::that_nobody_wants_to_hear_of";
+        if !is_alone_and_dies_by(name, say_so) {
+            return;
+        }
+        let (says, said) = mpsc::channel();
+        *WHY.lock().unwrap() = Some(says);
+        STEPS_LEFT.store(0, Ordering::Relaxed);
+        crate::warm_up().unwrap();
+        let why = said.recv().unwrap();
+        assert!(why.contains(Lost::OutOfMemory.name()), "{why}");
     }
 }

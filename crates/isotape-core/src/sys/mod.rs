@@ -11,7 +11,7 @@ mod system;
 pub(crate) use printed::{Printer, take_c_output};
 #[cfg(test)]
 pub(crate) use stack::stack_left;
-pub(crate) use stack::{catch_overflows, guard_stack, lost_at_zero};
+pub(crate) use stack::{catch_overflows, guard_stack, is_lost_at_zero, lost_at_zero};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use system::{Filling, Semaphore, SharedMemory, ThreadClock, fill_random};
 

@@ -1022,7 +1022,7 @@ fn steps(start: usize, len: usize) -> Option<Range<usize>> {
 pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     let steps = steps(start, len)?;
     #[cfg(all(test, feature = "ptrcomp"))]
-    if tests::IS_FULL.load(Ordering::Relaxed) {
+    if !tests::has_room(steps.len()) {
         return Some(false);
     }
     let owners = &OWNERS[steps.clone()];
@@ -1245,8 +1245,17 @@ pub(crate) mod tests {
     use super::*;
     use crate::run::tests::is_alone;
 
-    /// V8 gets nothing more of the range, as when it is full of holes that are too small.
-    pub(crate) static IS_FULL: AtomicBool = AtomicBool::new(false);
+    /// So many steps of the range V8 gets, and then nothing more, as when it is full of holes that are too small.
+    pub(crate) static STEPS_LEFT: AtomicUsize = AtomicUsize::new(NO_END);
+    pub(crate) const NO_END: usize = usize::MAX;
+
+    pub(super) fn has_room(steps: usize) -> bool {
+        let less = |room| match room {
+            NO_END => Some(NO_END),
+            _ => usize::checked_sub(room, steps),
+        };
+        (STEPS_LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, less)).is_ok()
+    }
 
     /// So much more is nobody's.
     pub(crate) fn pretend_open(bytes: usize) {

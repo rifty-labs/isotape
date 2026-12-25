@@ -1353,7 +1353,7 @@ pub(crate) mod tests {
     }
 
     /// The same with another end of the process than to abort.
-    fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
+    pub(crate) fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             engine::start(die);
