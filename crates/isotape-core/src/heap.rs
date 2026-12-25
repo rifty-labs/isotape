@@ -4906,6 +4906,7 @@ pub(crate) mod tests {
             program.collected_once_more(|| ());
             program.collected_once_more(|| ());
             assert_eq!(program.waits_for_code.get(), last);
+            program.needs_no_room_for_code();
             last
         };
         waits_in_vain(0);

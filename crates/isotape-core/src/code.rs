@@ -278,6 +278,8 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         is_not_in_a_hurry(slot);
         return true;
     }
+    // Only that one has had as much time as this one when that is over.
+    let has_waited_for = (!left.get().is_zero()).then(|| TAKES.load(Ordering::Relaxed));
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::waits();
     let until = Instant::now() + left.get();
@@ -301,7 +303,12 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
                 ends_its_turn(slot);
                 return false;
             }
-            // There is room, and whoever has the turn had as much time for that as this one. It may need none, or be lost.
+            // There is room. Whoever has had the turn all the time may need none, or be lost. Another one keeps it, and this one goes on
+            // beside it.
+            if has_waited_for != Some(takes) {
+                is_not_in_a_hurry(slot);
+                return false;
+            }
             let _ = TAKES.compare_exchange(takes, mine, Ordering::Relaxed, Ordering::Relaxed);
         }
         is_not_in_a_hurry(slot);
@@ -1580,6 +1587,31 @@ pub(crate) mod tests {
         has_taken(2);
         assert!(waits(3));
         assert_eq!(WAITS.get(), 1);
+    }
+
+    /// There is room. If it took the turn and gave it back, the next one would take room at the same time as the one that has it.
+    #[test]
+    fn whoever_has_not_waited_for_another_leaves_it_its_turn() {
+        if !is_alone("code::tests::whoever_has_not_waited_for_another_leaves_it_its_turn") {
+            return;
+        }
+        nearly_full();
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        // A program that was told to stop, and has waited before.
+        assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
+        has_taken(2);
+        assert_eq!(takes(), Some(1));
+        // The turn goes to another one meanwhile, which has just begun.
+        ONCE_IT_WAITS.set(Some(Box::new(|| {
+            has_taken(1);
+            assert!(wait_for_room(3, &Cell::new(LONGEST_WAIT)));
+        })));
+        assert!(!wait_for_room(2, &Cell::new(Duration::from_millis(1))));
+        assert_eq!(takes(), Some(3));
+        // Or nobody takes it.
+        ONCE_IT_WAITS.set(Some(Box::new(|| has_taken(3))));
+        assert!(wait_for_room(2, &Cell::new(Duration::ZERO)));
+        assert_eq!(takes(), Some(2));
     }
 
     /// To ask one after the other can take longer than a program can wait, and its thread would be lost.

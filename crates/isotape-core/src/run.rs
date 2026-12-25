@@ -2518,7 +2518,7 @@ pub(crate) mod tests {
             evaluate(scope, A_MODULE);
             let share = isolate::watched(scope).share.clone();
             for i in 0..200 {
-                if ALL.get() == 1 {
+                if ALL.get() > 0 {
                     other.control.memory.javascript.fill_for_tests();
                 }
                 if ALL.get() < 5 {
