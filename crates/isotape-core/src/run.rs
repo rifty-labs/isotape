@@ -432,7 +432,8 @@ pub(crate) const SMALL: usize = 512;
 /// choose, see [`malloc::empty_cache_after_run`]. They go here in two cases, else see [`threads::run`]:
 ///
 /// - Among strangers, since the next run can be another tenant's. That can take 8 ms if a program has arranged it so, and
-///   the next run is not to begin with it. Runs on other threads can still wait in `malloc` meanwhile.
+///   the next run is not to begin with it. Runs on other threads can still wait in `malloc` meanwhile. [`on_thread`] does it,
+///   and here goes the little that the end of the run has left since.
 /// - Before this thread makes a spare isolate, since it can wait with that for ever.
 ///
 /// Not after each run, because a small one takes some 5% longer then.
@@ -441,7 +442,9 @@ fn on_threads(job: Job) {
     while let Some((job, spare)) = next {
         let among_strangers = job.program.among_strangers;
         let reserved = on_thread(job, spare);
-        if among_strangers || reserved.is_some() {
+        if among_strangers {
+            malloc::empty_cache();
+        } else if reserved.is_some() {
             malloc::empty_cache_after_run();
         }
         next = (reserved.and_then(Reserved::make)).map(|(job, spare)| (job, Some(spare)));
@@ -513,9 +516,16 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         running.outlet.worn_out(by.unwrap_or(running.tenant()));
         spare::keep_none();
     }
+    let has_snapshot = program.snapshot.is_some();
+    if program.among_strangers {
+        drop(program);
+        // Before the share goes. Else the next run would have room and begin on a new thread while this one waits for its turn,
+        // and so would the one after it.
+        malloc::empty_cache_after_run();
+    }
     drop(share);
     // Not on the thread of a program that had to be stopped, whatever for.
-    if program.snapshot.is_some() || !running.control.has_ended_by_itself() {
+    if has_snapshot || !running.control.has_ended_by_itself() {
         return None;
     }
     spare::reserve()
@@ -1778,6 +1788,29 @@ pub(crate) mod tests {
         process.says(Said::Stays("hostile", CANCELLED));
         process.start_small("neighbour");
         process.says(Said::Ended("neighbour", NOT_BEGUN));
+    }
+
+    /// Else there would be room for the next run, on one more thread, and nothing would bound how many wait so.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_that_waits_to_give_back_its_blocks_has_its_share_of_the_heap() {
+        if !is_alone(
+            "run::tests::a_thread_that_waits_to_give_back_its_blocks_has_its_share_of_the_heap",
+        ) {
+            return;
+        }
+        let process = Process::new();
+        let mut have_a_share = 0;
+        malloc::keep_the_turn(|| {
+            let program = Program::new("export default 1").among_strangers();
+            process.start("stranger", program, Grace::USUAL, || {});
+            process.says(Said::Ended("stranger", OK));
+            while malloc::ASKED_FOR_A_TURN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            have_a_share = heap::how_many_run();
+        });
+        assert_eq!(have_a_share, 1);
     }
 
     /// V8 collects garbage a few times more after the stop, and nothing can interrupt it. With 1 GiB

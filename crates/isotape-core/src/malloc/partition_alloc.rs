@@ -353,7 +353,7 @@ mod thread_cache {
         );
         /// `partition_alloc::ThreadCache::PurgeCurrentThread()`
         ///
-        /// Safe: it takes nothing, and does nothing on a thread without a cache. It must not be called inside of
+        /// Safe: it takes nothing, and does no harm on a thread without a cache. It must not be called inside of
         /// PartitionAlloc, and no code of ours runs there: our hooks come before it, and no signal handler calls this.
         #[link_name = "_ZN15partition_alloc11ThreadCache18PurgeCurrentThreadEv"]
         pub(super) safe fn empty();

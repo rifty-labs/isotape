@@ -913,17 +913,24 @@ pub(crate) fn empty_cache() {
     source::empty_cache();
 }
 
-/// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too.
+/// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too. And
+/// something has to bound how many wait at once, such as [the room for heaps](crate::heap::Share): each keeps a full cache, and
+/// new runs need new threads, which stay for good.
 ///
 /// One thread after the other: `malloc` holds its lock for all blocks of one size, and when several threads want it for that,
 /// one that needs a single block meanwhile seldom gets it. With 8 full caches at once its longest wait was 10 to 30 ms, and 1.5
 /// to 8 in turn, while all 8 were empty equally soon.
 pub(crate) fn empty_cache_after_run() {
+    #[cfg(test)]
+    ASKED_FOR_A_TURN.fetch_add(1, Ordering::SeqCst);
     TURNS.take(LONGEST_WAIT, empty_cache);
     counts::cache_emptied();
 }
 
 static TURNS: Turns = Turns::new();
+
+#[cfg(test)]
+pub(crate) static ASKED_FOR_A_TURN: AtomicUsize = AtomicUsize::new(0);
 
 /// Longer than 8 full caches take. A thread that has waited so long goes on without its turn: no other can keep it for ever.
 /// Unit tests see who waits by that it does not go on.
