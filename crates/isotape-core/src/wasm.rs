@@ -101,7 +101,6 @@ static OPENER: OwnScript = OwnScript::new(
     try {
       return construct(Module, args, newTarget);
     } finally {
-      // No test notices if this is missing: we know no program that needs it.
       if (begun > 0) goOn();
     }
   });
@@ -262,7 +261,7 @@ const MAX_MODULES: u32 = 256;
 const MAX_INSTANCES: u32 = 16 * 1024;
 
 /// The types one program can define, by [`wasm_size::type_weight`]: about 26,000 small ones.
-const MAX_TYPES: usize = 1024 * 1024;
+pub(crate) const MAX_TYPES: usize = 1024 * 1024;
 
 /// When programs have added this much together, the process takes no new ones. V8 has room for
 /// `V8S_TYPES`. Those that run may still add theirs, and no more than `MAX_PROGRAMS` can.
@@ -465,7 +464,12 @@ fn count_tag_or_ask(
     let counts = arguments.get(0).is_true();
     let counted = match scope.get_slot::<Gate>() {
         Some(gate) if !counts => {
-            return result.set_bool(gate.running.control.memory.is_over());
+            let is_over = gate.running.control.memory.is_over();
+            #[cfg(test)]
+            if is_over {
+                tests::stays(scope);
+            }
+            return result.set_bool(is_over);
         }
         Some(gate) => (gate.refuse_if_over()).and_then(|()| gate.count_types(TAG, None)),
         None => Err("no program runs here".into()),
@@ -556,10 +560,23 @@ impl Gate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::counts;
     use crate::run::tests::is_alone;
+
+    thread_local! {
+        /// How often a program of this thread has asked whether it can go on, and could not.
+        pub(crate) static STAYS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Nobody else ends the programs of these tests.
+    pub(super) fn stays(scope: &mut v8::PinScope<'_, '_>) {
+        STAYS.set(STAYS.get() + 1);
+        if STAYS.get() == 3 {
+            scope.terminate_execution();
+        }
+    }
 
     /// Else each run would compile it when it opens `WebAssembly`, and no count of ours would tell.
     #[test]

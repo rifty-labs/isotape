@@ -78,19 +78,25 @@ const MIB: usize = 1024 * 1024;
 const STOP_AT: usize = 256 * MIB;
 
 /// A program that asks for a block of [`LARGE`] bytes past this is lost, and the process with it. In what V8 cannot stop it is
-/// [`SMALL_MORE`] later: see [`Account::may_go_on`]. The distance to `STOP_AT` lets a compilation end that is nearly done.
+/// [`SMALL_MORE`] later: see [`Account::may_go_on_to`]. The distance to `STOP_AT` lets a compilation end that is nearly done.
 const LOSE_AT: usize = 512 * MIB;
 
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
 ///
-/// V8 can take a large one under such a lock too: see [`Account::may_go_on`]. A limit that stays: past [`PROCESS_LOSE_AT`] it can
+/// V8 can take a large one under such a lock too: see [`Account::may_go_on_to`]. A limit that stays: past [`PROCESS_LOSE_AT`] it can
 /// happen that the others of the process do not get the time to finish that they have when a thread is lost.
 const LARGE: usize = 8 * 1024;
 
 /// How far past [`LOSE_AT`] and [`PROCESS_LOSE_AT`] small blocks are given. Some programs take nothing
 /// else: `Intl.ListFormat` copies a list of texts so.
 const SMALL_MORE: usize = 64 * MIB;
+
+/// The most that V8 needs to make one WebAssembly instance, whatever is in it. A program begins none past [`STOP_AT`], but V8 asks it for the
+/// imports in the middle of that, and it can come back from there with all that it can have elsewhere. So inside of that call its bound is as much
+/// higher. We know no way to more than 289 MiB, measured on ARM (macOS), and about 220 on x64: see the test
+/// `the_most_expensive_instance_we_know_fits`.
+pub(crate) const MOST_OF_AN_INSTANCE: usize = 320 * MIB;
 
 /// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a
 /// lock that it needs to stop any program, so nobody may be lost there.
@@ -377,7 +383,7 @@ impl Account {
         let holds = self.held().saturating_add(size);
         let all = || held_and_left().saturating_add(size);
         holds <= LOSE_AT + more && (!self.is_over() || all() <= PROCESS_LOSE_AT + more)
-            || holds <= LOSE_AT + SMALL_MORE && self.may_go_on(holds)
+            || holds <= self.may_go_on_to()
     }
 
     /// The function of V8 that the program is calling now cannot be stopped before its end, and holds a lock of the whole
@@ -388,15 +394,14 @@ impl Account {
     /// program is [over](Self::is_over) none may begin, so nobody can have one after the other.
     ///
     /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time, or in a collection: each up
-    /// to its own bound, of which we know no way to more than 289 MiB in the call, measured on ARM (macOS), and about 220 on x64.
-    /// For that there is the bound of the [process](crate::process), as for programs that are not over yet.
+    /// to its own bound. For that there is the bound of the [process](crate::process), as for programs that are not over yet.
     pub(crate) fn lets_begin_a_module(&self, needs: usize) {
         let up_to = self.held().saturating_add(needs).saturating_add(SMALL_MORE);
         self.module_up_to.store(up_to, Ordering::Relaxed);
         self.module.store(isolate::called_here(), Ordering::Relaxed);
     }
 
-    /// The same, but nobody can say what it needs, so only the program's own bound holds, that for small blocks. V8 asks the program for the imports
+    /// The same, but nobody can say what it needs, so it is [`MOST_OF_AN_INSTANCE`] above the program's own bound for small blocks. V8 asks the program for the imports
     /// in the middle of this one, and for that it can make modules and more instances. Neither may end what the first one has.
     pub(crate) fn lets_begin_an_instance(&self) {
         let called = isolate::called_here();
@@ -406,16 +411,23 @@ impl Account {
         }
     }
 
-    /// Whether V8 may hold a lock of the whole process here, and comes to an end by itself. Can be called inside `malloc`.
-    fn may_go_on(&self, holds: usize) -> bool {
+    /// How much the program may hold here, whatever all have together, because V8 may hold a lock of the whole process and comes to an end by
+    /// itself. 0 if that is not so. Can be called inside `malloc`.
+    fn may_go_on_to(&self) -> usize {
+        const OWN: usize = LOSE_AT + SMALL_MORE;
         match isolate::at_work_here() {
-            AtWork::Collecting => true,
-            AtWork::Calling(0) => false,
-            AtWork::Calling(called) => {
-                called == self.instance.load(Ordering::Relaxed)
-                    || called == self.module.load(Ordering::Relaxed)
-                        && holds <= self.module_up_to.load(Ordering::Relaxed)
+            // V8 does not say what it was doing before, so it can have been an instance if the program has begun one. Elsewhere it holds no more
+            // than `OWN` when a collection begins, and what V8 takes for that is gone at its end.
+            AtWork::Collecting if self.instance.load(Ordering::Relaxed) == 0 => OWN,
+            AtWork::Collecting => OWN + MOST_OF_AN_INSTANCE,
+            AtWork::Calling(0) => 0,
+            AtWork::Calling(called) if called == self.instance.load(Ordering::Relaxed) => {
+                OWN + MOST_OF_AN_INSTANCE
             }
+            AtWork::Calling(called) if called == self.module.load(Ordering::Relaxed) => {
+                self.module_up_to.load(Ordering::Relaxed).min(OWN)
+            }
+            AtWork::Calling(_) => 0,
         }
     }
 }
@@ -1226,7 +1238,7 @@ pub(crate) fn empty_cache() {
 pub(crate) use source::{HELPERS_KEEP, KEPT_BY_A_THREAD};
 
 /// The most that one program can hold here, and all together with what ended ones have left. All together can pass theirs for a
-/// while, see [`PROCESS_LOSE_AT`] and [`Account::may_go_on`]. In the bound of the [process](crate::process) that is no more room: it ends
+/// while, see [`PROCESS_LOSE_AT`] and [`Account::may_go_on_to`]. In the bound of the [process](crate::process) that is no more room: it ends
 /// them if it is too much.
 pub(crate) const MOST_WORKING_MEMORY: [usize; 2] = [LOSE_AT + SMALL_MORE, PROCESS_LOSE_AT];
 

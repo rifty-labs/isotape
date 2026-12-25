@@ -64,6 +64,10 @@ pub(crate) const fn type_weight(types: usize, bytes: usize) -> usize {
     types.saturating_mul(40).saturating_add(bytes)
 }
 
+/// Each result of a function after the first counts as so many bytes, not as one. For a function with more of them than a processor register can hold V8 compiles
+/// a piece of machine code for the type when an instance imports it, and that is up to 2.6 times as large as for as many parameters.
+const FURTHER_RESULT: usize = 4;
+
 /// Never too little for a module that V8 accepts. For anything else V8 stops at the first error,
 /// and what it has read by then is counted. `types` gets all sections with types.
 pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
@@ -94,7 +98,9 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
             // With its length: the same bytes cut into other sections are other types, of another weight.
             types.write_usize(section.len());
             types.write(section);
-            let weight = type_weight(count_types(section), section.len());
+            let (types, further_results) = count_types(section);
+            let more = further_results.saturating_mul(FURTHER_RESULT - 1);
+            let weight = type_weight(types, section.len().saturating_add(more));
             size.types = size.types.saturating_add(weight);
         }
     }
@@ -114,14 +120,14 @@ fn custom(section: &[u8]) -> usize {
     }
 }
 
-/// How many types the section defines. If we do not understand it, as many as it could: the
-/// shortest definition has two bytes.
-fn count_types(section: &[u8]) -> usize {
-    read_types(section).unwrap_or(section.len() / 2)
+/// How many types the section defines, and how many results its functions have after the first of each. If we do not understand it, as
+/// many types as it could: the shortest definition has two bytes.
+fn count_types(section: &[u8]) -> (usize, usize) {
+    read_types(section).unwrap_or((section.len() / 2, 0))
 }
 
 /// See `DecodeTypeSection` in V8's `src/wasm/module-decoder-impl.h`.
-fn read_types(section: &[u8]) -> Option<usize> {
+fn read_types(section: &[u8]) -> Option<(usize, usize)> {
     const GROUP: u8 = 0x4e;
     const SUBTYPE: u8 = 0x50;
     const FINAL_SUBTYPE: u8 = 0x4f;
@@ -131,7 +137,7 @@ fn read_types(section: &[u8]) -> Option<usize> {
 
     let mut reader = Reader(section);
     let groups = reader.number()?;
-    let mut types = 0;
+    let (mut types, mut further_results) = (0, 0);
     for _ in 0..groups {
         let members = if reader.0.first() == Some(&GROUP) {
             reader.byte();
@@ -149,12 +155,14 @@ fn read_types(section: &[u8]) -> Option<usize> {
             }
             match kind {
                 FUNCTION => {
-                    // Parameters, then results.
-                    for _ in 0..2 {
-                        for _ in 0..reader.number()? {
-                            reader.value_type()?;
-                        }
+                    for _ in 0..reader.number()? {
+                        reader.value_type()?;
                     }
+                    let results = reader.number()?;
+                    for _ in 0..results {
+                        reader.value_type()?;
+                    }
+                    further_results += results.saturating_sub(1) as usize;
                 }
                 STRUCT => {
                     for _ in 0..reader.number()? {
@@ -171,7 +179,7 @@ fn read_types(section: &[u8]) -> Option<usize> {
             types += 1;
         }
     }
-    reader.0.is_empty().then_some(types)
+    reader.0.is_empty().then_some((types, further_results))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -248,12 +256,28 @@ mod tests {
             ),
             (b"\x02\x4e\x00\x5e\x7f\x00", 1),
         ] {
-            assert_eq!(read_types(section), Some(count), "{section:x?}");
+            assert_eq!(read_types(section), Some((count, 0)), "{section:x?}");
         }
         // A form we do not know, a section that ends too early, and one that ends too late.
-        assert_eq!(count_types(b"\x01\x5d\x00\x00\x00\x00"), 3);
-        assert_eq!(count_types(b"\x05\x5f\x00\x5f\x00"), 2);
-        assert_eq!(count_types(b"\x01\x5f\x00\x5f\x00"), 2);
+        assert_eq!(count_types(b"\x01\x5d\x00\x00\x00\x00"), (3, 0));
+        assert_eq!(count_types(b"\x05\x5f\x00\x5f\x00"), (2, 0));
+        assert_eq!(count_types(b"\x01\x5f\x00\x5f\x00"), (2, 0));
+    }
+
+    /// What V8 compiles for such a type is larger than for as many parameters.
+    #[test]
+    fn results_after_the_first_count_more() {
+        let weight = |section: &[u8]| {
+            let mut module = b"\0asm\x01\0\0\0\x01".to_vec();
+            module.push(section.len() as u8);
+            module.extend(section);
+            size(&module).types
+        };
+        assert_eq!(weight(b"\x01\x60\x03\x7d\x7d\x7d\x01\x7d"), 40 + 8);
+        assert_eq!(weight(b"\x01\x60\x01\x7d\x03\x7d\x7d\x7d"), 40 + 8 + 2 * 3);
+        // In a group, and references of more than one byte.
+        let two = b"\x01\x4e\x02\x60\x00\x02\x7f\x7f\x60\x00\x02\x63\x00\x7f";
+        assert_eq!(weight(two), 2 * 40 + 14 + 2 * 3);
     }
 
     fn size(module: &[u8]) -> Size {
