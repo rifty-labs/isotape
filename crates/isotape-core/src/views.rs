@@ -8,6 +8,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
+use crate::engine;
+
 /// Whether each view that can still be reached points where its buffer says. Collects all garbage first, and changes
 /// the heap, so it is for an isolate that nobody needs afterwards.
 pub(crate) fn all_point_into_their_buffers(
@@ -68,6 +70,11 @@ unsafe fn read(view: &v8::ArrayBufferView, place: usize) -> *mut c_void {
             .read_unaligned()
     }
 }
+
+const _: () = assert!(
+    engine::is_v8([15, 8, 62, 23]),
+    "another V8: compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
+);
 
 /// V8's class `QueryObjectPredicate`, as C++ lays it out: a pointer to its table of methods, then our own data.
 #[repr(C)]

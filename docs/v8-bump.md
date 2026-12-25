@@ -126,6 +126,13 @@ Nothing to do if they are green. If one is red, begin here.
       `compile`, `instantiate` and `validate`: see the head of `isotape-core/src/wasm.rs`. Look in `src/wasm/wasm-js.cc` of
       the new version for another way in, and in `src/wasm/canonical-types.h` whether `kMaxCanonicalTypes` is still the
       number in `V8S_TYPES`.
+- [ ] **The build stops with "another V8" in `views.rs` and `snapshot.rs`** at every other version of V8, also if only the last
+      of its four numbers is another.
+      For `views.rs`: compare its line in the next table, and look in `src/objects/js-array-buffer.h` whether a view still
+      keeps the plain address of its bytes, in `data_pointer_` and `external_pointer_`.
+      For `has_lost_contents` in `snapshot.rs`: change the numbers, and run
+      `objects_that_v8_would_store_empty_are_refused` in `isotape-worker/tests/setups.rs`. It is red if V8 writes other bytes
+      for such an object.
 - [ ] **V8's structures that we have written down again.** A function that V8 renamed does not link. A structure that V8 changed
       does, and the tests above see only a write past the end of two of them. So compare each with V8's own:
 
