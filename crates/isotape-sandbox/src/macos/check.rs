@@ -16,7 +16,7 @@ use mach2::kern_return::{KERN_SUCCESS, kern_return_t};
 use mach2::port::MACH_PORT_RIGHT_SEND;
 use mach2::traps::mach_task_self;
 
-use super::ports::mach_port_get_refs;
+use super::ports::{mach_port_get_refs, mach_port_type};
 use super::report::{expect_one, has_come};
 use crate::Unavailable;
 
@@ -79,25 +79,14 @@ fn a_socket_is_refused() -> Result<(), Unavailable> {
 
 /// Asks what kind of right the process has to itself. If that is not refused it does no harm.
 fn a_mach_call_is_refused() -> Result<(), Unavailable> {
-    /// `_kernelrpc_mach_port_type_trap`. The C library's function for it asks a second way if it is refused.
-    const NUMBER: i64 = -76;
-    let mut kind = 0_u32;
-    let answer: u64;
-    // SAFETY: the kernel writes at most `kind`, which is alive, and changes no other registers than these.
-    unsafe {
+    let mut kind = 0;
+    // SAFETY: `kind` is alive.
+    let answer = unsafe {
         let this = mach_task_self();
-        asm!(
-            "svc #0x80",
-            inlateout("x16") NUMBER => _,
-            inlateout("x0") u64::from(this) => answer,
-            inlateout("x1") u64::from(this) => _,
-            in("x2") &raw mut kind,
-            lateout("x17") _,
-            options(nostack),
-        );
-    }
+        mach_port_type(this, this, &mut kind)
+    };
     is_denied(
-        answer as kern_return_t,
+        answer,
         "a forbidden call to the kernel's Mach part went through",
         "a forbidden call to the kernel's Mach part fails, but not because it is forbidden",
     )

@@ -48,6 +48,13 @@ unsafe extern "C" {
         kind: *mut u32,
         address: *mut u64,
     ) -> kern_return_t;
+    /// The call `_kernelrpc_mach_port_type_trap`.
+    pub(super) fn mach_port_type(
+        task: mach_port_name_t,
+        name: mach_port_name_t,
+        kind: *mut u32,
+    ) -> kern_return_t;
+    /// A routine that is called by message.
     pub(super) fn mach_port_get_refs(
         task: mach_port_name_t,
         name: mach_port_name_t,
@@ -122,8 +129,8 @@ unsafe fn give_up(ToOther { name, is_once }: ToOther) -> Result<(), Unavailable>
     check("to count a right to another process", code)?;
     // SAFETY: takes no pointers. Libraries that know the name get an error when they use it.
     let code = unsafe { mach_port_mod_refs(mach_task_self(), name, right, -(refs as c_int)) };
-    // The other process has ended since the list was made. Then nothing can be sent by this name any more, and it stays
-    // taken by itself.
+    // The other process has closed its port since the list was made, or has ended. Then nothing can be sent by this name
+    // any more, and it stays taken by itself.
     if code == KERN_INVALID_RIGHT {
         return Ok(());
     }
