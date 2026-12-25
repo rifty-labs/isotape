@@ -100,7 +100,7 @@ impl Scenario {
 
 const NATIVE_CALLS: u32 = 100_000;
 /// So many that what a run differs from the next by, mostly in making its heap, is little for each.
-const HOST_CALLS: u32 = 10_000;
+const HOST_CALLS: u32 = 2_000;
 /// Arrays of 1000 numbers, 8 bytes each with and without pointer compression: about 80 MiB. V8 has them on a few hundred
 /// pages, like what most programs keep, and not each on a page of its own.
 const KEPT_ARRAYS: u32 = 10_500;
