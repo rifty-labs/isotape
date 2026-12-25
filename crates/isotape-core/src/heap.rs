@@ -1476,14 +1476,16 @@ impl Pieces {
         Self(())
     }
 
-    /// They belong to the program with this share now. If V8 closes one on another thread meanwhile, its mark may stay. Then too
-    /// much is counted, until V8 opens something there or the program is gone.
+    /// They belong to the program with this share now. V8 can close one on another thread meanwhile, and another run can open
+    /// something in its place. Then that mark is no longer ours to give.
     pub(crate) fn give_to(self, share: &Share) {
         let steps = marked_ahead();
         for owner in &OWNERS[steps.clone()] {
             let mark = owner.load(Ordering::Relaxed);
             if slot_of(mark) == Some(NO_PROGRAMS_SLOT) {
-                own(owner, mark & 0xff00 | (share.slot as u16 + 1));
+                #[cfg(all(test, feature = "ptrcomp"))]
+                tests::a_mark_was_read();
+                pass_on(owner, mark, share.slot);
             }
         }
         share.marks_steps(steps);
@@ -1689,13 +1691,29 @@ fn weight(mark: u16) -> u64 {
     }
 }
 
+/// For who opens or closes the step. Whatever mark is there goes: the system can have refused a piece here after we have counted it.
+///
+/// In one go: while V8 closes a step, another thread can [pass its mark on](pass_on) or [take it away](disown).
 fn own(owner: &AtomicU16, mark: u16) {
-    // The system can have refused a piece here after we have counted it.
-    disown(owner, owner.load(Ordering::Relaxed));
     if let Some(slot) = slot_of(mark) {
         MARKED[slot].fetch_add(weight(mark), Ordering::Relaxed);
     }
-    owner.store(mark, Ordering::Relaxed);
+    let before = owner.swap(mark, Ordering::Relaxed);
+    if let Some(slot) = slot_of(before) {
+        MARKED[slot].fetch_sub(weight(before), Ordering::Relaxed);
+    }
+}
+
+/// The step is that of the program with this slot now, and that is on this thread. Nothing if `mark` is no longer there, as in
+/// [`disown`].
+fn pass_on(owner: &AtomicU16, mark: u16, slot: usize) {
+    let new = mark & 0xff00 | (slot as u16 + 1);
+    let passed = owner.compare_exchange(mark, new, Ordering::Relaxed, Ordering::Relaxed);
+    if let (Ok(_), Some(from)) = (passed, slot_of(mark)) {
+        // Whoever closes the step can have taken it off already. Only this thread reads that count, and not before this.
+        MARKED[slot].fetch_add(weight(new), Ordering::Relaxed);
+        MARKED[from].fetch_sub(weight(mark), Ordering::Relaxed);
+    }
 }
 
 /// Whoever takes the mark away takes it off the count, so that happens once. Nothing if `mark` is no longer there:
@@ -1845,7 +1863,7 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         block.fetch_and(!bits, Ordering::SeqCst);
     }
     for owner in &OWNERS[closed] {
-        disown(owner, owner.load(Ordering::Relaxed));
+        own(owner, 0);
     }
     let left = start % PIECE;
     // SAFETY: as in `may_open`.
@@ -2282,6 +2300,14 @@ pub(crate) mod tests {
     thread_local! {
         /// What happens on this thread when it has emptied V8's store the next time.
         static THEN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// What happens elsewhere when this thread has read a mark the next time and is about to change it.
+        static MEANWHILE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn a_mark_was_read() {
+        if let Some(meanwhile) = MEANWHILE.take() {
+            meanwhile();
+        }
     }
 
     pub(super) fn the_store_is_empty() {
@@ -2648,6 +2674,37 @@ pub(crate) mod tests {
         assert_ne!(of_nobody.load(Ordering::Relaxed), 0);
         drop(pieces);
         assert_eq!(of_nobody.load(Ordering::Relaxed), 0);
+    }
+
+    /// V8 closes one on another thread, and another run opens a large object in its place. If its mark were lost, that run would be
+    /// counted for too little.
+    #[test]
+    fn what_another_run_has_opened_meanwhile_stays_its_own() {
+        if !is_alone("heap::tests::what_another_run_has_opened_meanwhile_stays_its_own") {
+            return;
+        }
+        let start = |at| RANGE_BYTES + at * PIECE;
+        let marked = |slot: usize| MARKED[slot].load(Ordering::Relaxed);
+        let (program, other) = (program(), program());
+        let of_two_steps = weight(mark(0, PIECE)) + weight(mark(0, 0));
+        let pieces = Pieces::note();
+        assert_eq!(may_open(start(10), PIECE), Some(true));
+        assert_eq!(may_open(start(20), 2 * PIECE), Some(true));
+        let opens = other.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            assert!(close(start(10), PIECE));
+            let _inside = opens.enter();
+            assert_eq!(may_open(start(10), 2 * PIECE), Some(true));
+        })));
+        pieces.give_to(&program);
+        assert_eq!(marked(other.slot), of_two_steps);
+        // The rest is there.
+        assert_eq!(marked(program.slot), of_two_steps);
+        assert_eq!(marked(NO_PROGRAMS_SLOT), 0);
+        drop(program);
+        assert_eq!(marked(other.slot), of_two_steps);
+        assert!(close(start(10), 2 * PIECE));
+        assert_eq!(marked(other.slot), 0);
     }
 
     /// A look that found no room has asked V8 for nothing, so the thread must not take that for the end of its work.
