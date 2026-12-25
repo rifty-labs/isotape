@@ -5,6 +5,7 @@
 //! - `ticks`: the system's counters of processor time;
 //! - `obstacle`: why the machine cannot be measured on until somebody changes something;
 //! - `heat`: why it is slower than it can be right now, if the system says so;
+//! - `LOAD_LIMIT`: the highest one-minute load average before a run, if it says there whether a machine is quiet;
 //! - `CLOCK`: the clock of [`now`];
 //! - `SharedBytes`: what the baseline needs for `sharedBytes`.
 
