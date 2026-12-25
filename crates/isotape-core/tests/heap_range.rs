@@ -599,16 +599,17 @@ scenes! {
         // Each large array is cut short, and what stays of it pins its place. V8 gives back the rest when it collects
         // garbage, but it counts for the program: so every second one goes, or it could not fill the range. None fits into what
         // is left of those before it, also if a page beside that is free again.
+        // The last ones stay whole: one that is cut gives back most of the last hole.
         let pins = Actor::start(600 * MIB, "const pins = [];
-            const add = async mib => {
+            const add = async (mib, isCut) => {
                 await host.go();
                 const it = new Array(mib * 262144 - 1000);
-                it.length = 200_000;
+                if (isCut) it.length = 200_000;
                 pins.push(it);
             };
-            for (let i = 0; i < 120; i++) await add(24);
+            for (let i = 0; i < 120; i++) await add(24, true);
             for (let i = 0; i < 120; i += 2) pins[i] = 0;
-            for (;;) await add(49);");
+            for (let i = 0; ; i++) await add(49, i < 30);");
         let mut call = pins.waits().unwrap();
         run(&state, 30);
         assert!(run(&state, 30));

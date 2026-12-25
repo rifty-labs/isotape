@@ -872,15 +872,20 @@ pub(crate) mod tests {
         if !is_alone("spare::tests::a_program_that_finds_no_place_waits_until_it_is_gone") {
             return;
         }
-        // Each large array is cut short, and what stays of it pins its place. In the end no hole has 24 MiB.
+        // Each large array is cut short, and what stays of it pins its place. All of it counts for the program, so every
+        // second one goes: else there would be no room for it before there is no place. The last ones stay whole. One that is
+        // cut gives back most of the last hole. In the end none has 49 MiB.
         let program = Program::new(
             "const pins = [];
-            for (let i = 0; i < 250; i++) {
-                const it = new Array(24 * 262144 - 1000);
-                it.length = 40_000;
+            const add = (mib, isCut) => {
+                const it = new Array(mib * 262144 - 1000);
+                if (isCut) it.length = 200_000;
                 pins.push(it);
-            }
-            export default new Array(40 * 262144).length",
+            };
+            for (let i = 0; i < 120; i++) add(24, true);
+            for (let i = 0; i < 120; i += 2) pins[i] = 0;
+            for (let i = 0; i < 45; i++) add(49, i < 35);
+            export default 1",
         );
         let limits = Limits {
             heap_bytes: 600 << 20,
