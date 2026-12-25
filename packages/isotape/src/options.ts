@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { totalmem } from "node:os";
 import { resolve } from "node:path";
 import { types } from "node:util";
 import { type State, stateOf } from "./environment.ts";
@@ -8,10 +9,32 @@ import { MAX_VALUE_BYTES } from "./protocol/names.ts";
 import { isGone, isPlain } from "./protocol/value.ts";
 import { byteLength, MAX_BODY, MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
+import type { TextRoom } from "./text-room.ts";
 import type { CloseOptions, HostFunction, IsotapeOptions, Limits, PrepareOptions, RunOptions } from "./types.ts";
 
 /** The longest a timer of Node can wait. */
 const MAX_MS = 2 ** 31 - 1;
+
+const LEAST_PLACES = 64;
+const MOST_PLACES = 256;
+/** Far more than an idle process takes. The rest is for the programs that are at work, and for your service. */
+const BYTES_FOR_A_PLACE = 256 * 1024 * 1024;
+
+/**
+ * The standard value of `maxProcesses`, by the memory of the machine and the limit of the service's container. Node gives 0
+ * if it cannot tell, and for a container without a limit a number beyond all memory.
+ */
+export function placesFor(machineBytes: number, containerBytes: number | undefined): number {
+  const bytes = containerBytes ? Math.min(machineBytes, containerBytes) : machineBytes;
+  return Math.min(MOST_PLACES, Math.max(LEAST_PLACES, Math.floor(bytes / BYTES_FOR_A_PLACE) || 0));
+}
+
+/**
+ * How long the names of tenants, modules and host functions may be. V8 hashes one of more than 16,383 characters by its
+ * length alone, so many of one length would be compared with each other at each look, in a map or in an object. No honest
+ * name comes near this.
+ */
+export const MOST_NAME = 1000;
 
 /** Standard value, least, most. */
 type Range = readonly number[];
@@ -19,7 +42,7 @@ type Range = readonly number[];
 const poolRanges = {
   maxRuns: [32, 1, MAX_MS],
   maxRunsPerTenant: [8, 1, MAX_MS],
-  maxProcesses: [64, 1, MAX_MS],
+  maxProcesses: [LEAST_PLACES, 1, MAX_MS],
   idleProcessMs: [30_000, 0, MAX_MS],
 } satisfies { readonly [name in keyof IsotapeOptions]?: readonly number[] };
 
@@ -43,8 +66,8 @@ const prepareNames = ["trustedCode", "modules", "limits", "keepReady"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
-/** `mostTenants` is for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly mostTenants?: number } & { readonly [name in keyof typeof poolRanges]: number };
+/** `mostTenants` and `textRoom` are for tests: see process.ts. */
+export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -77,7 +100,7 @@ export function readPoolOptions(options: IsotapeOptions): PoolOptions {
     keepReady,
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
-    ...readNumbers(options, "", poolRanges),
+    ...readNumbers(options, "", { ...poolRanges, maxProcesses: [placesFor(totalmem(), process.constrainedMemory()), 1, MAX_MS] }),
   };
 }
 
@@ -92,6 +115,7 @@ export function readRunOptions(options: RunOptions): RunRequest {
   checkNames(options, "The options of `run`", "", runNames);
   const { tenant, code, modules, input, host, limits, environment, signal } = options;
   if (typeof tenant !== "string" || tenant === "") throw wrong("tenant", tenant, "a string that is not empty");
+  if (tenant.length > MOST_NAME) throw tooLong("`tenant`", tenant, "Pass an id, or a hash of the name");
   if (typeof code !== "string") throw wrong("code", code, "a string, the source text of an ES module");
   const state = stateOf(environment);
   if (environment !== undefined && state === undefined) throw wrong("environment", environment, "what `prepare` resolved with");
@@ -253,6 +277,10 @@ function readTable<Kind extends keyof Kinds>(
   if (typeof table !== "object" || table === null || !isPlain(Object.getPrototypeOf(table))) {
     throw wrong(option, table, `${allowed}, as a plain object`);
   }
+  // Before `entries`, which looks up each name.
+  for (const name of Object.keys(table)) {
+    if (name.length > MOST_NAME) throw tooLong(`A name in \`${option}\``, name, "Give it a shorter one");
+  }
   const entries = Object.entries(table);
   for (const [name, value] of entries) {
     if (typeof value !== kind) throw wrong(`${option}[${JSON.stringify(cut(name))}]`, value, `a ${kind}`);
@@ -262,6 +290,10 @@ function readTable<Kind extends keyof Kinds>(
 
 function wrong(option: string, got: unknown, allowed: string): IsotapeError {
   return badOption(`\`${option}\` is ${show(got)}. Allowed: ${allowed}.`);
+}
+
+function tooLong(what: string, name: string, advice: string): IsotapeError {
+  return badOption(`${what} has ${name.length} characters: ${show(name)}. Allowed: at most ${MOST_NAME}. ${advice}.`);
 }
 
 /** What was given, short. Runs no code of the value. */

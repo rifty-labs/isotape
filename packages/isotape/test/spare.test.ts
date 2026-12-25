@@ -808,8 +808,8 @@ test("one that says it is up costs no run if the service cannot write to it", ti
   await spare();
   const { child } = pool.state.spare!.state;
   child.session.receive = function (...args) {
-    receive.apply(this, args);
     heard++;
+    return receive.apply(this, args);
   };
   const result = run("b");
   await goOn();
@@ -860,6 +860,19 @@ test("the long bytes of a run go with it from one that hung, as the caller gave 
   await cleared(pool);
   assert.equal(child.file, undefined, "it is closed");
   assert.equal(started.length, 3);
+});
+
+test("one that never was up and has no run any more is counted when it goes for another tenant", time, async (t) => {
+  const { pool, run, spare } = open(t, { maxProcesses: 1 }, ahead("silent"));
+  await run("a");
+  await spare();
+  const controller = new AbortController();
+  const result = run("b", { signal: controller.signal });
+  controller.abort();
+  assert.equal((await result).status, "cancelled");
+  assert.equal(pool.counts.processesEndedForOthers, 1, "that of `a`");
+  await run("c");
+  assert.equal(pool.counts.processesEndedForOthers, 2, "and that of `b`");
 });
 
 test("an input that cannot be read back from one that hung rejects its own run, and no other one", needsFile, async (t) => {

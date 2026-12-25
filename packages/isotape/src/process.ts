@@ -1,5 +1,6 @@
 // Not `{ hash }`: Node before 20.12 has none, and would fail here instead of in `checkNode`, which says what to do.
 import * as crypto from "node:crypto";
+import * as v8 from "node:v8";
 import type { BytesFile, Place as FilePlace } from "./bytes-file.ts";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import { IsotapeError } from "./errors.ts";
@@ -15,8 +16,12 @@ import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
 import { numberOf } from "./tenant-number.ts";
+import { type Keeper, type Share, textRoom, type TextRoom } from "./text-room.ts";
 
-/** Source texts a process keeps: this much for each tenant and in all, each counted with at least so much on top. */
+/**
+ * Source texts a process keeps: this much for each tenant and in all. Each counts so much more than its size: that is for its
+ * tenant's name, which is kept as long and takes up to 2,000 bytes, and for its places in the maps, some 1,300.
+ */
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
 const TEXT_OVERHEAD = 4096;
@@ -64,8 +69,11 @@ export interface Tenant {
   readonly number: number;
   /** Whether a run of it was sent. */
   isSent: boolean;
-  /** The longest unused first. */
   readonly texts: Map<TextKey, Text>;
+  /** Those that no run on its way names, by their turns, the longest unused first. */
+  readonly kept: Map<number, Text>;
+  /** Those of all processes that no run on its way names. */
+  readonly share: Share;
   textBytes: number;
   /** Those that have a place here. */
   runs: number;
@@ -91,6 +99,9 @@ export interface Text {
   readonly source: string;
   readonly size: number;
   readonly message: Outgoing;
+  readonly keeper: Keeper;
+  /** Its key where texts are kept while no run on its way names it. `TextRoom.keep` gives it a new one each time, and says why. */
+  turn: number;
   /** Runs that name it, whose `start` has not gone out. */
   unsent: number;
 }
@@ -180,8 +191,8 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   readonly #runs = new Map<number, Run>();
   /** Programs that have ended and whose threads go on, by the ids of their runs. */
   readonly #staying = new Map<number, Staying>();
-  /** Of all tenants, the longest unused first. Those that a run on its way names are not in it, and do not count. */
-  readonly #texts = new Set<Text>();
+  /** Of all tenants, by their turns, the longest unused first. Those that a run on its way names are not in it, and do not count. */
+  readonly #texts = new Map<number, Text>();
   #textBytes = 0;
   /** States and shared bytes it has, or is being sent. */
   readonly #held = new Map<Held, Outgoing>();
@@ -197,12 +208,14 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
    */
   readonly #everSent = new Map<number, number>();
   readonly #mostTenants: number;
+  readonly #room: TextRoom;
   #heapMiB = 0;
-  #isFull = false;
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
   #taken = 0;
+  /** How many these were when one last found no room. */
+  #takenWhenFull = 0;
   /** The last of these that came while others were here. */
   #lastBeside = 0;
   #isLeaving: boolean;
@@ -212,11 +225,12 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
 
   /**
    * It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. If it is
-   * for one run alone, it takes the first and is leaving from the beginning. Another `mostTenants` is for tests.
+   * for one run alone, it takes the first and is leaving from the beginning. Another `mostTenants` or `room` is for tests.
    */
-  constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false, mostTenants = MOST_TENANTS) {
+  constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false, mostTenants = MOST_TENANTS, room = textRoom) {
     this.domain = domain;
     this.#mostTenants = mostTenants;
+    this.#room = room;
     this.#owner = owner;
     this.isForOne = this.#isLeaving = isForOne;
     this.#wasSpare = spare !== undefined;
@@ -248,6 +262,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
       mostTenants: this.#mostTenants,
       texts: this.#texts,
       textBytes: this.#textBytes,
+      room: this.#room,
       held: this.#held,
       wasEnded: this.#child.isEnding,
       leavingSince: this.#leavingSince,
@@ -275,7 +290,10 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   }
 
   get isFull(): boolean {
-    return this.#isFull;
+    if (this.#takenWhenFull === 0) return false;
+    // In the order in which they came. In the worker one can begin before another that came first, so all that were there count.
+    const [oldest] = this.#runs.values();
+    return oldest !== undefined && oldest.nth <= this.#takenWhenFull;
   }
 
   get taken(): number {
@@ -334,6 +352,10 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   }
 
   start(run: Run): void {
+    this.#room.start(() => this.#start(run));
+  }
+
+  #start(run: Run): void {
     const { code, modules, environment, hostNames, input, limits } = run.request;
     const tenant = this.#tenant(run.request.tenant);
     const sources = [code, ...modules.map(([, source]) => source)];
@@ -380,9 +402,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     const now = performance.now();
     run.startedAt = now;
     for (const text of texts) {
-      if (text.unsent++ > 0) continue;
-      this.#texts.delete(text);
-      this.#textBytes -= text.size;
+      if (text.unsent++ === 0) this.#take(text);
     }
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
@@ -475,7 +495,9 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
    *
    * The worker does not say when a run begins. It never waits there for a program that goes on, but for what ended ones
    * leave: docs/protocol.md, "Heap". If the thread of one is still busy, that can take up to 4 seconds (`LOST_AFTER` less
-   * `STOP_GRACE` in the worker). `LATE_MS` has room for that and for the second a stop takes.
+   * `STOP_GRACE` in the worker). `LATE_MS` has room for that, for the second a stop takes, and for the 5 seconds in which a
+   * program may stand still for an isolate made ahead, before it is stopped and after that together (`MOST_STILL` there). Not
+   * for more: all three together are rare.
    */
   #setDeadlines(): void {
     if (!this.#child.isReady || this.#child.isEnding) return;
@@ -494,7 +516,8 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
       let number = own;
       while (this.#numbers.has(number) || (this.#everSent.get(number) ?? own) !== own) number = (number + 1) >>> 0;
       this.#numbers.add(number);
-      tenant = { name, own, number, isSent: false, texts: new Map(), textBytes: 0, runs: 0, recent: [] };
+      const share = this.#room.join(name);
+      tenant = { name, own, number, isSent: false, texts: new Map(), kept: new Map(), share, textBytes: 0, runs: 0, recent: [] };
       this.#tenants.set(name, tenant);
     }
     return tenant;
@@ -522,26 +545,36 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     if (text === undefined) {
       const id = this.#owner.ids.take();
       const frames = this.#child.session.loadText(id, source);
-      // The tenant is kept as long as the text, and its name can be long.
-      let size = Math.max(TEXT_OVERHEAD, 2 * tenant.name.length);
-      for (const frame of frames) for (const piece of frame) size += piece.length;
+      let sent = 0;
+      for (const frame of frames) for (const piece of frame) sent += piece.length;
+      const size = sent + TEXT_OVERHEAD;
       const message = this.#child.outbox.send(frames, []);
-      const own = copyOf(source);
-      text = { tenant, key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
+      let own = copyOf(source);
+      // Cut out of a string with wider characters it still takes two bytes for each. It was sent with one, and `size` has that.
+      if (sent < 2 * own.length && !v8.isStringOneByteRepresentation(own)) own = Buffer.from(own, "latin1").toString("latin1");
+      text = { tenant, key: typeof key === "string" ? own : key, id, source: own, size, message, keeper: this, turn: 0, unsent: 0 };
       tenant.textBytes += size;
+      tenant.texts.set(text.key, text);
       this.#keep(text);
-    } else {
-      // To the end.
-      tenant.texts.delete(key);
     }
-    tenant.texts.set(text.key, text);
     return text;
   }
 
   /** No run on its way names it. */
   #keep(text: Text): void {
-    this.#texts.add(text);
+    // First: it gives the text its turn.
+    this.#room.keep(text.tenant.share, text);
+    text.tenant.kept.set(text.turn, text);
+    this.#texts.set(text.turn, text);
     this.#textBytes += text.size;
+  }
+
+  /** A run names it now, or it is to be forgotten. */
+  #take(text: Text): void {
+    this.#room.take(text.tenant.share, text);
+    text.tenant.kept.delete(text.turn);
+    this.#texts.delete(text.turn);
+    this.#textBytes -= text.size;
   }
 
   /** Its `start` needs them no more. */
@@ -555,18 +588,25 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   /** `tenant` may have more than its part now. It goes first: so it takes no more than its part of the others' room. */
   #dropTexts(tenant: Tenant): void {
     if (tenant.textBytes > TENANT_TEXT_BYTES) {
-      for (const text of tenant.texts.values()) {
-        // A run on its way may still name it. Runs that have begun keep what they need.
-        if (text.unsent === 0) this.#dropText(text);
+      // Not all it has: a run on its way may name tens of thousands, and these would be passed over again at each other run.
+      // Runs that have begun keep what they need.
+      for (const text of tenant.kept.values()) {
+        this.#dropText(text);
         if (tenant.textBytes <= TENANT_TEXT_BYTES) break;
       }
     }
     if (this.#textBytes > TEXT_BYTES) {
-      for (const text of this.#texts) {
+      for (const text of this.#texts.values()) {
         this.#dropText(text);
         if (this.#textBytes <= TEXT_BYTES) break;
       }
     }
+    this.#room.makeRoom();
+  }
+
+  /** The service has no more room for it. */
+  drop(text: Text): void {
+    this.#dropText(text);
   }
 
   #dropText(text: Text): void {
@@ -574,15 +614,15 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     tenant.texts.delete(key);
     tenant.textBytes -= size;
     tenant.recent = [];
+    this.#take(text);
     this.#forgetUnused(tenant);
-    this.#texts.delete(text);
-    this.#textBytes -= size;
     this.#forgetObject(id, message);
     this.#owner.ids.free(id);
   }
 
   #forgetUnused(tenant: Tenant): void {
     if (tenant.texts.size > 0 || tenant.runs > 0) return;
+    this.#room.leave(tenant.share);
     this.#tenants.delete(tenant.name);
     this.#numbers.delete(tenant.number);
   }
@@ -821,7 +861,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     this.#freePlaces(run, staying?.makesForms === true ? undefined : staying);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
-    this.#isFull = isFull && !this.idle;
+    if (isFull) this.#takenWhenFull = this.#taken;
     const tenant = this.#tenants.get(run.request.tenant)!;
     tenant.runs--;
     this.#forgetUnused(tenant);
@@ -873,7 +913,11 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
       this.#free(run);
     }
     for (const id of this.#staying.keys()) this.#back(id);
-    for (const { texts } of this.#tenants.values()) for (const { id } of texts.values()) this.#owner.ids.free(id);
+    for (const text of this.#texts.values()) this.#take(text);
+    for (const { texts, share } of this.#tenants.values()) {
+      for (const { id } of texts.values()) this.#owner.ids.free(id);
+      this.#room.leave(share);
+    }
     for (const held of this.#held.keys()) held.holders.delete(this);
     this.#owner.gone(this);
   }

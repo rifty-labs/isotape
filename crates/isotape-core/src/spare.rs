@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use isotape_protocol::KeepReady;
 
@@ -176,8 +177,9 @@ struct State {
     is_for_the_first: bool,
     /// No run was ever accepted, nor anything loaded for the first.
     is_new: bool,
-    /// V8 lost its thread, so it never goes. The process is leaving.
-    is_lost: bool,
+    /// V8 lost a thread, and the process is leaving. If it was the one with the isolate, that never goes. If not, its thread may
+    /// wait for a lock of the lost one, but most likely it goes as always. After this nobody waits for that any more.
+    goes_by: Option<Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -193,7 +195,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     is_spare_seen: false,
     is_for_the_first: false,
     is_new: true,
-    is_lost: false,
+    goes_by: None,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -221,6 +223,11 @@ impl State {
             self.place = Place::Unwanted;
             CHANGED.notify_all();
         }
+    }
+
+    /// Whether the isolate is about to go or to be a run's, and is nobody's only until then.
+    fn is_changing_hands(&self) -> bool {
+        matches!(self.place, Place::Unwanted | Place::Taken)
     }
 
     fn forget_state(&mut self) {
@@ -263,9 +270,12 @@ impl State {
 /// accepted: so none for a state that takes more than 360 MiB of the heaps. If the pages that V8 keeps of the run before are in the way, it
 /// is told to give them back.
 ///
-/// `leaving`: V8 could not go on while it made such an isolate, so **the process has to end soon**. The same goes as for
-/// [`Outlet::leaving`](crate::Outlet::leaving), only that no run fails by it at once. That can happen if programs fill
-/// the range that all heaps share just while a state with a large object is loaded.
+/// `leaving`: V8 could not go on while it made such an isolate, or an empty one that no run waited for either: that of
+/// [`warm_up`](crate::warm_up), or one that is made now and then so that V8 gives back memory. So **the process has to end
+/// soon**. The same goes as for [`Outlet::leaving`](crate::Outlet::leaving), only that no run fails by it at once. That can happen if
+/// programs fill the range that all heaps share just while a state with a large object is loaded, or if that range has no
+/// place left for an empty isolate. Without this function the process ends at once then, with all runs in it. So it can
+/// in any case if the system refuses V8 the memory, or if no other isolate is in the process: see `die` of [`start_v8`](crate::start_v8).
 ///
 /// Asks the system how many processors there are for this process, so call it before the process gives up its access
 /// to files. If the system does not say, it counts as one.
@@ -286,8 +296,6 @@ pub fn keep_a_spare(leaving: impl Fn(Lost) + Send + Sync + 'static) {
 /// The same for so many processors, after [`keep_a_spare`]. For tests.
 #[doc(hidden)]
 pub fn keep_a_spare_beside(processors: usize) {
-    // On macOS its first use takes memory. Under the lock a program inside of V8 could be lost for that, see `let_go`.
-    CHANGED.notify_all();
     let mut state = lock();
     state.is_wanted = true;
     state.processors = processors;
@@ -310,35 +318,89 @@ pub(crate) fn keep_none() {
     state.drop_spare();
 }
 
-/// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
-/// thread need not empty V8's store. A run that waits for just that hears when the isolate is gone, and does so.
+/// Others need the room. Returns before it is there. V8 can keep the pages of its state, and its thread does not empty V8's store:
+/// whoever waits for the room hears when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
+}
+
+/// Whether it has to go and is not gone yet.
+pub(crate) fn is_going() -> bool {
+    lock().place == Place::Unwanted
 }
 
 /// If it has to go: returns when it is gone. Else a program could be refused memory only because of it. One that is still being
 /// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
 /// If a run was just handed it: returns when it is that run's, or gone. Until then it counts as nobody's, beside the share of the
-/// run. That takes next to no time: a run that has to wait for others gives it up before.
-pub(crate) fn wait_until_it_is_gone() {
+/// run. That takes next to no time: a run that has to wait for others gives it up before. Only while the process says that it is
+/// leaving the run keeps it until that is said.
+///
+/// Whether it had to wait. That is not on the time of the program on this thread.
+pub(crate) fn wait_until_it_is_gone() -> Wait {
+    if !lock().is_changing_hands() {
+        return Wait::NotNeeded;
+    }
+    isolate::stand_still(sleep_until_it_is_gone)
+}
+
+fn sleep_until_it_is_gone() -> Wait {
     let mut state = lock();
-    while matches!(state.place, Place::Unwanted | Place::Taken) && !state.is_lost {
+    while state.is_changing_hands() {
+        let left = (state.goes_by).map(|by| by.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left.is_zero()) {
+            return Wait::InVain;
+        }
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
+        state = match left {
+            None => CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
+            Some(left) => {
+                let woken = CHANGED.wait_timeout(state, left);
+                woken.unwrap_or_else(PoisonError::into_inner).0
+            }
+        };
     }
+    Wait::Over
+}
+
+/// See [`wait_until_it_is_gone`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Wait {
+    /// None had to go.
+    NotNeeded,
+    /// It is gone.
+    Over,
+    /// It is still there [some time](heap::FREED_WITHIN) after a thread was lost. It may never go then, and the process ends
+    /// soon.
+    InVain,
 }
 
 /// V8 could not go on with an isolate that no run waited for. Its thread never comes back, and may hold a lock of V8's.
 pub(crate) fn is_lost(why: Lost) {
-    lock().is_lost = true;
+    let Some(leaving) = LEAVING.get() else {
+        // Nobody would hear of it, and nothing would ever begin here again.
+        isolate::die_outside(why);
+    };
+    heap::leave_with_a_lost_thread(|| leaving(why));
+}
+
+/// The isolate has to go, and whoever waits for that does so for a while only from now on. The first loss counts: after that none
+/// is made.
+pub(crate) fn a_thread_is_lost() {
+    let by = Instant::now() + heap::FREED_WITHIN;
+    let mut state = lock();
+    state.goes_by.get_or_insert(by);
+    // Not only when the service has heard of the loss: that can take longer.
+    state.drop_spare();
+    drop(state);
     CHANGED.notify_all();
-    heap::leave(|| {
-        if let Some(leaving) = LEAVING.get() {
-            leaving(why);
-        }
-    });
+}
+
+/// As [`heap::get_ready`]: under the lock a program inside of V8 could be lost for that memory, see [`let_go`].
+pub(crate) fn get_ready() {
+    drop(lock());
+    CHANGED.notify_all();
 }
 
 /// No program can start from this state any more.
@@ -508,7 +570,7 @@ impl Reserved {
         if lock().place == Place::Unwanted {
             return None;
         }
-        let spare = isolate::ahead(|| Spare::make(self))?;
+        let spare = isolate::for_no_run(|| Spare::make(self))?;
         spare.wait()
     }
 }
@@ -518,9 +580,18 @@ impl Drop for Reserved {
         // First: whoever sees that the place is empty knows that nothing is left of the state here.
         self.snapshot = None;
         let mut state = lock();
+        let had_to_go = state.place == Place::Unwanted;
+        if had_to_go {
+            // Its isolate is gone, or was never made. Before anybody can see that the place is empty.
+            heap::is_given_up();
+        }
         state.place = Place::Empty;
         state.fits = None;
         CHANGED.notify_all();
+        drop(state);
+        if had_to_go {
+            heap::wake();
+        }
     }
 }
 
@@ -540,7 +611,7 @@ impl Spare {
                 Place::Unwanted => {
                     drop(state);
                     counts::spare_dropped();
-                    heap::give_up(self);
+                    // Runs that wait hear of it from `Reserved`.
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
@@ -573,9 +644,8 @@ impl Spare {
             && let Some(snapshot) = snapshot.as_ref().filter(|_| stays)
             && heap::empty_the_store_ahead_for(snapshot.held())
         {
-            // That took a while, and loading cannot be broken off. A run may wait for the room by now, and for word of this.
-            if lock().place == Place::Unwanted {
-                heap::give_up(reserved);
+            // That took a while, and loading cannot be broken off. A run may wait for the room by now.
+            if is_going() {
                 return None;
             }
             room = take_room();
@@ -659,6 +729,7 @@ pub(crate) mod tests {
     use isotape_protocol::Violation;
 
     use super::*;
+    use crate::control::{Look, MOST_STILL, STOP_GRACE};
     use crate::run::tests::is_alone;
     use crate::{Lost, Outlet};
 
@@ -762,10 +833,96 @@ pub(crate) mod tests {
             drop(reserved(None));
             hears.recv().unwrap();
         }
-        // One that is lost never goes, and its process ends soon.
-        let hears = waits(Place::Unwanted);
+        // One that is lost never goes, and its process ends soon. At once if nobody hears of it. The same goes for one whose
+        // thread waits for a lock of V8's that a lost run has.
+        assert!(LEAVING.set(Box::new(|_| ())).is_ok());
+        let (running, _hears) = run::tests::running(0);
+        let lost: [&dyn Fn(); 2] = [&|| running.lose(Lost::OutOfMemory), &|| {
+            is_lost(Lost::OutOfMemory)
+        }];
+        for lose in lost {
+            for place in [Place::Unwanted, Place::Taken] {
+                lock().goes_by = None;
+                let hears = waits(place);
+                lose();
+                hears.recv().unwrap();
+            }
+        }
+        // Or a program that loses one thread after another would have the others wait again and again.
+        let by = lock().goes_by;
+        a_thread_is_lost();
+        assert!(by.is_some() && lock().goes_by == by);
+        // Mostly it goes all the same, and very soon. As if the time for that were not over.
+        for place in [Place::Unwanted, Place::Taken] {
+            lock().goes_by = Some(Instant::now() + std::time::Duration::from_secs(10_000));
+            let hears = waits(place);
+            drop(reserved(None));
+            hears.recv().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_run_that_waits_for_a_place_in_vain_has_not_begun() {
+        if is_alone("spare::tests::a_run_that_waits_for_a_place_in_vain_has_not_begun") {
+            has_not_begun_if_a_thread_is_lost(false);
+        }
+    }
+
+    /// There is a place then, but to begin it would go into V8, where it could wait for a lock of the lost thread.
+    #[test]
+    fn nor_has_one_that_gets_its_place_when_a_thread_is_lost() {
+        if is_alone("spare::tests::nor_has_one_that_gets_its_place_when_a_thread_is_lost") {
+            has_not_begun_if_a_thread_is_lost(true);
+        }
+    }
+
+    /// A run waits for the isolate made ahead to go, and a thread is lost meanwhile. `goes`: whether that isolate still goes. The
+    /// run has not touched its state yet, so another process can take it.
+    fn has_not_begun_if_a_thread_is_lost(goes: bool) {
+        let state = crate::snapshot::tests::large();
+        pretend_one_that_goes();
+        heap::tests::leave_one_place(0);
+        let (says, ended) = mpsc::channel();
+        let program = Program::new("export default m.size").snapshot(&state);
+        let _run = crate::start(program, OnCall(says, || ())).unwrap();
+        somebody_waits(&ended);
+        // The service would take "not begun" for a mistake before it hears that the process is leaving.
+        let (says, may_be_said) = mpsc::channel();
+        let may_be_said = Mutex::new(may_be_said);
+        let isolates = counts::counts().isolates;
+        let (begins, is_being_said) = mpsc::channel();
+        let leaving = move |_| {
+            begins.send(()).unwrap();
+            may_be_said.lock().unwrap().recv().unwrap();
+        };
+        assert!(LEAVING.set(Box::new(leaving)).is_ok());
+        if goes {
+            // Or the time for that could be over before.
+            lock().goes_by = Some(Instant::now() + std::time::Duration::from_secs(10_000));
+        }
+        let _lost = std::thread::spawn(|| is_lost(Lost::OutOfMemory));
+        is_being_said.recv().unwrap();
+        if goes {
+            drop(reserved(None));
+        }
+        while heap::tests::WAIT_TO_BE_SAID.load(Ordering::Relaxed) == 0 {
+            assert!(ended.try_recv().is_err(), "it did not wait for that");
+            std::thread::yield_now();
+        }
+        says.send(()).unwrap();
+        const NOT_BEGUN: u8 = 8;
+        assert_eq!(ended.recv(), Ok(NOT_BEGUN));
+        assert_eq!(counts::counts().isolates, isolates, "it was in V8");
+    }
+
+    #[test]
+    fn a_lost_thread_makes_it_go_before_the_service_hears_of_that() {
+        if !is_alone("spare::tests::a_lost_thread_makes_it_go_before_the_service_hears_of_that") {
+            return;
+        }
+        pretend_one();
+        assert!(LEAVING.set(Box::new(|_| assert!(has_to_go()))).is_ok());
         is_lost(Lost::OutOfMemory);
-        hears.recv().unwrap();
     }
 
     /// How often somebody went to sleep in [`wait_until_it_is_gone`].
@@ -829,8 +986,10 @@ pub(crate) mod tests {
     /// The program needs room while the isolate is still on its way out. It gets it only after that.
     fn waits_until_it_is_gone(program: Program, on_call: fn()) -> u8 {
         let (says, ended) = mpsc::channel();
-        let _run = crate::start(program, OnCall(says, on_call)).unwrap();
+        let run = crate::start(program, OnCall(says, on_call)).unwrap();
         somebody_waits(&ended);
+        // Or it would pay for the isolate of others with its own time.
+        assert!(run.0.control.stands_still());
         drop(reserved(None));
         ended.recv().unwrap()
     }
@@ -861,7 +1020,10 @@ pub(crate) mod tests {
         assert_eq!(outcome, OK);
 
         heap::tests::leave_one_place(0);
+        let before = counts::counts().isolates;
         assert_eq!(waits_until_it_is_gone(program(), || ()), OK);
+        // Its own, and one that has V8 give back what it kept of the other: that can be in the way too.
+        assert_eq!(counts::counts().isolates - before, 2);
     }
 
     /// V8 can come to the limit of a program because it finds no place, and loses the thread if there is none after that. It does
@@ -879,6 +1041,51 @@ pub(crate) mod tests {
         };
         pretend_one_that_goes();
         assert_ne!(waits_until_it_is_gone(program.limits(limits), || ()), OK);
+    }
+
+    /// Among tenants that share a process a program that does not come back within a second costs them all the process. This one
+    /// cannot: a large environment of another tenant is loading. That takes less than [`MOST_STILL`].
+    #[test]
+    fn a_program_that_waits_for_an_isolate_of_others_costs_nobody_the_process() {
+        if !is_alone(
+            "spare::tests::a_program_that_waits_for_an_isolate_of_others_costs_nobody_the_process",
+        ) {
+            return;
+        }
+        const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+        const LIMIT: u8 = 2;
+        let program = |code| {
+            let limits = Limits {
+                wall_time: HOUR,
+                cpu_time: HOUR,
+                ..Limits::default()
+            };
+            Program::new(code).limits(limits).among_strangers()
+        };
+        let start = |program| {
+            let (says, ended) = mpsc::channel();
+            (crate::start(program, OnCall(says, || ())).unwrap(), ended)
+        };
+        pretend_one_that_goes();
+        let full = program("const all = []; while (true) all.push({ all: [1, 2, 3] })");
+        let (run, ended) = start(full.tenant(1));
+        somebody_waits(&ended);
+        // As the watchdog does later. Its limit is over, and it does not come back.
+        let control = &run.0.control;
+        let over = Instant::now() + HOUR;
+        control.stands_still_from(over);
+        let most = over + MOST_STILL;
+        for at in [over, over + 2 * STOP_GRACE, most] {
+            assert!(matches!(control.look(at), Look::Later(_)));
+            assert!(control.is_stopped());
+        }
+        assert!(matches!(control.look(most + STOP_GRACE), Look::Stuck));
+        let (_run, neighbour) = start(program("export default 1").tenant(2));
+        assert_eq!(neighbour.recv(), Ok(OK));
+        drop(reserved(None));
+        assert_eq!(ended.recv(), Ok(LIMIT));
+        let (_run, neighbour) = start(program("export default 1").tenant(2));
+        assert_eq!(neighbour.recv(), Ok(OK), "the process is leaving");
     }
 
     #[test]
@@ -965,10 +1172,10 @@ pub(crate) mod tests {
         assert_eq!(ends.recv(), Ok(CALL), "it has begun");
         // V8 loses a thread in one of these two ways.
         let _lost = std::thread::spawn(|| {
-            isolate::ahead(|| isolate::lose_this_thread(Lost::OutOfMemory));
+            isolate::for_no_run(|| isolate::lose_this_thread(Lost::OutOfMemory));
         });
         assert_eq!(left.recv(), Ok(Lost::OutOfMemory));
-        let _lost = std::thread::spawn(|| isolate::ahead(|| isolate::lose_in_malloc()));
+        let _lost = std::thread::spawn(|| isolate::for_no_run(|| isolate::lose_in_malloc()));
         assert_eq!(left.recv(), Ok(Lost::OutOfMemory));
         const NOT_BEGUN: u8 = 8;
         assert_eq!(start("export default 1").1.recv(), Ok(NOT_BEGUN));
@@ -1032,6 +1239,7 @@ pub(crate) mod tests {
         let state = crate::snapshot::tests::large();
         let make = |stays, then: fn()| {
             heap::tests::leave_one_place(0);
+            let _pages = heap::tests::keep_pages();
             heap::tests::when_the_store_is_empty(move || {
                 heap::tests::leave_one_place(LARGEST_STATE);
                 then();
@@ -1042,7 +1250,9 @@ pub(crate) mod tests {
             Spare::make(reserved).is_some()
         };
         assert!(make(true, || ()));
+        let given_up = heap::tests::given_up();
         assert!(!make(true, let_go));
+        assert_eq!(heap::tests::given_up() - given_up, 1, "the run hears of it");
         assert!(!make(false, || ()), "that is not worth it");
     }
 
@@ -1058,7 +1268,13 @@ pub(crate) mod tests {
         lock().place = Place::Ready;
     }
 
+    /// A thread is about to make one.
+    pub(crate) fn about_to_make_one() -> Reserved {
+        lock().place = Place::Making;
+        reserved(None)
+    }
+
     pub(crate) fn has_to_go() -> bool {
-        lock().place == Place::Unwanted
+        is_going()
     }
 }

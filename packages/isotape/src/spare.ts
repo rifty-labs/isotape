@@ -59,6 +59,10 @@ export class Spare implements ChildOwner, Holder {
     return this.isFree && (this.#has === undefined || this.#has.state === environment);
   }
 
+  get isLaunched(): boolean {
+    return this.#child.isLaunched;
+  }
+
   /** Whether it is up. */
   get isReady(): boolean {
     return this.#child.isReady;

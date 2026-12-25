@@ -24,6 +24,7 @@ import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 import { numbersAre, sameNumber } from "./tenants.ts";
+import { watchTurns } from "./turns.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -98,6 +99,16 @@ test("pieces of a word about a run that was not sent yet are not kept when that 
   assert.deepEqual(seen.wrong, []);
   assert.ok(result.status === "lost");
   assert.match(result.reason, /\(unknown-run\)/);
+});
+
+test("values of many runs that end in one piece are read one a turn", time, async (t) => {
+  const run = open(t, "ends with many values");
+  const turns = watchTurns(t, 0, 5);
+  const host = { ask: () => new Promise(() => {}) };
+  const results = await Promise.all(Array.from({ length: 8 }, () => run({ host, limits: { heapMiB: 16 } })));
+  assert.ok(results.every(({ status }) => status === "lost"));
+  assert.equal(turns.calls, 8);
+  assert.equal(turns.longest, 5);
 });
 
 test("calls whose answers nobody reads do not pile up", time, async (t) => {
@@ -330,7 +341,7 @@ for (const [placement, maxProcesses, most] of [["shared-process", 1, 2], ["share
   });
 }
 
-test("a process that had no room for a run is the last to be asked until one of its runs has ended", time, async (t) => {
+test("a process that had no room for a run is the last to be asked until those that were there then have ended", time, async (t) => {
   const { worker, run: first, owner } = lone(t, "no room after an end", { limits: { wallMs: 100_000 } });
   const heard: [Run, boolean][] = [];
   owner.freed = (process, run) => heard.push([run, process.isFull]);
@@ -341,7 +352,7 @@ test("a process that had no room for a run is the last to be asked until one of 
   // The first ends, and then there is no room for the third. That is alone now, but was not when the worker looked.
   worker.cancel(third);
   assert.equal((await third.result).status, "cancelled");
-  assert.deepEqual(heard, [[second, true], [first, false], [third, false]]);
+  assert.deepEqual(heard, [[second, true], [first, true], [third, false]]);
   assert.equal(worker.idle, true);
 });
 

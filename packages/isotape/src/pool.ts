@@ -13,7 +13,7 @@ import { cancelled, type Prepared, Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { type Ahead, Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
-import type { RunResult } from "./types.ts";
+import type { Counts, RunResult } from "./types.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
 const LOOK_MS = 1000;
@@ -67,6 +67,11 @@ export class Pool implements Owner, HeldOwner {
   /** With `cancelRuns`. */
   #isCancelled = false;
 
+  /** Three numbers for `counts`. */
+  #begun = 0;
+  #started = 0;
+  #endedForOthers = 0;
+
   constructor(options: PoolOptions, starter: Starter, keeper?: Keeper) {
     this.#options = options;
     this.#starter = starter;
@@ -94,6 +99,7 @@ export class Pool implements Owner, HeldOwner {
     environment?.use();
     if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.use();
     this.#runs.add(run);
+    this.#begun++;
     this.#ask(() => this.#turns.wait(run));
     if (aborted) this.#ask(() => this.#cancel(run));
     this.update();
@@ -258,7 +264,7 @@ export class Pool implements Owner, HeldOwner {
     const { predecessor, successor } = process;
     if (successor !== undefined) {
       successor.predecessor = undefined;
-      this.#ask(() => successor.launch());
+      this.#ask(() => this.#launch(successor));
     } else if (predecessor !== undefined) {
       // It ended before it began, so nothing waits for its end. The next one may have the place.
       predecessor.successor = undefined;
@@ -312,10 +318,21 @@ export class Pool implements Owner, HeldOwner {
     else this.#workOff();
   }
 
+  /** Also what is asked for meanwhile. Not by `shift`: that moves all that wait, and one signal can cancel thousands of runs. */
+  #doAsked(): void {
+    if (this.#asked.length === 0) return;
+    let done = 0;
+    try {
+      while (done < this.#asked.length) this.#asked[done++]!();
+    } finally {
+      this.#asked.splice(0, done);
+    }
+  }
+
   #workOff(): void {
     this.#updating = true;
     try {
-      while (this.#asked.length > 0) this.#asked.shift()!();
+      this.#doAsked();
     } finally {
       this.#updating = false;
     }
@@ -335,7 +352,7 @@ export class Pool implements Owner, HeldOwner {
     try {
       while (this.#changed) {
         this.#changed = false;
-        while (this.#asked.length > 0) this.#asked.shift()!();
+        this.#doAsked();
         // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
         if (this.#startSetup() || this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
@@ -385,7 +402,7 @@ export class Pool implements Owner, HeldOwner {
           this.update();
         }, () => this.#ahead);
         this.#spare = spare;
-        spare.launch();
+        this.#launch(spare);
       });
     }
   }
@@ -416,6 +433,10 @@ export class Pool implements Owner, HeldOwner {
     return spare?.isFor(environment) && (!isAlone || spare.isReady) ? spare : undefined;
   }
 
+  get counts(): Counts {
+    return { runs: this.#begun, processesStarted: this.#started, processesEndedForOthers: this.#endedForOthers };
+  }
+
   /** For the tests: test/holds.ts has what must be true of it after every step. */
   get state() {
     return {
@@ -444,6 +465,7 @@ export class Pool implements Owner, HeldOwner {
     }
     if (step.instead?.isSpareStart) {
       // From now on it is beside the others, and the run need not wait for its end.
+      this.#endedForOthers++;
       step.instead.end();
       return true;
     }
@@ -467,7 +489,8 @@ export class Pool implements Owner, HeldOwner {
     if (process === undefined) {
       const domain = domainOf(run.request.tenant, this.#options);
       const spare = this.#spareFor(run, isAlone);
-      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone, this.#options.mostTenants);
+      const { shared, mostTenants, textRoom } = this.#options;
+      process = new WorkerProcess(this.#starter, shared, domain, this, spare, isAlone, mostTenants, textRoom);
       if (spare !== undefined) this.#spare = undefined;
       else this.#spare?.passOver();
       if (!isAlone) this.#turns.opens(process);
@@ -496,8 +519,17 @@ export class Pool implements Owner, HeldOwner {
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;
-    if (instead !== undefined) instead.end();
-    else if (!process.isLaunched) process.launch();
+    if (instead !== undefined) {
+      // One that ends already does so for another reason.
+      if (!instead.isEnding) this.#endedForOthers++;
+      instead.end();
+    } else if (!process.isLaunched) this.#launch(process);
+  }
+
+  #launch(process: WorkerProcess | Spare): void {
+    process.launch();
+    // Not if it was ended before it began.
+    if (process.isLaunched) this.#started++;
   }
 
   /** One that was released serves the runs called before that, and nobody new. */
