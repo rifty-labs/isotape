@@ -5,7 +5,7 @@ import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
 import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
-import { readInTurn } from "./turn.ts";
+import { InTurn } from "./turn.ts";
 
 /** How long a worker may take to be ready, from when the system has started it. The starter has its own time for that. */
 const START_MS = 30_000;
@@ -53,6 +53,8 @@ export class Child implements Asker {
   /** Whether it has the file. Undefined until that is known. */
   #hasFile: boolean | undefined;
   readonly #pipes: Partial<Record<PipeName, Socket>> = {};
+  /** Reads its `stdout`. */
+  #output: InTurn | undefined;
   /** Of its pipes, those that are open. */
   #open = 0;
   /** How it ended. What it had said may still come. */
@@ -148,11 +150,8 @@ export class Child implements Asker {
     pipe.on("error", () => this.end());
     if (name === "stdout") {
       pipe.on("end", () => this.end());
-      pipe.on("data", (piece) => {
-        // Of one that has ended, only what the pipe still holds is left, and `failed` leaves little time for that.
-        if (this.#exit === undefined) readInTurn(pipe, piece, this.#read);
-        else this.#read(piece);
-      });
+      const output = (this.#output = new InTurn(pipe, this.#read));
+      pipe.on("data", (piece) => output.take(piece));
     } else pipe.unref();
     if (name === "stderr") pipe.on("data", this.#readNote);
     this.#hold();
@@ -160,6 +159,8 @@ export class Child implements Asker {
   }
 
   ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked = false): void {
+    // Before all else: what it had said came before its end.
+    this.#output?.finish();
     this.#why ??= why;
     this.#isUnasked = isUnasked;
     this.#exit = { code, signal };
@@ -272,13 +273,14 @@ export class Child implements Asker {
     return undefined;
   }
 
-  readonly #read = (chunk: Buffer): void => {
-    if (this.#deaf) return;
+  readonly #read = (chunk: Buffer, isOver: () => boolean): Buffer | undefined => {
+    if (this.#deaf) return undefined;
     try {
-      this.session.receive(chunk, this.#accept);
+      return this.session.receive(chunk, this.#accept, isOver);
     } catch (error) {
       this.#deaf = true;
       this.end(error instanceof ProtocolError ? error.message : `Its message could not be read: ${error}`);
+      return undefined;
     }
   };
 
