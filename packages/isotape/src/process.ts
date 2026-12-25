@@ -490,7 +490,8 @@ export class WorkerProcess implements ChildOwner, Place {
    * The worker does not say when a run begins. It never waits there for a program that goes on, but for what ended ones
    * leave: docs/protocol.md, "Heap". If the thread of one is still busy, that can take up to 4 seconds (`LOST_AFTER` less
    * `STOP_GRACE` in the worker). `LATE_MS` has room for that, for the second a stop takes, and for the 5 seconds in which a
-   * program may stand still for an isolate made ahead (`MOST_STILL` there). Not for more: all three together are rare.
+   * program may stand still for an isolate made ahead, before it is stopped and after that together (`MOST_STILL` there). Not
+   * for more: all three together are rare.
    */
   #setDeadlines(): void {
     if (!this.#child.isReady || this.#child.isEnding) return;

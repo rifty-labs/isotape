@@ -667,7 +667,7 @@ pub(crate) mod tests {
     use isotape_protocol::Violation;
 
     use super::*;
-    use crate::control::Look;
+    use crate::control::{Look, MOST_STILL, STOP_GRACE};
     use crate::run::tests::is_alone;
     use crate::{Limits, Lost, Outlet};
 
@@ -959,7 +959,7 @@ pub(crate) mod tests {
     }
 
     /// Among tenants that share a process a program that does not come back within a second costs them all the process. This one
-    /// cannot: a large environment of another tenant is loading, for as long as it takes.
+    /// cannot: a large environment of another tenant is loading. That takes less than [`MOST_STILL`].
     #[test]
     fn a_program_that_waits_for_an_isolate_of_others_costs_nobody_the_process() {
         if !is_alone(
@@ -986,14 +986,11 @@ pub(crate) mod tests {
         let (run, ended) = start(full.tenant(1));
         somebody_waits(&ended);
         // As the watchdog does later. Its limit is over, and it does not come back.
-        let now = std::time::Instant::now();
-        for hours in [2, 3, 4] {
-            assert!(matches!(
-                run.0.control.look(now + hours * HOUR),
-                Look::Later(_)
-            ));
+        let over = Instant::now() + HOUR + MOST_STILL;
+        for at in [over, over + STOP_GRACE / 2] {
+            assert!(matches!(run.0.control.look(at), Look::Later(_)));
+            assert!(run.0.control.is_stopped());
         }
-        assert!(run.0.control.is_stopped());
         let (_run, neighbour) = start(program("export default 1").tenant(2));
         assert_eq!(neighbour.recv(), Ok(OK));
         drop(reserved(None));

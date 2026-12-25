@@ -70,10 +70,11 @@ impl Grace {
     }
 }
 
-/// So much of [`Still`] is taken off the wall time of a run, and no more. Else a tenant could have others wait for a run of its own
-/// for ever: it brings such waits about with other runs. The service ends a process in which a run is this and a few seconds
-/// more past its limit: `LATE_MS` in packages/isotape/src/process.ts.
-const MOST_STILL: Duration = Duration::from_secs(5);
+/// So much of [`Still`] is taken off the times of a run, and no more: its wall time and its time to stop together. Else a tenant
+/// could have others wait for a run of its own for ever: it brings such waits about with other runs. And the service would end the
+/// process, with all runs in it: it does so once a run is this and a few seconds more past its limit, see `LATE_MS` in
+/// packages/isotape/src/process.ts.
+pub(crate) const MOST_STILL: Duration = Duration::from_secs(5);
 
 /// A program whose processor time is nearly over, but which waits, would be looked at again and
 /// again.
@@ -122,7 +123,7 @@ struct State {
     still: Still,
 }
 
-/// How long the thread stood still for what is not the program's, see [`Control::stand_still`].
+/// How long the thread stood still for what is not the program's, see [`Control::stand_still`]. No more than [`MOST_STILL`].
 #[derive(Default)]
 struct Still {
     before: Duration,
@@ -132,12 +133,7 @@ struct Still {
 impl Still {
     fn until(&self, now: Instant) -> Duration {
         let since = self.since.map(|since| now.saturating_duration_since(since));
-        self.before + since.unwrap_or_default()
-    }
-
-    /// What does not count for the wall time.
-    fn free_until(&self, now: Instant) -> Duration {
-        self.until(now).min(MOST_STILL)
+        MOST_STILL.min(self.before + since.unwrap_or_default())
     }
 }
 
@@ -419,8 +415,8 @@ impl Control {
     }
 
     /// `wait` is on the run's own thread, for something that is not the program's: an isolate that others left there. Its wall time
-    /// stands for [`MOST_STILL`] in all, and the time it has to stop for as long as that takes: it cannot come back before, and
-    /// all others would lose the process.
+    /// stands meanwhile, and so does the time it has to stop: it cannot come back before, and all others would lose the process.
+    /// For [`MOST_STILL`] in all.
     pub(crate) fn stand_still<R>(&self, wait: impl FnOnce() -> R) -> R {
         self.lock().still.since = Some(Instant::now());
         let result = wait();
@@ -483,32 +479,30 @@ impl Control {
             return Look::Finished;
         };
         let still = state.still.until(now);
-        // Its times stand too, so there is nothing to find, and the end of that wakes nobody.
-        let soon = |at: Instant| {
-            let is_still = state.still.since.is_some();
-            Look::Later(if is_still { at.max(now + OFTEN) } else { at })
-        };
+        // While its times stand, their end moves on with the clock. And the end of that wakes nobody.
+        let is_still = state.still.since.is_some();
+        let soon = |at: Instant| if is_still { at.max(now + OFTEN) } else { at };
         let told_at = |told: Told| told.at + still.saturating_sub(told.still);
         match state.phase {
             Phase::Finished => return Look::Finished,
             Phase::Stopped { told, .. } if now < told_at(told) + self.grace.end => {
-                return soon(told_at(told) + self.grace.end);
+                return Look::Later(soon(told_at(told) + self.grace.end));
             }
             Phase::Stopped { told, .. } => {
                 return match self.lost_by(now, told_at(told), told.worked, started.clock) {
-                    Some(at) => Look::Overdue(at),
+                    Some(at) => Look::Overdue(soon(at)),
                     None => Look::Stuck,
                 };
             }
             Phase::Overdue(told, _) => {
                 return match self.lost_by(now, told_at(told), told.worked, started.clock) {
-                    Some(at) => Look::Later(at),
+                    Some(at) => Look::Later(soon(at)),
                     None => Look::Stuck,
                 };
             }
             Phase::Running => {}
         }
-        let over = started.at + state.still.free_until(now) + self.wall_time;
+        let over = started.at + still + self.wall_time;
         // One thread cannot use more processor time than time passes.
         let cpu_left = self.cpu_time.saturating_sub(started.cpu());
         let limit = if let Some(limit) = self.memory.limit() {
@@ -518,7 +512,7 @@ impl Control {
         } else if cpu_left.is_zero() {
             Limit::Cpu
         } else {
-            return soon(over.min(now + cpu_left.max(OFTEN)));
+            return Look::Later(soon(over.min(now + cpu_left.max(OFTEN))));
         };
         self.stop_in(&mut state, Stop::Limit(limit), now);
         Look::Later(now + self.grace.end)
@@ -546,7 +540,7 @@ impl Control {
             };
         };
         let now = Instant::now();
-        let still = state.still.free_until(now);
+        let still = state.still.until(now);
         Times {
             waited: started.at - self.accepted + still,
             wall: (now - started.at).saturating_sub(still),
@@ -898,18 +892,48 @@ mod tests {
         let begin = |at| control.lock().still.since = Some(at);
         let is_later = |now, then| matches!(control.look(now), Look::Later(at) if at == then);
 
-        let over = start + 100 * SECOND + MOST_STILL;
+        let before = MOST_STILL - SECOND;
+        let over = start + 100 * SECOND + before;
         begin(start);
-        assert!(is_later(start + MOST_STILL, over));
-        control.goes_on(start + MOST_STILL);
+        assert!(is_later(start + before, over));
+        control.goes_on(start + before);
         assert!(is_later(over - SECOND, over));
         assert!(is_later(over, over + STOP_GRACE));
-        // However long that is, it is not lost. Nor is it looked at in a loop, however near the end is.
+        // The time to stop stands for what is left. It is not looked at in a loop, however near the end is.
         let nearly = over + STOP_GRACE - Duration::from_nanos(1);
         begin(nearly);
-        assert!(is_later(nearly + HOURS, nearly + HOURS + OFTEN));
-        control.goes_on(nearly + HOURS);
-        assert!(matches!(control.look(nearly + HOURS + SECOND), Look::Stuck));
+        let now = nearly + SECOND / 2;
+        assert!(is_later(now, now + OFTEN));
+        let now = nearly + SECOND;
+        control.goes_on(now);
+        assert!(is_later(now, now + Duration::from_nanos(1)));
+        // The program can bring about more of them after the stop too. Then the others would never have their time to end.
+        begin(now);
+        assert!(matches!(control.look(now + SECOND), Look::Stuck));
+    }
+
+    #[test]
+    fn a_thread_that_stands_still_when_it_is_nearly_lost_is_not_looked_at_in_a_loop() {
+        crate::engine::start(crate::engine::abort);
+        for is_said in [false, true] {
+            let control = Control::new(100 * SECOND, Duration::MAX, Account::default());
+            let isolate = crate::counts::isolate(Default::default());
+            let start = control.attach(isolate.thread_safe_handle()).unwrap();
+            let over = start + 100 * SECOND;
+            assert!(matches!(control.look(over), Look::Later(_)));
+            if is_said {
+                assert!(control.overdue(Hold::new()).is_some());
+            }
+            let nearly = over + LOST_AFTER - Duration::from_nanos(1);
+            control.lock().still.since = Some(nearly);
+            let now = nearly + SECOND;
+            let next = match control.look(now) {
+                Look::Overdue(at) if !is_said => at,
+                Look::Later(at) if is_said => at,
+                _ => panic!("not what it is"),
+            };
+            assert_eq!(next, now + OFTEN);
+        }
     }
 
     /// [`Control::finish`] goes by these too. No clock has to be right for it.
