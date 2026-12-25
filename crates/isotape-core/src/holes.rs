@@ -165,13 +165,14 @@ pub(crate) struct Gaps(HashMap<u32, Tenant>);
 
 #[derive(Default)]
 struct Tenant {
-    /// No two with the same keepers, and at most [`MOST_GAPS`].
+    /// At most [`MOST_GAPS`]. Those with the same keepers are one, but for the last, which can get others added.
     gaps: Vec<Gap>,
     /// Bytes in blocks that were there when the isolate of their program was gone. Who frees them later is not known here,
     /// and hardly any is freed.
     left: Option<Box<Sizes>>,
-    /// For each program that is there, the most that all together have held at once since it began, as far as others have ended
-    /// since. So much and no more can they have filled: whoever takes a block gets one in a gap, if there is one.
+    /// For each program that is there, the most that all together can have held at once since it began, as far as others have
+    /// ended since. So much and no more can they have filled: whoever takes a block gets one in a gap, if there is one. It is
+    /// the sum of the most of each, and those can have been at other times: then it is too much, and does not grow with time.
     peaks: HashMap<Keeper, Box<Sizes>>,
 }
 
@@ -252,30 +253,29 @@ impl Tenant {
                 gap.is_kept_by(V8, &left);
             }
         }
+    }
+
+    /// Forgets what no block keeps any more that is `held` now: those runs have gone back, and a block that is taken later
+    /// brings none of them again. Without this the gaps of many programs, one after the other, would add up.
+    fn forget_what_is_gone(&mut self, held: &HashMap<Keeper, Sizes>) {
         for gap in std::mem::take(&mut self.gaps) {
-            self.add(gap);
+            let Kept { bytes, mut by, .. } =
+                gap.kept(|keeper| held.get(&keeper).copied().unwrap_or(NONE));
+            by.retain(|(_, blocks)| *blocks != NONE);
+            self.add(Gap { bytes, kept_by: by });
         }
     }
 
     fn add(&mut self, new: Gap) {
         // Not worth to remember.
-        if new
-            .kept(|_| [usize::MAX; CLASSES])
-            .bytes
-            .iter()
-            .sum::<usize>()
-            < RUN
-        {
+        if new.bytes.iter().sum::<usize>() < RUN {
             return;
         }
-        let keepers = |gap: &Gap| {
-            gap.kept_by
-                .iter()
-                .map(|(keeper, _)| *keeper)
-                .collect::<Vec<_>>()
+        let is_same = |gap: &Gap| {
+            let keepers = gap.kept_by.iter().map(|(keeper, _)| keeper);
+            keepers.eq(new.kept_by.iter().map(|(keeper, _)| keeper))
         };
-        let same = keepers(&new);
-        let at = self.gaps.iter().position(|gap| keepers(gap) == same);
+        let at = self.gaps.iter().position(is_same);
         // One too many goes to the last one: then it stays until the keepers of both are gone.
         let gap = match at {
             Some(at) => &mut self.gaps[at],
@@ -353,6 +353,11 @@ impl Gaps {
         }
         let this = self.0.entry(tenant).or_default();
         this.lets_go(holes.number, &blocks(&left));
+        let mut all_left = this.left();
+        add(&mut all_left, &left);
+        if all_left != NONE {
+            this.left = Some(Box::new(all_left));
+        }
 
         let nothing = Before::default();
         let before = holes.before.get().map_or(&nothing, |before| before);
@@ -403,19 +408,15 @@ impl Gaps {
                 gap.is_kept_by(other.number, &blocks(&meanwhile));
             }
         }
-        let mut all_left = this.left();
-        all_left
-            .iter_mut()
-            .zip(left)
-            .for_each(|(sum, more)| *sum += more);
         let meanwhile = std::array::from_fn(|class| all_left[class] - was_left(class));
         if meanwhile != NONE {
             gap.is_kept_by(V8, &blocks(&meanwhile));
         }
-        if all_left != NONE {
-            this.left = Some(Box::new(all_left));
-        }
-        this.add(gap);
+        this.gaps.push(gap);
+        let held = others
+            .iter()
+            .map(|other| (other.number, blocks(&read(&other.held))));
+        this.forget_what_is_gone(&held.chain([(V8, blocks(&all_left))]).collect());
         if others.is_empty() && this.all([].into_iter()).iter().sum::<usize>() < LITTLE {
             self.0.remove(&tenant);
         }
@@ -559,7 +560,7 @@ mod tests {
             sizes.map(|held| held.load(Ordering::Relaxed)).sum()
         }
 
-        /// Takes blocks of `size`, `bytes` in all, and keeps one of each `RUN` if it `keeps`.
+        /// Takes blocks of `size`, `bytes` in all.
         fn fill(&self, size: usize, bytes: usize) {
             for _ in 0..bytes / size {
                 self.add(size, size);
@@ -874,6 +875,83 @@ mod tests {
         gaps.ends(1, &fills, [&keeps].into_iter());
         let made = made(&gaps, &[(1, &keeps)]);
         assert!(made[0].0 > 90, "{made:?}");
+    }
+
+    /// A long program beside short ones, one after the other. The pages of each have gone back when the next one fills its own,
+    /// but for the few that the long one has blocks in. So the sum must not grow, also when it takes many blocks in the end.
+    #[test]
+    fn waves_whose_pages_have_gone_back_do_not_add_up() {
+        // How many blocks it takes in each wave, and how many it keeps of all.
+        for (takes, keeps) in [(2, 40), (16_000, 0)] {
+            let mut gaps = Gaps::default();
+            let long = Holes::default();
+            gaps.starts(1, &long, [].into_iter());
+            for wave in 1..=20 {
+                let short = Holes::default();
+                gaps.starts(1, &short, [&long].into_iter());
+                short.fill(1000, 60 * MIB);
+                long.fill(1000, takes * 1000);
+                long.keep(1000, keeps.min(wave * takes));
+                short.keep(1000, 0);
+                gaps.ends(1, &short, [&long].into_iter());
+            }
+            let last = Holes::default();
+            gaps.starts(1, &last, [&long].into_iter());
+            last.fill(1000, 60 * MIB);
+            long.fill(1000, 16 * MIB);
+            last.keep(1000, 0);
+            gaps.ends(1, &last, [&long].into_iter());
+            let made = made(&gaps, &[(1, &long)])[0].0;
+            // What the last one has filled, and what the long one had let go.
+            assert!((55..=80).contains(&made), "{made}");
+        }
+    }
+
+    /// Each block that goes can take a run along, and one that is taken later brings none back.
+    #[test]
+    fn a_keeper_that_frees_blocks_keeps_less() {
+        let mut gaps = Gaps::default();
+        let [fills, keeps, other] = [(); 3].map(|()| Holes::default());
+        gaps.starts(1, &keeps, [].into_iter());
+        gaps.starts(1, &fills, [&keeps].into_iter());
+        fills.fill(1000, 100 * MIB);
+        keeps.fill(1000, 100 * MIB / RUN * 1000);
+        fills.keep(1000, 0);
+        gaps.ends(1, &fills, [&keeps].into_iter());
+        let made_now = |gaps: &Gaps| made(gaps, &[(1, &keeps)])[0].0;
+        assert!((95..=102).contains(&made_now(&gaps)), "{}", made_now(&gaps));
+        keeps.keep(1000, 25 * MIB / RUN);
+        assert!((24..=27).contains(&made_now(&gaps)), "{}", made_now(&gaps));
+        gaps.starts(1, &other, [&keeps].into_iter());
+        other.fill(2000, 2 * MIB);
+        other.keep(2000, 0);
+        gaps.ends(1, &other, [&keeps].into_iter());
+        keeps.fill(1000, 75 * MIB / RUN * 1000);
+        assert!((24..=27).contains(&made_now(&gaps)), "{}", made_now(&gaps));
+    }
+
+    /// V8 keeps the blocks of a keeper that has ended, and with them the gaps of the one that had filled the runs.
+    #[test]
+    fn what_a_keeper_leaves_in_v8_keeps_the_gaps_too() {
+        let mut gaps = Gaps::default();
+        let [fills, keeps, next] = [(); 3].map(|()| Holes::default());
+        gaps.starts(1, &keeps, [].into_iter());
+        gaps.starts(1, &fills, [&keeps].into_iter());
+        fills.fill(1000, 100 * MIB);
+        keeps.fill(1000, 100 * MIB / RUN * 1000);
+        fills.keep(1000, 0);
+        gaps.ends(1, &fills, [&keeps].into_iter());
+        assert!(gaps.left().is_none());
+        gaps.starts(1, &next, [&keeps].into_iter());
+        gaps.ends(1, &keeps, [&next].into_iter());
+        let left = gaps.left().unwrap().bytes / MIB;
+        assert!((95..=102).contains(&left), "{left}");
+        // And they are known, so they are nothing new when another one goes.
+        next.fill(1000, 50 * MIB);
+        next.keep(1000, 0);
+        gaps.ends(1, &next, [].into_iter());
+        let left = gaps.left().unwrap().bytes / MIB;
+        assert!((95..=102).contains(&left), "{left}");
     }
 
     /// One holds much all the time. The others are small, and V8 keeps blocks of each.

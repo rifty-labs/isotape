@@ -29,8 +29,8 @@ fn job(tenant: u32, code: &str) -> Job<'_> {
 /// Waits in a host call for as long as the test likes.
 const WAITS: &str = "export default async (_, host) => { await host.meet(); return 'done' }";
 
-/// The program of the issue: fills pages, drops all blocks but one in each, and goes on with the next size.
-const LEAVES_HOLES: &str = "export default () => {
+/// The program of the issue: fills pages, drops all blocks but one in each, and goes on with the next size. Then it waits.
+const LEAVES_HOLES: &str = "export default async (_, host) => {
     const kept = []; let bytes = 0;
     for (let size = 500; size < 60000; size = Math.floor(size * 1.12)) {
       const room = 120 * 2 ** 20 - bytes; let all = [];
@@ -42,8 +42,7 @@ const LEAVES_HOLES: &str = "export default () => {
         else { kept.push(all[i]); bytes += size; }
       }
     }
-    const until = Date.now() + 5000;
-    while (Date.now() < until);
+    await host.meet();
     return kept.length;
   }";
 
@@ -154,12 +153,13 @@ fn goes_on(mut service: Service) {
 #[track_caller]
 fn whoever_leaves_holes_goes(service: &mut Service) {
     let hostile = [(); 3].map(|()| service.start(&job(99, LEAVES_HOLES)));
-    let ended = hostile.map(|run| service.end_of(run));
-    (ended
-        .iter()
-        .find(|end| !matches!(end.outcome, Outcome::Ok(_))))
-    .expect("all have ended by themselves")
-    .assert_limit("process-memory");
+    let (first, ended) = service.first_end_of(&hostile);
+    ended.assert_limit("process-memory");
+    for run in hostile.into_iter().filter(|run| *run != first) {
+        service.cancel(run);
+        // Or it had to go as well.
+        service.end_of(run);
+    }
 }
 
 #[test]

@@ -472,7 +472,7 @@ const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
 };
 
 /// The run of pages that blocks of `size` are cut from: it goes back when none of them is in use. 4 to 16 pages, the
-/// first number of them that leaves next to nothing over, else the one that leaves the least.
+/// first number of them that leaves next to nothing over. For some sizes there is none, but not for those here.
 /// `ComputeSystemPagesPerSlotSpan` in `partition_bucket.cc`.
 const fn run_of(size: usize) -> usize {
     let mut fours = 1;
@@ -483,20 +483,7 @@ const fn run_of(size: usize) -> usize {
         }
         fours += 1;
     }
-    let (mut best, mut least) = (0, usize::MAX);
-    let mut fours = 1;
-    while fours <= 4 {
-        let mut fewer = 0;
-        while fewer < fours {
-            let run = (fours * 4 - fewer) * PAGE;
-            if run % size < least {
-                (best, least) = (run, run % size);
-            }
-            fewer += 1;
-        }
-        fours += 1;
-    }
-    best
+    panic!("PartitionAlloc takes the run that leaves the least then, see there")
 }
 
 /// The runs around one in `part` of the blocks that a thread keeps, if each lies in another one. And the longest run.

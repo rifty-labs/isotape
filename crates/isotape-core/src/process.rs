@@ -105,6 +105,8 @@ struct Here {
     gaps: Gaps,
     /// There was no program for a while, so nobody looked: what [`Bound`] knows is of others.
     was_empty: bool,
+    /// How many are gone, of all.
+    gone: usize,
 }
 
 static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
@@ -447,8 +449,8 @@ pub(crate) enum Looked {
     Found {
         /// How far the process is past what it may have.
         excess: isize,
-        /// A program was on its way out when we asked. It can be gone by now, and the figure is from before.
-        is_leaving: bool,
+        /// How many programs were gone before we asked. If there are more by now, the figure can be from before.
+        gone: usize,
     },
 }
 
@@ -460,9 +462,9 @@ pub(crate) fn look(now: Instant) -> Option<Looked> {
     if let Some(next) = bound.next.filter(|next| now < *next) {
         return Some(Looked::NotBefore(next));
     }
-    let is_leaving = lock(&HERE).as_ref().is_some_and(Here::is_anybody_leaving);
+    let gone = lock(&HERE).as_ref().map_or(0, |here| here.gone);
     match bound.excess() {
-        Ok(excess) => Some(Looked::Found { excess, is_leaving }),
+        Ok(excess) => Some(Looked::Found { excess, gone }),
         Err(error) => engine::die(format_args!(
             "the system does not say how much memory the process has: {error}"
         )),
@@ -484,9 +486,9 @@ pub(crate) fn act(
     running: &[&Arc<Account>],
     now: Instant,
 ) -> (Option<Instant>, Option<WornOut>) {
-    let (excess, was_leaving) = match looked {
+    let (excess, gone) = match looked {
         Looked::NotBefore(next) => return (Some(next), None),
-        Looked::Found { excess, is_leaving } => (excess, is_leaving),
+        Looked::Found { excess, gone } => (excess, gone),
     };
     let mut bound = lock(&BOUND);
     let mut here = lock(&HERE);
@@ -499,7 +501,7 @@ pub(crate) fn act(
     if std::mem::take(&mut here.was_empty) {
         bound.has_others(now);
     }
-    let is_leaving = was_leaving || here.is_anybody_leaving();
+    let is_leaving = here.gone != gone || here.is_anybody_leaving();
     let (step, next) = bound.step(excess, is_leaving, now);
     let room = bound.mark + ALLOWED.load(Ordering::Relaxed).cast_signed();
     // Whoever is above its part is on its way out, all of it. What comes on top then comes from there, and it would not help if
@@ -548,6 +550,7 @@ impl Here {
     /// The isolate of `account` is gone.
     fn is_gone(&mut self, account: &Arc<Account>) {
         self.accounts.retain(|other| !Arc::ptr_eq(other, account));
+        self.gone += 1;
         if IS_BOUND.load(Ordering::Acquire) {
             let tenant = account.tenant();
             let others = Self::of_tenant(&self.accounts, tenant);
@@ -769,6 +772,33 @@ mod tests {
         );
     }
 
+    fn found(excess: isize) -> Looked {
+        let gone = lock(&HERE).as_ref().unwrap().gone;
+        Looked::Found { excess, gone }
+    }
+
+    /// The system was asked while it was there, and it is gone before somebody acts on the answer.
+    #[test]
+    fn nobody_goes_for_who_is_gone_since_we_asked() {
+        if !is_alone("process::tests::nobody_goes_for_who_is_gone_since_we_asked") {
+            return;
+        }
+        bound_process_at(0, || Ok(0));
+        let honest = program(1, 128, 120, 60);
+        let _is_here = Allowed::new(&honest.0, 0);
+        let goes = program(2, 128, 1, 1);
+        let is_here = Allowed::new(&goes.0, 0);
+        let excess = 100 * MIB.cast_signed();
+        let look = |looked| act(looked, &[&honest.0], Instant::now()).1.is_some();
+        assert!(!look(found(excess)));
+        let looked = found(excess);
+        drop(is_here);
+        assert!(!look(looked) && !honest.0.is_leaving());
+        // If it is too much without that one, somebody has to go.
+        assert!(!look(found(excess)));
+        assert!(!look(found(excess)) && honest.0.is_leaving());
+    }
+
     /// Those that have filled the process are told to stop, and one of them takes more until it hears it. That is no reason to
     /// stop another tenant's program, which would not help. But it does not go on for ever.
     #[test]
@@ -784,10 +814,7 @@ mod tests {
         hostile.0.stop_for_all();
         let mut steps = Vec::new();
         for look in 1..100 {
-            let looked = Looked::Found {
-                excess: look * 1024 * MIB.cast_signed(),
-                is_leaving: true,
-            };
+            let looked = found(look * 1024 * MIB.cast_signed());
             let (_, worn_out) = act(looked, &[&hostile.0, &honest.0], Instant::now());
             assert!(!honest.0.is_leaving(), "at look {look}");
             steps.push(lock(&BOUND).as_ref().unwrap().steps);
@@ -804,10 +831,7 @@ mod tests {
     /// Looks while more and more comes on top, until there is one step.
     fn take_a_step(running: &[&Arc<Account>]) -> Option<WornOut> {
         for look in 1..10 {
-            let looked = Looked::Found {
-                excess: look * 1024 * MIB.cast_signed(),
-                is_leaving: true,
-            };
+            let looked = found(look * 1024 * MIB.cast_signed());
             let (_, worn_out) = act(looked, running, Instant::now());
             if lock(&BOUND).as_ref().unwrap().steps > 0 {
                 return worn_out;
@@ -865,11 +889,7 @@ mod tests {
                 // The next look is a first one, and nobody has to go.
                 bound.is_past = false;
             }
-            let looked = Looked::Found {
-                excess: 1,
-                is_leaving: false,
-            };
-            act(looked, &[account], Instant::now());
+            act(found(1), &[account], Instant::now());
             lock(&BOUND).as_ref().unwrap().first
         };
         let [one, other] = [1, 2].map(|tenant| program(tenant, 128, 0, 0).0);

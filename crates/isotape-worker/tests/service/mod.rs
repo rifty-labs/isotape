@@ -496,6 +496,14 @@ impl Service {
         })
     }
 
+    #[track_caller]
+    pub fn first_end_of(&mut self, runs: &[u32]) -> (u32, Ended) {
+        self.wait(|message| match message {
+            Message::Ended(id, ended) if runs.contains(&id) => Ok((id, ended)),
+            other => Err(other),
+        })
+    }
+
     /// Waits until the thread of a run that has ended is back.
     #[track_caller]
     pub fn back(&mut self, run: u32) {

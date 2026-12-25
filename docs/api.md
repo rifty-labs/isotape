@@ -111,8 +111,8 @@ export interface IsotapeOptions {
   programs that have ended [stay too](#placement): with those of the runs at most 4 GiB. Once for all processes
   together come the 256 MiB for [large bytes](#large-bytes). Honest
   programs take far less: the last four lines are mostly there for hostile ones. The process can pass the sum by
-  what programs take between two [looks](#limits) at it, a few times a second, and until they have stopped. A hostile tenant can keep it up
-  to 256 MiB above, and for some seconds [up to 1 GiB](#placement).
+  what programs take between two [looks](#limits) at it, a few times a second, and until they have stopped. A hostile tenant can keep it
+  above for as long as you let it run, by [less than 1 GiB](#placement).
 
   **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB` +
   48 MiB of what the runs can hold, 304 MiB with the defaults:
@@ -1271,9 +1271,10 @@ next `input`.
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue. A process whose runs had to end [all together](#limits) for its memory counts as worn out too.
 - **A tenant can keep a process above [its bound](#limits), by less than 1 GiB:** while one of its programs is on its way out,
-  isotape waits before it ends another one for the memory of the process. By ending programs again and again it can have that for as long as you let it run,
-  but with no more than 256 MiB above the bound. For more its programs are stopped, and after eight of them all runs of the process. If its programs do not hear
-  that, it lasts until the process ends, about 10 seconds.
+  isotape waits before it ends another one for the memory of the process. By ending programs again and again it can have that for as long as you let it run.
+  When the process gets 256 MiB more meanwhile, one of its programs is stopped, then another one for the next 256 MiB, and one for each 64 MiB after
+  that. After eight of them all runs of the process have to end. If its programs do not hear
+  that they have to stop, it lasts until the process ends, about 10 seconds.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there are several
   at that time, and one more for each other tenant that has left more there. A worn-out process says whose programs have left the most in it, whoever's was the
   last. If all runs had to end for its memory, it names the first tenant that had to give a run and is known to have
