@@ -524,6 +524,10 @@ mod tests {
             };
             assert_eq!([of(|_| Some(())), of(install)], expected, "{source}");
         }
+        // If this fails after an update of V8, `docs/v8-bump.md` says what to look at.
+        let source = "Reflect.ownKeys(JSON).map(String).sort()";
+        let all = "Symbol(Symbol.toStringTag),isRawJSON,parse,rawJSON,stringify";
+        assert_eq!(in_context(install, |scope| evaluate(scope, source)), all);
     }
 
     /// Or it could call them in a loop that nobody can stop. V8's own are in `theirs`, which nothing here uses but `found`.

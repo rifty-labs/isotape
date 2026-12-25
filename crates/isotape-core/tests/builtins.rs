@@ -83,7 +83,16 @@ fn json_can_be_replaced_frozen_and_looked_at_like_the_rest() {
         ] {
             run(&format!("{first} {code}")).assert_value(expected);
         }
-        // A function is no value that can leave a program, also one that is not made yet.
+        // The same refusal whether they are made or not.
+        for code in [
+            "export default JSON",
+            "Object.freeze(JSON); export default JSON",
+        ] {
+            run(&format!("{first} {code}")).assert_error(
+                "TypeError: `parse` is not enumerable. Only ordinary properties cross.",
+            );
+        }
+        // A function is no value that can leave a program.
         let code =
             "Object.defineProperty(JSON, 'parse', { enumerable: true }); export default JSON";
         run(&format!("{first} {code}")).assert_error("TypeError: ");

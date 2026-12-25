@@ -186,7 +186,6 @@ fn stack(
             }
         }
     }
-    let is_shown = |line: &Line| !line.is_ours(scope);
     let mut stack = String::new();
     if let Some(place) = place(scope, thrown) {
         stack = place;
@@ -196,11 +195,10 @@ fn stack(
         // V8 found no room for this one either.
         && !(place.position == Some((1, 1))
             && calls.first().is_some_and(|first| first.position.is_none()))
-        && is_shown(&place)
     {
         place.append_to(&mut stack, scope);
     }
-    for call in calls.into_iter().filter(is_shown) {
+    for call in calls.into_iter().filter(|call| !call.is_ours(scope)) {
         if !call.append_to(&mut stack, scope) {
             break;
         }

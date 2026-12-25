@@ -88,6 +88,9 @@ scenes! {
     /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
     fn a_run_that_works_with_json_finds_the_functions_made() {
         warm();
+        // The text was compiled once, for the form. Both functions of the isolate that waits are out of it.
+        let Counts { own_forms_made, own_forms_used, .. } = counts();
+        assert_eq!((own_forms_made, own_forms_used), (1, 2));
         // What a run and the isolate that is made after it take: the same whether the program uses the two or not. They are made
         // for the next run each time, and not once more in this one.
         for code in ["export default '[1]'", "export default JSON.stringify(JSON.parse('[1]'))"] {

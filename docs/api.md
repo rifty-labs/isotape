@@ -631,7 +631,7 @@ Whole numbers:
   around each of the two, see [What a program finds](#what-a-program-finds). One call goes on to its end.
   For other functions of V8 there is no such thing yet. **A loop that does nothing but call them
   may not hear for a long time that it has to stop:** spreading a large array, `toUpperCase`, `normalize`, `localeCompare`
-  or `encodeURIComponent` of a long text, arithmetic with a huge `BigInt`, `JSON.rawJSON`, `new ArrayBuffer`. A small function of the
+  or `encodeURIComponent` of a long text, adding huge `BigInt`s or multiplying smaller ones, `JSON.rawJSON`, `new ArrayBuffer`. A small function of the
   program in the loop does not change that: V8 copies it into the loop. An ordinary program hardly ever consists of such a loop. A
   hostile one can, and what it costs is said above: its thread, and in `'shared-process'` the other runs of the process if
   they need more than 10 seconds.
@@ -1839,8 +1839,12 @@ raises one has to say why.
 In V8, each run takes one isolate and one context in it, made from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports, unless their
 [compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
-short script of isotape's. The functions around [`JSON.parse` and `JSON.stringify`](#what-a-program-finds) are made only in a run
-that uses them, from what V8 compiled once for the process.
+short script of isotape's. The functions around [`JSON.parse` and `JSON.stringify`](#what-a-program-finds) are made when a
+run first uses them, or ahead: with the prepared environment, and with an isolate made ahead, see below. V8
+compiles them once for the process: in a [spare process](#isotape) at its start, in any other with the first isolate it makes
+ahead. Until then a run that uses them compiles them itself, which took about 40 µs on one busy machine: a hint,
+no figure. Each call takes a few nanoseconds more than V8's own, however large the value is. A run that makes a thousand calls or more waits 0.3 to 1 ms
+once, while V8 optimizes the function.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
