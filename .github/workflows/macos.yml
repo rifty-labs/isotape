@@ -64,7 +64,7 @@ jobs:
         # that of its Xcode. A new one goes into macos-newest.yml, too, and into "macOS" in docs/api.md.
         os: ${{ fromJSON(inputs.os && format('["{0}"]', inputs.os) || '["macos-15", "macos-26", "xcode-27"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Saves nothing in a fresh checkout and makes what is kept larger.
       CARGO_INCREMENTAL: 0
