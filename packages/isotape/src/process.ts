@@ -45,14 +45,25 @@ const STAYS_MS = 15_000;
 const FORMS_MS = 60_000;
 
 /**
+ * How many tenants a process is sent runs of in its life. It keeps the number of each, up to some 60 bytes, to know whom the
+ * worker may name. If it forgot some, an honest worker could name one of these. More than there can be texts in its store
+ * (`TEXT_BYTES / TEXT_OVERHEAD`), so that a process does not go before that is of full use.
+ */
+const MOST_TENANTS = 50_000;
+
+/**
  * What a process knows of a tenant, for as long as it has a text or a run there. So the store and the places bound how
  * many there are. Texts are not shared between tenants: from the time of a first run one could tell whether another tenant
  * runs the same program.
  */
 export interface Tenant {
   readonly name: string;
-  /** What `numberOf` gives, unless another one has that here. */
+  /** What `numberOf` gives. */
+  readonly own: number;
+  /** The same, unless another one has that here. */
   readonly number: number;
+  /** Whether a run of it was sent. */
+  isSent: boolean;
   /** The longest unused first. */
   readonly texts: Map<TextKey, Text>;
   textBytes: number;
@@ -131,7 +142,7 @@ export interface Owner extends HeldOwner {
   back(tenant: string): void;
   /** Nothing of the run has begun. It is for another process. `wasUp` is false if this was a spare one that never was up. */
   handBack(run: Run, wasUp: boolean): void;
-  /** The process takes no more runs. Those in it may still end. */
+  /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
@@ -155,7 +166,7 @@ export class WorkerProcess implements ChildOwner, Place {
   isNew = true;
   /** When its tenant had it and it was up. */
   since = performance.now();
-  /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. */
+  /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. Not set if the process names nobody. */
   wornBy: number | undefined;
   readonly isForOne: boolean;
 
@@ -179,8 +190,14 @@ export class WorkerProcess implements ChildOwner, Place {
   #answering: Run | undefined;
   #named: Set<Shared> | undefined;
   readonly #tenants = new Map<string, Tenant>();
-  /** Their names, by their numbers here. */
-  readonly #numbers = new Map<number, string>();
+  /** Their numbers here. */
+  readonly #numbers = new Set<number>();
+  /**
+   * By the numbers here of all tenants of which a run was ever sent, what `numberOf` gives for them. The worker may still name
+   * one that is gone, so its number is given to no other.
+   */
+  readonly #everSent = new Map<number, number>();
+  readonly #mostTenants: number;
   #heapMiB = 0;
   /** Runs it was ever given. */
   #given = 0;
@@ -193,10 +210,11 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /**
    * It takes runs at once, and the system starts it with `launch`, unless it is the spare one: that runs already. If it is
-   * for one run alone, it takes the first and is leaving from the beginning.
+   * for one run alone, it takes the first and is leaving from the beginning. Another `mostTenants` is for tests.
    */
-  constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false) {
+  constructor(starter: Starter, shared: boolean, domain: string, owner: Owner, spare?: Spare, isForOne = false, mostTenants = MOST_TENANTS) {
     this.domain = domain;
+    this.#mostTenants = mostTenants;
     this.#owner = owner;
     this.isForOne = this.#isLeaving = isForOne;
     this.#wasSpare = spare !== undefined;
@@ -216,6 +234,8 @@ export class WorkerProcess implements ChildOwner, Place {
       staying: this.#staying,
       tenants: this.#tenants,
       numbers: this.#numbers,
+      everSent: this.#everSent,
+      mostTenants: this.#mostTenants,
       texts: this.#texts,
       textBytes: this.#textBytes,
       held: this.#held,
@@ -348,10 +368,12 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#runs.set(id, run);
       // Others may have overtaken it, and its time did not count them.
       if (this.#runs.size > 1 && !run.cancelled) run.deadline = Infinity;
-      if (hasAll) return this.#setDeadlines();
-      // These can be large, and that they had to go first was a part of the wait.
-      run.startedAt = performance.now();
-      this.#moved();
+      // What had to go first can be large, and was a part of the wait.
+      if (!hasAll) run.startedAt = performance.now();
+      this.#setDeadlines();
+      // Before anybody looks at this process again.
+      if (!tenant.isSent) this.#firstSent(tenant);
+      if (!hasAll) this.#owner.moved();
     });
     this.#setDeadlines();
     if (!this.#awake) this.#child.keepsService(true);
@@ -453,19 +475,30 @@ export class WorkerProcess implements ChildOwner, Place {
   #tenant(name: string): Tenant {
     let tenant = this.#tenants.get(name);
     if (tenant === undefined) {
-      let number = numberOf(name);
-      while (this.#numbers.has(number)) number = (number + 1) >>> 0 || 1;
-      this.#numbers.set(number, name);
-      tenant = { name, number, texts: new Map(), textBytes: 0, runs: 0, recent: [] };
+      const own = numberOf(name);
+      let number = own;
+      while (this.#numbers.has(number) || (this.#everSent.get(number) ?? own) !== own) number = (number + 1) >>> 0 || 1;
+      this.#numbers.add(number);
+      tenant = { name, own, number, isSent: false, texts: new Map(), textBytes: 0, runs: 0, recent: [] };
       this.#tenants.set(name, tenant);
     }
     return tenant;
   }
 
-  /** What `numberOf` gives for the tenant that the worker calls so. */
-  #numberOf(number: number): number {
-    const name = this.#numbers.get(number);
-    return name === undefined ? number : numberOf(name);
+  /** The pipe has just been given the first run of this tenant since it was forgotten here, if it ever was here. */
+  #firstSent(tenant: Tenant): void {
+    tenant.isSent = true;
+    this.#everSent.set(tenant.number, tenant.own);
+    // Nobody is to blame, and its runs have all their time, also those on their way.
+    if (this.#everSent.size >= this.#mostTenants && !this.isLeaving) this.#leaves(Infinity);
+  }
+
+  /** What `numberOf` gives for the tenant that the worker calls so. It may only name those that it was sent, or 0: nobody. */
+  #numberOf(number: number): number | undefined {
+    if (number === 0) return undefined;
+    const own = this.#everSent.get(number);
+    if (own === undefined) throw new ProtocolError("unknown-tenant");
+    return own;
   }
 
   #text(tenant: Tenant, source: string, place: number): Text {
@@ -566,8 +599,11 @@ export class WorkerProcess implements ChildOwner, Place {
 
   message(message: WorkMessage): void {
     if (message.type === "leaving" || message.type === "worn-out") {
-      // One that is leaving already has one run alone, or 10 seconds: nobody has to be kept from its tenants.
-      if (message.type === "worn-out" && !this.isLeaving) this.wornBy = this.#numberOf(message.tenant);
+      if (message.type === "worn-out") {
+        const by = this.#numberOf(message.tenant);
+        // One for a run alone had nobody else in it. Any other counts, also if it takes no more runs already.
+        if (!this.isForOne) this.wornBy = by;
+      }
       this.#leaves(message.type === "worn-out" ? Infinity : performance.now());
       if (this.idle) this.end();
       return;
@@ -794,9 +830,8 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Takes no more runs, and those it has may go on for some seconds after `since`. */
   #leaves(since: number): void {
     this.#leavingSince = Math.min(this.#leavingSince, since);
-    // One that was leaving already could go on with its runs. If it is ending, its place can go to the next run from now
-    // on. If it had no run, that was so before, and the pool looks once for nothing.
-    if (this.isLeaving) return this.#owner.moved();
+    // Also if it was leaving already. It could go on with its runs then: if it is ending, its place can go to the next run
+    // from now on, and if it is worn out, somebody is to be kept from the others.
     this.#isLeaving = true;
     this.#owner.leaving(this);
   }

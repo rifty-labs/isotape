@@ -5,7 +5,7 @@ const KEY = crypto.randomBytes(16);
 
 /**
  * What stands for a tenant in a worker process. Made of the name, so that a process can say of a tenant that has left long
- * ago what it has left behind, and nobody has to keep a list of all that ever came. The key is there so that whoever picks
+ * ago what it has left behind, and nobody has to keep the names of all that ever came. The key is there so that whoever picks
  * names cannot pick two with one number.
  *
  * Two of 4 billion can still be the same. Those that are in a process at a time get different ones there, see `#tenant` in

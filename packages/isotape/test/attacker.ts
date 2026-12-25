@@ -282,6 +282,41 @@ const attacks: Record<string, () => void> = {
       wearOut(tenant);
     });
   },
+  /** Is worn out by a tenant that it was never sent. It says so once it has runs of two. */
+  "worn out by nobody": () => {
+    send(Kind.hello, 0, writeHello);
+    const sent = new Set<number>();
+    let told = false;
+    onStart((_, tenant) => {
+      sent.add(tenant);
+      if (told || sent.size < 2) return;
+      let other = 1;
+      while (sent.has(other)) other++;
+      wearOut(other);
+      told = true;
+    });
+  },
+  /** The same with its first run. */
+  "worn out by another": () => {
+    send(Kind.hello, 0, writeHello);
+    // Not a negative number: that would break the protocol in another way.
+    onStart((_, tenant) => wearOut((tenant ^ 1) >>> 0));
+  },
+  /** Is worn out, and does not know by whom. Its run goes on until it is told more. */
+  "worn out by no tenant": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => wearOut(0));
+  },
+  /** Its second run ends. With the third it is worn out by the tenant of the second, as an honest worker may be. */
+  "worn out by one that is gone": () => {
+    send(Kind.hello, 0, writeHello);
+    const sent: number[] = [];
+    onStart((run, tenant) => {
+      sent.push(tenant);
+      if (sent.length === 2) ended(run, ok);
+      if (sent.length === 3) wearOut(sent[1]!);
+    });
+  },
   /** Hands back a run when it is cancelled. */
   "too late": () => {
     send(Kind.hello, 0, writeHello);

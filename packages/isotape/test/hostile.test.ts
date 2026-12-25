@@ -23,6 +23,7 @@ import { numberOf } from "../src/tenant-number.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
+import { numbersAre, sameNumber } from "./tenants.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -321,11 +322,11 @@ test("a process may take runs after one that ended at a limit, and leave for tha
 });
 
 /** A process of its own, whose clock the test sets. */
-function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
+function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}, isForOne = false) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
-  const worker = new WorkerProcess(lonely(t, name), false, "a", owner);
+  const worker = new WorkerProcess(lonely(t, name), false, "a", owner, undefined, isForOne);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -865,6 +866,106 @@ test("a process of one run alone marks nobody, whatever it says", time, async (t
   // It says this after the other.
   await until(() => own!.state.leavingSince < Infinity);
   assert.deepEqual([shared!.wornBy, own!.wornBy], [numberOf("a"), undefined]);
+});
+
+/** A pool with one process for all, which this worker is. */
+function sharedBy(t: TestContext, name: string, more: { readonly mostTenants?: number } = {}) {
+  const pool = new Pool({ ...readPoolOptions({ placement: "shared-process", maxProcesses: 1 }), ...more }, starterOf(name));
+  const seen = watchSteps(t);
+  const all = () => [...pool.state.processes];
+  t.after(async () => {
+    const closed = pool.close(true);
+    for (const process of all()) process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  return { all, pool, run: (tenant: string, code = "") => pool.run(request({ tenant, code, limits: { wallMs: 100_000 } })) };
+}
+
+test("a process that is worn out by a tenant it was never sent has broken the protocol", time, async (t) => {
+  const { all, run } = sharedBy(t, "worn out by nobody");
+  const results: Promise<RunResult>[] = [];
+  const left: number[] = [];
+  for (let round = 0; round < 4; round++) {
+    results.push(run("b"), run("a"));
+    const process = all().at(-1)!;
+    await until(() => process.isLeaving || !all().includes(process));
+    left.push(all().filter(({ isEnding }) => !isEnding).length);
+  }
+  assert.deepEqual(left, [0, 0, 0, 0], "a process goes on after that");
+  for (const result of await Promise.all(results)) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /^isotape ended the worker process\. .*\(unknown-tenant\)/);
+  }
+});
+
+for (const [what, first, gone] of [["", "x", "a"], [" though it had another number there", ...sameNumber()]] as const) {
+  test(`a process may be worn out by a tenant of which nothing is left in it${what}`, time, async (t) => {
+    const { all, run } = sharedBy(t, "worn out by one that is gone");
+    void run(first);
+    // More than a process keeps of the texts of one tenant.
+    assert.equal((await run(gone, " ".repeat(9 << 20))).status, "ok");
+    const [process] = all();
+    assert.deepEqual([...process!.state.tenants.keys()], [first]);
+    void run("b");
+    await until(() => process!.isLeaving);
+    assert.equal(process!.wornBy, numberOf(gone));
+    assert.equal(process!.isEnding, false);
+  });
+}
+
+test("a number in a process stays that of the tenant that had it there first", time, async (t) => {
+  numbersAre(t, { first: 7, second: 7, third: 8 });
+  const { all, run } = sharedBy(t, "worn out by one that is gone");
+  void run("first");
+  // It is called 8 there, and nothing of it is left when the third one comes.
+  assert.equal((await run("second", " ".repeat(9 << 20))).status, "ok");
+  void run("third");
+  const [process] = all();
+  await until(() => process!.isLeaving);
+  assert.equal(process!.wornBy, 7);
+  assert.deepEqual([...process!.state.tenants.values()].map(({ number }) => number), [7, 9]);
+});
+
+test("a process that has had as many tenants as it may can still be worn out by one of them", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by one that is gone", { mostTenants: 3 });
+  void run("a");
+  assert.equal((await run("b")).status, "ok");
+  void run("c");
+  const [process] = all();
+  await until(() => process!.wornBy !== undefined);
+  assert.deepEqual([process!.wornBy, [...pool.state.turns.marked]], [numberOf("b"), [numberOf("b")]]);
+  void run("b");
+  assert.ok(all().at(-1)!.isForOne);
+});
+
+for (const isForOne of [false, true]) {
+  test(`a process of one ${isForOne ? "run alone" : "tenant"} cannot name another one`, time, async (t) => {
+    const { run, gone } = lone(t, "worn out by another", {}, isForOne);
+    const result = await run.result;
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+    await gone;
+  });
+}
+
+test("a process may be worn out and not know by whom", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by no tenant");
+  void run("a");
+  const [process] = all();
+  await until(() => process!.isLeaving);
+  // Nobody gets processes of its own for that, and the run goes on.
+  assert.deepEqual([process!.wornBy, pool.state.turns.marked.size, process!.isEnding], [undefined, 0, false]);
+  void run("a");
+  assert.equal(all().at(-1)!.isForOne, false);
+});
+
+test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
+  const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });
+  for (const result of await Promise.all([run("a"), run("b")])) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+  }
 });
 
 // The starter ends such a process, or should.

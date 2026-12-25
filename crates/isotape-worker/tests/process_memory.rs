@@ -501,6 +501,10 @@ const MANY_SIZES: [f64; 12] = [
     400.0, 500.0, 600.0, 700.0, 850.0, 1000.0, 1200.0, 1500.0, 1750.0, 2000.0, 2500.0, 3000.0,
 ];
 
+/// [`with_little_room`] leaves out what threads keep, and that is not part of these scenes: an honest one that is alone for a
+/// while has nobody else's buffers to make up for it.
+const ROOM_FOR_CACHES: u32 = 256;
+
 /// Works on records of one size after the other, lets all go, and keeps a few new ones of each. Those lie one beside the other:
 /// all pages of the others have gone back. A hostile one goes that comes later, and not this one.
 #[test]
@@ -519,6 +523,7 @@ fn whoever_has_given_its_pages_back_does_not_pay_for_a_few_new_blocks() {
     let mut service = with_little_room(4);
     let honest = service.start(&Job {
         input: sizes(&MANY_SIZES),
+        buffers_mib: ROOM_FOR_CACHES,
         ..job(2, WORKS)
     });
     let call = service.call_of(honest);
@@ -559,6 +564,7 @@ fn a_cache_that_is_renewed_does_not_pay_for_the_programs_beside_it() {
     let mut service = with_little_room(4);
     let honest = service.start(&Job {
         input: sizes(&MANY_SIZES),
+        buffers_mib: ROOM_FOR_CACHES,
         ..job(2, RENEWS)
     });
     for size in MANY_SIZES {
