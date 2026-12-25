@@ -69,7 +69,7 @@ interface Staying {
   readonly makesForms: boolean;
   /** When its end came. */
   readonly since: number;
-  /** What the run had of the file. The thread may still read there. */
+  /** What the run had of the file, if the thread may still read there. One that only makes forms does not. */
   readonly places: FilePlace[];
 }
 
@@ -354,15 +354,9 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** The service may end while this process waits for work. Not before all threads are back: a run may wait for that. */
   sleep(): void {
-    if (!this.#awake || this.isLeaving || this.#isAwaited) return;
+    if (!this.#awake || this.isLeaving || this.#staying.size > 0) return;
     this.#child.keepsService(false);
     this.#awake = false;
-  }
-
-  /** Whether a program goes on that did not stop. If one only makes forms, nobody needs them once the service ends. */
-  get #isAwaited(): boolean {
-    for (const { makesForms } of this.#staying.values()) if (!makesForms) return true;
-    return false;
   }
 
   cancel(run: Run): void {
@@ -753,7 +747,8 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Gives up the run's place. One that is not settled goes back to the queue, or is rejected if its input is lost. */
   #free(run: Run): void {
     const isOver = run.settled;
-    this.#freePlaces(run, this.#staying.get(run.id));
+    const staying = this.#staying.get(run.id);
+    this.#freePlaces(run, staying?.makesForms === true ? undefined : staying);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
     // Those after it wait for one less.

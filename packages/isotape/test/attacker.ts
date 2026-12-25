@@ -190,6 +190,14 @@ const attacks: Record<string, () => void> = {
       ended(run, ok, { makesForms: run === 1 });
     });
   },
+  /** Its first program comes to its result, and its thread is done with the forms a little later. */
+  "makes forms for a while": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      ended(run, ok, { makesForms: run === 1 });
+      if (run === 1) setTimeout(() => send(Kind.back, run), 500);
+    });
+  },
   /** Is worn out, and goes on with its runs. A cancelled one makes it leave. */
   "worn out": () => {
     send(Kind.hello, 0, writeHello);

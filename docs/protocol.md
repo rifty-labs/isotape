@@ -447,7 +447,7 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 **Places.** Each array has a place of its own, from the start of a page of 4096 bytes. The service
 
 - writes the bytes first and sends the message after that;
-- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that says that the thread goes on, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
+- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that has the flag `2`, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
 - writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
 - overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;

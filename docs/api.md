@@ -608,7 +608,8 @@ Whole numbers:
   ended: at once if no other run is in it, or else with the last of them, after 14 seconds at most. With
   `maxRunsPerTenant: 1` the next run of this tenant waits for that. In `'shared-process'` the others in the process can be
   those of other tenants, and it waits for 10 seconds at most, however long theirs may go on. Only a program that has
-  broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing.
+  broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing. Or about a minute, if it
+  says that a [compiled form](#calling-the-same-function-many-times) is being made.
 - **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for
   another process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has
   taken that down. All this is in `waitedMs`, and never in `wallMs`. With
@@ -692,7 +693,9 @@ Whole numbers:
   last resort: when memory is short, [a process with too much](#when-memory-runs-out) is ended, and all runs in it are
   `'lost'`. What is said above about a limit around your service and its workers goes for this too.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
-  background threads, which do most of the work of collecting garbage, are not in it.
+  background threads, which do most of the work of collecting garbage, are not in it. Nor is the time in which the
+  [compiled form](#calling-the-same-function-many-times) is made after a run: that is on nobody's `cpuMs`. In each process it is one
+  thread for a tenant at a time, in one of its `maxRunsPerTenant` places, and once for each text for as long as the process keeps that.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each
