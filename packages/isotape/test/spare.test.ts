@@ -615,6 +615,22 @@ test("one that breaks is replaced after a while, however often, and no run hears
   }
 });
 
+test("an environment is not loaded again and again if the processes break that have it, but once for each tenant who begins from it", time, async (t) => {
+  const { pass } = clock(t);
+  const told = loads(t);
+  const { pool, run, spare, lose } = open(t);
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  for (let i = 1; i < 4; i++) {
+    assert.equal((await run(`tenant ${i}`, from)).status, "ok");
+    await sent(pool);
+    await lose();
+    pass(10_000);
+    await spare();
+    await until(() => pool.state.spare!.isReady);
+    assert.deepEqual([pool.state.spare!.state.has, told.length], [undefined, i]);
+  }
+});
+
 test("while processes break, runs do not have more of them started ahead", time, async (t) => {
   const { pass } = clock(t);
   const flag = join(folder, "broken-now");
@@ -1341,6 +1357,7 @@ test("runs that are cancelled while they wait for a place do not end the one tha
 });
 
 test("a run that is cancelled while it waits for a place does not decide what is loaded for the next tenant", time, async (t) => {
+  clock(t);
   const told = loads(t);
   const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
   const [one, two] = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2")];
@@ -1361,27 +1378,29 @@ test("a run that is cancelled while it waits for a place does not decide what is
   for (const start of old) start.staysOn = false;
 });
 
-test("if the first run is cancelled while its process waits for a place, the next one there decides what is loaded for the next tenant", time, async (t) => {
-  for (const isCancelledFrom of [true, false]) {
-    const told = loads(t);
-    const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
-    const { from, id } = await prepared(pool, "globalThis.x = 1");
-    const before = started.length;
-    await Promise.all([run("a"), run("b")]);
-    assert.ok(!hasSpare() && started.length === before + 2);
-    const old = started.slice(before);
-    for (const start of old) start.staysOn = true;
-    const stop = new AbortController();
-    const cancelled = run("c", { ...(isCancelledFrom ? from : {}), signal: stop.signal });
-    const stays = run("c", isCancelledFrom ? {} : from);
-    assert.equal(pool.state.processes.size, 3, "its process waits for the end of another");
-    stop.abort();
-    assert.equal((await cancelled).status, "cancelled");
-    for (const start of old) if (start.kills > 0) await start.kill();
-    assert.equal((await stays).status, "ok");
-    await until(() => pool.state.spare?.isReady === true);
-    assert.deepEqual(told.map((load) => load.id), isCancelledFrom ? [] : [id]);
-    for (const start of old) start.staysOn = false;
+test("the first run that is there when its process gets a place decides what is loaded for the next tenant", time, async (t) => {
+  clock(t);
+  for (const isFrom of [true, false]) {
+    for (const isCancelled of [true, false]) {
+      const told = loads(t);
+      const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
+      const { from, id } = await prepared(pool, "globalThis.x = 1");
+      const before = started.length;
+      await Promise.all([run("a"), run("b")]);
+      assert.ok(!hasSpare() && started.length === before + 2);
+      const old = started.slice(before);
+      for (const start of old) start.staysOn = true;
+      const stop = new AbortController();
+      const first = run("c", { ...(isFrom ? from : {}), signal: stop.signal });
+      const second = run("c", isFrom ? {} : from);
+      assert.equal(pool.state.processes.size, 3, "its process waits for the end of another");
+      if (isCancelled) stop.abort();
+      for (const start of old) if (start.kills > 0) await start.kill();
+      assert.deepEqual([(await first).status, (await second).status], [isCancelled ? "cancelled" : "ok", "ok"]);
+      await until(() => pool.state.spare?.isReady === true);
+      assert.deepEqual(told.map((load) => load.id), isFrom === isCancelled ? [] : [id]);
+      for (const start of old) start.staysOn = false;
+    }
   }
 });
 

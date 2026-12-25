@@ -22,7 +22,7 @@ export interface Ahead {
  */
 export class Spare implements ChildOwner, Holder {
   readonly #child: Child;
-  readonly #onGone: (broke: boolean) => void;
+  readonly #onGone: (broke: boolean, had: State | undefined) => void;
   readonly #ahead: () => Ahead | undefined;
   /** What it was sent, and the message that has it loaded. */
   #has: { readonly state: State; readonly brings: Outgoing; readonly loads: Outgoing } | undefined;
@@ -32,10 +32,10 @@ export class Spare implements ChildOwner, Holder {
   #retired = false;
 
   /**
-   * `onGone` is called when it has ended, unless it was given away. `broke` if nobody asked for that. `ahead` is asked once, when it
-   * is up, what to load: it is not loaded again if that changes.
+   * `onGone` is called when it has ended, unless it was given away. `broke` if nobody asked for that, `had` is the environment that it
+   * was sent. `ahead` is asked once, when it is up, what to load: it is not loaded again if that changes.
    */
-  constructor(starter: Starter, onGone: (broke: boolean) => void, ahead: () => Ahead | undefined) {
+  constructor(starter: Starter, onGone: (broke: boolean, had: State | undefined) => void, ahead: () => Ahead | undefined) {
     this.#onGone = onGone;
     this.#ahead = ahead;
     this.#child = new Child(starter, "later", this);
@@ -143,6 +143,6 @@ export class Spare implements ChildOwner, Holder {
 
   gone(): void {
     this.#has?.state.holders.delete(this);
-    this.#onGone(!this.#retired);
+    this.#onGone(!this.#retired, this.#has?.state);
   }
 }

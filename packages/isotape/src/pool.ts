@@ -406,9 +406,13 @@ export class Pool implements Owner, HeldOwner {
     // Node calls hooks of the service on the way.
     if (this.#wantsSpare()) {
       this.step(() => {
-        const spare = new Spare(this.#starter, (broke) => {
+        const spare = new Spare(this.#starter, (broke, had) => {
           this.#spare = undefined;
-          if (broke) this.#spareBrokeAt = performance.now();
+          if (broke) {
+            this.#spareBrokeAt = performance.now();
+            // That environment may be why, and would be loaded again each time. So it waits for another tenant to begin from it.
+            if (had !== undefined && this.#ahead?.state === had) this.#ahead = undefined;
+          }
           this.update();
         }, () => this.#ahead);
         this.#spare = spare;

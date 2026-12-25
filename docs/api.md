@@ -289,7 +289,8 @@ export interface IsotapeOptions {
   - **When it ends.** With `close()`, or when no run has begun for `idleProcessMs`. It does not keep your service from ending, but for the moment in which it is
     [sent an environment](#an-environment-that-stays-loaded). If your service has pauses longer than that, each time two processes start where one may do.
   - **If it does not start.** One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended.
-    If it breaks by itself, the next one comes ten seconds later at the earliest. If a tenant had it before it was up, the runs of that
+    If it breaks by itself, the next one comes ten seconds later at the earliest. An environment that the broken one had is not loaded again
+    before another new tenant has begun from it. If a tenant had it before it was up, the runs of that
     tenant get a process started for them, and only if that one does not start either do they reject. They leave the old one when isotape ends it. Neither they
     nor others wait until it is gone, which can take long if it hangs in the system. Until then there is no new spare process.
     If all of `maxProcesses` are taken, the runs wait for the next turn of their tenant, and there is no new spare process before they have one of
