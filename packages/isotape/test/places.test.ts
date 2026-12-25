@@ -1,5 +1,6 @@
 /** How many places there are by default, and the numbers that tell whether they are enough. */
 import assert from "node:assert/strict";
+import { setMaxListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -12,6 +13,7 @@ import { Pool } from "../src/pool.ts";
 import { Starter } from "../src/starter.ts";
 import { until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
+import { countWalks } from "./walks.ts";
 
 const time = { timeout: 30_000 };
 const GiB = 2 ** 30;
@@ -166,4 +168,17 @@ test("a process that is ended before it began is not counted as started", time, 
   assert.equal((await result).status, "cancelled");
   assert.equal(started.length, 1);
   assert.deepEqual(pool.counts, { runs: 2, processesStarted: 1, processesEndedForOthers: 1 });
+});
+
+test("to cancel many waiting runs at once costs the same for each", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 1, keepReady: "nothing" }), new Starter(workerBinary()));
+  t.after(() => pool.close(true));
+  const count = 5000;
+  const controller = new AbortController();
+  setMaxListeners(0, controller.signal);
+  const all = Array.from({ length: count }, () => pool.run(readRunOptions({ tenant: "a", code: "export default 1", signal: controller.signal })));
+  // In one step, as when a function of the service does it that a program has called.
+  const steps = countWalks(() => pool.step(() => controller.abort()));
+  assert.ok(steps < 30 * count, `${steps} steps to cancel ${count} runs`);
+  for (const { status } of await Promise.all(all)) assert.equal(status, "cancelled");
 });

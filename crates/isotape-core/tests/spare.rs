@@ -13,7 +13,7 @@ use isotape_core::{
     has_spare, is_looking_after_kept_pages, is_making_a_spare, keep_a_spare, keep_a_spare_beside,
     look_after_kept_pages_every, look_after_the_spare,
 };
-use isotape_protocol::Violation;
+use isotape_protocol::{KeepReady, Violation};
 
 const MIB: usize = 1 << 20;
 
@@ -88,9 +88,10 @@ scenes! {
     /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
     fn a_run_that_works_with_json_finds_the_functions_made() {
         warm();
-        // The text was compiled once, for the form. Both functions of the isolate that waits are out of it.
+        // Each text was compiled once, for its form. In the isolate that waits both functions are out of it, and `WebAssembly`
+        // was opened from the other.
         let Counts { own_forms_made, own_forms_used, .. } = counts();
-        assert_eq!((own_forms_made, own_forms_used), (1, 2));
+        assert_eq!((own_forms_made, own_forms_used), (2, 3));
         // What a run and the isolate that is made after it take: the same whether the program uses the two or not. They are made
         // for the next run each time, and not once more in this one.
         for code in ["export default '[1]'", "export default JSON.stringify(JSON.parse('[1]'))"] {
@@ -99,8 +100,9 @@ scenes! {
             ended.assert_value(r#""[1]""#);
             assert_eq!((cost, has_one), (FOUND_ONE, true));
             let after = counts();
-            assert_eq!(after.compiles - before.compiles, 2, "{code}");
-            assert_eq!(after.own_forms_used - before.own_forms_used, 2, "{code}");
+            // The program.
+            assert_eq!(after.compiles - before.compiles, 1, "{code}");
+            assert_eq!(after.own_forms_used - before.own_forms_used, 3, "{code}");
         }
     }
 
@@ -116,11 +118,11 @@ scenes! {
         let after = counts();
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
-        // Our script too, and each program.
-        assert_eq!(after.compiles - before.compiles, 6);
-        // The functions around `JSON.parse` and `JSON.stringify` were compiled once, for the first that was made ahead.
-        assert_eq!(after.own_forms_made, 1);
-        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 2);
+        // Each program.
+        assert_eq!(after.compiles - before.compiles, 3);
+        // Our scripts were compiled once, for the first that was made ahead.
+        assert_eq!(after.own_forms_made, 2);
+        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 3);
     }
 
     /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.
@@ -213,6 +215,8 @@ scenes! {
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
         assert_eq!(after.compiles - before.compiles, 3);
+        // Never where a setup has run: V8 takes for code what is in a form, and all tenants get it.
+        assert_eq!(after.own_forms_made, 0);
     }
 
     /// The bytes of the last two are the same, and still the second one's program must not start from the first one: whoever
@@ -408,6 +412,76 @@ scenes! {
         };
         assert!(!has_one(&with_buffer(20)));
         assert!(has_one(&with_buffer(10)));
+    }
+
+    /// Not for runs without a state either. And such runs take nothing from others: what those left there stays.
+    fn none_is_made_for_a_service_that_wants_nothing() {
+        let state = state("globalThis.one = 1");
+        let nothing = |program: Program| cost(program.keep_ready(KeepReady::Nothing));
+        for _ in 0..3 {
+            assert_eq!(nothing(program("export default 1")).1, MADE_ITS_OWN);
+            assert_eq!(nothing(program("export default one").snapshot(&state)).1, MADE_ITS_OWN);
+        }
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, 0);
+        warm();
+        for _ in 0..3 {
+            assert_eq!(nothing(program("export default one").snapshot(&state)).1, MADE_ITS_OWN);
+        }
+        assert!(has_spare());
+        assert_eq!(cost(program("export default 1")).1, FOUND_ONE);
+    }
+
+    /// Each is too large for [`KeepReady::Auto`] in one way: stored, loaded, and with its buffers.
+    fn a_service_that_wants_everything_gets_one_from_a_large_state() {
+        let rows = |rows: usize| format!("Array.from({{ length: {rows} }}, () => new Array(4 << 20).fill(null))");
+        for code in [
+            "globalThis.all = new Uint8Array(33 << 20).fill(7)".to_owned(),
+            format!("globalThis.all = {}", rows(5)),
+            format!("globalThis.all = {}; globalThis.buffer = new ArrayBuffer(20 << 20)", rows(3)),
+        ] {
+            let state = common::state_of(roomy(&code));
+            let run = |what| {
+                let program = program("export default all.length").snapshot(&state).limits(large());
+                cost(program.keep_ready(what))
+            };
+            run(KeepReady::Auto);
+            assert!(!run(KeepReady::Auto).2, "{code}");
+            run(KeepReady::Everything);
+            assert!(run(KeepReady::Everything).2, "{code}");
+            assert_eq!(run(KeepReady::Everything).1, FOUND_ONE);
+            // Its memory comes back at once.
+            let before = counts().spares_dropped;
+            drop(state);
+            assert!(!has_spare());
+            assert_eq!(counts().spares_dropped, before + 1);
+        }
+    }
+
+    fn a_service_that_wants_everything_keeps_it_though_no_run_comes() {
+        let (state, bytes) = watched("globalThis.one = 1");
+        // Now: a setup runs a program of its own, and that counts in this process.
+        let other = common::state("globalThis.one = 2");
+        let run = |state: &Snapshot, what| cost(program("export default one").snapshot(state).keep_ready(what));
+        // However long it was between the two.
+        run(&state, KeepReady::Everything);
+        assert!(!look_after_the_spare(), "nothing goes later, so nobody has to look");
+        look_after_the_spare();
+        assert!(run(&state, KeepReady::Everything).2);
+        (0..3).for_each(|_| assert!(!look_after_the_spare()));
+        assert!(has_spare());
+        assert_eq!(run(&state, KeepReady::Everything).1, FOUND_ONE);
+        // There is one in a process. Two runs like each other get it, and that one goes as always.
+        run(&other, KeepReady::Auto);
+        assert!(has_spare(), "one run does not change it");
+        until_there_is_one(|| run(&other, KeepReady::Auto).2);
+        assert_eq!(run(&other, KeepReady::Auto).1, FOUND_ONE);
+        assert!(look_after_the_spare());
+        look_after_the_spare();
+        look_after_the_spare();
+        assert!(!has_spare());
+        drop(state);
+        assert!(bytes.upgrade().is_none());
     }
 
     /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not

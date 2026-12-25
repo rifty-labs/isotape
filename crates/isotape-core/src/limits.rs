@@ -93,7 +93,8 @@ pub struct Limits {
     /// to 1.4 GB, and there may be worse. Watch the memory of the process.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
-    /// its isolate comes before and does not count. A program that is not done is stopped and
+    /// its isolate comes before and does not count. Nor do up to 5 s in which it stands still because an isolate
+    /// that no run waited for has to go first, see [`keep_a_spare`](crate::keep_a_spare). A program that is not done is stopped and
     /// cannot catch that. Default: 10 s.
     pub wall_time: Duration,
     /// Processor time of the thread the program runs on, from the same start. Compiling happens on

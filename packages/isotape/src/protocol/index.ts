@@ -6,6 +6,7 @@ export type {
   Call,
   Ended,
   ErrorCode,
+  KeepReady,
   Outcome,
   Prepare,
   ProgramError,
@@ -15,7 +16,7 @@ export type {
   Unavailable,
 } from "./messages.ts";
 export { bytesOf, type Loose } from "./loose.ts";
-export { ANSWER_WINDOW, MAX_ERROR_TEXT } from "./messages.ts";
+export { ANSWER_WINDOW, keepReadyNames, MAX_ERROR_TEXT } from "./messages.ts";
 export { encodeInput, type FromWorker, type Put, Session } from "./session.ts";
 export type { SharedBytesId } from "./value.ts";
 export type { Long } from "./wire.ts";

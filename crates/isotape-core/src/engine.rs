@@ -85,7 +85,7 @@ pub const V8_FLAGS: &[&str] = &[
     // about 0.3 ms for 100 KB. V8 still compares the length, as it did up to 15.8.62.23. isotape gives V8 a form in two
     // places, and in both text and form cannot come apart:
     // - `compile` in `modules.rs`: the form comes out of the same `KeptText` as the text it was made from.
-    // - `compile` in `json.rs`: the text is a constant of this binary, and the one form in the process is made from it there.
+    // - `compile` in `own_script.rs`: the text is a constant of this binary, and each has its own form beside it, made from it there.
     // **Whoever gives V8 a form in another place has to keep it with its text all the time in the same way, or take this
     // flag out.** With the form of another text of the same length V8 runs that other program, and says nothing.
     "--no-code-cache-source-hash-sha256",
