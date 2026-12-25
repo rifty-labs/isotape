@@ -122,6 +122,13 @@ fn sides() -> Vec<Side> {
         false,
     );
     sides[node].base = node;
+    // All protections show there, and it is half the time.
+    if std::env::var_os("PRICE_FROM_NODE").is_some() {
+        sides.drain(..node);
+        for side in &mut sides {
+            side.base = 0;
+        }
+    }
     match std::env::var("PRICE_SIDES") {
         Ok(wanted) => only(&sides, &wanted.split(',').collect::<Vec<_>>()),
         Err(_) => sides,
