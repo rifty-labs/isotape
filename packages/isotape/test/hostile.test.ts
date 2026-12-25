@@ -101,7 +101,7 @@ test("pieces of a word about a run that was not sent yet are not kept when that 
   assert.match(result.reason, /\(unknown-run\)/);
 });
 
-test("values of many runs that end in one piece are read one a turn, also if the process ends itself with that", time, async (t) => {
+test("values of many runs that end in one piece are read one a turn", time, async (t) => {
   const run = open(t, "ends with many values");
   const turns = watchTurns(t, 0, 5);
   const host = { ask: () => new Promise(() => {}) };

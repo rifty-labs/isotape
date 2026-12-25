@@ -5,12 +5,11 @@
 import assert from "node:assert/strict";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
-import { workerBinary } from "../src/binary.ts";
 import { Child, type ChildOwner } from "../src/child.ts";
 import { cutMessage } from "../src/protocol/frame.ts";
 import { Kind, writeHello } from "../src/protocol/messages.ts";
 import { Writer } from "../src/protocol/wire.ts";
-import { Starter } from "../src/starter.ts";
+import type { Starter } from "../src/starter.ts";
 import { InTurn } from "../src/turn.ts";
 import { open } from "./open.ts";
 import { watchTurns } from "./turns.ts";
@@ -88,7 +87,9 @@ function child(t: TestContext) {
   };
   const pipe = new Socket();
   t.after(() => pipe.destroy());
-  const worker = new Child(new Starter(workerBinary()), "one", owner);
+  const starter = { start: () => ({ kill() {}, keepsService() {} }), givesFiles: false } as unknown as Starter;
+  const worker = new Child(starter, "one", owner);
+  worker.launch();
   worker.piped("stdout", pipe);
   return { worker, pipe, order, gone: gone.promise };
 }
@@ -139,6 +140,21 @@ test("a program that lives on and always says more does not put off that end", t
   }
   // Until then it was read, a turn each time.
   assert.ok(seen.bytes > 50 * FULL);
+});
+
+test("messages of a worker that has ended are read one a turn, also if they came in one piece", time, async (t) => {
+  await settle();
+  const seen = watchTurns(t, 0, 5, false);
+  const { worker, pipe, gone } = child(t);
+  pipe.push(Buffer.alloc(8));
+  pipe.push(null);
+  await new Promise((resolve) => process.nextTick(resolve));
+  // The first one is read, and the rest of the piece waits.
+  assert.equal(seen.calls, 1);
+  worker.ended(null, "SIGKILL");
+  await gone;
+  assert.equal(seen.calls, 8);
+  assert.equal(seen.longest, 5);
 });
 
 test("a worker that ended while its last words wait is not taken for one that lives", time, async (t) => {
