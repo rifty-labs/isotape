@@ -520,8 +520,10 @@ call open and wait for the time to run out. Do not bill anybody on them.
   then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
   the process together, and then the program may have held little itself. One that filled its heap can be behind
   the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
-  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. And a program that
-  broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
+  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. The line can also say
+  `unknown-owner`: then no program is to blame. V8 kept too much in the process, and isotape does not know for whom, so
+  the runs there had 10 seconds to end. A repeat gets another process and may go well, if your functions can bear a
+  second call. That is a mistake in isotape: please report it. And a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 
 ### Calls that were never sent
 

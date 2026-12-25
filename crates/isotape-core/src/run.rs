@@ -98,6 +98,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
+    /// With [`Lost::UnknownOwner`] no program is lost. Then it comes instead of [`worn_out`](Self::worn_out), which would have
+    /// nobody to name, and the process has to end all the same.
+    ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. In a
     /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not
@@ -116,7 +119,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// is too much of more than one kind.
     ///
     /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
-    /// that of the last program: a tenant can see to it that somebody else brings the last bit.
+    /// that of the last program: a tenant can see to it that somebody else brings the last bit. If the most is from a time
+    /// when no program ran, `leaving` comes instead.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -514,17 +518,21 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     });
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
-    // tenant could have the run of another handed back by one process after the other.
+    // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
     let by = if malloc::too_much_left() {
-        Some(malloc::who_left_the_most())
+        Some(malloc::who_left_the_most().map(Some))
     } else if pages::too_much_code_left() {
         Some(pages::who_left_the_most_code())
     } else {
         None
     };
     if let Some(by) = by {
-        // If nobody is found, it has been given back meanwhile.
-        running.outlet.worn_out(by.unwrap_or(running.tenant()));
+        // If nothing is found, it has been given back meanwhile.
+        match by.unwrap_or(Some(running.tenant())) {
+            Some(by) => running.outlet.worn_out(by),
+            // The service ends a process that names a tenant it was never sent, and any number could be one.
+            None => running.leave(Lost::UnknownOwner),
+        }
         spare::keep_none();
     }
     let has_snapshot = program.snapshot.is_some();
