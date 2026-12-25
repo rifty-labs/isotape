@@ -2,7 +2,7 @@ import { Isotape } from 'isotape';
 
 await using isotape = new Isotape();
 
-// Large, and nearly every run needs it.
+// Nearly every run needs it, so it may take memory between runs.
 const environment = await isotape.prepare({
   trustedCode: `
     globalThis.prices = new Map(Array.from({ length: 200_000 }, (_, i) => ['item-' + i, i]));

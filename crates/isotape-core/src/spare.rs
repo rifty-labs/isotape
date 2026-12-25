@@ -559,20 +559,29 @@ impl Spare {
         let snapshot = reserved.snapshot.take();
         let is_from_a_state = snapshot.is_some();
         let state = snapshot.as_ref().map_or(0, |state| state.held().addresses);
-        if !heap::has_a_place(state) {
-            return None;
-        }
-        let (room, pieces) = match &snapshot {
-            None => (Room::ahead(heap::ENOUGH_FOR_A_SPARE)?, None),
-            Some(snapshot) => (
-                if stays {
-                    Room::ahead_for_a_large_state(snapshot.held())?
-                } else {
-                    Room::ahead_for_a_state(snapshot.held())?
-                },
-                Some(heap::Pieces::note()),
-            ),
+        let take_room = || {
+            if !heap::has_a_place(state) {
+                return None;
+            }
+            match &snapshot {
+                None => Room::ahead(heap::ENOUGH_FOR_A_SPARE),
+                Some(snapshot) => Room::ahead_for_a_state(snapshot.held()),
+            }
         };
+        let mut room = take_room();
+        if room.is_none()
+            && let Some(snapshot) = snapshot.as_ref().filter(|_| stays)
+            && heap::empty_the_store_ahead_for(snapshot.held())
+        {
+            // That took a while, and loading cannot be broken off. A run may wait for the room by now, and for word of this.
+            if lock().place == Place::Unwanted {
+                heap::give_up(reserved);
+                return None;
+            }
+            room = take_room();
+        }
+        let room = room?;
+        let pieces = is_from_a_state.then(heap::Pieces::note);
         let mut blank = Blank::ahead(heap_bytes, array_buffer_bytes, snapshot);
         let is_full = Cell::new(false);
         let data = std::ptr::from_ref(&is_full).cast_mut().cast();
@@ -1009,6 +1018,32 @@ pub(crate) mod tests {
         assert!(Spare::make(reserved(Some(&state))).is_none());
         heap::tests::leave_one_place(LARGEST_STATE);
         assert!(Spare::make(reserved(Some(&state))).is_some());
+    }
+
+    /// The pages that V8 keeps can be in the only place there is. While it gives them back somebody may come who needs the room.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_large_state_gets_the_place_of_kept_pages_unless_a_run_needs_it() {
+        if !is_alone(
+            "spare::tests::a_large_state_gets_the_place_of_kept_pages_unless_a_run_needs_it",
+        ) {
+            return;
+        }
+        let state = crate::snapshot::tests::large();
+        let make = |stays, then: fn()| {
+            heap::tests::leave_one_place(0);
+            heap::tests::when_the_store_is_empty(move || {
+                heap::tests::leave_one_place(LARGEST_STATE);
+                then();
+            });
+            let mut reserved = reserved(Some(&state));
+            reserved.fits.stays = stays;
+            lock().place = Place::Making;
+            Spare::make(reserved).is_some()
+        };
+        assert!(make(true, || ()));
+        assert!(!make(true, let_go));
+        assert!(!make(false, || ()), "that is not worth it");
     }
 
     /// One that waits, but for [`Spare::wait`].
