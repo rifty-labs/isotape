@@ -104,7 +104,8 @@
 //! - Use processor time and memory without a limit. Ending it is the service's part.
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
-//!   number that a filter cannot tell from another one.
+//!   number that a filter cannot tell from another one. So two owned processes can signal to each other: one starts and
+//!   ends threads, the other looks which numbers there are.
 //! - Wake a thread of another process that waits at an address of a file both have in memory, by the end of a thread of
 //!   its own. It cannot wait there itself, so two locked processes hear nothing of each other by this.
 //! - Attack the kernel through the calls that are left, and use processor side channels.
@@ -129,7 +130,8 @@
 //! number of processors. And two get their answer: `fstat`, which the C library in versions 2.33
 //! to 2.36 asks for by a call that could also look at any file; and threads that wait for each other in a way
 //! (`futex` without the private flag) that would also reach other processes. The answer to these goes no further than this
-//! process. Joining a thread waits like that, and so notices its end up to a millisecond late.
+//! process. Joining a thread waits like that, and so notices its end up to a millisecond late. A thread that has begun to wait
+//! like that before the lock is not woken by another one after it: let none do so.
 //!
 //! The C library blocks all signals while it starts a program or a thread. A forbidden call in
 //! there ends the process without the line. So does one of the exceptions, but for `clone3`.

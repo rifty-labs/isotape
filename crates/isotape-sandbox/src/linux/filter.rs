@@ -109,8 +109,9 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
         //
         // And only with the flag that says that all who wait are threads of this process. Without it an address in a file,
         // such as the program itself, is one place for all processes that have the file in memory, also if they can only
-        // read it: two workers could wake each other there, and so tell each other anything. For the few who have no need
-        // of the flag and leave it out, see `report`. When a thread ends, the kernel itself wakes who waits at an address
+        // read it: two workers could wake each other there, and so tell each other anything. This rule alone would end honest
+        // workers now and then: the C++ library of V8 leaves the flag out where two threads want the same `static` for the first
+        // time (`__cxa_guard_acquire`), and so does `pthread_join`. `report` does it for them, with the flag. When a thread ends, the kernel itself wakes who waits at an address
         // the thread was made with, and goes by the file. No filter sees that, but no worker can wait for it.
         (
             libc::SYS_futex,
@@ -151,15 +152,20 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
         ),
         // Memory, also as code: V8 has to write code and run it, so there is nothing to win by
         // rules about what may be executable. The flags are those of V8 and its `malloc`, of the C library, and of
-        // `isotape-core`. Not MAP_SHARED, which none of them wants after the lock. Not MAP_HUGETLB: huge pages come from a
+        // `isotape-core`. And as they are, those of `getrandom` in glibc from 2.41 on: it keeps its state in pages that the
+        // kernel may drop when memory is short, and wants more of them the more threads there are. It blocks signals
+        // there, so whoever is refused this ends without a line. Such pages count for the process as others do. Not MAP_SHARED, which none of them wants after the lock. Not MAP_HUGETLB: huge pages come from a
         // pool of the machine, and count neither for the process nor for the memory limit of its group. Not MAP_LOCKED:
         // such pages can never go to swap.
         (
             libc::SYS_mmap,
-            AllowIf(vec![vec![Condition {
-                mask: INT & !(MAP_OPTIONS as u64),
-                ..is(3, INT, libc::MAP_PRIVATE)
-            }]]),
+            AllowIf(vec![
+                vec![Condition {
+                    mask: INT & !(MAP_OPTIONS as u64),
+                    ..is(3, INT, libc::MAP_PRIVATE)
+                }],
+                vec![is(3, INT, libc::MAP_DROPPABLE | libc::MAP_ANONYMOUS)],
+            ]),
         ),
         (libc::SYS_munmap, Allow),
         (libc::SYS_mremap, Allow),

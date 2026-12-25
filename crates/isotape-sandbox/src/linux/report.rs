@@ -107,12 +107,8 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         {
             // SAFETY: the kernel writes to where the refused call wanted the answer, and checks
             // the address.
-            let result = unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) };
-            let result = match result {
-                0 => 0,
-                // SAFETY: has no requirement.
-                _ => -unsafe { *libc::__errno_location() },
-            };
+            let result =
+                result_of(|| unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) });
             return arch::answer(context, result);
         }
         // The C library asks this way whether it writes to a terminal.
@@ -172,16 +168,29 @@ fn futex_within_the_process(arguments: [u64; 6]) -> Option<c_int> {
         _ => return None,
     };
     let operation = operation | libc::FUTEX_PRIVATE_FLAG;
-    // SAFETY: the kernel checks `place`, and `moment` lives until the call is over.
-    let result = unsafe { libc::syscall(libc::SYS_futex, place, operation, number, limit) };
-    if result >= 0 {
-        return Some(result as c_int);
-    }
-    // SAFETY: has no requirement.
-    match unsafe { *libc::__errno_location() } {
-        libc::ETIMEDOUT => Some(0),
-        error => Some(-error),
-    }
+    let result = result_of(|| {
+        // SAFETY: the kernel checks `place`, and `moment` lives until the call is over.
+        unsafe { libc::syscall(libc::SYS_futex, place, operation, number, limit) }
+    });
+    Some(if result == -libc::ETIMEDOUT {
+        0
+    } else {
+        result
+    })
+}
+
+/// What the kernel answers to a call: a value, or an error number below zero. Leaves `errno` as the thread had it, which
+/// this handler has interrupted and which may still want to read it.
+fn result_of(call: impl FnOnce() -> c_long) -> c_int {
+    // SAFETY: the place is that of this thread, and lives as long as it does.
+    let errno = unsafe { &mut *libc::__errno_location() };
+    let before = *errno;
+    let result = match call() {
+        -1 => -*errno,
+        result => result as c_int,
+    };
+    *errno = before;
+    result
 }
 
 const TCGETS2: u64 = 0x802c_542a;

@@ -28,6 +28,8 @@ pub fn main() -> ExitCode {
             middle,
             orphan,
             wakes,
+            waits,
+            many_threads,
             early_thread,
             late_thread,
             reading_threads,
@@ -64,6 +66,8 @@ pub fn main() -> ExitCode {
             it_leaves_no_core_dump,
             it_ends_with_its_parent,
             it_cannot_wake_others,
+            an_answered_wait_leaves_the_error_number_alone,
+            many_threads_have_random_numbers,
             threads_may_read_files_during_the_lock,
             a_file_open_during_the_lock_shares_its_number_with_nobody,
             threads_from_before_and_after_are_locked,
@@ -723,8 +727,8 @@ fn it_cannot_wake_others() {
     let wait = || {
         let (send, receive) = mpsc::channel();
         let thread = thread::spawn(move || {
-            // SAFETY: has no requirement.
-            send.send(unsafe { libc::gettid() }).unwrap();
+            // Not `libc::gettid`, which glibc has only since 2.30.
+            send.send(call(libc::SYS_gettid, [0; 6]).unwrap()).unwrap();
             let place = &raw const IN_THE_FILE as u64;
             let wait = libc::FUTEX_WAIT as u64;
             while call(libc::SYS_futex, [place, wait, 7, 0, 0, 0]).is_err() {}
@@ -749,6 +753,46 @@ fn it_cannot_wake_others() {
     run("wakes", &["locked"]).assert_ok("0\n");
     assert_eq!(wake_shared(), 1, "it still waited");
     thread.join().unwrap();
+}
+
+fn waits(_: &[String]) {
+    lock(&[]);
+    // SAFETY: the place is that of this thread.
+    let errno = unsafe { &mut *libc::__errno_location() };
+    *errno = 77;
+    // Nobody wakes it. It is told to look again.
+    let place = &raw const IN_THE_FILE as u64;
+    let wait = libc::FUTEX_WAIT as u64;
+    assert_eq!(call(libc::SYS_futex, [place, wait, 7, 0, 0, 0]).unwrap(), 0);
+    say(&errno.to_string());
+}
+
+/// The handler runs between two steps of an honest thread.
+fn an_answered_wait_leaves_the_error_number_alone() {
+    run("waits", &[]).assert_ok("77\n");
+}
+
+fn many_threads(_: &[String]) {
+    lock(&[]);
+    let all = std::sync::Barrier::new(200);
+    thread::scope(|threads| {
+        for _ in 0..200 {
+            threads.spawn(|| {
+                let mut bytes = [0_u8; 16];
+                // SAFETY: the function writes to `bytes`, which are ours.
+                let got = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+                assert_eq!(got, 16);
+                // What it keeps for a thread goes to the next one when the thread ends.
+                all.wait();
+            });
+        }
+    });
+    say("done");
+}
+
+/// From 2.41 on glibc makes them itself, and maps a page in a way of its own for every few threads.
+fn many_threads_have_random_numbers() {
+    run("many_threads", &[]).assert_ok("done\n");
 }
 
 // All threads.
@@ -1088,7 +1132,8 @@ fn arguments(_: &[String]) {
         (4..32).map(|bit| 1 << bit).chain([0]),
         |flag| (libc::SYS_mmap, [0, 0, 0, 2 | flag, none, 0]),
     );
-    exactly(&[2], 0..16, |kind| {
+    // MAP_PRIVATE, and MAP_DROPPABLE, that one with nothing but MAP_ANONYMOUS.
+    exactly(&[2, 8], 0..16, |kind| {
         (libc::SYS_mmap, [0, 0, 0, 0x20 | kind, none, 0])
     });
     // SIGABRT. There is no thread 0.

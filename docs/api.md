@@ -1468,15 +1468,17 @@ network, new programs, reading or signalling other processes. It is weaker in th
   and all worker processes of that `Isotape` end: their runs end as [when the starter ends](#life-cycle), and the reason names the limit.
   With Node's `--permission`, let your service read `/dev/null`: isotape tries with that file, and no worker process starts without.
 - **Two worker processes that programs have broken out in can pass each other bits,** if both have the same file in memory, such
-  as a library of the system: one waits at an address of it, and the other wakes it. macOS has no way to refuse that. Neither can read
-  or change anything of the other by it, and the lock on Linux refuses it.
+  as a library of the system: one waits at an address of it, and the other wakes it. macOS has no way to refuse that, the lock on Linux does. Neither
+  process can read or change anything of the other by it.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
   and stacks, on the machine.
 
 As on Linux, a program that has broken out of V8 can run machine code of its own, use processor time and
-memory, and learn whether a process with a given number exists.
+memory, and learn whether a process with a given number exists. On Linux each thread has such a number too. So two worker
+processes that programs have broken out in can signal to each other: one starts and ends threads, the other looks which numbers
+there are.
 
 #### Versions of macOS
 
