@@ -94,7 +94,7 @@ export const sides = (commit: string): readonly Side[] => {
       flags: [],
       version: version("quickjs-emscripten"),
       process: "the service's process",
-      call: `\`runtime.setMemoryLimit(${BYTES})\`, \`setMaxStackSize(327680)\`, \`setInterruptHandler\``,
+      call: `\`runtime.setMemoryLimit(${BYTES})\`, \`setMaxStackSize(163840)\`, \`setInterruptHandler\``,
       docs: readme("quickjs-emscripten"),
     },
     {
