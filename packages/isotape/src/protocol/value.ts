@@ -308,8 +308,8 @@ const READS_LATE = ((): boolean => {
  * times its size for a moment, and shifting word by word is quadratic. These few bytes are ours, not the worker's,
  * and every newer V8 reads version 15.
  *
- * One deserializer reads many: a new one for each takes ten times as long, and a program can send 75,000 in one
- * message while all others wait.
+ * One deserializer reads many: making one takes far longer than reading a short bigint, and a program can send 70,000
+ * in one message while all others wait.
  */
 function makeBigInt(negative: boolean, words: Buffer, start: number, end: number): bigint {
   const needed = BIGINT_HEAD + end - start;
@@ -407,7 +407,7 @@ function read(reader: Reader, depth: number): unknown {
       for (let i = 0; i < count; i++) {
         reader.paid(1);
         const element = read(reader, depth + 1);
-        // As with the names of `Object.prototype` below. It costs nothing that can be measured.
+        // As with the names of `Object.prototype` below.
         if (i in Array.prototype) define(array, i, element);
         else array[i] = element;
       }

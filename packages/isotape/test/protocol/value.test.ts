@@ -567,7 +567,9 @@ test("many bigints are read with few objects of Node's", (t) => {
     const encoded = encode(values);
     const deserializers = t.mock.method(Deserializer.prototype, "readHeader");
     const buffers = (["from", "concat", "alloc", "allocUnsafe", "allocUnsafeSlow"] as const).map((name) => t.mock.method(Buffer, name));
+    const singly = t.mock.method(Buffer.prototype, "readBigUInt64LE");
     const read = decode(encoded);
+    assert.equal(singly.mock.callCount(), 0, "a bigint was read word by word");
     const made = [deserializers, ...buffers].reduce((sum, { mock }) => sum + mock.callCount(), 0);
     t.mock.restoreAll();
     assert.ok(isDeepStrictEqual(read, values), `${words} words`);
