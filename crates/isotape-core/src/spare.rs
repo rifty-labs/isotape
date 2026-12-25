@@ -231,8 +231,8 @@ impl State {
 /// `leaving`: V8 could not go on while it made such an isolate, or an empty one that no run waited for either: that of
 /// [`warm_up`](crate::warm_up), or one that is made now and then so that V8 gives back memory. So **the process has to end
 /// soon**. The same goes as for [`Outlet::leaving`](crate::Outlet::leaving), only that no run is lost with it. That happens if
-/// programs have left the range that all heaps share so full of holes that a part of the isolate finds no place. Without this
-/// function the process ends at once then, with all runs in it.
+/// programs have left the range that all heaps share so full of holes that a large object of the state finds no place, or if V8
+/// gets no memory. Without this function the process ends at once then, with all runs in it.
 ///
 /// Asks the system how many processors there are for this process, so call it before the process gives up its access
 /// to files. If the system does not say, it counts as one.

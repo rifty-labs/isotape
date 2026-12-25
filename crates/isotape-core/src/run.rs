@@ -259,7 +259,7 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
-    /// For its share, or for room for its isolate. Nothing of it has begun then, whatever happens to its thread.
+    /// For its share, or for its isolate if that is an empty one. Nothing of it has begun then, whatever happens to its thread.
     is_waiting: AtomicBool,
 }
 
@@ -302,8 +302,8 @@ impl Running {
         share
     }
 
-    /// `body` waits for something, or makes room. That may take an isolate, so that V8 gives back memory. If the thread is
-    /// lost with it, another process can take the run.
+    /// For what comes before the program and has nothing to do with it. If the thread is lost in `body`, another process can
+    /// take the run.
     fn waits<R>(&self, body: impl FnOnce() -> R) -> R {
         self.is_waiting.store(true, Ordering::Relaxed);
         let result = body();
@@ -509,8 +509,16 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
-                let room = running.waits(|| Room::make(&share));
-                let isolate = RunIsolate::new(&program, running.clone(), share.clone());
+                let is_cancelled = || running.control.is_stopped();
+                let Some(room) = running.waits(|| Room::make(&share, is_cancelled)) else {
+                    return running.end_unstarted(Outcome::NotBegun);
+                };
+                let make = || RunIsolate::new(&program, running.clone(), share.clone());
+                let isolate = match program.snapshot {
+                    None => running.waits(make),
+                    // It may find no place in another process either.
+                    Some(_) => make(),
+                };
                 (isolate, Start::Made(room))
             }
         };

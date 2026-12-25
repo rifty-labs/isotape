@@ -106,7 +106,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         return;
     };
     let ended = isolate::guarded(running, || {
-        let room = Room::make(&share);
+        let room = Room::make(&share, || false).expect("nobody else is here");
         let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
         let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
             drop(room);

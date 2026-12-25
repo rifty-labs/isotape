@@ -695,8 +695,8 @@ mod tests {
     }
 }
 
-/// V8 finds no room for one of the isolates that are made beside the runs: to free memory, or before anybody needs one. The
-/// other runs must not be lost with it.
+/// V8 finds no room for an isolate: for a run, to free memory, or before anybody needs one. The other runs must not be lost
+/// with it.
 #[cfg(all(test, feature = "ptrcomp"))]
 mod without_room {
     use std::sync::{Mutex, mpsc};
@@ -752,7 +752,9 @@ mod without_room {
 
     /// `make` leads to an isolate that finds no room, and returns who hears that the process has to end. If nobody else
     /// does, it is whoever keeps a spare isolate.
-    fn a_neighbour_goes_on(make: impl FnOnce() -> Option<mpsc::Receiver<Said>>) -> Vec<Said> {
+    fn a_neighbour_goes_on(
+        make: impl FnOnce() -> Option<mpsc::Receiver<Said>>,
+    ) -> mpsc::Receiver<Said> {
         let (leaves, left) = mpsc::channel();
         spare::keep_a_spare(move |why| leaves.send(Said::Leaving(why)).unwrap());
         let (neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
@@ -765,7 +767,7 @@ mod without_room {
         neighbour.cancel();
         assert_eq!(ends.recv(), Ok(CANCELLED));
         assert_eq!(start("export default 1").1.recv(), Ok(NOT_BEGUN));
-        left.try_iter().collect()
+        left
     }
 
     #[test]
@@ -802,7 +804,7 @@ mod without_room {
             pretend_open(3900 << 20);
             Some(start("export default 1").1)
         });
-        assert_eq!(said, [NOT_BEGUN]);
+        assert_eq!(said.recv(), Ok(NOT_BEGUN));
     }
 
     /// The same when the run has its share, and only the range is too full for its isolate.
@@ -815,7 +817,47 @@ mod without_room {
             pretend_charged(4050 << 20);
             Some(start("export default 1").1)
         });
-        assert_eq!(said, [NOT_BEGUN]);
+        assert_eq!(said.recv(), Ok(NOT_BEGUN));
+    }
+
+    /// The lost thread made room, and the next one has its share already and waits for its turn.
+    #[test]
+    fn that_makes_room_while_another_run_waits_for_that() {
+        if !is_alone("isolate::without_room::that_makes_room_while_another_run_waits_for_that") {
+            return;
+        }
+        let mut waits = None;
+        a_neighbour_goes_on(|| {
+            std::mem::forget(heap::Turn::wait(|| false));
+            pretend_charged(4050 << 20);
+            let start_one = || {
+                let run = start("export default 1");
+                while heap::how_many_run() < 2 {
+                    std::thread::yield_now();
+                }
+                run
+            };
+            let (cancelled, ends) = start_one();
+            cancelled.cancel();
+            assert_eq!(ends.recv(), Ok(CANCELLED));
+            while heap::how_many_run() > 1 {
+                std::thread::yield_now();
+            }
+            waits = Some(start_one().1);
+            crate::warm_up().unwrap();
+            None
+        });
+        assert_eq!(waits.unwrap().recv(), Ok(NOT_BEGUN));
+    }
+
+    /// Its own one, and it brings no state that could be too large.
+    #[test]
+    fn that_is_for_a_run() {
+        if !is_alone("isolate::without_room::that_is_for_a_run") {
+            return;
+        }
+        let said = a_neighbour_goes_on(|| Some(start("export default 1").1));
+        assert_eq!(said.recv(), Ok(NOT_BEGUN));
     }
 
     /// The thread of the run cannot go on.

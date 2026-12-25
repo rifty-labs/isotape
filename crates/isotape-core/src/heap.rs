@@ -102,6 +102,8 @@ struct Heap {
     /// By slot, the programs that run.
     programs: [Option<v8::IsolateHandle>; SLOTS],
     leaving: Leaving,
+    /// See [`Turn`].
+    is_making_room: bool,
     /// In no order; each has its turn. Grows in [`with_a_place`] only.
     queue: Vec<Place>,
     next_turn: u64,
@@ -152,6 +154,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     slots: 0,
     programs: [const { None }; SLOTS],
     leaving: Leaving::No,
+    is_making_room: false,
     queue: Vec::new(),
     next_turn: 0,
 });
@@ -1117,13 +1120,38 @@ fn steps_for_isolate(state: usize) -> u64 {
     (NEW_ISOLATE + state).div_ceil(PIECE) as u64
 }
 
+/// One run after another makes room for its isolate, so that none begins while another still has V8 close pages. A thread that
+/// is lost keeps it.
+pub(crate) struct Turn(());
+
+impl Turn {
+    /// `None` if it does not come any more, or if `is_cancelled` says so; see [`wake`].
+    pub(crate) fn wait(is_cancelled: impl Fn() -> bool) -> Option<Self> {
+        let mut heap = lock();
+        while heap.is_making_room {
+            if heap.leaving == Leaving::Said || is_cancelled() {
+                return None;
+            }
+            heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
+        }
+        heap.is_making_room = true;
+        Some(Self(()))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        lock().is_making_room = false;
+        CHANGED.notify_all();
+    }
+}
+
 /// Room in the range for the isolate that is being made on this thread. V8 ends the process if it finds none.
 pub(crate) struct Room(());
 
 impl Room {
-    /// For the isolate of `share`, which is charged for it from now on.
-    pub(crate) fn make(share: &Share) -> Self {
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    /// For the isolate of `share`, which is charged for it from now on. `None` as for [`Turn::wait`].
+    pub(crate) fn make(share: &Share, is_cancelled: impl Fn() -> bool) -> Option<Self> {
         // Programs keep off the whole of `SPARE`, isolates off half of it.
         let is_short = || {
             cfg!(feature = "ptrcomp")
@@ -1133,14 +1161,17 @@ impl Room {
         STEPS.fetch_add(steps << 32, Ordering::Relaxed);
         share.has_isolate();
         if is_short() {
-            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(_turn) = Turn::wait(is_cancelled) else {
+                less_is_open(steps << 32);
+                return None;
+            };
             if is_short() {
                 empty_the_store();
             }
         }
         // Only now: what `empty_the_store` opens is not for this isolate.
         PROMISED.set(steps);
-        Self(())
+        Some(Self(()))
     }
 
     /// For an isolate that no run waits for: it is nobody's. `None` if less than `beside` would be left with it, or if
@@ -1323,7 +1354,7 @@ pub(crate) mod tests {
         let program = program();
         let _inside = program.enter();
         program.known_addresses.set(100 * PIECE);
-        let room = Room::make(&program);
+        let room = Room::make(&program, || false);
         let all = open_or_promised(STEPS.load(Ordering::Relaxed));
         assert_eq!(all, NEW_ISOLATE + 100 * PIECE);
         assert_eq!(may_open(RANGE_BYTES, 60 * PIECE), Some(true));
@@ -1451,7 +1482,7 @@ pub(crate) mod tests {
             return;
         }
         let first = program();
-        drop(Room::make(&first));
+        drop(Room::make(&first, || false));
         let inside = first.enter();
         // Before the program begins: as when a state has more than it says.
         let start = |at| RANGE_BYTES + at * PIECE;
