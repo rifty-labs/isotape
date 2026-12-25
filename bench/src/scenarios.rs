@@ -296,9 +296,8 @@ fn who_is_ready(scenario: &Scenario) -> String {
             "; before each run a pause of {} ms, in which \"to its result\" and \"from Node\" make their isolate",
             PAUSE.as_millis()
         ),
-        // It makes none for a snapshot, nor before the first run.
+        // It makes none before the first run.
         Measure::NewProcess => String::new(),
-        _ if scenario.snapshot.is_some() => String::new(),
         Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
     }
 }

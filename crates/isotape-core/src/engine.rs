@@ -146,6 +146,7 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
 /// `die` is called then, with one line that says why. It has to end the process at once: V8 may be
 /// in any state, and other threads still run programs. The first `start` decides; a run without one
 /// writes the line to stderr and aborts.
+/// Memory for an isolate that no run waits for is another matter: [`keep_a_spare`](crate::keep_a_spare) takes a function for that.
 ///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
 /// nowhere. Rust's `eprintln` is not affected. Other threads must not print through C during this
