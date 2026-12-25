@@ -389,7 +389,8 @@ impl Claim {
     /// - for V8 to close pages that nobody needs, if no program goes on that could have them instead;
     /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most.
     ///
-    /// Beside others it also needs [a piece](Self::has_a_piece) for its largest object, and waits for that in the same way.
+    /// Beside others it also needs [a piece](Self::has_a_piece) for its largest object. It waits for that only while
+    /// an isolate is on its way out, of a run or of none.
     ///
     /// `is_cancelled` ends all that, see [`wake`]. `let_go` gives back what the thread of the run has and can do without. It
     /// comes before all else that makes room, and before the run waits or is sent away: others may need that room, and cannot ask
@@ -412,6 +413,8 @@ impl Claim {
         let mut tried = None;
         // The last of these when it emptied the store last.
         let mut emptied = None;
+        // Whether the isolate that no run waits for was still to go after that. Then `GIVEN_UP` changes.
+        let mut spare_goes = false;
         let mut until = None;
         let mut heap = lock();
         loop {
@@ -434,8 +437,11 @@ impl Claim {
             }
             let mut at_most = None;
             if is_open && !heap.has_ended(|turn| turn <= self.turn) && heap.has_running() {
-                // What programs have beyond their shares they may keep, so nothing can come of a wait.
-                if !has_share && !heap.has_ended(|_| true) {
+                // What programs have beyond their shares they may keep, and so with the places they have. So nothing can come of a
+                // wait. V8 may be closing pages that it had taken out of its store before: that is rare, and not waited for.
+                let has_emptied = emptied == Some(GIVEN_UP.load(Ordering::Relaxed));
+                let in_vain = !has_share || !is_short && has_emptied && !spare_goes;
+                if in_vain && !heap.has_ended(|_| true) {
                     self.is_no_longer_awaited(&mut heap);
                     return Err(Refused::NoRoom);
                 }
@@ -458,6 +464,7 @@ impl Claim {
                     drop(heap);
                     let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
+                    spare_goes = spare::is_going();
                     let left = left();
                     // Read last: `charge` adds to it before `nobodys` can show what it gave back.
                     let is_all = GIVEN_BACK.load(Ordering::Relaxed) == given_back;
@@ -2291,14 +2298,36 @@ pub(crate) mod tests {
         let (claim, program) = running(64 * MIB);
         leave_pieces_of(200 * MIB);
         assert_eq!(begins(&limited_to(200 * MIB)), Err(Refused::NoRoom));
-        // V8 could have been about to close some of it.
-        assert_eq!(counts::counts().waits_in_vain, 1);
         assert_eq!(begins(&limited_to(200 * MIB - PIECE)), Ok(()));
         // Nothing is gained elsewhere if nobody is here.
         claim.release();
         drop(program);
         assert_eq!(begins(&limited_to(200 * MIB)), Ok(()));
-        assert_eq!(counts::counts().waits_in_vain, 1);
+    }
+
+    /// Programs keep the places they have, so nothing would come of it.
+    #[test]
+    fn a_run_waits_for_a_place_only_while_an_isolate_goes() {
+        if !is_alone("heap::tests::a_run_waits_for_a_place_only_while_an_isolate_goes") {
+            return;
+        }
+        let (_claim, _program) = running(64 * MIB);
+        let (ends, isolate) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let waits = |run: Claim| {
+            let before = counts::counts().waits_in_vain;
+            assert_eq!(begins(&run), Err(Refused::NoRoom));
+            counts::counts().waits_in_vain - before
+        };
+        assert_eq!(waits(limited_to(1024 * MIB)), 0);
+        // That run ends after this one was accepted, and its isolate does not go in time.
+        let run = limited_to(1024 * MIB);
+        ends.release();
+        assert_eq!(waits(run), 1);
+        drop(isolate);
+        assert_eq!(waits(limited_to(1024 * MIB)), 0);
+        spare::tests::pretend_one();
+        assert_eq!(waits(limited_to(1024 * MIB)), 1);
     }
 
     /// No object is larger than 1 GiB, whatever the limit is.
@@ -2329,7 +2358,6 @@ pub(crate) mod tests {
             assert!(close(RANGE_BYTES + READ_ONLY + 1000 * MIB + PIECE, PIECE));
         })));
         assert_eq!(begins(&limited_to(1024 * MIB)), Ok(()));
-        assert_eq!(counts::counts().waits_in_vain, 1);
     }
 
     /// Its isolate goes just when the run has emptied the store, so V8 keeps its pages after that.

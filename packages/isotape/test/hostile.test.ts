@@ -330,7 +330,7 @@ for (const [placement, maxProcesses, most] of [["shared-process", 1, 2], ["share
   });
 }
 
-test("a process that had no room for a run is the last to be asked until one of its runs has ended", time, async (t) => {
+test("a process that had no room for a run is the last to be asked until those that were there before have ended", time, async (t) => {
   const { worker, run: first, owner } = lone(t, "no room after an end", { limits: { wallMs: 100_000 } });
   const heard: [Run, boolean][] = [];
   owner.freed = (process, run) => heard.push([run, process.isFull]);

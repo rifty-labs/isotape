@@ -282,6 +282,11 @@ pub(crate) fn let_go() {
     lock().drop_spare();
 }
 
+/// Whether it has to go and is not gone yet.
+pub(crate) fn is_going() -> bool {
+    lock().place == Place::Unwanted
+}
+
 /// If it has to go: returns when it is gone. Else a program could be refused memory only because of it. One that is still being
 /// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
@@ -909,6 +914,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn has_to_go() -> bool {
-        lock().place == Place::Unwanted
+        is_going()
     }
 }

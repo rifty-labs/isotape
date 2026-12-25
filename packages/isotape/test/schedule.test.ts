@@ -44,8 +44,8 @@ class Process implements Place {
   /** Programs that have ended and whose threads go on: whose, when that is decided, and whether they only make forms. */
   staying: { readonly tenant: string; until: number; readonly makesForms: boolean }[] = [];
   taken = 0;
-  /** Whether the last run that left it had found no room there. */
-  isFull = false;
+  /** Those that were there before the last run that found no room. */
+  before: readonly Run[] = [];
   idleSince: number;
   isReady = false;
   readyAt: number;
@@ -81,6 +81,10 @@ class Process implements Place {
 
   get idle(): boolean {
     return this.runs.length === 0;
+  }
+
+  get isFull(): boolean {
+    return this.runs.some((run) => this.before.includes(run));
   }
 
   get makesForms(): boolean {
@@ -655,8 +659,9 @@ class Round {
   }
 
   leavePlace(run: Run, process: Process, stays?: "does not stop" | "makes forms", isFull = false): void {
-    process.runs.splice(process.runs.indexOf(run), 1);
-    process.isFull = isFull && !process.idle;
+    const at = process.runs.indexOf(run);
+    if (isFull) process.before = process.runs.slice(0, at);
+    process.runs.splice(at, 1);
     this.turns.left(run, stays !== undefined);
     if (stays !== undefined) {
       const until = this.now + this.random.below(LOST);
@@ -1123,8 +1128,11 @@ test("a run that found no room goes on at once, and others go round that process
     assert.ok(next !== full && next.isForOne === isForOne);
     // It may have room for this one, or the program with too much may have it no more. Nobody waits to find out.
     assert.equal(comes("c", 128), isForOne ? full : next);
+    // Another end says nothing of that program.
     ends("a");
-    assert.equal(comes("d", 128), full);
+    assert.equal(comes("d", 128), isForOne ? full : next);
+    ends("wastes");
+    assert.equal(comes("e", 128), full);
   }
 });
 

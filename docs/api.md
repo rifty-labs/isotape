@@ -1487,8 +1487,9 @@ next `input`.
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
-  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. And the same if there is
-  room in all, but no free piece is as large as the run's `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
+  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. A run also goes back if there is
+  room in all, but no free piece is as large as its `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
+  That is at once too, unless that isolate or one of a run that has just ended is on its way out: then it waits as long for that.
   So a run with a large `heapMiB` is sent back more often, and some hundred MiB of one other program can be enough for that with the default one.
   What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
@@ -1498,7 +1499,7 @@ next `input`.
   - It waits behind nobody, whoever else needs a process or has no room. Only [`maxRuns` and `maxRunsPerTenant`](#isotape) still hold: if `maxRuns`
     programs are always at work, those ahead of it in line start first each time it was sent back, one run of each tenant.
 
-  The next runs go to other processes first. Where there is no other and may be none, they are sent to that one all the same: only
+  As long as a program goes on there that was there before, the next runs go to other processes first, so they lose no time. Where there is no other and may be none, they are sent to that one all the same: only
   there it is known whether they have room, and small ones often do. So a program with large strings and arrays keeps nobody waiting for
   its end, but each run beside it may cost you one more process for as long as it goes on.
 
