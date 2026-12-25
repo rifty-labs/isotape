@@ -596,6 +596,29 @@ test("a bigint is read right after one that could not be read", (t) => {
   assert.deepEqual(decode(second), [7n << 200n, -3n << 300n]);
 });
 
+test("bigints are read where Node copies the bytes for a deserializer when it is made", async (t) => {
+  const values = [5n << 100n, -7n << 600n, 1n << 9000n];
+  const encoded = encode(values);
+  const copies = new WeakMap<Deserializer, Buffer>();
+  const { readHeader, readValue: late } = Deserializer.prototype;
+  // No such Node is known. Here what comes after the header is wiped while it reads, as if it had not been there yet.
+  t.mock.method(Deserializer.prototype, "readHeader", function (this: Deserializer & { buffer: Buffer }) {
+    copies.set(this, Buffer.from(this.buffer));
+    return readHeader.call(this);
+  });
+  t.mock.method(Deserializer.prototype, "readValue", function (this: Deserializer & { buffer: Buffer }) {
+    const now = Buffer.from(this.buffer);
+    this.buffer.set(copies.get(this)!);
+    try {
+      return late.call(this);
+    } finally {
+      this.buffer.set(now);
+    }
+  });
+  const fresh: typeof import("../../src/protocol/value.ts") = await import(`../../src/protocol/value.ts?${t.name}`);
+  assert.ok(isDeepStrictEqual(fresh.readValue(new Reader(encoded), Infinity).value, values));
+});
+
 test("bytes over 2032 MiB are refused", () => {
   assert.equal(refusal({ raw: new Uint8Array(2032 * 2 ** 20 + 1) }), "`raw` is larger than 2032 MiB.");
 });

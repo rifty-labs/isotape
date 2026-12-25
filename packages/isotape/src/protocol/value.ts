@@ -277,17 +277,31 @@ interface Desk {
 
 let desk: Desk | undefined;
 
-function newDesk(): Desk {
-  const bytes = desk?.bytes ?? Buffer.allocUnsafeSlow(DESK_BYTES);
-  bytes[0] = 0;
-  const deserializer = new Deserializer(bytes);
-  // Written only now: Node must read the bytes when it is asked, and not have a copy of them.
+function newDesk(bytes: Buffer): Desk {
   bytes[0] = VERSION_TAG;
   bytes[1] = VERSION;
+  const deserializer = new Deserializer(bytes);
   deserializer.readHeader();
-  if (deserializer.getWireFormatVersion() !== VERSION) throw new Error("This version of Node reads bigints in another way");
   return { bytes, deserializer, next: 2 };
 }
+
+function readAtDesk(used: Desk, negative: boolean, words: Buffer, start: number, end: number): bigint {
+  used.next = putBigInt(used.bytes, used.next, negative, words, start, end);
+  return used.deserializer.readValue() as bigint;
+}
+
+/**
+ * Whether Node reads the bytes when it is asked for a value, and has no copy of them from before. It does in every version
+ * we tried, 24.14.1 to 28, but promises it nowhere. If not, each bigint has a deserializer to itself: slower, and as right.
+ */
+const READS_LATE = ((): boolean => {
+  try {
+    const tried = newDesk(Buffer.alloc(64));
+    return [1, 2].every((n) => readAtDesk(tried, false, Buffer.alloc(16, n), 0, 16) === BigInt(`0x${`0${n}`.repeat(16)}`));
+  } catch {
+    return false;
+  }
+})();
 
 /**
  * Through V8's own format, which holds the same words: by way of hexadecimal text a bigint takes six
@@ -299,17 +313,16 @@ function newDesk(): Desk {
  */
 function makeBigInt(negative: boolean, words: Buffer, start: number, end: number): bigint {
   const needed = BIGINT_HEAD + end - start;
-  if (needed > DESK_BYTES / 2) {
+  if (needed > DESK_BYTES / 2 || !READS_LATE) {
     const own = Buffer.allocUnsafeSlow(2 + needed);
     own[0] = VERSION_TAG;
     own[1] = VERSION;
     return deserialize(own.subarray(0, putBigInt(own, 2, negative, words, start, end))) as bigint;
   }
-  const used = desk !== undefined && desk.next + needed <= DESK_BYTES ? desk : newDesk();
+  const used = desk !== undefined && desk.next + needed <= DESK_BYTES ? desk : newDesk(desk?.bytes ?? Buffer.allocUnsafeSlow(DESK_BYTES));
   // Given back only if all goes well. After an error, as for a full stack, the two would not agree on what is next.
   desk = undefined;
-  used.next = putBigInt(used.bytes, used.next, negative, words, start, end);
-  const value = used.deserializer.readValue() as bigint;
+  const value = readAtDesk(used, negative, words, start, end);
   desk = used;
   return value;
 }
