@@ -663,8 +663,8 @@ Whole numbers:
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
-  The [small blocks that are kept for a while](#placement) come on top, with the memory around them: at worst about 620 MiB
-  in one process, on a Mac 2 GiB, by calculation.
+  The [small blocks that are kept for a while](#placement) come on top, with the memory around them: by calculation about
+  620 MiB in one process with the default `heapMiB`, on a Mac 2 GiB, and more with a smaller one.
   isotape does not bound this yet, but for a [last resort](#when-memory-runs-out). If you run hostile code, put one limit around your service and its
   worker processes together, and leave enough for the rest of the machine. It has to cover swap too, or they can fill
   that. With Docker, `--memory 4g --memory-swap 4g` gives a container 4 GiB and no swap; for a service of systemd it is
