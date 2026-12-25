@@ -1340,6 +1340,27 @@ test("runs that are cancelled while they wait for a place do not end the one tha
   await old.kill();
 });
 
+test("a run that is cancelled while it waits for a place does not decide what is loaded for the next tenant", time, async (t) => {
+  const told = loads(t);
+  const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
+  const [one, two] = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2")];
+  const before = started.length;
+  await Promise.all([run("a", one.from), run("b", one.from)]);
+  // Before there is a spare one, which would have no such run wait.
+  assert.ok(!hasSpare() && started.length === before + 2);
+  const old = started.slice(before);
+  for (const start of old) start.staysOn = true;
+  const stop = new AbortController();
+  const cancelled = run("c", { ...two.from, signal: stop.signal });
+  assert.equal(pool.state.processes.size, 3, "its process waits for the end of another");
+  stop.abort();
+  assert.equal((await cancelled).status, "cancelled");
+  for (const start of old) if (start.kills > 0) await start.kill();
+  await sent(pool);
+  assert.deepEqual(told.map(({ id }) => id), [one.id]);
+  for (const start of old) start.staysOn = false;
+});
+
 test("two tenants who take turns with their environments cause one load for each process that is started", time, async (t) => {
   const told = loads(t);
   const { pool, run, started, spare } = open(t);

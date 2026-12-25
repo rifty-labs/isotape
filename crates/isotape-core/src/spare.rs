@@ -499,12 +499,14 @@ pub(crate) fn give(job: Job) -> Option<Job> {
 /// [`KeepReady`], which is [`Everything`](KeepReady::Everything) here, does not wait for the load: it makes its own isolate, and
 /// this one goes.
 ///
-/// Returns at once. Does nothing without [`keep_a_spare`], after any run or a call of this, or if the state is too large for it or the limits are too
-/// small, see [`Program::keep_ready`].
+/// Returns at once. Loads nothing without [`keep_a_spare`], after any run, after a call of this that did load a state, or if the
+/// state is too large for it or the limits are too small, see [`Program::keep_ready`].
 ///
 /// ```
 /// use isotape_core::{Limits, Setup, Snapshot};
 ///
+/// // Once, when the process begins.
+/// isotape_core::keep_a_spare(|_| std::process::abort());
 /// # fn first(snapshot: &Snapshot) -> Result<(), isotape_core::Error> {
 /// isotape_core::load_ahead(snapshot, &Limits::default())?;
 /// # Ok(())

@@ -516,7 +516,12 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#owed.delete(run);
       this.#turns.started(run);
-      if (isNew) this.#noteAhead(run);
+      if (isNew) {
+        const { environment, limits } = run.request;
+        process.beganWith = environment && { state: environment, limits };
+        // The spare one. Any other counts once it is launched.
+        if (process.isLaunched) this.#noteAhead(process);
+      }
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
@@ -540,14 +545,17 @@ export class Pool implements Owner, HeldOwner {
     // Not if it was ended before it began.
     if (!process.isLaunched) return;
     this.#started++;
-    // Only now: a run that cannot be sent, or is cancelled while its process waits for a place, drives out nobody.
-    if (process !== this.#spare) this.#spare?.passOver();
+    if (process instanceof Spare) return;
+    // Only now: a run that cannot be sent, or is cancelled while its process waits for a place, drives out nobody and says nothing
+    // about the next tenant.
+    this.#spare?.passOver();
+    this.#noteAhead(process);
   }
 
-  /** One that was released serves the runs called before that, and nobody new. */
-  #noteAhead({ request: { environment, limits } }: Run): void {
-    const isForNext = environment?.isForNewTenants && !environment.isReleased && this.#closing === undefined;
-    this.#ahead = isForNext ? { state: environment, limits } : undefined;
+  /** A tenant has got this process. An environment that was released serves the runs called before that, and nobody new. */
+  #noteAhead({ beganWith }: WorkerProcess): void {
+    const isForNext = beganWith?.state.isForNewTenants && !beganWith.state.isReleased && this.#closing === undefined;
+    this.#ahead = isForNext ? beganWith : undefined;
   }
 
   /** What becomes of a process that has nothing to do. */
