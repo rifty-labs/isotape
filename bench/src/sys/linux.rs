@@ -10,6 +10,9 @@ use crate::machine::{Machine, Ticks};
 /// `Instant` reads this one, too.
 pub const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
+/// It sees what waits for a disk, too.
+pub const LOAD_LIMIT: Option<f64> = Some(1.0);
+
 pub fn facts() -> Result<Machine, String> {
     let cpuinfo = read("/proc/cpuinfo")?;
     let mut models = cpuinfo.lines().filter_map(|line| {
