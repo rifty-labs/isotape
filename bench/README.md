@@ -208,12 +208,13 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
   runs each (in `first-run`: 2 processes each), first in one order and then in the other. Only one is at work
   at a time; the others wait. All warm up with the same number of runs.
 - **A quiet machine.** Before the run others may take at most a quarter of one processor, and on Linux the
-  load average must be at most 1. On macOS the result has the load average too, but it decides nothing there:
-  it can stay above 1 while the processors are idle. Others are all other processes and, on a virtual machine,
-  the time its host gave to somebody else ("stolen"). The harness waits up to 5 minutes for that, then gives
-  up. What others take is checked again for every start. A disturbed one is thrown away and repeated; the 21st
-  ends the run without a result. A virtual machine has to report stolen time for this. A virtual Mac does not,
-  and the harness refuses it. WSL2 is said not to either; the harness cannot tell, so do not measure there.
+  load average must be at most 1. Others are all other processes and, on a virtual machine, the time its host
+  gave to somebody else ("stolen"). The harness waits up to 5 minutes for that, then gives up. On macOS the
+  result has the load average too, but it decides nothing there: it can stay above 1 while the processors are
+  idle. What others take is checked again for every start. A disturbed one is thrown away and repeated; the
+  21st ends the run without a result. A virtual machine has to report stolen time for this. A virtual Mac does
+  not, and the harness refuses it. WSL2 is said not to either; the harness cannot tell, so do not measure
+  there.
 - **A machine at full speed.** On macOS the harness also refuses to run on battery or in Low Power Mode. It
   says so at once, before it builds anything, and looks again after every start. If the system says after a
   start that it slows the machine down because of heat, that start is thrown away, and the harness waits up

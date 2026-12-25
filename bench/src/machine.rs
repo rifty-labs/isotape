@@ -338,6 +338,16 @@ mod tests {
     }
 
     #[test]
+    fn the_load_average_decides_on_linux_and_not_on_macos() {
+        let load = Load {
+            average: 1.5,
+            others: Others::default(),
+            heat: None,
+        };
+        assert_eq!(load.complaint().is_none(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
     fn a_quiet_machine_that_is_slowed_down_is_refused() {
         let load = Load {
             average: 0.0,
