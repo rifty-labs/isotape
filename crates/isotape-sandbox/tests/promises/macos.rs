@@ -715,21 +715,29 @@ fn registered_ports() -> usize {
     }
 }
 
-/// Starts `registered` with a port of its own registered.
-fn registers(_: &[String]) {
+/// A new port of this process, with a right to send to it.
+fn own_port() -> u32 {
+    let mut port = 0;
     // SAFETY: `port` is alive, and the port is this process's own.
     unsafe {
-        let mut port = 0;
         let this = mach_task_self_;
         for code in [
             mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port),
             mach_port::mach_port_insert_right(this, port, port, MACH_MSG_TYPE_MAKE_SEND),
-            task::mach_ports_register(this, &mut port, 1),
         ] {
             assert_eq!(code, 0);
         }
     }
-    end(command("registered", &[]).spawn().unwrap()).assert_ok("1 before, 0 after\n");
+    port
+}
+
+/// Starts `registered` with ports of its own in all three places.
+fn registers(_: &[String]) {
+    let mut ports = [own_port(), own_port(), own_port()];
+    // SAFETY: the list is alive, and the kernel copies it.
+    let code = unsafe { task::mach_ports_register(mach_task_self_, ports.as_mut_ptr(), 3) };
+    assert_eq!(code, 0);
+    end(command("registered", &[]).spawn().unwrap()).assert_ok("3 before, 0 after\n");
     say("went on");
 }
 
@@ -745,7 +753,7 @@ fn ports_that_its_parent_registered_are_given_back() {
 }
 
 /// Which of the special ports of this process are not of the kernel: the numbers behind `TASK_..._PORT`, up to far more than
-/// there are. They have no name before somebody asks.
+/// there are. The kernel keeps them beside the names that the process has, and gives a name to whoever asks.
 fn special_ports_of_others() -> Vec<c_int> {
     /// This process as a whole, to be named, looked at and read, and the machine. By the numbers in
     /// `osfmk/mach_debug/ipc_info.h`.
@@ -767,7 +775,15 @@ fn special_ports_of_others() -> Vec<c_int> {
 
 fn special_ports(_: &[String]) {
     const BOOTSTRAP: c_int = 4;
-    assert!(special_ports_of_others().contains(&BOOTSTRAP));
+    const DEBUG_CONTROL: c_int = 10;
+    // The system's libraries have put one there, but no test should depend on that.
+    // SAFETY: takes no pointers, and the port is this process's own.
+    let code = unsafe { task::task_set_special_port(mach_task_self_, DEBUG_CONTROL, own_port()) };
+    assert_eq!(code, 0);
+    let before = special_ports_of_others();
+    for which in [BOOTSTRAP, DEBUG_CONTROL] {
+        assert!(before.contains(&which), "{which} is not in {before:?}");
+    }
     close(&[]);
     say(&format!("{:?}", special_ports_of_others()));
 }
@@ -776,10 +792,10 @@ fn special_ports(_: &[String]) {
 fn special_ports_are_given_back() {
     const ACCESS: c_int = 9;
     let left = run("special_ports", &[]);
-    assert!(
-        ["[]\n", &format!("[{ACCESS}]\n")].contains(&&left.stdout[..]),
-        "{left:?}"
-    );
+    if left.stdout != "[]\n" {
+        left.assert_ok(&format!("[{ACCESS}]\n"));
+    }
+    assert_eq!(left.code, Some(0), "{left:?}");
 }
 
 fn post(name: &str) {

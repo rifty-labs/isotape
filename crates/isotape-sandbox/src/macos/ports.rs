@@ -10,9 +10,10 @@
 //! for the answer.
 
 use std::ffi::c_int;
+use std::io;
 
 use mach2::exception_types::{
-    EXC_MASK_ALL, EXC_MASK_CORPSE_NOTIFY, EXC_MASK_CRASH, EXCEPTION_DEFAULT,
+    EXC_MASK_ALL, EXC_MASK_CORPSE_NOTIFY, EXC_MASK_CRASH, EXCEPTION_DEFAULT, exception_mask_t,
 };
 use mach2::kern_return::{KERN_INVALID_NAME, KERN_INVALID_RIGHT, KERN_SUCCESS, kern_return_t};
 use mach2::mach_init::mach_thread_self;
@@ -22,7 +23,9 @@ use mach2::port::{
     MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, MACH_PORT_RIGHT_SEND_ONCE,
     mach_port_name_t,
 };
-use mach2::task::{mach_ports_register, task_set_exception_ports, task_set_special_port};
+use mach2::task::{
+    mach_ports_register, task_get_exception_ports, task_set_exception_ports, task_set_special_port,
+};
 use mach2::task_special_ports::{TASK_BOOTSTRAP_PORT, TASK_DEBUG_CONTROL_PORT};
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
@@ -79,7 +82,8 @@ struct ToOther {
 /// Gives up every right to send to another process. Whatever wants a service of the system later gets
 /// an error. There must be no other thread.
 pub(super) fn give_back(crashes: Crashes) -> Result<(), Unavailable> {
-    // The rights up to the list below have no name in this process, so the list does not show them.
+    // The kernel keeps the rights up to the list below in places of their own, beside the names that this process has. The list
+    // does not show them.
     for (which, what) in [
         // The C library reads this place when it wants a service.
         (TASK_BOOTSTRAP_PORT, "to give up launchd"),
@@ -91,9 +95,10 @@ pub(super) fn give_back(crashes: Crashes) -> Result<(), Unavailable> {
         let code = unsafe { task_set_special_port(mach_task_self(), which, MACH_PORT_NULL) };
         check(what, code)?;
     }
-    // One stays, TASK_ACCESS_PORT: the kernel asks there who may control this process, and lets nobody put anything else in its
+    // One place stays, TASK_ACCESS_PORT: the kernel asks there who may control this process, and lets nobody put anything else in its
     // place. What keeps a program from it are the rules: it would have to ask for a name by `task_get_special_port`, and
     // they forbid that for all special ports.
+
     let given_up = match crashes {
         Crashes::ToldToNobody => EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY,
         Crashes::ToldToChecker => EXC_MASK_ALL | EXC_MASK_CORPSE_NOTIFY,
@@ -108,7 +113,18 @@ pub(super) fn give_back(crashes: Crashes) -> Result<(), Unavailable> {
             0,
         )
     };
-    check("to keep faults from other processes", code)?;
+    check(KEEP_FAULTS, code)?;
+    // The result is checked, not only the answer.
+    match told_of_faults(given_up)? {
+        0 => {}
+        left => {
+            let why = format!("ports that are still told of them: {left}");
+            return Err(Unavailable::Setting {
+                what: KEEP_FAULTS,
+                error: io::Error::other(why),
+            });
+        }
+    }
     // The kernel keeps up to three more ports for a process, the registered ones, and gives copies to all that it starts.
     // SAFETY: with 0 ports the list is not read.
     let code = unsafe { mach_ports_register(mach_task_self(), std::ptr::null_mut(), 0) };
@@ -127,6 +143,33 @@ pub(super) fn give_back(crashes: Crashes) -> Result<(), Unavailable> {
         unsafe { give_up(other) }?;
     }
     fails_if_any(to_others(Some(thread))?)
+}
+
+const KEEP_FAULTS: &str = "to keep faults from other processes";
+
+/// How many ports the kernel tells of faults of these kinds. This process gets a right to each, with a name.
+fn told_of_faults(kinds: exception_mask_t) -> Result<usize, Unavailable> {
+    /// The most the kernel gives.
+    const ROOM: usize = 32;
+    let (mut masks, mut ports) = ([0; ROOM], [MACH_PORT_NULL; ROOM]);
+    let (mut behaviors, mut flavors) = ([0; ROOM], [0; ROOM]);
+    let mut len = ROOM as u32;
+    // SAFETY: all places are alive, and `len` says how much room there is in each list.
+    let code = unsafe {
+        task_get_exception_ports(
+            mach_task_self(),
+            kinds,
+            masks.as_mut_ptr(),
+            &mut len,
+            ports.as_mut_ptr(),
+            behaviors.as_mut_ptr(),
+            flavors.as_mut_ptr(),
+        )
+    };
+    check("to say who is told of faults", code)?;
+    // Kinds with the same port share a place in the list.
+    let ports = ports.iter().take(len as usize);
+    Ok(ports.filter(|port| **port != MACH_PORT_NULL).count())
 }
 
 /// # Safety
@@ -260,7 +303,7 @@ fn check(what: &'static str, code: kern_return_t) -> Result<(), Unavailable> {
         KERN_SUCCESS => Ok(()),
         _ => Err(Unavailable::Setting {
             what,
-            error: std::io::Error::other(format!("Mach error {code}")),
+            error: io::Error::other(format!("Mach error {code}")),
         }),
     }
 }
@@ -307,6 +350,24 @@ mod tests {
         let code = unsafe { mach_port_get_refs(mach_task_self(), name, right, &mut refs) };
         assert_eq!(code, KERN_SUCCESS);
         refs
+    }
+
+    /// Of a kind that nothing in this process has: no other test is disturbed.
+    #[test]
+    fn a_port_for_faults_that_is_left_is_found() {
+        use mach2::exception_types::EXC_MASK_RPC_ALERT;
+        let tell = |port| {
+            // SAFETY: takes no pointers, and the port is this test's.
+            let code = unsafe {
+                let how = EXCEPTION_DEFAULT as c_int;
+                task_set_exception_ports(mach_task_self(), EXC_MASK_RPC_ALERT, port, how, 0)
+            };
+            assert_eq!(code, KERN_SUCCESS);
+        };
+        tell(port());
+        assert_eq!(told_of_faults(EXC_MASK_RPC_ALERT).unwrap(), 1);
+        tell(MACH_PORT_NULL);
+        assert_eq!(told_of_faults(EXC_MASK_RPC_ALERT).unwrap(), 0);
     }
 
     #[test]
