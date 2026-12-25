@@ -15,6 +15,10 @@ use crate::machine::{Machine, Ticks, ask, ask_all};
 /// `Instant` reads this one, too. `CLOCK_MONOTONIC` goes in steps of a microsecond here.
 pub const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
 
+/// The one-minute load average says nothing here: it can stay above 1 for hours while the processors are idle. What
+/// others take of them decides, before the run and in every launch.
+pub const LOAD_LIMIT: Option<f64> = None;
+
 pub fn facts() -> Result<Machine, String> {
     Ok(Machine {
         processor: ask("sysctl", &["-n", "machdep.cpu.brand_string"])?,
