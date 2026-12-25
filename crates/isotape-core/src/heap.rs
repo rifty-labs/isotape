@@ -304,6 +304,11 @@ pub(crate) fn wait_until_it_is_said(is_cancelled: impl Fn() -> bool) {
     }
 }
 
+/// Whether nothing begins any more in this process. The service may not know yet, see [`wait_until_it_is_said`].
+pub(crate) fn is_leaving() -> bool {
+    lock().leaving != Leaving::No
+}
+
 /// Whether what live isolates may take, and what the runs need that wait, is no more than half of the heap. Then the
 /// next run finds room for its share, unless many come at once or it asks for more than half.
 pub(crate) fn is_half_free() -> bool {
@@ -1211,10 +1216,10 @@ impl Drop for Share {
         }
         heap.taken -= self.addresses + self.more.get();
         drop(heap);
-        // Not under the lock: it can have the last handle of the isolate, and that is memory.
-        drop(gone);
         CHANGED.notify_all();
         kept_pages::pages_were_left();
+        // Not under the lock: it can have the last handle of the isolate, and that is memory.
+        drop(gone);
     }
 }
 
@@ -1720,7 +1725,7 @@ impl Room {
             let _turn = Turn::wait(&is_cancelled)?;
             if is_short(STEPS.load(Ordering::Relaxed) + promise) {
                 empty_the_store_for(For::ARunToBegin);
-                if lock().leaving != Leaving::No {
+                if is_leaving() {
                     wait_until_it_is_said(is_cancelled);
                     return None;
                 }
@@ -3268,8 +3273,34 @@ pub(crate) mod tests {
         has_not_begun_if_a_thread_is_lost(|look| {
             let share = share(64 * MIB, Held::default());
             pretend_charged(4050 * MIB);
-            Room::make(&share, look).is_some()
+            let counted = || {
+                let steps = STEPS.load(Ordering::Relaxed);
+                (steps, CHARGED.load(Ordering::Relaxed))
+            };
+            let before = counted();
+            let has_begun = Room::make(&share, look).is_some();
+            assert_eq!(counted(), before);
+            has_begun
         });
+    }
+
+    /// The program could be the lost one, and keep the lock that whoever asks it needs.
+    #[test]
+    fn a_run_without_room_asks_no_program_once_a_thread_is_lost() {
+        if !is_alone("heap::tests::a_run_without_room_asks_no_program_once_a_thread_is_lost") {
+            return;
+        }
+        let program = share(64 * MIB, Held::default());
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        program.run(&mut isolate);
+        pretend_open(3900 * MIB);
+        has_not_begun_if_a_thread_is_lost(|look| {
+            let begun = limited_to(64 * MIB).take(&Arc::default(), look, || ());
+            begun.is_ok()
+        });
+        assert!(lock().is_short(64 * MIB));
+        assert_eq!(lock().asked, [0; 2]);
+        drop(isolate);
     }
 
     /// It has an isolate made ahead. To take that down it goes into V8, where it could wait for a lock of a lost thread, and then
