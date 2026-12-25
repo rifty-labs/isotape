@@ -964,7 +964,7 @@ Whole numbers:
     itself, like all runs of a tenant in the default placement, never ends for what another tenant does. Use the default placement where that matters.
   - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others or replaces the process, but no longer than 12 seconds, and not if the process
     gets 256 MiB more meanwhile. The same goes for the heap of a program that has just ended, until V8 has given it back. After that two looks have to find
-    too much, up to 50 ms apart, and no program knows when they come, except that one can come when a program begins in a process that had none. The 12 seconds are for all such programs together, and come back only while the process is within its bound or has no program, four times as slowly as they went. In `'shared-process'` the
+    too much, up to 50 ms apart, and no program knows when they come, except that one can come when a program begins in a process that had none. The 12 seconds are for all such programs together, and come back only while the process is within its bound or has had no program for a quarter of a second or longer, four times as slowly as they went. In `'shared-process'` the
     seconds near the bound count too, until the process says that it takes no more runs: then they come back at once, and only those past the bound are gone. In the default placement each
     program that had to end for the bound adds 1.5 seconds and may bring another 256 MiB, because it is on its way out then too. But once 512 MiB have come on top in all, all end. If a program does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement), but not past those 12.
   - **An honest program can end for this too, if its neighbours leave very many tiny buffers behind.** The bound falls with each run that ends. But blocks of all programs lie
@@ -1574,7 +1574,7 @@ next `input`.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
-  or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, takes no more runs either, but names nobody.
+  or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, or that is past it while no program is there, takes no more runs either, but names nobody.
 - **A tenant can keep a process above [its bound](#limits) for some seconds, by 512 MiB, in `'shared-process'` by 256, and what its programs take in less than half a second.** That is on top of the bound for the most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer. More than the sum under [Memory to plan for](#isotape) and this it is never.
   What programs take in that half second can be more than the 512 MiB. In our test on Linux one program alone, with the default `heapMiB` and `buffersMiB` but 30 seconds of `cpuMs`,
   first left gaps between small buffers until its process had 1.9 GiB, and then copied large arrays in a single call. The process reached 2.8 GiB, and was above its 2.0 for a tenth of a second.

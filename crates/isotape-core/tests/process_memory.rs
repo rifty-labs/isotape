@@ -5,7 +5,7 @@
 mod common;
 
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -202,32 +202,44 @@ fn nobody_stops_for_what_the_service_keeps_in_the_process() {
     goes_on(program(code).input(input).limits(limits()));
     drop(by_id);
 
-    // What stays is looked for once nobody is there any more.
-    let asked = Arc::new(AtomicU32::new(0));
-    let counts = asked.clone();
-    isotape_core::bound_process_at(150 * MIB.cast_signed(), 0, move || {
-        counts.fetch_add(1, Ordering::Relaxed);
-        Ok(0)
-    });
-    let (said, hears) = mpsc::channel();
-    let run = isotape_core::start(program("while (true);").limits(limits()), Line(said)).unwrap();
-    let began = Instant::now();
-    let looks_come_to = |count| {
-        while asked.load(Ordering::Relaxed) < count {
-            assert!(began.elapsed() < Duration::from_secs(60), "nobody looks");
-            std::thread::yield_now();
-        }
-    };
-    looks_come_to(2);
-    run.cancel();
-    assert_eq!(hears.recv().unwrap(), "cancelled");
-    // One can have begun before the end.
-    let before = asked.load(Ordering::Relaxed);
-    looks_come_to(before + 1);
+    looks_once_more_when_nobody_is_there(&limits());
 
     isotape_core::bound_process_at(150 * MIB.cast_signed(), without_heap, held);
     // And the bound is there. Nobody can be chosen and nobody named: all go, and nothing begins here any more.
     let unknown = unknown_bytes(400 * MIB);
     ends(program("while (true);").limits(limits()));
     drop(unknown);
+}
+
+/// What stays is looked for when nobody is there any more.
+fn looks_once_more_when_nobody_is_there(limits: &Limits) {
+    static IS_ANYBODY_THERE: AtomicBool = AtomicBool::new(true);
+    static WITH: AtomicU32 = AtomicU32::new(0);
+    static WITHOUT: AtomicU32 = AtomicU32::new(0);
+    isotape_core::bound_process_at(0, 0, || {
+        let is_there = IS_ANYBODY_THERE.load(Ordering::Relaxed);
+        let looks = if is_there { &WITH } else { &WITHOUT };
+        looks.fetch_add(1, Ordering::Relaxed);
+        Ok(0)
+    });
+    // It can come before we have heard the end and said so. Then the next one shows it.
+    let comes = (0..60).any(|_| {
+        IS_ANYBODY_THERE.store(true, Ordering::Relaxed);
+        let before = WITH.load(Ordering::Relaxed);
+        let (said, hears) = mpsc::channel();
+        let program = program("while (true);").limits(limits.clone());
+        let run = isotape_core::start(program, Line(said)).unwrap();
+        while WITH.load(Ordering::Relaxed) == before {
+            std::thread::yield_now();
+        }
+        run.cancel();
+        assert_eq!(hears.recv().unwrap(), "cancelled");
+        IS_ANYBODY_THERE.store(false, Ordering::Relaxed);
+        let ended = Instant::now();
+        while WITHOUT.load(Ordering::Relaxed) == 0 && ended.elapsed() < Duration::from_secs(1) {
+            std::thread::yield_now();
+        }
+        WITHOUT.load(Ordering::Relaxed) > 0
+    });
+    assert!(comes);
 }

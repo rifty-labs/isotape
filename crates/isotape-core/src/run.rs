@@ -129,7 +129,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// when no program ran, `leaving` comes instead.
     ///
     /// Also comes because of the [memory of the process](crate::bound_process): among strangers when it is not far to the bound,
-    /// and in any case before all programs have to stop. Nobody knows then whose doing it is, and `by` is 0.
+    /// and in any case before all programs have to stop, or if what stays there without a program is too much by itself. Nobody knows then whose doing it is, and `by` is 0.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did

@@ -110,7 +110,7 @@ struct Bound {
     steps: usize,
     /// The least that was found since the process came past the bound, and since the last of them had to stop.
     least: Option<[Found; 2]>,
-    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, see [`BACK`], or has no program.
+    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, see [`BACK`], or has had no program for a while.
     waited: Duration,
     /// As much of that went past the bound. The rest went near it.
     waited_past: Duration,
@@ -645,7 +645,11 @@ pub(crate) fn act(
         return (None, None);
     }
     let is_past_without_anybody = bound.is_past_without_anybody(found);
-    bound.is_worn_out |= is_past_without_anybody;
+    if is_past_without_anybody {
+        // As after `Step::NoMore`.
+        bound.is_worn_out = true;
+        bound.waited = bound.waited_past;
+    }
     bound.began = began;
     let are_strangers = running.iter().any(|account| account.is_among_strangers());
     if !is_given_back && found.excess > -NOT_FAR {
@@ -1531,9 +1535,13 @@ mod tests {
         };
         assert_eq!(looks(&both, 0), None);
         assert_eq!(looks(&nobody, 1), None);
+        // The time near the bound comes back, as always when nobody comes any more.
+        lock(&BOUND).as_mut().unwrap().waited += PATIENCE / 2;
         assert_eq!(looks(&both, 2), Some(WornOut { all_go: false }));
         let leave = accounts.iter().filter(|account| account.is_leaving());
         assert_eq!(leave.count(), 1);
+        let bound = lock(&BOUND);
+        assert!(bound.as_ref().unwrap().waited < PATIENCE / 2);
     }
 
     /// One thread says that a program has ended, and another that its isolate is gone.
