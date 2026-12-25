@@ -164,8 +164,7 @@ static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// much that is.
 static TAKES: AtomicU8 = AtomicU8::new(0);
 
-/// A program has waited for room for half of its time. So nobody is asked to collect garbage any more before one is stopped: there
-/// is no time for that.
+/// A program that waits for room [has no time](has_no_time) for others to be asked to collect their garbage. So one is stopped at once.
 static HURRY: AtomicBool = AtomicBool::new(false);
 
 /// [`OPEN`] has this once more for each time that there was room again: that can be over before the watchdog looks, or while it
@@ -260,10 +259,13 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::waits();
     let until = Instant::now() + left.get();
+    let mut short_since = None;
     loop {
         let now = Instant::now();
         left.set(until.saturating_duration_since(now));
-        if left.get() <= LONGEST_WAIT / 2 && open() > MARK {
+        if open() <= MARK {
+            short_since = None;
+        } else if has_no_time(left.get(), now - *short_since.get_or_insert(now)) {
             HURRY.store(true, Ordering::Relaxed);
         }
         if !may_go_on() {
@@ -284,6 +286,13 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         HURRY.store(false, Ordering::Relaxed);
         return true;
     }
+}
+
+/// Whether a program that waits, with `left` of its time, can no longer wait until others have collected their garbage. That is after half
+/// of its time. It may have spent that on its turn, while there was room. Then those that are asked now have a moment for it: most
+/// need less.
+fn has_no_time(left: Duration, short_for: Duration) -> bool {
+    left <= LONGEST_WAIT / 2 && short_for >= PATIENCE.min(left)
 }
 
 /// If the program in this slot was the one that took room, it is no more.
@@ -1117,20 +1126,38 @@ pub(crate) mod tests {
 
     /// The others are asked to collect their garbage as long as there is time.
     #[test]
-    fn whoever_waits_does_not_hurry_the_watchdog_at_first() {
-        if !is_alone("code::tests::whoever_waits_does_not_hurry_the_watchdog_at_first") {
+    fn whoever_waits_hurries_the_watchdog_only_when_it_has_no_time() {
+        let half = LONGEST_WAIT / 2;
+        let moment = Duration::from_millis(1);
+        assert!(!has_no_time(half + moment, half));
+        assert!(has_no_time(half, half));
+        // It has waited for its turn, and the room got short only now.
+        assert!(!has_no_time(half, PATIENCE - moment));
+        assert!(!has_no_time(PATIENCE, moment));
+        assert!(has_no_time(moment, moment));
+        assert!(has_no_time(Duration::ZERO, Duration::ZERO));
+    }
+
+    /// For its turn it can have waited longer than that.
+    #[test]
+    fn the_time_in_which_there_was_room_hurries_nobody() {
+        if !is_alone("code::tests::the_time_in_which_there_was_room_hurries_nobody") {
             return;
         }
         reserved(START, RANGE_BYTES);
-        let other = with_code(3, 1, 0, MARK / MIB + 1);
+        let other = with_code(3, 1, 0, MARK / MIB);
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
         ONCE_IT_WAITS.set(Some(Box::new(move || {
+            code_of(&other).set(MARK + PIECE);
             // When it has looked at its time once.
-            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || code_of(&other).set(PIECE))));
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
+                assert!(!HURRY.load(Ordering::Relaxed));
+                code_of(&other).set(PIECE);
+                has_taken(1);
+            })));
         })));
-        let hour = Duration::from_secs(3600);
-        assert!(wait_for_room(1, &Cell::new(hour)));
-        assert_eq!(WAITS.get(), 1);
-        assert!(!HURRY.load(Ordering::Relaxed));
+        assert!(wait_for_room(2, &Cell::new(LONGEST_WAIT / 2)));
+        assert!(ONCE_IT_TAKES_ITS_TURN.take().is_none());
     }
 
     /// What the one before has opened is known to the next.
@@ -1206,7 +1233,7 @@ pub(crate) mod tests {
                 code_of(&gives_back).set(MARK - PIECE);
             })));
         })));
-        assert!(wait_for_room(5, &Cell::new(LONGEST_WAIT / 2)));
+        assert!(wait_for_room(5, &Cell::new(Duration::ZERO)));
         assert_eq!(WAITS.get(), 1);
         code_of(&runs[0]).set(MARK + PIECE);
         assert_eq!(asks(&runs), Some(0));

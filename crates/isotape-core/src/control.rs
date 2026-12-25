@@ -395,7 +395,7 @@ impl Control {
     }
 
     /// Whether what the program holds is about to be free: it was told to stop no longer than `patience` ago, or is told
-    /// now.
+    /// now. Not if an exception has ended it: nobody knows since when, and it hears nothing any more.
     pub(crate) fn leaves_soon(&self, now: Instant, patience: Duration) -> bool {
         match self.lock().phase {
             Phase::Running => self.memory.is_over(),
