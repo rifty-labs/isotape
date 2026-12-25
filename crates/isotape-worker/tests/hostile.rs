@@ -236,11 +236,11 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
 }
 
 /// A program that is stopped inside one call pays for what the call still makes with what its arrays no longer have, and V8
-/// collects all garbage before each piece. Another tenant's program goes on beside that. If it is not enough, or takes longer than
-/// a stopped program has, the thread is lost, and the others in the process still finish.
+/// collects all garbage before each piece. Another tenant's program that is at work in the process finishes, also if that is not
+/// enough or takes longer than a stopped program has, and the thread is lost.
 #[cfg(feature = "ptrcomp")]
 #[test]
-fn who_pays_to_stop_keeps_no_other_tenant_waiting() {
+fn another_tenant_finishes_beside_one_that_pays_to_stop() {
     for (texts, is_enough) in [(6, true), (40, false)] {
         let mut shared = service::command();
         shared.arg("--shared-process");

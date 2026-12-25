@@ -633,7 +633,7 @@ scenes! {
             run.gone();
             isotape_core::has_spare()
         };
-        // One piece that a run can begin in: it is as large as its limit. Two states do not fit into it.
+        // One piece that a run can begin in: it is as large as its limit.
         let place = Actor::start(200 * MIB, "const it = new Array(66 * 262144 - 1000); await host.go()");
         let leave = place.waits().unwrap();
         // Each large array is cut short, and what stays of it pins its place. V8 gives back the rest when it collects
@@ -1264,8 +1264,8 @@ scenes! {
     }
 
     /// One call of V8's own code makes all these texts of 10 MiB, and does not look for a stop between them. The arrays count for
-    /// 144 of the 176 MiB that the program may take, and hold next to nothing. With the 115 that they no longer have it pays for the
-    /// texts that its share has no room for, one after the other. Once that is used up its thread is lost.
+    /// 144 of the 176 MiB that the program may take, and hold next to nothing. When its share has no room for a text it no longer
+    /// counts for the 115 that they do not have, and the others go there. Once that is used up its thread is lost.
     fn what_was_cut_short_pays_for_what_one_call_makes() {
         let others = [2048, 1264].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
         let calls = others.each_ref().map(|other| other.waits().unwrap());
@@ -1291,6 +1291,62 @@ scenes! {
             other.go(call);
             assert_eq!(other.end(), ended("1"));
         }
+    }
+
+    /// Neither what is left of its share nor what its arrays no longer have is enough for the last one, but both together are.
+    /// Without the 60 before it the program finishes.
+    fn what_was_cut_short_and_what_is_left_of_the_share_go_together() {
+        let others = [2048, 1264].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        for (cut, mib, end) in [(0, 100, "13107200"), (60, 80, "memory"), (60, 100, "memory")] {
+            let run = Actor::start(128 * MIB, &format!("const all = [];
+                for (let i = 0; i < {cut}; i++) {{
+                    const it = new Array(1 << 17).fill(1.5);
+                    it.length = 1;
+                    all.push(it);
+                }}
+                return new Array({mib} << 17).fill(1.5).length + all.length"));
+            assert_eq!(run.end(), ended(end), "{cut} and {mib} MiB");
+            run.gone();
+            assert_eq!(Actor::start(16 * MIB, "return 1").end_for_good(), ended("1"));
+        }
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
+    /// V8 opens many pages when it collects the garbage of such a program, and all of these do so at once. That they are stopped is
+    /// the price of what they cut short, but each keeps its thread. Some can finish, if others end before.
+    fn many_that_cut_arrays_short_are_stopped_in_one_call_and_keep_their_threads() {
+        const MANY: usize = 12;
+        // They have 176 MiB each, and this one the rest.
+        let other = Actor::start((3584 - MANY * 176 - 48) * MIB, "await host.go(); return 1");
+        let other_call = other.waits().unwrap();
+        let runs = [(); MANY].map(|()| {
+            Actor::start(128 * MIB, "const all = [];
+                for (let i = 0; i < 110; i++) {
+                    const it = new Array(1 << 17).fill(1.5);
+                    it.length = 1;
+                    all.push(it);
+                }
+                const text = '[' + '{},'.repeat(2_500_000) + '1]';
+                text.indexOf('b');
+                await host.go();
+                return JSON.parse(text).length + all.length")
+        });
+        let calls = runs.each_ref().map(|run| run.waits().unwrap());
+        for (run, call) in runs.iter().zip(calls) {
+            run.go(call);
+        }
+        let ends = runs.map(Actor::end_for_good);
+        assert!(ends.iter().any(|end| end.outcome == "memory"), "{ends:?}");
+        for end in ends {
+            assert!(end == ended("memory") || end == ended("2500111"), "{end:?}");
+        }
+        assert_eq!(Actor::start(16 * MIB, "return 1").end_for_good(), ended("1"));
+        other.go(other_call);
+        assert_eq!(other.end(), ended("1"));
     }
 
     /// What is on the heap may be garbage. V8 collects it before a program is stopped for a large object.

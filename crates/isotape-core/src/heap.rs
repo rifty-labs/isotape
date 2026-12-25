@@ -15,7 +15,7 @@
 //!
 //! | | |
 //! |---|---|
-//! | V8 opens a piece for a program: a page, or a large object | [`Share::may_open`] charges its share before. One that would pass it needs [`Share::hold`]. One that is stopped pays with what it only counts for, [`Share::pays_with_ends`], or may pass it by a little: [`Share::takes_what_is_free`]. |
+//! | V8 opens a piece for a program: a page, or a large object | [`Share::may_open`] charges its share before. One that would pass it needs [`Share::hold`]. One that is stopped may pass it by a little: [`Share::takes_what_is_free`]. Before its thread is lost it no longer counts for what V8 has closed: [`Share::pays_with_ends`]. |
 //! | V8 opens a piece while it collects garbage | Nobody's until the count after that. It cannot be refused, and [`SPARE`] is there for it. |
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | An isolate is made that no run waits for, and its state loaded | [`Room::ahead`]: nobody's, and only if there is room beside all shares. |
@@ -622,7 +622,8 @@ impl Claim {
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
             since: Cell::new(0),
             ends: Cell::new(0),
-            left_to_pay: Cell::new(None),
+            may_pay: Cell::new(false),
+            has_paid: Cell::new(false),
             marked: Cell::default(),
             charged: Cell::new(0),
             beyond: Cell::new(0),
@@ -709,8 +710,9 @@ pub(crate) struct Share {
     since: Cell<usize>,
     /// Steps of its large objects that V8 has closed and that still count for it: see [`LENGTHS`].
     ends: Cell<usize>,
-    /// So many of them it can still pay with, once it has begun to: see [`pays_with_ends`](Self::pays_with_ends).
-    left_to_pay: Cell<Option<usize>>,
+    /// It is stopped, and all its garbage was collected then or since. So nothing is lost if it [pays](Self::pays_with_ends).
+    may_pay: Cell<bool>,
+    has_paid: Cell<bool>,
     /// All its marks in [`OWNERS`] are within these steps.
     marked: Cell<Range<usize>>,
     /// Its part of [`CHARGED`]. Never more than `addresses` and `more` together.
@@ -877,7 +879,14 @@ impl Share {
     pub(crate) fn collected(&self, isolate: &mut v8::Isolate, is_full: bool) -> After {
         let is_enough = self.count(isolate, is_full);
         self.is_collecting.set(false);
+        if is_full && (!is_enough || self.account.is_over()) {
+            self.may_pay.set(true);
+        }
         if self.goes_on_taking() {
+            // V8 opens pages while it collects, and nobody can refuse them.
+            if self.may_pay.get() && self.pays_with_ends() && !self.goes_on_taking() {
+                return After::Enough;
+            }
             // Garbage counts too, and a small collection does not see that of large arrays, nor their [ends](LENGTHS). So all of it
             // is collected before the thread is given up, once for each stop.
             return if is_full || self.is_stopped_now.get() {
@@ -1006,17 +1015,15 @@ impl Share {
 
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
     fn may_open(&self, len: usize) -> bool {
+        let opens = || self.hold(len) && open_for_program(len);
         // If the first says yes and the piece is refused all the same, it is the addresses that run out, and not the heap.
         let is_granted = self.is_within_limit(len)
-            && if self.hold(len) {
-                open_for_program(len)
-            } else {
-                // What is its own first: that adds nothing to any sum. So the most it has past its share is what the other two
-                // give, [`TO_STOP`] and [`STEPS_TO_STOP`].
-                self.pays_with_ends(len)
-                    || self.takes_what_is_free(len)
-                    || (len <= PIECE && self.may_go_on_to_stop() && open_for_program(len))
-            };
+            && (opens()
+                || (self.refusal.is_last() || self.may_pay.get())
+                    && self.pays_with_ends()
+                    && opens()
+                || self.takes_what_is_free(len)
+                || len <= PIECE && self.may_go_on_to_stop() && open_for_program(len));
         if is_granted {
             self.refusal.granted();
             self.since.set(self.since.get() + len);
@@ -1051,30 +1058,31 @@ impl Share {
         true
     }
 
-    /// V8 gives up if it does not get this, and then the process has to end. But a program that counts for what it no longer has,
-    /// see [`LENGTHS`], can pay with that for the object it is stopped at, and for more that the same call makes before the program sees
-    /// the stop. With each of these steps once, and only with those it had at the first payment: else a call that cuts more as it
-    /// goes could pay without end. Whether it pays; then `len` is open.
+    /// For a program that needs more than its share, and whose thread would be lost without that: it is stopped, and from now on it
+    /// no longer counts for the steps that V8 has closed at the ends of its large objects, see [`LENGTHS`]. So its share has room
+    /// again, to stop in. That is for once, and for those it has now: a call that cuts more as it goes could take without end
+    /// otherwise. Whether there were any.
     ///
-    /// Only when V8 asks for the last time. Before that it collects all garbage if it is refused, and much of what the program
-    /// counts for can be just that. Also for one that was stopped before: a payment must not take the place of that collection.
+    /// All garbage has to be collected before, or it would be stopped for that. So a program that is not stopped yet comes here at
+    /// V8's last request, and one that is with the first that is refused after a full collection. The time it has to stop would
+    /// go into collections otherwise.
     ///
-    /// These steps are closed. Whoever has opened one of them since, this program or another, is charged for that beside them. So
-    /// without them the count is still no less than what is open. And as many steps as go here come with the object: neither
-    /// [`STEPS`] nor what the program is charged for changes, so nobody else has less, and nobody has to be asked.
-    fn pays_with_ends(&self, len: usize) -> bool {
-        let count = len / PIECE;
-        let left = self.left_to_pay.get().unwrap_or(self.ends.get());
-        // Garbage can have been collected since, and its ends with it.
-        if !self.refusal.is_last() || count > left.min(self.ends.get()) {
+    /// Nobody else has less for it. These steps are closed: whoever has opened one of them since, this program or another, is
+    /// charged for that beside them. So [`STEPS`] is still no less than what is open. And the share stays taken until the
+    /// program is gone. What is free in it does not count as free for others, and no run is let in on it.
+    fn pays_with_ends(&self) -> bool {
+        let count = self.ends.get();
+        if count == 0 || self.has_paid.replace(true) {
             return false;
         }
-        self.left_to_pay.set(Some(left - count));
         self.account.stop();
         self.forget_ends(count);
-        // V8 has collected garbage since it closed them, so they are in here. `may_open` adds the object.
-        let known = self.known_addresses.get();
-        self.known_addresses.set(known.saturating_sub(len));
+        // V8 has collected garbage since it closed them, so they are in both.
+        let less = |counted: usize| counted.saturating_sub(count * PIECE);
+        self.known_addresses.set(less(self.known_addresses.get()));
+        self.had_after_stop.set(self.had_after_stop.get().map(less));
+        self.charge(self.known_addresses.get() + self.since.get());
+        less_is_open(count as u64);
         true
     }
 
@@ -2776,20 +2784,21 @@ pub(crate) mod tests {
         assert_eq!((STEPS.load(Ordering::Relaxed), is_open()), (0, 0));
     }
 
-    /// It is past its share by the few steps it got to stop in, and the other shares take the rest. What it pays with is its own,
-    /// so nobody else has a say.
+    /// It is past its share by the few steps it got to stop in, and the other shares take the rest. What it pays with is its own.
     #[test]
     fn who_pays_with_ends_takes_nothing_from_others() {
         if !is_alone("heap::tests::who_pays_with_ends_takes_nothing_from_others") {
             return;
         }
-        let program = program();
+        let (_goes_on, program) = running(64 * MIB);
         let _inside = program.enter();
         program.has_begun.set(true);
-        let _rest = share(
-            SHARED_HEAP_BYTES - program.addresses - HEAP_CUSHION,
-            Held::default(),
-        );
+        // The other program has more than its share, and that is all there is. A run is accepted after that.
+        let needs = Limits::MIN_HEAP_BYTES + HEAP_CUSHION;
+        let rest = SHARED_HEAP_BYTES - program.addresses - needs - HEAP_CUSHION;
+        let (_goes_on_too, other) = running(rest);
+        assert!(other.hold(other.addresses + needs));
+        let run = limited_to(Limits::MIN_HEAP_BYTES);
         let at = |step: usize| RANGE_BYTES + step * PIECE;
         let full = program.addresses / PIECE;
         assert_eq!(may_open(at(0), full * PIECE), Some(true));
@@ -2805,36 +2814,62 @@ pub(crate) mod tests {
         for step in 4..8 {
             assert_eq!(may_open(at(step), PIECE), Some(true));
         }
-        let sums = || {
-            let charged = CHARGED.load(Ordering::Relaxed) + BEYOND.load(Ordering::Relaxed);
-            (STEPS.load(Ordering::Relaxed), charged, lock().taken)
-        };
-        let before = (sums(), program.ends.get(), heap_range().1);
-        let asks_last = |len: usize| {
+        // No run is let in on what the ends leave free.
+        let sends_away = || begins(&run) == Err(Refused::NoRoom);
+        let taken = || lock().taken;
+        assert_eq!(
+            (taken(), nobodys(), sends_away()),
+            (SHARED_HEAP_BYTES, 4 * PIECE, true)
+        );
+
+        let asks_last = |step: usize, len: usize| {
             program.refusal.last_try();
-            may_open(at(8), len * PIECE)
+            may_open(at(step), len * PIECE)
         };
-        assert_eq!(asks_last(full), Some(false), "more than it has");
         assert_eq!(may_open(at(8), 8 * PIECE), Some(false), "V8 collects first");
-        assert_eq!(program.ends.get(), before.1);
-        assert_eq!(asks_last(8), Some(true));
-        assert_eq!(sums(), before.0);
-        assert_eq!(program.ends.get(), before.1 - 8);
-        assert_eq!(heap_range().1, before.2 + 8 * PIECE);
-        // One call of V8's own code can make several before the program sees the stop.
-        program.refusal.last_try();
-        assert_eq!(may_open(at(16), 2 * PIECE), Some(true));
-        assert_eq!((sums(), program.ends.get()), (before.0, before.1 - 10));
+        assert_eq!(program.ends.get(), full - 4);
+        assert_eq!(asks_last(8, 8), Some(true));
+        // Now it counts for what is open, and that is within its share.
+        let counts = |steps: usize| {
+            let charged = CHARGED.load(Ordering::Relaxed);
+            assert_eq!(
+                (STEPS.load(Ordering::Relaxed), charged),
+                (steps as u64, steps * PIECE)
+            );
+            assert_eq!(heap_range().1, steps * PIECE);
+            assert_eq!((program.ends.get(), nobodys()), (0, 0));
+            assert_eq!((taken(), sends_away()), (SHARED_HEAP_BYTES, true));
+        };
+        counts(16);
+        // One call of V8's own code can make many before the program sees the stop, and V8 collects nothing for them.
+        for step in 16..full {
+            assert_eq!(may_open(at(step), PIECE), Some(true));
+        }
+        counts(full);
+        assert_eq!(asks_last(full, 1), Some(false));
+
+        // Once, whatever it cuts then.
+        assert!(close(at(9), 7 * PIECE));
+        assert_eq!(program.ends.get(), 7);
+        assert_eq!(asks_last(full, 1), Some(false));
+        assert_eq!(
+            (program.ends.get(), taken(), sends_away()),
+            (7, SHARED_HEAP_BYTES, true)
+        );
+
+        // The other one gets all of its share beside that.
+        assert!(other.may_open(other.addresses / PIECE * PIECE));
+
         // All of it comes off again.
-        assert!(close(at(16), 2 * PIECE));
-        assert!(close(at(8), 8 * PIECE));
+        assert!(close(at(16), (full - 16) * PIECE));
+        assert!(close(at(8), PIECE));
         assert!(close(at(4), 4 * PIECE));
         assert!(close(at(0), 4 * PIECE));
-        assert_eq!((STEPS.load(Ordering::Relaxed), program.ends.get()), (0, 0));
+        let steps = STEPS.load(Ordering::Relaxed) as usize;
+        assert_eq!((steps, program.ends.get()), (other.addresses / PIECE, 0));
     }
 
     /// First its own ends, then what is free, then the few steps. Only the last two add to what it has and to what is open.
-    /// What is refused costs none of them.
     #[test]
     fn a_stopped_program_pays_with_its_own_before_it_takes_what_is_free() {
         if !is_alone(
@@ -2843,46 +2878,118 @@ pub(crate) mod tests {
             return;
         }
         const ENDS_OF_IT: usize = 20;
+        const LEFT: usize = 40;
+        const FREE: usize = TO_STOP / PIECE;
         let (both, _rest) = two_that_stop();
-        let program = &both[0];
+        // One is at the end of its share. The other one has some of that left, and what it asks for goes past it.
+        for (program, left) in both.iter().zip([0, LEFT]) {
+            finds(program, program.addresses - left * PIECE);
+            STEPS.store(
+                (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
+                Ordering::Relaxed,
+            );
+            program.keep_end(ENDS_OF_IT);
+            let has = || (program.known_addresses.get() + program.since.get()) / PIECE;
+            let open = || open_or_promised(STEPS.load(Ordering::Relaxed)) / PIECE;
+            let can_take = || {
+                (
+                    program.ends.get(),
+                    program.left_to_stop.get() / PIECE,
+                    program.steps_to_stop.get(),
+                )
+            };
+            let (had, was_open) = (has() + left, open() + left);
+
+            let all = (ENDS_OF_IT, FREE, STEPS_TO_STOP);
+            let some = left + ENDS_OF_IT - 5;
+            assert!(!program.may_open(some * PIECE), "V8 collects first");
+            assert_eq!(
+                (can_take(), has(), open()),
+                (all, had - left, was_open - left)
+            );
+
+            assert!(asks(program, some * PIECE));
+            let paid = (0, FREE, STEPS_TO_STOP);
+            assert_eq!((can_take(), has(), open()), (paid, had - 5, was_open - 5));
+            assert!(program.may_open(5 * PIECE), "what is left of the ends");
+            assert_eq!((can_take(), has(), open()), (paid, had, was_open));
+
+            assert!(!asks(program, (FREE + 1) * PIECE));
+            assert_eq!(can_take(), paid);
+            assert!(asks(program, FREE * PIECE));
+            assert_eq!(can_take(), (0, 0, STEPS_TO_STOP));
+            assert!(takes_its_few_steps(program));
+            let most = FREE + STEPS_TO_STOP;
+            assert_eq!((has(), open()), (had + most, was_open + most));
+
+            // Once, and only with those it had then. V8 has closed more since.
+            program.keep_end(ENDS_OF_IT);
+            assert!(!asks(program, 2 * PIECE));
+            assert_eq!((has(), open()), (had + most, was_open + most));
+        }
+    }
+
+    /// One object is put together from what is left of the share, of the ends and of what is free. A step more is refused.
+    #[test]
+    fn ends_and_what_is_free_go_together() {
+        if !is_alone("heap::tests::ends_and_what_is_free_go_together") {
+            return;
+        }
+        let (both, _rest) = two_that_stop();
+        for (program, more) in both.iter().zip([0, 1]) {
+            finds(program, program.addresses - 40 * PIECE);
+            STEPS.store(
+                (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
+                Ordering::Relaxed,
+            );
+            program.keep_end(20);
+            let most = 40 + 20 + TO_STOP / PIECE;
+            assert_eq!(asks(program, (most + more) * PIECE), more == 0);
+            // Also if that was not enough, it counts for no more than it has.
+            let has = if more == 0 {
+                program.addresses
+            } else {
+                program.addresses - 60 * PIECE
+            };
+            assert_eq!(program.charged.get(), has);
+        }
+    }
+
+    /// It may have only a second to stop in, and each collection of a full heap takes a part of that.
+    #[test]
+    fn a_stopped_program_pays_after_one_full_collection() {
+        if !is_alone("heap::tests::a_stopped_program_pays_after_one_full_collection") {
+            return;
+        }
+        let (both, _rest) = two_that_stop();
         STEPS.store(
             (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
             Ordering::Relaxed,
         );
-        program.keep_end(ENDS_OF_IT);
-        let has = || program.known_addresses.get() + program.since.get();
-        let open = || open_or_promised(STEPS.load(Ordering::Relaxed));
-        let left = || {
-            (
-                program.ends.get(),
-                program.left_to_stop.get(),
-                program.steps_to_stop.get(),
-            )
-        };
-        let (had, was_open) = (has(), open());
-        assert_eq!(had, program.addresses);
-
-        let all = (ENDS_OF_IT, TO_STOP, STEPS_TO_STOP);
-        assert!(!program.may_open(ENDS_OF_IT * PIECE), "V8 collects first");
-        assert!(!asks(program, TO_STOP + PIECE), "more than any of them");
-        assert_eq!((left(), has(), open()), (all, had, was_open));
-
-        for part in [15, 5] {
-            assert!(asks(program, part * PIECE));
+        for (program, was_collected) in both.iter().zip([false, true]) {
+            program.keep_end(20);
+            program.may_pay.set(was_collected);
+            assert_eq!(program.may_open(2 * PIECE), was_collected);
+            assert_eq!(program.ends.get() == 0, was_collected);
         }
-        let paid = (0, TO_STOP, STEPS_TO_STOP);
-        assert_eq!((left(), has(), open()), (paid, had, was_open));
+    }
 
-        assert!(asks(program, TO_STOP));
-        assert_eq!(left(), (0, 0, STEPS_TO_STOP));
-        assert!(takes_its_few_steps(program));
-        let most = TO_STOP + STEPS_TO_STOP * PIECE;
-        assert_eq!((has(), open()), (had + most, was_open + most));
-
-        // Each once, and only those it had when it first paid. V8 has closed more since.
-        program.keep_end(ENDS_OF_IT);
-        assert!(!asks(program, 2 * PIECE));
-        assert_eq!((has(), open()), (had + most, was_open + most));
+    /// It has room in its share, but with all that V8 has open for itself the range has none. What nobody has open is no
+    /// reason to refuse it.
+    #[test]
+    fn ends_take_no_room_from_the_last_request() {
+        if !is_alone("heap::tests::ends_take_no_room_from_the_last_request") {
+            return;
+        }
+        let program = share(128 * MIB, Held::default());
+        finds(&program, program.addresses / 2);
+        program.keep_end(20);
+        STEPS.store((ROOM / PIECE) as u64, Ordering::Relaxed);
+        assert!(!program.may_open(PIECE));
+        assert!(!program.account.is_over());
+        assert!(asks(&program, 20 * PIECE));
+        assert!(program.account.is_over());
+        assert!(!asks(&program, PIECE));
     }
 
     /// Another piece began there before.
@@ -4595,6 +4702,9 @@ pub(crate) mod tests {
         program.has_begun.set(true);
         has_garbage.has_begun.set(true);
         STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        // As if they had paid already: this is about garbage alone.
+        program.has_paid.set(true);
+        has_garbage.has_paid.set(true);
         program.account.stop();
         assert_eq!(program.collected(scope, false), After::CollectAll);
         program.keep_end(100);
@@ -4618,6 +4728,37 @@ pub(crate) mod tests {
         STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
         program.keep_end(100);
         assert_eq!(program.collected(scope, false), After::Lose, "once");
+    }
+
+    /// V8 opens pages while it collects, and nobody can refuse them. What the arrays of the program no longer have pays for those
+    /// too, before its thread is given up.
+    #[test]
+    fn a_stopped_program_pays_for_what_v8_opens_while_it_collects() {
+        if !is_alone("heap::tests::a_stopped_program_pays_for_what_v8_opens_while_it_collects") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let program = share(64 * MIB, Held::default());
+        program.has_begun.set(true);
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        program.account.stop();
+        // All but a little of its share.
+        program.keep_end(program.addresses / PIECE - 20);
+        program.collected(scope, false);
+        // As if V8 had opened pages since, and its arrays are still there.
+        fill(scope);
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        assert!(program.ends.get() > 0, "all is collected first");
+        assert_eq!(program.collected_now(scope), After::Enough);
+        assert_eq!(program.ends.get(), 0);
+        // What it had when it was stopped, which is the measure for what it takes since, had them too.
+        assert!(program.had_after_stop.get().unwrap() < program.known_addresses.get());
+        // Once.
+        program.keep_end(200);
+        assert_eq!(program.collected(scope, false), After::Lose);
     }
 
     /// Objects of 250 KiB have a step each, and we may take the pages beside them for more of these.
