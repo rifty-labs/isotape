@@ -366,13 +366,10 @@ impl Starter {
             // An honest one ends with its first thread, which reads the orders of the service to the end and leaves by `_exit`.
             // In one that a program has taken over the others may go on, and then nothing says here what memory they have.
             if held.is_headless {
-                // Else the others are about to end too.
-                if !system::was_killed(worker.id()) {
-                    kill(worker);
-                    self.killed_here.insert(number);
-                    self.out_of_control
-                        .insert(number, ("headless", held.threads));
-                }
+                kill(worker);
+                self.killed_here.insert(number);
+                self.out_of_control
+                    .insert(number, ("headless", held.threads));
                 continue;
             }
             let Some(bytes) = held.bytes else {

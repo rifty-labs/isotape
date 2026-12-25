@@ -124,7 +124,7 @@ pub struct Held {
     /// told once, see [`most_memory`].
     pub bytes: Option<u64>,
     pub threads: u64,
-    /// Its first thread has ended, and others have not.
+    /// Its first thread has ended and others go on. Not if it was killed: then they are about to end too.
     pub is_headless: bool,
 }
 
@@ -148,7 +148,7 @@ fn held_in(folder: &Path) -> io::Result<Held> {
         Some(threads) if threads > 1 || !first_has_ended => Ok(Held {
             bytes: bytes.into_iter().sum(),
             threads,
-            is_headless: first_has_ended,
+            is_headless: first_has_ended && !is_marked_killed(&about),
         }),
         _ => Err(io::Error::from_raw_os_error(libc::ESRCH)),
     }
@@ -171,12 +171,17 @@ fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
 
 /// Whether somebody has killed it already: this process, or the kernel, which wants memory back. True until it is looked at,
 /// however far it has come: the signal was sent to the process as a whole, and there the kernel leaves it, while its
-/// threads end one after another.
+/// threads end one after another. Not if it was sent to one thread alone, which ends all of them too: `kill` and the kernel
+/// when it has no memory left do not do that.
 pub fn was_killed(process: u32) -> bool {
-    const SIGKILL: u64 = 1 << (libc::SIGKILL - 1);
     status_in(&PathBuf::from(format!("/proc/{process}")))
-        .ok()
-        .and_then(|about| u64::from_str_radix(line(&about, "ShdPnd")?, 16).ok())
+        .is_ok_and(|about| is_marked_killed(&about))
+}
+
+fn is_marked_killed(about: &[u8]) -> bool {
+    const SIGKILL: u64 = 1 << (libc::SIGKILL - 1);
+    line(about, "ShdPnd")
+        .and_then(|waiting| u64::from_str_radix(waiting, 16).ok())
         .is_some_and(|waiting| waiting & SIGKILL != 0)
 }
 
@@ -587,18 +592,24 @@ mod tests {
 
     #[test]
     fn only_a_process_whose_first_thread_has_ended_goes_on_without_it() {
+        const NONE: &str = "0000000000000000";
+        const KILL: &str = "0000000000000100";
         let folder = group("states", &[]);
-        let is_headless = |state: &str, threads: u32| {
-            let status = format!("Name:\tx\nState:\t{state}\nThreads:\t{threads}\n");
+        let looks = |state: &str, threads: u32, signals: &str| {
+            let status = format!(
+                "Name:\tx\nState:\t{state}\nThreads:\t{threads}\nSigPnd:\t{NONE}\nShdPnd:\t{signals}\n"
+            );
             fs::write(folder.join("status"), status).unwrap();
             let held = held_in(&folder).ok()?;
             assert_eq!((held.bytes, held.threads), (None, threads.into()));
             Some(held.is_headless)
         };
-        assert_eq!(is_headless("Z (zombie)", 23), Some(true));
-        assert_eq!(is_headless("Z (zombie)", 1), None);
+        assert_eq!(looks("Z (zombie)", 23, NONE), Some(true));
+        assert_eq!(looks("Z (zombie)", 1, NONE), None);
+        // The others are about to end, and it is not for a program that has broken out.
+        assert_eq!(looks("Z (zombie)", 23, KILL), Some(false));
         // The system only does not say how much memory it has. The threads count all the same.
-        assert_eq!(is_headless("S (sleeping)", 23), Some(false));
+        assert_eq!(looks("S (sleeping)", 23, NONE), Some(false));
         fs::remove_dir_all(folder).unwrap();
     }
 

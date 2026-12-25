@@ -324,8 +324,9 @@ at once, with `refused` and `killed`. If there is no worker at all nobody can be
 `"memory":bytes` too if the starter killed the worker for having that much, `"threads":n` if it was for these, or `"headless":n` if its first thread had ended and others went on, and on Linux `"unasked":true` if the worker was
 killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
 order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
-whether the worker is ending already, and does not take that for its own doing: each of its threads has ended or is about to (`PF_EXITING`, `PF_SIGNALED` or a SIGKILL that waits, in `/proc/<pid>/task/<tid>/stat`). The
-first thread alone says nothing. A program that has taken over the worker can end that one and go on.
+whether the worker was killed already, and does not take that for its own doing: `ShdPnd` in `/proc/<pid>/status` has the bit of
+SIGKILL from the moment on in which it is sent until the process is waited for. That the first thread has ended says nothing
+of this. A program that has taken over the worker can end that one and go on.
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
