@@ -322,10 +322,15 @@ pub(crate) fn is_lost(why: Lost) {
     heap::leave_with_a_lost_thread(|| leaving(why));
 }
 
-/// Whoever waits for the isolate to go does so for a while only from now on. The first loss counts: after that none is made.
+/// The isolate has to go, and whoever waits for that does so for a while only from now on. The first loss counts: after that none
+/// is made.
 pub(crate) fn a_thread_is_lost() {
     let by = Instant::now() + heap::FREED_WITHIN;
-    lock().goes_by.get_or_insert(by);
+    let mut state = lock();
+    state.goes_by.get_or_insert(by);
+    // Not only when the service has heard of the loss: that can take longer.
+    state.drop_spare();
+    drop(state);
     CHANGED.notify_all();
 }
 
@@ -681,6 +686,10 @@ pub(crate) mod tests {
                 hears.recv().unwrap();
             }
         }
+        // Or a program that loses one thread after another would have the others wait again and again.
+        let by = lock().goes_by;
+        a_thread_is_lost();
+        assert!(by.is_some() && lock().goes_by == by);
         // Mostly it goes all the same, and very soon. As if the time for that were not over.
         for place in [Place::Unwanted, Place::Taken] {
             lock().goes_by = Some(Instant::now() + std::time::Duration::from_secs(10_000));
@@ -703,10 +712,29 @@ pub(crate) mod tests {
         let program = Program::new("export default m.size").snapshot(&state);
         let _run = crate::start(program, OnCall(says, || ())).unwrap();
         somebody_waits(&ended);
-        let (lost, _hears) = run::tests::running(0);
-        lost.lose(Lost::OutOfMemory);
+        // The service would take "not begun" for a mistake before it hears that the process is leaving.
+        let (says, may_be_said) = mpsc::channel();
+        let may_be_said = Mutex::new(may_be_said);
+        let leaving = move |_| may_be_said.lock().unwrap().recv().unwrap();
+        assert!(LEAVING.set(Box::new(leaving)).is_ok());
+        let _lost = std::thread::spawn(|| is_lost(Lost::OutOfMemory));
+        while heap::tests::WAIT_TO_BE_SAID.load(Ordering::Relaxed) == 0 {
+            assert!(ended.try_recv().is_err(), "it did not wait for that");
+            std::thread::yield_now();
+        }
+        says.send(()).unwrap();
         const NOT_BEGUN: u8 = 8;
         assert_eq!(ended.recv(), Ok(NOT_BEGUN));
+    }
+
+    #[test]
+    fn a_lost_thread_makes_it_go_before_the_service_hears_of_that() {
+        if !is_alone("spare::tests::a_lost_thread_makes_it_go_before_the_service_hears_of_that") {
+            return;
+        }
+        pretend_one();
+        assert!(LEAVING.set(Box::new(|_| assert!(has_to_go()))).is_ok());
+        is_lost(Lost::OutOfMemory);
     }
 
     /// How often somebody went to sleep in [`wait_until_it_is_gone`].

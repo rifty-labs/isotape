@@ -294,6 +294,8 @@ pub(crate) fn leave_with_a_lost_thread(say: impl FnOnce()) {
 pub(crate) fn wait_until_it_is_said(is_cancelled: impl Fn() -> bool) {
     let mut heap = lock();
     while heap.leaving != Leaving::Said && !is_cancelled() {
+        #[cfg(all(test, feature = "ptrcomp"))]
+        tests::WAIT_TO_BE_SAID.fetch_add(1, Ordering::Relaxed);
         heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -2670,6 +2672,9 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// How often somebody went to sleep in [`wait_until_it_is_said`].
+    pub(crate) static WAIT_TO_BE_SAID: AtomicUsize = AtomicUsize::new(0);
 
     /// How often somebody went to sleep in [`Emptying::begin`].
     pub(super) static WAIT_TO_EMPTY: AtomicUsize = AtomicUsize::new(0);
