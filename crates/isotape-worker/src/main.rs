@@ -17,7 +17,7 @@ const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
 usage: isotape-worker serve [--ahead | --shared-process] [--file]
-       isotape-worker start <program> [<MiB> [<file> [<checker>]]]
+       isotape-worker start <program> <runs> [<MiB> [<file> [<checker>]]]
        isotape-worker check [<act>]
        isotape-worker --version
        isotape-worker --v8
@@ -29,9 +29,9 @@ With --shared-process it runs programs of several tenants: their clocks go in st
 none waits for one that does not stop. With --file descriptor 3 is a file in memory, open for
 reading only, by which long bytes come: see docs/protocol.md, \"The file\".
 `start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
-one ends. See docs/protocol.md, \"The starter\". It ends a worker that has more than half of the
-machine's memory while the system is short of it. Tests give other <MiB>, a <file> with the system's level, and another
-program for `check`.
+one ends. See docs/protocol.md, \"The starter\". It ends a worker that has more threads than one with
+so many <runs> at a time can need, or more than half of the machine's memory while the system is short of it. Tests
+give other <MiB>, a <file> with the system's level, and another program for `check`.
 `check` is only there on macOS. The starter runs it once: it says whether the system ends a process that does what the
 sandbox forbids. For that it starts itself again, once for each <act>.
 `--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
@@ -59,8 +59,8 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["serve", ref options @ ..] if let Some(task) = Task::read(options) => serve::serve(task),
-        ["start", program, ref for_tests @ ..] if for_tests.len() <= 3 => {
-            starter::start(program.into(), for_tests)
+        ["start", program, runs, ref for_tests @ ..] if for_tests.len() <= 3 => {
+            starter::start(program.into(), runs, for_tests)
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["check"] => check::check(),

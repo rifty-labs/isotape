@@ -1,13 +1,13 @@
-//! What the starter asks this system about the memory of a worker, and what it says to it about that.
+//! What the starter asks this system about a worker, and what it says to it about its memory.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// How often it looks how much memory each worker has.
-pub const LOOK_EVERY: Duration = Duration::from_millis(250);
+pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 
 /// Whether something else ends a worker that takes all memory, so that workers may run if nobody can look: the kernel
 /// does, see [`FirstToEnd`].
@@ -34,7 +34,8 @@ impl Groups<'_> {
 /// The bytes a worker may have while memory is short: half of what there is for this process.
 pub fn most_memory() -> io::Result<u64> {
     // Later a number that is missing means that the worker is about to end.
-    memory_of(std::process::id())
+    held_by(std::process::id())
+        .and_then(|held| (held.bytes).ok_or(io::Error::other("/proc/self/status leaves it out")))
         .map_err(|error| io::Error::other(format!("how much memory a process has: {error}")))?;
     most_memory_in(&Groups::of_this_system())
 }
@@ -117,52 +118,71 @@ fn is_short_in(groups: &Groups<'_>) -> io::Result<bool> {
     Ok(is_any_short(&memory(groups)?))
 }
 
-/// The bytes a process has. ESRCH if it is about to end, or has ended and was not looked at.
+/// What a process has.
+pub struct Held {
+    /// None if its first thread is about to end or has ended. And always in some systems that stand in for Linux, which is
+    /// told once, see [`most_memory`].
+    pub bytes: Option<u64>,
+    pub threads: u64,
+    /// Its first thread has ended and others go on. Not if it was killed: then they are about to end too.
+    pub is_headless: bool,
+}
+
+/// ESRCH if it has ended, also if nobody has looked at that.
 ///
-/// Of what it has written, those in memory and those in swap, and the tables for its addresses: one byte read in each
+/// Of the bytes it has written, those in memory and those in swap, and the tables for its addresses: one byte read in each
 /// 2 MiB fills them, and counts nowhere else. Not what it shares, because the kernel counts that once for each place it
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
 /// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
-pub fn memory_of(process: u32) -> io::Result<u64> {
-    let folder = PathBuf::from(format!("/proc/{process}"));
-    match memory_in_status(&folder) {
-        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-        result => return result,
-    }
-    // Its first thread has ended, and only that one is shown there. An honest worker ends with it, but others may go on
-    // in one that a program has taken over, with all the memory. Each of them shows it. One can end while we look.
-    fs::read_dir(folder.join("task"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find_map(|thread| memory_in_status(&thread.path()).ok())
-        .ok_or(io::Error::from_raw_os_error(libc::ESRCH))
+pub fn held_by(process: u32) -> io::Result<Held> {
+    held_in(&PathBuf::from(format!("/proc/{process}")))
 }
 
-/// ESRCH if the thread has ended.
-fn memory_in_status(folder: &Path) -> io::Result<u64> {
-    // The kernel gives as much as there is room for, and what is behind that is not asked for.
-    let mut room = [0; 4096];
-    let length = File::open(folder.join("status"))?.read(&mut room)?;
-    let mut sum = 0;
-    for name in ["RssAnon", "VmSwap", "VmPTE"] {
-        sum += number(&room[..length], name).ok_or(io::Error::from_raw_os_error(libc::ESRCH))?;
+fn held_in(folder: &Path) -> io::Result<Held> {
+    let about = status_in(folder)?;
+    let bytes: [Option<u64>; 3] = ["RssAnon", "VmSwap", "VmPTE"].map(|name| number(&about, name));
+    let threads = line(&about, "Threads").and_then(|threads| threads.parse::<u64>().ok());
+    // The state is that of the first thread.
+    let first_has_ended = line(&about, "State").is_some_and(|state| state.starts_with('Z'));
+    match threads {
+        Some(threads) if threads > 1 || !first_has_ended => Ok(Held {
+            bytes: bytes.into_iter().sum(),
+            threads,
+            is_headless: first_has_ended && !is_marked_killed(&about),
+        }),
+        _ => Err(io::Error::from_raw_os_error(libc::ESRCH)),
     }
-    Ok(sum)
 }
 
-/// Whether it is on its way out or has ended: for whatever reason, not one that comes now. A process closes its pipes
-/// after that has begun, and can be waited for only a moment later.
-pub fn is_ending(process: u32) -> bool {
-    const PF_EXITING: u32 = 4;
-    let flags = || {
-        let stat = fs::read(format!("/proc/{process}/stat")).ok()?;
-        // "number (name) state ...", and the name may hold anything. The flags are field 9, the state is field 3.
-        let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
-        let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
-        rest.split_whitespace().nth(9 - 3)?.parse::<u32>().ok()
-    };
-    flags().is_some_and(|flags| flags & PF_EXITING != 0)
+fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
+    let status = File::open(folder.join("status"))?;
+    let mut room = vec![0; 4096];
+    // The kernel gives as much as there is room for. The groups of the user stand before what is asked for here, and there
+    // may be thousands.
+    loop {
+        let length = status.read_at(&mut room, 0)?;
+        if length < room.len() {
+            room.truncate(length);
+            return Ok(room);
+        }
+        room.resize(room.len() * 2, 0);
+    }
+}
+
+/// Whether somebody has killed it already: this process, or the kernel, which wants memory back. True until it is looked at,
+/// however far it has come: the signal was sent to the process as a whole, and there the kernel leaves it, while its
+/// threads end one after another. Not if it was sent to one thread alone, which ends all of them too: `kill` and the kernel
+/// when it has no memory left do not do that.
+pub fn was_killed(process: u32) -> bool {
+    status_in(&PathBuf::from(format!("/proc/{process}")))
+        .is_ok_and(|about| is_marked_killed(&about))
+}
+
+fn is_marked_killed(about: &[u8]) -> bool {
+    const SIGKILL: u64 = 1 << (libc::SIGKILL - 1);
+    line(about, "ShdPnd")
+        .and_then(|waiting| u64::from_str_radix(waiting, 16).ok())
+        .is_some_and(|waiting| waiting & SIGKILL != 0)
 }
 
 /// The memory of the machine, or what a group may have of it.
@@ -269,13 +289,18 @@ fn of_group(group: &Path) -> io::Result<Option<Memory>> {
     Ok(Some(Memory { size, left }))
 }
 
-/// In bytes. The kernel writes `Name:   123 kB`. Not all of it is UTF-8: the name of a process can be anything.
+/// In bytes. The kernel writes `Name:   123 kB`.
 fn number(about: &[u8], name: &str) -> Option<u64> {
+    let number = line(about, name)?.strip_suffix("kB")?;
+    Some(number.trim().parse::<u64>().ok()? << 10)
+}
+
+/// What stands behind `Name:`. Not all of the text is UTF-8: the name of a process can be anything.
+fn line<'a>(about: &'a [u8], name: &str) -> Option<&'a str> {
     let line = about
         .split(|byte| *byte == b'\n')
         .find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b":"))?;
-    let line = str::from_utf8(line).ok()?;
-    Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? << 10)
+    Some(str::from_utf8(line).ok()?.trim())
 }
 
 /// Makes workers the first processes that the kernel ends when there is no memory left, the largest of them before the
@@ -340,6 +365,7 @@ impl Checker {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::process::Command;
 
     use super::*;
@@ -555,13 +581,49 @@ mod tests {
         };
         // Other tests of this process take a little too.
         let half = SIZE as u64 / 2;
-        let before = memory_of(own).unwrap();
+        let before = held_by(own).unwrap().bytes.unwrap();
         map(libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1);
-        let shared = memory_of(own).unwrap();
+        let shared = held_by(own).unwrap().bytes.unwrap();
         assert!(shared < before + half, "{before} {shared}");
         map(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1);
-        let written = memory_of(own).unwrap();
+        let written = held_by(own).unwrap().bytes.unwrap();
         assert!(written > before + half, "{before} {written}");
+    }
+
+    #[test]
+    fn a_user_in_thousands_of_groups_hides_no_memory() {
+        let groups: String = (0..5000).map(|group| format!("{group} ")).collect();
+        let folder = group("many-groups", &[]);
+        let status = format!(
+            "Name:\tx\nGroups:\t{groups}\nVmPTE:\t 1 kB\nVmSwap:\t 2 kB\nRssAnon:\t 4 kB\nThreads:\t9\n"
+        );
+        fs::write(folder.join("status"), status).unwrap();
+        let held = held_in(&folder).unwrap();
+        assert_eq!((held.bytes, held.threads), (Some(7 << 10), 9));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_process_whose_first_thread_has_ended_goes_on_without_it() {
+        const NONE: &str = "0000000000000000";
+        const KILL: &str = "0000000000000100";
+        let folder = group("states", &[]);
+        let looks = |state: &str, threads: u32, signals: &str| {
+            let status = format!(
+                "Name:\tx\nState:\t{state}\nThreads:\t{threads}\nSigPnd:\t{NONE}\nShdPnd:\t{signals}\n"
+            );
+            fs::write(folder.join("status"), status).unwrap();
+            let held = held_in(&folder).ok()?;
+            assert_eq!((held.bytes, held.threads), (None, threads.into()));
+            Some(held.is_headless)
+        };
+        assert_eq!(looks("Z (zombie)", 23, NONE), Some(true));
+        assert_eq!(looks("Z (zombie)", 1, NONE), None);
+        // The others are about to end, and it is not for a program that has broken out.
+        assert_eq!(looks("Z (zombie)", 23, KILL), Some(false));
+        // The system only does not say how much memory it has. The threads count all the same.
+        assert_eq!(looks("S (sleeping)", 23, NONE), Some(false));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     /// The starter takes that answer for "it is about to end".
@@ -579,10 +641,35 @@ mod tests {
             libc::waitid(libc::P_PID, child.id(), &raw mut about, options)
         };
         assert_eq!(result, 0);
-        let error = memory_of(child.id()).unwrap_err();
+        let error = held_by(child.id()).err().unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
-        assert!(is_ending(child.id()));
-        assert!(!is_ending(std::process::id()));
+        assert!(!was_killed(child.id()));
         child.wait().unwrap();
+    }
+
+    /// Else the service hears that a program has broken out, where the kernel only wanted memory back.
+    #[test]
+    fn a_killed_process_is_known_as_one_until_its_last_thread_has_ended() {
+        let threads = r#"
+import threading
+for _ in range(40): threading.Thread(target=threading.Event().wait, daemon=True).start()
+print(flush=True)
+threading.Event().wait()
+"#;
+        for _ in 0..10 {
+            let mut child = Command::new("/usr/bin/python3")
+                .args(["-I", "-c", threads])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+            assert!(!was_killed(child.id()));
+            child.kill().unwrap();
+            while held_by(child.id()).is_ok() {
+                assert!(was_killed(child.id()));
+            }
+            assert!(was_killed(child.id()));
+            child.wait().unwrap();
+        }
     }
 }
