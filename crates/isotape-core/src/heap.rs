@@ -105,8 +105,8 @@ struct Heap {
     /// In no order; each has its turn. Grows in [`with_a_place`] only.
     queue: Vec<Place>,
     next_turn: u64,
-    /// How often [`give_up`] was called.
-    given_up: u64,
+    /// How many isolates are gone of which V8 may keep pages: those of runs, and what went through [`give_up`].
+    gone: u64,
 }
 
 impl Heap {
@@ -156,7 +156,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     leaving: Leaving::No,
     queue: Vec::new(),
     next_turn: 0,
-    given_up: 0,
+    gone: 0,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -269,7 +269,7 @@ pub(crate) fn wake() {
 /// emptied V8's store before that, or just now, could not see that it is worth doing again. Runs that wait hear of it here.
 pub(crate) fn give_up<T>(isolate: T) {
     drop(isolate);
-    lock().given_up += 1;
+    lock().gone += 1;
     CHANGED.notify_all();
 }
 
@@ -347,7 +347,9 @@ impl Claim {
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
         let mut let_go = Some(let_go);
-        // What was nobody's when the run had tried all it can to make that less, and `given_up` before it did.
+        // What was nobody's when the run had tried all it can to make that less, and `gone` before it did.
+        // Known gap, for which there is no test: a program gets pages from V8's store and gives them back before it was
+        // counted. Both numbers are the same then, though the store is not empty. The next isolate that goes ends that wait.
         let mut tried = None;
         let mut heap = lock();
         loop {
@@ -369,11 +371,11 @@ impl Claim {
                 continue;
             }
             if may_begin {
-                let given_up = heap.given_up;
-                if tried != Some((nobodys(), given_up)) {
+                let gone = heap.gone;
+                if tried != Some((nobodys(), gone)) {
                     drop(heap);
                     make_room(addresses);
-                    tried = Some((nobodys(), given_up));
+                    tried = Some((nobodys(), gone));
                     // Anything may have changed meanwhile.
                     heap = lock();
                     continue;
@@ -795,6 +797,8 @@ impl Drop for Share {
         heap.programs[self.slot] = None;
         heap.taken -= self.addresses + self.more.get();
         heap.slots &= !(1 << self.slot);
+        // A run may have emptied V8's store just now, before our isolate went, and not have looked yet what that gave.
+        heap.gone += 1;
         drop(heap);
         CHANGED.notify_all();
         kept_pages::pages_were_left();
@@ -1168,12 +1172,18 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
 
 /// The shares fit into the range, so if it is short of room, V8 keeps pages of programs that have ended.
 /// It lets go of them when an isolate hears that memory is short, and no other isolate is at hand.
+///
+/// V8 keeps some pages of that isolate too. It does not go through [`give_up`]: runs that wait would have each other empty
+/// the store for ever.
 pub(crate) fn empty_the_store() {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     // The first to go.
     spare::let_go();
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
+        // Or one could leave its pages after another has emptied the store, and that one would not hear of it.
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         counts::isolate(v8::CreateParams::default())
             .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     });
@@ -1312,7 +1322,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(crate::counts().isolates, 1);
-        assert_eq!(lock().given_up, 1, "runs that wait have to hear of it");
+        assert_eq!(lock().gone, 1, "runs that wait have to hear of it");
     }
 
     /// Every step that is open is charged to one share or to nobody.
@@ -1601,9 +1611,76 @@ mod tests {
         let (spare, run) = spare_and_run_without_room();
         THEN.set(Some(Box::new(|| assert!(spare.wait().is_none()))));
         let before = crate::counts().isolates;
-        assert!(run.take(&Arc::default(), || false, || ()).is_some());
-        // As above.
+        assert!(begins_without_sleep(&run));
+        // It has emptied the store twice.
         assert_eq!(crate::counts().isolates - before, 2);
+    }
+
+    /// Whether it begins before it has to be woken. If it goes to sleep, it is cancelled.
+    fn begins_without_sleep(run: &Claim) -> bool {
+        let (is_over, sleeps) = (AtomicBool::new(false), AtomicBool::new(false));
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    if ENOUGH_BELOW.load(Ordering::Relaxed) != 0 {
+                        sleeps.store(true, Ordering::Relaxed);
+                        wake();
+                    }
+                    thread::yield_now();
+                }
+            });
+            let share = run.take(&Arc::default(), || sleeps.load(Ordering::Relaxed), || ());
+            is_over.store(true, Ordering::Relaxed);
+            share.is_some()
+        })
+    }
+
+    /// As above, with the isolate of a run that ends.
+    #[test]
+    fn a_run_begins_if_another_ends_while_it_makes_room() {
+        if !is_alone("heap::tests::a_run_begins_if_another_ends_while_it_makes_room") {
+            return;
+        }
+        crate::engine::start(crate::engine::abort);
+        empty_the_store();
+        // This stays open always.
+        let least = nobodys();
+        let other = share(Limits::MIN_HEAP_BYTES, Held::default());
+        let inside = other.enter();
+        let room = Room::make(&other);
+        let isolate = counts::isolate(v8::CreateParams::default());
+        drop(room);
+        let run = accepted(200 * MIB);
+        // Enough for it when the other one has ended, but only if V8 keeps nothing of that.
+        let others = ((ROOM - 200 * MIB - least) / PIECE) as u64;
+        STEPS.fetch_add(others, Ordering::Relaxed);
+        THEN.set(Some(Box::new(|| {
+            // In the order of a run.
+            drop(isolate);
+            drop(inside);
+            drop(other);
+        })));
+        assert!(begins_without_sleep(&run));
+    }
+
+    /// Or each would find the store empty, and leave the pages of its own isolate beside those of the others.
+    #[test]
+    fn however_many_empty_the_store_v8_keeps_the_pages_of_one_isolate() {
+        if !is_alone("heap::tests::however_many_empty_the_store_v8_keeps_the_pages_of_one_isolate")
+        {
+            return;
+        }
+        crate::engine::start(crate::engine::abort);
+        empty_the_store();
+        let least = nobodys();
+        for _ in 0..20 {
+            thread::scope(|threads| {
+                for _ in 0..4 {
+                    threads.spawn(empty_the_store);
+                }
+            });
+            assert_eq!(nobodys(), least);
+        }
     }
 
     /// Whoever needs the room cannot ask a run for it that has the isolate and waits.

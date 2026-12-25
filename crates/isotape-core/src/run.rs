@@ -230,8 +230,11 @@ pub fn warm_up() -> Result<(), Error> {
     threads::run(Box::new(|| {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
-        v8::scope!(let scope, &mut isolate);
-        counts::context(scope);
+        {
+            v8::scope!(let scope, &mut isolate);
+            counts::context(scope);
+        }
+        heap::give_up(isolate);
     }))
     .map_err(|error| Error::System("a thread", error))
 }
