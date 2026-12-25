@@ -211,6 +211,12 @@ const IN_PIECES: &str = "const all = [];
 
 /// 2.6 GiB that belong to nobody.
 fn fill_with_pages_of_ended_programs() {
+    end_large_programs();
+    assert!(isotape_core::heap_range().1 > 2000 * MIB);
+}
+
+/// They leave their pages. With [`with_v8s_timer`] V8 may have closed some already, if this took long.
+fn end_large_programs() {
     let programs: Vec<_> = (0..3)
         .map(|_| Actor::start(THIRD, &format!("{IN_PAGES} return all.length")))
         .collect();
@@ -218,7 +224,6 @@ fn fill_with_pages_of_ended_programs() {
         assert_eq!(program.end(), ended("118"));
         program.gone();
     }
-    assert!(isotape_core::heap_range().1 > 2000 * MIB);
 }
 
 /// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
@@ -1024,11 +1029,31 @@ scenes! {
         let busy = "for (;;) { for (let i = 0; i < 5000; i++) new Array(1000).fill(1.5); await host.go(); }";
         let busy = Actor::of(program(64 * MIB, busy).tenant(2));
         let mut call = busy.waits().unwrap();
-        fill_with_pages_of_ended_programs();
+        end_large_programs();
         look_until_they_are_gone(|| {
             busy.go(call);
             call = busy.waits().unwrap();
         });
+    }
+
+    /// Whoever closes them works for that. A program that is asked to collect its garbage pays for its own only.
+    fn a_program_that_is_asked_to_collect_does_not_close_the_pages_of_another() {
+        // V8's own task leaves them alone meanwhile.
+        v8::V8::set_flags_from_string("--memory-pool-timeout=100000");
+        isotape_core::look_after_kept_pages_every(Duration::MAX);
+        fill_with_pages_of_ended_programs();
+        let kept = isotape_core::heap_range().1;
+        let drops = "let all = Array.from({ length: 80 }, () => new ArrayBuffer(1e6)); all = null; await host.go(); return 1";
+        let asked = Actor::of(program(16 * MIB, drops).tenant(2));
+        let call = asked.waits().unwrap();
+        while isotape_core::counts().collected_when_asked == 0 {
+            assert!(asked.has_called().is_none());
+            std::thread::yield_now();
+        }
+        asked.go(call);
+        assert_eq!(asked.end(), ended("1"));
+        let left = isotape_core::heap_range().1;
+        assert!(left + 16 * MIB > kept, "{} MiB of {}", left / MIB, kept / MIB);
     }
 
     /// Each of those that wait is charged for more than it has opened, so the sum of what is nobody's is too small.
