@@ -146,7 +146,9 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
-        // Before V8 has threads, and so that `die` hears why V8 cannot start.
+        // Both before V8 starts, so that `die` hears why it cannot.
+        v8::V8::set_fatal_error_handler(broken);
+        // And before V8 has threads.
         // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
@@ -157,7 +159,6 @@ pub fn start(die: fn(&str) -> !) {
                  version of the crate `v8` that it asks for",
             );
         }
-        v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(
                 "the system refused what catches a full stack: {error}"
@@ -357,20 +358,21 @@ mod tests {
         assert_eq!(baseline, isotape);
     }
 
-    /// V8 only prints it then, and ends the process without a word to any handler.
+    /// V8 says it in two ways: it calls a handler when one of its checks fails, and only prints when it is out of memory.
     #[cfg(all(target_os = "linux", feature = "ptrcomp"))]
     #[test]
     fn why_v8_cannot_start_is_heard() {
-        const CHILD: &str = "ISOTAPE_TEST_NO_ROOM";
+        const ROOM: &str = "ISOTAPE_TEST_ROOM";
         const HEARD: i32 = 7;
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(room) = std::env::var_os(ROOM) {
+            let room: u64 = room.to_str().unwrap().parse().unwrap();
             let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
             let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
-            // SAFETY: plain questions and a local of ours. V8 wants 4 GiB of addresses and more, and this leaves it 1.
+            // SAFETY: plain questions, and a local of ours.
             unsafe {
                 let mut limit = std::mem::zeroed();
                 assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
-                limit.rlim_cur = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + (1 << 30);
+                limit.rlim_cur = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + room;
                 assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
             }
             start(|why| {
@@ -380,16 +382,27 @@ mod tests {
             });
             return;
         }
-        let ended = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
-            .arg("engine::tests::why_v8_cannot_start_is_heard")
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
-        let said = String::from_utf8(ended.stderr).unwrap();
-        assert!(said.starts_with("heard: V8 says: "), "{said}");
-        assert!(said.contains("Fatal process out of memory"), "{said}");
+        for (room, begin, reason) in [
+            // Less than the stack of a thread.
+            (
+                1_u64 << 20,
+                "heard: V8 failed a check of its own: ",
+                "Start()",
+            ),
+            // Enough for all threads. The heaps want 4 GiB of addresses and more.
+            (3 << 30, "heard: V8 says: ", "Fatal process out of memory"),
+        ] {
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("engine::tests::why_v8_cannot_start_is_heard")
+                .env(ROOM, room.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+            let said = String::from_utf8(ended.stderr).unwrap();
+            assert!(said.starts_with(begin), "{said}");
+            assert!(said.contains(reason), "{said}");
+        }
     }
 
     #[test]
