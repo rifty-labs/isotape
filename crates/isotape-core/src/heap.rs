@@ -105,8 +105,6 @@ struct Heap {
     /// In no order; each has its turn. Grows in [`with_a_place`] only.
     queue: Vec<Place>,
     next_turn: u64,
-    /// How many isolates are gone of which V8 may keep pages: those of runs, and what went through [`give_up`].
-    gone: u64,
 }
 
 impl Heap {
@@ -156,7 +154,6 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     leaving: Leaving::No,
     queue: Vec::new(),
     next_turn: 0,
-    gone: 0,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -269,8 +266,8 @@ pub(crate) fn wake() {
 /// emptied V8's store before that, or just now, could not see that it is worth doing again. Runs that wait hear of it here.
 pub(crate) fn give_up<T>(isolate: T) {
     drop(isolate);
-    lock().gone += 1;
-    CHANGED.notify_all();
+    GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+    wake();
 }
 
 /// What an isolate holds that has started from a snapshot, before its program begins.
@@ -347,9 +344,10 @@ impl Claim {
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
         let mut let_go = Some(let_go);
-        // What was nobody's when the run had tried all it can to make that less, and `gone` before it did.
+        // What was nobody's when the run had tried all it can to make that less, and `GIVEN_UP` before it did. `None` also if
+        // it may have tried too early.
         // Known gap, for which there is no test: a program gets pages from V8's store and gives them back before it was
-        // counted. Both numbers are the same then, though the store is not empty. The next isolate that goes ends that wait.
+        // counted. Both numbers are the same then, though the store is not empty. It waits until one of them changes.
         let mut tried = None;
         let mut heap = lock();
         loop {
@@ -371,11 +369,15 @@ impl Claim {
                 continue;
             }
             if may_begin {
-                let gone = heap.gone;
-                if tried != Some((nobodys(), gone)) {
+                let given_up = GIVEN_UP.load(Ordering::Relaxed);
+                if tried != Some((nobodys(), given_up)) {
                     drop(heap);
+                    let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
-                    tried = Some((nobodys(), gone));
+                    let left = nobodys();
+                    // Read last: `charge` adds to it before `nobodys` can show what it gave back.
+                    let is_all = GIVEN_BACK.load(Ordering::Relaxed) == given_back;
+                    tried = is_all.then_some((left, given_up));
                     // Anything may have changed meanwhile.
                     heap = lock();
                     continue;
@@ -504,6 +506,8 @@ impl Share {
         if charged >= before {
             CHARGED.fetch_add(charged - before, Ordering::Release);
         } else {
+            // First, so that whoever finds less charged finds this too.
+            GIVEN_BACK.fetch_add(1, Ordering::Release);
             CHARGED.fetch_sub(before - charged, Ordering::Release);
         }
     }
@@ -797,8 +801,6 @@ impl Drop for Share {
         heap.programs[self.slot] = None;
         heap.taken -= self.addresses + self.more.get();
         heap.slots &= !(1 << self.slot);
-        // A run may have emptied V8's store just now, before our isolate went, and not have looked yet what that gave.
-        heap.gone += 1;
         drop(heap);
         CHANGED.notify_all();
         kept_pages::pages_were_left();
@@ -870,6 +872,14 @@ static STEPS: AtomicU64 = AtomicU64::new(0);
 
 /// What the shares are charged of the steps that are open, in bytes. All together, and never more than the shares have.
 static CHARGED: AtomicUsize = AtomicUsize::new(0);
+
+/// How often a program was charged for less than before: it is over or has collected garbage, and V8 has got pages of it.
+/// If that comes while a run empties V8's store, it may be too late for that, and has to be done once more. Later the run sees
+/// it by [`nobodys`].
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// How often [`give_up`] was called. [`nobodys`] never shows that.
+static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 
 /// What is open, or promised to an isolate that is being made, and charged to no share. Mostly pages that V8 keeps when a program ends or has collected its
 /// garbage, for whoever needs one next. For how long: [`kept_pages`]. If a share is charged for more than is still open, this is
@@ -1322,7 +1332,11 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(crate::counts().isolates, 1);
-        assert_eq!(lock().gone, 1, "runs that wait have to hear of it");
+        assert_eq!(
+            GIVEN_UP.load(Ordering::Relaxed),
+            1,
+            "runs that wait have to hear of it"
+        );
     }
 
     /// Every step that is open is charged to one share or to nobody.
@@ -1618,8 +1632,16 @@ mod tests {
 
     /// Whether it begins before it has to be woken. If it goes to sleep, it is cancelled.
     fn begins_without_sleep(run: &Claim) -> bool {
+        /// Also if the test fails on the way. Else the other thread would go on for ever.
+        struct Over<'a>(&'a AtomicBool);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let (is_over, sleeps) = (AtomicBool::new(false), AtomicBool::new(false));
         thread::scope(|threads| {
+            let _over = Over(&is_over);
             threads.spawn(|| {
                 while !is_over.load(Ordering::Relaxed) {
                     if ENOUGH_BELOW.load(Ordering::Relaxed) != 0 {
@@ -1629,18 +1651,17 @@ mod tests {
                     thread::yield_now();
                 }
             });
-            let share = run.take(&Arc::default(), || sleeps.load(Ordering::Relaxed), || ());
-            is_over.store(true, Ordering::Relaxed);
-            share.is_some()
+            let is_cancelled = || sleeps.load(Ordering::Relaxed);
+            run.take(&Arc::default(), is_cancelled, || ()).is_some()
         })
     }
 
-    /// As above, with the isolate of a run that ends.
-    #[test]
-    fn a_run_begins_if_another_ends_while_it_makes_room() {
-        if !is_alone("heap::tests::a_run_begins_if_another_ends_while_it_makes_room") {
-            return;
-        }
+    /// `then` is what happens to a run and its isolate when another run has emptied V8's store. The other one has room
+    /// after that, but only if V8 keeps nothing. `ends`: 1 if the share goes, else 0.
+    fn a_run_begins_if(
+        then: impl FnOnce(v8::OwnedIsolate, Inside, Rc<Share>) + 'static,
+        ends: usize,
+    ) {
         crate::engine::start(crate::engine::abort);
         empty_the_store();
         // This stays open always.
@@ -1651,16 +1672,51 @@ mod tests {
         let isolate = counts::isolate(v8::CreateParams::default());
         drop(room);
         let run = accepted(200 * MIB);
-        // Enough for it when the other one has ended, but only if V8 keeps nothing of that.
-        let others = ((ROOM - 200 * MIB - least) / PIECE) as u64;
-        STEPS.fetch_add(others, Ordering::Relaxed);
-        THEN.set(Some(Box::new(|| {
-            // In the order of a run.
-            drop(isolate);
-            drop(inside);
-            drop(other);
+        let taken = lock().taken - ends * other.addresses;
+        let others = ((ROOM - 200 * MIB - taken - least) / PIECE) as u64;
+        // Too much is open at first, or the run would not empty the store at all. More than the other one is charged for its
+        // isolate and has not opened.
+        let too_much = (2 * NEW_ISOLATE / PIECE) as u64;
+        STEPS.fetch_add(others + too_much, Ordering::Relaxed);
+        THEN.set(Some(Box::new(move || {
+            STEPS.fetch_sub(too_much, Ordering::Relaxed);
+            then(isolate, inside, other);
         })));
         assert!(begins_without_sleep(&run));
+        assert!(THEN.take().is_none(), "it has not emptied the store");
+    }
+
+    #[test]
+    fn a_run_begins_if_another_ends_while_it_makes_room() {
+        if !is_alone("heap::tests::a_run_begins_if_another_ends_while_it_makes_room") {
+            return;
+        }
+        a_run_begins_if(
+            |isolate, inside, share| {
+                // In the order of a run.
+                drop(isolate);
+                drop(inside);
+                drop(share);
+            },
+            1,
+        );
+    }
+
+    /// As after a collection of garbage: V8 has pages of the program, and the share stays.
+    #[test]
+    fn a_run_begins_if_another_gives_pages_back_while_it_makes_room() {
+        if !is_alone("heap::tests::a_run_begins_if_another_gives_pages_back_while_it_makes_room") {
+            return;
+        }
+        a_run_begins_if(
+            |isolate, inside, share| {
+                drop(isolate);
+                share.charge(0);
+                // They stay until the test is over.
+                std::mem::forget((inside, share));
+            },
+            0,
+        );
     }
 
     /// Or each would find the store empty, and leave the pages of its own isolate beside those of the others.
