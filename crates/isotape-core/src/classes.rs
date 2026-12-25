@@ -62,6 +62,10 @@ const LONGEST_NAMES: usize = 1024;
 pub(crate) struct Classes<'s> {
     /// How many objects are still to be read without a look at their class.
     no_look: u32,
+    /// How many elements of arrays V8 is still asked about one by one, before the words are tried for them: see [`check`].
+    ask_first: u32,
+    /// Whether the words have been tried, so that the class of an array may be read.
+    are_tried: bool,
     places: Vec<Option<Seen<'s>>>,
     /// An object without elements. There is one as soon as the words may be read: see [`check`].
     empty: Option<v8::Local<'s, v8::Object>>,
@@ -75,6 +79,8 @@ impl Default for Classes<'_> {
     fn default() -> Self {
         Self {
             no_look: NO_LOOK_FIRST,
+            ask_first: NO_LOOK_FIRST,
+            are_tried: CHECK.is_completed(),
             places: Vec::new(),
             empty: None,
             known: 0,
@@ -168,14 +174,12 @@ impl<'s> Classes<'s> {
             return Look::Usual;
         }
         // Before anything is read: this may collect garbage.
-        let empty = match self.empty {
-            Some(empty) => empty,
-            None if check(scope) => *self.empty.insert(v8::Object::new(scope)),
-            None => {
-                // Not once more for each object of this value.
-                self.no_look = u32::MAX;
-                return Look::Usual;
-            }
+        let empty = if let Some(empty) = self.empty {
+            empty
+        } else if self.try_words(scope) {
+            *self.empty.insert(v8::Object::new(scope))
+        } else {
+            return Look::Usual;
         };
         if self.places.is_empty() {
             return Look::Usual;
@@ -248,6 +252,29 @@ impl<'s> Classes<'s> {
     pub(crate) fn may_have(names: u32) -> bool {
         names <= MOST_NAMES
     }
+
+    /// Whether an element of `array` can be a getter. V8 has a getter only in arrays whose elements it keeps as a table, as
+    /// it does those with an index far behind the others.
+    pub(crate) fn may_have_getters(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        array: v8::Local<'s, v8::Object>,
+    ) -> bool {
+        if !self.are_tried {
+            self.ask_first = self.ask_first.saturating_sub(1);
+            self.are_tried = self.ask_first == 0 && self.try_words(scope);
+        }
+        !self.are_tried || words::elements_are_a_table(array)
+    }
+
+    /// Whether the words may be read. If not, nobody asks once more for each object and element of this value.
+    fn try_words(&mut self, scope: &mut v8::PinScope<'_, '_>) -> bool {
+        let may_be_read = check(scope);
+        if !may_be_read {
+            (self.no_look, self.ask_first) = (u32::MAX, u32::MAX);
+        }
+        may_be_read
+    }
 }
 
 /// What we read of V8's memory. Each address is used at once: every function begins with the handle, and nothing in here
@@ -273,6 +300,11 @@ mod words {
     const PLAIN: u16 = 0x421;
     /// `JSObject::elements_`: the properties whose names are numbers.
     const ELEMENTS: usize = 8;
+    /// `Map::bit_field2_`: 8 bits, of which `Bits2::ElementsKindBits` begin at the third.
+    const ELEMENTS_KIND: usize = 11;
+    const ELEMENTS_KIND_SHIFT: u8 = 2;
+    /// `HOLEY_FROZEN_ELEMENTS`: up to this kind the elements of an array are a list of values. Behind it is the table.
+    const LAST_LIST: u8 = 11;
     /// `Map::bit_field3_`
     const BITS: usize = 12;
     /// `Map::Bits3::IsDictionaryMapBit`: V8 keeps objects with many names, or from which some were deleted, as tables.
@@ -308,13 +340,10 @@ mod words {
 
     /// Whether every object of its class has its names, and is plain.
     pub(super) fn class_has_names(object: v8::Local<'_, v8::Object>) -> bool {
-        // SAFETY: the address comes from the handle just now, and nothing here can move the object or its class. All of a
-        // program's heap lies in the same 4 GiB, and a compressed pointer, which has its lowest bit set, is the lower half
-        // of the whole one. A class is longer than what we read of it. V8's other threads may mark it meanwhile; they
-        // write to none of these fields.
+        let class = whole_class(object);
+        // SAFETY: nothing here can move the class. It is longer than what we read of it. V8's other threads may mark it
+        // meanwhile; they write to none of these fields.
         let (kind, bits) = unsafe {
-            let class = class(object) as usize;
-            let class = address(object).map_addr(|address| address & !0xffff_ffff | (class - 1));
             let kind = class.wrapping_add(TYPE).cast::<u16>().read();
             (kind, class.wrapping_add(BITS).cast::<u32>().read())
         };
@@ -325,6 +354,20 @@ mod words {
         // SAFETY: whatever lies on V8's heap begins with its class. The address comes from the handle just now, and nothing
         // here can move the object.
         unsafe { address(object).wrapping_add(CLASS).cast::<u32>().read() }
+    }
+
+    pub(super) fn elements_are_a_table(array: v8::Local<'_, v8::Object>) -> bool {
+        // SAFETY: as in `class_has_names`. V8 writes this field only while it makes a class.
+        let bits = unsafe { whole_class(array).wrapping_add(ELEMENTS_KIND).read() };
+        bits >> ELEMENTS_KIND_SHIFT > LAST_LIST
+    }
+
+    /// The address of its class. Good until V8 is asked for anything.
+    fn whole_class(object: v8::Local<'_, v8::Object>) -> *const u8 {
+        let class = class(object) as usize;
+        // All of a program's heap lies in the same 4 GiB, and a compressed pointer, which has its lowest bit set, is the
+        // lower half of the whole one.
+        address(object).map_addr(|address| address & !0xffff_ffff | (class - 1))
     }
 
     /// Good until V8 is asked for anything.
@@ -360,6 +403,9 @@ mod words {
     pub(super) fn class_has_names(_: Object<'_>) -> bool {
         false
     }
+    pub(super) fn elements_are_a_table(_: Object<'_>) -> bool {
+        true
+    }
 }
 
 static CHECK: Once = Once::new();
@@ -385,7 +431,7 @@ fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
 
 /// `None` if V8 did not make the objects as we asked.
 fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str>> {
-    use words::{class_has_names, have_one_class, have_the_same_elements};
+    use words::{class_has_names, elements_are_a_table, have_one_class, have_the_same_elements};
 
     #[cfg(all(test, feature = "ptrcomp"))]
     if tests::V8_MAKES_NONE.take() {
@@ -423,6 +469,10 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
         &[value],
     );
     let array = v8::Array::new(scope, 0).into();
+    let list = v8::Array::new_with_elements(scope, &[value, value]);
+    let array_with_getter = v8::Array::new_with_elements(scope, &[value, value]);
+    let is_made = array_with_getter.define_property(scope, key("1")?, &runs);
+    is_made.filter(|is_made| *is_made)?;
     // A program may have run in here before. V8 notes at the class of `{}` which others came from it, up to a bound, and
     // behind that each object gets a class of its own. So nothing here counts on one class for two objects with names.
     let expected = [
@@ -438,6 +488,14 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
         ),
         ("a table", !class_has_names(table)),
         ("the type", !class_has_names(array)),
+        (
+            "the elements of an array",
+            !elements_are_a_table(list.into()),
+        ),
+        (
+            "an array with a getter",
+            elements_are_a_table(array_with_getter.into()),
+        ),
     ];
     Some(
         expected
@@ -690,26 +748,37 @@ mod tests {
         if !is_alone("classes::tests::the_words_are_tried_only_when_they_are_read") {
             return;
         }
+        let [few, many] = [NO_LOOK_FIRST - 2, 100].map(|count| {
+            format!("Object.fromEntries(Array.from({{ length: {count} }}, (_, i) => ['n' + i, {{ a: 1 }}]))")
+        });
+        assert_eq!(are_tried_after([few, many]), [false, true]);
+    }
+
+    #[test]
+    fn the_words_are_tried_too_when_the_class_of_an_array_is_read() {
+        if !is_alone("classes::tests::the_words_are_tried_too_when_the_class_of_an_array_is_read") {
+            return;
+        }
+        let [few, many] = [NO_LOOK_FIRST - 1, NO_LOOK_FIRST]
+            .map(|count| format!("Array.from({{ length: {count} }}, () => 1)"));
+        assert_eq!(are_tried_after([few, many]), [false, true]);
+    }
+
+    /// Reads these values, and says after each whether the words have been tried in this process.
+    fn are_tried_after(programs: [String; 2]) -> [bool; 2] {
         in_a_run(
             || {},
-            |scope, control| {
-                let [few, many] = [NO_LOOK_FIRST - 2, 100].map(|count| {
-                    run(
-                        scope,
-                        &format!("Array.from({{ length: {count} }}, () => ({{ a: 1 }}))"),
-                    )
-                });
-                let mut are_tried = |value| {
+            move |scope, control| {
+                programs.map(|program| {
+                    let value = run(scope, &program);
                     codec::walk(scope, control, |values| {
                         let value = values.own(value);
-                        let _ = write_value(&mut Vec::new(), values, &value, u32::MAX);
+                        write_value(&mut Vec::new(), values, &value, u32::MAX).unwrap();
                     });
                     super::CHECK.is_completed()
-                };
-                assert!(!are_tried(few));
-                assert!(are_tried(many));
+                })
             },
-        );
+        )
     }
 
     #[test]
@@ -740,7 +809,15 @@ mod tests {
         in_a_run(
             || {},
             |scope, control| {
-                let many = run(scope, "Array.from({ length: 100 }, () => ({ a: 1 }))");
+                // In the first list an object asks first, in the second an element: by then there was only one object, the list.
+                let [many, numbers] = ["({ a: 1 })", "1"]
+                    .map(|it| run(scope, &format!("Array.from({{ length: 100 }}, () => {it})")));
+                V8_MAKES_NONE.set(true);
+                codec::walk(scope, control, |values| {
+                    let numbers = values.own(numbers);
+                    write_value(&mut Vec::new(), values, &numbers, u32::MAX).unwrap();
+                });
+                assert!(!V8_MAKES_NONE.get() && !super::CHECK.is_completed());
                 let mut read = || {
                     let mut message = Vec::new();
                     let known = codec::walk(scope, control, |values| {
@@ -791,6 +868,11 @@ mod tests {
                         let mut message = Vec::new();
                         let end = codec::walk(scope, control, |values| {
                             values.classes.no_look = no_look;
+                            if no_look == u32::MAX {
+                                // Without any word of V8's memory, so V8 is asked about each element too.
+                                values.classes.ask_first = u32::MAX;
+                                values.classes.are_tried = false;
+                            }
                             let value = values.own(value);
                             let end = write_value(&mut message, values, &value, most);
                             known += values.classes.known;

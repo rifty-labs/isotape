@@ -139,6 +139,7 @@ export class Session {
   get state() {
     return {
       partial: this.#reader.partial,
+      takesMore: this.#takesMore,
       staying: [...this.#staying],
       runs: [...this.#work].map(([id, { calls, callsSize }]) => ({ id, calls: calls.size, callsSize })),
     };

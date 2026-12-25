@@ -308,7 +308,7 @@ function leave(): void {
 }
 
 function wearOut(): void {
-  // It may name anybody.
+  // If it names anybody but its own tenant, it breaks the protocol.
   const tenant = random.pick([number, random.below(2 ** 32)]);
   if (!leaving && !wornOut) send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
   wornOut = true;
