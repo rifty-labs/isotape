@@ -99,7 +99,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
-    /// It also comes for a run that has not begun, if V8 finds no room for its isolate. That run ends as "not begun".
+    /// It also comes for a run that has not begun, if V8 finds no room for its isolate. That run ends as "not begun", or
+    /// as "input too large" if its [`Snapshot`] was being loaded.
     /// With [`Lost::UnknownOwner`] no program is lost. Then it comes instead of [`worn_out`](Self::worn_out), which would have
     /// nobody to name, and the process has to end all the same.
     ///
@@ -391,8 +392,11 @@ impl Running {
     fn leave(&self, why: Lost) {
         let say = || self.outlet.leaving(why);
         match why {
-            Lost::UnknownOwner => heap::leave(say),
-            _ => heap::leave_with_a_lost_thread(say),
+            // Its thread may come back, or there is none.
+            Lost::DidNotStop | Lost::UnknownOwner => heap::leave(say),
+            Lost::OutOfMemory | Lost::ArrayTooLong | Lost::StackFull => {
+                heap::leave_with_a_lost_thread(say)
+            }
         }
     }
 
@@ -1304,6 +1308,24 @@ pub(crate) mod tests {
         });
         let outcome = run.no_result(&finish);
         assert!(began && matches!(outcome, Outcome::Limit(isotape_protocol::Limit::Memory)));
+    }
+
+    /// The others wait for a thread that may come back, as for any other.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_that_did_not_stop_is_no_lost_thread() {
+        if !is_alone("run::tests::a_program_that_did_not_stop_is_no_lost_thread") {
+            return;
+        }
+        let (running, _hears) = running(0);
+        for (why, is_lost) in [
+            (Lost::DidNotStop, false),
+            (Lost::UnknownOwner, false),
+            (Lost::StackFull, true),
+        ] {
+            running.leave(why);
+            assert_eq!(heap::tests::has_lost_a_thread(), is_lost, "{why:?}");
+        }
     }
 
     /// A setup has no input, and the service takes no such answer for one.

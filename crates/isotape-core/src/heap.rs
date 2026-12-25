@@ -1755,6 +1755,8 @@ impl Emptying {
     fn begin() -> Self {
         let mut heap = lock();
         while heap.is_emptying && !heap.has_lost_a_thread {
+            #[cfg(all(test, feature = "ptrcomp"))]
+            tests::WAIT_TO_EMPTY.fetch_add(1, Ordering::Relaxed);
             heap = EMPTIED.wait(heap).unwrap_or_else(PoisonError::into_inner);
         }
         heap.is_emptying = true;
@@ -2633,14 +2635,44 @@ pub(crate) mod tests {
         crate::engine::start(crate::engine::abort);
         empty_the_store();
         let least = nobodys();
-        for _ in 0..20 {
-            thread::scope(|threads| {
-                for _ in 0..4 {
-                    threads.spawn(empty_the_store);
-                }
-            });
-            assert_eq!(nobodys(), least);
+        for is_worn_out in [false, true] {
+            if is_worn_out {
+                // Its programs may go on for long.
+                leave(|| ());
+            }
+            for _ in 0..20 {
+                thread::scope(|threads| {
+                    for _ in 0..4 {
+                        threads.spawn(empty_the_store);
+                    }
+                });
+                assert_eq!(nobodys(), least, "worn out: {is_worn_out}");
+            }
         }
+    }
+
+    /// How often somebody went to sleep in [`Emptying::begin`].
+    pub(super) static WAIT_TO_EMPTY: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn who_waits_to_empty_the_store_goes_on_when_a_thread_is_lost() {
+        if !is_alone("heap::tests::who_waits_to_empty_the_store_goes_on_when_a_thread_is_lost") {
+            return;
+        }
+        // A lost thread keeps it.
+        std::mem::forget(Emptying::begin());
+        let waits = thread::spawn(|| drop(Emptying::begin()));
+        while WAIT_TO_EMPTY.load(Ordering::Relaxed) == 0 {
+            assert!(!waits.is_finished(), "it has not waited");
+            thread::yield_now();
+        }
+        leave_with_a_lost_thread(|| ());
+        waits.join().unwrap();
+    }
+
+    /// Whether nobody waits any more for what a lost thread may have.
+    pub(crate) fn has_lost_a_thread() -> bool {
+        lock().has_lost_a_thread
     }
 
     /// Whoever needs the room cannot ask a run for it that has the isolate and waits.

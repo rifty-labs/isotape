@@ -463,7 +463,7 @@ unsafe extern "C" fn collect_all(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_voi
 thread_local! {
     /// The run on this thread. V8's handlers for the worst get no pointer to it, so it is here.
     static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
-    /// This thread has an isolate that no run waits for, or makes it.
+    /// This thread is in [`for_no_run`].
     static IS_FOR_NO_RUN: Cell<bool> = const { Cell::new(false) };
 }
 
