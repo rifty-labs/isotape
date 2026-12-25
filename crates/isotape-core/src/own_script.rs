@@ -38,7 +38,8 @@ impl OwnScript {
     }
 
     /// Makes the form, if there is none. Only for an isolate in which no program has run, and no setup: a state brings what
-    /// its setup has left. Only what has been called is in the form, so `call` calls what each isolate will need.
+    /// its setup has left. Only what has been called, or stands in brackets, is in the form. So `call` calls the rest of
+    /// what each isolate will need.
     pub(crate) fn make_form<'s, 'i>(
         &self,
         scope: &mut v8::PinScope<'s, 'i>,
