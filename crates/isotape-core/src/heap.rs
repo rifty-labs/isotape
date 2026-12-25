@@ -1538,15 +1538,25 @@ mod tests {
         (spare, run)
     }
 
+    /// How often the run of [`a_run_begins_when`] has looked whether it can begin.
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+
     /// `goes` is how the spare isolate goes, when the run has emptied V8's store and waits. V8 keeps some pages of it.
     fn a_run_begins_when(goes: impl FnOnce(spare::Spare)) {
         let (spare, waits) = spare_and_run_without_room();
         thread::scope(|threads| {
-            let run = threads.spawn(|| waits.take(&Arc::default(), || false, || ()).is_some());
+            let looks = || {
+                LOOKS.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            let run = threads.spawn(move || waits.take(&Arc::default(), looks, || ()).is_some());
             // It has tried all it can.
             while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
                 thread::yield_now();
             }
+            // Now it sleeps: it had the lock until then.
+            drop(lock());
+            LOOKS.store(0, Ordering::Relaxed);
             let before = crate::counts().isolates;
             goes(spare);
             assert!(run.join().unwrap());
@@ -1570,7 +1580,16 @@ mod tests {
         if !is_alone("heap::tests::a_run_begins_when_a_spare_isolate_goes_with_a_cancelled_run") {
             return;
         }
-        a_run_begins_when(crate::run::tests::cancelled_with);
+        a_run_begins_when(|spare| {
+            crate::run::tests::cancelled_with(spare, || {
+                // The end of a run that did not begin wakes the others too, and the isolate is still there then. If they
+                // came late, they would find it gone by chance.
+                while LOOKS.load(Ordering::Relaxed) == 0 {
+                    thread::yield_now();
+                }
+                drop(lock());
+            });
+        });
     }
 
     /// It is gone after the run has emptied V8's store, and before it has looked what that gave.

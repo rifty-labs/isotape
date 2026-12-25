@@ -240,19 +240,14 @@ impl Spare {
                 }
                 Place::Unwanted => {
                     drop(state);
-                    self.give_up();
+                    counts::spare_dropped();
+                    heap::give_up(self);
                     set_empty(&mut lock());
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
             }
         }
-    }
-
-    /// It goes without a run.
-    pub(crate) fn give_up(self) {
-        counts::spare_dropped();
-        heap::give_up(self);
     }
 
     /// `None` if there is too little room.

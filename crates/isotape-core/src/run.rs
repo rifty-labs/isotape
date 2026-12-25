@@ -456,15 +456,19 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
-            spare.give_up();
+            counts::spare_dropped();
+            heap::give_up(spare);
         }
     });
     let Some(share) = share else {
-        // First the outlet, for which others may wait.
+        if spare.is_some() {
+            counts::spare_dropped();
+        }
+        // The isolate goes after the outlet, for which others may wait.
         drop(program);
         drop(running);
         if let Some(spare) = spare {
-            spare.give_up();
+            heap::give_up(spare);
         }
         return None;
     };
@@ -972,14 +976,33 @@ pub(crate) mod tests {
         (running, hears)
     }
 
-    /// A run that got this isolate and was cancelled before it could begin.
+    /// A run that got this isolate and was cancelled before it could begin. `ended`: when that is said.
     #[cfg(feature = "ptrcomp")]
-    pub(crate) fn cancelled_with(spare: Spare) {
-        let (running, hears) = running();
+    pub(crate) fn cancelled_with(spare: Spare, ended: fn()) {
+        struct Says(fn());
+        impl Outlet for Says {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("nothing runs");
+            }
+            fn leaving(&self, _: Lost) {
+                unreachable!("nothing runs");
+            }
+            fn worn_out(&self, _: u32) {
+                unreachable!("nothing runs");
+            }
+            fn ended(&self, _: Vec<u8>) {
+                (self.0)();
+            }
+            fn broken(&self, _: Violation) -> ! {
+                unreachable!("nothing runs");
+            }
+        }
+        let (mut running, _hears) = running();
+        Arc::get_mut(&mut running).unwrap().outlet = Box::new(Says(ended));
         running.control.stop(Stop::Cancelled);
         let program = Program::new("");
         assert!(on_thread(Job { program, running }, Some(spare)).is_none());
-        assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended"]);
+        assert_eq!(counts::counts().spares_dropped, 1);
     }
 
     /// V8 can run out of memory deep inside functions that call themselves. What is left of the
