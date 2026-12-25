@@ -46,6 +46,12 @@ too, the way that is left is to ask [rusty_v8](https://github.com/denoland/rusty
 `.github/workflows/v8.yml` builds it on GitHub's machines, from `packages/packaging/v8`. **Until isotape takes it, which is a
 change of its own, all builds still take the V8 of the crate.**
 
+That change has to say in every build where our V8 lies, with a variable of the `v8` crate such as `RUSTY_V8_ARCHIVE`. Five places
+hand on only the variables they name, and have to learn it: `packages/packaging/linux/build.sh`, the jobs `old-c-library` and
+`new-c-library` in `ci.yml`, `build` in `bench/src/main.rs`, and `buildIsotape` in `bench/compare/setup.ts`. The first three run in
+a container, which has to see the files too. A build that does not get the variable takes the V8 of the crate from GitHub, and only the
+new hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
+
 **What it is made from.** The sources of V8 at one of V8's own tags, and four small patches of Deno, which every release of
 rusty_v8 has as well: they concern the build, a check on Macs and a processor we do not use. None is ours, and none will be. The rest,
 from the libraries to the settings, is that of rusty_v8 at the tag of our crate. `source.env` names each commit.
