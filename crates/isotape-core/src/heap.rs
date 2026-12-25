@@ -31,7 +31,7 @@
 //!
 //! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
 //! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
-//! limit `memory`.
+//! limit `memory`. An isolate that no run waits for never has a part in that: see [`has_a_place`].
 //!
 //! The functions V8 calls here run under its locks. They allocate nothing, do not call V8, and hold our
 //! lock for a few steps only.
@@ -319,14 +319,16 @@ impl Claim {
 
     /// Waits until runs that have ended gave back enough, and programs what they have beyond their shares.
     /// `None` if the process is about to end, or if `is_cancelled` says so; see [`wake`]. `let_go` gives back what the
-    /// thread of the run has and can do without. It comes before all else that makes room.
+    /// thread of the run has and can do without. It comes before all else that makes room, and before the run waits: others
+    /// may need that room, and cannot ask for it.
     pub(crate) fn take(
         &self,
         account: &Arc<Account>,
         is_cancelled: impl Fn() -> bool,
-        mut let_go: impl FnMut(),
+        let_go: impl FnOnce(),
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
+        let mut let_go = Some(let_go);
         // What was nobody's when the run had tried all it can to make that less.
         let mut left = None;
         let mut heap = lock();
@@ -338,13 +340,19 @@ impl Claim {
                 CHANGED.notify_all();
                 return None;
             }
-            if heap.may_begin(self.place) {
-                if !heap.is_short(addresses) {
-                    break;
-                }
+            let may_begin = heap.may_begin(self.place);
+            if may_begin && !heap.is_short(addresses) {
+                break;
+            }
+            if let Some(let_go) = let_go.take() {
+                drop(heap);
+                let_go();
+                heap = lock();
+                continue;
+            }
+            if may_begin {
                 if left != Some(nobodys()) {
                     drop(heap);
-                    let_go();
                     make_room(addresses);
                     left = Some(nobodys());
                     // Anything may have changed meanwhile.
@@ -739,7 +747,8 @@ impl Share {
         // The pages that V8 has just collected are nobody's now, and V8 would give them to any program.
         if is_short {
             // What it leaves goes with the rest.
-            spare::let_go_and_wait();
+            spare::let_go();
+            spare::wait_until_it_is_gone();
             empty_the_store();
             is_held = self.hold(next);
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.
@@ -903,6 +912,56 @@ fn open_or_promised(steps: u64) -> usize {
     ((steps >> 32) + (steps & 0xffff_ffff)) as usize * PIECE
 }
 
+/// One bit for each step that is open, by whom and for whatever.
+static OPEN: [AtomicU64; RANGE_BYTES / BLOCK] = [const { AtomicU64::new(0) }; RANGE_BYTES / BLOCK];
+
+/// As many steps as a `u64` has bits.
+const BLOCK: usize = 64 * PIECE;
+
+/// More than the largest object that V8 can make: a text of 2^29 characters with 2 bytes each, or as many addresses in
+/// an array.
+const LARGEST_OBJECT: usize = (1 << 30) + BLOCK;
+
+/// Whether the range has a place for the largest object there can be, and for `more` beside it.
+///
+/// Only then is there an isolate that no run waits for. So it is never in the only place for what a run needs, and nobody has
+/// to find out that it is: V8 does not always ask us before it gives up. Small objects of a program do not matter here. V8
+/// takes the smallest place that is large enough, so they fill up the holes.
+pub(crate) fn has_a_place(more: usize) -> bool {
+    let needed = (LARGEST_OBJECT + more).div_ceil(BLOCK);
+    let mut free = 0;
+    OPEN.iter().any(|block| {
+        free = if block.load(Ordering::SeqCst) == 0 {
+            free + 1
+        } else {
+            0
+        };
+        free == needed
+    })
+}
+
+/// The bits of these steps, block by block. None if an object only grew inside of its last step.
+fn bits(Range { start, end }: Range<usize>) -> impl Iterator<Item = (&'static AtomicU64, u64)> {
+    let blocks = start / 64..end.div_ceil(64);
+    blocks.filter(move |_| start < end).map(move |block| {
+        let from = start.max(block * 64) - block * 64;
+        let to = end.min((block + 1) * 64) - block * 64;
+        (&OPEN[block], u64::MAX >> (64 - (to - from)) << from)
+    })
+}
+
+/// These steps are open now. If that takes a place away, the isolate that no run waits for has to go.
+fn mark_open(steps: Range<usize>) {
+    let mut is_new = false;
+    for (block, bits) in bits(steps) {
+        // Of two threads that do this at the same time, the later one sees both.
+        is_new |= block.fetch_or(bits, Ordering::SeqCst) == 0;
+    }
+    if is_new && !has_a_place(0) {
+        spare::let_go();
+    }
+}
+
 /// For each step of the range 0, or a mark: whose it was when it was opened, and what we know of it.
 ///
 /// That a large object is there we know of a piece longer than one step, and of one whose end V8 has given back because
@@ -1037,6 +1096,7 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         // More than what is taken off is there: this thread has promised it.
         STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
+    mark_open(steps.clone());
     let slot = if let Some(share) = program {
         share.marks_steps(steps);
         Some(share.slot)
@@ -1069,6 +1129,9 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         return false;
     };
     let count = closed.len() as u64;
+    for (block, bits) in bits(closed.clone()) {
+        block.fetch_and(!bits, Ordering::SeqCst);
+    }
     for owner in &OWNERS[closed] {
         disown(owner, owner.load(Ordering::Relaxed));
     }
@@ -1354,6 +1417,40 @@ mod tests {
         drop(room);
     }
 
+    #[test]
+    fn a_place_is_there_only_in_one_piece() {
+        if !is_alone("heap::tests::a_place_is_there_only_in_one_piece") {
+            return;
+        }
+        START.store(RANGE_BYTES, Ordering::Relaxed);
+        let open = |at, steps| mark_open(at..at + steps);
+        let shut = |at: usize, steps| assert!(close(RANGE_BYTES + at * PIECE, steps * PIECE));
+        // Four pieces are left in the end, and none of them has more than 1 GiB.
+        for gib in 1..4 {
+            assert!(has_a_place(0));
+            open(gib * 4096 - 1, 2);
+        }
+        assert!(!has_a_place(0));
+        STEPS.store(1 << 20, Ordering::Relaxed);
+        shut(4096, 1);
+        assert!(!has_a_place(0));
+        shut(4095, 1);
+        assert!(has_a_place(800 * MIB));
+        assert!(!has_a_place(1024 * MIB));
+        // Nothing, in the middle of a block.
+        open(6000, 0);
+        shut(6000, 0);
+        assert!(has_a_place(800 * MIB));
+        // Whole blocks, and the ends of two others.
+        open(4000, 200);
+        assert!(!has_a_place(0));
+        shut(4001, 198);
+        assert!(!has_a_place(0));
+        shut(4000, 1);
+        shut(4199, 1);
+        assert!(has_a_place(800 * MIB));
+    }
+
     /// Without the marks a run would count too little for the large objects of its state.
     #[test]
     fn a_run_knows_what_was_opened_for_its_state_before_it_came() {
@@ -1594,7 +1691,8 @@ mod tests {
         spare::tests::pretend_one();
         let begin = || accepted(200 * MIB).take(&Arc::default(), || false, || ());
         let kept = ROOM - program.addresses - 200 * MIB - ENOUGH_FOR_A_SPARE / 2;
-        assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
+        // Only counted. In the range itself so much would leave no place for a large object, and it would go for that.
+        STEPS.store((kept / PIECE) as u64, Ordering::Relaxed);
         drop(begin());
         assert!(!spare::tests::has_to_go());
         assert_eq!(may_open(RANGE_BYTES + kept, PIECE), Some(true));

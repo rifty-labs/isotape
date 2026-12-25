@@ -498,8 +498,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   end of the run, so a busy event loop makes it inexact. A function that kept the loop busy past the limit and then
   answered is missing, unless another call of it is open: an empty list does not prove that your functions were
   quick. And one that was called but had not begun is named.
-- `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
-  others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
+- `reason` ends with the last line the worker process wrote about itself, if it wrote one. When the others lost
+  their process to a program, or to an environment that was being loaded, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
   then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
   the process together, and then the program may have held little itself. One that filled its heap can be behind
   the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
@@ -1258,10 +1258,9 @@ next `input`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
 - **What isolates made ahead hold.** Each process keeps [one](#what-a-run-costs), in both placements. Without an environment we measured 1 to 3 MB. With one
-  it is what the environment takes in memory, at most 64 MiB: 4 GiB for 64 processes, if all have run from one of that size within the
-  same half minute. Working memory of V8
-  comes on top. Mostly it is little. The most we measured was with hundreds of thousands of small `ArrayBuffer`s: such an isolate can take about
-  100 MiB in all. While the environment is being loaded it can be more for a moment, see [there](#prepared-environment). These are hints from one machine.
+  it is what the environment takes in memory, at most 64 MiB, and working memory of V8 on top. Mostly that is little. The most we measured was
+  with 405,000 `ArrayBuffer`s of one byte and a large array: about 145 MiB in all. That would be 9 GiB for 64 processes, if all have run from
+  such an environment within the same half minute. While the environment is being loaded it can be more for a moment, see [there](#prepared-environment). These are hints from one machine.
   An isolate with an environment that no run comes for goes 15 to 30 seconds after it was made, and V8 may keep some of its memory a little
   longer. One without an environment can stay.
   A lower `maxProcesses` lowers the total.
@@ -1271,14 +1270,15 @@ next `input`.
   sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
   themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
-  the heaps run short of room, or a large object finds no place, a program makes the isolate made ahead go, and waits until it is gone. If its
-  environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run.
+  the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
+  gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
-  no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The same can happen while the
-  environment is loaded ahead: then no run is lost with it. In both cases the other runs in the process have 10 seconds to finish.
+  no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
+  10 seconds to finish. An isolate made ahead has no part in this: there is none in heaps so full of holes. Only if programs fill them just while an
+  environment is loaded ahead, that can end the process in the same way. Then no run is lost with it.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
-  stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
+  stopped, whether their programs are at work now, and whether the heaps are nearly full, or full of holes. If it can choose its limits, it can find out by
   trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
   The environment tells as much. If a run begins sooner than it takes to load its environment, and the tenant's own runs are not the reason, others
   have run from the same environment with the same limits there not long ago. It does not tell when.
@@ -1740,7 +1740,8 @@ that isolate. `wallMs` and `cpuMs` begin with the program, as always.
   the same environment if they have one. Two calls of `prepare` make two environments, also from the same code. It serves one run that is like
   these two. So runs that always change get none.
 - Runs with an environment and runs without one are remembered apart. If both come to a process in turns, one of the two kinds finds its isolate.
-- It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
+- It is not made after a program that was stopped, and not if the heaps of the process are nearly full or have no piece of 1 GiB free. All heaps of a
+  process share 4 GiB. If that is so later, the isolate goes.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
   wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
   Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs

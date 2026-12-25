@@ -13,8 +13,8 @@
 //!   Nor while the programs at work leave no processor for it: it would take one from them. See [`is_busy`].
 //! - **How many.** One, or one that is being made. So for each run that ends there is at most one more isolate.
 //! - **When it goes.** It has no share of the heap, so it keeps no run from being accepted. It is made only if there is
-//!   room for more than it needs, see [`Room::ahead`], and is the first thing to go when that gets less. One from a state can
-//!   hold much, so it goes too when no run has come for it for a while, see [`look`], and with the last [`Snapshot`] of its state.
+//!   room for more than it needs, see [`Room::ahead`], and a place for any large object beside it, see [`heap::has_a_place`]. It is the
+//!   first thing to go when one of the two is gone. One from a state can hold much, so it goes too when no run has come for it for a while, see [`look`], and with the last [`Snapshot`] of its state.
 //!
 //! [`let_go`] is called inside of V8, under its locks. So nothing here allocates, or calls V8, while it has the lock.
 
@@ -33,8 +33,8 @@ use crate::{Lost, Snapshot, counts, kept_pages, wasm, watchdog};
 /// V8 stores a row of the same value as one number, so 400 KB can be 400 MiB.
 const LARGEST_STATE: usize = 64 * 1024 * 1024;
 
-/// Nor one that is stored in more than this. That bounds the working memory of V8 for it, which nobody measures: the most that
-/// stayed was 2.1 times what is stored.
+/// Nor one that is stored in more than this. That bounds the working memory of V8 for it, which [`Snapshot::takes`] does not
+/// know: the most that stayed was 2.8 times what is stored.
 const MOST_STORED: usize = 32 * 1024 * 1024;
 
 /// A run that was accepted.
@@ -152,6 +152,8 @@ struct State {
     is_state_seen: bool,
     /// The isolate was ready then already.
     is_spare_seen: bool,
+    /// V8 lost its thread, so it never goes. The process is leaving.
+    is_lost: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -165,6 +167,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     job: None,
     is_state_seen: false,
     is_spare_seen: false,
+    is_lost: false,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -217,8 +220,8 @@ impl State {
 /// [`heap_bytes`](crate::Limits::heap_bytes) and [`array_buffer_bytes`](crate::Limits::array_buffer_bytes), and both the same
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
-/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, and no run is refused because of it: one that
-/// finds no place for a large object waits until it is gone.
+/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, or have less than 1 GiB free in one piece.
+/// No run is refused because of it: one that finds no room waits until it is gone.
 ///
 /// **With a snapshot** it has the state loaded, and what V8 needs beside it. So there is none for a state that takes more than 64 MiB then, or is stored
 /// in more than 32, and it goes when no run has come for it for 15 to 30 seconds, or when the last clone of the snapshot goes.
@@ -229,8 +232,8 @@ impl State {
 /// or a timer is not at work.
 ///
 /// `leaving`: V8 could not go on while it made such an isolate, so **the process has to end soon**. The same goes as for
-/// [`Outlet::leaving`](crate::Outlet::leaving), only that no run is lost with it. That happens if programs have left the range
-/// that all heaps share so full of holes that a large object of the state finds no place.
+/// [`Outlet::leaving`](crate::Outlet::leaving), only that no run is lost with it. That can happen if programs fill
+/// the range that all heaps share just while a state with a large object is loaded.
 ///
 /// Asks the system how many processors there are for this process, so call it before the process gives up its access
 /// to files. If the system does not say, it counts as one.
@@ -273,8 +276,6 @@ pub(crate) fn keep_none() {
     let mut state = lock();
     state.is_wanted = false;
     state.drop_spare();
-    // `let_go_and_wait` may wait for one that is lost.
-    CHANGED.notify_all();
 }
 
 /// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
@@ -283,21 +284,21 @@ pub(crate) fn let_go() {
     lock().drop_spare();
 }
 
-/// The same, and returns when it is gone. Without that, a program could be refused memory only because of it. One that is still
-/// being made has to be finished first: that takes no longer than any run from its state waits for the same.
+/// If it has to go: returns when it is gone. Else a program could be refused memory only because of it. One that is still being
+/// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
-/// Not for one that a run was handed: that run may wait for others.
-pub(crate) fn let_go_and_wait() {
+/// Not for one that a run was handed. That run may wait for others, and gives it up before it does.
+pub(crate) fn wait_until_it_is_gone() {
     let mut state = lock();
-    state.drop_spare();
-    // A lost thread never makes it go. The process is leaving then, and nothing is wanted any more.
-    while state.place == Place::Unwanted && state.is_wanted {
+    while state.place == Place::Unwanted && !state.is_lost {
         state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
 }
 
 /// V8 could not go on with an isolate that no run waited for. Its thread never comes back, and may hold a lock of V8's.
 pub(crate) fn is_lost(why: Lost) {
+    lock().is_lost = true;
+    CHANGED.notify_all();
     heap::leave(|| {
         if let Some(leaving) = LEAVING.get() {
             leaving(why);
@@ -465,6 +466,10 @@ impl Spare {
         } = reserved.fits;
         let snapshot = reserved.snapshot.take();
         let is_from_a_state = snapshot.is_some();
+        let state = snapshot.as_ref().map_or(0, |state| state.held().addresses);
+        if !heap::has_a_place(state) {
+            return None;
+        }
         let (room, pieces) = match &snapshot {
             None => (Room::ahead(heap::ENOUGH_FOR_A_SPARE)?, None),
             Some(snapshot) => (
@@ -583,14 +588,52 @@ pub(crate) mod tests {
             drop(run);
             gone();
         }
-        // It gets the isolate, and cannot begin.
+        // It gets the isolate, and cannot begin. It may wait for long, so it does not keep the place from others.
         let _hold = heap::Hold::new();
         let (run, gone) = start();
+        let since = std::time::Instant::now();
+        while counts::counts().spares_dropped == 0 {
+            assert!(since.elapsed().as_secs() < 60, "it keeps the isolate");
+            std::thread::yield_now();
+        }
         run.cancel();
         drop(run);
         gone();
         assert!(!has_spare());
         assert_eq!(counts::counts().spares_dropped, 1);
+    }
+
+    #[test]
+    fn who_waits_for_its_place_waits_until_it_is_gone_or_lost() {
+        if !is_alone("spare::tests::who_waits_for_its_place_waits_until_it_is_gone_or_lost") {
+            return;
+        }
+        // Nothing has to go.
+        wait_until_it_is_gone();
+        pretend_one();
+        wait_until_it_is_gone();
+        let waits = || {
+            let_go();
+            let (says, hears) = mpsc::channel();
+            std::thread::spawn(move || {
+                wait_until_it_is_gone();
+                says.send(()).unwrap();
+            });
+            let soon = std::time::Duration::from_millis(50);
+            assert!(hears.recv_timeout(soon).is_err());
+            hears
+        };
+        let hears = waits();
+        drop(Reserved {
+            fits: Fits::of(&Program::new("")).unwrap(),
+            snapshot: None,
+        });
+        hears.recv().unwrap();
+        // One that is lost never goes, and its process ends soon.
+        pretend_one();
+        let hears = waits();
+        is_lost(Lost::OutOfMemory);
+        hears.recv().unwrap();
     }
 
     /// Nobody's run is lost with it, so there is no run to report. The process must not end at once: others go on in it.

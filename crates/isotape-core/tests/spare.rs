@@ -377,6 +377,15 @@ scenes! {
         };
         assert!(!has_one(&of(4)));
         assert!(has_one(&of(3)));
+        // What its buffers hold counts too: these have 48 MiB, and 20 or 10 more.
+        let with_buffer = |mib: usize| {
+            common::state_of(roomy(&format!(
+                "globalThis.all = Array.from({{ length: 3 }}, () => new Array(4 << 20).fill(null));
+                globalThis.buffer = new ArrayBuffer({mib} << 20)"
+            )))
+        };
+        assert!(!has_one(&with_buffer(20)));
+        assert!(has_one(&with_buffer(10)));
     }
 
     /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not

@@ -287,7 +287,7 @@ impl Running {
     }
 
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
-    fn share_or(&self, let_go: impl FnMut()) -> Option<Rc<Share>> {
+    fn share_or(&self, let_go: impl FnOnce()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
         let share = self.claim.take(&self.control.memory, is_cancelled, let_go);
         if share.is_none() {
@@ -470,7 +470,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         });
         return None;
     }
-    // If the range is short, the isolate that is here goes first. The run makes one when there is room.
+    // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
     let share = running.share_or(|| {
         if spare.take().is_some() {
             counts::spare_dropped();
@@ -491,6 +491,10 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
+                if program.snapshot.is_some() {
+                    // V8 gives up at once if it finds no place for a large object of the state.
+                    spare::wait_until_it_is_gone();
+                }
                 let room = Room::make(&share);
                 let isolate = RunIsolate::new(&program, running.clone(), share.clone());
                 (isolate, Start::Made(room))
