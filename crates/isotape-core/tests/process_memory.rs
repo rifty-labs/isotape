@@ -17,11 +17,13 @@ use isotape_protocol::{KeepReady, Violation};
 
 const MIB: usize = 1024 * 1024;
 
-/// How often the process was found to have more than 300 MiB.
+/// How often the process was found to have more than 300 MiB, and how often somebody looked.
 static LOOKS: AtomicU32 = AtomicU32::new(0);
+static ALL_LOOKS: AtomicU32 = AtomicU32::new(0);
 
 fn held() -> io::Result<u64> {
     let held = asks_the_system();
+    ALL_LOOKS.fetch_add(1, Ordering::Relaxed);
     if held > 300 * MIB as u64 {
         LOOKS.fetch_add(1, Ordering::Relaxed);
     }
@@ -85,8 +87,13 @@ impl Outlet for Line {
 fn goes_on(program: Program) {
     let (said, hears) = mpsc::channel();
     let before = LOOKS.load(Ordering::Relaxed);
+    let all_before = ALL_LOOKS.load(Ordering::Relaxed);
     let run = isotape_core::start(program, Line(said)).unwrap();
     while LOOKS.load(Ordering::Relaxed) < before + 4 {
+        assert!(
+            ALL_LOOKS.load(Ordering::Relaxed) < all_before + 100,
+            "what should be there is gone"
+        );
         if let Ok(end) = hears.try_recv() {
             panic!("{end}");
         }

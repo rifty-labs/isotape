@@ -96,7 +96,7 @@ const MEANWHILE: isize = NOT_FAR;
 /// How long others wait for programs on their way out while the process is past its bound, or for the memory of those that have
 /// ended, all together. After that they go too, whoever leaves: programs that end one after the other could keep it there else.
 /// For each that had to stop there is an eighth more, for it has to go too. A program that does not hear that it has to stop
-/// takes the process with it before that.
+/// takes the process with it before that, or in a process of one tenant some seconds later.
 const PATIENCE: Duration = Duration::from_secs(12);
 
 type Ask = Box<dyn FnMut() -> io::Result<u64> + Send>;
@@ -112,7 +112,7 @@ struct Bound {
     steps: usize,
     /// The least that was found since then, and since the last of them had to stop.
     least: Option<[Found; 2]>,
-    /// How much of [`PATIENCE`] is used up. It comes back while the process is far from its bound, as slowly as it went.
+    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, as slowly as it went.
     waited: Duration,
     /// When the last look was.
     last: Option<Instant>,
@@ -431,11 +431,12 @@ impl Bound {
         }
         let is_far = is == Where::Far;
         let passed = now.saturating_duration_since(self.last.replace(now).unwrap_or(now));
-        if is_new || is_far {
+        let delays_no_more = !is_far && are_strangers && !self.is_worn_out;
+        if !is_new && (is == Where::Past || delays_no_more) {
+            self.waited += passed;
+        } else {
             // Only what has passed: the bound is high for a moment if many programs come at once.
             self.waited = self.waited.saturating_sub(passed);
-        } else if is == Where::Past || (are_strangers && !self.is_worn_out) {
-            self.waited += passed;
         }
         // The next run would only take the place of one that has just ended.
         let settles = !is_far && leaves == Leaves::Ended && self.is_patient();
@@ -457,6 +458,10 @@ impl Bound {
             }
             Step::Nothing
         } else if is != Where::Far && was != Where::Far && are_strangers && !self.is_worn_out {
+            if is == Where::Near {
+                // Nobody comes any more, so there is an end to those that can still leave.
+                self.waited = Duration::ZERO;
+            }
             Step::NoMore
         } else {
             Step::Nothing
@@ -475,8 +480,9 @@ impl Bound {
     fn has_to_act(&mut self, found: Found, was: Where, leaves: Leaves) -> bool {
         let least = self.least.unwrap_or([found; 2]);
         self.least = Some(least.map(|least| least.least(found)));
-        let since_the_last = self.on_top(found)[1];
-        if leaves != Leaves::Nobody && self.is_patient() && since_the_last <= MEANWHILE {
+        let [of_all, since_the_last] = self.on_top(found);
+        let is_little = since_the_last <= MEANWHILE && of_all <= 2 * MEANWHILE;
+        if leaves != Leaves::Nobody && self.is_patient() && is_little {
             // What it gives back shows at the next look, and then there are two again.
             self.was = match leaves {
                 Leaves::Ended => Where::Far,
@@ -736,6 +742,61 @@ mod tests {
             (excess, Ended)
         });
         assert!(excess < 2 * MEANWHILE + 32 * EACH, "{}", excess / EACH);
+    }
+
+    /// Two had to stop, each for a little less than what may come on top, and the second does not go.
+    #[test]
+    fn what_came_on_top_in_all_counts_also_while_somebody_leaves() {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        let mut step = |excess, leaves| {
+            let (step, next) = bound.step(at(excess), leaves, false, now);
+            now = next;
+            step
+        };
+        assert_eq!(step(1, Ended), Step::Nothing);
+        for (excess, leaves) in [(MEANWHILE, Nobody), (2 * MEANWHILE, Nobody)] {
+            assert_eq!(step(excess, leaves), Step::Nothing);
+            assert_eq!(step(excess, leaves), Step::One);
+        }
+        assert_eq!(step(2 * MEANWHILE + 1, Stopped), Step::Nothing);
+        // Two looks, as always.
+        assert_eq!(step(2 * MEANWHILE + 2, Stopped), Step::Nothing);
+        assert_eq!(step(2 * MEANWHILE + 2, Stopped), Step::All);
+    }
+
+    /// It has said that it takes no more: those inside have all their time, and one of them that ends is not to take the others with it.
+    #[test]
+    fn whoever_waited_until_nobody_comes_any_more_waits_again_past_the_bound() {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        loop {
+            let (step, next) = bound.step(at(0), Ended, true, now);
+            now = next;
+            if step == Step::NoMore {
+                break;
+            }
+            assert!(now < start + 2 * PATIENCE);
+        }
+        bound.is_worn_out = true;
+        for _ in 0..100 {
+            let (step, next) = bound.step(at(1), Ended, true, now);
+            assert_eq!(step, Step::Nothing);
+            now = next;
+        }
+    }
+
+    /// Near the bound a tenant is within it.
+    #[test]
+    fn a_tenant_near_its_bound_may_pass_it_for_a_moment_at_each_end() {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        while now < start + 100 * PATIENCE {
+            let is_past = (now - start).as_millis() % 1000 < 100;
+            let (step, next) = bound.step(at(isize::from(is_past)), Ended, false, now);
+            assert_eq!(step, Step::Nothing, "{:?}", now - start);
+            now = next;
+        }
     }
 
     /// The bound is high for as long as a tenant has many programs there, and they can be short.
@@ -1042,6 +1103,22 @@ mod tests {
         });
         assert!(bound.ask_how_much().unwrap().excess < 0);
         drop(came);
+    }
+
+    #[test]
+    fn whoever_comes_to_an_empty_process_pays_for_no_look_of_before() {
+        if !is_alone("process::tests::whoever_comes_to_an_empty_process_pays_for_no_look_of_before")
+        {
+            return;
+        }
+        bound_process(|| Ok(1 << 50));
+        let (runs, start) = (Arc::new(Account::of(1)), Instant::now());
+        let looks = |began, now| act(look(now).unwrap(), &[&runs], began, now).1;
+        assert_eq!(looks(Some(start), start), None);
+        let later = start + 10 * EVERY;
+        assert_eq!(looks(Some(later), later), None);
+        let all_go = Some(WornOut { all_go: true });
+        assert_eq!(looks(Some(later), later + AGAIN), all_go);
     }
 
     /// V8 may keep its pages for a while, and nobody is to go for those.
