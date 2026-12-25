@@ -1034,29 +1034,10 @@ pub(crate) mod tests {
         (running, hears)
     }
 
-    /// A run that got this isolate and was cancelled before it could begin. `ended`: when that is said.
+    /// A run that got this isolate and was cancelled before it could begin.
     #[cfg(feature = "ptrcomp")]
-    pub(crate) fn cancelled_with(spare: Spare, ended: fn()) {
-        struct Says(fn());
-        impl Outlet for Says {
-            fn call(&self, _: u32, _: &mut Vec<u8>) {
-                unreachable!("nothing runs");
-            }
-            fn leaving(&self, _: Lost) {
-                unreachable!("nothing runs");
-            }
-            fn worn_out(&self, _: u32) {
-                unreachable!("nothing runs");
-            }
-            fn ended(&self, _: Vec<u8>) {
-                (self.0)();
-            }
-            fn broken(&self, _: Violation) -> ! {
-                unreachable!("nothing runs");
-            }
-        }
-        let (mut running, _hears) = running(0);
-        Arc::get_mut(&mut running).unwrap().outlet = Box::new(Says(ended));
+    pub(crate) fn cancelled_with(spare: Spare) {
+        let (running, _hears) = running(0);
         running.control.stop(Stop::Cancelled);
         let program = Program::new("");
         assert!(on_thread(Job { program, running }, Some(spare)).is_none());

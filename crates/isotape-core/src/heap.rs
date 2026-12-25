@@ -2105,16 +2105,8 @@ mod tests {
         if !is_alone("heap::tests::a_run_begins_when_a_spare_isolate_goes_with_a_cancelled_run") {
             return;
         }
-        a_run_begins_when(|spare| {
-            crate::run::tests::cancelled_with(spare, || {
-                // The end of a run that did not begin wakes the others too, and the isolate is still there then. If they
-                // came late, they would find it gone by chance.
-                while LOOKS.load(Ordering::Relaxed) == 0 {
-                    thread::yield_now();
-                }
-                drop(lock());
-            });
-        });
+        // Such an end wakes nobody by itself.
+        a_run_begins_when(crate::run::tests::cancelled_with);
     }
 
     /// It is gone after the run has emptied V8's store, and before it has looked what that gave.
