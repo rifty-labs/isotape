@@ -728,28 +728,27 @@ fn wakes(args: &[String]) {
     say(&wake_shared().to_string());
 }
 
+/// Whether a thread waits there. It moves one from this place to the same place, and wakes none.
+fn is_waited_for() -> bool {
+    let place = &raw const IN_THE_FILE as u64;
+    let requeue = libc::FUTEX_REQUEUE as u64;
+    call(libc::SYS_futex, [place, requeue, 0, 1, place, 0]).unwrap() == 1
+}
+
 /// Nor could it wait for them: `arguments` has it that no such call goes through. By both together two workers could
 /// tell each other anything.
 fn it_cannot_wake_others() {
     // Waits until it is woken.
     let wait = || {
-        let (send, receive) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            // Not `libc::gettid`, which glibc has only since 2.30.
-            send.send(call(libc::SYS_gettid, [0; 6]).unwrap()).unwrap();
+        let thread = thread::spawn(|| {
             let place = &raw const IN_THE_FILE as u64;
             let wait = libc::FUTEX_WAIT as u64;
             while call(libc::SYS_futex, [place, wait, 7, 0, 0, 0]).is_err() {}
         });
-        // The call it sleeps in, with its arguments. While it runs, the kernel says only that.
-        let file = format!("/proc/self/task/{}/syscall", receive.recv().unwrap());
-        let place = &raw const IN_THE_FILE as u64;
-        let sleeps = format!(
-            "{} {place:#x} {:#x} 0x7 ",
-            libc::SYS_futex,
-            libc::FUTEX_WAIT
-        );
-        while !std::fs::read_to_string(&file).unwrap().starts_with(&sleeps) {
+        // That it sleeps in this call, as /proc says, is not enough: before it waits it may sleep until it gets at the page
+        // of the file, and then nobody can wake it.
+        while !is_waited_for() {
+            assert!(!thread.is_finished(), "nobody has woken it");
             thread::yield_now();
         }
         thread
@@ -1252,6 +1251,13 @@ fn arguments(_: &[String]) {
     // MAP_PRIVATE, and MAP_DROPPABLE, that one with nothing but MAP_ANONYMOUS.
     exactly(&[2, 8], 0..16, |kind| {
         (libc::SYS_mmap, [0, 0, 0, 0x20 | kind, none, 0])
+    });
+    let options = || (4..32).map(|bit| 1 << bit).chain([0]);
+    exactly(&[0x20], options(), |flag| {
+        (libc::SYS_mmap, [0, 0, 0, 8 | flag, none, 0])
+    });
+    exactly(&[0, 0x20], options(), |flag| {
+        (libc::SYS_mmap, [0, 0, 0, 8 | 0x20 | flag, none, 0])
     });
     // SIGABRT. There is no thread 0.
     exactly(&[6], 0..65, |signal| {

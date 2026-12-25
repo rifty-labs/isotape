@@ -173,6 +173,8 @@
 //! - **It can outlive the process that started it.** Nothing on macOS ties the two. So whoever starts it has to
 //!   end it: isotape's starter does, as long as nobody kills that one too.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
+//! - It can wait at an address of a file that another process has in memory too, such as a library of the system, and
+//!   be woken by that one. The rules cannot refuse it. So two owned processes can signal to each other.
 //! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
 //!   processes are in each. The kernel does not ask the rules about this.
 //!

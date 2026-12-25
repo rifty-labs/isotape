@@ -161,7 +161,8 @@ fn rules(own_pid: libc::pid_t, own_status: c_int) -> Vec<(c_long, Rule)> {
         // this ends without a line. Such pages count for the process as others do. Not MAP_SHARED,
         // which none of them wants after the lock. Not MAP_HUGETLB: huge pages come from a pool of
         // the machine, and count neither for the process nor for the memory limit of its group. Not
-        // MAP_LOCKED: such pages can never go to swap.
+        // MAP_LOCKED: such pages can never go to swap. Only the lower half is compared: whoever calls by `syscall`
+        // hands over an `int`, and what is above it may be anything. The kernel knows no flags there.
         (
             libc::SYS_mmap,
             AllowIf(vec![
