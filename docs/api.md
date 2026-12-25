@@ -828,6 +828,13 @@ Whole numbers:
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+  Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need. When it is stopped, V8 often needs
+  a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
+  only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. If it is not free, or the program needs
+  more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.
+  That can also happen when many programs of a process are stopped at once, even if each got its tenth.
+  The more of the 4 GiB the other programs have, the likelier that is. An array or a `Map` that grows without end can need
+  more at any time, because its next size is one piece, which can be larger than all the program may have.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -1686,7 +1693,8 @@ next `input`.
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
-  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. A run also goes back if there is
+  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then,
+  and for [the little more](#limits) that stopped programs can have until they end: beside many of those a run is sent back more often. A run also goes back if there is
   room in all, but no free piece is as large as its `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
   That is at once too, unless the isolate made ahead is on its way out: then it waits as long for that.
   So a run with a large `heapMiB` is sent back more often, and some hundred MiB of one other program can be enough for that with the default one.
