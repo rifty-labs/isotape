@@ -1,0 +1,10 @@
+# Which V8 every build here takes: the one we build ourselves (docs/v8-bump.md), not the older one of the `v8` crate. The
+# crate's build script downloads <mirror>/<tag>/<file>, and stops if it is not there.
+#
+# Cargo reads this only in this repository. Whoever uses isotape-core from elsewhere has to set the three for themselves.
+[env]
+RUSTY_V8_MIRROR = "https://github.com/rifty-labs/isotape/releases/download"
+RUSTY_V8_MIRROR_TAG = "v8-15.8.62.113"
+# The build script compares no hash of the bindings, so they are here and not downloaded. And it would write downloaded ones
+# into the folder of the crate in Cargo's cache, where every other project on this machine would get them too.
+RUSTY_V8_SRC_BINDING_PATH = { value = ".cargo/v8/src_binding.rs", relative = true }

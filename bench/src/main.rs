@@ -38,15 +38,8 @@ struct V8 {
     features: &'static [&'static str],
     /// What these mean for the `v8` crate.
     v8_features: &'static [&'static str],
-    archives: [Archive; 2],
-}
-
-/// A prebuilt library. The build fails if it finds one with another hash, and prints that hash.
-struct Archive {
-    platform: &'static str,
-    /// The version of the `v8` crate it belongs to. A test compares it with the one in use.
-    version: &'static str,
-    sha256: &'static str,
+    /// How the name of its prebuilt library begins.
+    library: &'static str,
 }
 
 const BUILDS: [V8; 2] = [
@@ -54,49 +47,46 @@ const BUILDS: [V8; 2] = [
         name: "ptrcomp",
         features: &["ptrcomp"],
         v8_features: &["default", "v8_enable_pointer_compression"],
-        archives: [
-            Archive {
-                platform: "linux-x86_64",
-                version: "158.1.0",
-                sha256: "9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375",
-            },
-            Archive {
-                platform: "macos-aarch64",
-                version: "158.1.0",
-                sha256: "b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab",
-            },
-        ],
+        library: "librusty_v8_ptrcomp_release_",
     },
     V8 {
         name: "none",
         features: &[],
         v8_features: &["default"],
-        archives: [
-            Archive {
-                platform: "linux-x86_64",
-                version: "158.1.0",
-                sha256: "c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894",
-            },
-            Archive {
-                platform: "macos-aarch64",
-                version: "158.1.0",
-                sha256: "f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985",
-            },
-        ],
+        library: "librusty_v8_release_",
     },
 ];
 
+/// Of the files in the release that all builds take V8 from: docs/v8-bump.md.
+const HASHES: &str = include_str!("../../.cargo/v8/SHA256SUMS");
+
 impl V8 {
-    fn archive(&self, platform: &str) -> Result<&Archive, String> {
-        let mut archives = self.archives.iter();
-        let archive = archives.find(|archive| archive.platform == platform);
-        archive.ok_or_else(|| {
-            format!(
-                "the harness does not run on {platform}: it does not know the prebuilt V8 for \
-                 it. Add its hash to BUILDS in bench/src/main.rs"
-            )
-        })
+    /// The hash of the prebuilt library. The build fails if it finds one with another.
+    fn sha256(&self, platform: &str) -> Result<&'static str, String> {
+        let target = match platform {
+            "linux-x86_64" => "x86_64-unknown-linux-gnu",
+            "macos-aarch64" => "aarch64-apple-darwin",
+            _ => {
+                return Err(format!(
+                    "the harness does not run on {platform}: isotape has no V8 for it"
+                ));
+            }
+        };
+        let file = format!("{}{target}.a.gz", self.library);
+        let mut hashes = HASHES.lines().filter_map(|line| line.split_once("  "));
+        let found = hashes.find(|(_, name)| *name == file);
+        found
+            .map(|(hash, _)| hash)
+            .ok_or_else(|| format!(".cargo/v8/SHA256SUMS has no {file}"))
     }
+}
+
+/// The version of the `v8` crate in use.
+fn v8_crate() -> &'static str {
+    let lock = include_str!("../../Cargo.lock");
+    let found = lock.split_once("name = \"v8\"\nversion = \"");
+    let version = found.and_then(|(_, rest)| rest.split_once('"'));
+    version.expect("Cargo.lock names the v8 crate").0
 }
 
 /// Where the `v8` crate downloads through. No other program needs them.
@@ -164,7 +154,7 @@ fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
 fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), String> {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     // Before anybody is told to install something for it.
-    BUILDS[0].archive(&platform)?;
+    BUILDS[0].sha256(&platform)?;
     let started = ask("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"])?;
     let commit = ask("git", &["rev-parse", "HEAD"])?;
     let mut complaints = Vec::new();
@@ -192,7 +182,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
 
     let programs: Vec<Programs> = BUILDS
         .iter()
-        .map(|v8| build(v8, v8.archive(&platform)?))
+        .map(|v8| build(v8, v8.sha256(&platform)?))
         .collect::<Result<_, _>>()?;
     let load = if strict {
         machine::wait_for_quiet()?
@@ -271,8 +261,8 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         }
         builds.push(Build {
             v8_features: v8.v8_features.iter().map(|&name| name.into()).collect(),
-            v8_crate: v8.archive(&platform)?.version.into(),
-            v8_archive_sha256: v8.archive(&platform)?.sha256.into(),
+            v8_crate: v8_crate().into(),
+            v8_archive_sha256: v8.sha256(&platform)?.into(),
             v8: identities.ok_or("nothing was measured")?,
             uncounted_malloc: !v8.features.contains(&"ptrcomp"),
             scenarios: measured,
@@ -405,7 +395,7 @@ fn cargo() -> std::ffi::OsString {
 
 /// Builds the engines as isotape is released, with this V8. Each V8 has a target directory of its
 /// own, see [`driver::verify`].
-fn build(v8: &V8, archive: &Archive) -> Result<Programs, String> {
+fn build(v8: &V8, sha256: &str) -> Result<Programs, String> {
     let directory = target_directory().join(v8.name);
     eprintln!("building into {}", directory.display());
     let cargo = || {
@@ -413,7 +403,7 @@ fn build(v8: &V8, archive: &Archive) -> Result<Programs, String> {
         hand_on(&mut cargo, &PROXIES);
         cargo
             .env("CARGO_TARGET_DIR", &directory)
-            .env("RUSTY_V8_ARCHIVE_SHA256", archive.sha256)
+            .env("RUSTY_V8_ARCHIVE_SHA256", sha256)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stderr(Stdio::inherit());
         cargo
@@ -445,7 +435,7 @@ const BUILT_ANEW: &str = "ISOTAPE_BENCH_BUILT_ANEW";
 /// process. Only an error comes back.
 fn go_on_built_anew(platform: &str, commit: &str) -> Result<(), String> {
     let [v8, ..] = &BUILDS;
-    let programs = build(v8, v8.archive(platform)?)?;
+    let programs = build(v8, v8.sha256(platform)?)?;
     let error = Command::new(programs.harness())
         .args(std::env::args_os().skip(1))
         .env(BUILT_ANEW, commit)
@@ -453,7 +443,15 @@ fn go_on_built_anew(platform: &str, commit: &str) -> Result<(), String> {
     Err(format!("cannot start the harness built just now: {error}"))
 }
 
-/// Where cargo looks for settings. The repository has none, and git may ignore those in it.
+/// The one file with settings that belongs to isotape: it says which V8 to take. It is in the commit, and
+/// [`changed_files`] sees when it differs.
+fn own_settings() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    root.expect("bench/ is in the workspace")
+        .join(".cargo/config.toml")
+}
+
+/// Where cargo looks for settings. Git may ignore those in the repository.
 fn cargo_directories() -> impl Iterator<Item = PathBuf> {
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
     let default = std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo"));
@@ -462,12 +460,12 @@ fn cargo_directories() -> impl Iterator<Item = PathBuf> {
     home.or(default).into_iter().chain(above)
 }
 
-/// The first file with settings for cargo in one of these directories.
+/// The first file with settings for cargo in one of these directories, but for our own.
 fn cargo_settings(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     let mut files = directories
         .into_iter()
         .flat_map(|directory| ["config.toml", "config"].map(|name| directory.join(name)));
-    files.find(|file| file.exists())
+    files.find(|file| file.exists() && *file != own_settings())
 }
 
 fn show(file: &str) -> Result<(), String> {
@@ -610,45 +608,21 @@ mod tests {
         }
     }
 
-    /// Goes red when the version changes and an entry does not. Whether the hash in it is right
-    /// shows when something is built with it: in CI all but the one without pointer compression for
-    /// macOS, and in a run of the harness that one, too.
+    /// Whether a hash is right shows when something is built with it: in CI all but the one without pointer
+    /// compression for macOS, and in a run of the harness that one, too.
     #[test]
-    fn a_new_v8_needs_every_entry_to_change() {
-        let lock = include_str!("../../Cargo.lock");
-        let (_, v8) = lock.split_once("name = \"v8\"\nversion = \"").unwrap();
-        let (used, _) = v8.split_once('"').unwrap();
+    fn every_v8_we_measure_has_its_hash() {
+        let mut hashes = Vec::new();
         for v8 in &BUILDS {
-            for archive in &v8.archives {
-                assert_eq!(
-                    archive.version, used,
-                    "BUILDS has an old hash: {} for {}",
-                    v8.name, archive.platform
-                );
+            for platform in ["linux-x86_64", "macos-aarch64"] {
+                let hash = v8.sha256(platform).unwrap();
+                assert_eq!(hash.len(), 64, "{} for {platform}", v8.name);
+                assert!(!hashes.contains(&hash), "{} for {platform}", v8.name);
+                hashes.push(hash);
             }
+            assert!(v8.sha256("plan9-mips").is_err());
         }
-
-        let ci = include_str!("../../.github/workflows/ci.yml");
-        let macos = include_str!("../../.github/workflows/macos.yml");
-        for (file, v8, platform) in [
-            (ci, &BUILDS[0], "linux-x86_64"),
-            (ci, &BUILDS[1], "linux-x86_64"),
-            (macos, &BUILDS[0], "macos-aarch64"),
-        ] {
-            let hash = v8.archive(platform).unwrap().sha256;
-            let line = format!("RUSTY_V8_ARCHIVE_SHA256: {hash}\n");
-            assert!(
-                file.contains(&line),
-                "CI and BUILDS differ: {} for {platform}",
-                v8.name
-            );
-        }
-    }
-
-    #[test]
-    fn a_platform_without_a_known_v8_is_refused() {
-        assert!(BUILDS[0].archive("linux-x86_64").is_ok());
-        assert!(BUILDS[1].archive("plan9-mips").is_err());
+        assert!(v8_crate().starts_with(|c: char| c.is_ascii_digit()));
     }
 
     #[test]
@@ -669,5 +643,20 @@ mod tests {
         let file = directory.0.join("config.toml");
         fs::write(&file, "").unwrap();
         assert_eq!(cargo_settings(directories()), Some(file));
+    }
+
+    #[test]
+    fn only_our_own_settings_for_cargo_are_allowed() {
+        let ours = own_settings();
+        assert!(ours.exists());
+        let directory = || [ours.parent().unwrap().to_path_buf()];
+        assert_eq!(cargo_settings(directory()), None);
+        // Cargo takes this one before ours.
+        assert!(!ours.with_extension("").exists());
+        // The same name elsewhere is another file.
+        let elsewhere = Scratch::new("cargo-elsewhere");
+        let file = elsewhere.0.join("config.toml");
+        fs::copy(&ours, &file).unwrap();
+        assert_eq!(cargo_settings([elsewhere.0.clone()]), Some(file));
     }
 }

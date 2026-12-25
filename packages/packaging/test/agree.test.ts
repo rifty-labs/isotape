@@ -1,9 +1,12 @@
 // Facts that are written down in more than one place.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { OLDEST_NODE } from "../../isotape/src/node.ts";
+import { versionInLock } from "../src/new-v8.ts";
+import { hashesOfV8, sourceOfV8 } from "../src/own-v8.ts";
 import { releaseVersion, REPOSITORY } from "../src/version.ts";
 
 const read = (file: string): string => readFileSync(join(REPOSITORY, file), "utf8");
@@ -16,14 +19,36 @@ test("the version of a release comes from [workspace.package]", () => {
   assert.match(releaseVersion(), /^\d+\.\d+\.\d+$/);
 });
 
-test("each package is built with the prebuilt V8 that the tests of its system run with", () => {
-  const builds = read(".github/workflows/packaging.yml").matchAll(/- system: (\S+)\n(?: {12}.*\n)*? {12}v8: ([0-9a-f]{64})\n/g);
-  // The one for the whole workflow. A single step may take another V8.
-  const tested = (workflow: string) => /^ {2}RUSTY_V8_ARCHIVE_SHA256: (\S+)$/m.exec(read(`.github/workflows/${workflow}`))?.[1];
-  assert.deepEqual(Object.fromEntries([...builds].map(([, system, hash]) => [system, hash])), {
-    "linux-x64": tested("ci.yml"),
-    "darwin-arm64": tested("macos.yml"),
-  });
+const LINUX = "x86_64-unknown-linux-gnu";
+const MACOS = "aarch64-apple-darwin";
+
+test("every build and every test takes the V8 of the one release that .cargo names", () => {
+  const settings = read(".cargo/config.toml");
+  assert.equal(/^RUSTY_V8_MIRROR_TAG = "(.+)"$/m.exec(settings)?.[1], sourceOfV8("TAG"));
+  const hash = (library: string, target: string) => hashesOfV8().get(`${library}_release_${target}.a.gz`) ?? assert.fail(library + target);
+  const [linux, macos] = [LINUX, MACOS].map((target) => hash("librusty_v8_ptrcomp", target));
+  const plain = hash("librusty_v8", LINUX);
+  // Each hash in the workflows, in its order.
+  const pinned = (file: string) => [...read(`.github/workflows/${file}`).matchAll(/(?:RUSTY_V8_ARCHIVE_SHA256|v8): (.+)$/gm)].map(([, value]) => value);
+  assert.deepEqual(pinned("ci.yml"), [linux, plain]);
+  assert.deepEqual(pinned("macos.yml"), [macos]);
+  assert.deepEqual(pinned("macos-node.yml"), [macos]);
+  assert.deepEqual(pinned("packaging.yml"), [linux, macos, "${{ matrix.v8 }}"]);
+  // The build script of the `v8` crate would take any other server, or the crate's own V8, without a word if these were gone.
+  assert.match(settings, /^RUSTY_V8_MIRROR = "https:\/\/github\.com\/rifty-labs\/isotape\/releases\/download"$/m);
+  assert.match(settings, /^RUSTY_V8_SRC_BINDING_PATH = \{ value = "\.cargo\/v8\/src_binding\.rs", relative = true \}$/m);
+});
+
+test("the bindings are those of that release", () => {
+  for (const target of [LINUX, MACOS]) {
+    const here = createHash("sha256").update(read(`.cargo/v8/src_binding_${target}.rs`)).digest("hex");
+    for (const kind of ["", "_ptrcomp"]) assert.equal(hashesOfV8().get(`src_binding${kind}_release_${target}.rs`), here, kind + target);
+  }
+});
+
+test("our V8 was built with the sources of the `v8` crate we use", () => {
+  // Another crate has other C++ around V8, and the two would not fit.
+  assert.equal(sourceOfV8("CRATE"), versionInLock());
 });
 
 test("the oldest Node is the one CI runs and the documents name", () => {

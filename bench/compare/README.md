@@ -19,7 +19,7 @@ It needs
   and, for `run`, `/usr/bin/bwrap` 0.8.0 or newer (bubblewrap), which must be allowed to make user and network
   namespaces. Ubuntu 24.04 forbids that; `.github/workflows/compare.yml` has the setting that allows it
 - Node 24 from 24.14.1 on, or 25.8.2 or newer, [rustup](https://rustup.rs), a C compiler, Python 3 or curl,
-  no `config.toml` for cargo
+  no `config.toml` for cargo but the one of this repository
 - 12 GB of free memory, a network the first time, and a commit without local changes
 - **5 GB of disk.** The first start downloads a Node, a JDK, GraalVM's libraries, about 400 npm packages, and for
   isotape its crates and a prebuilt V8. Unpacked, `.cache/` has 1.5 GB, `node_modules/` 1.4 GB, more than half
@@ -244,6 +244,6 @@ wants it used. It has to be maintained, meant for untrusted code, and run on a s
 What is downloaded for the others stays in this folder: Node, the JDK and GraalVM's libraries in `.cache/`, with their
 checksums in `setup.ts`; the packages in `node_modules/`, with theirs in `package-lock.json`. What candidates unpack or
 compile while they run goes to `.cache/home/` and `.cache/tmp/`. isotape itself is built as always: Cargo puts its crates
-and the prebuilt V8 where it puts them for every build, with the checksums in `Cargo.lock` and `setup.ts`. No install
+and the prebuilt V8 where it puts them for every build, with the checksums in `Cargo.lock`, `setup.ts` and `.cargo/v8`. No install
 script runs. None of these candidates needs one: isolated-vm brings its library built, and Deno's package has the program
 in it.

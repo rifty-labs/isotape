@@ -1,10 +1,13 @@
-// Asks crates.io about the `v8` crate. Prints nothing if all is well.
+// Asks crates.io about the `v8` crate, and GitHub about the branch we build our V8 from. Prints nothing if all is well.
 //
 //   node src/new-v8.ts newer       # The version and date of a newer crate than the one in Cargo.lock.
 //   node src/new-v8.ts standstill  # The V8 in the newest crate and since when it is there, if that is long ago.
+//   node src/new-v8.ts branch      # The branch and its V8, if that is newer than ours.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { sourceOfV8 } from "./own-v8.ts";
+import { versionOfV8 } from "./sbom.ts";
 import { REPOSITORY } from "./version.ts";
 
 interface Release {
@@ -78,15 +81,40 @@ async function v8Of(crate: string): Promise<string> {
   return v8InReadme(crate, await (await ask(`/${crate}/readme`)).text());
 }
 
-if (import.meta.main) {
+/** Where Deno keeps the V8 of a line, such as 15.8, with its patches on top. */
+export function branchOf(v8: string): string {
+  return `${v8.split(".").slice(0, 2).join(".")}-lkgr-denoland`;
+}
+
+/** The V8 of this branch, if it is newer than `ours`. Its last number goes up with each fix that V8 takes into the line. */
+export function ahead(ours: string, header: string): string | undefined {
+  const there = versionOfV8(header);
+  if (branchOf(there) !== branchOf(ours)) throw new Error(`the branch ${branchOf(ours)} has V8 ${there}`);
+  return compare(there, ours) > 0 ? there : undefined;
+}
+
+async function lookAtBranch(): Promise<void> {
+  const ours = sourceOfV8("V8");
+  const url = `https://raw.githubusercontent.com/denoland/v8/${branchOf(ours)}/include/v8-version.h`;
+  const answer = await fetch(url);
+  if (!answer.ok) throw new Error(`${url} answered ${answer.status}`);
+  const found = ahead(ours, await answer.text());
+  if (found !== undefined) console.log(`${branchOf(ours)} ${found} ${ours}`);
+}
+
+async function askCratesIo(question: string | undefined): Promise<void> {
   const { versions } = (await (await ask("")).json()) as { versions: Release[] };
   if (usable(versions).length === 0) throw new Error("crates.io knows no version of v8");
-  const [question] = process.argv.slice(2);
   if (question === "newer") {
     const found = newer(versionInLock(), versions);
     if (found !== undefined) console.log(`${found.num} ${found.created_at.slice(0, 10)}`);
   } else if (question === "standstill") {
     const found = await standstill(versions, v8Of, new Date());
     if (found !== undefined) console.log(`${found.v8} ${found.since}`);
-  } else throw new Error("usage: new-v8.ts newer|standstill");
+  } else throw new Error("usage: new-v8.ts newer|standstill|branch");
+}
+
+if (import.meta.main) {
+  const [question] = process.argv.slice(2);
+  await (question === "branch" ? lookAtBranch() : askCratesIo(question));
 }

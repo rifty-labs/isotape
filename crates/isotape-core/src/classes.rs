@@ -288,7 +288,7 @@ impl<'s> Classes<'s> {
 mod words {
     // Where the words are is in V8's sources. The first two are in `include/v8-internal.h` too, for whoever builds on V8.
     const _: () = assert!(
-        crate::engine::is_v8([15, 8, 62, 23]),
+        crate::engine::is_v8([15, 8, 62, 113]),
         "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change the numbers"
     );
 

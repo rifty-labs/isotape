@@ -77,6 +77,12 @@ pub const V8_FLAGS: &[&str] = &[
     // five programs could make more than the 65,530 that Linux often allows, which ends the process. The code
     // stays on the program's account either way. For what is left of it afterwards see `pages`.
     "--no-wasm-code-gc",
+    // V8 would hash the whole text of a module at each start from its compiled form, to see that the two belong together:
+    // about 0.3 ms for 100 KB. isotape gives V8 a form in one place, `compile` in `modules.rs`, and there it comes out of
+    // the same `KeptText` as the text it was made from. V8 still compares the length, as it did up to 15.8.62.23.
+    // **Whoever gives V8 a form in another place has to keep it with its text all the time in the same way, or take this
+    // flag out.** With the form of another text of the same length V8 runs that other program, and says nothing.
+    "--no-code-cache-source-hash-sha256",
     // For `set_late_flag`, which makes up for it.
     KEEP_FLAGS_OPEN,
 ];
@@ -327,7 +333,7 @@ pub(crate) const fn is_v8(numbers: [u32; 4]) -> bool {
 /// The version of the V8 this build is linked with.
 ///
 /// ```
-/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.23-rusty
+/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.113-rusty
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()

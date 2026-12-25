@@ -72,7 +72,7 @@ unsafe fn read(view: &v8::ArrayBufferView, place: usize) -> *mut c_void {
 }
 
 const _: () = assert!(
-    engine::is_v8([15, 8, 62, 23]),
+    engine::is_v8([15, 8, 62, 113]),
     "another V8: compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
 );
 

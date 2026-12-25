@@ -86,8 +86,10 @@ libraries are missing in the `v8` crate, so they are in `packages/packaging/noti
 another version, or if V8 has a library that is not named.
 
 V8 and its libraries also have notices in the middle of their files, for code of others or for one file. Packing takes
-them from the sources in the crate. Some only link to their licence, as for Go's code in V8's BigInt. Those texts are
+them from the sources: V8's from the release that our V8 is in, the others' from the crate. Some only link to their licence, as for Go's code in V8's BigInt. Those texts are
 `by-hand__*.txt`, and **nothing fails if one is missing**: each new V8 needs a look ([v8-bump.md](v8-bump.md)).
+
+The list of what is in each worker names our V8, by the same sources.
 
 No package has a dependency that is not named here: `release-files.ts` fails if one gets any, or if a platform package
 has other notices than these.

@@ -16,8 +16,8 @@ cargo run -p isotape-bench
 ```
 
 Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24 from 24.14.1 on, or 25.8.2 or newer, built for
-the same processor, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
-`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first, plug a
+the same processor, a commit without local changes, no `config.toml` for cargo but the one of the repository
+(such as `~/.cargo/config.toml`, or `.cargo/config.toml` above the repository), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
 agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
 scenarios, prints the table and writes it to `results/`. That takes well over 20 minutes; about 19 of them are the

@@ -251,7 +251,7 @@ mod thread_cache {
     // We hand over a struct of PartitionAlloc's by value, and the linker does not see what is in it. With another
     // one it would read other bytes than we wrote.
     const _: () = assert!(
-        crate::engine::is_v8([15, 8, 62, 23]),
+        crate::engine::is_v8([15, 8, 62, 113]),
         "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, see docs/v8-bump.md, then change the numbers"
     );
 

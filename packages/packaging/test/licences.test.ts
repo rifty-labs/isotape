@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { faults, noticeFile, noticesInFiles, readV8Notices, thirdPartyNotices } from "../src/licences.ts";
-import { newer, standstill, v8InReadme, versionInLock } from "../src/new-v8.ts";
+import { ahead, newer, standstill, v8InReadme, versionInLock } from "../src/new-v8.ts";
 import { REPOSITORY } from "../src/version.ts";
 
 const notices = { version: "1.0.0", inside: [{ name: "A", folders: ["third_party/a"], licence: "MIT", texts: [] }], outside: { "third_party/b": "tests" } };
@@ -80,6 +80,16 @@ test("a number of V8 that is broken is an error, and not the part of it that can
   for (const number of ["15.8.62.bad", "15.8.62.23.1", "15.8.62.", "15.8", ""]) {
     assert.throws(() => v8InReadme("158.1.0", `<p>V8 Version: ${number}</p>`), /README of v8 158\.1\.0/, number);
   }
+});
+
+test("the branch we build our V8 from is ahead by number, and another line in it is an error", () => {
+  const header = (patch: number, minor = 8) =>
+    `#define V8_MAJOR_VERSION 15\n#define V8_MINOR_VERSION ${minor}\n#define V8_BUILD_NUMBER 62\n#define V8_PATCH_LEVEL ${patch}\n`;
+  assert.equal(ahead("15.8.62.113", header(113)), undefined);
+  assert.equal(ahead("15.8.62.99", header(113)), "15.8.62.113");
+  assert.equal(ahead("15.8.62.113", header(99)), undefined);
+  assert.throws(() => ahead("15.8.62.113", header(1, 9)), /15\.8-lkgr-denoland has V8 15\.9\.62\.1/);
+  assert.throws(() => ahead("15.8.62.113", "404"), /no V8_MAJOR_VERSION/);
 });
 
 // With the real sources: each of these was missing once. release-files.ts cannot see that, it makes the same text again.
