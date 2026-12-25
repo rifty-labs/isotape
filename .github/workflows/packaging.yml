@@ -66,7 +66,14 @@ jobs:
         with:
           node-version: 24.14.1
           package-manager-cache: false
-      - run: ${{ matrix.script }}
+      - name: Build it, with our V8
+        run: |
+          # Any other of these variables wins over .cargo/config.toml, and could bring another V8 with the same number.
+          others=$(compgen -e | grep -E '^(RUSTY_V8|V8)_' | grep -vxF RUSTY_V8_ARCHIVE_SHA256 | tr '\n' ' ' || true)
+          [ -z "$others" ] || { echo "::error::Set here: $others. Take that away: .cargo/config.toml says which V8 a package gets."; exit 1; }
+          grep -q "^$RUSTY_V8_ARCHIVE_SHA256  librusty_v8_ptrcomp_release_" .cargo/v8/SHA256SUMS ||
+            { echo "::error::RUSTY_V8_ARCHIVE_SHA256 is \"$RUSTY_V8_ARCHIVE_SHA256\", and .cargo/v8/SHA256SUMS has no such V8."; exit 1; }
+          ${{ matrix.script }}
       # As a tarball: an artifact forgets which files may be executed.
       - run: tar -czf worker.tgz -C target/package/${{ matrix.system }} isotape-worker
       - run: tar -czf symbols.tgz -C target/package/${{ matrix.system }} ${{ matrix.symbols }}
