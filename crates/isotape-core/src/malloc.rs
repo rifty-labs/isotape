@@ -1318,6 +1318,7 @@ pub(crate) fn make_cache() {
 mod tests {
     use super::*;
     use crate::control::Control;
+    use crate::kept_text::KeptText;
     use crate::output::SharedOutput;
     use crate::run::tests::is_alone;
 
@@ -2360,7 +2361,7 @@ mod tests {
         ) {
             return;
         }
-        const NAMES: [&str; 9] = [
+        const NAMES: [&str; 10] = [
             "nothing",
             "uncounted",
             "machine code",
@@ -2369,12 +2370,13 @@ mod tests {
             "control",
             "spare",
             "output",
+            "a text",
             "an isolate",
         ];
         static ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
-        static RUNNING: OnceLock<(Control, SharedOutput)> = OnceLock::new();
+        static RUNNING: OnceLock<(Control, SharedOutput, KeptText)> = OnceLock::new();
         extern "C" fn ask(which: *mut c_void) -> *mut c_void {
-            let (control, output) = RUNNING.get().unwrap();
+            let (control, output, text) = RUNNING.get().unwrap();
             owner::set(Arc::as_ptr(ACCOUNT.get().unwrap()));
             match NAMES[which.addr()] {
                 "uncounted" => uncounted(|| _ = black_box(1)),
@@ -2384,6 +2386,7 @@ mod tests {
                 "control" => drop(crate::control::tests::lock(control)),
                 "spare" => drop(crate::spare::lock_for_tests()),
                 "output" => drop(output.take()),
+                "a text" => text.was_refused(),
                 "an isolate" => _ = crate::heap::empty_the_store_for_the_bound(),
                 _ => (),
             }
@@ -2397,6 +2400,7 @@ mod tests {
             (
                 Control::new(time, time, Account::default()),
                 SharedOutput::new(0),
+                KeptText::from("1"),
             )
         });
         let nothing = written(ask, 0);
