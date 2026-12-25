@@ -48,7 +48,7 @@ const MACHINE_CODE: usize = if cfg!(target_arch = "aarch64") {
 
 /// For what no line of the table is for: V8's own tables, stacks, what `malloc` keeps for the next block, and the gaps that
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
-/// of it. The little more that V8 can give a stopped program comes from here too: 16 MiB for one. All can have 256 together, which
+/// of it. The little more that V8 can give a stopped program comes from here too: 17 MiB for one. All can have some 256 together, which
 /// is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE) before that is over.
 const REST: usize = 512 * MIB;
 
@@ -82,11 +82,10 @@ impl Table {
 
 /// How often we look while programs run, at least. Nobody knows when: see [`Bound::within`].
 const EVERY: Duration = Duration::from_millis(250);
-/// If it is not far to the bound any more.
+/// If it is not far to the bound any more, or past it. Memory comes and goes between one count and the next, so nothing happens for one look
+/// past the bound. Nobody knows when the second one comes either: else a program could be past the bound for less than that each time.
 const SOON: Duration = Duration::from_millis(50);
 const NOT_FAR: isize = 256 * MIB.cast_signed();
-/// Past the bound: memory comes and goes between one count and the next, so nothing happens for one look.
-const AGAIN: Duration = Duration::from_millis(20);
 
 /// How many programs of one tenant are stopped one by one: as many as it has by default.
 const STEPS: usize = 8;
@@ -412,8 +411,10 @@ impl Bound {
 
     /// What docs/api.md has for the runs that are here now, and what the service has given.
     fn may_have(&self) -> isize {
+        // This first: a run that gets the isolate made ahead has its own part before the part of that one goes.
+        let known = KNOWN.load(Ordering::Acquire).cast_signed();
         let (runs, limits) = (RUNS.load(Ordering::Acquire), LIMITS.load(Ordering::Acquire));
-        self.table.sum(runs, limits) + KNOWN.load(Ordering::Acquire).cast_signed()
+        self.table.sum(runs, limits) + known
     }
 
     fn ask_how_much(&mut self) -> io::Result<Found> {
@@ -502,8 +503,7 @@ impl Bound {
         let next = now
             + match is {
                 Where::Far => self.within(EVERY, now),
-                Where::Near => self.within(SOON, now),
-                Where::Past => AGAIN,
+                Where::Near | Where::Past => self.within(SOON, now),
             };
         self.next = Some(next);
         (step, next)
@@ -682,16 +682,21 @@ mod tests {
     fn nobody_goes_for_one_look() {
         let (mut bound, now) = (bound(), Instant::now());
         let mut step = |excess| bound.step(at(excess), Nobody, false, now);
-        for (excess, most) in [(-NOT_FAR, EVERY), (0, SOON)] {
+        let mut last = now;
+        for (excess, goes, most) in [
+            (-NOT_FAR, Step::Nothing, EVERY),
+            (0, Step::Nothing, SOON),
+            (1, Step::Nothing, SOON),
+            (0, Step::Nothing, SOON),
+            (1, Step::Nothing, SOON),
+            (1, Step::One, SOON),
+        ] {
             let (step, next) = step(excess);
-            assert_eq!(step, Step::Nothing);
+            assert_eq!(step, goes);
             assert!((most / 5..=most).contains(&(next - now)));
+            last = next;
         }
-        assert_eq!(step(1), (Step::Nothing, now + AGAIN));
-        assert_eq!(step(0).0, Step::Nothing);
-        assert_eq!(step(1).0, Step::Nothing);
-        assert_eq!(step(1), (Step::One, now + AGAIN));
-        assert_eq!(bound.next, Some(now + AGAIN));
+        assert_eq!(bound.next, Some(last));
     }
 
     /// One tenant can pay with all it has there. Of several nobody is chosen.
@@ -753,7 +758,7 @@ mod tests {
             }
             now = next;
         }
-        assert!(went[1] - went[0] >= PATIENCE / 8);
+        assert!(went[1] - start >= PATIENCE + PATIENCE / 8);
     }
 
     /// Looks until all have to go, each time at what `finds` says for the time that has passed. Says when that was.
@@ -765,7 +770,7 @@ mod tests {
         let mut now = start;
         loop {
             let passed = now - start;
-            assert!(passed < 10 * PATIENCE, "it stays there");
+            assert!(passed < 40 * PATIENCE, "it stays there");
             let (excess, leaves) = finds(passed);
             let (step, next) = bound.step(at(excess), leaves, are_strangers, now);
             if step == Step::All {
@@ -794,10 +799,11 @@ mod tests {
         are_strangers: bool,
         within: isize,
         [every, lasts]: [u128; 2],
+        leaves: Leaves,
     ) -> Duration {
         until_all_go(are_strangers, |passed| {
             let is_within = passed.as_micros() % every < lasts;
-            (if is_within { within } else { 1 }, Ended)
+            (if is_within { within } else { 1 }, leaves)
         })
     }
 
@@ -814,10 +820,25 @@ mod tests {
                     [20, 5],
                 ] {
                     let pulses = pulses.map(|ms| ms * 1000);
-                    let went = until_all_go_with_pulses(are_strangers, within, pulses);
+                    let went = until_all_go_with_pulses(are_strangers, within, pulses, Ended);
                     // With half of the time past it and one tenant that is 64 seconds, if the looks came evenly.
                     let most = if are_strangers { 5 } else { 10 };
                     assert!(went < most * PATIENCE, "{within} {pulses:?}: {went:?}");
+                }
+            }
+        }
+    }
+
+    /// So short a time past the bound that a second look at a fixed distance from the first would never find it.
+    #[test]
+    fn whoever_is_past_the_bound_for_a_few_milliseconds_each_time_does_not_stay() {
+        for are_strangers in [false, true] {
+            for within in [-NOT_FAR, 0] {
+                for leaves in [Nobody, Ended] {
+                    for lasts in [21_000, 24_000] {
+                        // It ends, which is all that this asks for.
+                        until_all_go_with_pulses(are_strangers, within, [40_000, lasts], leaves);
+                    }
                 }
             }
         }
@@ -829,7 +850,7 @@ mod tests {
         const TIMES: u32 = 50;
         for every in [125_000, 187_500, 250_000] {
             let all: Duration = (0..TIMES)
-                .map(|_| until_all_go_with_pulses(true, -NOT_FAR, [every, every / 2]))
+                .map(|_| until_all_go_with_pulses(true, -NOT_FAR, [every, every / 2], Ended))
                 .sum();
             // Half of the time past it, and a quarter of the other half comes back: 32 seconds.
             assert!(all / TIMES < 4 * PATIENCE, "{every}: {:?}", all / TIMES);
@@ -912,24 +933,39 @@ mod tests {
     /// What has come back is not taken off a second time when the process takes no more runs.
     #[test]
     fn whoever_was_past_the_bound_long_ago_has_all_its_time_when_nobody_comes_any_more() {
-        let (mut bound, start) = (bound(), Instant::now());
-        let mut now = start;
-        for (excess, leaves, lasts, expected) in [
-            (1, Ended, PATIENCE / 2, None),
-            (-NOT_FAR, Ended, 3 * PATIENCE, None),
-            (0, Nobody, 3 * SOON, Some(Step::NoMore)),
-            (1, Ended, PATIENCE - EVERY, None),
+        // Past the bound once and long after that near it, or near it for long and never past it.
+        for before in [
+            [(1, PATIENCE / 2), (-NOT_FAR, 3 * PATIENCE)],
+            [(0, PATIENCE - EVERY), (-NOT_FAR, EVERY)],
         ] {
-            let (began, mut found) = (now, None);
-            while now < began + lasts {
-                let (step, next) = bound.step(at(excess), leaves, true, now);
-                if step != Step::Nothing {
-                    assert_eq!(found.replace(step), None);
+            let (mut bound, start) = (bound(), Instant::now());
+            let mut now = start;
+            let mut run = |excess, leaves, lasts| {
+                let (began, mut steps) = (now, Vec::new());
+                while now < began + lasts {
+                    let (step, next) = bound.step(at(excess), leaves, true, now);
+                    steps.push(step);
+                    now = next;
                 }
-                now = next;
+                steps.retain(|step| *step != Step::Nothing);
+                steps
+            };
+            for (excess, lasts) in before {
+                assert_eq!(run(excess, Ended, lasts), []);
             }
-            assert_eq!(found, expected, "{excess}");
+            assert_eq!(run(0, Nobody, 3 * SOON), [Step::NoMore]);
+            assert_eq!(run(1, Ended, PATIENCE - EVERY), []);
         }
+    }
+
+    #[test]
+    fn the_looks_come_at_all_distances_and_not_only_at_some() {
+        let (bound, now) = (bound(), Instant::now());
+        let all = (0..500).map(|at| bound.within(EVERY, now + at * EVERY));
+        let (least, most) = all.fold((EVERY, Duration::ZERO), |(least, most), one| {
+            (least.min(one), most.max(one))
+        });
+        assert!(least < EVERY * 3 / 10 && most > EVERY * 9 / 10);
     }
 
     /// While no program is there the process is within its bound, and far from it.
@@ -1197,8 +1233,8 @@ mod tests {
             bound.step(at(1), Nobody, false, now + after).0
         };
         assert_eq!(step(Duration::ZERO), Step::Nothing);
-        assert_eq!(step(AGAIN + EVERY), Step::Nothing);
-        assert_eq!(step(2 * AGAIN + EVERY * 3 / 2), Step::One);
+        assert_eq!(step(SOON + EVERY), Step::Nothing);
+        assert_eq!(step(2 * SOON + EVERY * 3 / 2), Step::One);
     }
 
     #[test]
@@ -1316,7 +1352,7 @@ mod tests {
         let later = start + 10 * EVERY;
         assert_eq!(looks(Some(later), later), None);
         let all_go = Some(WornOut { all_go: true });
-        assert_eq!(looks(Some(later), later + AGAIN), all_go);
+        assert_eq!(looks(Some(later), later + SOON), all_go);
     }
 
     /// V8 may keep its pages for a while, and nobody is to go for those.

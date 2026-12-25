@@ -947,7 +947,7 @@ Whole numbers:
   programs end with `'process-memory'`. Which ones depends on whose they are, because nobody can say whose a gap is: one program takes and lets go, another keeps a block
   between, and neither may know.
   - **In the default placement** all are of one tenant. They end one after the other until it fits, first the one whose buffers have given back the
-    most bytes since it began. If eight had to end and it is too much once more before the 12 seconds below are all back, or if there is only one, all end, and the next run gets a new process.
+    most bytes since it began. If eight had to end and it is too much once more before all of the time below is back, or if there is only one, all end, and the next run gets a new process.
   - **In `'shared-process'` nobody is chosen: all runs of the process end,** and for a while each tenant that ever had a run in it has [processes of its own](#placement).
     Before it comes to that, when less than 256 MiB are free up to the bound, the process takes no more runs. Those inside go on with all their
     limits, and the next run gets a new process.
@@ -955,8 +955,8 @@ Whole numbers:
     itself, like all runs of a tenant in the default placement, never ends for what another tenant does. Use the default placement where that matters.
   - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others or replaces the process, but no longer than 12 seconds, and not if the process
     gets 256 MiB more meanwhile. The same goes for the heap of a program that has just ended, until V8 has given it back. After that two looks have to find
-    too much, 20 ms apart. The 12 seconds are for all such programs together, and come back only while the process is within its bound, four times as slowly as they went. In `'shared-process'` the
-    seconds that went near the bound, before it takes no more runs, are apart. In the default placement each
+    too much, up to 50 ms apart, and no program knows when they come. The 12 seconds are for all such programs together, and come back only while the process is within its bound, four times as slowly as they went. In `'shared-process'` the
+    seconds near the bound count too, until the process says that it takes no more runs: then they come back at once, and only those past the bound are gone. In the default placement each
     program that had to end for the bound adds 1.5 seconds and may bring another 256 MiB, because it is on its way out then too. But once 512 MiB have come on top in all, all end. If a program does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement), but not past those 12.
   - **An honest program can end for this too, if its neighbours leave very many tiny buffers behind.** The bound falls with each run that ends. But blocks of all programs lie
     in the same pages of memory, so the last one keeps the pages of the others if it has a block in each. We measured it with 125 MiB for each program: with buffers of
