@@ -93,8 +93,9 @@ const LARGE: usize = 8 * 1024;
 const SMALL_MORE: usize = 64 * MIB;
 
 /// The most that V8 needs to make one WebAssembly instance, whatever is in it. The program can hold all that it can have elsewhere when V8
-/// comes to it, so inside of that call its bound is as much higher. We know no way to more than 289 MiB, measured on ARM (macOS), and about
-/// 220 on x64: see the test `the_most_expensive_instance_we_know_fits`. While V8 compiles a piece of code it takes some 75 more, under no lock.
+/// comes to it, so inside of that call its bound is as much higher. We know no way to more than about 155 MiB on x64, and 113 can come on top
+/// for tables of the whole process: see the test `the_most_expensive_instance_we_know_fits`, which holds both on ARM too. While V8 compiles a
+/// piece of code for a type it takes much more for a moment, 324 MiB for the worst we know. A program can be lost there, but V8 holds no lock then.
 pub(crate) const MOST_OF_AN_INSTANCE: usize = 320 * MIB;
 
 /// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a
@@ -415,7 +416,7 @@ impl Account {
     fn may_go_on_to(&self) -> usize {
         const OWN: usize = LOSE_AT + SMALL_MORE;
         match isolate::at_work_here() {
-            // V8 does not say what it was doing before, so it can have been an instance if the program has begun one. Elsewhere it holds no more
+            // Also while V8 only opens a page of the heap. It does not say what it was doing before, so it can have been an instance if the program has begun one. Elsewhere it holds no more
             // than `OWN` when a collection begins, and what V8 takes for that is gone at its end.
             AtWork::Collecting if self.instance.load(Ordering::Relaxed) == 0 => OWN,
             AtWork::Collecting => OWN + MOST_OF_AN_INSTANCE,
@@ -2372,7 +2373,7 @@ mod tests {
         ) {
             return;
         }
-        const NAMES: [&str; 10] = [
+        const NAMES: [&str; 11] = [
             "nothing",
             "uncounted",
             "machine code",
@@ -2382,6 +2383,7 @@ mod tests {
             "spare",
             "output",
             "a text",
+            "watchdog",
             "an isolate",
         ];
         static ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
@@ -2398,6 +2400,7 @@ mod tests {
                 "spare" => drop(crate::spare::lock_for_tests()),
                 "output" => drop(output.take()),
                 "a text" => text.was_refused(),
+                "watchdog" => drop(crate::watchdog::lock_for_tests()),
                 "an isolate" => _ = crate::heap::empty_the_store_for_the_bound(),
                 _ => (),
             }

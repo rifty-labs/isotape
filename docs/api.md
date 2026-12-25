@@ -113,8 +113,8 @@ export interface IsotapeOptions {
   said, and longer if it [does not stop](#limits) or its [compiled form](#calling-the-same-function-many-times) is being made. Only the sum
   counts, not each line: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the process: by a very long string or array, or by
   [many large ones](#limits). Two lines have a bound of their own besides. Of working memory programs are stopped at 2 GiB, and past 3 the
-  process [ends](#limits) as soon as one of those asks for more, unless V8 is at something that it cannot stop. A hostile program can have 320 MiB more than its
-  576 for the length of one such call, and the bound of the process does not grow with that. For machine code they are stopped when [little of its room](#limits) is free.
+  process [ends](#limits) as soon as one of those asks for more, unless V8 is at something that it cannot stop. While V8 makes a WebAssembly instance, and in
+  collections after that, a hostile program can have 320 MiB more than its 576. It is told to stop then, but what it holds is there until it has. The bound of the process does not grow with that. For machine code they are stopped when [little of its room](#limits) is free.
 
   To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared bytes, in full for each run that gets them, and the environment that it keeps
   [loaded for the next run](#what-a-run-costs), with its `ArrayBuffer`s: none with [`keepReady: 'nothing'`](#isotape), at most 64 MiB with `'auto'`, and with `'everything'` up to 360 MiB and the `ArrayBuffer`s. The bound grows by as much,
@@ -156,7 +156,7 @@ export interface IsotapeOptions {
   `Uint8Array` the program keeps, up to a sixteenth of that; all shared bytes that a process has used, until you have
   released them and the last run that needs them has ended, so for a while the old and the new table if you
   replace one; the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole
-  memory pages; the working memory of V8, up to 576 MiB for a program, [896](#limits) for the length of one call, and rarely more than a few; small blocks
+  memory pages; the working memory of V8, up to 576 MiB for a program, in one case [896](#limits), and rarely more than a few; small blocks
   that were [freed and are kept](#placement), usually well below 1 MiB for a program; the
   margin by which a program can pass its [limits](#limits); and all that a program which does not stop still
   holds after its run has ended, working memory and shared bytes too, also released ones, for
@@ -942,13 +942,13 @@ Whole numbers:
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
   There is one exception: V8 cannot stop while it collects garbage, or makes a WebAssembly module or instance. A
   program that was in the middle of that when it was told may finish it (a collection also if it begins later), up to a bound for all that
-  it holds then: 576 MiB, for a module only what isotape has foreseen for it and 64 MiB if that is less, and 896 for an instance, or for a collection once the
+  it holds then: 576 MiB, for a module only what it had before, what isotape has foreseen for the module and 64 MiB, if that is less, and 896 for an instance, or for a collection once the
   program has begun to make an instance. So with many such programs at once all together can have more than 3 GiB. That counts toward [the bound of the whole
   process](#limits), which has no room of its own for it and ends them if it is too much. After it was told, a program
   can make no new module, instance or tag: it gets a `RangeError`.
   Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  (576 if it does so in small pieces, or for a collection or a module of WebAssembly, and 896 [in an instance](#limits)) inside one of them cannot go on. Its run reports `'memory'`, unless it had
+  (576 if it does so in small pieces, or for a collection or a module of WebAssembly, and 896 in an instance, or in a collection once it has begun one) inside one of them cannot go on. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. Only the system knows of
@@ -2179,7 +2179,7 @@ It works as in a browser, with these differences:
   bound, the run ends with `limit: 'memory'`, also during `WebAssembly.validate`. **Machine code counts until the program ends, also
   of modules that are gone:** compile a module once and make instances of it, not the same module again and again.
 - **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types, or
-  about 1,000 types of functions with a thousand parameters each, or 250 with a thousand results. One more is a `RangeError` that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an
+  about 350 types of functions with a thousand parameters each, or 130 with a thousand results. One more is a `RangeError` that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an
   instance that failed, and those that are gone. The types of a module count each time it is compiled. A
   `WebAssembly.Tag` counts as 25 types, so a program that defines nothing else can make 1,008.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A

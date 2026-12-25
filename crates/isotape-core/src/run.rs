@@ -2926,10 +2926,10 @@ pub(crate) mod tests {
         const GATE_AND_IMPORT: (usize, usize) = (256 << 20, 64 + 4 * 80);
         /// How many values a function has, and how many different types are measured at once. Of small ones it takes more to see what one
         /// needs. All together have to fit into what one program can define.
-        const LENGTHS: [(usize, usize); 4] = [(1, 40), (10, 40), (100, 20), (992, 2)];
+        const LENGTHS: [(usize, usize); 4] = [(1, 40), (10, 40), (100, 8), (992, 1)];
         /// i32, i64, f32, f64, v128, and references: to functions, to anything of JavaScript, to anything of WebAssembly, to small numbers, and
         /// to the first type of the module.
-        const KINDS: [&[u8]; 10] = [
+        const KINDS: [&[u8]; 14] = [
             &[0x7f],
             &[0x7e],
             &[0x7d],
@@ -2940,7 +2940,17 @@ pub(crate) mod tests {
             &[0x6e],
             &[0x6c],
             &[0x63, 0],
+            &[0x6d],
+            &[0x6b],
+            &[0x64, 0x70],
+            &[0x64, 0x6d],
         ];
+        /// The last four are to what can be compared, to structures, and two that are never null. With more of them V8 takes so much for a moment, while
+        /// it compiles one, that the program would have to stop.
+        const MOST_OF_THE_LAST: usize = 400;
+        /// What can come on top: V8's list of what the whole process imports may need a new table just then, of 107 MiB at 6.6 million entries, which it takes
+        /// many programs to make. And V8 has a copy of the imports, of 8 bytes for each.
+        const ON_TOP: usize = 113 << 20;
         /// With these in it V8 makes only something small, whatever else is there.
         const VECTOR: &[u8] = &[0x7b];
         if !is_alone("run::tests::the_most_expensive_instance_we_know_fits") {
@@ -2973,25 +2983,30 @@ pub(crate) mod tests {
             // For a function that is not a usual one it also compiles a piece of machine code for each type.
             let mut most = (0, String::new());
             for (length, types) in LENGTHS {
+                let less = length.min(MOST_OF_THE_LAST);
                 let of_all = |first: usize| {
                     let of_all = KINDS.into_iter().filter(|kind| *kind != VECTOR).cycle();
-                    of_all.skip(first).take(length).collect::<Vec<_>>().concat()
+                    let values = of_all.skip(first).take(less).collect::<Vec<_>>();
+                    (less, values.concat())
                 };
+                let (none, compared) = ((0, Vec::new()), (less, [0x6d].repeat(less)));
                 let mut shapes = vec![
-                    (of_all(0), Vec::new()),
-                    (Vec::new(), of_all(0)),
+                    (of_all(0), none.clone()),
+                    (none.clone(), of_all(0)),
                     (of_all(0), of_all(1)),
+                    ((length, [0x70].repeat(length)), compared.clone()),
+                    ((length, [0x7d].repeat(length)), compared),
                 ];
-                for kind in KINDS {
-                    shapes.push((kind.repeat(length), Vec::new()));
-                    shapes.push((Vec::new(), kind.repeat(length)));
+                for (i, kind) in KINDS.into_iter().enumerate() {
+                    let length = if i < KINDS.len() - 4 { length } else { less };
+                    shapes.push(((length, kind.repeat(length)), none.clone()));
+                    shapes.push((none.clone(), (length, kind.repeat(length))));
                 }
                 for (parameters, results) in shapes {
-                    let count = |values: &[u8]| if values.is_empty() { 0 } else { length };
                     let module = with_types(
                         types,
-                        (count(&parameters), &parameters),
-                        (count(&results), &results),
+                        (parameters.0, &parameters.1),
+                        (results.0, &results.1),
                     );
                     let size = wasm_size::of(&module, &mut DefaultHasher::new());
                     let bytes = v8::ArrayBuffer::new_backing_store_from_vec(module).make_shared();
@@ -3007,18 +3022,15 @@ pub(crate) mod tests {
                     let imports = gate.saturating_sub(size.kept / types * times) / import;
                     let of_a_program = of_types + imports * entry;
                     if of_a_program > most.0 {
-                        most = (
-                            of_a_program,
-                            format!("{length}: {parameters:x?} -> {results:x?}"),
-                        );
+                        most = (of_a_program, format!("{parameters:x?} -> {results:x?}"));
                     }
                 }
             }
             let (most, shape) = most;
             // Else V8 does something else here, and this says nothing.
-            assert!(entry > 50 && most > 150 << 20, "{entry}, {most}");
+            assert!(entry > 50 && most > 120 << 20, "{entry}, {most}");
             assert!(
-                most < malloc::MOST_OF_AN_INSTANCE,
+                most + ON_TOP < malloc::MOST_OF_AN_INSTANCE,
                 "{} MiB, {entry} for an import, {shape}",
                 most >> 20
             );
