@@ -777,6 +777,11 @@ Whole numbers:
     another one keeps a few buffers between those that it takes and lets go. That can be a second hostile tenant, or an honest program
     whose cache grows at the right moment. The process stays within its bound, but this can happen again in the next one, for
     as long as you let the hostile tenant run. Use the default placement where that matters.
+  - **The same goes for a tenant that hides what it keeps.** V8 has small blocks of its own for a program's objects, such as those of
+    `Intl`, and isotape looks at some of them only. From these it estimates what lies between all of them, and rather too little than too much:
+    no honest tenant is to lose a run by chance. So a program that mixes blocks on purpose can keep three times what isotape sees, or more. The process
+    stays within its bound. But the run of another tenant can end first, or all of them, and often nobody is known to have done it. Then nobody
+    gets processes of its own for it, and the same tenant can do it again in the next process.
   - Blocks that V8 keeps of programs that have [ended](#placement) can lie between gaps too, and nobody can be stopped for those. If
     there can be more than 256 MiB of such gaps, and less than 256 MiB are free up to the bound, the process takes no more runs and those in it go on.
     Only what these take after that can still bring it to the bound.

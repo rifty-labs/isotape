@@ -119,7 +119,9 @@ of its own, so nobody is stopped for it: whoever filled those blocks may be gone
 who has asked last, which a hostile tenant could turn against a neighbour. A gap counts for those
 who have let go at that place in memory and have a block there now. Counting what a program has let go, by the size of its
 blocks, was tried first: an honest one with much work paid for memory that went back long ago, and one that kept a block between those of others for theirs. The price: if a hostile tenant takes and lets go,
-and a program of another one keeps a few blocks between, maybe without knowing, both are within their share, and then all runs of the process go. That a locked worker may ask costs one descriptor on Linux,
+and a program of another one keeps a few blocks between, maybe without knowing, both are within their share, and then all runs of the process go. Of blocks under 4 KiB that are no buffers only some are looked at,
+and what the others keep is estimated. The estimate leans to too little: one that saw through a tenant who hides thin runs of pages behind full ones
+gave an honest one, in one process of a hundred, more than twice the gaps that it had. That a locked worker may ask costs one descriptor on Linux,
 of its own `/proc/self/status`, opened before the lock, and `pread64` for that alone. On macOS a process may ask for its own footprint (#57).
 
 ## 2026-12-24 In `'shared-process'` there are as many processes as the heaps of the runs need

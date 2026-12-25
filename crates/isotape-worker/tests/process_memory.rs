@@ -372,6 +372,55 @@ fn if_nobody_has_more_than_its_part_all_go() {
     service.close().assert_quiet();
 }
 
+/// V8 has a block of `malloc` for each of these objects, and only some of the blocks are looked at. This one takes many, lets go
+/// of all but one in each run of pages, and leaves some runs with many: those hide the others.
+const HIDES: &str = "export default async (_, host) => {
+    let all = [];
+    for (let i = 0; i < 4e5; i++) all.push(new Intl.Locale('en'));
+    const dense = all.length * 0.12;
+    const kept = all.filter((_, i) => i < dense ? i % 4 === 0 : i % 64 === 0);
+    all = [];
+    // V8 collects them when it has much to do.
+    const gone = new WeakRef(new Intl.Locale('en'));
+    while (gone.deref()) {
+      const garbage = [];
+      for (let i = 0; i < 100; i++) garbage.push(new Array(1e4).fill(1.5));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    await host.meet();
+    return kept.length;
+  }";
+
+/// We see about a third of these gaps, which is less than its part. So nobody is above it, and it is who has let go the most
+/// that goes. The neighbour has not, and hears nothing of it.
+#[test]
+fn whoever_hides_its_holes_does_not_get_past_the_bound() {
+    let mut service = with_little_room(7);
+    let neighbour = service.start(&Job {
+        buffers_mib: 8,
+        ..job(1, WAITS)
+    });
+    let call = service.call_of(neighbour);
+    // Each keeps about 80 MiB, and they may have 32.
+    let hostile = [(); 6].map(|()| {
+        service.start(&Job {
+            heap_mib: 256,
+            buffers_mib: 32,
+            ..job(99, HIDES)
+        })
+    });
+    let (first, ended) = service.first_end_of(&hostile);
+    ended.assert_limit("process-memory");
+    for run in hostile.into_iter().filter(|run| *run != first) {
+        service.cancel(run);
+        // Or it had to go as well.
+        service.end_of(run);
+    }
+    service.answer(&call, &Model::Undefined);
+    service.end_of(neighbour).assert_value("\"done\"");
+    goes_on(service);
+}
+
 /// A cache that has been large, and now holds one entry in ten, whichever.
 const HONEST_CACHE: &str = "export default async (seed, host) => {
     const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
