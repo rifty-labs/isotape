@@ -626,6 +626,7 @@ pub(crate) fn act(
     } else {
         Leaves::Nobody
     };
+    let least = bound.least;
     let (step, next) = bound.step(found, leaves, are_strangers, now);
     let all_go = match step {
         Step::Nothing => return (Some(next), None),
@@ -636,9 +637,11 @@ pub(crate) fn act(
                 return (Some(next), None);
             }
             None => {
-                // As after `Step::All`.
+                // As after `Step::All`: nobody waits for one that goes.
                 bound.is_worn_out = true;
                 bound.was = Where::Past;
+                bound.steps -= 1;
+                bound.least = least.map(|least| least.map(|least| least.least(found)));
                 true
             }
         },
@@ -1410,6 +1413,30 @@ mod tests {
             assert_eq!(looks(at_look), Some(WornOut { all_go: true }), "{at_look}");
             assert!(lock(&BOUND).as_ref().unwrap().is_worn_out);
         }
+    }
+
+    /// Nobody was chosen, so the others wait no longer for that one, and what has come on top stays on top.
+    #[test]
+    fn nobody_gets_more_patience_for_a_last_one_that_had_to_go() {
+        if !is_alone("process::tests::nobody_gets_more_patience_for_a_last_one_that_had_to_go") {
+            return;
+        }
+        static HELD: AtomicUsize = AtomicUsize::new(1 << 50);
+        bound_process(|| Ok(HELD.load(Ordering::Relaxed) as u64));
+        let start = Instant::now();
+        let looks = |at_look, running: &[&Arc<Account>]| {
+            let now = start + at_look * SOON;
+            act(look(now).unwrap(), running, None, now).1
+        };
+        let (last, next) = (Arc::new(Account::of(1)), Arc::new(Account::of(1)));
+        assert_eq!(looks(0, &[&last]), None);
+        HELD.fetch_add(MEANWHILE.cast_unsigned() + MIB, Ordering::Relaxed);
+        let all_go = Some(WornOut { all_go: true });
+        assert_eq!(looks(1, &[&last]), all_go);
+        assert_eq!(lock(&BOUND).as_ref().unwrap().steps, 0);
+        // It has not heard that yet when one comes that was on its way.
+        last.stop_for_all();
+        assert_eq!(looks(2, &[&last, &next]), all_go);
     }
 
     /// One thread says that a program has ended, and another that its isolate is gone.
