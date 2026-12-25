@@ -36,7 +36,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
@@ -132,8 +132,8 @@ const HAS_COLLECTED: u8 = 2;
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// What programs have of that whose threads are lost. The watchdog no longer knows them, and nothing can be done about it
-/// before the process ends.
-static LOST: AtomicUsize = AtomicUsize::new(0);
+/// before the process ends. For a moment it is less than nothing if one comes back while it is counted here.
+static LOST: AtomicIsize = AtomicIsize::new(0);
 
 /// The isolate is gone, so the thread came back. It is not lost any more, whoever is about to say so.
 const GONE: usize = usize::MAX;
@@ -405,24 +405,23 @@ impl Code {
     }
 
     fn lose_with(&self, open: usize) {
-        // In this order: `end` takes off only what is there.
-        LOST.fetch_add(open, Ordering::Relaxed);
         let is_first = self
             .lost
             .compare_exchange(0, open, Ordering::Relaxed, Ordering::Relaxed);
-        if is_first.is_err() {
-            LOST.fetch_sub(open, Ordering::Relaxed);
+        if is_first.is_ok() {
+            // In this order: whoever sees it here counts it nowhere else.
+            LOST.fetch_add(open as isize, Ordering::Release);
         }
     }
 
     /// Its isolate is gone, and its pages with it.
     pub(crate) fn end(&self, slot: usize) {
-        self.set(0);
-        has_taken(slot);
         let lost = self.lost.swap(GONE, Ordering::Relaxed);
         if lost != 0 && lost != GONE {
-            LOST.fetch_sub(lost, Ordering::Relaxed);
+            LOST.fetch_sub(lost as isize, Ordering::Relaxed);
         }
+        self.set(0);
+        has_taken(slot);
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -513,29 +512,26 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     } else {
         PATIENCE_WITHOUT_ROOM
     };
-    let codes = || {
-        let codes = runs.iter().zip(&asked);
-        codes.map(|(run, asked)| (run, &run.control.memory.javascript, *asked))
-    };
     loop {
-        // Once for all that follows.
-        let has: Vec<usize> = codes()
-            .map(|(_, code, _)| code.open.load(Ordering::Acquire))
+        // First: whoever is lost by then is not counted among the others too.
+        let lost = LOST.load(Ordering::Acquire);
+        // What each has is read once for all that follows.
+        let codes: Vec<_> = (runs.iter().zip(&asked))
+            .map(|(run, asked)| (run, &run.control.memory.javascript, *asked))
+            .filter(|(_, code, _)| code.lost.load(Ordering::Relaxed) == 0)
+            .map(|(run, code, asked)| (run, code, asked, code.open.load(Ordering::Acquire)))
             .collect();
-        let run_on: usize = codes()
-            .zip(&has)
-            .filter(|((run, ..), _)| !run.control.leaves_soon(now, patience))
-            .map(|(_, has)| has)
+        let run_on: usize = (codes.iter())
+            .filter(|(run, ..)| !run.control.leaves_soon(now, patience))
+            .map(|(.., has)| has)
             .sum();
-        let stays = run_on + LOST.load(Ordering::Relaxed);
-        if stays <= MARK {
+        if run_on.saturating_add_signed(lost) <= MARK {
             return again;
         }
         // Nor one that an exception has ended: it hears no order any more.
-        let (running, holds): (Vec<_>, Vec<_>) = codes()
-            .zip(&has)
-            .filter(|((run, ..), _)| !run.control.memory.is_over() && !run.control.is_stopped())
-            .map(|((run, code, asked), &has)| {
+        let (running, holds): (Vec<_>, Vec<_>) = (codes.iter())
+            .filter(|(run, ..)| !run.control.memory.is_over() && !run.control.is_stopped())
+            .map(|&(run, code, asked, has)| {
                 let holds = Holds {
                     tenant: run.control.memory.tenant(),
                     counts: has.saturating_sub(code.guaranteed.load(Ordering::Relaxed)),
@@ -549,8 +545,8 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         // These were read one after the other. If nobody has less by now, they had all this at the same moment, and it is still
         // too much. And if there was much room, who has been asked is asked again before anybody is stopped.
         let has_less =
-            |((_, code, _), has): ((_, &Code, _), &usize)| code.open.load(Ordering::Acquire) < *has;
-        if codes().zip(&has).any(has_less) || rooms() != had_room {
+            (codes.iter()).any(|(_, code, _, has)| code.open.load(Ordering::Acquire) < *has);
+        if has_less || LOST.load(Ordering::Relaxed) < lost || rooms() != had_room {
             return again;
         }
         // All that have more than their part.
@@ -828,10 +824,11 @@ pub(crate) mod tests {
         let half = MARK / MIB / 2;
         let runs = [with_code(1, 1, 0, half), with_code(2, 1, half, half)];
         let [late, other] = &runs;
-        let now = Instant::now();
+        let before = Instant::now();
         late.control.stop(Stop::Cancelled);
-        let is_stopped_after = |time| {
-            look(&runs, now + time);
+        let after = Instant::now();
+        let is_stopped_at = |time| {
+            look(&runs, time);
             other.control.memory.is_over()
         };
         let code = Some((code_of(other), 2));
@@ -840,10 +837,10 @@ pub(crate) mod tests {
             at(2 * half * MIB / PIECE),
             WAIT_BELOW - open()
         ));
-        assert!(!is_stopped_after(2 * PATIENCE_WITHOUT_ROOM));
+        assert!(!is_stopped_at(before + 2 * PATIENCE_WITHOUT_ROOM));
         assert!(opened(code, at(WAIT_BELOW / PIECE), PIECE));
-        assert!(!is_stopped_after(PATIENCE_WITHOUT_ROOM / 2));
-        assert!(is_stopped_after(2 * PATIENCE_WITHOUT_ROOM));
+        assert!(!is_stopped_at(before + PATIENCE_WITHOUT_ROOM / 2));
+        assert!(is_stopped_at(after + PATIENCE_WITHOUT_ROOM));
     }
 
     /// Whoever has collected is stopped if the range fills again, but not if there was room meanwhile. The watchdog may not
@@ -1062,7 +1059,7 @@ pub(crate) mod tests {
         code.set(3 * PIECE);
         code.lose();
         code.lose();
-        assert_eq!(LOST.load(Ordering::Relaxed), 3 * PIECE);
+        assert_eq!(LOST.load(Ordering::Relaxed), 3 * PIECE as isize);
         code.end(1);
         assert_eq!((LOST.load(Ordering::Relaxed), open()), (0, 0));
         // It came back while the watchdog gave it up, and that had read what it had.
@@ -1090,6 +1087,73 @@ pub(crate) mod tests {
         assert!(ONCE_MEASURED.take().is_none());
         assert_eq!(are_over(&runs), [false, false]);
         assert!(open() > ASK_AGAIN_BELOW);
+    }
+
+    /// A thread that was lost comes back, and its isolate goes.
+    #[test]
+    fn nobody_is_stopped_for_what_a_lost_thread_gives_back_by_then() {
+        if !is_alone("code::tests::nobody_is_stopped_for_what_a_lost_thread_gives_back_by_then") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [with_code(1, 1, 0, half), with_code(2, 1, half, half - 4)];
+        for run in &runs {
+            code_of(run).ask();
+            code_of(run).has_collected();
+        }
+        let lost = Code::default();
+        lost.set(8 * MIB);
+        lost.lose();
+        ONCE_MEASURED.set(Some(Box::new(move || lost.end(3))));
+        look(&runs, Instant::now());
+        assert!(ONCE_MEASURED.take().is_none());
+        assert_eq!(are_over(&runs), [false, false]);
+        assert!(open() > ASK_AGAIN_BELOW);
+    }
+
+    /// The watchdog still has it among its programs until its loss is reported.
+    #[test]
+    fn a_program_whose_loss_is_being_reported_counts_once() {
+        if !is_alone("code::tests::a_program_whose_loss_is_being_reported_counts_once") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let third = MARK / MIB / 3 + 1;
+        let runs = [
+            with_code(1, 1, 0, third + 4),
+            with_code(2, 1, third + 4, third),
+            with_code(3, 1, 2 * third + 4, third),
+        ];
+        for run in &runs {
+            code_of(run).ask();
+            code_of(run).has_collected();
+        }
+        code_of(&runs[0]).lose();
+        look(&runs, Instant::now());
+        // One is enough. The lost one has the most, but to stop it would give no room.
+        let are_over = are_over(&runs);
+        assert!(!are_over[0] && are_over[1] != are_over[2], "{are_over:?}");
+    }
+
+    /// Another thread says that it is lost, and it comes back at the same moment.
+    #[test]
+    fn what_comes_back_before_it_is_counted_as_lost_does_no_harm() {
+        if !is_alone("code::tests::what_comes_back_before_it_is_counted_as_lost_does_no_harm") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        code_of(&runs[0]).ask();
+        code_of(&runs[0]).has_collected();
+        let lost = Code::default();
+        lost.lost.store(8 * MIB, Ordering::Relaxed);
+        lost.end(3);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [false]);
+        LOST.fetch_add(8 * MIB as isize, Ordering::Relaxed);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [true]);
     }
 
     /// Also if another one takes all that at once.
