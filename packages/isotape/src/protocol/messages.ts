@@ -69,11 +69,11 @@ export interface RunLimits extends SetupLimits {
   readonly hostCalls: number;
 }
 
-/** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 /** What is kept ready before there is a run for it. The place of each is its number in the protocol. */
 export const keepReadyNames = ["nothing", "auto", "everything"] as const;
 export type KeepReady = (typeof keepReadyNames)[number];
 
+/** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
   /** The same for all runs of one tenant, and different for two tenants with runs at a time. */
   readonly tenant: number;
