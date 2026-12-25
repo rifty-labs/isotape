@@ -72,7 +72,8 @@ export interface IsotapeOptions {
 - **Waiting.** Runs over `maxRuns` or `maxRunsPerTenant` wait. Those of one tenant get their places in the order of
   the calls. Programs that run at the same time may begin and end in any order: if one must come after another, wait for
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
-  its next run if that is ahead of theirs.
+  its next run if that is ahead of theirs. That goes also while a [compiled form](#calling-the-same-function-many-times) is made there: the others wait for
+  that too, usually some milliseconds, and about a minute at most if a program has broken out of V8 and owns the process.
   Tenants with waiting runs take turns, whether places in `maxRuns` are short or processes. While a run is the next of its
   tenant, each other tenant gets ahead of it at most once with something it could have used. That is one run, or up to `maxRunsPerTenant` at once if a new process has just been started for that tenant.
   Runs that take nothing the waiting one could use do not count, and there may be any number of them: while its tenant
@@ -618,6 +619,7 @@ Whole numbers:
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
   the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
+  A process that has not made a [compiled form](#calling-the-same-function-many-times) within a minute is ended too.
 - **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
   `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
@@ -695,7 +697,7 @@ Whole numbers:
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it. Nor is the time in which the
   [compiled form](#calling-the-same-function-many-times) is made after a run: that is on nobody's `cpuMs`. In each process it is one
-  thread for a tenant at a time, in one of its `maxRunsPerTenant` places, and once for each text for as long as the process keeps that.
+  thread for a tenant at a time, in one of its `maxRunsPerTenant` places, and [once for each text](#calling-the-same-function-many-times) as a rule.
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each
@@ -1520,7 +1522,8 @@ export interface CloseOptions {
 ```
 
 - **Start.** Processes start when needed, and one [ahead of time](#isotape). A worker process that waits for runs does not keep your service alive. A
-  program that [has not stopped](#limits) when its run ended does, until it stops or its process ends.
+  program that [has not stopped](#limits) when its run ended does, until it stops or its process ends. So does the making of a
+  [compiled form](#calling-the-same-function-many-times), usually some milliseconds. `close()` does not wait for it, unless a run does.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies
   the tables of its memory, and your service would stand still for that, the longer the larger it is. So it does this

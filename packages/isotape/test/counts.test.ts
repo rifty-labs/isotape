@@ -132,6 +132,8 @@ test("a run in a process that is there changes only of its output whether it kee
     }
   }
   await run("a");
+  // Its compiled form is made after this run, and until then a run of the tenant may wait for the process.
+  await until(() => seen.length >= 2);
   assert.deepEqual(seen, ["socket ref", "socket unref"]);
 });
 

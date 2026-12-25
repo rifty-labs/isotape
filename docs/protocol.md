@@ -147,8 +147,8 @@ service looks once a second. It ends a process that is still late when it looks 
 
 **Forms.** After the second run of a text the worker makes the compiled form that the next runs start from, on the thread of that run.
 Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and `back` when it is done. In between the service counts the run toward
-`maxRunsPerTenant`, since a thread of the tenant is at work, but not toward `maxRuns`. Other runs begin as always. A process
-that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
+`maxRunsPerTenant`, since a thread of the tenant is at work, but not toward `maxRuns`. Other runs begin as always. If the thread
+is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same

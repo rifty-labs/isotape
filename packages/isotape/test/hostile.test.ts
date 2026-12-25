@@ -495,6 +495,25 @@ test("a run whose forms are being made keeps its place among those of its tenant
   assert.equal((await second).status, "ok");
 });
 
+test("a process that makes forms stays for the next run of its tenant if that is ahead of the others", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 1 }), starterOf("makes forms for a while"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const ends: string[] = [];
+  const run = async (name: string, tenant: string) => {
+    assert.equal((await pool.run(request({ tenant }))).status, "ok");
+    ends.push(name);
+  };
+  const first = run("a1", "a");
+  const [process] = pool.state.processes;
+  const second = run("a2", "a").then(() => assert.equal(process!.taken, 2, "in the same process"));
+  await Promise.all([first, second, run("b", "b")]);
+  assert.deepEqual(ends, ["a1", "a2", "b"]);
+});
+
 test("a process that makes forms has a minute for it", time, async (t) => {
   const { worker, run, owner, early, late, gone } = lone(t, "makes forms");
   const heard: unknown[] = [];

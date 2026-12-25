@@ -231,6 +231,11 @@ export class WorkerProcess implements ChildOwner, Place {
     return this.#runs.size === 0;
   }
 
+  get makesForms(): boolean {
+    for (const { makesForms } of this.#staying.values()) if (makesForms) return true;
+    return false;
+  }
+
   get runs(): Iterable<Run> {
     return this.#runs.values();
   }
