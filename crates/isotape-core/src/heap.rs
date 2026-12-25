@@ -465,7 +465,12 @@ impl Claim {
         // Whether it has emptied the store when only the piece was missing, and if that was the last time. It does so at once, and
         // once more when those that it waits for have gone. Not for others: beside many short runs that would have no end.
         let mut emptied = None;
-        // `GIVEN_UP` while the isolate that no run waits for was still to go after that.
+        // `GIVEN_UP` while the isolate that no run waits for was still to go after that. Whoever gives that one up adds to it before
+        // the place is empty, so it is from before that. Others add to it too. Without our lock: V8 may have the other one.
+        let look_at_spare = || {
+            let before = GIVEN_UP.load(Ordering::Relaxed);
+            spare::is_going().then_some(before)
+        };
         let mut spare_goes = None;
         let mut until = None;
         let mut heap = lock();
@@ -512,22 +517,25 @@ impl Claim {
             }
             if may_begin {
                 let given_up = GIVEN_UP.load(Ordering::Relaxed);
+                if !is_short && spare_goes.is_some_and(|before| before != given_up) {
+                    drop(heap);
+                    spare_goes = look_at_spare();
+                    heap = lock();
+                    continue;
+                }
                 let left = || (nobodys(), BEYOND.load(Ordering::Acquire));
                 let to_empty = if is_short {
                     tried != Some((left(), given_up))
                 } else {
-                    emptied
-                        .is_none_or(|is_last| !is_last && !one_goes && spare_goes != Some(given_up))
+                    emptied.is_none_or(|is_last| !is_last && !one_goes && spare_goes.is_none())
                 };
                 if to_empty {
                     drop(heap);
                     let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
                     if !is_short {
-                        // Whoever gives it up adds to it before the place is empty. So this is from before that if it still goes, and
-                        // if not, what is read after the look has it.
-                        let before = GIVEN_UP.load(Ordering::Relaxed);
-                        spare_goes = spare::is_going().then_some(before);
+                        spare_goes = look_at_spare();
+                        // If it went meanwhile, what is read after the look has it.
                         let all_had_gone = !one_goes
                             && spare_goes.is_none()
                             && GIVEN_UP.load(Ordering::Relaxed) == given_up;
@@ -2595,6 +2603,57 @@ pub(crate) mod tests {
             one_more_ends();
         })));
         assert_eq!(sent_away(), (2, 0));
+    }
+
+    /// The thread that has V8 close its pages gives up an isolate of its own, and the run still waits for the one made ahead.
+    #[test]
+    fn a_run_empties_the_store_again_only_when_the_spare_isolate_has_gone() {
+        if !is_alone(
+            "heap::tests::a_run_empties_the_store_again_only_when_the_spare_isolate_has_gone",
+        ) {
+            return;
+        }
+        // Nothing goes on, so the run waits without a bound. Its isolate is there, so the run needs a piece.
+        let (ends, _isolate) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let run = limited_to(1024 * MIB);
+        ends.release();
+        let spare = spare::tests::about_to_make_one();
+        let before = counts::counts().isolates;
+        let looks = Arc::new(AtomicUsize::new(0));
+        let look = {
+            let looks = looks.clone();
+            move || {
+                looks.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        };
+        let run = thread::spawn(move || {
+            THEN.set(Some(Box::new(|| {
+                THEN.set(Some(Box::new(|| {
+                    assert!(close(RANGE_BYTES + READ_ONLY + 1000 * MIB + PIECE, PIECE));
+                })));
+            })));
+            run.take(&Arc::default(), look, || ()).map(drop)
+        });
+        let looks_again = || {
+            let before = looks.load(Ordering::Relaxed);
+            while looks.load(Ordering::Relaxed) < before + 3 {
+                assert!(!run.is_finished(), "it has not waited");
+                wake();
+                thread::yield_now();
+            }
+        };
+        while counts::counts().isolates == before {
+            thread::yield_now();
+        }
+        looks_again();
+        give_up(());
+        looks_again();
+        assert_eq!(counts::counts().isolates - before, 1);
+        drop(spare);
+        assert_eq!(run.join().unwrap(), Ok(()));
+        assert_eq!(counts::counts().isolates - before, 2);
     }
 
     /// Or a run would wait for it as long as it may.

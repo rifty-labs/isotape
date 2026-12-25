@@ -43,8 +43,8 @@ export interface Place {
   /** What they take of its heap, as `heapOf` has it. */
   readonly heapMiB: number;
   /**
-   * Whether a run found no room there, and one that was there then still goes on. Its programs have more than they count with here: those with
-   * many arrays of some 130 KiB can take twice their limit, and many times that if they make these shorter. Only the worker sees that, and nobody hears when they have it no
+   * Whether a run found no room there, and one that was there then still goes on. Its programs have more than they count with here, or have left what is free in
+   * small pieces: those with many arrays of some 130 KiB can take twice their limit, and many times that if they make these shorter. Only the worker sees that, and nobody hears when they have it no
    * more. So this says where to go last, and is never a reason to wait.
    */
   readonly isFull: boolean;

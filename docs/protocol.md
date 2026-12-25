@@ -128,7 +128,7 @@ So a `start` that fits once those are back waits for them, and its times start a
 `start` that does not fit even then is a bug of the service, and the worker ends loudly.
 
 A program can take more of the 4 GiB than its share while nobody needs that, and only the worker sees it. A run never waits
-for that program. The worker begins each run whose share is free, whichever came first, and otherwise:
+for that program. The worker begins each run whose share is free and that finds a large enough piece, whichever came first, and otherwise:
 
 - It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
 - If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
@@ -140,7 +140,7 @@ for that program. The worker begins each run whose share is free, whichever came
   there it begins all the same.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
-another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
+another process, see `docs/api.md`, "Placement". As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
 not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
 is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
 process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.
