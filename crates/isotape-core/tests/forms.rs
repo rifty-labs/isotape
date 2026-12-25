@@ -148,8 +148,7 @@ fn a_run_after_which_forms_are_made_says_so_and_when_that_is_done() {
             panic!("the program leaves next to nothing");
         }
         fn ended(&self, body: Vec<u8>) {
-            // Before the three times.
-            let makes_forms = body[body.len() - 25] == 8;
+            let makes_forms = Ended::read(&body).makes_forms;
             let made = counts().forms_made;
             self.0.send(Said::Ended { makes_forms, made }).unwrap();
         }
