@@ -2478,7 +2478,7 @@ pub(crate) mod tests {
     fn a_large_heap_in_pages_of_others_is_not_asked_to_collect() {
         // So that V8 makes no full collection of its own accord, after which everything would be counted, and closes no page
         // that it keeps, however slow the machine is.
-        let flags = "--initial-old-space-size=512 --memory-pool-timeout=100000";
+        let flags = "--initial-old-space-size=512 --memory-pool-timeout=100000 --expose-gc";
         if !is_alone_with(
             "run::tests::a_large_heap_in_pages_of_others_is_not_asked_to_collect",
             engine::abort,
@@ -2510,6 +2510,9 @@ pub(crate) mod tests {
                 let last; for (let i = 0; i < 5e6; i++) last = [i]"
             );
             evaluate(scope, &start);
+            // The next lines make few new objects. They fit into the room for those now, however much of it was in use: with a
+            // small collection in between, the pages up to then would be counted.
+            scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Minor);
             evaluate(
                 scope,
                 "for (const map of maps) for (let i = 1; i < 4100; i++) map.set(i, i)",
@@ -2520,6 +2523,8 @@ pub(crate) mod tests {
             let before = counts::counts().collected_when_asked;
             assert!(control.ask_to_collect(Instant::now()));
             isolate::collect_if_asked(scope);
+            // It is asked again though that may have been slow: here only its size counts.
+            control.garbage.take_longest();
             // Nor for its machine code.
             ask_for_code(&running);
             isolate::collect_if_asked(scope);
