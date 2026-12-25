@@ -151,6 +151,7 @@ pub use file::BytesFile;
 pub use heap::{heap_range, heap_sums};
 pub use kept_pages::{
     is_looking_after_kept_pages, look_after_kept_pages, look_after_kept_pages_every,
+    look_after_the_spare,
 };
 pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
@@ -165,7 +166,7 @@ pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
 pub use spare::keep_a_spare;
 #[doc(hidden)]
-pub use spare::{has_spare, keep_a_spare_beside};
+pub use spare::{has_spare, is_making_a_spare, keep_a_spare_beside};
 pub use text::Text;
 #[doc(hidden)]
 pub use watchdog::looks;
