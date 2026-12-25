@@ -14,7 +14,7 @@
 //! | V8 closes one | It does not say so. The count is right again after a collection of that program's garbage ([`Code::count`]), and when its isolate is gone. Until then it is too high, never too low. |
 //! | The range is filled past [`MARK`] | [`look`], on the thread of the watchdog: the tenant with the most beyond what is guaranteed, and of its programs the one with the most, is asked to collect its garbage. If that does not help it is stopped, and then the next. |
 //! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
-//! | It sits in one long call of V8's own code | It does not hear us. After [`garbage::PATIENCE`] it counts as one that was not asked for that reason. |
+//! | It sits in one long call of V8's own code | It does not hear us. After [`TO_COLLECT`] it counts as one that was not asked for that reason. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
 //!
 //! | V8 finds no room for a piece | It collects all garbage a last time, and gives the program up if it then finds none again. Before that try the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
@@ -48,7 +48,7 @@ use crate::garbage::Garbage;
 use crate::heap::{PIECE, SHARED_HEAP_BYTES, SLOTS};
 use crate::limits::HEAP_CUSHION;
 use crate::run::Running;
-use crate::{Limits, engine, garbage, watchdog};
+use crate::{Limits, engine, watchdog};
 
 const MIB: usize = 1024 * 1024;
 
@@ -93,6 +93,10 @@ const WAIT_BELOW: usize = MARK + RESERVE / 4;
 /// Once there is that much room again below the mark, programs may be asked again. Else one that takes and drops a little at the mark
 /// would have the same neighbour collect over and over.
 const ASK_AGAIN_BELOW: usize = MARK - RESERVE / 4;
+
+/// How long a program that was asked has to collect its garbage. Most need a tenth of that, and whoever once took long is not
+/// asked. One that waits for room must still be there when the next one has made some.
+const TO_COLLECT: Duration = LONGEST_WAIT.checked_div(2).unwrap();
 
 /// How long the code of a program that was told to stop counts as gone though it is not.
 const PATIENCE: Duration = Duration::from_millis(50);
@@ -284,7 +288,8 @@ fn add(bytes: usize) {
 
 fn give_back(bytes: usize) {
     let less = |all: usize| {
-        let has_room_again = all % ROOM > ASK_AGAIN_BELOW && all % ROOM - bytes <= ASK_AGAIN_BELOW;
+        // More often than it says does no harm: it is only compared with the last time.
+        let has_room_again = all % ROOM - bytes <= ASK_AGAIN_BELOW;
         let rooms = if has_room_again { ROOM } else { 0 };
         Some((all - bytes).wrapping_add(rooms))
     };
@@ -557,8 +562,8 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
             // Whoever was asked before has its time first.
             let has_time = |run: &Running| {
                 let at = run.control.asked_at();
-                // If it is not known, it is about to be told, or is ready this moment.
-                at.is_none_or(|at| now < at + garbage::PATIENCE)
+                // If that is not known, it was collecting for another reason when it was asked, and now does so for this.
+                at.is_none_or(|at| now < at + TO_COLLECT)
             };
             if (running.iter()).any(|(run, _, asked)| *asked == ASKED && has_time(run)) {
                 return again;
@@ -1032,11 +1037,13 @@ pub(crate) mod tests {
         ];
         let now = Instant::now();
         assert_eq!(asks_at(&runs, now), Some(0));
-        let soon = now + garbage::PATIENCE - Duration::from_millis(1);
+        let soon = now + TO_COLLECT - Duration::from_millis(1);
         assert_eq!(asks_at(&runs, soon), None);
-        let later = now + garbage::PATIENCE;
+        let later = now + TO_COLLECT;
         assert_eq!(asks_at(&runs, later), Some(1));
-        assert_eq!(asks_at(&runs, later), None);
+        // Its collection for another reason was over after that, so nobody knows any more when it was asked.
+        runs[1].control.has_collected();
+        assert_eq!(asks_at(&runs, later + TO_COLLECT), None);
         assert_eq!(are_over(&runs), [false, false]);
         code_of(&runs[1]).has_collected();
         assert_eq!(asks_at(&runs, later), None);

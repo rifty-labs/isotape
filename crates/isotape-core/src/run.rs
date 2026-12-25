@@ -2205,12 +2205,16 @@ pub(crate) mod tests {
     }
 
     fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
+        assert!(comes_to_its_end(scope, code));
+    }
+
+    fn comes_to_its_end(scope: &mut v8::PinScope<'_, '_>, code: &str) -> bool {
         let code = v8::String::new(scope, code).unwrap();
         let name = v8::String::empty(scope).into();
         let origin =
             v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
         let script = counts::script(scope, code, &origin).unwrap();
-        script.run(scope).unwrap();
+        script.run(scope).is_some()
     }
 
     /// V8 gives a program pages it has kept of others without a question to us, so its heap can be much larger than what we
@@ -2320,6 +2324,23 @@ pub(crate) mod tests {
                 "let is_refused = false; try { new ArrayBuffer(2 ** 32) } catch { is_refused = true }
                 if (!is_refused) throw 0",
             );
+            assert_eq!(WAITS.get(), 0);
+        });
+    }
+
+    /// One at its own limit is told to stop, and has little time for that. V8 collects its heap several times meanwhile.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_to_stop_waits_for_no_room_for_machine_code() {
+        if !is_alone("run::tests::whoever_has_to_stop_waits_for_no_room_for_machine_code") {
+            return;
+        }
+        let (other, _hears) = running(1);
+        collects_in(|scope, running| {
+            other.control.memory.javascript.fill_for_tests();
+            let fills = "const all = []; for (;;) all.push(new Array(1000).fill(1.5))";
+            assert!(!comes_to_its_end(scope, fills));
+            assert!(running.control.is_stopped());
             assert_eq!(WAITS.get(), 0);
         });
     }

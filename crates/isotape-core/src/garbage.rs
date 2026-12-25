@@ -52,8 +52,8 @@ const SLOW: Duration = Duration::from_millis(200);
 /// How much a program grows before the watchdog looks again.
 const STEP: usize = 8 * MIB;
 
-/// How long the others of the tenant wait for one that was asked. All others, if it was for machine code.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(1);
+/// How long the others of the tenant wait for one that was asked.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// What a program holds, and what of that can be garbage. Its thread writes. The watchdog reads, and lowers what
 /// was left. If both do so at once, one collection too many can come of it. The numbers guard nothing else, so relaxed
