@@ -43,6 +43,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hint::black_box;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{
@@ -50,12 +51,13 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::allocator::Budget;
 use crate::choose::{self, Holds};
 use crate::code::Code;
 use crate::outcome::Limit;
-use crate::{counts, engine, isolate, watchdog};
+use crate::{counts, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -101,8 +103,8 @@ const WAITER: usize = 64;
 
 const GRAIN: usize = 4096;
 
-/// When the running programs hold more than this together, some are stopped, see [`stop_largest`]. No
-/// eight programs reach it that stay below their own mark.
+/// When the running programs hold more than this together, with what ended ones have left, some are stopped, see
+/// [`stop_largest`]. No eight programs reach it that stay below their own mark.
 const PROCESS_STOP_AT: usize = 2048 * MIB;
 
 /// Past this, a program that has to stop is lost at its next block. Those that are not may pass it
@@ -130,6 +132,11 @@ pub(crate) fn too_much_left() -> bool {
 /// Looks at the whole table, so it is for the one time when the process is worn out. In return, neither the end of
 /// a program nor a `free` has to add anything up by tenant.
 pub(crate) fn who_left_the_most() -> Option<u32> {
+    most(left_by_tenant())
+}
+
+/// What the programs of each tenant have left that are gone. Looks at the whole table.
+fn left_by_tenant() -> HashMap<u32, usize> {
     // The locks of the table may be waited for by others, and a program must not be lost with one.
     uncounted(|| {
         let mut tenants = HashMap::new();
@@ -151,7 +158,7 @@ pub(crate) fn who_left_the_most() -> Option<u32> {
                 *tenants.entry(tenant).or_default() += bytes;
             }
         }
-        most(tenants)
+        tenants
     })
 }
 
@@ -182,7 +189,18 @@ pub(crate) struct Account {
     pub(crate) javascript: Code,
     /// Why its program has to stop, one of these. The first reason stays.
     over: AtomicU8,
+    /// [`IS_HERE`] and [`HAS_ENDED`].
+    stage: AtomicU8,
+    /// Its buffers, once it has an isolate.
+    buffers: OnceLock<Arc<Budget>>,
+    /// The programs of the process may be of several tenants.
+    is_among_strangers: bool,
 }
+
+/// Its isolate is there.
+const IS_HERE: u8 = 1;
+/// Its program has come to its end, or its thread is lost.
+const HAS_ENDED: u8 = 2;
 
 /// It need not.
 const NOT_OVER: u8 = 0;
@@ -190,6 +208,8 @@ const NOT_OVER: u8 = 0;
 const OVER_ITS_OWN: u8 = 1;
 /// It was among those that held the most when all together had too much, of this memory or of [machine code](crate::code).
 const OVER_TOGETHER: u8 = 2;
+/// All together had too much, nobody knows whose doing it is, and so all have to.
+const OVER_WITH_ALL: u8 = 3;
 
 // The numbers guard no other memory, so relaxed ordering is enough for all of them.
 impl Account {
@@ -200,9 +220,51 @@ impl Account {
         }
     }
 
+    pub(crate) fn among_strangers(self, is_among_strangers: bool) -> Self {
+        Self {
+            is_among_strangers,
+            ..self
+        }
+    }
+
+    pub(crate) fn is_among_strangers(&self) -> bool {
+        self.is_among_strangers
+    }
+
     /// Whether its program has to stop.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(Ordering::Relaxed) != NOT_OVER
+    }
+
+    /// The program has come to its end, or never will.
+    pub(crate) fn ends(&self) {
+        if self.stage.fetch_or(HAS_ENDED, Ordering::Relaxed) == IS_HERE {
+            process::one_leaves();
+        }
+    }
+
+    /// The isolate of the program is there from now on.
+    pub(crate) fn isolate_comes(&self, buffers: &Arc<Budget>) {
+        _ = self.buffers.set(buffers.clone());
+        if self.stage.fetch_or(IS_HERE, Ordering::Relaxed) == HAS_ENDED {
+            process::one_leaves();
+        }
+    }
+
+    /// It is gone, with all that it had.
+    pub(crate) fn isolate_goes(&self) {
+        let before = self.stage.fetch_and(!IS_HERE, Ordering::Relaxed);
+        process::one_is_gone(before & HAS_ENDED != 0);
+    }
+
+    /// How many bytes of buffers the program has given back so far.
+    pub(crate) fn let_go(&self) -> usize {
+        self.buffers.get().map_or(0, |buffers| buffers.let_go())
+    }
+
+    /// Whether its program has ended or has to: what it has is about to come back.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.is_over() || self.stage.load(Ordering::Relaxed) & HAS_ENDED != 0
     }
 
     /// Why its program has to stop, unless it was told to: then that is the reason.
@@ -210,6 +272,7 @@ impl Account {
         match self.over.load(Ordering::Relaxed) {
             NOT_OVER => None,
             OVER_TOGETHER => Some(Limit::ProcessMemory),
+            OVER_WITH_ALL => Some(Limit::ProcessMemoryOfAll),
             _ => Some(Limit::Memory),
         }
     }
@@ -229,14 +292,23 @@ impl Account {
         }
     }
 
+    /// Its program was told to stop. Nobody else has to go for what it still holds.
+    pub(crate) fn mark(&self) {
+        self.set_over(OVER_ITS_OWN);
+    }
+
     /// Its program has to stop so that the others have room. For the watchdog, which then tells it.
     pub(crate) fn stop_for_all(&self) {
         self.set_over(OVER_TOGETHER);
     }
 
-    /// Its program was told to stop. Nobody else has to go for what it still holds.
-    pub(crate) fn mark(&self) {
-        self.set_over(OVER_ITS_OWN);
+    /// The same, and all others of the process have to as well. Among those of one tenant that says nothing more.
+    pub(crate) fn stop_with_all(&self) {
+        self.set_over(if self.is_among_strangers {
+            OVER_WITH_ALL
+        } else {
+            OVER_TOGETHER
+        });
     }
 
     pub(crate) fn tenant(&self) -> u32 {
@@ -255,7 +327,7 @@ impl Account {
     /// Only the thread of the program adds, and only while the account is open.
     fn add(&self, bytes: usize) {
         let held = self.held.fetch_add(bytes * 2, Ordering::Relaxed) / 2 + bytes;
-        let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes + left();
         let is_new = held > STOP_AT && self.set_over(OVER_ITS_OWN);
         // The watchdog comes back by itself as long as there is too much in all.
         if is_new || total > PROCESS_STOP_AT && total - bytes <= PROCESS_STOP_AT {
@@ -286,9 +358,17 @@ impl Account {
     fn has_room(&self, size: usize) -> bool {
         let more = if size < LARGE { SMALL_MORE } else { 0 };
         self.held().saturating_add(size) <= LOSE_AT + more
-            && !(self.is_over()
-                && TOTAL.load(Ordering::Relaxed).saturating_add(size) > PROCESS_LOSE_AT + more)
+            && !(self.is_over() && held_and_left().saturating_add(size) > PROCESS_LOSE_AT + more)
     }
+}
+
+pub(crate) fn left() -> usize {
+    LEFT.load(Ordering::Relaxed).max(0).cast_unsigned()
+}
+
+/// What running programs hold, and what those have left that are gone.
+pub(crate) fn held_and_left() -> usize {
+    TOTAL.load(Ordering::Relaxed) + left()
 }
 
 /// For tests.
@@ -318,6 +398,11 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
     result
 }
 
+#[cfg(test)]
+pub(crate) fn pretend_left(bytes: usize) {
+    LEFT.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
+}
+
 /// For tests: does `body` while programs that are not there hold `bytes`.
 #[cfg(test)]
 pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R {
@@ -333,37 +418,80 @@ pub(crate) fn hold(account: &Account, bytes: usize) {
     account.add(bytes);
 }
 
-/// If the running programs hold too much together, marks some as [over](Account::is_over), until the
-/// others are within bounds. Returns whether they do.
-/// Whom: see [`choose::largest`].
-pub(crate) fn stop_largest(running: &[&Account]) -> bool {
-    let is_too_much = TOTAL.load(Ordering::Relaxed) > PROCESS_STOP_AT;
-    if is_too_much {
-        stop_until_the_rest_fits(running);
+/// Who left what, for [`stop_largest`]. To know it takes a look at the whole table, two million places, so it is
+/// apart: no start, end or cancel of a run may wait for that.
+#[derive(Default)]
+pub(crate) struct LeftBy(Option<(Instant, HashMap<u32, usize>)>);
+
+impl LeftBy {
+    /// Looks if all together have too much, and not again for a while.
+    pub(crate) fn look(&mut self) {
+        const EVERY: Duration = Duration::from_millis(50);
+        if self.0.as_ref().is_some_and(|(at, _)| at.elapsed() > EVERY) {
+            self.0 = None;
+        }
+        if self.0.is_none() && held_and_left() > PROCESS_STOP_AT {
+            let left = left_by_tenant();
+            self.0 = Some((Instant::now(), left));
+        }
     }
-    is_too_much
 }
 
-fn stop_until_the_rest_fits(running: &[&Account]) {
+/// If the running programs hold too much together, with what ended ones have left, marks some as
+/// [over](Account::is_over), until the others are within bounds. Returns whether it is worth to look again soon.
+/// Whom: see [`choose::largest`].
+pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
+    if held_and_left() <= PROCESS_STOP_AT {
+        return false;
+    }
+    let Some((_, left)) = &left.0 else {
+        // It has become too much since we looked who left what. Without that the wrong one could go.
+        return true;
+    };
+    stop_until_the_rest_fits(running, left);
+    // What is left stays as long as the process. If it is that alone, there is no hurry: whoever takes much more is seen at the
+    // next look, and there is one for the memory of the [process](crate::process) every quarter of a second.
+    TOTAL.load(Ordering::Relaxed) > PROCESS_STOP_AT
+        || running.iter().any(|account| account.is_over())
+}
+
+/// `left` is what each tenant has from programs that are gone. Nobody can give that back, so a tenant that has no more
+/// than an equal part of the whole is left alone, even if it does not fit then: with more than its part
+/// goes who does it. Tenants that have next to nothing do not make that part smaller: nobody else could use it.
+/// Past [`PROCESS_LOSE_AT`] that does not help any more, and all that hold something count.
+fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
     let running: Vec<&Account> = running
         .iter()
         .copied()
         .filter(|account| !account.is_over())
         .collect();
-    let holds: Vec<Holds> = running
-        .iter()
-        .map(|account| {
-            let held = account.held();
-            Holds {
-                tenant: account.tenant,
-                counts: held,
-                gains: held,
-                is_in_reach: true,
-            }
-        })
-        .collect();
-    let all: usize = holds.iter().map(|holds| holds.gains).sum();
+    let mut tenants = left.clone();
+    let mut holds: Vec<Holds> = Vec::new();
+    for account in &running {
+        let held = account.held();
+        *tenants.entry(account.tenant).or_default() += held;
+        holds.push(Holds {
+            tenant: account.tenant,
+            counts: held,
+            gains: held,
+            is_in_reach: true,
+        });
+    }
+    // Never chosen, so all that are have their place in `running`.
+    holds.extend((left.iter()).map(|(tenant, bytes)| Holds::out_of_reach(*tenant, *bytes)));
+    let share = tenants
+        .values()
+        .filter(|bytes| **bytes > PROCESS_STOP_AT / 100);
+    let part = PROCESS_STOP_AT / share.count().max(1);
+    let mut all: usize = tenants.values().sum();
     for at in choose::largest(&holds, all.saturating_sub(PROCESS_STOP_AT)) {
+        let Holds { tenant, gains, .. } = holds[at];
+        // The next ones are of tenants that have no more than this one.
+        if all <= PROCESS_LOSE_AT && tenants[&tenant] <= part {
+            return;
+        }
+        all -= gains;
+        *tenants.entry(tenant).or_default() -= gains;
         // Its own thread may be between counting a block and saying so.
         running[at].set_over(if holds[at].gains > STOP_AT {
             OVER_ITS_OWN
@@ -474,12 +602,14 @@ mod owner {
 }
 
 /// While it lives, what this thread takes from `malloc` is counted on one account.
-pub(crate) struct Owner(Arc<Account>);
+///
+/// Stays on its thread, like the pointer that it has set there.
+pub(crate) struct Owner(Arc<Account>, PhantomData<*const ()>);
 
 impl Owner {
     pub(crate) fn enter(account: Arc<Account>) -> Self {
         owner::set(Arc::as_ptr(&account));
-        Self(account)
+        Self(account, PhantomData)
     }
 }
 
@@ -741,9 +871,9 @@ pub(crate) fn would_fit(bytes: usize) -> bool {
 }
 
 /// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
-/// is held in all. Nobody can stop such a program any more.
+/// is held in all, or left by programs that are gone. Nobody can stop such a program any more.
 pub(crate) fn would_fit_after_the_end(bytes: usize) -> bool {
-    would_fit(bytes) && TOTAL.load(Ordering::Relaxed).saturating_add(bytes) <= PROCESS_STOP_AT
+    would_fit(bytes) && held_and_left().saturating_add(bytes) <= PROCESS_STOP_AT
 }
 
 /// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
@@ -813,7 +943,8 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
     // entry, `freed` gives it back.
     unsafe { Arc::increment_strong_count(owner) };
     let entry = Entry {
-        address: block.addr(),
+        // `left_by_tenant` makes a pointer of it again.
+        address: block.expose_provenance(),
         owner,
     };
     let account = if TABLE.enter(entry) {
@@ -950,6 +1081,13 @@ pub(crate) fn empty_cache() {
     source::empty_cache();
 }
 
+/// The most that the cache of a thread for runs keeps, with the pages around each block, and the same for all of V8's own
+/// threads together.
+pub(crate) use source::{HELPERS_KEEP, KEPT_BY_A_THREAD};
+
+/// The most that one program can hold here, and all together with what ended ones have left.
+pub(crate) const MOST_WORKING_MEMORY: [usize; 2] = [LOSE_AT + SMALL_MORE, PROCESS_LOSE_AT];
+
 /// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too. And
 /// something has to bound how many wait at once, such as [the room for heaps](crate::heap::Share): each keeps a full cache, and
 /// new runs need new threads, which stay for good.
@@ -1039,6 +1177,12 @@ mod tests {
     use super::*;
     use crate::run::tests::is_alone;
 
+    fn looks_and_stops(running: &[&Account]) -> bool {
+        let mut left = LeftBy::default();
+        left.look();
+        stop_largest(running, &left)
+    }
+
     /// Two programs that allocate much cost several times the processor time each if every block takes the lock of all.
     #[test]
     #[cfg(feature = "ptrcomp")]
@@ -1118,6 +1262,17 @@ mod tests {
         .unwrap();
         rest.into_iter().for_each(give);
         assert_eq!([most, after], [source::MOST_CACHED, 0]);
+    }
+
+    /// A thread can be lost for that too, and then the process with it.
+    #[test]
+    fn what_ended_programs_have_left_is_no_room_for_a_form() {
+        if !is_alone("malloc::tests::what_ended_programs_have_left_is_no_room_for_a_form") {
+            return;
+        }
+        assert!(would_fit_after_the_end(100 * MIB));
+        pretend_left(PROCESS_STOP_AT - 50 * MIB);
+        assert!(!would_fit_after_the_end(100 * MIB));
     }
 
     #[test]
@@ -1202,7 +1357,7 @@ mod tests {
         for (account, mib) in accounts.iter().zip([200, 250, 256, 100, 240]) {
             account.add(mib * MIB);
         }
-        assert!(!stop_largest(&running));
+        assert!(!looks_and_stops(&running));
         assert!(!accounts.iter().any(Account::is_over));
 
         // 2.1 GiB in all, and no account past its own mark.
@@ -1211,7 +1366,10 @@ mod tests {
             account.add(100 * MIB);
         }
         let running: Vec<&Account> = accounts.iter().chain(&more).collect();
-        assert!(stop_largest(&running));
+        // Nobody goes before we know who left what. It is to be asked again soon.
+        assert!(stop_largest(&running, &LeftBy::default()));
+        assert!(!running.iter().any(|account| account.is_over()));
+        assert!(looks_and_stops(&running));
         let over = || -> Vec<bool> { accounts.iter().map(Account::is_over).collect() };
         assert_eq!(over(), [false, false, true, false, false]);
         assert!(!more.iter().any(Account::is_over));
@@ -1230,7 +1388,7 @@ mod tests {
         assert_eq!(alone.limit(), Some(Limit::Memory));
         alone.take_off(1);
         // It is on its way out: nobody else has to go for what it still holds.
-        assert!(stop_largest(&running));
+        assert!(looks_and_stops(&running));
         assert_eq!(over(), [false, false, true, false, false]);
 
         // The one that is over has no room once there is far too much in all; the others do.
@@ -1238,6 +1396,11 @@ mod tests {
         assert!(!accounts[2].has_room(LARGE));
         assert!(accounts[1].has_room(LARGE));
         TOTAL.fetch_sub(PROCESS_LOSE_AT - PROCESS_STOP_AT, Ordering::Relaxed);
+        // What ended programs have left is in that.
+        let much = (PROCESS_LOSE_AT - PROCESS_STOP_AT).cast_signed();
+        LEFT.fetch_add(much, Ordering::Relaxed);
+        assert!(!accounts[2].has_room(LARGE));
+        LEFT.fetch_sub(much, Ordering::Relaxed);
         assert!(accounts[2].has_room(LOSE_AT - 256 * MIB));
         assert!(!accounts[2].has_room(LOSE_AT - 256 * MIB + 1));
 
@@ -1258,7 +1421,7 @@ mod tests {
         assert_eq!(accounts[2].held(), 0);
         let less = total - TOTAL.load(Ordering::Relaxed);
         assert!(less.abs_diff(256 * MIB) < 50 * MIB, "{less}");
-        assert!(!stop_largest(&running));
+        assert!(!looks_and_stops(&running));
 
         // Machine code is not left on the account.
         let account = Arc::new(Account::default());
@@ -1309,9 +1472,60 @@ mod tests {
         }
         neighbour.held.store(250 * MIB * 2, Ordering::Relaxed);
         let running: Vec<&Account> = hostile.iter().chain([&neighbour]).collect();
-        stop_until_the_rest_fits(&running);
+        stop_until_the_rest_fits(&running, &HashMap::new());
         assert!(!neighbour.is_over());
         assert_eq!(hostile.iter().filter(|it| it.is_over()).count(), 2);
+    }
+
+    /// What ended programs left counts for the tenant, and a neighbour that has little does not go for it.
+    #[test]
+    fn what_a_tenant_has_left_counts_for_it_and_not_for_a_neighbour() {
+        let hostile: Vec<Account> = (0..3).map(|_| Account::of(7)).collect();
+        for account in &hostile {
+            account.held.store(100 * MIB * 2, Ordering::Relaxed);
+        }
+        let neighbour = Account::of(8);
+        neighbour.held.store(250 * MIB * 2, Ordering::Relaxed);
+        let running: Vec<&Account> = hostile.iter().chain([&neighbour]).collect();
+        let over = || hostile.iter().filter(|it| it.is_over()).count();
+        stop_until_the_rest_fits(&running, &HashMap::from([(7, 1490 * MIB)]));
+        assert_eq!(over(), 0);
+        stop_until_the_rest_fits(&running, &HashMap::from([(7, 1600 * MIB)]));
+        assert_eq!(over(), 2);
+        // Nobody can give this back.
+        stop_until_the_rest_fits(&running, &HashMap::from([(7, 2100 * MIB)]));
+        assert_eq!(over(), 3);
+        assert!(!neighbour.is_over());
+        // What it has left is too much alone. When its programs have to go, that does not count for who comes after them.
+        let hostile: Vec<Account> = (0..4).map(|_| Account::of(7)).collect();
+        for account in &hostile {
+            account.held.store(250 * MIB * 2, Ordering::Relaxed);
+        }
+        let running: Vec<&Account> = hostile.iter().chain([&neighbour]).collect();
+        stop_until_the_rest_fits(&running, &HashMap::from([(7, 2100 * MIB)]));
+        assert!(hostile.iter().all(Account::is_over));
+        assert!(!neighbour.is_over());
+        // With one gone it has no more than its part, so the others go on. That there still is too much is what many have
+        // left who have next to nothing each.
+        let programs: Vec<Account> = (0..4).map(|_| Account::of(7)).collect();
+        for account in &programs {
+            account.held.store(230 * MIB * 2, Ordering::Relaxed);
+        }
+        let left = (100..140).map(|tenant| (tenant, 20 * MIB));
+        stop_until_the_rest_fits(
+            &programs.iter().collect::<Vec<_>>(),
+            &left.chain([(7, 1200 * MIB)]).collect(),
+        );
+        assert_eq!(programs.iter().filter(|it| it.is_over()).count(), 1);
+        // Many others have left a block, and one runs that holds little.
+        let left = (100..600).map(|tenant| (tenant, 4096));
+        let little = Account::of(9);
+        little.held.store(25 * MIB * 2, Ordering::Relaxed);
+        stop_until_the_rest_fits(&[&little], &left.chain([(7, 2100 * MIB)]).collect());
+        assert!(!little.is_over());
+        // This is so much that the process has to become empty.
+        stop_until_the_rest_fits(&running, &HashMap::from([(7, 3000 * MIB)]));
+        assert!(neighbour.is_over());
     }
 
     #[test]
@@ -1332,7 +1546,7 @@ mod tests {
         }
         cancelled.stop(Stop::Cancelled);
         let running: Vec<&Account> = others.iter().chain([&*cancelled.memory]).collect();
-        stop_until_the_rest_fits(&running);
+        stop_until_the_rest_fits(&running, &HashMap::new());
         assert!(!others.iter().any(Account::is_over));
         assert_eq!(cancelled.finish().unwrap().stopped, Some(Stop::Cancelled));
     }
@@ -1353,7 +1567,7 @@ mod tests {
             program.memory.held.store(250 * MIB * 2, Ordering::Relaxed);
         }
         let running: Vec<&Account> = programs.iter().map(|program| &*program.memory).collect();
-        stop_until_the_rest_fits(&running);
+        stop_until_the_rest_fits(&running, &HashMap::new());
         let (go, stay): (Vec<_>, Vec<_>) = programs.iter().partition(|it| it.memory.is_over());
         let [ends, is_lost, has_no_room, is_cancelled] = go[..] else {
             panic!("{} go", go.len());
@@ -1377,7 +1591,7 @@ mod tests {
         // Its thread has counted a block and not yet said that it is over.
         let own = &stay[1].memory;
         own.held.store(1800 * MIB * 2, Ordering::Relaxed);
-        stop_until_the_rest_fits(&running);
+        stop_until_the_rest_fits(&running, &HashMap::new());
         assert_eq!(own.limit(), Some(Limit::Memory));
     }
 
@@ -1843,14 +2057,17 @@ mod tests {
             "posix_memalign",
             "free",
         ];
+        /// Made before: to make one takes as much of the stack as it is large, and more than once in a debug build. That would
+        /// count for "nothing", too, and hide a part of what the others reach.
+        static ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
         /// One of them on the thread of a program. What it returns stays: to free it reaches ahead
         /// as well.
         extern "C" fn ask(which: *mut c_void) -> *mut c_void {
-            let account = Arc::new(Account::default());
+            let account = ACCOUNT.get().unwrap();
             // SAFETY: plain use of the C functions: `before` is given back once at most.
             unsafe {
                 let before = libc::malloc(100);
-                owner::set(Arc::as_ptr(&account));
+                owner::set(Arc::as_ptr(account));
                 match NAMES[which.addr()] {
                     "malloc" => _ = black_box(libc::malloc(100)),
                     "calloc" => _ = black_box(libc::calloc(100, 1)),
@@ -1867,6 +2084,7 @@ mod tests {
             ptr::null_mut()
         }
         assert!(install());
+        ACCOUNT.get_or_init(Arc::default);
         let nothing = written(ask, 0);
         for (which, name) in NAMES.iter().enumerate().skip(1) {
             let more = written(ask, which).saturating_sub(nothing);

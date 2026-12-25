@@ -18,6 +18,8 @@ pub struct Session {
     greeted: bool,
     leaving: bool,
     worn_out: bool,
+    /// And by whom.
+    is_known_by_whom: bool,
     /// Runs and preparations, with the host calls that wait for an answer.
     runs: HashMap<u32, HashSet<u32>>,
     objects: HashMap<u32, Object>,
@@ -110,10 +112,21 @@ impl Session {
 
     /// Before [`Kind::WornOut`] is sent, see [`write_worn_out`](crate::write_worn_out): as [`leave`](Self::leave), but no
     /// program was lost, nothing has a deadline, and what still comes may also run. False if this or that has been
-    /// said already. After this the process may still leave.
+    /// said already. After this the process may still leave. If `tenant` is 0, nobody is known to have done it,
+    /// and then it may be said once more with a name.
     #[must_use]
-    pub fn wear_out(&mut self) -> bool {
-        !self.leaving && !std::mem::replace(&mut self.worn_out, true)
+    pub fn wear_out(&mut self, tenant: u32) -> bool {
+        let is_new = if tenant == 0 {
+            !self.worn_out
+        } else {
+            !self.is_known_by_whom
+        };
+        if self.leaving || !is_new {
+            return false;
+        }
+        self.worn_out = true;
+        self.is_known_by_whom = tenant != 0;
+        true
     }
 
     fn begin(&mut self, run: u32) -> Result<(), Violation> {

@@ -116,8 +116,8 @@ export async function priceOrder(customerId: string, order: { item: string; quan
     case 'limit': // 'memory', 'cpu', 'wall', 'value' or 'process-memory'
       if (result.limit === 'wall' && result.waitingFor.length > 0)
         return { http: 504, body: 'timed out waiting for us' };
-      // No fault of this program alone: those in its process held too much together.
-      if (result.limit === 'process-memory') return { http: 503, body: 'busy' };
+      // The programs in its process held too much together. Only if it was alone there it was this one.
+      if (result.limit === 'process-memory' && !result.alone) return { http: 503, body: 'busy' };
       return { http: 422, body: `your function reached its ${result.limit} limit` };
     case 'cancelled': // Our signal: the 5 seconds went by.
       return { http: 503, body: 'busy' };
@@ -248,7 +248,9 @@ Nothing else in your code changes between the two.
 
 ## Before you go live
 
-isotape does not yet bound what a whole worker process takes, so one hostile program can use up all memory there is. On Linux
+isotape bounds what a whole worker process takes, whatever a program does inside V8. [Plan with about 6.7 GiB with the
+defaults](docs/api.md#isotape), and what you share with it. The same section says how to set isotape up on a machine with less. Many processes together can still take more than there
+is, and code that has broken out of V8 is bound by no limit in its process. On Linux
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 
 - **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
@@ -279,9 +281,8 @@ In both placements a program cannot:
 
 - run in your service's process;
 - run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
-  release) and the shared bytes you give it. The process around it can take more memory, and isotape
-  [does not bound that yet](docs/api.md#limits): do what stands under [Before you go live](#before-you-go-live). On macOS that takes a
-  virtual machine;
+  release) and the shared bytes you give it. The process around it can take more memory, and
+  [that has a bound too](docs/api.md#limits);
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
@@ -293,7 +294,7 @@ What a serious bug in V8 could still do depends on the placement. [Such bugs are
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/api.md#isotape) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/api.md#isotape) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and so can the [memory it leaves between many small buffers](docs/api.md#limits): that ends all runs in the process at once |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:

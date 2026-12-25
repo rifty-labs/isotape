@@ -199,6 +199,7 @@ fn write(message: &Json) -> Vec<u8> {
                         "cpu" => Limit::Cpu,
                         "wall" => Limit::Wall,
                         "process-memory" => Limit::ProcessMemory,
+                        "process-memory-of-all" => Limit::ProcessMemoryOfAll,
                         _ => Limit::Value,
                     }),
                 ),
@@ -487,14 +488,21 @@ fn a_process_says_once_that_it_is_leaving_and_still_ends_what_was_under_way() {
 #[test]
 fn a_process_says_once_that_it_is_worn_out_and_not_after_it_is_leaving() {
     let mut session = opened();
-    assert!(session.wear_out());
-    assert!(!session.wear_out());
+    // First nobody knows by whom.
+    assert!(session.wear_out(0));
+    assert!(!session.wear_out(0));
+    assert!(session.wear_out(7));
+    assert!(!session.wear_out(7));
+    assert!(!session.wear_out(0));
     // A program is lost after all.
     assert!(session.leave());
     assert!(!session.leave());
     let mut session = opened();
     assert!(session.leave());
-    assert!(!session.wear_out());
+    assert!(!session.wear_out(7));
+    let mut session = opened();
+    assert!(session.wear_out(7));
+    assert!(!session.wear_out(0));
 }
 
 #[test]

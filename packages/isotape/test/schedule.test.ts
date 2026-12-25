@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Kept, MOST_WITHOUT_ROOM, nextStep, type Place, type Rules, type Step, type Tenant, Turns, type Work } from "../src/schedule.ts";
+import { LATEST_MS } from "../src/separated.ts";
 import { numberOf } from "../src/tenant-number.ts";
 import { cases, Random } from "./protocol/random.ts";
 
@@ -157,6 +158,8 @@ class Round {
   keptBy: { readonly process: Process; readonly run: Run; readonly by: number } | undefined;
   /** Of each tenant that has worn out a process, those that were open when it did that and no other was worn out by it. */
   readonly couldWear = new Map<string, Process[]>();
+  /** Tenants whose runs were together in a process that held too much. */
+  readonly separated = new Set<string>();
   /** How many runs came back for the first time, and how many again. */
   readonly handedBack = [0, 0, 0];
   /** In the order they came. */
@@ -258,9 +261,30 @@ class Round {
     return this.running(name) === 0 && this.started - since >= this.rules.maxRuns;
   }
 
-  /** Whether a process of all is worn out by it and still there. */
+  /** Whether a process of all is worn out by it and still there, or it was in one where all had to go, a while ago. */
   isMarked(name: string): boolean {
-    return this.rules.shared && this.processes.some(({ wornBy }) => wornBy === name);
+    return this.rules.shared && (this.separated.has(name) || this.processes.some(({ wornBy }) => wornBy === name));
+  }
+
+  /** The process holds too much: it takes no more, and all it has go. Those of all are separated for a while. */
+  goTogether(process: Process): void {
+    this.leave(process);
+    for (const run of process.runs) {
+      run.stoppedAt = Math.min(run.stoppedAt, this.now);
+      run.endsAt = Math.min(run.endsAt, this.now + this.random.below(MOMENT));
+      if (!this.rules.shared || process.isForOne) continue;
+      const { tenant } = run.request;
+      this.separated.add(tenant);
+      this.turns.separated.add([numberOf(tenant)]);
+    }
+  }
+
+  /** The time of that is over for one of them. */
+  joinAgain(): void {
+    const [tenant] = this.separated;
+    if (tenant === undefined) return;
+    this.separated.delete(tenant);
+    this.turns.separated.add([numberOf(tenant)], performance.now() - LATEST_MS);
   }
 
   /** The bound for all processes, also those that take no more runs. */
@@ -720,7 +744,11 @@ class Round {
     if (random.below(2) > 0 || this.processes.length === 0) return;
     const process = random.pick(this.processes);
     const run = process.idle ? undefined : random.pick(process.runs);
-    switch (random.below(9)) {
+    if (random.below(3) === 0) this.joinAgain();
+    switch (random.below(10)) {
+      case 9:
+        if (process.isReady && !process.isEnding && run !== undefined) this.goTogether(process);
+        break;
       case 7:
       case 8:
         if (process.isReady && !process.isEnding && run !== undefined) this.sendAway(process, [run]);
@@ -1502,8 +1530,8 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
       }
     },
   });
-  const { tenants: all, open, marked, running, starts, kept, keptUntil } = turns;
-  const waiting = { line: note(turns.line, "tenants"), sentAway: note(turns.sentAway, "tenants"), tenants: all, open, marked, running, starts, kept, keptUntil };
+  const { tenants: all, open, marked, separated, running, starts, kept, keptUntil } = turns;
+  const waiting = { line: note(turns.line, "tenants"), sentAway: note(turns.sentAway, "tenants"), tenants: all, open, marked, separated, running, starts, kept, keptUntil };
   heapLooks = 0;
   const step = nextStep(rules, waiting, note(new Set(processes), "processes"));
   assert.ok(step === undefined || "tenant" in step);

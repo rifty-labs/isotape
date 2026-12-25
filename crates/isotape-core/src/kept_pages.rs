@@ -9,13 +9,16 @@
 //! that changes nothing, else it starts it. Whatever other programs do meanwhile, it cannot keep V8 from that. The task closes
 //! the pages without the lock of V8's store, so no program waits for that.
 //!
+//! If the process is not far from its [bound](crate::bound_process), it does not wait for that task: it has V8 give back all
+//! at once, see [`give_back`].
+//!
 //! The same thread sees to it that a state nobody starts from any more is not kept loaded, see [`spare::look`].
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::{self, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{counts, engine, heap, isolate, spare, sys, threads};
 
@@ -30,6 +33,10 @@ static LEFT: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the thread looks after them. Else it sleeps until it is woken.
 static IS_AWAKE: AtomicBool = AtomicBool::new(false);
+
+/// How many isolates were gone when somebody asked for what they have left, and those of whom V8 has given it back.
+static ASKED_FOR: AtomicUsize = AtomicUsize::new(0);
+static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
 
 static THREAD: OnceLock<Thread> = OnceLock::new();
 
@@ -74,6 +81,45 @@ pub(crate) fn look_from_now_on() {
     }
 }
 
+/// Asks for all pages that V8 keeps of ended programs, without waiting for them. `gone`: how many isolates are gone. For the
+/// watchdog, which must not do it itself: a lost thread can keep a lock of V8.
+pub(crate) fn give_back(gone: usize) {
+    ASKED_FOR.store(gone, Ordering::Release);
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
+    }
+}
+
+/// Whether V8 keeps nothing of the `gone` isolates that are gone.
+pub(crate) fn is_given_back(gone: usize) -> bool {
+    GIVEN_BACK.load(Ordering::Acquire) == gone
+}
+
+/// `empty`: has V8 give back what it keeps, or says that there was no room for it: then it is still asked for. Whether somebody has
+/// asked for that.
+pub(crate) fn give_back_what_is_asked_for(empty: impl FnOnce() -> bool) -> bool {
+    let asked_for = ASKED_FOR.load(Ordering::Acquire);
+    let is_asked = !is_given_back(asked_for);
+    if is_asked && empty() {
+        GIVEN_BACK.store(asked_for, Ordering::Release);
+    }
+    is_asked
+}
+
+/// Sleeps for `pause`, or until it is woken if there is none, and does what is asked for meanwhile.
+fn sleep(pause: Option<Duration>) {
+    let until = pause.map(|pause| Instant::now() + pause);
+    loop {
+        give_back_what_is_asked_for(|| isolate::for_no_run(heap::empty_the_store_for_the_bound));
+        match until.map(|until| until.saturating_duration_since(Instant::now())) {
+            None if IS_AWAKE.load(Ordering::SeqCst) => return,
+            None => thread::park(),
+            Some(Duration::ZERO) => return,
+            Some(rest) => thread::park_timeout(rest),
+        }
+    }
+}
+
 /// All that is open, so also what programs have. How much of it V8 keeps we do not know: a new program is charged for
 /// more than it has opened, and one that got kept pages is not charged for them before it collects garbage.
 fn may_be_much() -> bool {
@@ -85,9 +131,7 @@ fn watch() {
         engine::die(format_args!("the system refused to guard a stack: {error}"));
     }
     loop {
-        while !IS_AWAKE.load(Ordering::SeqCst) {
-            thread::park();
-        }
+        sleep(None);
         look_until_it_is_done();
     }
 }
@@ -96,7 +140,7 @@ fn look_until_it_is_done() {
     let mut seen = LEFT.load(Ordering::SeqCst);
     loop {
         let pause = Duration::from_millis(LOOK_EVERY_MS.load(Ordering::Relaxed));
-        thread::sleep(pause);
+        sleep(Some(pause));
         let left = LEFT.load(Ordering::SeqCst);
         // First: what goes with an isolate that was made ahead may be kept too.
         look_after_the_spare();
@@ -158,6 +202,25 @@ pub fn is_looking_after_kept_pages() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::tests::is_alone;
+
+    /// Also when it has nothing else to do.
+    #[test]
+    fn the_thread_has_v8_give_back_what_is_asked_for() {
+        if !is_alone("kept_pages::tests::the_thread_has_v8_give_back_what_is_asked_for") {
+            return;
+        }
+        start().unwrap();
+        for gone in 1..4 {
+            assert!(!is_given_back(gone));
+            give_back(gone);
+            while !is_given_back(gone) {
+                thread::yield_now();
+            }
+            // The second one comes while it sleeps between two looks.
+            look_from_now_on();
+        }
+    }
 
     #[test]
     fn a_look_that_found_no_room_is_tried_again() {

@@ -14,6 +14,7 @@ import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
 import type { Counts, RunResult } from "./types.ts";
+import { numberOf } from "./tenant-number.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
 const LOOK_MS = 1000;
@@ -267,6 +268,15 @@ export class Pool implements Owner, HeldOwner {
 
   moved(): void {
     this.update();
+  }
+
+  allHaveToGo(tenants: Iterable<number>): void {
+    if (this.#options.shared) this.#turns.separated.add(tenants);
+  }
+
+  ranAlone(tenant: string, isWell: boolean): void {
+    // With processes of its own a tenant harms nobody else.
+    if (this.#options.shared) this.#turns.separated.ranAlone(numberOf(tenant), isWell);
   }
 
   /** A process is worn out, or one that was is gone. In a process of one tenant there is nobody to keep from it. */

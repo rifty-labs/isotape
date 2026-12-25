@@ -2190,9 +2190,17 @@ pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
     could_fit
 }
 
-fn empty_the_store_beside_the_spare(whom: For) {
+/// For the [bound](crate::bound_process) of the process, which grows by what the isolate that no run waits for has loaded: so that
+/// one can stay. Whether there was room for that.
+pub(crate) fn empty_the_store_for_the_bound() -> bool {
+    empty_the_store_beside_the_spare(For::AProgram)
+}
+
+/// Whether there was room for that.
+fn empty_the_store_beside_the_spare(whom: For) -> bool {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
+    let mut has_room = false;
     malloc::uncounted(|| {
         let _turn = Emptying::begin();
         // Only now: a thread can be lost while this one waits for its turn.
@@ -2200,7 +2208,8 @@ fn empty_the_store_beside_the_spare(whom: For) {
             return;
         }
         let open = open_or_promised(STEPS.load(Ordering::Relaxed));
-        if open + NEW_ISOLATE <= RANGE_BYTES - READ_ONLY {
+        has_room = open + NEW_ISOLATE <= RANGE_BYTES - READ_ONLY;
+        if has_room {
             counts::isolate(v8::CreateParams::default())
                 .memory_pressure_notification(v8::MemoryPressureLevel::Critical);
         }
@@ -2208,6 +2217,7 @@ fn empty_the_store_beside_the_spare(whom: For) {
     INSIDE.set(program);
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::the_store_is_empty();
+    has_room
 }
 
 /// Returns when the isolate that no run waits for is gone, if it has to go, and what V8 kept of it too: with a state that can be
