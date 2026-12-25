@@ -229,7 +229,7 @@ fn answer_one(port: mach_port_t) -> bool {
             code: KERN_SUCCESS,
         };
         let sent = mach_msg(
-            &raw mut answer.head,
+            (&raw mut answer).cast(),
             MACH_SEND_MSG,
             size,
             0,

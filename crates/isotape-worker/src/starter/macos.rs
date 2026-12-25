@@ -176,6 +176,8 @@ impl Checker {
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
+                // Not that of the starter: the service waits until everybody has closed it, and shows its last line.
+                .stderr(Stdio::null())
                 .spawn()
         })))
     }

@@ -1391,7 +1391,7 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
             ("talks", "exec /usr/bin/yes", "said too much"),
             (
                 "knows",
-                "echo it lets files be opened",
+                "echo loud >&2; echo it lets files be opened",
                 "it lets files be opened",
             ),
         ] {
