@@ -382,7 +382,7 @@ function isLeftOver({ state: { users, isReleased, isHeld }, holders }: Held): bo
 /** The runs of a process that waited behind a full pipe, and since when it was full. */
 interface Stuck {
   readonly fullSince: number | undefined;
-  readonly runs: readonly Run[];
+  readonly runs: readonly Pick<Run, "id" | "start">[];
 }
 
 interface Seen {
@@ -495,9 +495,10 @@ export function watchSteps(t: TestContext): Seen {
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {
-        if (before.runs.some(({ id }) => !runs.has(id))) tell("a run is taken back though the pipe is full");
+        // One that was sent has ended. Where a test lets the clock stand still, the pipe can have had room meanwhile.
+        if (before.runs.some(({ id, start }) => !runs.has(id) && !start?.sent)) tell("a run is taken back though the pipe is full");
       }
-      const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
+      const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true).map(({ id, start }) => ({ id, start }));
       stuck.set(process, { fullSince, runs: unsent });
       for (const run of runs.values()) {
         const { handed, deadline } = run;
