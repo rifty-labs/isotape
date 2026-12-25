@@ -370,7 +370,7 @@ connected.
 
 When `run` settles, the program has stopped: none of its code runs any more. The one exception is a
 program that V8 cannot stop, see [limits](#limits): it may stay busy until its process ends, 15 seconds after the
-stop at the latest. It cannot call your functions any more, nor write output.
+stop at the latest, or 20 in a rare case told there. It cannot call your functions any more, nor write output.
 
 `tenant` is any non-empty string: an account id, a session id. Two calls with the same string say
 "these two may share a process". It has to be unique across your whole service: if agents are numbered
@@ -763,7 +763,8 @@ Whole numbers:
   its process after that waits. If the thread is not back 5 seconds after the stop, or is known to be stuck before that,
   the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
   those that do not are `'lost'`. So a stopped program can keep a processor and all its memory, with the
-  [shared bytes](#shared-bytes) it was given, for 15 seconds at most.
+  [shared bytes](#shared-bytes) it was given, for 15 seconds at most. If it stood still for an isolate made ahead after the stop, up to 5
+  seconds of [that wait](#placement) come on top of all this.
 - **A loop around `JSON.parse` or `JSON.stringify` stops at the next call.** For that isotape puts a function of its own
   around each of the two, see [What a program finds](#what-a-program-finds). One call goes on to its end.
   For other functions of V8 there is no such thing yet. **A loop that does nothing but call them
@@ -1633,7 +1634,7 @@ next `input`.
   program can ask for again and again. A process stays as long as a run comes now and then. The others lose
   only speed: their large bytes go through the pipe, and arrive the same.
 - **A [program that does not stop](#limits) keeps the large bytes it was given in that file** until its thread is back or its
-  process has ended, so for about 15 seconds at most, or 17 if it has broken out of V8 and owns the process. Until then nobody else's bytes are written there. That counts for its own
+  process has ended, so for about 15 seconds at most, or 17 if it has broken out of V8 and owns the process, and in a [rare case](#limits) 20. Until then nobody else's bytes are written there. That counts for its own
   tenant, whose next runs may find less room. It can also cost the others, for as long, because all files share one bound: their large
   inputs may go through the pipe, and so may what your host functions return to them. That is slower, and never fails or waits for it.
 - **In `'shared-process'` a [program that does not stop](#limits) costs all tenants their process.** No run waits for

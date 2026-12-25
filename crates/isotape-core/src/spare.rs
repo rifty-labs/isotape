@@ -986,11 +986,15 @@ pub(crate) mod tests {
         let (run, ended) = start(full.tenant(1));
         somebody_waits(&ended);
         // As the watchdog does later. Its limit is over, and it does not come back.
-        let over = Instant::now() + HOUR + MOST_STILL;
-        for at in [over, over + STOP_GRACE / 2] {
-            assert!(matches!(run.0.control.look(at), Look::Later(_)));
-            assert!(run.0.control.is_stopped());
+        let control = &run.0.control;
+        let over = Instant::now() + HOUR;
+        control.stands_still_from(over);
+        let most = over + MOST_STILL;
+        for at in [over, over + 2 * STOP_GRACE, most] {
+            assert!(matches!(control.look(at), Look::Later(_)));
+            assert!(control.is_stopped());
         }
+        assert!(matches!(control.look(most + STOP_GRACE), Look::Stuck));
         let (_run, neighbour) = start(program("export default 1").tenant(2));
         assert_eq!(neighbour.recv(), Ok(OK));
         drop(reserved(None));

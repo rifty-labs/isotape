@@ -28,7 +28,8 @@ use crate::watchdog;
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// A thread that still does not come back is lost at the latest this long after the stop, or after
-/// [`STOP_GRACE`] if its program runs [`among_strangers`](crate::Program::among_strangers).
+/// [`STOP_GRACE`] if its program runs [`among_strangers`](crate::Program::among_strangers). Up to 5 s in which it stands still
+/// because an isolate that no run waited for has to go come on top, see [`wall_time`](crate::Limits::wall_time).
 pub const LOST_AFTER: Duration = Duration::from_secs(5);
 
 /// When to stop waiting for a program that was told to stop.
@@ -416,7 +417,7 @@ impl Control {
 
     /// `wait` is on the run's own thread, for something that is not the program's: an isolate that others left there. Its wall time
     /// stands meanwhile, and so does the time it has to stop: it cannot come back before, and all others would lose the process.
-    /// For [`MOST_STILL`] in all.
+    /// For [`MOST_STILL`] in all, and not once it is [`overdue`](Self::overdue).
     pub(crate) fn stand_still<R>(&self, wait: impl FnOnce() -> R) -> R {
         self.lock().still.since = Some(Instant::now());
         let result = wait();
@@ -427,6 +428,13 @@ impl Control {
     #[cfg(test)]
     pub(crate) fn stands_still(&self) -> bool {
         self.lock().still.since.is_some()
+    }
+
+    /// It stands still already, but as if only since then.
+    #[cfg(test)]
+    pub(crate) fn stands_still_from(&self, at: Instant) {
+        let since = &mut self.lock().still.since;
+        assert!(since.replace(at).is_some());
     }
 
     fn goes_on(&self, now: Instant) {
@@ -490,13 +498,13 @@ impl Control {
             }
             Phase::Stopped { told, .. } => {
                 return match self.lost_by(now, told_at(told), told.worked, started.clock) {
-                    Some(at) => Look::Overdue(soon(at)),
+                    Some(at) => Look::Overdue(at),
                     None => Look::Stuck,
                 };
             }
             Phase::Overdue(told, _) => {
-                return match self.lost_by(now, told_at(told), told.worked, started.clock) {
-                    Some(at) => Look::Later(soon(at)),
+                return match self.lost_by(now, told.at, told.worked, started.clock) {
+                    Some(at) => Look::Later(at),
                     None => Look::Stuck,
                 };
             }
@@ -577,9 +585,11 @@ impl Control {
     /// `hold` until the thread is.
     pub(crate) fn overdue(&self, hold: Hold) -> Option<Finish> {
         let mut state = self.lock();
-        let Phase::Stopped { why, told } = state.phase else {
+        let Phase::Stopped { why, mut told } = state.phase else {
             return None;
         };
+        // From here on its time goes on also while it stands still: the service, and a run that waits for `hold`, count on it.
+        told.at += state.still.until(Instant::now()).saturating_sub(told.still);
         let times = self.times(&state);
         let finish = state.finish(Some(why), times);
         state.phase = Phase::Overdue(told, hold);
@@ -913,27 +923,53 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_stands_still_when_it_is_nearly_lost_is_not_looked_at_in_a_loop() {
+    fn what_a_program_stood_still_before_the_stop_is_not_counted_again_after_it() {
         crate::engine::start(crate::engine::abort);
-        for is_said in [false, true] {
-            let control = Control::new(100 * SECOND, Duration::MAX, Account::default());
-            let isolate = crate::counts::isolate(Default::default());
-            let start = control.attach(isolate.thread_safe_handle()).unwrap();
-            let over = start + 100 * SECOND;
-            assert!(matches!(control.look(over), Look::Later(_)));
-            if is_said {
-                assert!(control.overdue(Hold::new()).is_some());
-            }
-            let nearly = over + LOST_AFTER - Duration::from_nanos(1);
-            control.lock().still.since = Some(nearly);
-            let now = nearly + SECOND;
-            let next = match control.look(now) {
-                Look::Overdue(at) if !is_said => at,
-                Look::Later(at) if is_said => at,
-                _ => panic!("not what it is"),
-            };
-            assert_eq!(next, now + OFTEN);
-        }
+        let control = Control::new(100 * SECOND, Duration::MAX, Account::default())
+            .with_grace(Grace::AMONG_STRANGERS);
+        let isolate = crate::counts::isolate(Default::default());
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        control.lock().still.since = Some(start);
+        assert!(control.stop_in(&mut control.lock(), Stop::Cancelled, start + 2 * SECOND));
+        let now = start + 4 * SECOND;
+        let last = now + STOP_GRACE;
+        assert!(matches!(control.look(now), Look::Later(at) if at == last));
+        let last = start + MOST_STILL + STOP_GRACE;
+        assert!(matches!(control.look(last), Look::Stuck));
+    }
+
+    #[test]
+    fn a_thread_that_stands_still_when_its_time_is_nearly_over_is_not_looked_at_in_a_loop() {
+        crate::engine::start(crate::engine::abort);
+        let control = Control::new(100 * SECOND, Duration::MAX, Account::default());
+        let isolate = crate::counts::isolate(Default::default());
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        let nearly = start + 100 * SECOND - Duration::from_nanos(1);
+        control.lock().still.since = Some(nearly);
+        let now = nearly + SECOND;
+        assert!(matches!(control.look(now), Look::Later(at) if at == now + OFTEN));
+    }
+
+    /// A run of its tenant may wait for it, and the service has told its end: both go by [`LOST_AFTER`] less [`STOP_GRACE`].
+    #[test]
+    fn a_thread_that_is_overdue_has_no_more_time_for_standing_still() {
+        crate::engine::start(crate::engine::abort);
+        let control = Control::new(100 * SECOND, Duration::MAX, Account::default());
+        let isolate = crate::counts::isolate(Default::default());
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        let over = start + 100 * SECOND;
+        assert!(matches!(control.look(over), Look::Later(_)));
+        control.lock().still.since = Some(over);
+        control.goes_on(over + SECOND);
+        let told = over + SECOND;
+        assert!(matches!(control.look(told + STOP_GRACE), Look::Overdue(_)));
+        assert!(control.overdue(Hold::new()).is_some());
+
+        control.lock().still.since = Some(told + STOP_GRACE);
+        let last = told + LOST_AFTER;
+        let nearly = last - Duration::from_nanos(1);
+        assert!(matches!(control.look(nearly), Look::Later(at) if at == last));
+        assert!(matches!(control.look(last), Look::Stuck));
     }
 
     /// [`Control::finish`] goes by these too. No clock has to be right for it.
