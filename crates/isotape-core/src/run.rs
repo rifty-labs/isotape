@@ -99,6 +99,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
+    /// It also comes for a run that has not begun, if V8 finds no room for its isolate. That run ends as "not begun".
+    ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. In a
     /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not

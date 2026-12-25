@@ -1276,11 +1276,13 @@ next `input`.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The same can happen while the
   environment is loaded ahead: then no run is lost with it. In both cases the other runs in the process have 10 seconds to finish.
-- **So can an empty isolate, if V8 gets no memory for it.** That is rare. Runs without an environment begin with one, and a process also makes one
-  now and then so that V8 gives back memory. If it fails, the process takes no more runs, and those in it have 10 seconds to finish. No
-  program is lost with it, and runs that had not begun go to another process. Only if no other run is at work in the process, it can end at once:
-  a run that was on its way there is `'lost'` then. Should a tenant in `'shared-process'` find a way to
-  bring this about, then each time costs the others what a [program that does not stop](#limits) costs them, see below.
+- **So can an empty isolate, if V8 finds no place for it in the 4 GiB that all heaps share.** That is rare. Runs without an environment begin with
+  one, and a process also makes one now and then so that V8 gives back memory. If it fails, the process takes no more runs, and those in it have
+  10 seconds to finish. Runs that had not begun go to another process. If the memory was to be given back for a program that is running, that
+  program ends with `'memory'`. Should a tenant in `'shared-process'` find a way to bring this about, then each time costs the others what a
+  [program that does not stop](#limits) costs them, see below.
+  The process can end at once, and the runs in it are `'lost'` then, if the system itself refuses V8 memory or addresses for an isolate, or if no other
+  run is at work in the process.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
   stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by

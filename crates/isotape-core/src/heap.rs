@@ -1,6 +1,6 @@
 //! The memory all heaps of the process share: 4 GiB of addresses.
 //!
-//! V8 ends the process if it finds no room there while it makes an isolate or collects garbage, and
+//! V8 cannot go on if it finds no room there while it makes an isolate or collects garbage, and then the process has to end. It
 //! loses a program that gets none for an object. So programs that could need more than there is do not
 //! run at the same time: each has a [`Share`]. V8 keeps its own limit for a heap well, but not for one object
 //! of any size, and it does not count the addresses that an object leaves unused. So we count.
@@ -1148,7 +1148,7 @@ impl Drop for Turn {
     }
 }
 
-/// Room in the range for the isolate that is being made on this thread. V8 ends the process if it finds none.
+/// Room in the range for the isolate that is being made on this thread. If V8 finds none, the process has to end.
 pub(crate) struct Room(());
 
 impl Room {

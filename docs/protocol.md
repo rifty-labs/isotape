@@ -151,8 +151,9 @@ moment, for either.
 
 The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
 in which no program is yet. That is one [ahead of the next run](api.md#what-a-run-costs), the one that `--ahead` asks for, an empty one that
-makes V8 give back memory, or that of a run without a state. Then the name is `out-of-memory`, and no `ended` belongs to it, unless a run was
-about to begin with it: that run ends as "not begun". All else is the same.
+makes V8 give back memory, or that of a run without a state. Then the name is `out-of-memory`, and no `ended` belongs to it, unless it was made
+for a run: one that was about to begin ends as "not begun", and one whose program needed the memory with the limit `memory`. All else is the
+same. If the system itself refuses V8 the memory, or no other isolate is in the process, the worker can end without `leaving`.
 
 | Name | What the program did |
 |---|---|
