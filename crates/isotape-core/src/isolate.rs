@@ -1,6 +1,6 @@
 //! One isolate for one run, with its limits in place.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::io;
 use std::ptr;
@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::allocator::{self, Budget, Held};
 use crate::codec::Walking;
@@ -28,12 +28,15 @@ use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
 use crate::sys::{self, Semaphore};
+use crate::watchdog;
 
 /// What the callbacks below need. They get a raw pointer to it.
 pub(crate) struct Watched {
     running: Arc<Running>,
     array_buffers: Arc<Budget>,
     share: Rc<Share>,
+    /// When the last full collection began.
+    collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.
     pub(crate) views: Views,
 }
@@ -55,6 +58,18 @@ impl Watched {
 pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
     let watched = isolate.get_slot::<Rc<Watched>>();
     watched.expect("every isolate of ours has it").clone()
+}
+
+/// Everything V8 needs for the program is there. From here on its heap is bounded.
+pub(crate) fn begin(isolate: &v8::Isolate) {
+    watched(isolate).share.run(isolate);
+}
+
+/// The input is there too, and the program is about to run. Nothing of all that is garbage yet.
+pub(crate) fn starts(isolate: &v8::Isolate) {
+    let watched = watched(isolate);
+    let garbage = &watched.running.control.garbage;
+    garbage.begin(watched.share.counted(), &watched.array_buffers);
 }
 
 /// An isolate with its limits that is no run's yet.
@@ -182,6 +197,7 @@ impl RunIsolate {
             running,
             array_buffers,
             share,
+            collects_since: Cell::new(Instant::now()),
             views: Views::default(),
         });
         // It outlives the isolate, see the order of the fields. Not a `Box`: moving one makes
@@ -293,6 +309,7 @@ unsafe extern "C" fn collecting(
         watched.share.collecting();
     }
     if kind == FULL_COLLECTION {
+        watched.collects_since.set(Instant::now());
         watched.running.control.collection_begins();
     }
 }
@@ -319,9 +336,44 @@ unsafe extern "C" fn collected(
             handle.request_interrupt(collect_all, ptr::null_mut());
         }
     }
+    let control = &watched.running.control;
+    let full = is_full.then(|| watched.collects_since.get().elapsed());
+    control.garbage.collected(watched.share.known(), full);
     if is_full {
-        watched.running.control.collection_ends();
+        control.collection_ends();
     }
+}
+
+/// Collects the garbage of the program if it was asked to, see `garbage`. For its own thread, between two steps.
+pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
+    let watched = watched(isolate);
+    let control = &watched.running.control;
+    if control.asked_at().is_none() {
+        return;
+    }
+    // Much can come without any collection, and too much is a reason not to. V8 is asked, since we do not see it all: not the
+    // pages V8 has kept of others, nor machine code.
+    control.garbage.grown(watched.share.holds(isolate));
+    // Else V8 has done so of its own accord meanwhile.
+    if control.garbage.worth() > 0 {
+        // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8 keeps
+        // of ended programs, whoever they were. That can be hundreds of MiB, and this program would pay for it.
+        counts::collects_when_asked();
+        isolate.low_memory_notification();
+    }
+    control.has_collected();
+    watchdog::news();
+}
+
+/// V8 calls this between two steps of a program that was asked to: see
+/// [`Control::ask_to_collect`](crate::control::Control::ask_to_collect).
+pub(crate) unsafe extern "C" fn collect_between_steps(
+    isolate: v8::UnsafeRawIsolatePtr,
+    _: *mut c_void,
+) {
+    // SAFETY: as in `collect_all`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    collect_if_asked(&mut isolate);
 }
 
 /// V8 calls this between two steps of the program.
@@ -334,6 +386,12 @@ unsafe extern "C" fn collect_all(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_voi
 thread_local! {
     /// The run on this thread. V8's handlers for the worst get no pointer to it, so it is here.
     static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
+}
+
+/// For tests: the run on this thread.
+#[cfg(test)]
+pub(crate) fn running_here() -> Option<Arc<Running>> {
+    RUNNING.with_borrow(Clone::clone)
 }
 
 /// If V8 cannot go on in `body`, the end of `running` is reported.

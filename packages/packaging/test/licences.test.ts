@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { faults, noticeFile, noticesInFiles, readV8Notices, thirdPartyNotices } from "../src/licences.ts";
-import { newer, standstill, versionInLock } from "../src/new-v8.ts";
+import { newer, standstill, v8InReadme, versionInLock } from "../src/new-v8.ts";
 import { REPOSITORY } from "../src/version.ts";
 
 const notices = { version: "1.0.0", inside: [{ name: "A", folders: ["third_party/a"], licence: "MIT", texts: [] }], outside: { "third_party/b": "tests" } };
@@ -73,6 +73,13 @@ test("a V8 that stands still is noticed, also when new crates come out with the 
   assert.ok(await at("2026-08-31T14:00:00.001Z"));
   const broken = [{ num: "152.0.0", yanked: false, created_at: "soon" }];
   await assert.rejects(standstill(broken, async () => "15.2.124.1", new Date()), /v8 152\.0\.0 the date "soon"/);
+});
+
+test("a number of V8 that is broken is an error, and not the part of it that can be read", () => {
+  for (const number of ["15.8.62.23", "15.8.62"]) assert.equal(v8InReadme("158.1.0", `<h1>V8</h1>\n<p>V8 Version: ${number}</p>\n`), number);
+  for (const number of ["15.8.62.bad", "15.8.62.23.1", "15.8.62.", "15.8", ""]) {
+    assert.throws(() => v8InReadme("158.1.0", `<p>V8 Version: ${number}</p>`), /README of v8 158\.1\.0/, number);
+  }
 });
 
 // With the real sources: each of these was missing once. release-files.ts cannot see that, it makes the same text again.
