@@ -301,6 +301,22 @@ fn a_call_whose_place_v8_does_not_know_has_none() {
         assert_eq!(lines.next(), Some(&*format!("at {name} ({script})")), "{stack}");
         assert!(!stack.contains(":1:1)"), "{stack}");
     }
+    // The stack ends in a function of ours most of the time, and the line of that is left out.
+    for (source, name) in [
+        (
+            "// one\nclass A { toJSON() { return JSON.stringify(this) } }\nexport default JSON.stringify(new A())",
+            "toJSON",
+        ),
+        (
+            "// one\nconst again = () => JSON.parse('1', again);\nexport default again()",
+            "again",
+        ),
+    ] {
+        let stack = stack(source);
+        let call = format!("at {name} (main.js)");
+        assert!(stack.lines().any(|line| line == call), "{stack}");
+        assert!(!stack.contains("isotape/"), "{stack}");
+    }
     // Printed while the stack is still full. The first of these calls have no room for `console.log` itself.
     for printed in ["error", "new Error('mine')"] {
         let ended = run(&format!(
@@ -390,6 +406,15 @@ fn errors_say_where_they_come_from() {
         error,
         "at <anonymous> (<anonymous>:1:4)\nat <anonymous> (main.js:1:6)"
     );
+    // Nor does it name the function of ours that is around V8's own.
+    for (code, expected) in [
+        ("JSON.stringify(1n)", "TypeError: "),
+        ("JSON.parse(Symbol())", "TypeError: "),
+    ] {
+        let error = run(code);
+        let stack = &error.assert_error(expected).stack;
+        assert_eq!(stack, "at <anonymous> (main.js:1:6)", "{code}");
+    }
     // Thrown again, by a function that we call.
     for (code, place) in [
         (

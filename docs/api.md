@@ -678,6 +678,14 @@ Whole numbers:
   the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds to finish;
   those that do not are `'lost'`. So a stopped program can keep a processor and all its memory, with the
   [shared bytes](#shared-bytes) it was given, for 15 seconds at most.
+- **A loop around `JSON.parse` or `JSON.stringify` stops at the next call.** For that isotape puts a function of its own
+  around each of the two, see [What a program finds](#what-a-program-finds). One call goes on to its end.
+  For other functions of V8 there is no such thing yet. **A loop that does nothing but call them
+  may not hear for a long time that it has to stop:** spreading a large array, `toUpperCase`, `normalize`, `localeCompare`
+  or `encodeURIComponent` of a long text, adding huge `BigInt`s or multiplying smaller ones, `JSON.rawJSON`, `new ArrayBuffer`. A small function of the
+  program in the loop does not change that: V8 copies it into the loop. An ordinary program hardly ever consists of such a loop. A
+  hostile one can, and what it costs is said above: its thread, and in `'shared-process'` the other runs of the process if
+  they need more than 10 seconds.
 - **Until such a program is gone, it takes one of its tenant's `maxRunsPerTenant` places,** though its run has ended for
   you. It takes none from other tenants. The place is free as soon as the thread is back, or else when the process has
   ended: at once if no other run is in it, or else with the last of them, after 14 seconds at most. With
@@ -1844,6 +1852,13 @@ It works as in a browser, with these differences:
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
   value that can leave the program: a result or an argument with one in it is a `TypeError`.
 
+**`JSON.parse` and `JSON.stringify` are V8's own, each inside a function of isotape's**, so that a program in the
+middle of much JSON can be stopped. They take and return the same, throw the same errors with the same messages, and
+have the same `name`, `length` and property flags. A program can replace or delete them as ever. It can notice four things:
+`JSON.parse.toString()` shows the text of that function and not `[native code]`; in `error.stack` a call of one of them
+is two lines, `at parse (<anonymous>)` and `at JSON.parse (isotape/JSON:…)`, of which your service sees none in `result.error.stack`; V8 names a function by its text in a few messages, such as that of
+`class A extends JSON.parse {}`; and `caller` of a reviver or a `toJSON` is `null`, and not the function that called one of the two.
+
 There is no `require`, `process`, `Buffer`, `fetch`, `URL` or file system. Bring what your programs need
 in a [prepared environment](#prepared-environment) or as a host function. `eval` and `new Function` work;
 they give a program no more than it has.
@@ -1926,7 +1941,12 @@ raises one has to say why.
 In V8, each run takes one isolate and one context in it, made from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports, unless their
 [compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
-short script of isotape's.
+short script of isotape's. The functions around [`JSON.parse` and `JSON.stringify`](#what-a-program-finds) are made when a
+run first uses them, or ahead: with the prepared environment, and with an isolate made ahead, see below. V8
+compiles them once for the process: in a [spare process](#isotape) at its start, in any other with the first isolate it makes
+ahead for runs without a prepared environment. Until then a run that uses them compiles them itself, which took about 40 µs
+on one busy machine: a hint, no figure. Each call takes a few nanoseconds more than V8's own, however large the value is. A run
+that makes a thousand calls or more waits 0.3 to 1 ms once, while V8 optimizes the function.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
