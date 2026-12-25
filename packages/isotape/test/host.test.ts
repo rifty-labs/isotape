@@ -329,12 +329,17 @@ test("`callsNotSent` is a number after every end but one that nobody could count
   const host = { wait: (i: unknown) => (i === 2 ? i : (i === 3 && controller.abort(), new Promise(() => {}))) };
   assert.deepEqual(await seen(ends("await all[0]", { host, signal: controller.signal })), ["cancelled", 2]);
   assert.deepEqual(await seen(run("a", { signal: controller.signal })), ["cancelled", 0], "it never began");
-  // The second is here already or on its way when the first one cancels the run. The others never go out.
+  // The third and the fourth go out for the answers to the first two, so all five have been made then. The fourth is here
+  // already or on its way when the third one cancels the run. The fifth never goes out.
   const other = new AbortController();
   const called: unknown[] = [];
-  const cancels = { wait: (i: unknown) => (called.push(i), other.abort()) };
-  assert.deepEqual(await seen(ends("await new Promise(() => {})", { host: cancels, signal: other.signal })), ["cancelled", 4]);
-  assert.deepEqual(called, [1]);
+  const cancels = { wait: (i: unknown) => (called.push(i), i === 3 && other.abort(), i) };
+  assert.deepEqual(await seen(ends("await new Promise(() => {})", { host: cancels, signal: other.signal })), ["cancelled", 2]);
+  assert.deepEqual(called, [1, 2, 3]);
+  // Cancelled by its first call, before it makes another one: what it never came to is no call.
+  const early = new AbortController();
+  const code = "export default (_, host) => { host.wait(1); for (;;); host.wait(2); }";
+  assert.deepEqual(await seen(ends("", { code, host: { wait: () => early.abort() }, signal: early.signal })), ["cancelled", 0]);
   // V8 looks for no stop in here.
   const goesOn = ends("[].indexOf.call({ length: 2 ** 53 - 1 }, 1)", { limits: { cpuMs: 100 } });
   assert.deepEqual(await seen(goesOn), ["limit", undefined]);
