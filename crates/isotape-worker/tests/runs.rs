@@ -667,6 +667,9 @@ fn cancel_at_any_moment_gives_one_end() {
             panic!("something else than the end");
         };
         assert_eq!(id, run);
+        if ended.makes_forms {
+            service.back(run);
+        }
         if ended.outcome != Outcome::Cancelled {
             ended.assert_value("1");
         }
@@ -703,7 +706,9 @@ fn many_runs_at_once_do_not_mix() {
             })
             .collect();
         let mut ends = Vec::new();
-        while ends.len() < runs.len() {
+        // The runs that make compiled forms after their end.
+        let mut making = Vec::new();
+        while ends.len() < runs.len() || !making.is_empty() {
             match service.next() {
                 Message::Call(call) => {
                     let Model::Array(value) = &call.value else {
@@ -716,7 +721,11 @@ fn many_runs_at_once_do_not_mix() {
                     // Belongs to this run and to no other.
                     service.answer(&call, &number(call.run));
                 }
-                Message::Ended(run, ended) => ends.push((run, ended)),
+                Message::Ended(run, ended) => {
+                    making.extend(ended.makes_forms.then_some(run));
+                    ends.push((run, ended));
+                }
+                Message::Back(run) if making.contains(&run) => making.retain(|&other| other != run),
                 other => panic!("{other:?}"),
             }
         }
