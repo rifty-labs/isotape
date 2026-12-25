@@ -118,3 +118,91 @@ fn a_setup_has_no_web_assembly() {
     common::prepare(Setup::new("throw typeof WebAssembly").limits(small()))
         .assert_error("undefined");
 }
+
+/// Both ways to throw, and each way to read the message.
+const THROWS: [&str; 3] = [
+    "throw thrown",
+    "again(thrown, inJavaScript)",
+    "again(thrown, inWebAssembly)",
+];
+
+#[test]
+fn a_program_is_asked_nothing_about_what_it_throws() {
+    let asked = "
+        const says = (name) => () => { console.log('asked', String(name)) };
+        Error.prepareStackTrace = says('prepareStackTrace');
+        const traps = new Proxy({}, { get: (_, name) => says(name)() });
+        const getters = (object) => {
+          for (const name of ['toString', 'valueOf', 'constructor', 'name', 'message', 'stack', 'cause', 'toJSON',
+                              Symbol.toPrimitive, Symbol.toStringTag, Symbol.hasInstance])
+            Object.defineProperty(object, name, { get: says(name) });
+          return object;
+        };
+        class Mine {}
+        getters(Mine.prototype);
+        class Other {}
+        Object.defineProperty(Other, 'name', { get: says('name of the class') });
+        Object.defineProperty(Other, Symbol.hasInstance, { get: says('hasInstance of the class') });";
+    for thrown in [
+        "new Proxy({}, traps)",
+        "new Proxy(() => {}, traps)",
+        "new Proxy([], traps)",
+        "new Proxy(new Error('inside'), traps)",
+        "getters({})",
+        "getters([])",
+        "getters(() => {})",
+        "new Mine()",
+        "new Other()",
+        "Object.create(new Proxy({}, traps))",
+        "Object.create(new Mine())",
+    ] {
+        for throws in THROWS {
+            let ended = run_with(
+                &[],
+                &format!("{asked} export default () => {{ const thrown = {thrown}; {throws} }}"),
+            );
+            ended.assert_error("");
+            let said = String::from_utf8_lossy(&ended.stdout);
+            assert_eq!(said, "", "{thrown}, {throws}");
+        }
+    }
+}
+
+/// V8 copies a text to put a word before it. The heap has 16 MiB: there is room for one copy of these and not for two.
+#[test]
+fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
+    for (thrown, begins) in [
+        ("'ab'.repeat(6 << 20)", "abab"),
+        // In one piece.
+        (
+            "(() => { const text = 'ab'.repeat(13 << 18); text.indexOf('c'); return text })()",
+            "abab",
+        ),
+        // As long as V8 can make them.
+        ("'a'.repeat(2 ** 29 - 24)", ""),
+        // Deep on one side, and on the other.
+        (
+            "(() => { let text = 'begin'.repeat(4); for (let i = 0; i < 100_000; i++) text += 'x'; return text })()",
+            "beginbegin",
+        ),
+        (
+            "(() => { let text = 'end'.repeat(8); for (let i = 0; i < 100_000; i++) text = 'x' + text; return text })()",
+            "xxxx",
+        ),
+        // No error, but V8 takes the whole of its message. Of most other objects it says little.
+        (
+            "Object.assign(Object.create(Error.prototype), { message: 'ab'.repeat(4 << 20) })",
+            "Error: abab",
+        ),
+    ] {
+        for throws in THROWS {
+            println!("{thrown}, {throws}");
+            let ended = run_with(
+                &[],
+                &format!("export default () => {{ const thrown = {thrown}; {throws} }}"),
+            );
+            let message = &ended.assert_error(begins).message;
+            assert!(message.len() <= 8192, "{}", message.len());
+        }
+    }
+}

@@ -47,14 +47,13 @@ pub(crate) fn read(
             code,
         };
     }
-    let text = text(scope, message);
-    let text = match text.strip_prefix(PREFIX).unwrap_or(&text) {
-        "" if thrown.is_object() => UNREADABLE,
+    let message = match text(scope, thrown, message) {
+        text if text.is_empty() && thrown.is_object() => UNREADABLE.into(),
         text => text,
     };
     GuestError {
         name: String::new(),
-        message: text.to_owned(),
+        message,
         stack,
         code: Code::None,
     }
@@ -66,18 +65,44 @@ pub(crate) fn read(
 /// exceptions. WebAssembly can catch one, run code that catches another, and throw the first again. Then `last` is that of
 /// the other, or there is none.
 pub(crate) fn message_of<'s>(
-    scope: &v8::PinScope<'s, '_>,
+    scope: &mut v8::PinScope<'s, '_>,
     thrown: v8::Local<'s, v8::Value>,
     last: Option<v8::Local<'s, v8::Message>>,
 ) -> v8::Local<'s, v8::Message> {
     let own = v8::Exception::create_message(scope, thrown);
-    let text = |message: v8::Local<v8::Message>| text(scope, message);
-    last.filter(|&last| !thrown.is_native_error() && text(last) == text(own))
-        .unwrap_or(own)
+    let Some(last) = last.filter(|_| !thrown.is_native_error()) else {
+        return own;
+    };
+    // V8 copies the text each time, and it may be half of the heap. In a scope of its own the first copy can go before
+    // the second is made.
+    let own_text = {
+        v8::scope!(let scope, scope);
+        text(scope, thrown, own)
+    };
+    let last_text = {
+        v8::scope!(let scope, scope);
+        said(scope, last)
+    };
+    if last_text == own_text { last } else { own }
 }
 
-fn text(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
-    cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT)
+/// The text of `thrown`, which is no error, cut. `message` is its own.
+fn text(
+    scope: &v8::PinScope<'_, '_>,
+    thrown: v8::Local<v8::Value>,
+    message: v8::Local<v8::Message>,
+) -> String {
+    match thrown.try_cast::<v8::String>() {
+        // V8 would say the same, and copy it for that.
+        Ok(thrown) => cut(scope, thrown, LONGEST_TEXT),
+        Err(_) => said(scope, message),
+    }
+}
+
+/// What V8 says in `message`, cut. V8 makes one text in one piece of it, however long it is.
+fn said(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
+    let text = cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT);
+    text.strip_prefix(PREFIX).unwrap_or(&text).to_owned()
 }
 
 /// The value of a data property of `object` or of what it inherits from. `None` if there is

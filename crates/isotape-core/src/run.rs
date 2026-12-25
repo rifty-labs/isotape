@@ -955,7 +955,8 @@ pub(crate) fn why(caught: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>)
     }
     match caught.exception() {
         Some(thrown) => {
-            let message = guest_error::message_of(caught, thrown, caught.message());
+            let last = caught.message();
+            let message = guest_error::message_of(caught, thrown, last);
             End::Error(guest_error::read(caught, thrown, message))
         }
         None => End::Stopped,
