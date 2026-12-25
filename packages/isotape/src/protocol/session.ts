@@ -19,9 +19,11 @@ import {
   readTaken,
   readUnavailable,
   readWornOut,
+  type RunLimits,
   type Start,
   TAKEN_ROOM,
   type Unavailable,
+  WORN_OUT_ROOM,
   writeAnswer,
   writeHello,
   writePrepare,
@@ -34,9 +36,9 @@ import { type Apart, compose, HEADER_BYTES, type Long, MAX_U32 } from "./wire.ts
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
 
 export type FromWorker =
-  /** The worker is up. Nothing of any program has run before this. */
+  /** The worker is up, and can run programs. Nothing of any program has run before this. */
   | { readonly type: "ready" }
-  /** The worker cannot run programs, and is about to end. */
+  /** Comes instead of `ready`: the worker cannot run programs, and is about to end. */
   | ({ readonly type: "unavailable" } & Unavailable)
   /** The worker takes nothing more. End it when nothing is left in it; it ends itself after 10 seconds. */
   | { readonly type: "leaving" }
@@ -60,6 +62,8 @@ interface Work {
   readonly hostCalls: number;
   readonly valueBytes: number;
   readonly outputBytes: number;
+  /** The limits that its environment may need more than. Undefined without one. */
+  readonly environmentIn: RunLimits | undefined;
   /** Most bytes of the state it gives. */
   readonly stateBytes: number;
   /** Most bytes of the last message. */
@@ -115,8 +119,8 @@ export class Session {
   readonly #objects = new Set<number>();
   /** The next run gets the id after this one. For tests. */
   lastRun = 0;
-  /** What the worker has said so far. */
-  #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
+  /** What the worker has said of itself so far. */
+  #stage: "nothing" | "ready" | "unavailable" = "nothing";
   #leaving = false;
   #wornOut = false;
   #broken: { readonly error: unknown } | undefined;
@@ -158,6 +162,7 @@ export class Session {
       hostCalls,
       valueBytes,
       outputBytes,
+      environmentIn: start.environment === undefined ? undefined : start.limits,
       stateBytes: 0,
       endedBytes: valueBytes + outputBytes + ENDED_ROOM,
     };
@@ -174,6 +179,7 @@ export class Session {
       hostCalls: 0,
       valueBytes: 0,
       outputBytes: PREPARE_OUTPUT_BYTES,
+      environmentIn: undefined,
       stateBytes,
       endedBytes: stateBytes + PREPARE_OUTPUT_BYTES + ENDED_ROOM,
     };
@@ -257,22 +263,24 @@ export class Session {
   }
 
   readonly #limit = (kind: number, id: number): number => {
-    if (this.#stage === "nothing" && kind !== Kind.hello) throw new ProtocolError("no-hello");
-    if (this.#stage === "unavailable") throw new ProtocolError("out-of-order");
+    if (this.#stage !== "ready") {
+      if (this.#stage === "unavailable") throw new ProtocolError("out-of-order");
+      if (kind !== Kind.hello && kind !== Kind.unavailable) throw new ProtocolError("no-hello");
+    }
     switch (kind) {
       case Kind.hello:
       case Kind.unavailable:
-        // `unavailable` says that nothing has run, so that the caller may try again elsewhere.
-        if (id !== 0 || this.#stage !== (kind === Kind.hello ? "nothing" : "hello")) {
-          throw new ProtocolError("out-of-order");
-        }
+        // One of the two, and once. `unavailable` says that nothing has run, so that the caller may try again: from a
+        // worker that was ready it may come from a program that owns it.
+        if (id !== 0 || this.#stage === "ready") throw new ProtocolError("out-of-order");
+        // Also for a longer greeting of another version, which is `wrong-version`.
         return ENDED_ROOM;
       case Kind.leaving:
         if (id !== 0 || this.#leaving) throw new ProtocolError("out-of-order");
-        return ENDED_ROOM;
+        return 0;
       case Kind.wornOut:
         if (id !== 0 || !this.#takesMore) throw new ProtocolError("out-of-order");
-        return ENDED_ROOM;
+        return WORN_OUT_ROOM;
       case Kind.back:
         if (!this.#staying.has(id)) throw new ProtocolError("unknown-run");
         return 0;
@@ -298,7 +306,9 @@ export class Session {
     switch (kind) {
       case Kind.hello:
         readHello(body);
-        this.#stage = "hello";
+        this.#noPieces(Kind.hello);
+        this.#noPieces(Kind.unavailable);
+        this.#stage = "ready";
         return { type: "ready" };
       case Kind.unavailable: {
         const unavailable = readUnavailable(body);
@@ -307,12 +317,12 @@ export class Session {
       }
       case Kind.leaving:
         readLeaving(body);
-        this.#stage = "of runs";
+        this.#noPieces(Kind.wornOut);
         this.#leaving = true;
         return { type: "leaving" };
       case Kind.wornOut: {
         const tenant = readWornOut(body);
-        this.#stage = "of runs";
+        this.#noPieces(Kind.wornOut);
         this.#wornOut = true;
         return { type: "worn-out", tenant };
       }
@@ -320,14 +330,11 @@ export class Session {
         this.#staying.delete(id);
         return { type: "back", run: id };
       case Kind.call:
-        this.#stage = "of runs";
         return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body, apart) };
       case Kind.taken:
-        this.#stage = "of runs";
         this.#expect(id);
         return { type: "taken", run: id, bytes: readTaken(body) };
       default: {
-        this.#stage = "of runs";
         const ended = this.#acceptEnded(id, body, apart);
         const { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
         // By name: for fields that are spread into an object V8 allocates again after every three.
@@ -359,6 +366,7 @@ export class Session {
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
       (type === "not-begun" && this.#takesMore) ||
+      (type === "limits-too-small" && !needsMore(outcome, work.environmentIn)) ||
       (work.called && nothingRan.has(type)) ||
       (ended.stays && !ofStopped.has(type)) ||
       // The first call always has room.
@@ -371,6 +379,11 @@ export class Session {
     this.#work.delete(id);
     if (ended.stays) this.#staying.add(id);
     return ended;
+  }
+
+  /** Of a message that may not come any more: they would stay for good. */
+  #noPieces(kind: number): void {
+    if (this.#reader.isPartial(kind, 0)) throw new ProtocolError("out-of-order");
   }
 
   get #takesMore(): boolean {
@@ -409,6 +422,11 @@ export class Session {
   #mustHave(object: number): void {
     if (!this.#objects.has(object)) throw new Error(`The worker has no object ${object}`);
   }
+}
+
+/** Whether an environment that needs so much does not fit. False if there is none. */
+function needsMore(least: Pick<RunLimits, "heapMiB" | "buffersMiB">, limits: RunLimits | undefined): boolean {
+  return limits !== undefined && (least.heapMiB > limits.heapMiB || least.buffersMiB > limits.buffersMiB);
 }
 
 /** Not in a buffer that others share: it would keep all of that while it waits, and nobody counts how many `release` do. */

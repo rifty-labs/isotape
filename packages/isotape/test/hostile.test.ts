@@ -110,6 +110,55 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.ok(calls <= 5, `${calls} calls`);
 });
 
+test("a call that crosses the cancel of its run on the way is no fault, and calls no function", time, async (t) => {
+  const run = open(t, "calls across a cancel");
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort(), new Promise(() => {})) };
+  const result = await run({ host, signal: controller.signal });
+  assert.ok(result.status === "cancelled");
+  assert.deepEqual([calls, result.callsNotSent], [1, 1]);
+  // In the same process: in another one it would be the first, and call.
+  assert.equal((await run()).status, "ok");
+});
+
+test("a cancelled program calls no function any more, and not without end", time, async (t) => {
+  const run = open(t, "calls on after a cancel");
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort()) };
+  const result = await run({ host, signal: controller.signal, limits: { hostCalls: 4 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  assert.equal(calls, 1);
+});
+
+test("an answer to a cancelled program is not made: no room in the file, and no shared bytes on their way", time, async (t) => {
+  // The first worker of a service tells whether there are files.
+  const pool = new Pool(readPoolOptions({}), starterOf("calls once"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const shared = pool.shareBytes(() => new Uint8Array(1 << 20));
+  for (const isCancelled of [false, true]) {
+    const controller = new AbortController();
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<unknown>();
+    const host = { ask: () => (asked.resolve(), answer.promise) };
+    const result = pool.run(request({ tenant: String(isCancelled), host, signal: controller.signal }));
+    await asked.promise;
+    if (isCancelled) controller.abort();
+    answer.resolve([shared, new Uint8Array(100_000)]);
+    await new Promise((resolve) => setImmediate(resolve));
+    const worker = [...pool.state.processes].find(({ domain }) => domain === String(isCancelled))!;
+    const { file, held } = worker.state;
+    assert.equal(held.size, isCancelled ? 0 : 1);
+    if (process.platform === "linux") assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1);
+    worker.end();
+    assert.equal((await result).status, "lost");
+  }
+  assert.deepEqual(seen.wrong, []);
+});
+
 test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
   /** The buffers of what a pipe was given since it last had nothing. */
   const kept = new Map<Socket, Set<unknown>>();
@@ -204,6 +253,16 @@ test("no sandbox, no run", time, async (t) => {
       "isotape runs no program without its sandbox. The worker process said: " +
       `${`seccomp? is missing${", allow it".repeat(1000)}`.slice(0, 8192)}.`,
   });
+});
+
+test("a worker that was ready cannot say later that nothing ran", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starterOf("no sandbox any more"));
+  t.after(() => pool.close(true));
+  // Also not of the runs of others.
+  for (const result of await Promise.all(["a", "b"].map((tenant) => pool.run(request({ tenant }))))) {
+    assert.ok(result.status === "lost" && !result.alone);
+    assert.match(result.reason, /\(out-of-order\)/);
+  }
 });
 
 // No program can bring this about: the third process has no other run.
@@ -380,7 +439,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   const unlocked = start("no sandbox");
   await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
   const early = start("early");
-  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
+  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. .*\(unknown-run\)/ });
   const full = start("full");
   await assert.rejects(full.setup.result, {
     code: "ISOTAPE_SETUP_FAILED",

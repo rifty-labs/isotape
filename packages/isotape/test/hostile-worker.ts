@@ -270,6 +270,8 @@ const attacks: ((run: Run) => void)[] = [
   },
   (run) => begin(run, random.pick([Kind.call, Kind.ended]), random.pick([run.valueBytes + 100, 4 * run.valueBytes])),
   (run) => (begin(run, Kind.ended, run.valueBytes), begin(run, Kind.call, run.valueBytes)),
+  // Of the run that comes next, if this one's end makes room for it.
+  (run) => (finish(run), begin({ ...run, id: Math.max(run.id, ...runs.keys()) + 1 }, random.pick([Kind.call, Kind.ended]), run.valueBytes)),
   () => output.write(Buffer.from(Array.from({ length: 1 + random.below(40) }, () => random.below(256)))),
   () => (output.write(Buffer.alloc(1 + random.below(HEADER_BYTES - 1), Kind.call)), setImmediate(() => process.exit())),
   // It leaves, goes on with the runs it has, and hands back what comes.

@@ -51,6 +51,8 @@ const ok = hex("00 00");
 const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
 const notBegun = hex("08");
+/** Only of a run with an environment. */
+const tooSmall = hex("05 09 00");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
@@ -72,6 +74,7 @@ function open(): { session: Session; start: (over?: Partial<Start>, limit?: Part
   const session = new Session(noSharedBytes);
   receive(session, hello);
   session.loadText(1, "x");
+  session.loadEnvironment(9, new Uint8Array(1));
   const start = (over: Partial<Start> = {}, limit: Partial<RunLimits> = {}) => {
     const { run } = session.start({
       tenant: 1,
@@ -146,21 +149,57 @@ test("nothing comes before the greeting, and it comes once", () => {
   refuses(new Session(noSharedBytes), "out-of-order", wire(cutBody(Kind.hello, 1, body(writeHello))));
 });
 
-test("a worker that cannot run programs says so", () => {
-  const { session, start } = open();
-  const run = start();
-  const bytes = hex("00 02 78");
-  assert.deepEqual(receive(session, wire(cutBody(Kind.unavailable, 0, bytes))), [
-    { type: "unavailable", what: "sandbox", message: "x" },
-  ]);
-  refuses(session, "out-of-order", ended(run, ok));
-  refuses(open().session, "out-of-order", wire(cutBody(Kind.unavailable, 1, bytes)));
+test("a worker that cannot run programs says so instead of its greeting", () => {
+  const refusal = wire(cutBody(Kind.unavailable, 0, hex("00 02 78")));
+  const session = new Session(noSharedBytes);
+  assert.deepEqual(receive(session, refusal), [{ type: "unavailable", what: "sandbox", message: "x" }]);
+  refuses(session, "out-of-order", hello);
+  refuses(new Session(noSharedBytes), "out-of-order", wire(cutBody(Kind.unavailable, 1, hex("00 02 78"))));
 
-  // The caller of `run` may repeat it then, so nothing may have run before.
+  // The caller of `run` may repeat it then. One that was ready may have run a program, whether it has said more or not.
+  refuses(open().session, "out-of-order", refusal);
   for (const first of [(run: number) => call(run, 1, 0), (run: number) => ended(run, ok)]) {
     const { session, start } = open();
     receive(session, first(start()));
-    refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, bytes)));
+    refuses(session, "out-of-order", refusal);
+  }
+});
+
+test("no pieces of a word about no run stay when it cannot come any more", () => {
+  /** The first byte of a message of two. */
+  const begin = (kind: number) => {
+    const bytes = wire(cutBody(kind, 0, new Uint8Array(2))).subarray(0, HEADER_BYTES + 1);
+    bytes.writeUInt16LE(1, 2);
+    return bytes;
+  };
+  for (const kind of [Kind.hello, Kind.unavailable]) refuses(new Session(noSharedBytes), "out-of-order", begin(kind), hello);
+  for (const last of [wornOut, leaving]) refuses(open().session, "out-of-order", begin(Kind.wornOut), last);
+  // It has no room at all, and so no pieces.
+  refuses(open().session, "too-large", begin(Kind.leaving));
+  refuses(open().session, "too-large", wire(cutBody(Kind.wornOut, 0, new Uint8Array(6))));
+  // The greeting of another version may be longer.
+  const other = Buffer.concat([body(writeHello), new Uint8Array(1000)]);
+  other[8]!++;
+  refuses(new Session(noSharedBytes), "wrong-version", wire(cutBody(Kind.hello, 0, other)));
+});
+
+test("limits are too small only for an environment, and only if it needs more than they are", () => {
+  const needs = (heapMiB: number, buffersMiB: number) =>
+    body((writer) => {
+      writer.u8(5);
+      writer.varint(heapMiB);
+      writer.varint(buffersMiB);
+    });
+  const limit = { heapMiB: 16, buffersMiB: 4 };
+  for (const [heapMiB, buffersMiB] of [[17, 4], [16, 5], [17, 0], [0, 5]] as const) {
+    const { session, start } = open();
+    const run = start({ environment: 9 }, limit);
+    assert.equal(receive(session, ended(run, needs(heapMiB, buffersMiB))).length, 1);
+    refuses(session, "out-of-order", ended(start({}, limit), needs(heapMiB, buffersMiB)));
+  }
+  for (const [heapMiB, buffersMiB] of [[16, 4], [0, 0], [15, 4]] as const) {
+    const { session, start } = open();
+    refuses(session, "out-of-order", ended(start({ environment: 9 }, limit), needs(heapMiB, buffersMiB)));
   }
 });
 
@@ -189,7 +228,7 @@ test("only a worker that is leaving hands a run back", () => {
 test("`leaving` is about no run, is empty, and comes after the greeting", () => {
   refuses(new Session(noSharedBytes), "no-hello", leaving);
   refuses(open().session, "out-of-order", wire(cutBody(Kind.leaving, 1, new Uint8Array(0))));
-  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.leaving, 0, new Uint8Array(1))));
+  refuses(open().session, "too-large", wire(cutBody(Kind.leaving, 0, new Uint8Array(1))));
   const { session } = open();
   receive(session, leaving);
   refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, hex("00 02 78"))));
@@ -244,9 +283,9 @@ test("a thread that goes on after the end of its run comes back once, and nobody
 });
 
 test("only a program that was told to stop goes on after its end, and `back` is empty", () => {
-  for (const outcome of [ok, hex("01 00 00 00 00"), hex("05 01 01"), notBegun]) {
+  for (const outcome of [ok, hex("01 00 00 00 00"), tooSmall, notBegun]) {
     const { session, start } = open();
-    const run = start();
+    const run = start({ environment: 9 });
     if (outcome === notBegun) receive(session, leaving);
     refuses(session, "out-of-order", ended(run, outcome, 0, 0, true));
   }
@@ -259,9 +298,9 @@ test("only a program that was told to stop goes on after its end, and `back` is 
 });
 
 test("a run that has called did run", () => {
-  for (const outcome of [hex("04"), hex("05 01 01"), notBegun]) {
+  for (const outcome of [hex("04"), tooSmall, notBegun]) {
     const { session, start } = open();
-    const [first, run] = [start(), start()];
+    const [first, run] = [start({ environment: 9 }), start({ environment: 9 })];
     if (outcome === notBegun) receive(session, leaving);
     receive(session, ended(first, outcome));
     receive(session, call(run, 1, 0));
@@ -417,7 +456,7 @@ test("a run and a preparation end in their own ways", () => {
     const { session } = open();
     assert.equal(receive(session, ended(prepare(session), outcome)).length, 1);
   }
-  for (const outcome of [ok, hex("04"), hex("05 01 01")]) {
+  for (const outcome of [ok, hex("04"), tooSmall]) {
     const { session } = open();
     refuses(session, outcome === ok ? "too-large" : "out-of-order", ended(prepare(session), outcome));
   }

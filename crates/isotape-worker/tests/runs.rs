@@ -974,7 +974,6 @@ fn assert_refuses(command: Command) {
     let mut service = Service::with(command);
     // The service sends more before it has an answer; none of it may run.
     service.start(&Job::new("export default 1"));
-    assert!(matches!(service.next(), Message::Hello));
     let Message::Unavailable(why) = service.next() else {
         panic!("it went on without the lock");
     };

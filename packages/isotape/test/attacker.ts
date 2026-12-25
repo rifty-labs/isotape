@@ -38,6 +38,12 @@ const onStart = (does: (run: number, tenant: number) => void) =>
   on(Kind.start, (run, body) => does(run, new Reader(body).varint()));
 const wearOut = (tenant: number) => send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
 
+const refuse = (message: string) =>
+  send(Kind.unavailable, 0, (writer) => {
+    writer.u8(0);
+    writer.string(message);
+  });
+
 function on(what: number, does: (id: number, body: Buffer) => void): void {
   const reader = new FrameReader();
   input.on("data", (chunk: Buffer) =>
@@ -134,6 +140,28 @@ const attacks: Record<string, () => void> = {
       for (let id = 1; id < 1000; id++) setTimeout(call, id * 2, run, id);
     });
   },
+  /** Its first run calls, and once more when it is cancelled: a call can cross the cancel on its way. The others end well. */
+  "calls across a cancel": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => (run === 1 ? call(run, 1) : ended(run, ok)));
+    on(Kind.cancel, (run) => {
+      call(run, 2);
+      ended(run, Uint8Array.of(3));
+    });
+  },
+  /** Calls, and when it is cancelled on and on. Never ends its run. */
+  "calls on after a cancel": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => call(run, 1));
+    on(Kind.cancel, (run) => {
+      for (let id = 2; id < 100; id++) setTimeout(call, id * 2, run, id);
+    });
+  },
+  /** Calls once and never ends its run. */
+  "calls once": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => call(run, 1));
+  },
   /** Calls on and on, reads every answer, and never says that its program has taken one. */
   "takes nothing": () => {
     send(Kind.hello, 0, writeHello);
@@ -161,12 +189,11 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     onStart(() => output.write(Buffer.alloc(100, 0xff)));
   },
-  "no sandbox": () => {
+  "no sandbox": () => refuse(`seccomp\n is missing${", allow it".repeat(1000)}`),
+  /** Says so too, but only when it has been given two programs. */
+  "no sandbox any more": () => {
     send(Kind.hello, 0, writeHello);
-    send(Kind.unavailable, 0, (writer) => {
-      writer.u8(0);
-      writer.string(`seccomp\n is missing${", allow it".repeat(1000)}`);
-    });
+    onStart((run) => run === 2 && refuse("nothing ran, try again"));
   },
   /** Leaves, and does not end its run. */
   "stays": () => {

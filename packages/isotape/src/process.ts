@@ -562,6 +562,8 @@ export class WorkerProcess implements ChildOwner, Place {
       run.called(message);
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
       if (run.openCalls > run.request.limits.hostCalls) throw new ProtocolError("too-many-calls");
+      // It crossed the cancel on its way. It stays open, so there are no more than `hostCalls` of these.
+      if (run.cancelled) return;
       // Later, because it runs code of the service, which may call `run` or `close`.
       if (run.unstarted.push(message) === 1) queueMicrotask(() => this.#startCalls(run));
       return;
@@ -581,7 +583,10 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #startCalls(run: Run): void {
     for (const call of run.unstarted) {
-      if (!run.settled) answerLater(run.link, call.call, call.fn, run.invoke(call));
+      if (run.settled) break;
+      // One before it may have done that.
+      if (run.cancelled) run.tooLate(call);
+      else answerLater(run.link, call.call, call.fn, run.invoke(call));
     }
     run.unstarted.length = 0;
   }
@@ -609,6 +614,8 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
+    // The worker gives a cancelled program no more answers. The call stays open until the run ends.
+    if (run.cancelled) return;
     this.#answering = run;
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
@@ -646,7 +653,7 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #sendAnswer(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
     if (run.untaken < ANSWER_WINDOW) return this.#handOver(run, frames, after);
-    // The worker gives a cancelled program no more answers.
+    // What the answer is made of can be code of the service, and that may have cancelled the run.
     if (!run.cancelled) run.heldAnswers.push({ frames: apart(frames), after });
   }
 

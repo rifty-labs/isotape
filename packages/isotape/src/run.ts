@@ -102,6 +102,8 @@ export class Run {
   heldAnswers: HeldAnswer[] = [];
   /** Host calls that have come and whose functions were not called yet. */
   readonly unstarted: Call[] = [];
+  /** Host calls that came when the caller had asked for its end. Their functions are not called. */
+  #lateCalls = 0;
   /** How many processes it has been given to. */
   handed = 0;
   /** How many of them were spare ones that never were up. */
@@ -134,11 +136,18 @@ export class Run {
 
   /** Host calls the worker cannot have an answer to yet. */
   get openCalls(): number {
-    return this.#calls.size + this.unsent + this.heldAnswers.length;
+    return this.#calls.size + this.unsent + this.heldAnswers.length + this.#lateCalls;
   }
 
   called({ call, fn }: Call): void {
-    this.#calls.set(call, this.request.hostNames[fn]!);
+    if (this.cancelled) this.#lateCalls++;
+    else this.#calls.set(call, this.request.hostNames[fn]!);
+  }
+
+  /** It had come, but the caller asked for the end before its function was called. */
+  tooLate({ call }: Call): void {
+    this.#calls.delete(call);
+    this.#lateCalls++;
   }
 
   answered(call: number): void {
@@ -184,7 +193,7 @@ export class Run {
     const { limits } = this.request;
     // Each result names them again: for fields that are spread into an object V8 allocates again after every three.
     const hostErrors = this.#hostErrors;
-    const { callsNotSent } = ended;
+    const callsNotSent = ended.callsNotSent === undefined ? undefined : ended.callsNotSent + this.#lateCalls;
     const output = outputOf(ended);
     const usage = { waitedMs: this.startedAt - this.#called + ended.waitedMs, wallMs, cpuMs };
     switch (outcome.type) {
