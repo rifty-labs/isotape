@@ -58,6 +58,68 @@ pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
     watched.expect("every isolate of ours has it").clone()
 }
 
+/// An isolate with its limits that is no run's yet.
+///
+/// Fields drop in this order: the isolate goes first, while everything it points into is still there.
+pub(crate) struct Blank {
+    pub(crate) isolate: v8::OwnedIsolate,
+    array_buffers: Arc<Budget>,
+    snapshot: Option<Snapshot>,
+    pages: pages::Owner,
+}
+
+impl Blank {
+    /// One for the next plain run with these limits, whosever that is.
+    pub(crate) fn ahead(heap_bytes: usize, array_buffer_bytes: usize) -> Self {
+        let limits = Limits {
+            heap_bytes,
+            array_buffer_bytes,
+            ..Limits::default()
+        };
+        Self::make(&limits, None, None, counts::isolate_ahead)
+    }
+
+    /// `account`: of the run it is made for. It has the buffers of the state from the start.
+    fn make(
+        limits: &Limits,
+        snapshot: Option<Snapshot>,
+        account: Option<&Arc<malloc::Account>>,
+        make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
+    ) -> Self {
+        let array_buffers = Budget::new(limits.array_buffer_bytes);
+        if let Some(account) = account {
+            array_buffers.belongs_to(account);
+        }
+        let mut params = v8::CreateParams::default()
+            .external_references(ops::external_references())
+            .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
+            .set_max_young_generation_size_in_bytes(limits.young_heap_bytes())
+            .set_max_old_generation_size_in_bytes(limits.old_heap_bytes());
+        if let Some(snapshot) = &snapshot {
+            // SAFETY: `snapshot` below keeps the bytes alive until the isolate is gone, and `RunIsolate` after it.
+            params = params.snapshot_blob(unsafe { snapshot.startup_data() });
+        }
+        // V8 loads the long texts of the state here. If it finds no place for one, it collects figures about
+        // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
+        // there yet, at address 0 plus an offset. No handler of ours can be set before that.
+        let mut isolate = malloc::uncounted(|| sys::lost_at_zero(|| make(params)));
+        // Only now: what V8 reserves for an isolate is no buffer of the program.
+        let pages = pages::Owner::enter(array_buffers.clone());
+        isolate.set_oom_error_handler(out_of_memory);
+        configure(&mut isolate);
+        if snapshot.is_none() {
+            // A state brings it along: V8 keeps it on the heap.
+            isolate.add_message_listener(ops::left_a_job);
+        }
+        Self {
+            isolate,
+            array_buffers,
+            snapshot,
+            pages,
+        }
+    }
+}
+
 /// Fields drop in this order: the isolate goes first, while everything it points into is
 /// still there. The memory of shared bytes is given back with `watched`, and counts on that.
 pub(crate) struct RunIsolate {
@@ -97,27 +159,37 @@ impl RunIsolate {
     ) -> Self {
         let memory = malloc::Owner::enter(running.control.memory.clone());
         let allowed = Allowed::new(&running.control.memory, limits.array_buffer_bytes);
-        let array_buffers = Budget::of(running.control.memory.clone(), limits.array_buffer_bytes);
-        running.control.memory.has_buffers(&array_buffers);
-        let mut params = v8::CreateParams::default()
-            .external_references(ops::external_references())
-            .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
-            .set_max_young_generation_size_in_bytes(limits.young_heap_bytes())
-            .set_max_old_generation_size_in_bytes(limits.old_heap_bytes());
-        if let Some(snapshot) = &snapshot {
-            // SAFETY: `_snapshot` below keeps the bytes alive until the isolate is gone.
-            params = params.snapshot_blob(unsafe { snapshot.startup_data() });
-        }
-
         // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
         let heap = share.enter();
-        // V8 loads the long texts of the state here. If it finds no place for one, it collects figures about
-        // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
-        // there yet, at address 0 plus an offset. No handler of ours can be set before that.
-        let mut isolate = malloc::uncounted(|| sys::lost_at_zero(|| make(params)));
-        // Only now: what V8 reserves for an isolate is no buffer of the program.
-        let pages = pages::Owner::enter(array_buffers.clone());
-        isolate.set_oom_error_handler(out_of_memory);
+        let blank = Blank::make(limits, snapshot, Some(&running.control.memory), make);
+        Self::bind(blank, running, share, heap, memory, allowed)
+    }
+
+    /// `blank` was made for the limits of the run, and nothing of any program has been in it.
+    pub(crate) fn from_blank(blank: Blank, running: Arc<Running>, share: Rc<Share>) -> Self {
+        let account = &running.control.memory;
+        let memory = malloc::Owner::enter(account.clone());
+        let allowed = Allowed::new(account, blank.array_buffers.limit());
+        blank.array_buffers.belongs_to(account);
+        let heap = share.enter();
+        Self::bind(blank, running, share, heap, memory, allowed)
+    }
+
+    /// From here on what the isolate does is the run's.
+    fn bind(
+        blank: Blank,
+        running: Arc<Running>,
+        share: Rc<Share>,
+        heap: heap::Inside,
+        memory: malloc::Owner,
+        allowed: Allowed,
+    ) -> Self {
+        let Blank {
+            mut isolate,
+            array_buffers,
+            snapshot,
+            pages,
+        } = blank;
         let watched = Rc::new(Watched {
             running,
             array_buffers,
@@ -133,11 +205,6 @@ impl RunIsolate {
         // and only this thread can add it.
         let [small, minor, full] = COLLECTIONS;
         isolate.add_gc_epilogue_callback(collected, data, small | minor | full);
-        configure(&mut isolate);
-        if snapshot.is_none() {
-            // A state brings it along: V8 keeps it on the heap.
-            isolate.add_message_listener(ops::left_a_job);
-        }
         isolate.set_slot(ops::Rejected::default());
         isolate.set_slot(Walking::default());
         isolate.set_slot(watched.clone());

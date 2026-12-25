@@ -152,6 +152,9 @@ pub(crate) fn first_look(now: Instant) -> Option<Instant> {
 static ALLOWED: AtomicUsize = AtomicUsize::new(0);
 
 /// The part of one program. Goes when its isolate is gone, and not before.
+///
+/// An isolate that was [made ahead](crate::keep_a_spare) has none until a run takes it: it is no tenant's, and has next to
+/// nothing but its heap, which counts as open like any other.
 pub(crate) struct Allowed {
     account: Arc<Account>,
     bytes: usize,
@@ -170,6 +173,15 @@ impl Allowed {
         let account = account.clone();
         Self { account, bytes }
     }
+}
+
+/// The `array_buffer_bytes` of all isolates that are there, and whose they are.
+#[cfg(test)]
+pub(crate) fn who_is_here() -> (usize, Vec<Arc<Account>>) {
+    let accounts = lock(&HERE)
+        .as_ref()
+        .map_or(Vec::new(), |here| here.accounts.clone());
+    (ALLOWED.load(Ordering::Relaxed), accounts)
 }
 
 impl Drop for Allowed {
@@ -792,8 +804,8 @@ mod tests {
     /// A program with `limit` for its buffers has taken `takes` MiB of 1000 bytes each and keeps `keeps` MiB of them.
     fn program(tenant: u32, limit: usize, takes: usize, keeps: usize) -> (Arc<Account>, Held) {
         let account = Arc::new(Account::of(tenant));
-        let budget = Budget::of(account.clone(), limit * MIB);
-        account.has_buffers(&budget);
+        let budget = Budget::new(limit * MIB);
+        budget.belongs_to(&account);
         for _ in 0..takes * MIB / 1000 {
             account.holes.add(1000, 1000);
         }

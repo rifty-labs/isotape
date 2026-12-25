@@ -203,6 +203,8 @@ pub fn serve(
     // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
+    // It reads how many processors there are, and the lock forbids to open files.
+    isotape_core::keep_a_spare();
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));

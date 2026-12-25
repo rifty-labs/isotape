@@ -3,8 +3,8 @@
 //! `RangeError`.
 
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::holes;
 use crate::malloc::{self, Account};
@@ -21,8 +21,8 @@ const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 
 pub(crate) struct Budget {
-    /// Of the program, for what lies [between](crate::holes) its blocks.
-    account: Arc<Account>,
+    /// Of the program, for what lies [between](crate::holes) its blocks. None yet in an isolate that waits for its run.
+    account: OnceLock<Arc<Account>>,
     limit: usize,
     used: AtomicUsize,
     refusal: Refusal,
@@ -85,14 +85,10 @@ impl Refusal {
 }
 
 impl Budget {
-    /// For no program.
+    /// For no program yet.
     pub(crate) fn new(limit: usize) -> Arc<Self> {
-        Self::of(Arc::default(), limit)
-    }
-
-    pub(crate) fn of(account: Arc<Account>, limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            account,
+            account: OnceLock::new(),
             limit,
             used: AtomicUsize::new(0),
             refusal: Refusal::default(),
@@ -102,6 +98,14 @@ impl Budget {
             code: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
         })
+    }
+
+    /// From now on the buffers are those of a program, and count on its `account`.
+    pub(crate) fn belongs_to(self: &Arc<Self>, account: &Arc<Account>) {
+        // One that is there would be taken off the account when it goes, and was never added.
+        assert_eq!(self.used(), 0, "a buffer that is no program's");
+        self.account.get_or_init(|| account.clone());
+        account.has_buffers(self);
     }
 
     /// See [`Refusal::is_last_try`].
@@ -194,7 +198,9 @@ impl Budget {
             self.release(len);
         } else {
             let room = room(data, len);
-            self.account.holes.add(room, room);
+            if let Some(account) = self.account.get() {
+                account.holes.add(room, room);
+            }
         }
         data
     }
@@ -206,7 +212,9 @@ impl Budget {
         let room = room(data, len);
         // SAFETY: as the caller says; `allocate` had it from `malloc`.
         unsafe { libc::free(data) };
-        self.account.holes.take_off(room, room);
+        if let Some(account) = self.account.get() {
+            account.holes.take_off(room, room);
+        }
         self.release(len);
     }
 }
@@ -337,7 +345,8 @@ mod tests {
         assert!(malloc::install());
         for keeps_uninitialized in [false, true] {
             let account = Arc::new(Account::of(1));
-            let budget = Budget::of(account.clone(), 1 << 20);
+            let budget = Budget::new(1 << 20);
+            budget.belongs_to(&account);
             // SAFETY: takes any size.
             let zeroed = |size| unsafe { libc::calloc(size, 1) };
             // SAFETY: as above.

@@ -128,6 +128,7 @@ mod run;
 mod setup;
 mod shared_bytes;
 mod snapshot;
+mod spare;
 mod sys;
 mod text;
 mod threads;
@@ -158,8 +159,13 @@ pub use outcome::GuestError;
 pub use process::bound_process_at;
 pub use process::{CountsLarge, bound_process};
 pub use program::{Answer, Answered, Input, Program};
+#[doc(hidden)]
+pub use run::has_its_threads;
 pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
+pub use spare::keep_a_spare;
+#[doc(hidden)]
+pub use spare::{has_spare, keep_a_spare_beside};
 pub use text::Text;

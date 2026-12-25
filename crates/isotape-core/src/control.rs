@@ -89,6 +89,8 @@ pub(crate) struct Control {
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
+    /// The thread sleeps in [`wait`](Self::wait). Only that thread writes it, and nobody waits for it to change.
+    is_waiting: AtomicBool,
     /// The program has to stop: `state` says so too, or an exception has left a job. For loops that ask
     /// often.
     is_stopped: AtomicBool,
@@ -248,6 +250,7 @@ impl Control {
             worked: Worked::default(),
             state: Mutex::default(),
             news,
+            is_waiting: AtomicBool::new(false),
             is_stopped: AtomicBool::new(false),
         }
     }
@@ -322,6 +325,13 @@ impl Control {
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
         }
+    }
+
+    /// Whether the program has begun, and has ended within its limits and without having been told to stop.
+    pub(crate) fn has_ended_by_itself(&self) -> bool {
+        let state = self.lock();
+        let has_ended = matches!(state.phase, Phase::Finished) && state.started.is_some();
+        has_ended && !self.is_stopped() && !self.memory.is_over()
     }
 
     /// Whether the program was told to stop.
@@ -447,6 +457,9 @@ impl Control {
             Phase::Running if times.cpu >= self.cpu_time => Some(Stop::Limit(Limit::Cpu)),
             Phase::Running => None,
         };
+        if stopped.is_some() {
+            self.is_stopped.store(true, Ordering::Relaxed);
+        }
         Ok(state.finish(stopped, times))
     }
 
@@ -503,12 +516,16 @@ impl Control {
             if !state.answers.is_empty() {
                 return News::Answers(std::mem::take(&mut state.answers));
             }
-            state = match due.map(|due| due.saturating_duration_since(Instant::now())) {
+            let left = due.map(|due| due.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                return News::Due;
+            }
+            self.is_waiting.store(true, Ordering::Relaxed);
+            state = match left {
                 None => self
                     .news
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner),
-                Some(Duration::ZERO) => return News::Due,
                 Some(left) => {
                     self.news
                         .wait_timeout(state, left)
@@ -516,7 +533,13 @@ impl Control {
                         .0
                 }
             };
+            self.is_waiting.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the program waits for an answer or a timer, and needs no processor.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.is_waiting.load(Ordering::Relaxed)
     }
 }
 
@@ -635,6 +658,22 @@ mod tests {
         assert!(stops.is_stopped() && fails.is_stopped());
         // The last one made goes first.
         isolates.into_iter().rev().for_each(drop);
+    }
+
+    /// The watchdog looks a moment later than a limit is over, and the program may have come to its end by then.
+    #[test]
+    fn a_program_past_its_time_has_not_ended_by_itself() {
+        crate::engine::start(crate::engine::abort);
+        let ends = |wall_time, cpu_time| {
+            let control = Control::new(wall_time, cpu_time, Account::default());
+            let isolate = crate::counts::isolate(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            control.finish().unwrap();
+            control.has_ended_by_itself()
+        };
+        assert!(ends(Duration::MAX, Duration::MAX));
+        assert!(!ends(Duration::ZERO, Duration::MAX));
+        assert!(!ends(Duration::MAX, Duration::ZERO));
     }
 
     #[test]
