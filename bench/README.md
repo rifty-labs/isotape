@@ -44,7 +44,8 @@ cargo run --release -p isotape-bench -- spare
 ```
 
 A worker process makes an isolate before there is a run for it: see "What a run costs" in `docs/api.md`. This runs
-isotape's core with and without that, from one caller with pauses to four callers for each processor. For each it says
+isotape's core with and without that, from one caller with pauses to four callers for each processor, 60 at most, for two programs without a
+prepared environment and one with a small one. For each it says
 how long a run takes to its result, how many runs a second there are, how many had to make their isolate themselves, and
 how many isolates were made for nothing. It works on any machine, so the times are never valid; the counts are.
 `isotape-core` in the table of scenarios is without it, so that both sides do the same work. `isotape from Node` has it, as
@@ -136,10 +137,10 @@ figures of them; `check` runs them.
 How long a run takes from Node depends on what came just before it. A worker process makes one isolate
 [before there is a run for it](#isolates-made-ahead), and it does so when a run has ended. So there are two lines for a user of isotape:
 
-- **`empty`, `function`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
+- **`empty`, `function`, `snapshot`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
   starts differ more from each other here, and the spread is larger. `bare V8 to its result` makes every isolate within its
   time here, so **the overhead of `isotape from Node` can come out too small**. That holds for every scenario
-  without a pause but `snapshot` and `first-run`, for which none is made ahead. The fair comparison is the one after a pause.
+  without a pause but `first-run`, for which none is made ahead. The fair comparison is the one after a pause.
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
   for it.
 

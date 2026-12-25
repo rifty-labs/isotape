@@ -133,9 +133,10 @@ for that program. The worker begins each run whose share is free, whichever came
 - It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
 - If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
 - V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
-  waits 250 ms and then ends as "no room". If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+  waits 250 ms and then ends as "no room". The isolate made ahead of the next run goes for
+  that too, and is waited for in the same way, also if a state is still being loaded into it. If no program goes on, nobody else could have the pages, and it waits for them without that bound.
 - The same if there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more. Once
-  no other isolate is there it begins all the same.
+  no other isolate of a run is there it begins all the same.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
@@ -165,8 +166,11 @@ Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and 
 is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
-text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
+text for each. A process says it once: for the first thread that is lost, and of two lost at almost the same
 moment, for either.
+
+The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
+[ahead of the next run](api.md#what-a-run-costs). Then the name is `out-of-memory`, and no `ended` belongs to it. All else is the same.
 
 | Name | What the program did |
 |---|---|
