@@ -481,8 +481,6 @@ scenes! {
         assert!(bytes.upgrade().is_none());
     }
 
-    /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not
-    /// decide what is made on the thread of another one.
     /// Without a run before it. And after that run the next one is made at once.
     fn the_first_run_finds_a_state_that_was_loaded_for_it() {
         let state = state_from_elsewhere("globalThis.one = new Uint8Array(33 << 20).fill(1)");
@@ -554,6 +552,8 @@ scenes! {
         assert_eq!(counts().isolates_ahead, 0);
     }
 
+    /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not
+    /// decide what is made on the thread of another one.
     fn limits_that_are_too_small_for_the_state_make_none() {
         let source = "globalThis.all = Array.from({ length: 300_000 }, (_, i) => ({ i }))";
         let state = common::state_of(roomy(source));

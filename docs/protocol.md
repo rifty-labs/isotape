@@ -112,7 +112,7 @@ several tenants in one process: their clocks go in steps of 0.1 ms, and no run w
 (see "Leaving"). `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its `hello` the
 worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process. No code
 runs in that isolate, and messages are taken meanwhile. The service may send it an environment and `load-ahead` then.
-From then on it is for a tenant whose first run names that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
+From then on it is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
 `--file` after these, descriptor 3 is [the file](#the-file).
 

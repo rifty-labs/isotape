@@ -492,7 +492,6 @@ export class Pool implements Owner, HeldOwner {
       const { shared, mostTenants, textRoom } = this.#options;
       process = new WorkerProcess(this.#starter, shared, domain, this, spare, isAlone, mostTenants, textRoom);
       if (spare !== undefined) this.#spare = undefined;
-      else this.#spare?.passOver();
       if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);
       if (spare?.isReady) process.givenNow();
@@ -507,7 +506,11 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#owed.delete(run);
       this.#turns.started(run);
-      if (isNew) this.#noteAhead(run);
+      if (isNew) {
+        // Not for a run that cannot be sent: it drives out nobody. If the tenant has the spare one, none is there now.
+        this.#spare?.passOver();
+        this.#noteAhead(run);
+      }
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.

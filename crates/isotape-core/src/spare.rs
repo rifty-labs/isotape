@@ -11,6 +11,7 @@
 //!   gone. Nobody waits for it: a run that comes meanwhile makes its own isolate as always. And only if the last
 //!   two runs of its kind, plain or from a state, had the same limits and state. So runs that always change cause no work.
 //!   Nor while the programs at work leave no processor for it: it would take one from them. See [`is_busy`].
+//!   [`load_ahead`] makes the first one of a process before any run, on a thread of its own, if the service asks for that.
 //! - **How many.** One, or one that is being made. So for each run that ends there is at most one more isolate.
 //! - **When it goes.** It has no share of the heap, so it keeps no run from being accepted. It is made only if there is
 //!   room for more than it needs, see [`Room::ahead`], and a place for any large object beside it, see [`heap::has_a_place`]. It is the

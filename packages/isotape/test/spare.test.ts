@@ -1279,6 +1279,21 @@ test("one that did not fit two tenants in a row makes room for one that does", t
   assert.equal((await result).status, "ok");
 });
 
+test("runs that cannot be sent do not end the one that is loaded", time, async (t) => {
+  const { pool, run } = open(t);
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  await run("a", from);
+  const loaded = await sent(pool);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  for (const tenant of ["b", "c"]) await assert.rejects(run(tenant), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  start.mock.restore();
+  assert.ok(loaded.isFree);
+  assert.equal((await run("d", from)).status, "ok");
+  assert.ok(hasTenant(pool, loaded));
+});
+
 test("two tenants who take turns with their environments cause one load for each process that is started", time, async (t) => {
   const told = loads(t);
   const { pool, run, started, spare } = open(t);

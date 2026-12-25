@@ -228,8 +228,8 @@ export interface IsotapeOptions {
   - **When it starts.** Not before your first run. isotape starts one when the first runs in the process of each tenant have ended or
     have gone on for one to two seconds, and while there are no more processes than `maxProcesses`. Old ones that still have a
     run count here, and those that the system has not ended yet. So there is one process more, never two.
-  - **When it ends.** With `close()`, or when no run has begun for `idleProcessMs`. It does not keep your service from ending. If your
-    service has pauses longer than that, each time two processes start where one may do.
+  - **When it ends.** With `close()`, or when no run has begun for `idleProcessMs`. It does not keep your service from ending, but for the moment in which it is
+    [sent an environment](#an-environment-that-stays-loaded). If your service has pauses longer than that, each time two processes start where one may do.
   - **If it does not start.** One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended.
     If it breaks by itself, the next one comes ten seconds later at the earliest. If a tenant had it before it was up, the runs of that
     tenant get a process started for them, and only if that one does not start either do they reject. They leave the old one when isotape ends it. Neither they
@@ -286,7 +286,7 @@ export interface Counts {
 - **`processesStarted` less `processesEndedForOthers`** is how many are still there or ended for any other reason: idle for `idleProcessMs`, crashed, worn
   out, never up, ended because of a program that did not stop, there for a single run that had no room elsewhere, or a spare one whose
   [environment](#an-environment-that-stays-loaded) nobody came for. If that goes on growing with the runs, a larger
-  `maxProcesses` does not help, and a longer `idleProcessMs` only if your tenants pause for longer than that.
+  `maxProcesses` does not help, unless the reason is the last one: with more places fewer tenants need a new process, and so fewer spare ones end. And a longer `idleProcessMs` helps only if your tenants pause for longer than that.
 - **With `'shared-process'`** the tenants share processes, so `processesEndedForOthers` stays near 0. `processesStarted` grows there for the reasons of the
   point before, and the numbers do not tell which it is.
 
@@ -1184,18 +1184,20 @@ const result = await isotape.run({
   runs in a row from another environment, or from none, take its place, also if they are another tenant's. If a process
   had none yet, it changes nothing before its first two runs.
 - **What it does for a new tenant.** The [spare process](#isotape) loads one such environment before it is known which tenant comes: the one from which the last tenant
-  that got a process began, for the same `heapMiB` and `buffersMiB`. If that tenant began with another kind of run, the spare process loads nothing. The first run of
-  the next tenant finds the environment loaded, and so does the run after it. If it comes earlier or has other limits, it loads the environment itself. With
+  that got a process began, for the same `heapMiB` and `buffersMiB`. If that tenant began with another kind of run, the spare process loads nothing. Nor does it load one that you have only prepared: a
+  tenant has to begin from it first. The first run of the next tenant finds the environment loaded, and so does the run after it. If it comes earlier or has other limits, it loads the environment itself. With
   `'shared-process'` there is no spare process, and so none of this.
-- **Who gets that process.** Only a tenant whose first run starts from the environment that is loaded there. What a process was sent can stay in its memory, where a program that
-  breaks V8 could read it, so no tenant gets a process that was sent an environment none of its own runs there start from. All other tenants wait for a start, as if there were
-  no spare process. The loaded one stays for the next tenant. When it did not fit two tenants in a row, it ends, and the next one follows the last of
-  them. So take `'everything'` if most new tenants start from the same environment. If they are mixed, fewer of them find a process ready than with `'auto'`.
+- **Who gets that process.** Only a tenant whose first run you call with the environment that is loaded there. What a process was sent can stay in its memory, where a program that
+  breaks V8 could read it, so no tenant gets a process that was sent an environment none of its own runs there was called with. All other tenants wait for a start, as if there were
+  no spare process. The loaded one stays for the next tenant. When two processes in a row had to be started because it did not fit, also if both are
+  for one tenant, it ends, and the next one follows the last of them. So take `'everything'` if most new tenants start from the same environment. If they are mixed, fewer of them find a process ready than with `'auto'`.
 - **Whose environment it is.** isotape does not know: whatever run you give it to can read all of it. If you use one for several tenants, nothing may be in it that
   one of them must not see: [no secret, and no customer's data](#prepared-environment). One with something of a single customer goes only into the runs of that customer. With the default placement, no process of
   another tenant is sent it then. With `'shared-process'` it lies in the memory that all share.
 - **What it costs.** All that the environment takes once it is loaded, in up to `maxProcesses` + 1 processes, until each of them ends: `idleProcessMs` after its last run.
   [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
+  For the spare process it is also sent and loaded once more, on a processor of the machine and on no run's `cpuMs`, at most once for each process that a tenant gets.
+  A service that has nothing left to do and did not call `close()` ends only when that is sent: mostly at once, and after some 30 seconds if the process hangs.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
   they are: it never takes that from a run. Or when two runs in a row came from
   another environment, or had another `heapMiB` or `buffersMiB`. So in `'shared-process'` it is there less often when that process is full. The next is loaded after a run that
@@ -1608,7 +1610,8 @@ next `input`.
   have run from the same environment with the same limits there not long ago. It does not tell when.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
   one tenant. The first run in a process is different if an environment has [`keepReady: 'everything'`](#an-environment-that-stays-loaded). From how long it takes, a
-  tenant can learn whether the last one that got a process, or the one before it, began from the same environment as its own run, and whether with the same limits. It does not tell who that was, or when.
+  tenant can learn whether the last one that got a process, or the one before it, began from such an environment, and, if its own run is from one, whether from the same
+  and with the same limits. It does not tell who that was. A tenant that gets new processes again and again, as with programs that do not stop, also learns roughly when.
   And all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
@@ -2101,7 +2104,7 @@ that makes a thousand calls or more waits 0.3 to 1 ms once, while V8 optimizes t
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects. [Large bytes](#large-bytes) in the `input`: once into a file in memory, once out of it |
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | a run after which the [compiled form](#calling-the-same-function-many-times) of its `code` or a module is made | one more back, which the result does not wait for; the run's place does | none |
-| the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for | a process starts, unless one stood ready; the prepared state goes to it once |
+| the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for; none if the [spare process](#an-environment-that-stays-loaded) has that already, which was sent two for it | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service; with `cacheDirectory` once more into a file |
 | `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service |
 | each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#host-functions) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |

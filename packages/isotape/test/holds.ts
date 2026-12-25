@@ -405,7 +405,7 @@ export function watchSteps(t: TestContext): Seen {
   const owners = new WeakMap<Child, WorkerProcess>();
   /** The environments that each process was sent, whoever had it then, by the ids of these. */
   const environments = new WeakMap<Session, Set<number>>();
-  /** The environments that the runs given to a tenant's process start from. */
+  /** The environments of the runs that a tenant's process was given, also of those that were never sent. */
   const named = new WeakMap<WorkerProcess, Set<number>>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
@@ -445,7 +445,7 @@ export function watchSteps(t: TestContext): Seen {
       // GOAL.md: whoever breaks V8 there must find nothing of others, also not what is only left in the memory.
       const own = named.get(process);
       for (const id of environments.get(child.session) ?? []) {
-        if (own?.has(id) !== true) tell("a tenant has a process that was sent an environment that no run of this tenant there starts from");
+        if (own?.has(id) !== true) tell("a tenant has a process that was sent an environment that no run of this tenant there was called with");
       }
     }
     if (spare !== undefined && owners.has(spare.state.child)) tell("a process of a tenant is the spare one again");

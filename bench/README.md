@@ -58,7 +58,7 @@ cargo build --release -p isotape-worker
 node bench/new-tenant.ts target/release/isotape-worker
 ```
 
-A tenant that is new gets the process that stands ready. This says how long its first run takes from three prepared environments, with
+A tenant that is new gets the process that stands ready. This says how long its first run takes from four prepared environments, with
 `keepReady: 'everything'`, which has them loaded there already, and with `'auto'`. It works on any machine, so the times are never valid.
 
 ## Read a line

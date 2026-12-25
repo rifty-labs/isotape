@@ -17,7 +17,8 @@ export interface Ahead {
  * owner from then on.
  *
  * What a process was sent can be read in its memory by whoever breaks V8 there, also after it was forgotten. So one that was sent
- * an environment is for a tenant whose first run starts from the same one, or for nobody.
+ * an environment is for a tenant whose first run was called with the same one, or for nobody. That run may be cancelled before it is
+ * sent, or a later one be faster. The tenant could have read the environment all the same.
  */
 export class Spare implements ChildOwner, Holder {
   readonly #child: Child;
@@ -85,8 +86,8 @@ export class Spare implements ChildOwner, Holder {
   }
 
   /**
-   * A new tenant came, and could not have it because of its environment. The first time it stays: the next one may fit. After two in
-   * a row it ends, so that there is one again that serves those who come.
+   * Another process was started for a tenant, because this one has an environment that the tenant's run is not from. The first
+   * time it stays: the next one may fit. After two in a row it ends, so that there is one again that serves those who come.
    */
   passOver(): void {
     if (this.#has === undefined) return;
