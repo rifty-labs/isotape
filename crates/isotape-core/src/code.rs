@@ -17,7 +17,7 @@
 //! | It sits in one long call of V8's own code | It does not hear us. After [`TO_COLLECT`] it counts as one that was not asked for that reason. |
 //! | Meanwhile a program finds no room, and has waited for long | [`HURRY`]: nobody is asked any more, and the first is stopped. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends, and if its isolate takes long to go. What such programs have still counts for their tenant: [`OUT_OF_REACH`]. |
-//! | V8 finds no room for a piece | It collects all garbage a last time, and gives the program up if it then finds none again. Before that try the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
+//! | V8 finds no room for a piece | It collects all garbage twice, for most pieces then a last time, and gives the program up if it then finds none again. From the second time on the program waits after each for those that were told to stop, but not for long: see [`wait_for_room`]. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
 //! own functions, which it copies there once. Of the range V8 itself leaves up to 16 MiB empty if there is a multiple of 4 GiB
@@ -106,10 +106,10 @@ const PATIENCE: Duration = Duration::from_millis(50);
 /// more than there is left.
 const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
 
-/// How long a program waits for room, for one piece. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
+/// How long a program waits for room, for one piece, or for all that one call of V8 makes. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
 pub(crate) const LONGEST_WAIT: Duration = STOP_GRACE.checked_div(2).unwrap();
 
-/// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage a last time need
+/// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage twice need
 /// none here at all.
 const ENOUGH_FOR_ALL: usize = RANGE_BYTES / 2;
 
@@ -420,6 +420,9 @@ impl Code {
             steps += most.max(large.div_ceil(PIECE));
         }
         self.set(steps * PIECE);
+        // Its thread may only have been late, or its isolate still has something to do.
+        let guaranteed = self.guaranteed.load(Ordering::Relaxed);
+        OUT_OF_REACH[slot].has(steps, (steps * PIECE).saturating_sub(guaranteed));
     }
 
     /// Only the thread of the program changes it.
@@ -549,6 +552,16 @@ impl OutOfReach {
 
     fn is_empty(&self) -> bool {
         self.what.load(Ordering::Acquire) == 0
+    }
+
+    /// If there is such a program here, it has `steps` now, and `counts` beyond its part.
+    fn has(&self, steps: usize, counts: usize) {
+        if self.is_empty() {
+            return;
+        }
+        self.counts.store(counts, Ordering::Relaxed);
+        let has = |what| (what != 0).then_some(what >> STEPS << STEPS | steps as u64);
+        let _ = (self.what).try_update(Ordering::Release, Ordering::Relaxed, has);
     }
 
     /// What it has that is about to go, in bytes of addresses, or else what counts for its tenant. How long an isolate takes to go is up to
@@ -1238,6 +1251,52 @@ pub(crate) mod tests {
             let beyond = code.open.load(Ordering::Relaxed) - guaranteed(128 * MIB);
             assert_eq!(OUT_OF_REACH[slot].counts.load(Ordering::Relaxed), beyond);
         });
+    }
+
+    /// Its thread may only have been late, and V8 still collects garbage on it.
+    #[test]
+    fn a_tenant_does_not_pay_for_what_its_lost_program_has_given_back() {
+        if !is_alone("code::tests::a_tenant_does_not_pay_for_what_its_lost_program_has_given_back")
+        {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let part = guaranteed(128 * MIB) / MIB;
+        let lost = with_code(1, 1, 0, MARK / MIB);
+        let code = code_of(&lost);
+        let slot = code.slot.load(Ordering::Relaxed);
+        code.lose();
+        for left in [2 * part, 0] {
+            code.count(slot, left * MIB, 0);
+            let beyond = (left * MIB).saturating_sub(guaranteed(128 * MIB));
+            let Err(stays) = OUT_OF_REACH[slot].look(Instant::now(), PATIENCE) else {
+                panic!("it does not go");
+            };
+            assert_eq!(stays.counts, beyond);
+        }
+        // The same for one whose isolate is about to go.
+        let going = with_code(1, 1, 0, 2 * part);
+        code_of(&going).goes();
+        let slot = code_of(&going).slot.load(Ordering::Relaxed);
+        code_of(&going).count(slot, part * MIB, 0);
+        let now = Instant::now();
+        assert_eq!(
+            OUT_OF_REACH[slot].look(now, LONGEST_WAIT).ok(),
+            Some(part * MIB)
+        );
+        code_of(&going).end(slot);
+        // Without that, the first one would have to go for its tenant.
+        let others = MARK / MIB - 5 * part;
+        let runs = [
+            with_code(1, 1, 0, 2 * part),
+            with_code(2, 1, 2 * part, 3 * part),
+            with_code(3, 1, 5 * part, others + 4),
+        ];
+        // There was room, so the first look only sees that.
+        look(&runs, Instant::now());
+        have_collected(&runs);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [false, false, true]);
     }
 
     #[test]

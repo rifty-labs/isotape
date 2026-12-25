@@ -340,8 +340,6 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     if watched.share.is_full(current) {
         // It is not to wait for room as well: its time to stop runs, and the collections take some of it.
         watched.stop();
-    } else {
-        watched.share.may_need_room_for_code();
     }
     let limit = watched.share.lift(current, initial);
     if limit > current {
@@ -435,7 +433,7 @@ unsafe extern "C" fn collected(
     if is_full {
         control.collection_ends();
     }
-    // Only after the last ones, or a second one: `lower_limit` has just said that nothing else is needed.
+    // Only after a second one, and the last ones that follow it: else `lower_limit` has just said that nothing is needed.
     watched.share.wait_for_room_for_code();
 }
 

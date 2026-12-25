@@ -2536,7 +2536,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// V8 tries once more after its last collection, and then the thread is lost. The other one leaves only when it hears that
+    /// V8 collects, tries once more, and then the thread is lost. The other one leaves only when it hears that
     /// this one waits.
     #[test]
     #[cfg(feature = "ptrcomp")]

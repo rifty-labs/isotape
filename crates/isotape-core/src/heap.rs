@@ -716,7 +716,7 @@ pub(crate) struct Share {
     /// See [`may_go_on_to_stop`](Self::may_go_on_to_stop). For all programs together less than a part of [`SPARE`].
     steps_to_stop: Cell<usize>,
     refusal: Refusal,
-    /// V8 collects garbage a last time, and that can be for machine code: how long the program can still wait for room.
+    /// V8 has collected twice, and that can be for machine code: how long the program can still wait for room.
     waits_for_code: Cell<Option<Duration>>,
     /// V8 has collected all garbage of its own accord, and the program has done no step since. See
     /// [`collected_once_more`](Self::collected_once_more).
@@ -890,7 +890,9 @@ impl Share {
 
     /// V8 has collected all garbage of its own accord. If it finds no room for a piece of machine code, it does so twice, one right after
     /// the other, and tries again after each. For most it then collects a last time and says so, or does without. But what WebAssembly
-    /// needs to be called it must have, and it gives the program up at once. So after the second one the program waits for room.
+    /// needs to be called it must have, and it gives the program up at once. So after the second one the program waits for room, and with
+    /// what is left of its time after each that follows. (That V8 leaves none of the two out is a flag of ours in `engine.rs`:
+    /// `--no-detect-ineffective-gcs-near-heap-limit`.)
     /// For a request that we have refused V8 does the same, but we know of that, see
     /// [`collects_for_a_refused_request`](Self::collects_for_a_refused_request).
     ///
@@ -908,14 +910,7 @@ impl Share {
         }
     }
 
-    /// V8 announces its last collections of garbage, and that can be for machine code.
-    pub(crate) fn may_need_room_for_code(&self) {
-        if self.waits_for_code.get().is_none() {
-            self.waits_for_code.set(Some(code::LONGEST_WAIT));
-        }
-    }
-
-    /// V8 has done one of its last collections of garbage. See [`code::wait_for_room`].
+    /// V8 has collected garbage and tries once more. See [`code::wait_for_room`].
     pub(crate) fn wait_for_room_for_code(&self) {
         if let Some(left) = self.waits_for_code.get() {
             let left = Cell::new(left);
@@ -4316,8 +4311,9 @@ pub(crate) mod tests {
         let program = program();
         let has_its_turn = || code::tests::takes() == Some(program.slot);
         let _inside = program.enter();
-        // V8 announces it, and collects twice.
-        program.may_need_room_for_code();
+        // V8 collects twice.
+        program.has_just_collected.set(true);
+        program.collected_once_more(|| ());
         for i in 0..2 {
             program.collecting();
             assert!(code_opened(start + i * PIECE, PIECE));
@@ -4349,20 +4345,24 @@ pub(crate) mod tests {
         assert!(code::tests::has_its_part(code, 64 * MIB));
     }
 
-    /// V8 can announce more than once what it collects for.
+    /// V8 can collect more than twice for it.
     #[test]
     fn a_program_has_one_time_to_wait_for_a_piece_of_machine_code() {
         if !is_alone("heap::tests::a_program_has_one_time_to_wait_for_a_piece_of_machine_code") {
             return;
         }
         let (program, other) = (program(), program());
-        program.may_need_room_for_code();
+        let over = || {
+            program.lowered();
+        };
+        program.collected_once_more(over);
+        program.collected_once_more(over);
         assert_eq!(program.waits_for_code.get(), Some(code::LONGEST_WAIT));
         // It waits in vain, and V8 collects once more.
         other.account.javascript.fill_for_tests();
         program.waits_for_code.set(Some(Duration::from_millis(1)));
         program.wait_for_room_for_code();
-        program.may_need_room_for_code();
+        program.collected_once_more(over);
         assert_eq!(program.waits_for_code.get(), Some(Duration::ZERO));
         program.lowered();
         assert_eq!(program.waits_for_code.get(), None);
