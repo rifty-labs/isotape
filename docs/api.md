@@ -1329,7 +1329,7 @@ next `input`.
 - V8's own threads free buffers for all programs of a process, and keep small blocks too. There are as many as the machine
   has processors, 16 at most. All of them together keep at most 116 MiB until the process ends, also after
   the program is over. By default a tenant can bring that about only in its own processes, in `'shared-process'` one
-  tenant can do it for all. The few threads of isotape itself have the same bound, 7 MiB each.
+  tenant can do it for all. The few threads of isotape itself have the same bound, about 7 MiB each.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, as said above: 20 runs at once with the default `heapMiB` of 128. In the
   default placement runs of a tenant that no longer fit into its process wait.

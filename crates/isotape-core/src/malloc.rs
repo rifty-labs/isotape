@@ -898,7 +898,7 @@ pub(crate) fn cache_per_thread() -> bool {
 /// V8's threads free the buffers of programs, and what one of them keeps outlives the program. So a program could leave as
 /// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads, and
 /// nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it took and did not need,
-/// on macOS 52: at most 7 MiB. The price is one lock for each size that it keeps then.
+/// on macOS 52: about 7 MiB at most. The price is one lock for each size that it keeps then.
 const EMPTY_AFTER: usize = 64;
 const NEVER: usize = usize::MAX;
 
@@ -1027,8 +1027,10 @@ mod tests {
         })
         .join()
         .unwrap();
+        // It takes 16 at a time, and 4 on macOS. It takes fewer where a run of pages ends, and how often that is depends on the
+        // blocks of other tests.
+        let most = 1000 / if cfg!(target_os = "macos") { 3 } else { 10 };
         let filled = after.filled - before.filled;
-        let most = 1000 / source::TAKEN_AT_ONCE;
         assert!(filled <= most, "{filled}");
         assert_eq!(after.freed_to_cache - before.freed_to_cache, 1000);
         let from_cache = after.allocated_from_cache - before.allocated_from_cache;
@@ -1132,7 +1134,7 @@ mod tests {
         .unwrap()
         .unwrap();
         // What a new thread takes for itself is in it, too.
-        assert!((4096..=(EMPTY_AFTER + 64) * 512).contains(&most), "{most}");
+        assert!((4096..=(EMPTY_AFTER + 16) * 512).contains(&most), "{most}");
     }
 
     /// C++ reads the last arguments of `configure` where we have written them. If not, it finds one of the ones that

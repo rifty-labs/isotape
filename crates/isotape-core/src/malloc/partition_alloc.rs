@@ -459,10 +459,6 @@ const CACHED: [usize; 3] = if cfg!(target_os = "macos") {
     [128, 64, 32]
 };
 
-/// How many of up to 128 bytes it takes at once from all.
-#[cfg(test)]
-pub(super) const TAKEN_AT_ONCE: u64 = CACHED[0] as u64 / 8;
-
 /// What a thread keeps at most of blocks it has freed, in bytes. The sizes are 16 bytes apart up to 256, and 64 above.
 #[cfg(test)]
 pub(crate) const MOST_CACHED: usize = CACHED[0] * (16 + 128) * 8 / 2
