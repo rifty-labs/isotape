@@ -6,6 +6,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use crate::isolate;
+
 /// Of the whole process, since it started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -85,7 +87,7 @@ pub(crate) fn answers_are_handed() {
 
 pub(crate) fn isolate(params: v8::CreateParams) -> v8::OwnedIsolate {
     ISOLATES.fetch_add(1, Relaxed);
-    v8::Isolate::new(with_all_room_for_code(params))
+    isolate::made(|| v8::Isolate::new(with_all_room_for_code(params)))
 }
 
 /// `params` have the state in them.
@@ -112,7 +114,8 @@ pub(crate) fn snapshot_creator(
     params: v8::CreateParams,
 ) -> v8::OwnedIsolate {
     ISOLATES.fetch_add(1, Relaxed);
-    v8::Isolate::snapshot_creator(Some(references), Some(with_all_room_for_code(params)))
+    let params = with_all_room_for_code(params);
+    isolate::made(|| v8::Isolate::snapshot_creator(Some(references), Some(params)))
 }
 
 /// V8 reserves the room for the machine code of all programs with the first isolate of the process, as much as that one

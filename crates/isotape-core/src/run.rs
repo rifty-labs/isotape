@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
@@ -226,13 +227,14 @@ fn held_by(program: &Program) -> Held {
 /// ```
 pub fn warm_up() -> Result<(), Error> {
     start_engine()?;
-    threads::run(Box::new(|| {
+    let make = || {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
         v8::scope!(let scope, &mut isolate);
         counts::context(scope);
-    }))
-    .map_err(|error| Error::System("a thread", error))
+    };
+    threads::run(Box::new(move || isolate::for_no_run(make)))
+        .map_err(|error| Error::System("a thread", error))
 }
 
 /// V8 and the two threads that every run needs. Does nothing if they are there.
@@ -256,6 +258,8 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
+    /// For its share. Nothing of it has begun then, whatever happens to its thread.
+    is_waiting: AtomicBool,
 }
 
 impl Running {
@@ -276,19 +280,25 @@ impl Running {
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
+            is_waiting: AtomicBool::new(false),
         }))
     }
 
     /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
     /// need begin that was cancelled: that is reported then.
-    pub(crate) fn share(&self) -> Option<Rc<Share>> {
+    pub(crate) fn share(self: &Arc<Self>) -> Option<Rc<Share>> {
         self.share_or(|| ())
     }
 
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
-    fn share_or(&self, let_go: impl FnMut()) -> Option<Rc<Share>> {
+    fn share_or(self: &Arc<Self>, let_go: impl FnMut()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        let share = self.claim.take(&self.control.memory, is_cancelled, let_go);
+        self.is_waiting.store(true, Ordering::Relaxed);
+        // It may make an isolate, so that V8 gives back memory.
+        let share = isolate::guarded(self, || {
+            self.claim.take(&self.control.memory, is_cancelled, let_go)
+        });
+        self.is_waiting.store(false, Ordering::Relaxed);
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
@@ -347,6 +357,10 @@ impl Running {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave(why);
+        if self.is_waiting.load(Ordering::Relaxed) {
+            // Another process can take it.
+            return self.end_unstarted(Outcome::NotBegun);
+        }
         if let GivenUp::Now(finish) = self.control.give_up() {
             self.end(&finish);
         }

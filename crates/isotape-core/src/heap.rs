@@ -1021,6 +1021,10 @@ fn steps(start: usize, len: usize) -> Option<Range<usize>> {
 /// but at once asks for a new piece of the new length, which puts [`Refusal`] right.
 pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     let steps = steps(start, len)?;
+    #[cfg(all(test, feature = "ptrcomp"))]
+    if tests::IS_FULL.load(Ordering::Relaxed) {
+        return Some(false);
+    }
     let owners = &OWNERS[steps.clone()];
     // SAFETY: `Inside` keeps the share alive while the pointer is set, and only this thread sets it.
     let program = unsafe { INSIDE.get().as_ref() };
@@ -1233,13 +1237,21 @@ pub(crate) fn empty_the_store() {
 }
 
 #[cfg(all(test, feature = "ptrcomp"))]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::AtomicBool;
     use std::thread;
     use std::time::Duration;
 
     use super::*;
     use crate::run::tests::is_alone;
+
+    /// V8 gets nothing more of the range, as when it is full of holes that are too small.
+    pub(crate) static IS_FULL: AtomicBool = AtomicBool::new(false);
+
+    /// So much more is nobody's.
+    pub(crate) fn pretend_open(bytes: usize) {
+        STEPS.fetch_add((bytes / PIECE) as u64, Ordering::Relaxed);
+    }
 
     /// The share of a run that does not count as accepted any more.
     fn share(heap_bytes: usize, held: Held) -> Rc<Share> {

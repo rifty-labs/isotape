@@ -223,9 +223,11 @@ impl State {
 /// as many programs are at work as there are processors, the next one counted too. A program that waits for a host function
 /// or a timer is not at work.
 ///
-/// `leaving`: V8 could not go on while it made such an isolate, so **the process has to end soon**. The same goes as for
-/// [`Outlet::leaving`](crate::Outlet::leaving), only that no run is lost with it. That happens if programs have left the range
-/// that all heaps share so full of holes that a large object of the state finds no place.
+/// `leaving`: V8 could not go on while it made such an isolate, or an empty one that no run waited for either: that of
+/// [`warm_up`](crate::warm_up), or one that is made now and then so that V8 gives back memory. So **the process has to end
+/// soon**. The same goes as for [`Outlet::leaving`](crate::Outlet::leaving), only that no run is lost with it. That happens if
+/// programs have left the range that all heaps share so full of holes that a part of the isolate finds no place. Without this
+/// function the process ends at once then, with all runs in it.
 ///
 /// Asks the system how many processors there are for this process, so call it before the process gives up its access
 /// to files. If the system does not say, it counts as one.
@@ -278,11 +280,11 @@ pub(crate) fn let_go() {
 
 /// V8 could not go on with an isolate that no run waited for. Its thread never comes back, and may hold a lock of V8's.
 pub(crate) fn is_lost(why: Lost) {
-    heap::leave(|| {
-        if let Some(leaving) = LEAVING.get() {
-            leaving(why);
-        }
-    });
+    let Some(leaving) = LEAVING.get() else {
+        // Nobody would hear of it, and nothing would ever begin here again.
+        isolate::die_outside(why);
+    };
+    heap::leave(|| leaving(why));
 }
 
 /// No program can start from this state any more.
@@ -402,7 +404,7 @@ impl Reserved {
         if lock().place == Place::Unwanted {
             return None;
         }
-        let spare = isolate::ahead(|| Spare::make(self))?;
+        let spare = isolate::for_no_run(|| Spare::make(self))?;
         let mut state = lock();
         if state.place == Place::Making {
             state.place = Place::Ready;
@@ -611,10 +613,10 @@ pub(crate) mod tests {
         assert_eq!(ends.recv(), Ok(CALL), "it has begun");
         // V8 loses a thread in one of these two ways.
         let _lost = std::thread::spawn(|| {
-            isolate::ahead(|| isolate::lose_this_thread(Lost::OutOfMemory));
+            isolate::for_no_run(|| isolate::lose_this_thread(Lost::OutOfMemory));
         });
         assert_eq!(left.recv(), Ok(Lost::OutOfMemory));
-        let _lost = std::thread::spawn(|| isolate::ahead(|| isolate::lose_in_malloc()));
+        let _lost = std::thread::spawn(|| isolate::for_no_run(|| isolate::lose_in_malloc()));
         assert_eq!(left.recv(), Ok(Lost::OutOfMemory));
         const NOT_BEGUN: u8 = 8;
         assert_eq!(start("export default 1").1.recv(), Ok(NOT_BEGUN));

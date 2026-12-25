@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use crate::{counts, heap, spare, threads};
+use crate::{counts, engine, heap, isolate, spare, sys, threads};
 
 /// Less than this may stay: small programs leave much less, and do not wake the thread.
 const MAY_STAY: usize = 16 * 1024 * 1024;
@@ -81,6 +81,9 @@ fn may_be_much() -> bool {
 }
 
 fn watch() {
+    if let Err(error) = sys::guard_stack() {
+        engine::die(format_args!("the system refused to guard a stack: {error}"));
+    }
     loop {
         while !IS_AWAKE.load(Ordering::SeqCst) {
             thread::park();
@@ -129,12 +132,12 @@ pub fn look_after_kept_pages() -> bool {
     if !may_be_much() {
         return true;
     }
-    // V8 ends the process if an isolate finds no room. Without it the pages stay for now: a run that needs the room
+    // The process has to end if an isolate finds no room. Without it the pages stay for now: a run that needs the room
     // makes V8 close them itself.
     let Some(room) = heap::Room::ahead(0) else {
         return false;
     };
-    drop(counts::isolate(v8::CreateParams::default()));
+    isolate::for_no_run(|| drop(counts::isolate(v8::CreateParams::default())));
     drop(room);
     true
 }

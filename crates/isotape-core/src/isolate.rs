@@ -102,13 +102,9 @@ impl Blank {
             // SAFETY: `snapshot` below keeps the bytes alive until the isolate is gone, and `RunIsolate` after it.
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
         }
-        // V8 loads the long texts of the state here. If it finds no place for one, it collects figures about
-        // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
-        // there yet, at address 0 plus an offset. No handler of ours can be set before that.
-        let mut isolate = malloc::uncounted(|| sys::lost_at_zero(|| make(params)));
+        let mut isolate = make(params);
         // Only now: what V8 reserves for an isolate is no buffer of the program.
         let pages = pages::Owner::enter(array_buffers.clone());
-        isolate.set_oom_error_handler(out_of_memory);
         configure(&mut isolate);
         if snapshot.is_none() {
             // A state brings it along: V8 keeps it on the heap.
@@ -253,6 +249,17 @@ impl RunIsolate {
     }
 }
 
+/// Where V8 makes each isolate, whoever it is for. If it finds no room, this thread is lost, see [`lose_this_thread`], and not
+/// the process with all runs in it.
+pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate {
+    // V8 also loads the long texts of a state here. If it finds no place for something, it collects figures about
+    // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
+    // there yet, at address 0 plus an offset. No handler of ours can be set before that.
+    let mut isolate = malloc::uncounted(|| sys::lost_at_zero(make));
+    isolate.set_oom_error_handler(out_of_memory);
+    isolate
+}
+
 fn configure(isolate: &mut v8::Isolate) {
     // Jobs run when we say so, not whenever a call returns.
     isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
@@ -343,23 +350,24 @@ unsafe extern "C" fn collect_all(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_voi
 thread_local! {
     /// The run on this thread. V8's handlers for the worst get no pointer to it, so it is here.
     static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
-    /// An isolate that no run waits for is made on this thread.
-    static IS_AHEAD: Cell<bool> = const { Cell::new(false) };
+    /// This thread has an isolate that no run waits for, or makes it.
+    static IS_FOR_NO_RUN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// If V8 cannot go on in `body`, that is the end of the process, but not at once: the runs beside it may end first.
-pub(crate) fn ahead<R>(body: impl FnOnce() -> R) -> R {
-    IS_AHEAD.set(true);
+/// Whatever makes an isolate that is no run's belongs in here.
+pub(crate) fn for_no_run<R>(body: impl FnOnce() -> R) -> R {
+    IS_FOR_NO_RUN.set(true);
     let result = body();
-    IS_AHEAD.set(false);
+    IS_FOR_NO_RUN.set(false);
     result
 }
 
 /// If V8 cannot go on in `body`, the end of `running` is reported.
 pub(crate) fn guarded<R>(running: &Arc<Running>, body: impl FnOnce() -> R) -> R {
-    RUNNING.set(Some(running.clone()));
+    let before = RUNNING.replace(Some(running.clone()));
     let result = body();
-    RUNNING.set(None);
+    RUNNING.set(before);
     result
 }
 
@@ -409,7 +417,7 @@ fn hand_over(why: Lost) {
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),
-        None if IS_AHEAD.get() => no_run_yet(),
+        None if IS_FOR_NO_RUN.get() => no_run(),
         None => nobody(),
     };
     while LOST[why as usize]
@@ -435,7 +443,7 @@ fn nobody() -> *mut Running {
 }
 
 /// Nor this one: it stands for an isolate that no run waits for.
-fn no_run_yet() -> *mut Running {
+fn no_run() -> *mut Running {
     ptr::without_provenance_mut(2)
 }
 
@@ -450,7 +458,7 @@ fn report_lost() {
             if running == nobody() {
                 die_outside(why);
             }
-            if running == no_run_yet() {
+            if running == no_run() {
                 spare::is_lost(why);
                 continue;
             }
@@ -520,18 +528,18 @@ pub(crate) fn is_in_atomics_wait() -> bool {
 }
 
 /// No program is at fault, so there is nobody to report to.
-fn die_outside(why: Lost) -> ! {
+pub(crate) fn die_outside(why: Lost) -> ! {
     engine::die(format_args!("{}: outside any program", why.name()))
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
 /// every other program in it, so this thread sleeps for ever, its isolate with it, until the process
 /// ends for this reason. Another thread reports: here the stack may be nearly full, and then this one
-/// would keep every lock it takes. If it is neither the thread of a run nor of an isolate made ahead, there is nobody to
+/// would keep every lock it takes. If it is neither the thread of a run nor in [`for_no_run`], there is nobody to
 /// report to, and the process ends for the reason `why`.
 pub(crate) fn lose_this_thread(why: Lost) -> ! {
     let is_a_runs = RUNNING.try_with(|running| running.borrow().is_some());
-    if !is_a_runs.unwrap_or(false) && !IS_AHEAD.get() {
+    if !is_a_runs.unwrap_or(false) && !IS_FOR_NO_RUN.get() {
         die_outside(why);
     }
     hand_over(why);
@@ -594,5 +602,126 @@ mod tests {
         drop(isolate);
         assert_ne!(collections.full.get(), 0, "it has to be tried");
         assert_eq!(collections.began_beside_the_program.get(), 0);
+    }
+}
+
+/// V8 finds no room for one of the isolates that are made beside the runs: to free memory, or before anybody needs one. The
+/// other runs must not be lost with it.
+#[cfg(all(test, feature = "ptrcomp"))]
+mod without_room {
+    use std::sync::mpsc;
+
+    use isotape_protocol::Violation;
+
+    use super::*;
+    use crate::heap::tests::{IS_FULL, pretend_open};
+    use crate::run::tests::{is_alone, on_a_thread};
+    use crate::{Outlet, kept_pages};
+
+    #[derive(Debug, PartialEq)]
+    enum Said {
+        Called,
+        Leaving(Lost),
+        /// The number of its outcome in docs/protocol.md.
+        Ended(u8),
+    }
+    const CANCELLED: Said = Said::Ended(3);
+    const NOT_BEGUN: Said = Said::Ended(8);
+
+    struct Says(mpsc::Sender<Said>);
+
+    impl Outlet for Says {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            self.0.send(Said::Called).unwrap();
+        }
+        fn leaving(&self, why: Lost) {
+            self.0.send(Said::Leaving(why)).unwrap();
+        }
+        fn worn_out(&self, _: u32) {
+            unreachable!("nothing is left behind");
+        }
+        fn ended(&self, body: Vec<u8>) {
+            self.0.send(Said::Ended(body[0])).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    fn start(code: &str) -> (crate::Run, mpsc::Receiver<Said>) {
+        let (says, said) = mpsc::channel();
+        let program = Program::new(code).host_function("go");
+        (crate::start(program, Says(says)).unwrap(), said)
+    }
+
+    /// `make` leads to an isolate that finds no room, and returns who hears that the process has to end. If nobody else
+    /// does, it is whoever keeps a spare isolate.
+    fn a_neighbour_goes_on(make: impl FnOnce() -> Option<mpsc::Receiver<Said>>) -> Vec<Said> {
+        let (leaves, left) = mpsc::channel();
+        spare::keep_a_spare(move |why| leaves.send(Said::Leaving(why)).unwrap());
+        let (neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+        assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
+        IS_FULL.store(true, Ordering::Relaxed);
+        let left = make().unwrap_or(left);
+        assert_eq!(left.recv(), Ok(Said::Leaving(Lost::OutOfMemory)));
+        IS_FULL.store(false, Ordering::Relaxed);
+        assert!(ends.try_recv().is_err());
+        neighbour.cancel();
+        assert_eq!(ends.recv(), Ok(CANCELLED));
+        assert_eq!(start("export default 1").1.recv(), Ok(NOT_BEGUN));
+        left.try_iter().collect()
+    }
+
+    #[test]
+    fn that_makes_v8_close_its_pages_later() {
+        if !is_alone("isolate::without_room::that_makes_v8_close_its_pages_later") {
+            return;
+        }
+        kept_pages::look_after_kept_pages_every(Duration::from_millis(1));
+        a_neighbour_goes_on(|| {
+            pretend_open(64 << 20);
+            kept_pages::look_from_now_on();
+            None
+        });
+    }
+
+    #[test]
+    fn that_is_made_before_anybody_comes() {
+        if !is_alone("isolate::without_room::that_is_made_before_anybody_comes") {
+            return;
+        }
+        a_neighbour_goes_on(|| {
+            crate::warm_up().unwrap();
+            None
+        });
+    }
+
+    /// The run has not begun, and another process can take it.
+    #[test]
+    fn that_makes_room_for_a_run_that_waits() {
+        if !is_alone("isolate::without_room::that_makes_room_for_a_run_that_waits") {
+            return;
+        }
+        let said = a_neighbour_goes_on(|| {
+            pretend_open(3900 << 20);
+            Some(start("export default 1").1)
+        });
+        assert_eq!(said, [NOT_BEGUN]);
+    }
+
+    /// The thread of the run cannot go on.
+    #[test]
+    fn that_makes_room_for_a_program_that_runs() {
+        if !is_alone("isolate::without_room::that_makes_room_for_a_program_that_runs") {
+            return;
+        }
+        a_neighbour_goes_on(|| {
+            let hears = on_a_thread(|_| heap::empty_the_store());
+            let (says, said) = mpsc::channel();
+            assert_eq!(hears.recv(), Ok("leaving"));
+            assert_eq!(hears.recv(), Ok("ended"));
+            says.send(Said::Leaving(Lost::OutOfMemory)).unwrap();
+            Some(said)
+        });
     }
 }
