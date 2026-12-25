@@ -1279,6 +1279,31 @@ test("one that did not fit two tenants in a row makes room for one that does", t
   assert.equal((await result).status, "ok");
 });
 
+test("a tenant whose run was cancelled before it was sent keeps the loaded process, and its next runs see nothing of that environment", time, async (t) => {
+  const { pool, run } = open(t);
+  const own = await prepared(pool, "globalThis.x = 1; globalThis.onlyHere = 1");
+  const other = await prepared(pool, "globalThis.x = 2", "auto");
+  const code = "export default [typeof x, typeof onlyHere]";
+  for (const [tenant, over, seen] of [["none", {}, "undefined"], ["another", { environment: other.environment }, "number"]] as const) {
+    await run(`before ${tenant}`, own.from);
+    const loaded = await sent(pool);
+    const starts = t.mock.method(Session.prototype, "sent");
+    const stop = new AbortController();
+    const cancelled = run(tenant, { ...own.from, signal: stop.signal });
+    assert.ok(hasTenant(pool, loaded));
+    stop.abort();
+    assert.equal((await cancelled).status, "cancelled");
+    assert.equal(starts.mock.callCount(), 0, "the worker has heard of the run");
+    starts.mock.restore();
+    // The first finds the isolate that was loaded, which goes, and the second may find one that was made after it.
+    for (let i = 0; i < 2; i++) {
+      const result = await run(tenant, { ...over, code });
+      assert.deepEqual(result.status === "ok" && result.value, [seen, "undefined"]);
+    }
+    assert.ok(hasTenant(pool, loaded), "it is still the same process");
+  }
+});
+
 test("runs that cannot be sent do not end the one that is loaded", time, async (t) => {
   const { pool, run } = open(t);
   const { from } = await prepared(pool, "globalThis.x = 1");

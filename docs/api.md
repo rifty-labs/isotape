@@ -1612,6 +1612,9 @@ next `input`.
   one tenant. The first run in a process is different if an environment has [`keepReady: 'everything'`](#an-environment-that-stays-loaded). From how long it takes, a
   tenant can learn whether the last one that got a process, or the one before it, began from such an environment, and, if its own run is from one, whether from the same
   and with the same limits. It does not tell who that was. A tenant that gets new processes again and again, as with programs that do not stop, also learns roughly when.
+  If it must stay a secret that an environment is used at all, prepare it with `keepReady: 'auto'` or `'nothing'`. Then the spare process does not load it, and
+  a tenant learns at most that somebody has just got a process, because no other stands ready yet. In `'shared-process'` no `keepReady` hides it: the environment is sent to
+  that process once, and only the first run from it waits for that.
   And all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
