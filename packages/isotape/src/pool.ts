@@ -39,6 +39,8 @@ export class Pool implements Owner, HeldOwner {
   #preparing = 0;
   /** The one that belongs to nobody, for the next tenant without a process. It is there beside the `maxProcesses` places. */
   #spare: Spare | undefined;
+  /** What was the spare one and up, until all has begun in it that waited for it. */
+  #justGiven: WorkerProcess | undefined;
   /** When the last one broke that nobody had yet, or that was not up yet. */
   #spareBrokeAt = -Infinity;
   /**
@@ -329,6 +331,8 @@ export class Pool implements Owner, HeldOwner {
     } finally {
       // Whatever fails goes to the caller, and must not be the last thing the pool does.
       this.#updating = false;
+      if (this.#justGiven !== undefined) this.#justGiven.isJustGiven = false;
+      this.#justGiven = undefined;
     }
     if (this.#closing !== undefined) this.#spare?.retire();
     if (this.#runs.size + this.#processes.size + this.#setups.size + this.#preparing === 0 && this.#spare === undefined) {
@@ -455,6 +459,10 @@ export class Pool implements Owner, HeldOwner {
       const spare = this.#spareFor(isAlone);
       process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
       if (spare !== undefined) this.#spare = undefined;
+      if (spare?.isReady) {
+        process.isJustGiven = true;
+        this.#justGiven = process;
+      }
       if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);
       // The spare one is there already, and has nothing to wait for.
@@ -473,8 +481,9 @@ export class Pool implements Owner, HeldOwner {
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#drop(run);
-      // One that was there for this run only: nobody is driven out for it.
-      if (isNew) process.end();
+      // Nobody is driven out for it.
+      if (isAlone || instead !== undefined) process.end();
+      this.#endIfNeverUsed(process);
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;

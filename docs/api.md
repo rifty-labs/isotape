@@ -80,7 +80,7 @@ export interface IsotapeOptions {
   the result of the first. A tenant at its own maximum does not hold back the others, except that its process stays for
   its next run if that is ahead of theirs.
   Tenants with waiting runs take turns, whether places in `maxRuns` are short or processes. While a run is the next of its
-  tenant, each other tenant gets ahead of it at most once with something it could have used. That is one run, or up to `maxRunsPerTenant` at once if a new process has just been started for that tenant.
+  tenant, each other tenant gets ahead of it at most once with something it could have used. That is one run, or up to `maxRunsPerTenant` at once if that tenant has just got a new process.
   Runs that take nothing the waiting one could use do not count, and there may be any number of them: while its tenant
   is at its own maximum, while it needs a process and the others have theirs, or while the process of its tenant has no
   heap left for it or is kept for a tenant ahead. For the heap of processes that all tenants share there are
@@ -146,7 +146,7 @@ export interface IsotapeOptions {
   no run waits for, or else the one whose tenant's turn comes last, if that is after this one's. If there is
   none, the run waits until a process is idle, and others may use the free place in `maxRuns` meanwhile. The process
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
-  wait too; only one that has just been started still takes runs until it is ready.
+  wait too; only one that has just been started still takes runs until it is ready, and the [spare one](#isotape) all that wait when their tenant gets it.
   **`maxProcesses` counts the processes that take runs.** One that takes no more, because of a
   [program that does not stop](#limits) or because it is [worn out](#placement), goes on with the runs it has, and
   the next run gets a new process at once: nobody waits for the old one, whoever's it is. If it has no run left, its place
@@ -163,7 +163,8 @@ export interface IsotapeOptions {
   The heaps of programs that have ended go back to the system about half a minute later, see [Placement](#placement).
 - **The spare process, and `keepReady`.** With `'auto'`, the default, isotape keeps one process ready for the next tenant that has none, so that its
   first run does not wait for a start, or only for the rest of one if it comes soon. That costs the memory of one idle worker
-  process. It saves no start, it only hides the wait: with more active tenants than `maxProcesses` it helps while they come one by one.
+  process. It saves no start, it only hides the wait: with more active tenants than `maxProcesses` it helps while they come one by one, and
+  no longer if starts take all the time of your processors.
   With `'nothing'` no process is started before a run needs it, and each tenant without a process waits for a start. Take that for a
   machine that has no room for one more process. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
   `keepReady` says.
@@ -173,7 +174,7 @@ export interface IsotapeOptions {
   | | `'auto'` | `'nothing'` |
   |---|---|---|
   | `maxProcesses: 64`, the default | 65 | 64 |
-  | `maxProcesses: 1`, while no old process still has a run and no run has a process to itself | 2 | 1 |
+  | `maxProcesses: 1`, while there is no old process that takes no more runs, and none for one run alone | 2 | 1 |
   | `maxProcesses: 1`, the most there can be, see Processes above | 34 | 33 |
 
   Those of `prepare` come on top, up to `maxProcesses`, and the small [starter](#life-cycle). So `'nothing'` alone does not

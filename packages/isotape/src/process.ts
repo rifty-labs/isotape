@@ -144,6 +144,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Whether its first runs, those that came before it was idle for the first time, still go on. */
   isNew = true;
+  isJustGiven = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
   /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. */

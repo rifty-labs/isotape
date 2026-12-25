@@ -58,6 +58,7 @@ class Process implements Place {
   goneAt = Infinity;
   /** Whether it was the spare one and never was up. */
   isBeside = false;
+  isJustGiven = false;
   /** Whether it had runs when it took no more. */
   wasBusy: boolean;
   /** The same, but nobody is told before. */

@@ -359,18 +359,44 @@ test("a tenant that drives out one that hangs in its start does not wait for the
 });
 
 test("a run that cannot be sent drives out nobody, also if it got the spare one", time, async (t) => {
-  const { pool, run, started, spare } = open(t, { maxProcesses: 1 });
+  for (const maxProcesses of [1, 2]) {
+    const { pool, run, started, spare } = open(t, { maxProcesses });
+    await run("a");
+    await spare();
+    await until(() => pool.state.spare!.isReady);
+    const start = t.mock.method(Session.prototype, "start", () => {
+      throw new Error("too large");
+    });
+    await assert.rejects(run("b"), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+    start.mock.restore();
+    await cleared(pool);
+    assert.equal((await run("a")).status, "ok");
+    // Where there is a place for it, `b` keeps the one it got.
+    assert.deepEqual([started[0]!.kills, started[1]!.kills, pool.state.processes.size], [0, maxProcesses === 1 ? 1 : 0, maxProcesses]);
+    await pool.close(false);
+  }
+});
+
+test("the runs that wait for a process begin together in the spare one, also if another tenant is to have its place", time, async (t) => {
+  const { pool, run, held, started, spare } = open(t, { maxProcesses: 1, maxRunsPerTenant: 4 });
   await run("a");
+  const first = await held("a");
   await spare();
   await until(() => pool.state.spare!.isReady);
-  const start = t.mock.method(Session.prototype, "start", () => {
-    throw new Error("too large");
-  });
-  await assert.rejects(run("b"), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
-  start.mock.restore();
-  await cleared(pool);
-  assert.equal((await run("a")).status, "ok");
-  assert.deepEqual([started[0]!.kills, pool.state.processes.size], [0, 1]);
+  const those = Array.from({ length: 4 }, () => held("b"));
+  // The place of `b` is for this one next. Without that, nothing would keep the runs of `b` apart.
+  const next = run("a");
+  first.end();
+  await until(() => pool.state.spare === undefined);
+  const own = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+  assert.equal(own.state.runs.size, 4, "as many as it may have at once");
+  assert.equal(started.length, 2);
+  for (const { end, result } of await Promise.all(those)) {
+    end();
+    assert.equal((await result).status, "ok");
+  }
+  assert.equal((await next).status, "ok");
+  assert.equal((await first.result).status, "ok");
 });
 
 test("one that was up and had a tenant holds its place until it is gone, like any other", time, async (t) => {
@@ -1149,9 +1175,19 @@ test("the example of docs/api.md is a file, and does what it says", time, async 
   const example = read(file).replace(/^(?=.)/gm, "  ");
   assert.ok(read("../../../docs/api.md").includes(`  \`\`\`ts\n${example}  \`\`\`\n`));
   const started = watchStarts(t);
-  const run = t.mock.method(Isotape.prototype, "run");
+  let most = 0;
+  const { run } = Isotape.prototype;
+  const watched = t.mock.method(Isotape.prototype, "run", async function (this: Isotape, options: RunOptions) {
+    // With its options, more tenants than there may be processes.
+    for (const tenant of ["a", "b", "c", "d", "e"]) {
+      await run.call(this, { tenant, code: "export default 1" });
+      await quiet();
+      most = Math.max(most, living(started));
+    }
+    return run.call(this, options);
+  });
   await import(file);
-  const result = await run.mock.calls[0]!.result!;
+  const result = await watched.mock.calls[0]!.result!;
   assert.equal(result.status === "ok" && result.value, 42);
-  assert.equal(started.length, 1);
+  assert.equal(most, 4);
 });
