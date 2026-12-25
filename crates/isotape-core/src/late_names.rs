@@ -1,6 +1,6 @@
 //! What a setup may not touch: the names V8 adds only when a program starts.
 
-use crate::wasm;
+use crate::own_script::OwnScript;
 
 /// Gives a function that finds what the setup did to the names V8 adds only when a program starts: a
 /// text about the first, or `undefined`. It holds the objects V8 will add them to, whatever the setup
@@ -11,7 +11,9 @@ use crate::wasm;
 /// ends the process.
 ///
 /// A test compares the names with what V8 really adds.
-const WATCHER: &str = r#"
+static WATCHER: OwnScript = OwnScript::new(
+    "isotape",
+    r#"
 (() => {
   "use strict";
   const { deleteProperty, getOwnPropertyDescriptor, isExtensible, setPrototypeOf } = Reflect;
@@ -47,11 +49,12 @@ const WATCHER: &str = r#"
     }
   };
 })()
-"#;
+"#,
+);
 
 /// Before the setup runs. For [`taken`] after it.
 pub(crate) fn watch<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
-    wasm::evaluate(scope, WATCHER)
+    WATCHER.function(scope)
 }
 
 /// What the setup did that V8 cannot live with, for a person.
