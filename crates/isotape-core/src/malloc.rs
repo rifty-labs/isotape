@@ -92,10 +92,9 @@ const LARGE: usize = 8 * 1024;
 /// else: `Intl.ListFormat` copies a list of texts so.
 const SMALL_MORE: usize = 64 * MIB;
 
-/// The most that V8 needs to make one WebAssembly instance, whatever is in it. A program begins none past [`STOP_AT`], but V8 asks it for the
-/// imports in the middle of that, and it can come back from there with all that it can have elsewhere. So inside of that call its bound is as much
-/// higher. We know no way to more than 289 MiB, measured on ARM (macOS), and about 220 on x64: see the test
-/// `the_most_expensive_instance_we_know_fits`.
+/// The most that V8 needs to make one WebAssembly instance, whatever is in it. The program can hold all that it can have elsewhere when V8
+/// comes to it, so inside of that call its bound is as much higher. We know no way to more than 289 MiB, measured on ARM (macOS), and about
+/// 220 on x64: see the test `the_most_expensive_instance_we_know_fits`. While V8 compiles a piece of code it takes some 75 more, under no lock.
 pub(crate) const MOST_OF_AN_INSTANCE: usize = 320 * MIB;
 
 /// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a
@@ -401,8 +400,8 @@ impl Account {
         self.module.store(isolate::called_here(), Ordering::Relaxed);
     }
 
-    /// The same, but nobody can say what it needs, so it is [`MOST_OF_AN_INSTANCE`] above the program's own bound for small blocks. V8 asks the program for the imports
-    /// in the middle of this one, and for that it can make modules and more instances. Neither may end what the first one has.
+    /// The same, but nobody can say what it needs, so it is [`MOST_OF_AN_INSTANCE`] above the program's own bound for small blocks. V8 asks the
+    /// program for the imports in the middle of this one, and for that it can make modules and more instances. Neither may end what the first one has.
     pub(crate) fn lets_begin_an_instance(&self) {
         let called = isolate::called_here();
         // V8 refuses a call without `new`, and one from before may still be on.

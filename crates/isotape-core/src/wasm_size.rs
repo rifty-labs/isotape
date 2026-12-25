@@ -64,8 +64,8 @@ pub(crate) const fn type_weight(types: usize, bytes: usize) -> usize {
     types.saturating_mul(40).saturating_add(bytes)
 }
 
-/// Each result of a function after the first counts as so many bytes, not as one. For a function with more of them than a processor register can hold V8 compiles
-/// a piece of machine code for the type when an instance imports it, and that is up to 2.6 times as large as for as many parameters.
+/// Each result of a function after the first counts as so many bytes, not as one. What V8 compiles for a type when an instance
+/// imports such a function is up to 2.6 times as large for many results as for as many parameters.
 const FURTHER_RESULT: usize = 4;
 
 /// Never too little for a module that V8 accepts. For anything else V8 stops at the first error,

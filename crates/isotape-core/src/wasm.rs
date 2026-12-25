@@ -358,8 +358,8 @@ unsafe extern "C" fn count_instance(
                 ));
             }
             gate.instances.set(gate.instances.get() + 1);
-            // What it needs depends on the functions it is given. It is less than from here to the bound of the program: see the
-            // test `the_most_expensive_instance_we_know_fits`.
+            // What it needs depends on the functions it is given. There is room for the most expensive one we know: see the test
+            // `the_most_expensive_instance_we_know_fits`.
             gate.running.control.memory.lets_begin_an_instance();
             Ok(())
         })
