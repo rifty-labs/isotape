@@ -506,11 +506,7 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#owed.delete(run);
       this.#turns.started(run);
-      if (isNew) {
-        // Not for a run that cannot be sent: it drives out nobody. If the tenant has the spare one, none is there now.
-        this.#spare?.passOver();
-        this.#noteAhead(run);
-      }
+      if (isNew) this.#noteAhead(run);
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
@@ -532,7 +528,10 @@ export class Pool implements Owner, HeldOwner {
   #launch(process: WorkerProcess | Spare): void {
     process.launch();
     // Not if it was ended before it began.
-    if (process.isLaunched) this.#started++;
+    if (!process.isLaunched) return;
+    this.#started++;
+    // Only now: a run that cannot be sent, or is cancelled while its process waits for a place, drives out nobody.
+    if (process !== this.#spare) this.#spare?.passOver();
   }
 
   /** One that was released serves the runs called before that, and nobody new. */

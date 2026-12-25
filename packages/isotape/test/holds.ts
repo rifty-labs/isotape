@@ -529,7 +529,14 @@ export function watchSteps(t: TestContext): Seen {
   };
   WorkerProcess.prototype.start = function (run) {
     const { environment } = run.request;
-    if (environment !== undefined) named.set(this, (named.get(this) ?? new Set()).add(environment.id));
+    if (!named.has(this)) {
+      // Its first one. A later one of the same step may name what this one does not.
+      for (const id of environments.get(this.state.child.session) ?? []) {
+        if (id !== environment?.id) tell("a process that was sent an environment goes to a tenant whose first run was called with another, or with none");
+      }
+      named.set(this, new Set());
+    }
+    if (environment !== undefined) named.get(this)!.add(environment.id);
     start.call(this, run);
   };
   Session.prototype.receive = function (...args) {

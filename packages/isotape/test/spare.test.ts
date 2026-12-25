@@ -1319,6 +1319,27 @@ test("runs that cannot be sent do not end the one that is loaded", time, async (
   assert.ok(hasTenant(pool, loaded));
 });
 
+test("runs that are cancelled while they wait for a place do not end the one that is loaded: nothing was started for them", time, async (t) => {
+  const { pool, run, started } = open(t, { maxProcesses: 1 });
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  await run("a", from);
+  const loaded = await sent(pool);
+  const old = started.at(-2)!;
+  old.staysOn = true;
+  const before = started.length;
+  for (const tenant of ["b", "c"]) {
+    const stop = new AbortController();
+    const cancelled = run(tenant, { signal: stop.signal });
+    stop.abort();
+    assert.equal((await cancelled).status, "cancelled");
+  }
+  assert.deepEqual([old.kills, old.hasEnded, started.length], [1, false, before]);
+  assert.ok(loaded.isFree);
+  assert.equal((await run("d", from)).status, "ok");
+  assert.ok(hasTenant(pool, loaded));
+  await old.kill();
+});
+
 test("two tenants who take turns with their environments cause one load for each process that is started", time, async (t) => {
   const told = loads(t);
   const { pool, run, started, spare } = open(t);

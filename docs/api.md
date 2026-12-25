@@ -1196,7 +1196,8 @@ const result = await isotape.run({
   another tenant is sent it then. With `'shared-process'` it lies in the memory that all share.
 - **What it costs.** All that the environment takes once it is loaded, in up to `maxProcesses` + 1 processes, until each of them ends: `idleProcessMs` after its last run.
   [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
-  For the spare process it is also sent and loaded once more, on a processor of the machine and on no run's `cpuMs`, at most once for each process that a tenant gets.
+  Each spare process is sent it once and loads it once, on a processor of the machine and on no run's `cpuMs`, also if nobody comes for that process and [another one](#isotape) stands ready later. The first
+  run that finds it loaded there causes the next load at once, also if no other run follows.
   A service that has nothing left to do and did not call `close()` ends only when that is sent: mostly at once, and after some 30 seconds if the process hangs.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
   they are: it never takes that from a run. Or when two runs in a row came from
