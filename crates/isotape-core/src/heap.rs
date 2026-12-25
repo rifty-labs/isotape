@@ -871,6 +871,8 @@ impl Share {
             self.set_aside.set(self.set_aside.get() - drawn);
             heap.to_stop -= drawn;
             self.past.set(past);
+            // Before anybody else looks: what is no longer set aside has to be nobody's by then.
+            self.charge(has + len);
             // It is nobody's from now on, and a run that waits has as much room as before.
             let _ = ENOUGH_BELOW.try_update(Ordering::SeqCst, Ordering::SeqCst, |enough| {
                 (enough != 0).then_some(enough + drawn)
@@ -2266,6 +2268,119 @@ mod tests {
             is_awake
         });
         assert!(is_awake);
+    }
+
+    /// Also before the grant is over, and if [`BEYOND`] is all we see of what is nobody's: a share can be charged for more
+    /// than is open.
+    #[test]
+    fn what_is_granted_is_never_free_for_another() {
+        if !is_alone("heap::tests::what_is_granted_is_never_free_for_another") {
+            return;
+        }
+        let [near, stopped, past] = [(); 3].map(|()| program());
+        let share = near.addresses;
+        let _rest = self::share(
+            SHARED_HEAP_BYTES - 3 * share - HEAP_CUSHION,
+            Held::default(),
+        );
+        for program in [&near, &stopped] {
+            program.known_addresses.set(share);
+            program.charge(share);
+            program.account.stop();
+        }
+        near.set_aside(0);
+        let room = ROOM - SHARED_HEAP_BYTES - near.to_stop();
+        past.charge(share + room);
+        STEPS.store(
+            ((3 * share + room - 40 * MIB) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(!lock().is_short(0));
+        assert!(lock().is_short(PIECE));
+        assert!(near.may_go_on_to_stop(near.to_stop()));
+        assert!(!stopped.may_go_on_to_stop(PIECE));
+    }
+
+    /// V8 opens pages while it collects garbage, and that can be out of what is set aside. What is left is for whoever
+    /// is stopped first.
+    #[test]
+    fn a_stopped_program_is_not_refused_for_what_another_has_set_aside() {
+        if !is_alone("heap::tests::a_stopped_program_is_not_refused_for_what_another_has_set_aside")
+        {
+            return;
+        }
+        let both = [(); 2].map(|()| program());
+        for program in &both {
+            program.known_addresses.set(program.addresses);
+            program.charge(program.addresses);
+            program.set_aside(0);
+            program.account.stop();
+        }
+        // Set aside is twice that.
+        let left = both[0].to_stop();
+        let open = ROOM - lock().taken - left + 2 * both[0].addresses;
+        STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+        assert!(lock().is_short(0));
+        assert!(both[0].may_go_on_to_stop(left));
+        assert!(!both[1].may_go_on_to_stop(PIECE));
+    }
+
+    /// One piece can take the rest of a share, and more. V8 may close pages between the grant and the charge.
+    #[test]
+    fn a_grant_past_the_end_of_a_share_loses_nobody_and_wakes_who_waits() {
+        if !is_alone(
+            "heap::tests::a_grant_past_the_end_of_a_share_loses_nobody_and_wakes_who_waits",
+        ) {
+            return;
+        }
+        let program = program();
+        let (share, all) = (program.addresses, program.to_stop());
+        let _other = self::share(SHARED_HEAP_BYTES - share - HEAP_CUSHION, Held::default());
+        STEPS.store(
+            ((ROOM - SHARED_HEAP_BYTES + share - all - PIECE) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        program.account.stop();
+        let count = |has| {
+            program.since.set(0);
+            program.known_addresses.set(has);
+            program.charge(has);
+            program.hold(0);
+            program.set_aside(0);
+            program.goes_on_taking()
+        };
+        assert!(!count(share - PIECE));
+        // As if a run waited for less than there is.
+        ENOUGH_BELOW.store(ROOM, Ordering::Relaxed);
+        assert!(program.may_open(PIECE + all));
+        assert_eq!(ENOUGH_BELOW.load(Ordering::Relaxed), 0);
+        assert!(!count(share + all));
+    }
+
+    /// What it was granted does not hide what it takes after that.
+    #[test]
+    fn a_program_in_a_long_call_does_not_get_its_grant_twice() {
+        if !is_alone("heap::tests::a_program_in_a_long_call_does_not_get_its_grant_twice") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        fill(scope);
+        let program = share(8 * MIB, Held::default());
+        program.has_begun.set(true);
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        program.account.stop();
+        assert_eq!(program.collected(scope, false), After::CollectAll);
+        program.past.set(program.to_stop());
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        assert_eq!(program.collected_now(scope), After::Stop);
+        assert_eq!(program.past.get(), program.to_stop());
+        assert!(!program.goes_on_taking());
+        let known = program.known_addresses.get();
+        program.known_addresses.set(known + PIECE);
+        assert!(program.goes_on_taking());
     }
 
     /// 264 KiB have two steps of their own, and that is all they take. So have 512.
