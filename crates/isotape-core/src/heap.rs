@@ -745,7 +745,7 @@ pub(crate) struct Share {
     refusal: Refusal,
     /// V8 has collected garbage twice or a last time, and that can be for machine code: how long the program can still wait for room.
     waits_for_code: Cell<Option<Duration>>,
-    /// How long it can wait for the next piece. A stopped program has no new time for each: it has to come back soon.
+    /// How long it can wait for the next piece. A stopped program has only what is left of its last wait, which may have begun before: it has to come back soon.
     time_to_wait: Cell<Duration>,
     /// V8 has collected all garbage of its own accord, and the program has done no step since. See
     /// [`collected_once_more`](Self::collected_once_more).
@@ -4830,6 +4830,13 @@ pub(crate) mod tests {
         program.wait_for_room_for_code();
         assert!(has_its_turn());
         // It was for an object after all.
+        assert!(program.may_open(PIECE));
+        assert!(!has_its_turn());
+        // Also if V8 has only said that it collects a last time.
+        program.may_need_room_for_code();
+        program.wait_for_room_for_code();
+        assert!(has_its_turn());
+        assert!(!program.has_just_collected());
         assert!(program.may_open(PIECE));
         assert!(!has_its_turn());
         // Nor does it keep the others waiting while it waits for something else.

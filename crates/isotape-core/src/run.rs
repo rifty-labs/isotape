@@ -2532,6 +2532,11 @@ pub(crate) mod tests {
                 }
             }
             assert!(ALL.get() >= 5);
+            // The program does a step and opens nothing, so the next collection is not the second in a row.
+            isolate::tests::collects_of_its_own_accord(scope);
+            assert!(share.has_just_collected());
+            evaluate(scope, "for (let i = 0; i < 1000; i++); 0");
+            assert!(!share.has_just_collected());
             assert!(share.has_new_objects());
             // One that was asked to collect does so in this way.
             scope.remove_gc_epilogue_callback(collected, std::ptr::null_mut());

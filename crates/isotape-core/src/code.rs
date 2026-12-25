@@ -106,7 +106,7 @@ const PATIENCE: Duration = Duration::from_millis(50);
 /// more than there is left.
 const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
 
-/// How long a program waits for room, for one piece, or for all together once it was told to stop. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
+/// How long a program waits for room, for one piece. Once it was told to stop it gets no new time for the next one. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
 pub(crate) const LONGEST_WAIT: Duration = STOP_GRACE.checked_div(2).unwrap();
 
 /// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage a last time need

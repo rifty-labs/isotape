@@ -740,6 +740,19 @@ pub(crate) mod tests {
         unsafe { near_heap_limit(data, 0, 0) };
     }
 
+    /// As V8 says it, when it has collected all garbage and nobody has asked for that.
+    #[cfg(feature = "ptrcomp")]
+    pub(crate) fn collects_of_its_own_accord(isolate: &v8::Isolate) {
+        let data = ptr::from_ref(&*watched(isolate)).cast_mut().cast();
+        let flags = v8::GCCallbackFlags::kNoGCCallbackFlags;
+        // SAFETY: that is what V8 passes, and this is the thread of the program.
+        unsafe {
+            let isolate = isolate.as_raw_isolate_ptr();
+            collecting(isolate, FULL_COLLECTION, flags, data);
+            collected(isolate, FULL_COLLECTION, flags, data);
+        }
+    }
+
     #[derive(Default)]
     struct Collections {
         began_beside_the_program: Cell<u32>,
