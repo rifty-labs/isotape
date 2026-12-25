@@ -83,9 +83,8 @@ const LOSE_AT: usize = 512 * MIB;
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
 ///
-/// V8 takes a large one under such a lock too now and then. Where a program can bring that about and V8 does not stop when
-/// told, [`Account::lets_begin`] keeps it from being lost. Elsewhere V8 stops it before, but for a few steps after it was told: if
-/// all together have more than [`PROCESS_LOSE_AT`] just then, it can still be lost with a lock.
+/// V8 can take a large one under such a lock too: see [`Account::lets_begin`]. A limit that stays: past [`PROCESS_LOSE_AT`] it can
+/// happen that the others of the process do not get the time to finish that they have when a thread is lost.
 const LARGE: usize = 8 * 1024;
 
 /// How far past [`LOSE_AT`] and [`PROCESS_LOSE_AT`] small blocks are given. Some programs take nothing

@@ -942,6 +942,7 @@ Whole numbers:
   may finish that call, and hold up to 512 MiB for it (576 in small pieces). So with many such programs at once all together can have more than 3 GiB. That counts
   toward [the bound of the whole process](#limits), which has no room of its own for it and ends them if it is too much. After it was told, a program can make no new
   module, instance or tag: it gets a `RangeError`.
+  Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.
