@@ -333,7 +333,7 @@ worker. With the next order it runs the checker again.
 - Such a process writes `1` when it is locked, or `0` and the reason if that fails. If it is still there after the call it writes `2`
   (refused), `3` (went through) or `4` (failed for another reason). Only `1` and an end by SIGKILL is right.
 - macOS writes a crash report about a process that ends so, unless somebody answers the kernel's question about it. The
-  checker does that, and lets the three keep the one port the question goes by. A worker gives that port up, so for a worker that was ended there is a report.
+  checker does that, and lets the three keep the one port the question goes by. A worker gives that port up, so for a worker that was ended macOS writes one, unless many processes crash at the same time.
 - The three end by SIGALRM after 10 seconds, and the checker after 12, if something hangs.
 
 **Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line

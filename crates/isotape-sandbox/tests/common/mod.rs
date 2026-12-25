@@ -21,7 +21,17 @@ macro_rules! named {
 }
 pub(crate) use named;
 
+#[allow(dead_code, reason = "macOS has tests that run alone")]
 pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitCode {
+    main_with(insides, tests, &[])
+}
+
+/// `alone` are tests that others would disturb: they run one after the other when all `tests` are done.
+pub fn main_with(
+    insides: &[(&str, Inside)],
+    tests: &[(&'static str, fn())],
+    alone: &[(&'static str, fn())],
+) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, name, rest @ ..] = &args[..]
         && flag == "--inside"
@@ -39,6 +49,10 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
     let chosen = |name: &str| args.is_empty() || args.iter().any(|word| name.contains(word));
     let mut failed = 0;
     let mut passed = 0;
+    let mut count = |name: &str, ok| {
+        println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        *(if ok { &mut passed } else { &mut failed }) += 1;
+    };
     std::thread::scope(|threads| {
         let running: Vec<_> = tests
             .iter()
@@ -46,11 +60,12 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
             .map(|(name, test)| (name, threads.spawn(|| catch_unwind(*test))))
             .collect();
         for (name, thread) in running {
-            let ok = thread.join().unwrap().is_ok();
-            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
-            *(if ok { &mut passed } else { &mut failed }) += 1;
+            count(name, thread.join().unwrap().is_ok());
         }
     });
+    for (name, test) in alone.iter().filter(|(name, _)| chosen(name)) {
+        count(name, catch_unwind(*test).is_ok());
+    }
     println!("\n{passed} passed; {failed} failed");
     ExitCode::from(u8::from(failed > 0))
 }

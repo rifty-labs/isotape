@@ -25,7 +25,7 @@ use crate::common::{
 };
 
 pub fn main() -> ExitCode {
-    crate::common::main(
+    crate::common::main_with(
         named![
             act,
             exists,
@@ -94,11 +94,11 @@ pub fn main() -> ExitCode {
             a_trial_that_is_ended_before_it_is_locked_is_named_with_its_number,
             a_checker_does_not_wait_for_ever,
             only_a_trial_tells_another_process_of_its_end,
-            macos_writes_a_report_about_a_worker_and_none_about_trials,
             a_fault_ends_it_even_if_signals_were_blocked,
             a_fault_ends_it_even_if_signals_were_ignored,
             a_fault_is_not_told_to_another_process,
         ],
+        named![macos_writes_a_report_about_a_worker_and_none_about_trials],
     )
 }
 
@@ -1894,7 +1894,7 @@ fn only_a_trial_tells_another_process_of_its_end() {
 }
 
 /// A report has the name of the program, so each of the two gets one of its own. The one that comes shows that this macOS
-/// writes any, and where.
+/// writes any, and where. While the processes of the other tests end, macOS leaves some reports out, so this test runs alone.
 fn macos_writes_a_report_about_a_worker_and_none_about_trials() {
     let run_as = |name: &str, inside, args: &[&str]| {
         let program = std::env::temp_dir().join(name);
@@ -1922,7 +1922,7 @@ fn macos_writes_a_report_about_a_worker_and_none_about_trials() {
     run_as(&trials, "checks", &["real", ""]).assert_ok("all is well\n");
     let end = run_as(&worker, "forbidden", &[]);
     assert_eq!(end.signal, Some(libc::SIGKILL), "{end:?}");
-    // It took 1 to 3 seconds.
+    // That took 1 to 3 seconds.
     let mut waits = 0;
     while reports(&worker) == 0 {
         waits += 1;
