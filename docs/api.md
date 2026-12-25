@@ -1606,7 +1606,8 @@ next `input`.
   takes more than counts, each next run can get a process of its own, see the next point. So plan with `maxRunsPerTenant` × `heapMiB` for each tenant.
 - **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
-  program with the default `heapMiB` can take nearly all there is in a process. If a run finds
+  program with the default `heapMiB` can take nearly all there is in a process. Programs that were stopped can have [a little
+  more](#limits) until they end, so beside many of them a run finds no room sooner. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
   quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. A run also goes back if there is
   room in all, but no free piece is as large as its `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
