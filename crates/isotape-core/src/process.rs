@@ -1428,7 +1428,7 @@ mod tests {
             let now = start + at_look * SOON;
             act(look(now).unwrap(), running, None, now).1
         };
-        let (last, next) = (Arc::new(Account::of(1)), Arc::new(Account::of(1)));
+        let [last, next, after_that] = [(); 3].map(|()| Arc::new(Account::of(1)));
         assert_eq!(looks(0, &[&last]), None);
         HELD.fetch_add(MEANWHILE.cast_unsigned() + MIB, Ordering::Relaxed);
         let all_go = Some(WornOut { all_go: true });
@@ -1437,6 +1437,12 @@ mod tests {
         // It has not heard that yet when one comes that was on its way.
         last.stop_for_all();
         assert_eq!(looks(2, &[&last, &next]), all_go);
+        // The least there was is known also if it is from a look that chose nobody.
+        HELD.fetch_sub(2 * MEANWHILE.cast_unsigned(), Ordering::Relaxed);
+        assert_eq!(looks(3, &[&next]), all_go);
+        HELD.fetch_add(MEANWHILE.cast_unsigned() + MIB, Ordering::Relaxed);
+        next.stop_for_all();
+        assert_eq!(looks(4, &[&next, &after_that]), all_go);
     }
 
     /// One thread says that a program has ended, and another that its isolate is gone.
