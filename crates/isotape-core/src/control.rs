@@ -597,7 +597,7 @@ impl Control {
         };
         // From here on its time goes on also while it stands still: the service, and a run that waits for `hold`, count on it.
         told.at += state.still.until(now).saturating_sub(told.still);
-        let times = self.times(&state);
+        let times = self.times(state);
         let finish = state.finish(Some(why), times);
         state.phase = Phase::Overdue(told, hold);
         Some(finish)
