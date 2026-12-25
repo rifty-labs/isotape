@@ -7,9 +7,10 @@ name: V8
 
 on:
   workflow_dispatch:
-  # So that a change of the build is tried before it is merged. Nothing is released then.
+  # So that a change of the build is tried before it is merged. Nothing is released then. Only branches with this in their
+  # name: every other one would build V8 too as soon as it takes in a `main` with a new V8.
   push:
-    branches-ignore: [main]
+    branches: ["*v8-build*"]
     paths:
       - ".github/workflows/v8.yml"
       - "packages/packaging/v8/**"
@@ -53,6 +54,7 @@ jobs:
           sudo apt-get update -q > /dev/null
           sudo apt-get install -qy libglib2.0-dev > /dev/null
       - run: packages/packaging/v8/build.sh ${{ matrix.build.kind }} out "$RUNNER_TEMP/v8"
+      # Whoever takes a file from the release compares it with these lines.
       - run: ls -l out && shasum -a 256 out/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -61,8 +63,8 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  # The files of the release. Whoever has changed one machine that builds has changed one twin. This machine and the next have
-  # none: docs/v8-bump.md.
+  # The files of the release. This machine and the next have no twin, and a job can replace what another one has uploaded. What
+  # each build wrote into its own log it cannot: docs/v8-bump.md says who compares that.
   compare:
     needs: build
     runs-on: ubuntu-24.04
@@ -121,15 +123,17 @@ jobs:
           cat > notes.md <<'TEXT'
           A build of V8 for isotape. **This is no release of isotape**, and nothing here is meant for others to use.
 
-          V8's own sources and four small patches of Deno, none of ours, built by `.github/workflows/v8.yml` at the commit of
-          this tag. Everything was built twice, on two machines, with the same bytes as the result. The files `sources_….txt`
+          V8's own sources and four small patches of Deno, none of ours, built by `.github/workflows/v8.yml` at the commit
+          named below. Everything was built twice, on two machines, with the same bytes as the result. The files `sources_….txt`
           name the commit of each library. More in `docs/v8-bump.md`. Whether a file is from that workflow on `main`:
 
           ```
           gh attestation verify <file> -R rifty-labs/isotape --signer-workflow rifty-labs/isotape/.github/workflows/v8.yml --source-ref refs/heads/main
           ```
           TEXT
-          gh release create "$TAG" release/* --prerelease --latest=false --target "$GITHUB_SHA" --title "V8 ${TAG#v8-}, for building isotape" --notes-file notes.md
+          echo "Built from the commit $GITHUB_SHA, by $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID" >> notes.md
+          # The tag goes to the newest commit of `main`. With `--target` GitHub refuses if a workflow has changed since the start.
+          gh release create "$TAG" release/* --prerelease --latest=false --title "V8 ${TAG#v8-}, for building isotape" --notes-file notes.md
       - name: What is there now is what was built, and nobody can change it
         run: |
           there=$(gh api "repos/$GH_REPO/releases/tags/$TAG")
