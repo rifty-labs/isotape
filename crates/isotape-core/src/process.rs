@@ -801,6 +801,55 @@ mod tests {
         assert_eq!(steps.last(), Some(&(STEPS + 1)), "{steps:?}");
     }
 
+    /// Looks while more and more comes on top, until there is one step.
+    fn take_a_step(running: &[&Arc<Account>]) -> Option<WornOut> {
+        for look in 1..10 {
+            let looked = Looked::Found {
+                excess: look * 1024 * MIB.cast_signed(),
+                is_leaving: true,
+            };
+            let (_, worn_out) = act(looked, running, Instant::now());
+            if lock(&BOUND).as_ref().unwrap().steps > 0 {
+                return worn_out;
+            }
+        }
+        panic!("no step");
+    }
+
+    /// Or a hostile one could have a small program stopped, or wait for one of another tenant, and be safe meanwhile.
+    #[test]
+    fn who_is_on_its_way_out_within_its_part_protects_nobody() {
+        if !is_alone("process::tests::who_is_on_its_way_out_within_its_part_protects_nobody") {
+            return;
+        }
+        bound_process_at(0, || Ok(0));
+        let leaves = program(1, 128, 20, 10);
+        let has_let_go = program(2, 128, 120, 60);
+        let _are_here = [&leaves, &has_let_go].map(|it| Allowed::new(&it.0, 0));
+        leaves.0.stop_for_all();
+        assert!(take_a_step(&[&leaves.0, &has_let_go.0]).is_none());
+        assert!(has_let_go.0.is_leaving());
+    }
+
+    /// Two hostile tenants: the one that is on its way out is no shelter for the other.
+    #[test]
+    fn who_is_above_its_part_goes_though_another_one_is_on_its_way_out() {
+        if !is_alone(
+            "process::tests::who_is_above_its_part_goes_though_another_one_is_on_its_way_out",
+        ) {
+            return;
+        }
+        bound_process_at(0, || Ok(0));
+        let leaves = program(1, 10, 100, 10);
+        let runs = program(2, 10, 60, 10);
+        let honest = program(3, 128, 120, 60);
+        let _are_here = [&leaves, &runs, &honest].map(|it| Allowed::new(&it.0, 0));
+        leaves.0.stop_for_all();
+        assert!(take_a_step(&[&leaves.0, &runs.0, &honest.0]).is_none());
+        assert!(runs.0.is_leaving());
+        assert!(!honest.0.is_leaving());
+    }
+
     /// What is known of the first one to go is forgotten when the process was empty, and only then.
     #[test]
     fn whoever_acts_knows_that_the_process_was_empty() {
