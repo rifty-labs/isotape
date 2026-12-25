@@ -143,8 +143,8 @@ export interface IsotapeOptions {
   [program that does not stop](#limits) or because it is [worn out](#placement), goes on with the runs it has, and
   the next run gets a new process at once: nobody waits for the old one, whoever's it is. If it has no run left, its place
   is free as soon as the system has ended it. A run that
-  [was handed back twice](#placement) gets a process that takes no other run, and so does each run of a tenant that has
-  [worn out](#placement) one of all. Those do not count either. All
+  [was handed back twice](#placement) gets a process that takes no other run. So does one that found [no room](#placement) once, if all runs of its process are of its
+  own tenant or no other process can be had, and each run of a tenant that has [worn out](#placement) one of all. Those do not count either. All
   processes together are at most the larger of `maxProcesses` and `maxRuns + 1`. If that many exist, a run that needs a
   new one takes the place of an idle one too, however few of them still take runs. So a tenant with many old processes
   can take the places of idle processes of others, whose next run then pays for a start.
@@ -1139,7 +1139,7 @@ next `input`.
   wastes, mostly next to nothing: so there is room for 20 runs with the default `heapMiB`. A run goes to the oldest process that has room for it. If none has, a further one starts, up to
   `maxProcesses`. One that was not needed for `idleProcessMs` ends. All programs together hold no more memory than in the default placement can be, see
   [there](#isotape); each further process adds itself, and its own copy of texts, prepared states and shared bytes. But one tenant can
-  hold more at a time: by default all its runs share one process and its 3584 MiB, so of 8 with `heapMiB: 2048` one is at work. Here each gets a
+  hold more at a time: by default its runs share one process and its 3584 MiB, but for those that [find no room](#placement) there, so of 8 with `heapMiB: 2048` one is at work. Here each gets a
   process, and all 8 are. If that is too much, a smaller `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
   With `maxProcesses: 1` there is one for all, but for those that take no more runs and those for one run alone. Then runs
   can wait for heap, see below.
@@ -1291,7 +1291,8 @@ next `input`.
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, as said above: 20 runs at once with the default `heapMiB` of 128. In the
-  default placement runs of a tenant that no longer fit into its process wait.
+  default placement runs of a tenant that no longer fit into its process wait. This does not bound what a tenant holds: beside a program that
+  takes more than counts, each next run can get a process of its own, see the next point. So plan with `maxRunsPerTenant` × `heapMiB` for each tenant.
 - **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a

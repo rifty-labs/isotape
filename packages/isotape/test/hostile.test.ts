@@ -266,6 +266,7 @@ test("a process may take runs after one that ended at a limit, and leave for tha
   await closed;
   const fourth = starts.mock.calls.filter(({ arguments: [{ order }] }) => order === 4);
   assert.deepEqual([fourth.length, (fourth[2]!.this as WorkerProcess).taken], [3, 1]);
+  assert.ok(starts.mock.calls.every(({ arguments: [run] }) => !run.foundNoRoom), "what had not begun did not lack room");
   assert.deepEqual(seen.wrong, []);
 });
 

@@ -453,7 +453,10 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.release();
+        // Mostly it was released, and then nobody has to wait for the lock again.
+        if *self.is_claimed.get_mut() {
+            self.release();
+        }
     }
 }
 

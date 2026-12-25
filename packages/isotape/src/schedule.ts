@@ -433,6 +433,7 @@ export function nextStep<R extends Work, P extends Place>(
     if (other.isIdle) return { ...step, instead: other.process };
     promised.add(other.process);
   }
+  // If there is no more room at all, one was idle, and somebody has got its place above: see `mostProcesses`.
   if (room !== undefined && (room.mayGrow || room.ending !== undefined)) {
     for (const tenant of waiting.sentAway) {
       if (tenant.running >= rules.maxRunsPerTenant) continue;

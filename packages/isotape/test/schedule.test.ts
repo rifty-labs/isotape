@@ -1202,6 +1202,19 @@ test("a run that was sent away does not wait for others of its tenant that hold 
   assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs.includes(run)));
 });
 
+test("a run that was sent away gets no more than its tenant's half in processes of all, also where one has room", () => {
+  const { round, comes, settle } = ofAll({ maxProcesses: 2 });
+  const full = comes("a", 1700)!;
+  assert.equal(comes("b", 1700), full);
+  const second = comes("c", 128)!;
+  assert.notEqual(second, full);
+  const request = { tenant: "a", limits: { heapMiB: 1900, wallMs: LONGEST } };
+  const run = { ...full.runs[0]!, order: round.came++, handed: 1, foundNoRoom: true, request };
+  round.queue(run);
+  settle();
+  assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs.includes(run)));
+});
+
 test("nobody waits for the runs in processes that take no more, however many tenants hold however many", () => {
   for (const shared of [false, true]) {
     for (const maxProcesses of [1, 2, 7, 8]) {
