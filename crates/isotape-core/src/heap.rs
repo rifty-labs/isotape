@@ -71,9 +71,12 @@ pub(crate) const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
 };
 
 /// What is to be free before V8 collects all garbage of a program in place of its thread. V8 moves objects out of pages with holes, and closes
-/// those pages only after that. It moves up to 12 MiB at a time (`compaction_max_evacuated_bytes_mb_for_reduce_memory`), but that is for each of two spaces, and new
-/// objects come on top. So this is no bound: the most that we have measured for one program is 9.5 MiB.
-const MOVES: usize = 16 * MIB;
+/// those pages only after that. It moves up to 12 MiB of the old ones at a time (`compaction_max_evacuated_bytes_mb_for_reduce_memory`), and an object of
+/// 128 KiB takes a page of 256 for itself, so that can open 24. New objects come on top, and what V8 keeps for itself in another space. So this is no bound: the most that we
+/// have measured for one program is 29 MiB.
+///
+/// It is not set aside: programs that keep to their shares would be refused for it, also if V8 opens much less.
+const MOVES: usize = 32 * MIB;
 
 /// The end of the range that programs cannot take. It is for collecting garbage, and for the parts of a new
 /// isolate that V8 does not take from the pages it keeps. [`READ_ONLY`] is a part of it that nobody gets.
@@ -2198,9 +2201,10 @@ impl Drop for Emptying {
 /// One stopped program after another has all its garbage collected in place of losing its thread. Many can be about to lose it at once,
 /// and what V8 opens for [all of them](MOVES) together would leave the programs beside them too little.
 ///
-/// Once a thread is lost the process ends anyway, so nobody gets a turn any more. One that is lost here may keep it.
+/// Once a thread is [lost for good](leave_with_a_lost_thread) nobody gets a turn any more. One that is lost here may keep it.
 ///
-/// Whoever waits has no more time to stop for that. If it is over, the watchdog says so for the program, and the thread still takes its turn later.
+/// Whoever waits has no more time to stop for that. If it is over, the watchdog gives up the program, but its thread may still come back. So it keeps
+/// its place here, and what it has can be free again before the process ends.
 pub(crate) struct InPlace(());
 
 impl InPlace {
@@ -4870,7 +4874,16 @@ pub(crate) mod tests {
         let context = counts::context(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
         let program = about_to_be_lost(scope, ROOM);
+        // V8 closes some pages by itself, so not to the last one.
+        let opens_until = |open: usize| {
+            let has = open_or_promised(STEPS.load(Ordering::Relaxed)) / PIECE;
+            STEPS.fetch_add((open / PIECE) as u64, Ordering::Relaxed);
+            STEPS.fetch_sub(has as u64, Ordering::Relaxed);
+        };
+        opens_until(ROOM - MOVES + 4 * MIB);
         assert!(matches!(program.may_collect_now(), Err(After::Lose)));
+        opens_until(ROOM - MOVES - 4 * MIB);
+        assert!(matches!(program.may_collect_now(), Ok(Some(_))));
         // This is to stop a program, and that is not in place of its thread.
         program.is_collected_now.set(false);
         assert!(matches!(program.may_collect_now(), Ok(None)));
