@@ -1092,6 +1092,39 @@ fn a_worker_keeps_a_large_state_ready_for_a_service_that_wants_everything() {
     service.close().assert_quiet();
 }
 
+/// Before any run, so a thread for runs is there that no run was on. A run that it does not fit needs another.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_loads_a_state_ahead_when_it_is_told_to() {
+    let mut setup = Service::new();
+    let state = setup.prepare(&Job::new("globalThis.one = 1"));
+    let Outcome::Environment(state) = setup.end_of(state).outcome else {
+        panic!("no state");
+    };
+    let mut service = Service::new();
+    let environment = service.environment(&state);
+    let job = Job {
+        environment,
+        keep_ready: 2,
+        ..Job::new("export default one")
+    };
+    service.load_ahead(environment, &job);
+    let of_runs = || {
+        let threads = std::fs::read_dir(format!("/proc/{}/task", service.id())).unwrap();
+        let names = threads.map(|it| std::fs::read_to_string(it.unwrap().path().join("comm")));
+        names
+            .filter(|name| matches!(name, Ok(name) if name == "isotape-run\n"))
+            .count()
+    };
+    while of_runs() == 0 {
+        std::thread::yield_now();
+    }
+    service.run(&job).assert_value("1");
+    service.release(environment);
+    service.run(&Job::new("export default 1")).assert_value("1");
+    service.close().assert_quiet();
+}
+
 #[cfg(target_os = "linux")]
 #[track_caller]
 fn assert_keeps_an_isolate(service: &mut Service, job: &Job) {

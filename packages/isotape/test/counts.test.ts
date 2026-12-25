@@ -238,6 +238,29 @@ test("a state goes to each process once, and a run from it costs no message more
   assert.deepEqual(take().sent.sort(), ["release", "release", "start", "start", "text", "text"]);
 });
 
+test("a state that is kept ready goes to the spare process before its tenant comes, whose first run costs no message for it", time, async (t) => {
+  const { isotape, run } = open(t);
+  const take = watch(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.x = 1", keepReady: "everything" });
+  const options = { environment, code: "export default x" };
+  await run("a", options);
+  take();
+  await take.startSpare();
+  const sent: string[] = [];
+  await until(() => sent.push(...take().sent) >= 3);
+  assert.deepEqual(sent, ["hello", "environment", "loadAhead"]);
+  await run("b", options);
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
+  // Another state, and none: the next one gets it all the same, and once.
+  await take.startSpare();
+  await until(() => sent.push(...take().sent) >= 6);
+  await run("c");
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("c")] });
+  environment.release();
+  await run("c");
+  assert.deepEqual(take().sent.sort(), ["release", "release", "release", "start"]);
+});
+
 test("shared bytes go to each process once, and a run that has them costs no message more", time, async (t) => {
   for (const placement of ["process-per-tenant", "shared-process"] as const) {
     const { isotape, run } = open(t, { placement });

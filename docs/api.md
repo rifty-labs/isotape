@@ -60,8 +60,8 @@ export interface IsotapeOptions {
    * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
    * worker process for the next tenant that has none, beside `maxProcesses`. And in each process an isolate for the next run, with
    * its prepared environment loaded if that is not large, for as long as such runs come. 'everything': also with a large
-   * environment, and for as long as the process is there. 'nothing': none of it, which takes the least memory. Fixed for as long as
-   * the instance lives. Default 'auto'.
+   * environment, for as long as the process is there, and in the process for the next tenant too. 'nothing': none of it, which
+   * takes the least memory. Fixed for as long as the instance lives. Default 'auto'.
    */
   readonly keepReady?: 'nothing' | 'auto' | 'everything';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
@@ -187,7 +187,8 @@ export interface IsotapeOptions {
   With `'nothing'` no process is started before a run needs it, and each tenant without a process waits for a start. In the processes
   nothing is made ahead either, so each run makes its isolate and loads its environment itself. Take that for a
   machine that has no room for one more process. `keepReady` also decides about the [isolate made ahead](#what-a-run-costs) in each process, see
-  the table below. For the spare process `'everything'` is the same as `'auto'`. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
+  the table below. With `'everything'`, for the `Isotape` or for one environment, the spare process also [loads an environment](#an-environment-that-stays-loaded) before
+  its tenant comes. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
   `keepReady` says.
 
   **It stands beside `maxProcesses`.** So many processes for runs exist at most, with the other options at their defaults:
@@ -238,7 +239,7 @@ export interface IsotapeOptions {
   |---|---|---|
   | `'nothing'` | none | none |
   | `'auto'` | one idle process | without an environment 1 to 3 MB, as we measured. With one what it takes, at most 64 MiB, and working memory of V8 on top, mostly little. It goes 15 to 30 seconds after it was made if no run comes for it |
-  | `'everything'` | one idle process | the same, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top, and it stays until the process ends |
+  | `'everything'` | one idle process, with one environment loaded, as in the next column | the same, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top, and it stays until the process ends |
 
   So `'everything'` can hold a loaded environment in each of `maxProcesses` + 1 processes at once. With one of 300 MiB and the default of 64 that is 19 GiB, on top of
   what the programs take. It goes with its process, `idleProcessMs` after the last run there, so a tenant that always has runs keeps it.
@@ -1093,7 +1094,14 @@ const result = await isotape.run({
 
 - **What it does.** In each process, two runs in a row with this environment and the same `heapMiB` and `buffersMiB` cause it to be loaded once more, for the next run
   like them. That run does not wait for the load. After it the next one is loaded. There is one in a process: two like
-  runs in a row from another environment, or from none, take its place, also if they are another tenant's. It changes nothing before the first two runs of a process.
+  runs in a row from another environment, or from none, take its place, also if they are another tenant's. If a process
+  had none yet, it changes nothing before its first two runs.
+- **What it does for a new tenant.** The [spare process](#isotape) loads one such environment before it is known which tenant comes: the one that the last run from any of
+  them began with, for the same `heapMiB` and `buffersMiB`. Before there was such a run it is the one you prepared last, for the standard limits. If the first run
+  of the tenant is like that, it finds its environment loaded, and so does the next. If it comes earlier, it loads its own and does not wait for the other. If it is
+  a run from another environment, or from none, or with other limits, it takes the process all the same, and the loaded environment goes: such a run does not wait for a load that still goes on, but both take processor
+  time then. A spare process loads once. If the choice changes, the next one takes that up, so tenants who take turns cause no more loads
+  than processes that are started. With `'shared-process'` there is no spare process, and so none of this.
 - **What it costs.** All that the environment takes once it is loaded, in up to `maxProcesses` + 1 processes, until each of them ends: `idleProcessMs` after its last run.
   [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
@@ -1488,7 +1496,9 @@ next `input`.
   The environment tells as much. If a run begins sooner than it takes to load its environment, and the tenant's own runs are not the reason, others
   have run from the same environment with the same limits there not long ago. It does not tell when.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
-  one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
+  one tenant. The first run in a process is different if an environment has [`keepReady: 'everything'`](#an-environment-that-stays-loaded): if it begins sooner than it takes to load
+  that, the last run from any such environment, of whatever tenant, was from the same one with the same limits, or it is the one you prepared last. It does not tell whose run that was, or when.
+  And all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
   not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
@@ -1587,8 +1597,8 @@ next `input`.
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more
   threads at work than that. And while more than half is taken, no tenant gets a new form; with the default
   `heapMiB` that is from 11 runs at once on. The same goes while the programs there have more than some 1.9 GiB of
-  [working memory](#limits) together. One tenant can bring that about within its limits, with 8 programs at once, for as long as
-  they run. Forms that are there stay in use. A text of another tenant that has none is compiled in each run until then, which
+  [working memory](#limits) together. One tenant can bring that about within its limits, with 8 programs at once, and
+  can keep it up with new ones. Forms that are there stay in use. A text of another tenant that has none is compiled in each run until then, which
   counts toward its `cpuMs` and `wallMs`.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:

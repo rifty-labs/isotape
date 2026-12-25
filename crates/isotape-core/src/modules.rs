@@ -268,8 +268,9 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 const MOST_ON_THE_HEAP: usize = 16 << 20;
 
 /// V8 takes less than this from `malloc` for a form: the most we saw was 88 MiB, for a function that is not called and has a
-/// list of 839,000 numbers. Most of it is V8's table of the objects it has written, which has just doubled then. It doubles
-/// again at twice as many, and those do not fit into [`MOST_ON_THE_HEAP`].
+/// list of 839,000 numbers. How deep that lies in other objects makes a difference: the list alone took 77 MiB, and inside of 24
+/// objects 86. Most of it is V8's table of the objects it has written, which has just doubled then. It doubles again at twice as
+/// many, and those do not fit into [`MOST_ON_THE_HEAP`].
 const MOST_FOR_A_FORM: usize = 96 << 20;
 
 /// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.
@@ -280,6 +281,10 @@ fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
         .map(|space| space.space_used_size())
         .sum()
 }
+
+/// For tests: happens once, after the next form that is made.
+#[cfg(test)]
+pub(crate) static AFTER_A_FORM: Mutex<Option<fn()>> = Mutex::new(None);
 
 /// The texts of a run whose compiled forms are to be made. Until this goes, no others are made for its tenant.
 pub(crate) struct Forms {
@@ -369,6 +374,10 @@ impl Forms {
             let form = form.as_deref().map(|form| &**form);
             written += form.map_or(0, <[u8]>::len);
             text.keep(&self.base, form);
+            #[cfg(test)]
+            if let Some(then) = AFTER_A_FORM.lock().unwrap().take() {
+                then();
+            }
         }
     }
 }

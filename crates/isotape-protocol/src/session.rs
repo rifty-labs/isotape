@@ -21,6 +21,8 @@ pub struct Session {
     /// Runs and preparations, with the host calls that wait for an answer.
     runs: HashMap<u32, HashSet<u32>>,
     objects: HashMap<u32, Object>,
+    /// There was a run, a preparation or a [`ToWorker::LoadAhead`].
+    has_begun: bool,
 }
 
 impl Session {
@@ -77,6 +79,12 @@ impl Session {
             ToWorker::Release => {
                 self.objects.remove(&id).ok_or(Violation::UnknownObject)?;
             }
+            ToWorker::LoadAhead(_) => {
+                self.expect(id, Object::Environment)?;
+                if std::mem::replace(&mut self.has_begun, true) {
+                    return Err(Violation::OutOfOrder);
+                }
+            }
         }
         Ok(Some(message))
     }
@@ -121,6 +129,7 @@ impl Session {
             return Err(Violation::RunInUse);
         }
         self.runs.insert(run, HashSet::new());
+        self.has_begun = true;
         Ok(())
     }
 

@@ -3,7 +3,7 @@ import { makeEnvironment, type PreparedEnvironment, State } from "./environment.
 import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import type { Keeper } from "./kept.ts";
-import { cannotCross, type PoolOptions, type PrepareRequest, type RunRequest } from "./options.ts";
+import { cannotCross, standardLimits, type PoolOptions, type PrepareRequest, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
@@ -11,7 +11,7 @@ import { type Link, Run } from "./run.ts";
 import { domainOf, handedBack, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
 import { cancelled, type Prepared, Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
-import { Spare } from "./spare.ts";
+import { type Ahead, Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
 import type { RunResult } from "./types.ts";
 
@@ -47,6 +47,10 @@ export class Pool implements Owner, HeldOwner {
    */
   readonly #owed = new Set<Run>();
   #spareSoon: NodeJS.Immediate | undefined;
+  /** What the last run from an environment that is kept ready for new tenants began with. The next spare process loads it. */
+  #lastUsed: Ahead | undefined;
+  /** The one of these prepared last. It is loaded if there was no such run. */
+  #lastPrepared: State | undefined;
   /** When a run was last given to a process. */
   #lastStart = -Infinity;
   /** Accepted and not settled. */
@@ -119,6 +123,7 @@ export class Pool implements Owner, HeldOwner {
       const { keepReady: ours } = this.#options;
       const state = new State(bytes, this, ours === "nothing" ? ours : (request.keepReady ?? ours));
       state.warnIfTooLarge();
+      if (state.isForNewTenants && this.#closing === undefined) this.#lastPrepared = state;
       return makeEnvironment(state, output);
     } finally {
       this.#preparing--;
@@ -147,6 +152,8 @@ export class Pool implements Owner, HeldOwner {
 
   /** The service has released it. Runs accepted with it keep it. */
   released(held: Held): void {
+    if (held === this.#lastUsed?.state) this.#lastUsed = undefined;
+    if (held === this.#lastPrepared) this.#lastPrepared = undefined;
     this.#ask(() => held.letGo());
     this.update();
   }
@@ -159,6 +166,7 @@ export class Pool implements Owner, HeldOwner {
   close(cancelRuns: boolean): Promise<void> {
     const closing = Promise.withResolvers<void>();
     this.#closing ??= closing;
+    this.#lastUsed = this.#lastPrepared = undefined;
     if (cancelRuns) {
       this.#isCancelled = true;
       this.#keeper?.cancel();
@@ -367,6 +375,12 @@ export class Pool implements Owner, HeldOwner {
     return true;
   }
 
+  /** Neither has one that the service has released. */
+  readonly #ahead = (): Ahead | undefined => {
+    const state = this.#lastPrepared;
+    return this.#lastUsed ?? (state && { state, limits: standardLimits });
+  };
+
   #makeSpare(): void {
     this.#spareSoon = undefined;
     // Node calls hooks of the service on the way.
@@ -376,7 +390,7 @@ export class Pool implements Owner, HeldOwner {
           this.#spare = undefined;
           if (broke) this.#spareBrokeAt = performance.now();
           this.update();
-        });
+        }, this.#ahead);
         this.#spare = spare;
         spare.launch();
       });
@@ -476,6 +490,7 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#owed.delete(run);
       this.#turns.started(run);
+      this.#noteAhead(run);
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
@@ -489,6 +504,12 @@ export class Pool implements Owner, HeldOwner {
     if (!isNew || process.isEnding) return;
     if (instead !== undefined) instead.end();
     else if (!process.isLaunched) process.launch();
+  }
+
+  /** One that was released serves the runs called before that, and nobody new. */
+  #noteAhead({ request: { environment, limits } }: Run): void {
+    if (environment === undefined || !environment.isForNewTenants || environment.isReleased || this.#closing !== undefined) return;
+    this.#lastUsed = { state: environment, limits };
   }
 
   /** What becomes of a process that has nothing to do. */

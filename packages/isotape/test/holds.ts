@@ -46,13 +46,15 @@ export function broken(pool: Pool): string[] {
   // Until one that was started ahead is up, or gone, there is no other.
   must(spares + processes.filter(({ isSpareStart }) => isSpareStart).length <= 1, "two processes are started ahead");
   if (spare !== undefined) {
-    const { child, wasGiven } = spare.state;
+    const { child, wasGiven, has } = spare.state;
     must(!wasGiven, "a process that was given to a tenant is the spare one");
     must(processes.every((process) => process.state.child !== child), "the spare process is also a tenant's");
     must(child.isLaunched, "a spare process is kept that was not started");
     must(child.session.state.runs.length === 0, "the spare process has a run");
     // The greeting may still wait for the pipe.
-    must(child.outbox.waiting.length <= 1, "the spare process is sent something");
+    // And one environment, the order to load it, and that it is released.
+    must(child.outbox.waiting.length <= 3, "the spare process is sent something");
+    must(has === undefined || has.state.isForNewTenants, "the spare process has an environment that is not for new tenants");
     must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepReady !== "nothing", "there is a spare process where there may be none");
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
   }
@@ -145,14 +147,19 @@ export function broken(pool: Pool): string[] {
   // States and shared bytes. One is kept for as long as it is not released or a run needs it, and then nowhere.
   const users = new Map<Held, number>();
   for (const run of state.runs) for (const held of neededBy(run)) users.set(held, (users.get(held) ?? 0) + 1);
-  for (const held of new Set([...users.keys(), ...processes.flatMap((process) => [...process.state.held.keys()])])) {
+  const ofSpare = spare?.state.has?.state;
+  const inProcesses = processes.flatMap((process) => [...process.state.held.keys()]);
+  for (const held of new Set([...users.keys(), ...inProcesses, ...(ofSpare === undefined ? [] : [ofSpare])])) {
     const own = users.get(held) ?? 0;
     must(held.state.users === own, `${own} runs use a state or shared bytes, and ${held.state.users} are counted`);
     must(held.state.isHeld, "a run or a process has a state or shared bytes that are let go");
     must(!isLeftOver(held), "a state or shared bytes are kept that are released and that no run needs");
+    must(held.holders.has(spare!) === (held === ofSpare), "a state is counted for the spare process that does not have it, or not counted");
     for (const holder of held.holders) {
-      must(state.processes.has(holder), "a state or shared bytes are counted for a process that is gone");
-      must(holder.state.held.has(held), "a state or shared bytes are counted for a process that does not have them");
+      if (holder === spare) continue;
+      const process = holder as WorkerProcess;
+      must(state.processes.has(process), "a state or shared bytes are counted for a process that is gone");
+      must(process.state.held.has(held), "a state or shared bytes are counted for a process that does not have them");
     }
   }
 

@@ -3,7 +3,7 @@ import * as crypto from "node:crypto";
 import type { BytesFile, Place as FilePlace } from "./bytes-file.ts";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import { IsotapeError } from "./errors.ts";
-import type { Held, HeldOwner } from "./held.ts";
+import type { Held, HeldOwner, Holder } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
 import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, ProtocolError, type Session } from "./protocol/index.ts";
@@ -151,7 +151,7 @@ export interface Owner extends HeldOwner {
 }
 
 /** One worker process: hands it runs, calls host functions for it, and ends it when it breaks a rule. */
-export class WorkerProcess implements ChildOwner, Place {
+export class WorkerProcess implements ChildOwner, Holder, Place {
   /** For its owner: whom it runs programs for. */
   readonly domain: string;
   /** Whether its owner ended it because nothing was in it. */
@@ -220,7 +220,9 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#owner = owner;
     this.isForOne = this.#isLeaving = isForOne;
     this.#wasSpare = spare !== undefined;
-    this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
+    const given = spare?.giveTo(this);
+    this.#child = given?.child ?? new Child(starter, shared ? "all" : "one", this);
+    if (given?.has !== undefined) this.#held.set(...given.has);
   }
 
   launch(): void {

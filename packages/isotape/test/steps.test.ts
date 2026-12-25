@@ -46,7 +46,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     maxRuns,
     maxRunsPerTenant: random.pick([1, 2, 8]),
     idleProcessMs: random.pick([0, 20, 10_000]),
-    keepReady: random.pick(["nothing", "auto", "auto"] as const),
+    keepReady: random.pick(["nothing", "auto", "everything"] as const),
   };
   const isotape = new Isotape(options);
   const most = mostWithSpare(readPoolOptions(options), Math.max(maxProcesses, maxRuns + 1));

@@ -5,7 +5,8 @@ mod common;
 mod vectors;
 
 use common::{
-    Model, ModelSource, cases, check_message, check_session, decode_value, opened, source, text,
+    Model, ModelSource, before, cases, check_message, check_session, decode_value, opened, source,
+    text,
 };
 use isotape_protocol::{
     Answer, Code, EncodeError, EncodedValue, Ended, ErrorText, Header, KeepReady, Kind, Limit,
@@ -93,6 +94,11 @@ fn describe(message: ToWorker<'_>) -> (Json, Option<Model>) {
         }),
         ToWorker::Text(source) => json!({"type": "text", "source": string(source)}),
         ToWorker::Release => json!({"type": "release"}),
+        ToWorker::LoadAhead(limits) => json!({
+            "type": "load-ahead",
+            "heapMiB": limits.heap_mib,
+            "buffersMiB": limits.buffers_mib,
+        }),
         ToWorker::Bytes | ToWorker::Environment => unreachable!("no vector has them"),
     };
     (json, None)
@@ -104,6 +110,7 @@ fn id(kind: u16) -> u32 {
         1 => 0,
         3 | 4 => 1,
         9 => 200,
+        10 => 9,
         _ => 100,
     }
 }
@@ -114,7 +121,7 @@ fn messages_of_the_service_are_read() {
         let name = &vector["name"];
         let kind = vector["kind"].as_u64().unwrap() as u16;
         let body = hex(vector["body"].as_str().unwrap());
-        let mut session = if kind == 1 { Session::new() } else { opened() };
+        let mut session = before(kind);
         let message = session
             .receive(&header(kind, id(kind)), &body)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -134,7 +141,7 @@ fn wrong_messages_of_the_service_have_the_same_error() {
     for vector in list(&vectors()["wrongToWorker"]) {
         let kind = vector["kind"].as_u64().unwrap() as u16;
         let body = hex(vector["body"].as_str().unwrap());
-        let mut session = if kind == 1 { Session::new() } else { opened() };
+        let mut session = before(kind);
         let error = session.receive(&header(kind, id(kind)), &body).unwrap_err();
         assert_eq!(error.name(), vector["error"], "{}", vector["name"]);
     }
@@ -339,7 +346,7 @@ fn nothing_comes_before_the_greeting_and_it_comes_once() {
     session.receive(&header(1, 0), &write_hello()).unwrap();
     assert_eq!(session.check(&header(1, 0)), Err(Violation::OutOfOrder));
     assert_eq!(session.check(&header(4, 1)), Ok(Kind::Cancel));
-    for kind in [0, 10, 16, 17, 18, 19, 20, u16::MAX] {
+    for kind in [0, 11, 16, 17, 18, 19, 20, u16::MAX] {
         assert_eq!(session.check(&header(kind, 1)), Err(Violation::UnknownKind));
     }
 }
@@ -434,6 +441,37 @@ fn a_run_names_objects_that_were_sent() {
         start(0, 0, 1),
     ] {
         assert_eq!(begin(wrong), Err(Violation::UnknownObject));
+    }
+}
+
+#[test]
+fn an_environment_is_loaded_ahead_once_and_before_any_run() {
+    let limits = [8, 0];
+    let new = || {
+        let mut session = before(10);
+        session.receive(&header(7, 6), b"shared").unwrap();
+        session
+    };
+    let start = start(9, 1, 1);
+    for wrong in [1, 6, 7] {
+        assert_eq!(
+            new().receive(&header(10, wrong), &limits).unwrap_err(),
+            Violation::UnknownObject
+        );
+    }
+    let mut session = new();
+    session.receive(&header(10, 9), &limits).unwrap();
+    let mut again = new();
+    again.receive(&header(10, 9), &limits).unwrap();
+    session.receive(&header(2, 100), &start).unwrap();
+    let mut after_a_run = new();
+    after_a_run.receive(&header(2, 100), &start).unwrap();
+    assert!(after_a_run.ended(100));
+    for mut session in [session, again, after_a_run] {
+        assert_eq!(
+            session.receive(&header(10, 9), &limits).unwrap_err(),
+            Violation::OutOfOrder
+        );
     }
 }
 

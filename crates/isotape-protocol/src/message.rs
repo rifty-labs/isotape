@@ -34,6 +34,7 @@ pub enum Kind {
     Bytes = 7,
     Environment = 8,
     Release = 9,
+    LoadAhead = 10,
     Unavailable = 17,
     Call = 18,
     Ended = 19,
@@ -56,6 +57,7 @@ impl Kind {
             7 => Self::Bytes,
             8 => Self::Environment,
             9 => Self::Release,
+            10 => Self::LoadAhead,
             _ => return Err(Violation::UnknownKind),
         })
     }
@@ -92,6 +94,16 @@ pub enum ToWorker<'a> {
     Environment,
     /// Forget the object. Runs that have it keep it.
     Release,
+    /// Load this environment now, for a first run with these limits. Once, and before any run.
+    LoadAhead(HeapLimits),
+}
+
+/// What the isolate of a run is made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs, reason = "docs/api.md has the table")]
+pub struct HeapLimits {
+    pub heap_mib: u32,
+    pub buffers_mib: u32,
 }
 
 /// Limits of any code that runs.
@@ -227,6 +239,10 @@ pub(crate) fn read<'a>(kind: Kind, body: &'a [u8]) -> Result<ToWorker<'a>, Viola
         Kind::Bytes => return Ok(ToWorker::Bytes),
         Kind::Environment => return Ok(ToWorker::Environment),
         Kind::Release => ToWorker::Release,
+        Kind::LoadAhead => ToWorker::LoadAhead(HeapLimits {
+            heap_mib: reader.varint()?,
+            buffers_mib: reader.varint()?,
+        }),
         Kind::Unavailable
         | Kind::Call
         | Kind::Ended

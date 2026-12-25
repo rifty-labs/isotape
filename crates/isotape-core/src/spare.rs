@@ -29,7 +29,7 @@ use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
 use crate::program::Program;
 use crate::run::{self, Running};
-use crate::{Lost, Snapshot, counts, json, kept_pages, wasm, watchdog};
+use crate::{Error, Limits, Lost, Snapshot, counts, json, kept_pages, wasm, watchdog};
 
 /// With [`KeepReady::Auto`] a state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
 /// V8 stores a row of the same value as one number, so 400 KB can be 400 MiB.
@@ -84,14 +84,21 @@ struct Fits {
 impl Fits {
     /// `None` if no isolate is made ahead for such a run.
     fn of(program: &Program) -> Option<Self> {
-        let limits = &program.limits;
-        let is_too_large = |state: &Snapshot| match program.keep_ready {
+        Self::with(
+            &program.limits,
+            program.snapshot.as_ref(),
+            program.keep_ready,
+        )
+    }
+
+    fn with(limits: &Limits, state: Option<&Snapshot>, keep_ready: KeepReady) -> Option<Self> {
+        let is_too_large = |state: &Snapshot| match keep_ready {
             KeepReady::Nothing => true,
             KeepReady::Auto => state.takes() > LARGEST_STATE || state.len() > MOST_STORED,
             KeepReady::Everything => !heap::can_be_ahead(state.held()),
         };
-        let state = match &program.snapshot {
-            None if program.keep_ready == KeepReady::Nothing => return None,
+        let state = match state {
+            None if keep_ready == KeepReady::Nothing => return None,
             None => None,
             // V8 ends the process if the limits leave no room for the state.
             Some(state) if is_too_large(state) || !state.least_limits().fit(limits) => return None,
@@ -101,7 +108,7 @@ impl Fits {
             heap_bytes: limits.heap_bytes,
             array_buffer_bytes: limits.array_buffer_bytes,
             state,
-            stays: program.keep_ready == KeepReady::Everything,
+            stays: keep_ready == KeepReady::Everything,
         })
     }
 
@@ -165,6 +172,10 @@ struct State {
     is_state_seen: bool,
     /// The isolate was ready then already.
     is_spare_seen: bool,
+    /// The isolate was made by [`load_ahead`], and no run was accepted since.
+    is_for_the_first: bool,
+    /// No run was ever accepted, nor anything loaded for the first.
+    is_new: bool,
     /// V8 lost its thread, so it never goes. The process is leaving.
     is_lost: bool,
 }
@@ -180,6 +191,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     job: None,
     is_state_seen: false,
     is_spare_seen: false,
+    is_for_the_first: false,
+    is_new: true,
     is_lost: false,
 });
 static CHANGED: Condvar = Condvar::new();
@@ -364,11 +377,17 @@ pub(crate) fn may_forget_a_state() -> bool {
 
 /// Hands the run to the spare isolate. Gives it back if there is none for it.
 pub(crate) fn give(job: Job) -> Option<Job> {
-    let Some(fits) = Fits::of(&job.program) else {
+    let fits = Fits::of(&job.program);
+    let mut state = lock();
+    state.is_new = false;
+    // It was a guess, and no other run of this process need be like it either.
+    if std::mem::take(&mut state.is_for_the_first) && state.fits != fits {
+        state.drop_spare();
+    }
+    let Some(fits) = fits else {
         return Some(job);
     };
     let is_from_a_state = fits.state.is_some();
-    let mut state = lock();
     if !state.is_wanted {
         return Some(job);
     }
@@ -405,6 +424,49 @@ pub(crate) fn give(job: Job) -> Option<Job> {
         kept_pages::look_from_now_on();
     }
     job
+}
+
+/// Loads this state now, in a process that has had no run yet, for a first run from it with these limits. That run then finds its
+/// isolate there, if it does not come before the state is loaded. A first run that differs in one of the two, or in its
+/// [`KeepReady`], which is [`Everything`](KeepReady::Everything) here, does not wait for the load: it makes its own isolate, and
+/// this one goes.
+///
+/// Returns at once. Does nothing without [`keep_a_spare`], after any run or a call of this, or if the state is too large for it or the limits are too
+/// small, see [`Program::keep_ready`].
+///
+/// ```
+/// use isotape_core::{Limits, Setup, Snapshot};
+///
+/// # fn first(snapshot: &Snapshot) -> Result<(), isotape_core::Error> {
+/// isotape_core::load_ahead(snapshot, &Limits::default())?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn load_ahead(snapshot: &Snapshot, limits: &Limits) -> Result<(), Error> {
+    limits.check()?;
+    run::start_engine()?;
+    let Some(fits) = Fits::with(limits, Some(snapshot), KeepReady::Everything) else {
+        return Ok(());
+    };
+    {
+        let mut state = lock();
+        if !state.is_wanted || !state.is_new {
+            return Ok(());
+        }
+        // As long as no run has come, nothing else makes one.
+        debug_assert!(state.place == Place::Empty);
+        state.is_new = false;
+        state.is_for_the_first = true;
+        state.place = Place::Making;
+        state.fits = Some(fits);
+        // Counts as one run from it, so the next one is loaded after the first run already.
+        state.last_from_a_state.note(fits);
+    }
+    let reserved = Reserved {
+        fits,
+        snapshot: Some(snapshot.for_a_spare()),
+    };
+    run::on_a_thread_ahead(reserved)
 }
 
 /// The place for a spare one, which this thread will make. It is free again when this goes.
@@ -589,7 +651,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::run::tests::is_alone;
-    use crate::{Limits, Lost, Outlet};
+    use crate::{Lost, Outlet};
 
     /// It goes with all that is left of its run.
     struct Silent(#[expect(dead_code, reason = "it only has to go")] mpsc::Sender<()>);
@@ -640,6 +702,29 @@ pub(crate) mod tests {
         gone();
         assert!(!has_spare());
         assert_eq!(counts::counts().spares_dropped, 1);
+    }
+
+    /// A state is loaded for a first run, and that takes for ever. A run of another kind comes and ends meanwhile, and another
+    /// after it.
+    #[test]
+    fn no_run_waits_for_a_state_that_is_loaded_for_another() {
+        if !is_alone("spare::tests::no_run_waits_for_a_state_that_is_loaded_for_another") {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        {
+            let mut state = lock();
+            state.is_new = false;
+            state.is_for_the_first = true;
+            state.place = Place::Making;
+        }
+        for _ in 0..2 {
+            let (alive, gone) = mpsc::channel();
+            drop(crate::start(Program::new("export default 1"), Silent(alive)).unwrap());
+            assert!(gone.recv().is_err());
+            // It goes as soon as it is there.
+            assert!(lock().place == Place::Unwanted);
+        }
     }
 
     #[test]

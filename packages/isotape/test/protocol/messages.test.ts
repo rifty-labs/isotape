@@ -13,6 +13,7 @@ import {
   readWornOut,
   writeAnswer,
   writeHello,
+  writeLoadAhead,
   writePrepare,
   writeStart,
 } from "../../src/protocol/messages.ts";
@@ -70,6 +71,8 @@ function write(message: (typeof vectors.toWorker)[number]["message"]): Buffer {
       return body((writer) => writePrepare(writer, message));
     case "text":
       return body((writer) => writer.string(message.source));
+    case "load-ahead":
+      return body((writer) => writeLoadAhead(writer, message));
     case "cancel":
     case "release":
       return Buffer.alloc(0);

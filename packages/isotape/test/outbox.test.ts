@@ -71,6 +71,19 @@ test("a small message overtakes large ones that wait for a full pipe, but not wh
   assert.equal(outbox.fullSince, undefined);
 });
 
+test("one that nobody waits for goes when nothing else does, until a message has to come after it", { timeout: 20_000 }, async (t) => {
+  for (const isWanted of [false, true]) {
+    const { outbox, read } = open(t);
+    const environment = outbox.send(message(8, 1, 100), [], undefined, true);
+    outbox.send(small(10, 1), [environment], undefined, true);
+    // The pipe has a part of it.
+    await until(() => outbox.fullSince !== undefined);
+    outbox.send(message(6, 2, 200), []);
+    outbox.send(small(2, 3), isWanted ? [environment] : []);
+    assert.deepEqual(await read(4), isWanted ? ["8:1", "2:3", "6:2", "10:1"] : ["2:3", "6:2", "8:1", "10:1"]);
+  }
+});
+
 test("a message counts as sent when the pipe has been given all of it, not before", { timeout: 20_000 }, async (t) => {
   const { outbox, read } = open(t);
   let sent = 0;

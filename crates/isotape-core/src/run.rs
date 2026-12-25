@@ -252,7 +252,7 @@ pub fn warm_up() -> Result<(), Error> {
 }
 
 /// V8 and the two threads that every run needs. Does nothing if they are there.
-fn start_engine() -> Result<(), Error> {
+pub(crate) fn start_engine() -> Result<(), Error> {
     engine::start(engine::abort);
     watchdog::start()
         .and_then(|()| kept_pages::start())
@@ -455,7 +455,18 @@ pub(crate) const SMALL: usize = 512;
 ///
 /// Not after each run, because a small one takes some 5% longer then.
 fn on_threads(job: Job) {
-    let mut next = Some((job, None));
+    one_after_another(Some((job, None)));
+}
+
+/// The same, but it begins with an isolate that no run was before: see [`spare::load_ahead`].
+pub(crate) fn on_a_thread_ahead(reserved: Reserved) -> Result<(), Error> {
+    threads::run(Box::new(move || {
+        one_after_another(reserved.make().map(|(job, spare)| (job, Some(spare))));
+    }))
+    .map_err(|error| Error::System("a thread", error))
+}
+
+fn one_after_another(mut next: Option<(Job, Option<Spare>)>) {
     while let Some((job, spare)) = next {
         let among_strangers = job.program.among_strangers;
         let reserved = on_thread(job, spare);
@@ -1831,6 +1842,48 @@ pub(crate) mod tests {
             assert_eq!(said, [Said::Ended("it", OK), Said::Back("it")]);
             assert_eq!(counts().forms_made, made + 1);
         }
+    }
+
+    /// While a thread makes one form after another, programs go on beside it and can take more.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn before_each_form_it_is_asked_whether_there_is_room() {
+        struct Ends(mpsc::Sender<()>);
+        impl Outlet for Ends {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {
+                panic!("a thread is lost");
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, body: Vec<u8>) {
+                assert_eq!(body[0], OK);
+                self.0.send(()).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::before_each_form_it_is_asked_whether_there_is_room") {
+            return;
+        }
+        const OTHERS: isize = 2040 << 20;
+        let module = KeptText::from("export default 1");
+        let code = KeptText::from("import one from 'one'; export default () => one");
+        let forms_made = || {
+            let (ends, ended) = mpsc::channel();
+            let program = Program::new(code.clone()).module("one", module.clone());
+            let before = counts().forms_made;
+            drop(start(program, Ends(ends)).unwrap());
+            // Until all of it is gone.
+            assert_eq!(ended.iter().count(), 1);
+            counts().forms_made - before
+        };
+        assert_eq!(forms_made(), 0);
+        *modules::AFTER_A_FORM.lock().unwrap() = Some(|| malloc::let_others_hold(OTHERS));
+        assert_eq!(forms_made(), 1);
+        malloc::let_others_hold(-OTHERS);
+        // The next run makes the other one.
+        assert_eq!(forms_made(), 1);
     }
 
     /// Whoever hears of the end of a run may start the next one at once, also in this process. That one
