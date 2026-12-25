@@ -177,7 +177,7 @@ tenants, the service gives each run of that one a process of its own until this 
 A worker may only name a tenant that it was sent, in any `start` since it began. Any other number is `unknown-tenant`.
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants of a
-process have different ones, also if one of them is no longer there. The worker adds up by it what a tenant's programs
+process have different ones, unless their names give the same number and one of them is no longer there. The worker adds up by it what a tenant's programs
 hold and what they have left. The service makes it from the tenant's name and a key that it chooses when it starts, 32 bits
 in all: so it needs no list of the names of all that ever came, and a name says nothing about the number. For each process
 it keeps the numbers of the tenants of which it has sent a run there, for as long as the process lives, to check `worn-out`.

@@ -1203,6 +1203,7 @@ next `input`.
 - **In `'shared-process'` a process gets no more runs once it has had runs of 50,000 tenants.** It goes on with those it has, like one
   that is worn out, but nobody is to blame, so nobody gets processes of its own for it. No run is lost. The next one gets a new
   process at once, and takes longer by its start. Whoever comes under many names can bring that about, once for every 50,000 of them.
+  A tenant whose run still goes on in the old process can have runs in the new one too, and wear out both.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there are several
   at that time, and one more for each other tenant that has left more there. A worn-out process says whose programs have left the most in it, whoever's was the
   last. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
@@ -1215,7 +1216,7 @@ next `input`.
 
   | | Worn-out processes | What they keep of programs that are gone | Beside them |
   |---|---|---|---|
-  | `'shared-process'`, all runs have room in one process | 1, until the runs in it have ended | about 2 GiB | a process for each of its runs, at most 8, with what that run may take and nothing of those before it |
+  | `'shared-process'`, all runs have room in one process | 1, until the runs in it have ended; one more for each that has had its 50,000 tenants and in which a run of this one still goes on | about 2 GiB | a process for each of its runs, at most 8, with what that run may take and nothing of those before it |
   | `'shared-process'`, they need several | those it had runs in, each until the runs in it have ended | about 600 MiB each, up to 2 GiB for one | the same |
   | `'process-per-tenant'` | at most 8, each with a run of its own that goes on | up to about 2 GiB each, together about 11 GiB, because it has only 8 runs for all of them | nothing more: its 8 runs are in them |
 
