@@ -411,18 +411,17 @@ const attacks: Record<string, () => void> = {
     });
   },
   /**
-   * Its first run ends at a limit, and only later it says that it leaves for that: when the third comes. By then the
-   * second has begun, and ends well.
+   * Its first run ends at a limit and its second one well, each when its call is answered. With the third it says that it
+   * leaves, and hands back that one and all that come after it.
    */
   "leaves after an end": () => {
     send(Kind.hello, 0, writeHello);
     onStart((run) => {
-      if (run === 1) ended(run, Uint8Array.of(2, 0));
-      if (run < 3) return;
+      if (run < 3) return call(run, 1);
       if (run === 3) send(Kind.leaving, 0);
       ended(run, Uint8Array.of(8));
-      if (run === 3) setTimeout(ended, 50, 2, ok);
     });
+    on(Kind.answer, (run) => ended(run, run === 1 ? Uint8Array.of(2, 0) : ok));
   },
   /** Says that its program has taken more than it was sent. */
   "takes too much": () => {

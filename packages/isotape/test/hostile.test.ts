@@ -354,14 +354,20 @@ test("a process may take runs after one that ended at a limit, and leave for tha
   const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRuns: 4, maxRunsPerTenant: 4 }), starterOf("leaves after an end"));
   t.after(() => pool.close(true));
   const seen = watchSteps(t);
-  const status = async () => (await pool.run(request())).status;
-  assert.equal(await status(), "limit");
+  // The first two of each process end there once they are answered, the others go to the next one.
+  const status = async (ask: () => unknown) => (await pool.run(request({ host: { ask } }))).status;
+  assert.equal(await status(() => {}), "limit");
   assert.ok([...pool.state.processes].every(({ isLeaving }) => !isLeaving));
-  // The first two of each process end there. The others go to the next one, before those that came after them. The fourth
-  // is handed back twice, and then it is the first and only one of its process.
   const starts = t.mock.method(WorkerProcess.prototype, "start");
-  const rest = Array.from({ length: 7 }, status);
+  // Nothing ends before the first four are where they stay. The fifth waits meanwhile, and those handed back go before
+  // it. The fourth is handed back twice, and then it is the first and only one of its process.
+  const { promise: allStay, resolve: staysToo } = Promise.withResolvers<void>();
+  let staying = 0;
+  const ask = () => (++staying === 4 && staysToo(), allStay);
+  const rest = Array.from({ length: 7 }, () => status(ask));
   const closed = pool.close(false);
+  await allStay;
+  assert.deepEqual(starts.mock.calls.map(({ arguments: [{ order }] }) => order), [1, 2, 3, 4, 2, 3, 4, 4]);
   assert.deepEqual(await Promise.all(rest), ["ok", "limit", "ok", "limit", "limit", "ok", "limit"]);
   await closed;
   const fourth = starts.mock.calls.filter(({ arguments: [{ order }] }) => order === 4);
