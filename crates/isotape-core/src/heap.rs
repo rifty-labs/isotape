@@ -93,7 +93,8 @@ const STEPS_TO_STOP: usize = 4;
 /// What has to stay free beside [`TO_STOP`]: those steps of all programs. Else they could come out of a neighbour's share.
 const LEFT_BY_THE_STOPPED: usize = SLOTS * STEPS_TO_STOP * PIECE;
 
-// With less the others count as short, and a program would be lost for what it got to stop in: see `takes_from_others`.
+// With less a grant alone would make the others short, and the program would be lost for it: see `takes_from_others`. The
+// steps of many programs together still can.
 const _: () = assert!(LEFT_BY_THE_STOPPED >= HEAP_CUSHION);
 
 // Nor has the isolate that no run waits for to go for that: see `is_tight`.
