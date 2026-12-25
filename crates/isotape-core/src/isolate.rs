@@ -101,8 +101,8 @@ pub(crate) struct Blank {
     array_buffers: Arc<Budget>,
     snapshot: Option<Snapshot>,
     pages: pages::Owner,
-    /// The buffers of its state, while it is no run's.
-    _known: Known,
+    /// See [`knows_its_buffers`](Self::knows_its_buffers).
+    known: Known,
 }
 
 impl Blank {
@@ -122,9 +122,13 @@ impl Blank {
             None => counts::isolate_ahead,
         };
         let array_buffers = Budget::new(limits.array_buffer_bytes);
-        let blank = Self::make(&limits, snapshot, array_buffers, make);
-        let _known = Known::new(blank.array_buffers.used());
-        Self { _known, ..blank }
+        Self::make(&limits, snapshot, array_buffers, make)
+    }
+
+    /// For the bound of the process: no program pays for the buffers of its state until it is a run's. V8 makes them
+    /// with the context, and not with the isolate.
+    pub(crate) fn knows_its_buffers(&mut self) {
+        self.known = Known::new(self.array_buffers.used());
     }
 
     fn make(
@@ -159,7 +163,7 @@ impl Blank {
             array_buffers,
             snapshot,
             pages,
-            _known: Known::default(),
+            known: Known::default(),
         }
     }
 }
@@ -240,7 +244,7 @@ impl RunIsolate {
             array_buffers,
             snapshot,
             pages,
-            _known,
+            known: _known,
         } = blank;
         let watched = Rc::new(Watched {
             running,

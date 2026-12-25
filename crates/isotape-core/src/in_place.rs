@@ -10,6 +10,7 @@ use isotape_protocol::{ALIGNED_FROM, ALIGNMENT};
 use crate::allocator::Held;
 use crate::codec::NoRoom;
 use crate::isolate;
+use crate::process::IsBuffer;
 
 /// A message whose bytes a program may have.
 #[derive(Clone)]
@@ -86,6 +87,7 @@ impl Place<'_> {
         // The room is still there: only this thread takes from the program's limit, and V8 is not called in between.
         let kept = Box::new(Kept {
             _held: watched.hold(len).ok_or(NoRoom::Buffers)?,
+            _is_buffer: IsBuffer::part_of(&message.bytes, len),
             _bytes: message.bytes.clone(),
         });
         // SAFETY: the `len` bytes at `data` stay until `let_go` is called, which V8 does once, when nothing of
@@ -107,6 +109,7 @@ impl Place<'_> {
 
 /// What goes when the array has gone, in this order: the limit has room again only when the memory is free.
 struct Kept {
+    _is_buffer: IsBuffer,
     _bytes: Arc<Vec<u8>>,
     _held: Held,
 }

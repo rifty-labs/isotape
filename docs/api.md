@@ -788,6 +788,9 @@ Whole numbers:
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. Only the system knows of
   that memory, so isotape asks it how much the whole process has, a few times a second while programs run.
+- **A buffer of exactly 4096 or 8192 bytes takes a third more than that in memory.** Some bytes come on top of each, so only
+  three fit where four would. `buffersMiB` does not count that, but [the whole process](#limits) does: its 512 MiB last for 1.5 GiB of such buffers. If a program keeps that many,
+  take one large buffer and cut it into parts.
 - **A whole process has a bound.** Buffers in use and the gaps that freed ones leave share one allowance: the `buffersMiB` of all
   runs in the process, and 512 MiB more, which are also for stacks, V8's own tables and all else that nobody counts. So a program
   may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more, for two looks in a row,
@@ -800,7 +803,7 @@ Whole numbers:
     limits, and the next run gets a new process.
   - **So a hostile tenant can end the runs of all others in its process once,** and under new names again and again. A run that has its process to
     itself, like all runs of a tenant in the default placement, never ends for what another tenant does. Use the default placement where that matters.
-  - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others, but not if the process
+  - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others, but no longer than 12 seconds, and not if the process
     gets 256 MiB more meanwhile. If it does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement).
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
@@ -1332,8 +1335,8 @@ next `input`.
   or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, takes no more runs either, but names nobody.
 - **A tenant can keep a process above [its bound](#limits) for some seconds, by 256 MiB and what its programs take in less than half a second.** The bound falls when a run ends, by its
   `buffersMiB`. More than the sum under [Memory to plan for](#isotape) and this it is never. While one of its programs is on its way out, isotape
-  waits before it ends others for the memory of the process, and if that one does not hear that it has to stop, it lasts until the process ends, about 10
-  seconds. In the default placement it can do so again with new programs, in its own process.
+  waits before it ends others for the memory of the process. If that one does not hear that it has to stop, it lasts until the process ends, about 10
+  seconds, and with programs that end one after the other 12 seconds. Then others go too. In the default placement it can do so again with new programs, in its own process.
 - **In `'shared-process'` one tenant can have the process of all replaced.** For that it has to fill it to [near its bound](#limits): 256 MiB and the
   `buffersMiB` of all runs in it, with buffers and the gaps between them. What it costs the others is the start of a process, for one of them, and that
   each compiles its program anew there. It can do that again for each time it fills so much. Those inside go on.

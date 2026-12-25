@@ -119,6 +119,19 @@ test("who passes the bound with a process to itself is known, and its result say
   assert.ok(separated.has("a", later + 1000), "it runs alone for the full time");
 });
 
+test("who only comes near the bound with a process to itself is known too", time, async (t) => {
+  const { all, pool, run } = shared(t, "nearly too full for one");
+  const { separated } = pool.state.turns;
+  // In a process of all that says nothing about anybody.
+  assert.equal((await run("a").result).status, "ok");
+  assert.equal(separated.size, 0);
+  await until(() => all().length === 0);
+  separated.add("a");
+  assert.equal((await run("a").result).status, "ok");
+  separated.ranAlone("a", true);
+  assert.ok(separated.has("a", performance.now() + SOONEST_MS + 1000), "it is free after a minute");
+});
+
 test("a process of one tenant that says all had to go separates nobody", time, async (t) => {
   const pool = new Pool(readPoolOptions({}), starterOf("too full for one"));
   t.after(() => pool.close(true));

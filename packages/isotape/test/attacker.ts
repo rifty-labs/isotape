@@ -328,6 +328,14 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(2, 5));
     });
   },
+  /** Is near its bound with any run, and that run ends well. */
+  "nearly too full for one": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      wearOut(0);
+      ended(run, ok);
+    });
+  },
   /** Its second run ends. With the third it is worn out by the tenant of the second, as an honest worker may be. */
   "worn out by one that is gone": () => {
     send(Kind.hello, 0, writeHello);

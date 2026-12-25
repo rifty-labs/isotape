@@ -508,6 +508,7 @@ impl Spare {
         // 0: the limit stays as it is.
         (blank.isolate).remove_near_heap_limit_callback(is_near, 0);
         drop(room);
+        blank.knows_its_buffers();
         let spare = Self {
             context,
             blank,
@@ -560,6 +561,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::run::tests::is_alone;
+    use crate::snapshot::tests::left_by;
     use crate::{Input, Limits, Lost, Outlet, Run, process};
 
     /// It goes with all that is left of its run.
@@ -974,6 +976,26 @@ pub(crate) mod tests {
         assert!(is_nobody_here());
         assert!(!has_spare());
         assert_eq!(made(), before);
+    }
+
+    /// Nobody pays for them until a run comes for the isolate, so the bound of the process has to know of them.
+    #[test]
+    fn the_buffers_of_its_state_are_known_as_long_as_it_is_no_runs() {
+        if !is_alone("spare::tests::the_buffers_of_its_state_are_known_as_long_as_it_is_no_runs") {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        let state = left_by("globalThis.kept = new ArrayBuffer(3 << 20)");
+        while !has_spare() {
+            let (alive, gone) = mpsc::channel();
+            let program = Program::new("export default 1").snapshot(&state);
+            drop(crate::start(program, Silent(alive)).unwrap());
+            assert!(gone.recv().is_err());
+        }
+        let with_it = process::all_known();
+        lock().drop_spare();
+        assert!(!has_spare());
+        assert_eq!(with_it - process::all_known(), 3 << 20);
     }
 
     /// Lost while it holds the lock, a program would keep it. This can fail on macOS only.

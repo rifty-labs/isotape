@@ -470,7 +470,6 @@ fn on_threads(job: Job) {
 ///
 /// If a spare isolate is to be made here next, its place is reserved before the outlet goes.
 fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
-    malloc::may_fill_its_cache();
     let Job {
         running,
         mut program,
@@ -503,6 +502,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         }
         return None;
     };
+    // Not for one that still waits: there can be many of them, and none has done anything.
+    malloc::may_fill_its_cache();
     isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
             Some(spare) => {

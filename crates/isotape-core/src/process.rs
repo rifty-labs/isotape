@@ -19,7 +19,8 @@
 //! [`STEPS`] of them, or if there is only one, all go, and the process takes no more runs.
 //!
 //! **Whoever is on its way out** gives back what it has. Until then nobody else has to go: if it does not hear that it has to
-//! stop, the process ends a little later. Only if [much](MEANWHILE) comes on top meanwhile, it goes on.
+//! stop, the process ends a little later. It goes on only if [much](MEANWHILE) comes on top meanwhile, or if that [takes too
+//! long](PATIENCE): there can always be somebody on its way out.
 //!
 //! The watchdog looks, so the process can pass the bound by what programs take between two looks and until they have
 //! stopped.
@@ -56,6 +57,11 @@ const STEPS: usize = 8;
 /// What may come on top while a program is on its way out, before others go for it.
 const MEANWHILE: isize = NOT_FAR;
 
+/// How long others wait for programs on their way out while the process is past its bound. After that they go too, whoever
+/// leaves: programs that end one after the other could keep it there else. A program that does not hear that it has to stop takes
+/// the process with it before that.
+const PATIENCE: Duration = Duration::from_secs(12);
+
 type Ask = Box<dyn FnMut() -> io::Result<u64> + Send>;
 
 struct Bound {
@@ -69,6 +75,8 @@ struct Bound {
     steps: usize,
     /// The least that was found since then.
     least: Option<Found>,
+    /// When that was.
+    since: Option<Instant>,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
 }
@@ -206,6 +214,11 @@ pub(crate) fn who_is_here() -> (usize, Vec<Arc<Account>>) {
     (ALLOWED.load(Ordering::Relaxed), accounts.collect())
 }
 
+#[cfg(test)]
+pub(crate) fn all_known() -> isize {
+    OURS.load(Ordering::Relaxed)
+}
+
 /// Large blocks of the process that are on no program's account, and what is mapped of shared bytes.
 static OURS: AtomicIsize = AtomicIsize::new(0);
 
@@ -228,6 +241,26 @@ impl Known {
     pub(crate) fn new(bytes: usize) -> Self {
         OURS.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
         Self(bytes)
+    }
+}
+
+/// Part of a message in which a program has a buffer: buffers have their own part in the bound, so for as long as this lives
+/// it does not count as [known](OURS).
+pub(crate) struct IsBuffer(usize);
+
+impl IsBuffer {
+    /// `bytes` of `message`.
+    pub(crate) fn part_of(message: &Vec<u8>, bytes: usize) -> Self {
+        let is_known = ours(message.as_ptr().cast_mut(), message.capacity()) != 0;
+        let bytes = if is_known { bytes } else { 0 };
+        count(-bytes.cast_signed());
+        Self(bytes)
+    }
+}
+
+impl Drop for IsBuffer {
+    fn drop(&mut self) {
+        count(self.0.cast_signed());
     }
 }
 
@@ -335,6 +368,7 @@ impl Bound {
             was: Where::Far,
             steps: 0,
             least: None,
+            since: None,
             is_worn_out: false,
         }
     }
@@ -367,6 +401,7 @@ impl Bound {
         // put the second look off.
         if self.next.is_none_or(|next| now >= next + EVERY) {
             self.was = Where::Far;
+            self.since = None;
         }
         let is = match found.excess {
             1.. => Where::Past,
@@ -377,8 +412,9 @@ impl Bound {
         if is != Where::Past {
             self.steps = 0;
             self.least = None;
+            self.since = None;
         }
-        let step = if is == Where::Past && self.has_to_act(found, was, is_leaving) {
+        let step = if is == Where::Past && self.has_to_act(found, was, is_leaving, now) {
             if are_strangers || self.steps == STEPS {
                 Step::All
             } else {
@@ -401,10 +437,11 @@ impl Bound {
     }
 
     /// The process is past its bound: whether that has been so for two looks, and nobody is about to give back memory.
-    fn has_to_act(&mut self, found: Found, was: Where, is_leaving: bool) -> bool {
+    fn has_to_act(&mut self, found: Found, was: Where, is_leaving: bool, now: Instant) -> bool {
         let least = self.least.map_or(found, |least| least.least(found));
         self.least = Some(least);
-        if is_leaving && found.on_top_of(least) <= MEANWHILE {
+        let is_patient = now < *self.since.get_or_insert(now) + PATIENCE;
+        if is_leaving && is_patient && found.on_top_of(least) <= MEANWHILE {
             // What it gives back shows at the next look, and then there are two again.
             self.was = Where::Near;
             return false;
@@ -584,6 +621,28 @@ mod tests {
         assert_eq!(step(0, false), Step::Nothing);
         assert_eq!(step(1, false), Step::Nothing);
         assert_eq!(step(1, false), Step::One);
+    }
+
+    /// Programs that end one after the other, others before them and others behind: somebody is always on its way out.
+    #[test]
+    fn nobody_holds_the_process_past_the_bound_by_leaving_again_and_again() {
+        for (are_strangers, goes) in [(false, Step::One), (true, Step::All)] {
+            let (mut bound, start) = (bound(), Instant::now());
+            bound.is_worn_out = true;
+            let mut now = start;
+            let mut looks = 0;
+            loop {
+                let (step, next) = bound.step(at(1), true, are_strangers, now);
+                if step != Step::Nothing {
+                    assert_eq!(step, goes);
+                    break;
+                }
+                looks += 1;
+                assert!(looks < 1000, "it stays there");
+                now = next;
+            }
+            assert!(now - start >= PATIENCE);
+        }
     }
 
     #[test]

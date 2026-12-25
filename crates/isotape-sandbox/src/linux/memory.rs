@@ -21,7 +21,7 @@ impl OwnMemory {
             text: vec![0; 4096],
         };
         // The groups of the user stand before the memory, and there may be thousands.
-        while memory.status.read_at(&mut memory.text, 0)? > memory.text.len() / 2 {
+        while memory.read()? > memory.text.len() / 2 {
             memory.text.resize(memory.text.len() * 2, 0);
         }
         memory.held()?;
@@ -35,8 +35,18 @@ impl OwnMemory {
 
     /// See [`crate::OwnMemory::held`].
     pub(crate) fn held(&mut self) -> io::Result<u64> {
-        let len = self.status.read_at(&mut self.text, 0)?;
+        let len = self.read()?;
         held(&self.text[..len])
+    }
+
+    /// Whoever asks ends the process if that fails, so a signal in between must not make it.
+    fn read(&mut self) -> io::Result<usize> {
+        loop {
+            match self.status.read_at(&mut self.text, 0) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => return read,
+            }
+        }
     }
 }
 

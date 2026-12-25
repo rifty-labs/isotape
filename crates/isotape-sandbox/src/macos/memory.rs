@@ -1,4 +1,5 @@
 use std::io;
+use std::mem::offset_of;
 
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::message::mach_msg_type_number_t;
@@ -35,6 +36,13 @@ impl OwnMemory {
         };
         if result != KERN_SUCCESS {
             return Err(io::Error::other(format!("task_info failed with {result}")));
+        }
+        // An older system fills less of it. A 0 that nobody has written would be no bound at all.
+        let end = offset_of!(task_vm_info, phys_footprint) + size_of::<u64>();
+        if (words as usize) * size_of::<u32>() < end {
+            return Err(io::Error::other(format!(
+                "task_info gave only {words} words"
+            )));
         }
         Ok(about.phys_footprint)
     }
