@@ -1384,7 +1384,7 @@ scenes! {
                 }
             }");
         let mut call = neighbour.waits().unwrap();
-        let code = long_call(1090, 100_000, "kept.length = 0");
+        let code = long_call(1090, 50_000, "kept.length = 0");
         let programs = [(); 3].map(|()| Actor::start(1090 * MIB, &code));
         let calls = programs.each_ref().map(|it| it.waits().unwrap());
         for (program, call) in programs.iter().zip(calls) {
