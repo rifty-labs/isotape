@@ -144,10 +144,27 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
 /// nowhere. Rust's `eprintln` is not affected. Other threads must not print through C during this
 /// call: C has no safe way to give a process another `stderr` meanwhile.
+///
+/// If the V8 that is linked has another version than the bindings of the crate `v8`, the process ends here.
 pub fn start(die: fn(&str) -> !) {
+    start_linked_with(v8_version, die);
+}
+
+fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
+        // Before anything of V8 is used. The build compares the bindings with the V8 whose memory we know, see `is_v8`,
+        // but the archive with V8 itself comes as a file of its own.
+        let linked = linked();
+        if linked != v8::VERSION_STRING {
+            die(&format!(
+                "isotape is linked with V8 {linked}, but was built for V8 {}, and would look in the wrong places of its \
+                 memory; build isotape with the version of the crate `v8` that it asks for, and if `RUSTY_V8_ARCHIVE` or \
+                 `RUSTY_V8_SRC_BINDING_PATH` is set, let both name files of one build of V8",
+                v8::VERSION_STRING
+            ));
+        }
         // Before V8 allocates anything.
         if !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
             die(
@@ -376,6 +393,36 @@ mod tests {
         });
         assert!(baseline > 0);
         assert_eq!(baseline, isotape);
+    }
+
+    #[test]
+    fn a_v8_of_another_version_is_not_started() {
+        const CHILD: &str = "ISOTAPE_TEST_LINKED";
+        const HEARD: i32 = 7;
+        if std::env::var_os(CHILD).is_some() {
+            // No V8 is called that.
+            start_linked_with(
+                || "15.8.62.1-other",
+                |why| {
+                    eprintln!("heard: {why}");
+                    std::process::exit(HEARD)
+                },
+            );
+            return;
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("engine::tests::a_v8_of_another_version_is_not_started")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        let begin = format!(
+            "heard: isotape is linked with V8 15.8.62.1-other, but was built for V8 {}, ",
+            v8_version()
+        );
+        assert!(said.starts_with(&begin), "{said}");
     }
 
     /// V8 says it in two ways: it calls a handler when one of its checks fails, and only prints when it is out of memory.

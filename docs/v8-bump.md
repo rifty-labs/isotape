@@ -123,6 +123,7 @@ Nothing to do if they are green. If one is red, begin here.
 | The words V8 prints before it gives up on an array that is too long | `HEADER`, `TOO_LONG` in `engine.rs` | `isotape-worker/tests/hostile.rs` |
 | How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `objects_that_v8_would_store_empty_are_refused` in `isotape-worker/tests/setups.rs` |
 | The names V8 adds only when a program starts | `WATCHER` in `late_names.rs` | `isotape-core/tests/snapshots.rs` |
+| The V8 that is linked has the version of the bindings. If not, the process ends at its start and names both | `start` in `engine.rs` | `a_v8_of_another_version_is_not_started` in `engine.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
 | For a buffer it is asked for, V8 collects young ones at 64 MiB, and all garbage before it refuses (`Heap::AllocateExternalBackingStore`) | `Place::array` in `in_place.rs` | `isotape-core/tests/counts.rs`, `isotape-core/tests/in_place.rs` |
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
@@ -142,9 +143,10 @@ Nothing to do if they are green. If one is red, begin here.
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
 - [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
       version of V8, also if only the last of its four numbers is another. At a V8 we have built ourselves it stops only if that
-      has other numbers and comes with its `src_binding_….rs`: with one commit put onto the same V8, compare by hand. The next
-      three points say what to compare. Each file has the numbers itself: change them there when you have looked. `views.rs` and
-      `snapshot.rs` stop the build in the same way, see below.
+      has other numbers and comes with its `src_binding_….rs`: with one commit put onto the same V8, compare by hand. If only
+      the archive has other numbers, the build goes through and each process ends at its start, with both versions in the
+      message (`start` in `engine.rs`). The next three points say what to compare. Each file has the numbers itself: change
+      them there when you have looked. `views.rs` and `snapshot.rs` stop the build in the same way, see below.
 - [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
       the new V8:
 
