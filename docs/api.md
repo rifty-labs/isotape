@@ -829,7 +829,7 @@ Whole numbers:
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
   Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need. When it is stopped, V8 often needs
-  a few pieces more until the program sees that. For these it gets a tenth of that on top, once and at most 16 MiB, **but
+  a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
   only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. If it is not free, or the program needs
   more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.
   That can also happen when many programs of a process are stopped at once, even if each got its tenth.

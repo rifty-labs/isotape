@@ -1021,9 +1021,12 @@ impl Share {
     /// tenth of its share on top, [`TO_STOP`] at most, for once and in pieces of any size, as long as that is free beside all
     /// shares, also those that nobody has yet, and [`LEFT_BY_THE_STOPPED`] too. Whether it gets `len`; then that is open.
     ///
+    /// Only for the last try of a request: V8 has collected all garbage then, and cannot go on without. Sooner it would be
+    /// room for garbage, and that counts against the program and against runs that begin.
+    ///
     /// Nothing is kept for it. If others have the room, it has [a few steps](Self::may_go_on_to_stop).
     fn takes_what_is_free(&self, len: usize) -> bool {
-        if !self.account.is_over() {
+        if !self.account.is_over() || !self.refusal.is_last() {
             return false;
         }
         let has = self.known_addresses.get() + self.since.get();
@@ -3872,7 +3875,31 @@ pub(crate) mod tests {
 
     /// The few steps that it gets whoever has the room.
     fn takes_its_few_steps(program: &Share) -> bool {
-        (0..4).all(|_| program.may_open(PIECE)) && !program.may_open(PIECE)
+        (0..4).all(|_| program.may_open(PIECE)) && !asks(program, PIECE)
+    }
+
+    /// As V8 does: if it is refused it collects all garbage and asks a last time.
+    fn asks(program: &Share, len: usize) -> bool {
+        program.may_open(len) || {
+            program.refusal.last_try();
+            program.may_open(len)
+        }
+    }
+
+    /// What it needs may be there once V8 has collected all garbage. Nobody else has to do with less for it then.
+    #[test]
+    fn room_to_stop_is_only_for_the_last_try() {
+        if !is_alone("heap::tests::room_to_stop_is_only_for_the_last_try") {
+            return;
+        }
+        let (both, _rest) = two_that_stop();
+        let program = &both[0];
+        for _ in 0..2 {
+            for _ in 0..3 {
+                assert!(!program.may_open(2 * PIECE));
+            }
+            assert!(asks(program, 2 * PIECE));
+        }
     }
 
     /// What it has freed it does not get again: its thread may go on for long inside of one call.
@@ -3886,16 +3913,16 @@ pub(crate) mod tests {
         let has = program.addresses;
         // With a megabyte left of its share, which does not count.
         finds(program, has - MIB);
-        assert!(!program.may_open(TO_STOP + MIB + PIECE), "too much");
-        assert!(program.may_open(MIB + 5 * MIB));
-        assert!(!program.may_open(12 * MIB));
-        assert!(program.may_open(11 * MIB));
-        assert!(!program.may_open(2 * PIECE), "that was all");
+        assert!(!asks(program, TO_STOP + MIB + PIECE), "too much");
+        assert!(asks(program, MIB + 5 * MIB));
+        assert!(!asks(program, 12 * MIB));
+        assert!(asks(program, 11 * MIB));
+        assert!(!asks(program, 2 * PIECE), "that was all");
         assert!(takes_its_few_steps(program));
         for _ in 0..3 {
             finds(program, 0);
             assert!(program.may_open(has));
-            assert!(!program.may_open(PIECE));
+            assert!(!asks(program, PIECE));
         }
     }
 
@@ -3913,10 +3940,10 @@ pub(crate) mod tests {
         // It has garbage enough to be far from its limit.
         program.known_bytes.set(0);
         let tenth = program.addresses / 10 / PIECE * PIECE;
-        assert!(!program.may_open(PIECE));
+        assert!(!asks(&program, PIECE));
         program.account.stop();
-        assert!(!program.may_open(tenth + PIECE), "its share is small");
-        assert!(program.may_open(tenth));
+        assert!(!asks(&program, tenth + PIECE), "its share is small");
+        assert!(asks(&program, tenth));
     }
 
     #[test]
@@ -3928,9 +3955,9 @@ pub(crate) mod tests {
         // It has a megabyte left of its share, and that does not count.
         finds(&both[0], both[0].addresses - MIB);
         leave_free(LEFT_BY_THE_STOPPED + TO_STOP - PIECE);
-        assert!(!both[0].may_open(MIB + TO_STOP));
-        assert!(both[0].may_open(MIB + TO_STOP - PIECE));
-        assert!(!both[1].may_open(2 * PIECE), "that was all");
+        assert!(!asks(&both[0], MIB + TO_STOP));
+        assert!(asks(&both[0], MIB + TO_STOP - PIECE));
+        assert!(!asks(&both[1], 2 * PIECE), "that was all");
         assert!(takes_its_few_steps(&both[1]));
     }
 
@@ -3951,7 +3978,7 @@ pub(crate) mod tests {
         }
         let open = CHARGED.load(Ordering::Relaxed) + BEYOND.load(Ordering::Relaxed);
         STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
-        let got = near.iter().filter(|it| it.may_open(TO_STOP)).count();
+        let got = near.iter().filter(|it| asks(it, TO_STOP)).count();
         assert_eq!(
             got,
             (ROOM - lock().taken - 200 * MIB - LEFT_BY_THE_STOPPED) / TO_STOP
@@ -3960,7 +3987,7 @@ pub(crate) mod tests {
         assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
     }
 
-    /// They take all they can get, one step each in turn. So the few that nobody is refused come last.
+    /// They take all they can get, one step each in turn, and the few that nobody is refused first.
     #[test]
     fn as_many_as_there_can_be_stop_and_leave_a_neighbour_its_share() {
         if !is_alone("heap::tests::as_many_as_there_can_be_stop_and_leave_a_neighbour_its_share") {
@@ -3977,7 +4004,7 @@ pub(crate) mod tests {
             (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
             Ordering::Relaxed,
         );
-        while near.iter().filter(|it| it.may_open(PIECE)).count() > 0 {}
+        while near.iter().filter(|it| asks(it, PIECE)).count() > 0 {}
         assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
     }
 
@@ -4005,13 +4032,13 @@ pub(crate) mod tests {
             Ordering::Relaxed,
         );
         for program in &near {
-            program.may_open(FREE + 2 * PIECE);
+            asks(program, FREE + 2 * PIECE);
         }
         // Beside all shares, and not only beside those taken yet.
         assert!(nobodys() <= ROOM - SHARED_HEAP_BYTES - LEFT_BY_THE_STOPPED);
         while grows.may_open(PIECE) {}
         assert_eq!(grows.more.get(), FREE);
-        while near.iter().filter(|it| it.may_open(PIECE)).count() > 0 {}
+        while near.iter().filter(|it| asks(it, PIECE)).count() > 0 {}
         assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
     }
 
@@ -4037,9 +4064,9 @@ pub(crate) mod tests {
             Ordering::Relaxed,
         );
         for program in &near {
-            program.may_open(TO_STOP);
+            asks(program, TO_STOP);
         }
-        while near.iter().filter(|it| it.may_open(PIECE)).count() > 0 {}
+        while near.iter().filter(|it| asks(it, PIECE)).count() > 0 {}
         assert!(last.may_open(PIECE));
         for program in all() {
             finds(program, program.known_addresses.get() + program.since.get());
@@ -4069,7 +4096,7 @@ pub(crate) mod tests {
                 drop(rest);
                 loads(MOST_AHEAD).unwrap()
             } else {
-                assert!(both[0].may_open(TO_STOP));
+                assert!(asks(&both[0], TO_STOP));
                 drop(rest);
                 assert!(loads(MOST_AHEAD).is_none());
                 loads(MOST_AHEAD - TO_STOP).unwrap()
@@ -4077,7 +4104,7 @@ pub(crate) mod tests {
             // Another run begins, and all shares are taken again.
             let run = share(bytes, Held::default());
             assert_eq!(lock().taken, SHARED_HEAP_BYTES);
-            assert!(!both[1].may_open(TO_STOP));
+            assert!(!asks(&both[1], TO_STOP));
             assert!((0..run.addresses / PIECE).all(|_| run.may_open(PIECE)));
             STEPS.fetch_sub(
                 STEPS.load(Ordering::Relaxed) & 0xffff_ffff,
@@ -4098,7 +4125,7 @@ pub(crate) mod tests {
             let program = &both[0];
             assert!(!program.goes_on_taking());
             leave_free(left);
-            if program.may_open(TO_STOP) {
+            if asks(program, TO_STOP) {
                 got += 1;
                 finds(program, program.addresses + TO_STOP);
                 assert!(!program.goes_on_taking(), "{} KiB were free", left / 1024);
@@ -4118,8 +4145,8 @@ pub(crate) mod tests {
         let (both, rest) = two_that_stop();
         rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP - LEFT_BY_THE_STOPPED);
         STEPS.store(0, Ordering::Relaxed);
-        assert!(both[0].may_open(TO_STOP));
-        assert!(!both[1].may_open(2 * PIECE));
+        assert!(asks(&both[0], TO_STOP));
+        assert!(!asks(&both[1], 2 * PIECE));
     }
 
     /// Each time there is room for one.
@@ -4149,6 +4176,7 @@ pub(crate) mod tests {
                 finds(&program, program.addresses);
                 program.left_to_stop.set(TO_STOP);
                 STEPS.store(0, Ordering::Relaxed);
+                program.refusal.last_try();
                 meet(3 * round + 1);
                 got.fetch_add(program.may_open(TO_STOP).into(), Ordering::Relaxed);
                 meet(3 * round + 2);

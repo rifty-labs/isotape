@@ -52,7 +52,7 @@ pub struct Limits {
     /// that it makes shorter: the last step of each stays. It is stopped for that if
     /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
     /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
-    /// and 16 MiB at most, but only if that is free with 128 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
+    /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
     /// others need the rest: see [`Outlet::leaving`](crate::Outlet::leaving). An array or a `Map` that grows can be such a one.
     /// Many that are stopped at once can be lost too, even if each got its tenth.
     ///
