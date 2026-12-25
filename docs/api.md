@@ -803,9 +803,11 @@ Whole numbers:
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter counts with all the steps it had, until it is
-  gone: what is free behind it is of little use to others. So 400 arrays of one number each take 3.1 GiB if they had
-  8 MiB before. A program ends with `'memory'` below its `heapMiB` if that is more than the other programs in the process leave,
-  or than 3.5 GiB. `slice` makes an array that takes only what it needs. V8 does not tell isotape
+  gone: what is free behind it is of little use to others. So 400 arrays of one number each take 3.2 GiB if they had
+  8 MiB before. V8 also does that itself: `Object.keys` of a long array with few elements begins with room for all of them. A
+  program ends with `'memory'` below its `heapMiB` if that is more than the other programs in the process leave,
+  or than 3.5 GiB. An example with a `heapMiB` of 128 in a full process: 150 arrays of 1 MiB, each made shorter
+  to the 40% that were used. Mostly the process goes on, but it can end as above. `slice` makes an array that takes only what it needs. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,

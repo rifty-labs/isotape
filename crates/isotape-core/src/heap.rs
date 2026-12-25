@@ -558,7 +558,8 @@ impl Claim {
                     heap = lock();
                     continue;
                 }
-                // In this order: if only the piece is missing, whatever is closed from here on wakes the run.
+                // In this order: if only the piece is missing, whatever is closed from here on wakes the run. For the end of a large
+                // object that is the count after the collection that closed it, see `LENGTHS`.
                 if !heap.is_short_until_closed(addresses) && self.has_a_piece(&heap) {
                     continue;
                 }
@@ -601,6 +602,7 @@ impl Claim {
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
             since: Cell::new(0),
             ends: Cell::new(0),
+            has_paid: Cell::new(false),
             marked: Cell::default(),
             charged: Cell::new(0),
             beyond: Cell::new(0),
@@ -686,6 +688,8 @@ pub(crate) struct Share {
     since: Cell<usize>,
     /// Steps of its large objects that V8 has closed and that still count for it: see [`LENGTHS`].
     ends: Cell<usize>,
+    /// See [`pays_with_ends`](Self::pays_with_ends).
+    has_paid: Cell<bool>,
     /// All its marks in [`OWNERS`] are within these steps.
     marked: Cell<Range<usize>>,
     /// Its part of [`CHARGED`]. Never more than `addresses` and `more` together.
@@ -762,12 +766,11 @@ impl Share {
         ENDS.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// So many of these steps no longer count.
+    /// So many of these steps no longer count for it. They still have to come off [`STEPS`].
     fn forget_ends(&self, count: usize) {
         if count > 0 {
             self.ends.set(self.ends.get() - count);
             ENDS.fetch_sub(count, Ordering::Relaxed);
-            less_is_open(count as u64);
         }
     }
 
@@ -1003,7 +1006,31 @@ impl Share {
             }
         }
         // Here it is the addresses that run out, and not the heap.
-        self.hold(len) || (len <= PIECE && self.may_go_on_to_stop())
+        self.hold(len)
+            || (len <= PIECE && self.may_go_on_to_stop())
+            || ((self.refusal.is_last() || self.account.is_over()) && self.pays_with_ends(len))
+    }
+
+    /// V8 gives up if it does not get this, and then the process has to end. But a program that counts for what it no longer has,
+    /// see [`LENGTHS`], can pay with that: once, for the one object it is stopped at.
+    ///
+    /// These steps are closed. Whoever has opened one of them since, this program or another, is charged for that beside them. So
+    /// without them the count is still no less than what is open. The object is counted before V8 gets it, with as many steps
+    /// as go here. So the sum is what it was, and no neighbour has less than before.
+    fn pays_with_ends(&self, len: usize) -> bool {
+        let count = len / PIECE;
+        if count > self.ends.get() || self.has_paid.replace(true) {
+            return false;
+        }
+        self.account.stop();
+        self.forget_ends(count);
+        // V8 has collected garbage since it closed them, so they are in here.
+        let known = self.known_addresses.get();
+        self.known_addresses.set(known.saturating_sub(len));
+        // First, or it would look for a moment as if less were nobody's.
+        self.charge(self.known_addresses.get() + self.since.get());
+        less_is_open(count as u64);
+        self.hold(len)
     }
 
     /// A program that is stopped soon sees that, but it may need a few small objects until then. Without them its
@@ -1228,7 +1255,11 @@ impl Drop for Share {
             }
         }
         self.charge(0);
-        self.forget_ends(self.ends.get());
+        let ends = self.ends.get();
+        if ends > 0 {
+            self.forget_ends(ends);
+            less_is_open(ends as u64);
+        }
         let mut heap = lock();
         let gone = heap.tenants[self.slot].take();
         for asked in &mut heap.asked {
@@ -1273,8 +1304,8 @@ impl Drop for Hold {
 /// - Its figures for each space are sums. To ask for them right after each step does not work either: V8 gives up the place
 ///   for the next objects for that (`Heap::FreeMainThreadLinearAllocationAreas`), and a step is opened inside of an
 ///   allocation.
-/// - It marks a large object where it starts. But a large object can grow in place, so what stands at the start of a
-///   later step can be bytes of the program, and look like any mark.
+/// - It marks a large object where it starts. We do not read that: if an object could grow in place, what stands at the start
+///   of a later step could be bytes of the program, and look like any mark. Only `--no-resize-large-object` keeps it from that.
 fn addresses_of(bytes: usize, marked: &AtomicU64) -> usize {
     let marked = marked.load(Ordering::Relaxed);
     let count = |unit: u64| (marked / unit % (1 << 20)) as usize;
@@ -1424,7 +1455,7 @@ pub(crate) fn has_a_place(more: usize) -> bool {
     })
 }
 
-/// The bits of these steps, block by block. None if an object only grew inside of its last step.
+/// The bits of these steps, block by block. None if only a part of one was closed.
 fn bits(Range { start, end }: Range<usize>) -> impl Iterator<Item = (&'static AtomicU64, u64)> {
     let blocks = start / 64..end.div_ceil(64);
     blocks.filter(move |_| start < end).map(move |block| {
@@ -1460,7 +1491,7 @@ static OWNERS: [AtomicU16; RANGE_BYTES / PIECE] =
 /// When a program makes a large array shorter, V8 closes the end of it. What is free there is never larger than that array
 /// was, and it stays between what is left of it and whatever comes next. If it no longer counted, a program could cut up
 /// more of the range than its share. So it counts as open, and for the program, until V8 closes the rest. Whoever uses
-/// it meanwhile pays for it too.
+/// it meanwhile pays for it too. A program that is stopped may pay with it, see [`Share::pays_with_ends`].
 ///
 /// V8 closes such an end with the same call as a whole piece. A whole one begins where one was opened. For that no object may
 /// become longer where it is: `--no-resize-large-object`.
@@ -1609,9 +1640,6 @@ fn steps(start: usize, len: usize) -> Option<Range<usize>> {
 ///
 /// If the system then refuses them, they stay counted. We would refuse too much then, never too
 /// little.
-///
-/// V8 also asks here to make a large object longer in place. After a refusal it does not collect garbage
-/// but at once asks for a new piece of the new length, which puts [`Refusal`] right.
 pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     let steps = steps(start, len)?;
     #[cfg(all(test, feature = "ptrcomp"))]
@@ -1685,23 +1713,28 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         .first()
         .map_or(0, |first| first.load(Ordering::Relaxed));
     // V8 closes large objects, and ends of them, on the thread of their program. Elsewhere it closes pages, which have one step.
-    let is_end = length == 0 && program.is_some();
-    if let Some(share) = program {
-        if is_end {
+    // An isolate made ahead has no program yet that could have cut something.
+    let less = match program {
+        Some(share) if length == 0 => {
             share.keep_end(count);
-        } else {
-            let end = usize::from(length).saturating_sub(count);
-            share.forget_ends(end.min(share.ends.get()));
+            0
         }
-    }
+        Some(share) => {
+            let end = usize::from(length).saturating_sub(count);
+            let end = end.min(share.ends.get());
+            share.forget_ends(end);
+            count + end
+        }
+        None => count,
+    };
     let left = start % PIECE;
     if let Some(share) = program.filter(|_| left != 0)
         && let Some(cut) = steps(start - left, PIECE)
     {
         own(&OWNERS[cut.start], mark(share.slot, left));
     }
-    if !is_end {
-        less_is_open(count as u64);
+    if less > 0 {
+        less_is_open(less as u64);
     }
     true
 }

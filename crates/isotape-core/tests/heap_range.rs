@@ -623,7 +623,7 @@ scenes! {
         place.end();
         place.gone();
         assert!(largest_hole() >= 65 * MIB);
-        // One after the other, and then one that would not fit beside an isolate with the first state.
+        // One after the other, and then one with a larger state.
         for _ in 0..4 {
             assert!(!run(&state, 30));
         }
@@ -1093,7 +1093,7 @@ scenes! {
         assert_eq!(program.end(), ended("1500"));
     }
 
-    /// V8 gives back the end, but nobody finds room there for a large object.
+    /// V8 gives back the end, but nobody finds room there for an object as large as the array was.
     fn an_array_cut_short_counts_in_full_until_it_is_gone() {
         // They lie side by side before they are cut: `slice` leaves no garbage between them.
         let program = Actor::start(64 * MIB, "let all = [];
@@ -1129,6 +1129,34 @@ scenes! {
             program.go(call);
         }
         panic!("it still counts");
+    }
+
+    /// It has next to nothing on its heap, but its arrays count for all there is. That costs nobody else anything.
+    fn a_program_that_cuts_too_many_arrays_is_stopped() {
+        let neighbour = Actor::start(64 * MIB, "let sum = 0;
+            for (;;) { await host.go(); sum += new Array(1 << 20).fill(1.5).length; }");
+        let mut call = neighbour.waits().unwrap();
+        for (many, mib) in [(2500, 2), (600, 6), (60, 100)] {
+            let program = Actor::start(256 * MIB, &format!("const all = [];
+                for (let i = 0; i < {many}; i++) {{
+                    const it = new Array({mib} << 17).fill(1.5);
+                    it.length = 10;
+                    all.push(it);
+                }}
+                return all.length"));
+            assert_eq!(program.end(), ended("memory"), "{many} of {mib} MiB");
+            program.gone();
+            neighbour.go(call);
+            call = neighbour.waits().unwrap();
+            assert_eq!(Actor::start(256 * MIB, "return 1").end(), ended("1"));
+        }
+        neighbour.run.cancel();
+        neighbour.end();
+        neighbour.gone();
+        // No step counts for an array that is gone.
+        let is_right = || isotape_core::heap_sums() == (0, isotape_core::heap_range().1);
+        assert!((0..100).any(|_| is_right()));
+        check_the_count(0);
     }
 
     /// What is on the heap may be garbage. V8 collects it before a program is stopped for a large object.
@@ -1836,7 +1864,7 @@ scenes! {
 
     /// What we count is what the system has open.
     fn the_count_is_right() {
-        // V8 makes the piece of an array longer in place if it can.
+        // Each time one is full V8 opens a longer piece for it, and closes the other.
         let growing = "const all = Array.from({ length: 20 }, () => []);
             for (const some of all) for (let i = 0; i < 1e6; i++) some.push(i + 0.5);";
         let programs: Vec<_> = [IN_PIECES, IN_PAGES, growing]
