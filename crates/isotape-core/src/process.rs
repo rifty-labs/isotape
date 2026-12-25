@@ -82,7 +82,7 @@ impl Table {
 
 /// How often we look while programs run, at least. Nobody knows when: see [`Bound::within`].
 const EVERY: Duration = Duration::from_millis(250);
-/// If it is not far to the bound any more, or past it. Memory comes and goes between one count and the next, so nothing happens for one look
+/// If it is not far to the bound any more, or past it, and until all of [`PATIENCE`] is back. Memory comes and goes between one count and the next, so nothing happens for one look
 /// past the bound. Nobody knows when the second one comes either: else a program could be past the bound for less than that each time.
 const SOON: Duration = Duration::from_millis(50);
 const NOT_FAR: isize = 256 * MIB.cast_signed();
@@ -500,11 +500,10 @@ impl Bound {
             Step::Nothing
         };
         self.is_worn_out |= matches!(step, Step::NoMore | Step::All);
-        let next = now
-            + match is {
-                Where::Far => self.within(EVERY, now),
-                Where::Near | Where::Past => self.within(SOON, now),
-            };
+        // Each look counts for the time since the last one. So while there is something to count, the time to the next one must not depend
+        // on what this one has found: else a tenant could have the long ones where it is past the bound, and be within it at their end.
+        let is_quiet = is == Where::Far && self.waited.is_zero();
+        let next = now + self.within(if is_quiet { EVERY } else { SOON }, now);
         self.next = Some(next);
         (step, next)
     }
@@ -835,10 +834,30 @@ mod tests {
         for are_strangers in [false, true] {
             for within in [-NOT_FAR, 0] {
                 for leaves in [Nobody, Ended] {
-                    for lasts in [21_000, 24_000] {
+                    for pulses in [[40_000, 21_000], [40_000, 24_000], [60_000, 32_000]] {
                         // It ends, which is all that this asks for.
-                        until_all_go_with_pulses(are_strangers, within, [40_000, lasts], leaves);
+                        until_all_go_with_pulses(are_strangers, within, pulses, leaves);
                     }
+                }
+            }
+        }
+    }
+
+    /// Whoever is far from the bound before it is past it, and near it after that, is not to be looked at more rarely just then.
+    #[test]
+    fn how_far_somebody_was_from_the_bound_does_not_hide_that_it_is_past_it() {
+        for are_strangers in [false, true] {
+            for leaves in [Stopped, Ended] {
+                for [far, past, near] in [[40, 80, 110], [42, 92, 100], [40, 102, 94]] {
+                    until_all_go(are_strangers, |passed| {
+                        let at = passed.as_millis() % (far + past + near);
+                        let excess = if at < far {
+                            -NOT_FAR
+                        } else {
+                            isize::from(at < far + past)
+                        };
+                        (excess, leaves)
+                    });
                 }
             }
         }
@@ -958,14 +977,27 @@ mod tests {
         }
     }
 
+    /// Whatever the last look has found: only if nothing is used up of the patience they are further apart.
     #[test]
     fn the_looks_come_at_all_distances_and_not_only_at_some() {
-        let (bound, now) = (bound(), Instant::now());
-        let all = (0..500).map(|at| bound.within(EVERY, now + at * EVERY));
-        let (least, most) = all.fold((EVERY, Duration::ZERO), |(least, most), one| {
-            (least.min(one), most.max(one))
-        });
-        assert!(least < EVERY * 3 / 10 && most > EVERY * 9 / 10);
+        for (excess, waited, longest) in [
+            (-NOT_FAR, Duration::ZERO, EVERY),
+            (-NOT_FAR, PATIENCE / 2, SOON),
+            (0, Duration::ZERO, SOON),
+            (0, PATIENCE / 2, SOON),
+            (1, PATIENCE / 2, SOON),
+        ] {
+            let (mut bound, start) = (bound(), Instant::now());
+            let (mut least, mut most) = (EVERY, Duration::ZERO);
+            for at_look in 0..500 {
+                bound.waited = waited;
+                let now = start + at_look * SOON;
+                let distance = bound.step(at(excess), Ended, false, now).1 - now;
+                (least, most) = (least.min(distance), most.max(distance));
+            }
+            let is_even = longest / 5 <= least && least < longest * 3 / 10;
+            assert!(is_even && longest * 9 / 10 < most && most <= longest);
+        }
     }
 
     /// While no program is there the process is within its bound, and far from it.
