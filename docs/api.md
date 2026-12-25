@@ -1522,7 +1522,7 @@ next `input`.
   `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
   how large `code` and `modules` are, nor how many modules there are, so check both before you call `run` with a program of somebody else.
   Each module costs your service time in each run, also if it is not imported and was sent before: it holds your event loop, and so every tenant. As a hint, on
-  one machine that was 2 to 3 µs for each, and twice that when it is sent. So 1,000 modules are a few milliseconds, and 60,000 more than a tenth of a second.
+  one machine that was about 3 µs for each, and twice that when it is sent. So 1,000 modules are a few milliseconds, and 60,000 almost two tenths of a second.
 - **All processes together, with either placement:** your service keeps a copy of each text that a process has, to recognize it when it comes
   again. These copies have room for an eighth of the heap that Node allows your service, in all `Isotape` objects of a
   thread together. With 4 GiB of heap that is 512 MiB; `v8.getHeapStatistics().heap_size_limit` says how much heap there is, and
