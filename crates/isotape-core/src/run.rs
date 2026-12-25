@@ -125,8 +125,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// these three. Its share of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
 
-    /// The program had not stopped when its end was said, and has now: its thread is back, and holds nothing more. Never
-    /// for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
+    /// The thread is back after the end was said. Either the program had not stopped then and has now, and holds nothing more. Or
+    /// it had come to its result, and its thread has made the compiled forms for the next runs, see [`KeptText`](crate::KeptText).
+    /// Never for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
     /// [`ended`](Self::ended) has not returned yet.
     fn back(&self) {}
 
@@ -230,8 +231,11 @@ pub fn warm_up() -> Result<(), Error> {
     threads::run(Box::new(|| {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
-        v8::scope!(let scope, &mut isolate);
-        counts::context(scope);
+        {
+            v8::scope!(let scope, &mut isolate);
+            counts::context(scope);
+        }
+        heap::give_up(isolate);
     }))
     .map_err(|error| Error::System("a thread", error))
 }
@@ -287,7 +291,7 @@ impl Running {
     }
 
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
-    fn share_or(&self, let_go: impl FnMut()) -> Option<Rc<Share>> {
+    fn share_or(&self, let_go: impl FnOnce()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
         let share = self.claim.take(&self.control.memory, is_cancelled, let_go);
         if share.is_none() {
@@ -470,16 +474,22 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         });
         return None;
     }
-    // If the range is short, the isolate that is here goes first. The run makes one when there is room.
+    // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
     let share = running.share_or(|| {
-        if spare.take().is_some() {
+        if let Some(spare) = spare.take() {
             counts::spare_dropped();
+            heap::give_up(spare);
         }
     });
     let Some(share) = share else {
-        // It goes after the outlet, for which others may wait.
         if spare.is_some() {
             counts::spare_dropped();
+        }
+        // The isolate goes after the outlet, for which others may wait.
+        drop(program);
+        drop(running);
+        if let Some(spare) = spare {
+            heap::give_up(spare);
         }
         return None;
     };
@@ -653,9 +663,19 @@ fn in_isolate(
             running.complete_without_value(&mut body, running.no_result(&finish), &finish);
         }
         Ok(ended) => {
+            let forms = modules::forms_to_make(scope, program.tenant);
+            let ended = match &forms {
+                Some(_) => ended.making_forms(),
+                None => ended,
+            };
             running.complete(ended, &finish);
             running.say_end(body);
-            modules::make_forms(scope, program.tenant);
+            if let Some(forms) = forms {
+                forms.make(scope);
+                malloc::uncounted(|| running.outlet.back());
+            } else {
+                modules::texts_came(scope);
+            }
             return None;
         }
         Err(End::Error(error)) => {
@@ -994,6 +1014,35 @@ pub(crate) mod tests {
             is_setup: false,
         });
         (running, hears)
+    }
+
+    /// A run that got this isolate and was cancelled before it could begin. `ended`: when that is said.
+    #[cfg(feature = "ptrcomp")]
+    pub(crate) fn cancelled_with(spare: Spare, ended: fn()) {
+        struct Says(fn());
+        impl Outlet for Says {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("nothing runs");
+            }
+            fn leaving(&self, _: Lost) {
+                unreachable!("nothing runs");
+            }
+            fn worn_out(&self, _: u32) {
+                unreachable!("nothing runs");
+            }
+            fn ended(&self, _: Vec<u8>) {
+                (self.0)();
+            }
+            fn broken(&self, _: Violation) -> ! {
+                unreachable!("nothing runs");
+            }
+        }
+        let (mut running, _hears) = running();
+        Arc::get_mut(&mut running).unwrap().outlet = Box::new(Says(ended));
+        running.control.stop(Stop::Cancelled);
+        let program = Program::new("");
+        assert!(on_thread(Job { program, running }, Some(spare)).is_none());
+        assert_eq!(counts::counts().spares_dropped, 1);
     }
 
     /// V8 can run out of memory deep inside functions that call themselves. What is left of the

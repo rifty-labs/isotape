@@ -335,6 +335,12 @@ const IN_PIECES: &str = "const all = [];
 
 /// 2.6 GiB that belong to nobody.
 fn fill_with_pages_of_ended_programs() {
+    end_large_programs();
+    assert!(isotape_core::heap_range().1 > 2000 * MIB);
+}
+
+/// They leave their pages. With [`with_v8s_timer`] V8 may have closed some already, if this took long.
+fn end_large_programs() {
     let programs: Vec<_> = (0..3)
         .map(|_| Actor::start(THIRD, &format!("{IN_PAGES} return all.length")))
         .collect();
@@ -342,7 +348,6 @@ fn fill_with_pages_of_ended_programs() {
         assert_eq!(program.end(), ended("118"));
         program.gone();
     }
-    assert!(isotape_core::heap_range().1 > 2000 * MIB);
 }
 
 /// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
@@ -506,6 +511,28 @@ scenes! {
         next.gone();
         assert!(!isotape_core::has_spare());
         assert_eq!(isotape_core::counts().spares_dropped, 1);
+    }
+
+    /// Else its pages would stay nobody's, and keep others from beginning, until the program collects garbage.
+    fn a_run_is_charged_for_the_spare_isolate_it_gets() {
+        isotape_core::keep_a_spare();
+        while !isotape_core::has_spare() {
+            let run = Actor::start(64 * MIB, "return 1");
+            assert_eq!(run.end(), ended("1"));
+            run.gone();
+        }
+        let (_, nobodys) = isotape_core::heap_sums();
+        assert!(nobodys > MIB, "{nobodys}: an isolate that no run has");
+        let before = isotape_core::counts();
+        let run = Actor::start(64 * MIB, "await host.go(); return 1");
+        let call = run.waits().unwrap();
+        let after = isotape_core::counts();
+        assert_eq!(after.isolates, before.isolates, "it got the one there was");
+        // An isolate has 512 KiB of its own at least. What V8 has open once for all of them stays nobody's.
+        let (_, left) = isotape_core::heap_sums();
+        assert!(left + MIB / 2 <= nobodys, "{left} of {nobodys}");
+        run.go(call);
+        assert_eq!(run.end(), ended("1"));
     }
 
     /// The same for the run that got it: it is better off with the room than with the isolate.
@@ -1495,7 +1522,7 @@ scenes! {
         let busy = "for (;;) { for (let i = 0; i < 5000; i++) new Array(1000).fill(1.5); await host.go(); }";
         let busy = Actor::of(program(64 * MIB, busy).tenant(2));
         let mut call = busy.waits().unwrap();
-        fill_with_pages_of_ended_programs();
+        end_large_programs();
         look_until_they_are_gone(|| {
             busy.go(call);
             call = busy.waits().unwrap();
