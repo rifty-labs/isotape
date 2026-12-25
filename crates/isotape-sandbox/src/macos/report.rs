@@ -136,14 +136,18 @@ unsafe fn unblock() -> io::Result<()> {
     }
 }
 
+/// For tests that expect a signal: there is one place for what is expected.
+#[cfg(test)]
+pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One test, because there is one place for what is expected. If the signal did end something, it would end this
-    /// test and all others with it.
+    /// If the signal did end something, it would end this test and all others with it.
     #[test]
     fn the_signal_of_the_check_may_come_on_any_thread_and_late_but_has_to_come() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap();
         install().unwrap();
         let long = 60_000;
         for is_late in [false, true] {

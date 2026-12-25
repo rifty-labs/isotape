@@ -1,5 +1,6 @@
 ; What a locked worker may do on macOS. Everything that is not allowed here is refused. For a call that
-; is not in one of the three lists below the process also gets SIGSYS (`report.rs`), except for `socket` and `sendto`.
+; is not in one of the three lists below the process also gets SIGSYS (`report.rs`), except for four that stand behind
+; the lists.
 ;
 ; The other rules only refuse. Services of the system ask the kernel, too, what a process may do, and
 ; with a signal in these rules the question alone ends the process. notifyd does it: `tzset` has asked it
@@ -88,6 +89,8 @@
   ; `malloc`, for the memory it lends the kernel: see the routines below.
   MSC_mach_vm_reclaim_update_kernel_accounting_trap
   MSC_swtch_pri MSC_syscall_thread_switch))
+; Only an error. Nobody needs it, and `check.rs` tries the lock out by it.
+(deny syscall-mach (machtrap-number MSC__kernelrpc_mach_port_type_trap))
 
 ; Routines of the kernel that are called by message.
 (deny syscall-mig (with send-signal SIGSYS))
@@ -110,5 +113,7 @@
   mach_exception_raise
   ; `ports.rs` looks whether a right to another process is left.
   mach_port_names mach_port_kobject_from_user))
+; Only an error, for the same reason as above.
+(deny syscall-mig (kernel-mig-routine mach_port_get_refs))
 ; macOS 27 has a routine of its own for `realloc`. Older versions do not know the name.
 (when (defined? 'mach_vm_reallocate) (allow syscall-mig (kernel-mig-routine mach_vm_reallocate)))

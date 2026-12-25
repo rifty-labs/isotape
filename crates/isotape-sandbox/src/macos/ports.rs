@@ -48,7 +48,7 @@ unsafe extern "C" {
         kind: *mut u32,
         address: *mut u64,
     ) -> kern_return_t;
-    fn mach_port_get_refs(
+    pub(super) fn mach_port_get_refs(
         task: mach_port_name_t,
         name: mach_port_name_t,
         right: u32,
