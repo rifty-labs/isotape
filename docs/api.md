@@ -948,7 +948,8 @@ Whole numbers:
   can make no new module, instance or tag: it gets a `RangeError`.
   Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  (576 if it does so in small pieces, or for a collection or a module of WebAssembly, and 896 in an instance, or in a collection once it has begun one) inside one of them cannot go on. Its run reports `'memory'`, unless it had
+  (576 if it does so in small pieces, or for a collection or a module of WebAssembly, and 896 in an instance, or in a collection once it has begun one) inside one of them cannot go on. Nor can
+  one that has more than 576 when an instance is made, if it asks for more before it has stopped. Neither needs 3 GiB in all. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. Only the system knows of
