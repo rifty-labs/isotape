@@ -134,7 +134,8 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     starter.without = without;
-    starter.is_checked |= is_unlocked;
+    starter.is_checked |=
+        is_unlocked || isotape_core::without::is_off(isotape_core::without::Part::Checker);
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
