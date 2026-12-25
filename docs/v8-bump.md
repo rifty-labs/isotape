@@ -104,6 +104,7 @@ Nothing to do if they are green. If one is red, begin here.
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
 | An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check at the first value of each process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
 | In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
+| V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
@@ -113,9 +114,9 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
-- [ ] **The build stops with "another V8", in `classes.rs` and in `shapes.rs`,** at every other version of V8, also if only the
-      last of its four numbers is another, and at a V8 we have built ourselves. Go through the next two points. Then change
-      the numbers of `IS_THE_V8_WE_KNOW` in `engine.rs`: they are for both.
+- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
+      version of V8, also if only the last of its four numbers is another, and at a V8 we have built ourselves. Go through the
+      next three points. Then change the numbers of `IS_THE_V8_WE_KNOW` in `engine.rs`: they are for all three.
 - [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
       the new V8:
 
@@ -131,9 +132,14 @@ Nothing to do if they are green. If one is red, begin here.
       Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
       that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the
       two versions of V8, over the files that the list names, shows quickly whether there is anything to look at.
+- [ ] **`malloc/partition_alloc.rs`** calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the
+      compiler nor the linker sees when their fields change. Compare three declarations in
+      `third_party/partition_alloc/src/partition_alloc` of the new crate with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
+      `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Look at the type of each argument, too: a class
+      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so.
 - [ ] **`shapes.rs`** calls `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance`
-      of the crate allocates twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
-      `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
+      of the crate allocates twice for each object. If it no longer does, use that. In the new crate look at
+      `DictionaryTemplateInfo` in `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
       granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
       and from how many on its objects are of another kind (128). `Local` is still a
       pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
