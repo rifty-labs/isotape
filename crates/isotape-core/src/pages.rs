@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Budget;
-use crate::malloc;
+use crate::{code, heap, malloc};
 
 /// Buffers of this kind that one program can have at a time. Each takes up to two memory
 /// mappings, and Linux often allows a process only 65,530.
@@ -312,9 +312,19 @@ pub(crate) fn may_open(start: usize, len: usize) -> bool {
     granted
 }
 
-/// Where V8 puts the machine code of JavaScript: one range for the process, reserved when it makes the
-/// first isolate, and never given back. Start and end; 0 until then.
-static JAVASCRIPT: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+/// The machine code that the JavaScript of all programs has now, in bytes of addresses. Reads one number, without a lock.
+///
+/// It can be too high until V8 has collected the garbage of a program, by all that was closed since: see `code`.
+#[doc(hidden)]
+pub fn javascript_code() -> usize {
+    code::open()
+}
+
+/// The most that can be, whatever the programs do: what V8 has reserved for it. 0 until it has.
+#[doc(hidden)]
+pub fn javascript_code_reserved() -> usize {
+    code::reserved_bytes()
+}
 
 /// Addresses for the machine code of WebAssembly whose programs are gone. V8 fills a range before it takes the
 /// next, so nearly all of it is memory.
@@ -355,8 +365,7 @@ pub(crate) fn reserved_for_code(start: usize, len: usize) {
     }
     let Some(owner) = owner() else {
         // WebAssembly's are reserved by a program that runs.
-        JAVASCRIPT.0.store(start, Ordering::Relaxed);
-        JAVASCRIPT.1.store(start + len, Ordering::Release);
+        code::reserved(start, len);
         return;
     };
     let mut entries = CODE.lock();
@@ -389,9 +398,7 @@ pub(crate) fn code_opened(start: usize, len: usize) {
     if !cfg!(feature = "ptrcomp") {
         return;
     }
-    let end = JAVASCRIPT.1.load(Ordering::Acquire);
-    // The code of JavaScript is part of the heap.
-    if !(JAVASCRIPT.0.load(Ordering::Relaxed)..end).contains(&start) {
+    if !heap::code_opened(start, len) {
         malloc::code_taken(len);
     }
 }
