@@ -135,7 +135,7 @@ stay until its thread is back or its process has ended. To give programs the fil
 
 ## 2026-12-24 The worker says "no room" and never lets a run wait for a program that goes on
 
-Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and the
+Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and nearly all of it with arrays that it has made shorter, and the
 service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
 it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
 neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. That a process

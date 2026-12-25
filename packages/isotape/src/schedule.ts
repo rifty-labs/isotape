@@ -44,7 +44,7 @@ export interface Place {
   readonly heapMiB: number;
   /**
    * Whether the last run that left it had found no room there. Its programs have more than they count with here: those with
-   * many arrays of some 100 KiB can take twice their limit. Only the worker sees that, and nobody hears when they have it no
+   * many arrays of some 130 KiB can take twice their limit, and many times that if they make these shorter. Only the worker sees that, and nobody hears when they have it no
    * more. So this says where to go last, and is never a reason to wait.
    */
   readonly isFull: boolean;
@@ -436,7 +436,7 @@ export function nextStep<R extends Work, P extends Place>(
     promised.add(other.process);
   }
   // If there is no more room at all, one is idle, see `mostProcesses`. Its own tenant is ahead then and waits only until its
-  // forms are made there, which does not take long. Any other one that is idle was given to somebody above.
+  // forms are made there, which does not take long.
   if (room !== undefined && (room.mayGrow || room.ending !== undefined)) {
     for (const tenant of waiting.sentAway) {
       if (tenant.running >= rules.maxRunsPerTenant) continue;

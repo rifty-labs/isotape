@@ -48,7 +48,8 @@ pub struct Limits {
     /// [`Outlet::leaving`](crate::Outlet::leaving).
     ///
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
-    /// 128 KiB has steps to itself. So a program can take up to twice its limit of them. It is stopped for that if
+    /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
+    /// that it makes shorter: the last step of each stays. It is stopped for that if
     /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:

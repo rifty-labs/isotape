@@ -1428,7 +1428,8 @@ next `input`.
   default placement runs of a tenant that no longer fit into its process wait. This does not bound what a tenant holds: beside a program that
   takes more than counts, each next run can get a process of its own, see the next point. So plan with `maxRunsPerTenant` × `heapMiB` for each tenant.
 - **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
-  with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that. If a run finds
+  with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
+  program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
   quarter of a second first. What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
