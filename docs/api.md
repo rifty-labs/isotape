@@ -145,7 +145,7 @@ export interface IsotapeOptions {
   tried again for one to two seconds, so as a rule it only takes longer. But if another worker process needs a new thread in that
   quarter of a second, that process ends and its runs are `'lost'`, or `run` rejects `ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each run you give it
   ([#183](https://github.com/rifty-labs/isotape/issues/183)). Let the system allow more than isotape can need, and that is the bound above times the
-  number of processes there may be: with the defaults 160 × 64, so 10,240, and as many again while you call `prepare`, beside what your service needs itself.
+  number of processes there may be: with the defaults 160 × 65, the [spare process](#isotape) counted, so 10,400. While you call `prepare` it is 10,240 more. That is beside what your service needs itself.
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -215,7 +215,7 @@ export interface IsotapeOptions {
     If several new tenants come at once, one gets it and the others wait for a start. If all of `maxProcesses` exist, the tenant drives
     out an idle process as usual, but does not wait for the end of that one.
     Nobody has a right to it. A tenant can keep it from the others: its programs crash their process, or do not stop, or go on in one that
-    is [worn out](#placement). So can a customer who comes under ever new names. Then other new tenants wait for a start, as if there were no spare process. It
+    is [worn out](#placement), or take so much heap that its other runs get processes of their own. So can a customer who comes under ever new names. Then other new tenants wait for a start, as if there were no spare process. It
     costs them that time, never a place.
   - **When it starts.** Not before your first run. isotape starts one when the first runs in the process of each tenant have ended or
     have gone on for one to two seconds, and while there are no more processes than `maxProcesses`. Old ones that still have a

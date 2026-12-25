@@ -424,6 +424,26 @@ test("runs that come in the same turn of the event loop as the one that gets the
   assert.ok((await Promise.all(others)).every(({ status }) => status === "ok"));
 });
 
+test("runs that begin with the one that gets the spare process have room there for their heap, or wait", time, async (t) => {
+  for (const [heapMiB, together] of [[1024, 2], [2048, 1]] as const) {
+    const { pool, run, held, spare } = open(t, { maxProcesses: 1, maxRunsPerTenant: 3 });
+    await run("a");
+    await spare();
+    await until(() => pool.state.spare!.isReady);
+    // All in one turn of the event loop. The run of `a` waits for the place, so `b` gets nothing but what it can have now.
+    const those = [held("b", { heapMiB }), run("a"), held("b", { heapMiB })] as const;
+    const own = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+    assert.equal(own.state.runs.size, together, `${heapMiB} MiB each`);
+    for (const one of [those[0], those[2]]) {
+      const { end, result } = await one;
+      end();
+      assert.equal((await result).status, "ok");
+    }
+    assert.equal((await those[1]).status, "ok");
+    await pool.close(false);
+  }
+});
+
 test("one that was up and had a tenant holds its place until it is gone, like any other", time, async (t) => {
   const { pass } = clock(t);
   const { run, started, spare } = open(t, { maxProcesses: 2, idleProcessMs: 300 });
@@ -462,13 +482,13 @@ test("nobody waits for the end of one that ends", time, async (t) => {
 
 
 /** Of `a`: one run at work and one for which its process has no heap. An idle process of `b`, and the spare one. */
-async function crowded(t: TestContext, { maxProcesses = 3, binary = workerBinary() } = {}) {
+async function crowded(t: TestContext, { maxProcesses = 3, binary = workerBinary(), over = {} as Partial<RunOptions> } = {}) {
   const all = open(t, { maxProcesses, maxRuns: 2 }, binary);
   const { pool, run, held, spare } = all;
   await run("b");
   const limits = { heapMiB: 2048 };
   const beside = await held("a", limits);
-  const next = run("a", { limits });
+  const next = run("a", { limits, ...over });
   await spare();
   assert.equal(pool.state.processes.size, 2);
   const waiting = [...pool.state.runs].find((one) => one.process === undefined)!;
@@ -499,6 +519,30 @@ test("a run that gets a process of its own takes the spare one, and does not wai
   }
 });
 
+
+test("no spare process starts while one for a run alone is beside all of `maxProcesses`", time, async (t) => {
+  const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const over = { code: "export default (_, host) => host.wait()", host: { wait: () => (began.resolve(), end.promise) } };
+  const { pool, beside, next, waiting, handBackTwice, started, spare, hasSpare } = await crowded(t, { maxProcesses: 2, over });
+  await until(() => pool.state.spare!.isReady);
+  const { pass } = clock(t);
+  handBackTwice();
+  await began.promise;
+  assert.ok(waiting.process!.isForOne);
+  const before = started.length;
+  // Nothing else keeps one from starting: all are up, and have worked for a while.
+  pass(2000);
+  // Its own timer is older than this clock.
+  pool.update();
+  await quiet();
+  assert.deepEqual([pool.state.processes.size, hasSpare(), started.length], [3, false, before]);
+  end.resolve();
+  assert.equal((await next).status, "ok");
+  await spare();
+  assert.equal(started.length, before + 1);
+  beside.end();
+  assert.equal((await beside.result).status, "ok");
+});
 
 test("a run that gets a process of its own does not wait in a spare one that may hang", time, async (t) => {
   // Those of `a` and `b` have all the places, or there is another one.

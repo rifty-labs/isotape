@@ -483,7 +483,7 @@ test("a process keeps 64 MiB of texts of all tenants; the one not used for longe
 });
 
 test("a process keeps 8 MiB of texts of a tenant; the one not used for longest leaves first and comes back", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const code = (i: number) => `export default ${i}; //${"x".repeat(1 << 20)}`;
   const value = async (i: number) => {
     const result = await run("a", { code: code(i) });
