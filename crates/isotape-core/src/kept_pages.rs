@@ -102,7 +102,7 @@ fn look_until_it_is_done() {
             IS_AWAKE.store(false, Ordering::SeqCst);
             // Whoever left something just before that has not woken us.
             let is_more =
-                spare::knows_a_state() || LEFT.load(Ordering::SeqCst) != left && may_be_much();
+                spare::may_forget_a_state() || LEFT.load(Ordering::SeqCst) != left && may_be_much();
             if !is_more || IS_AWAKE.swap(true, Ordering::SeqCst) {
                 return;
             }

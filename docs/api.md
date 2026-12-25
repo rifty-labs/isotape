@@ -58,10 +58,12 @@ export interface IsotapeOptions {
   readonly maxProcesses?: number;
   /**
    * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
-   * worker process for the next tenant that has none, beside `maxProcesses`. 'nothing' takes the least memory. Fixed for as
-   * long as the instance lives. Default 'auto'.
+   * worker process for the next tenant that has none, beside `maxProcesses`. And in each process an isolate for the next run, with
+   * its prepared environment loaded if that is not large, for as long as such runs come. 'everything': also with a large
+   * environment, and for as long as the process is there. 'nothing': none of it, which takes the least memory. Fixed for as long as
+   * the instance lives. Default 'auto'.
    */
-  readonly keepReady?: 'nothing' | 'auto';
+  readonly keepReady?: 'nothing' | 'auto' | 'everything';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
@@ -182,9 +184,10 @@ export interface IsotapeOptions {
   first run does not wait for a start, or only for the rest of one if it comes soon. That costs the memory of one idle worker
   process. It saves no start, it only hides the wait, and while all tenants always have runs waiting it can cost a few starts more. With more active tenants than `maxProcesses` it helps while they come one by one, and
   no longer if starts take all the time of your processors.
-  With `'nothing'` no process is started before a run needs it, and each tenant without a process waits for a start. It does not switch off the isolate that
-  a process makes ahead once it has runs, see [What a run costs](#what-a-run-costs). Take that for a
-  machine that has no room for one more process. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
+  With `'nothing'` no process is started before a run needs it, and each tenant without a process waits for a start. In the processes
+  nothing is made ahead either, so each run makes its isolate and loads its environment itself. Take that for a
+  machine that has no room for one more process. `keepReady` also decides about the [isolate made ahead](#what-a-run-costs) in each process, see
+  the table below. For the spare process `'everything'` is the same as `'auto'`. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
   `keepReady` says.
 
   **It stands beside `maxProcesses`.** So many processes for runs exist at most, with the other options at their defaults:
@@ -229,6 +232,18 @@ export interface IsotapeOptions {
     If all of `maxProcesses` are taken, the runs wait for the next turn of their tenant, and there is no new spare process before they have one of
     their own. If the sandbox is missing, the other process has none either, and the runs reject with
     `ISOTAPE_SANDBOX_UNAVAILABLE`. A run that is to have a [process for itself](#placement) gets the spare one only if that is up already.
+- **What each value of `keepReady` costs in memory:**
+
+  | | The spare process | In each process that takes runs, one isolate made ahead |
+  |---|---|---|
+  | `'nothing'` | none | none |
+  | `'auto'` | one idle process | without an environment 1 to 3 MB, as we measured. With one what it takes, at most 64 MiB, and working memory of V8 on top, mostly little. It goes 15 to 30 seconds after it was made if no run comes for it |
+  | `'everything'` | one idle process | the same, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top, and it stays until the process ends |
+
+  So `'everything'` can hold a loaded environment in each of `maxProcesses` + 1 processes at once. With one of 300 MiB and the default of 64 that is 19 GiB, on top of
+  what the programs take. It goes with its process, `idleProcessMs` after the last run there, so a tenant that always has runs keeps it.
+  A smaller `maxProcesses` or `idleProcessMs` makes it less, and so does `release()`. You can choose for a single environment: see
+  [`keepReady` of `prepare`](#an-environment-that-stays-loaded).
 - **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
   [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
   processes.
@@ -935,6 +950,11 @@ export interface PrepareOptions {
   readonly modules?: Readonly<Record<string, string>>;
   /** Limits of the setup itself. The same defaults as `run`. */
   readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;
+  /**
+   * Whether an isolate with this environment loaded is kept ready for the next run from it: see `keepReady` of `IsotapeOptions`.
+   * If that is 'nothing' for the `Isotape`, it is 'nothing' here too. Default: what the `Isotape` has.
+   */
+  readonly keepReady?: 'nothing' | 'auto' | 'everything';
 }
 
 /** Only `prepare` makes one. It cannot be made from bytes or read as bytes. */
@@ -1036,6 +1056,48 @@ const result = await isotape.run({
 - An environment belongs to the `Isotape` that made it. Another one refuses it with `ISOTAPE_BAD_OPTION`.
 - `close()` lets setups finish, waiting ones too. With `cancelRuns: true` it ends all of them, and `prepare` rejects
   `ISOTAPE_CLOSED`.
+
+### An environment that stays loaded
+
+A worker process loads the environment of the next run [before that comes](#what-a-run-costs), but not a large one, and not for long if no run comes.
+With `keepReady: 'everything'` it does so with a large one too, and keeps it loaded:
+
+```ts
+import { Isotape } from 'isotape';
+
+await using isotape = new Isotape();
+
+// Large, and nearly every run needs it.
+const environment = await isotape.prepare({
+  trustedCode: `
+    globalThis.prices = new Map(Array.from({ length: 200_000 }, (_, i) => ['item-' + i, i]));
+  `,
+  keepReady: 'everything',
+});
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  environment,
+  code: 'export default (item) => prices.get(item)',
+  input: 'item-1250',
+}); // result.value is 1250
+```
+
+- **What it does.** In each process, two runs in a row with this environment and the same `heapMiB` and `buffersMiB` cause it to be loaded once more, for the next run
+  like them. That run does not wait for the load. After it the next one is loaded. There is one in a process: two like
+  runs in a row from another environment, or from none, take its place, also if they are another tenant's. It changes nothing before the first two runs of a process.
+- **What it costs.** All that the environment takes once it is loaded, in up to `maxProcesses` + 1 processes, until each of them ends: `idleProcessMs` after its last run.
+  [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
+- **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
+  they are: it never takes that from a run. So in `'shared-process'` it is there less often when that process is full. The next is loaded after a run that
+  ends with room enough again. If only memory that V8 keeps of ended programs is in the way, isotape has V8 give it back first. The programs of that process then get
+  new memory from the system, which takes a little longer.
+- **How large it can be.** It is loaded ahead only if all runs that a process can still accept have room beside it. So it
+  can take 360 MiB of the memory for heaps; `ArrayBuffer`s are not in that. For a larger one `prepare` still gives the environment, and each run loads it.
+  You see that by a warning with the code `ISOTAPE_NOT_KEPT_READY` (`process.on('warning')`, by default on your service's error output), once for
+  each such environment. It names the size it has and the size that fits.
+- **`keepReady: 'nothing'`** here means that this environment is never loaded ahead. If the `Isotape` has `'nothing'`, that holds for all of them, whatever
+  `prepare` was given.
 
 ### Keep it for the next start
 
@@ -1386,7 +1448,8 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
-- **What isolates made ahead hold.** Each process keeps [one](#what-a-run-costs), in both placements. Without an environment we measured 1 to 3 MB. With one
+- **What isolates made ahead hold.** Each process keeps [one](#what-a-run-costs), in both placements, unless [`keepReady`](#isotape) is `'nothing'`. What
+  follows is for `'auto'`; `'everything'` holds more, and for longer, see the table there. Without an environment we measured 1 to 3 MB. With one
   it is what the environment takes in memory, at most 64 MiB, and working memory of V8 on top. Mostly that is little. The most we measured was
   with 405,000 `ArrayBuffer`s of one byte and a large array: about 145 MiB in all. That would be 9 GiB for 64 processes, if all have run from
   such an environment within the same half minute. While the environment is being loaded it can be more for a moment, see [there](#prepared-environment). These are hints from one machine.
@@ -1401,11 +1464,13 @@ next `input`.
   themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
-  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
+  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. With `keepReady: 'everything'` it can be up to six times
+  as large, and take as much longer. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
   10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
-  any run it can leave a hole where it was, so in heaps already full of holes a large object of a later run may find no place because of it. If programs fill the heaps just while an
+  any run it can leave a hole where it was, so in heaps already full of holes a very large object of a neighbour may find no place because of it later. With
+  [`keepReady: 'nothing'`](#isotape) there is no such isolate, and no such hole. If programs fill the heaps just while an
   environment is loaded ahead, that can end the process in the same way. No run fails by it at once, and those
   in the process have the same 10 seconds.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
@@ -1895,6 +1960,7 @@ A new isolate loads the prepared state once.
 with a [prepared environment](#prepared-environment) loaded. That run then does none of this, and its program begins sooner. No program has run in
 that isolate. `wallMs` and `cpuMs` begin with the program, as always.
 
+- [`keepReady`](#isotape) decides about it: `'nothing'` switches it off, and `'everything'` lifts two of the bounds below.
 - It is made when a run has ended and its result is on its way, if the last two of its kind, with an environment or without, had the same
   `heapMiB` and `buffersMiB`, and the same environment if they have one. Runs for which none is made at all do not count: those from an environment that
   is too large for it, see below, or with limits too small for theirs. Two calls of `prepare` make two environments, also from the same code. It serves one run that is like
@@ -1911,9 +1977,11 @@ that isolate. `wallMs` and `cpuMs` begin with the program, as always.
   depends on what is in it: 1 to 4 ms for an environment of 1.4 MiB, 6 to 46 ms for one of 17 MiB, as isotape stores it. These are hints from
   one shared machine. So:
   - An environment that takes more than 64 MiB in memory, or of which isotape stores more than 32 MiB, is not loaded ahead. Each run loads it, as
-    without this isolate. What is stored can be much smaller: V8 stores a row of equal values as one number.
+    without this isolate. What is stored can be much smaller: V8 stores a row of equal values as one number. With
+    `keepReady: 'everything'` it can take up to [360 MiB](#an-environment-that-stays-loaded).
   - The isolate goes 15 to 30 seconds after it was made if no run has come for it. A run is also forgotten 15 to 30 seconds after it came,
-    if no other one from an environment follows. So one now and then causes no loading ahead.
+    if no other one from an environment follows. So one now and then causes no loading ahead. With `keepReady: 'everything'` nothing goes or is forgotten
+    because of time.
   - After `release()` it goes with the last run from the environment.
   - How much memory to allow for all processes together is under [Placement](#placement).
 - A run that finds none, or one that is still being made, makes its own and does not wait for it, unless the heaps are [short of room](#placement).

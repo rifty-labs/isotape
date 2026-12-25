@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::{Ended, Outcome, show, string};
 use isotape_core::{Answer, Error, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
-use isotape_protocol::Violation;
+use isotape_protocol::{KeepReady, Violation};
 
 const MIB: usize = 1 << 20;
 
@@ -1282,6 +1282,93 @@ scenes! {
             run.gone();
         }
         assert!(!isotape_core::has_spare());
+    }
+
+    /// Every run that can still be accepted has room beside it: all together have 3584 of 3968 MiB. An isolate
+    /// has 8 of its own, and V8 up to 16 that are nobody's.
+    fn the_largest_state_that_is_loaded_ahead_leaves_room_for_all_runs() {
+        let state = bytes_of("globalThis.one = 1");
+        let that_takes = |addresses| with_held(&state, usize::MAX, addresses).unwrap();
+        let largest = that_takes(360 * MIB);
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        let run = |state: &Snapshot| {
+            let run = program(120 * MIB, "return one").snapshot(state);
+            let run = Actor::of(run.keep_ready(KeepReady::Everything));
+            assert_eq!(run.end(), ended("1"));
+            run.gone();
+            isotape_core::has_spare()
+        };
+        // They change nothing for others either.
+        for too_much in [360 * MIB + 1, usize::MAX].map(that_takes) {
+            assert!(!run(&too_much));
+            assert!(!run(&too_much));
+        }
+        run(&largest);
+        assert!(run(&largest));
+        for too_much in [360 * MIB + 1, usize::MAX].map(that_takes) {
+            assert!(run(&too_much));
+            assert!(run(&too_much));
+        }
+        assert_eq!(isotape_core::counts().spares_dropped, 0);
+    }
+
+    /// V8 keeps the pages of a run that has ended for the next one. Two such states do not fit beside all runs.
+    fn a_large_state_is_loaded_ahead_although_v8_keeps_the_pages_of_the_run_before() {
+        // 1024 lists of 1000 numbers for each of these, in pages for small objects.
+        let state = state_of("globalThis.all = Array.from({ length: 28 }, () =>
+            Array.from({ length: 1024 }, () => new Array(1000).fill(1.5)));");
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        let run = |what| {
+            let run = program(600 * MIB, "return all.length").snapshot(&state);
+            let run = Actor::of(run.keep_ready(what));
+            assert_eq!(run.end(), ended("28"));
+            run.gone();
+            isotape_core::has_spare()
+        };
+        run(KeepReady::Everything);
+        for _ in 0..3 {
+            assert!(run(KeepReady::Everything));
+        }
+        assert!(isotape_core::heap_range().1 > 200 * MIB);
+    }
+
+    /// One tenant's runs have 300 MiB loaded ahead, which stay also if no run comes. The programs of others then have
+    /// all shares that there are, and fill them, once while it is being loaded and once when it is there. None is lost for it.
+    fn a_large_state_that_is_kept_costs_no_neighbour_its_run() {
+        let long = Duration::from_secs(120);
+        let limits = Limits { heap_bytes: 600 * MIB, wall_time: long, cpu_time: long, ..Limits::default() };
+        let code = "globalThis.all = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))";
+        let state = common::state_of(Setup::new(code).limits(limits));
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        // 1024 MiB of 1146: with all three there is no piece of 1 GiB left.
+        let more = "const all = [];
+            for (let i = 0; i < 128; i++) all.push(new Array(1 << 20).fill(1.5));";
+        for is_loading in [true, false] {
+            for _ in 0..2 {
+                let run = program(600 * MIB, "return all.length").snapshot(&state).tenant(1);
+                let run = Actor::of(run.keep_ready(KeepReady::Everything));
+                assert_eq!(run.end(), ended("19"));
+                run.gone();
+            }
+            if !is_loading {
+                assert!(isotape_core::has_spare());
+            }
+            let before = isotape_core::counts();
+            // Nothing is made for more of them, or that would be there in the end.
+            let others = [(); 3].map(|()| {
+                Actor::of(program(1146 * MIB, &format!("{more} await host.go(); return all.length")).tenant(2).keep_ready(KeepReady::Nothing))
+            });
+            let calls = others.each_ref().map(|other| other.waits().unwrap());
+            for (other, call) in others.into_iter().zip(calls) {
+                other.go(call);
+                assert_eq!(other.end(), ended("128"));
+                other.gone();
+            }
+            assert!(!isotape_core::has_spare());
+            if !is_loading {
+                assert_eq!(isotape_core::counts().spares_dropped, before.spares_dropped + 1);
+            }
+        }
     }
 
     /// Both states have 1000 MiB of addresses and say none. When the second is there the range is short, and what

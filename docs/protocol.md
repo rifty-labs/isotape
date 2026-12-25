@@ -51,7 +51,7 @@ nobody has written to costs next to nothing.
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 1 |
-| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
+| 2 | `start` | run | varints tenant, environment (0: none); a byte, what the worker may make ahead for the next run like this one: `0` nothing, `1` auto, `2` everything, see [`keepReady`](api.md#isotape); varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
 | 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |

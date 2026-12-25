@@ -354,6 +354,7 @@ export class WorkerProcess implements ChildOwner, Place {
         code: texts[0]!.id,
         modules: modules.map(([name], i) => [name, texts[i + 1]!.id] as const),
         environment: environment?.id,
+        keepReady: run.keepReady,
         host: hostNames,
         input: message.subarray(HEADER_BYTES),
         limits,

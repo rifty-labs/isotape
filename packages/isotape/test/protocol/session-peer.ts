@@ -71,6 +71,7 @@ function run(name: string, code: number, input: unknown, environment?: number): 
     code,
     modules: [["m", 1]],
     environment,
+    keepReady: "auto",
     host: ["other", "ask"],
     input: encodeInput(input, sharedBytesId).whole().subarray(HEADER_BYTES),
     limits,

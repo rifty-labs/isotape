@@ -11,7 +11,8 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
     [{ maxRuns: 0 }, "`maxRuns` is 0. Allowed: a whole number from 1 to 2147483647."],
     [{ maxRunsPerTenant: 1.5 }, "`maxRunsPerTenant` is 1.5. Allowed: a whole number from 1 to 2147483647."],
     [{ maxProcesses: "8" }, '`maxProcesses` is "8". Allowed: a whole number from 1 to 2147483647.'],
-    [{ keepReady: "everything" }, "`keepReady` is \"everything\". Allowed: 'nothing' or 'auto'."],
+    [{ keepReady: "all" }, "`keepReady` is \"all\". Allowed: 'nothing', 'auto' or 'everything'."],
+    [{ keepReady: null }, "`keepReady` is null. Allowed: 'nothing', 'auto' or 'everything'."],
     [{ idleProcessMs: Infinity }, "`idleProcessMs` is Infinity. Allowed: a whole number from 0 to 2147483647."],
     [{ idleProcessMs: null }, "`idleProcessMs` is null. Allowed: a whole number from 0 to 2147483647."],
     [{ placement: "shared" }, "`placement` is \"shared\". Allowed: 'process-per-tenant' or 'shared-process'."],
@@ -88,7 +89,8 @@ test("`prepare` rejects a wrong option, and starts no process for it", async () 
   const isotape = new Isotape();
   const cases: [object | undefined, string][] = [
     [undefined, "The options of `prepare` must be an object, not missing."],
-    [{ code: "" }, "`code` is not an option. Allowed: trustedCode, modules, limits."],
+    [{ code: "" }, "`code` is not an option. Allowed: trustedCode, modules, limits, keepReady."],
+    [{ trustedCode: "", keepReady: true }, "`keepReady` is true. Allowed: 'nothing', 'auto' or 'everything'."],
     [{}, "`trustedCode` is missing. Allowed: a string, the source text of an ES module."],
     [{ trustedCode: "", modules: { a: 1 } }, '`modules["a"]` is 1. Allowed: a string.'],
     [{ trustedCode: "", limits: { hostCalls: 1 } }, "`limits.hostCalls` is not an option. Allowed: heapMiB, buffersMiB, cpuMs, wallMs."],

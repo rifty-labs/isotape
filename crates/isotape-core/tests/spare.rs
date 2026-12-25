@@ -13,7 +13,7 @@ use isotape_core::{
     has_spare, is_looking_after_kept_pages, is_making_a_spare, keep_a_spare, keep_a_spare_beside,
     look_after_kept_pages_every, look_after_the_spare,
 };
-use isotape_protocol::Violation;
+use isotape_protocol::{KeepReady, Violation};
 
 const MIB: usize = 1 << 20;
 
@@ -386,6 +386,76 @@ scenes! {
         };
         assert!(!has_one(&with_buffer(20)));
         assert!(has_one(&with_buffer(10)));
+    }
+
+    /// Not for runs without a state either. And such runs take nothing from others: what those left there stays.
+    fn none_is_made_for_a_service_that_wants_nothing() {
+        let state = state("globalThis.one = 1");
+        let nothing = |program: Program| cost(program.keep_ready(KeepReady::Nothing));
+        for _ in 0..3 {
+            assert_eq!(nothing(program("export default 1")).1, MADE_ITS_OWN);
+            assert_eq!(nothing(program("export default one").snapshot(&state)).1, MADE_ITS_OWN);
+        }
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, 0);
+        warm();
+        for _ in 0..3 {
+            assert_eq!(nothing(program("export default one").snapshot(&state)).1, MADE_ITS_OWN);
+        }
+        assert!(has_spare());
+        assert_eq!(cost(program("export default 1")).1, FOUND_ONE);
+    }
+
+    /// Each is too large for [`KeepReady::Auto`] in one way: stored, loaded, and with its buffers.
+    fn a_service_that_wants_everything_gets_one_from_a_large_state() {
+        let rows = |rows: usize| format!("Array.from({{ length: {rows} }}, () => new Array(4 << 20).fill(null))");
+        for code in [
+            "globalThis.all = new Uint8Array(33 << 20).fill(7)".to_owned(),
+            format!("globalThis.all = {}", rows(5)),
+            format!("globalThis.all = {}; globalThis.buffer = new ArrayBuffer(20 << 20)", rows(3)),
+        ] {
+            let state = common::state_of(roomy(&code));
+            let run = |what| {
+                let program = program("export default all.length").snapshot(&state).limits(large());
+                cost(program.keep_ready(what))
+            };
+            run(KeepReady::Auto);
+            assert!(!run(KeepReady::Auto).2, "{code}");
+            run(KeepReady::Everything);
+            assert!(run(KeepReady::Everything).2, "{code}");
+            assert_eq!(run(KeepReady::Everything).1, FOUND_ONE);
+            // Its memory comes back at once.
+            let before = counts().spares_dropped;
+            drop(state);
+            assert!(!has_spare());
+            assert_eq!(counts().spares_dropped, before + 1);
+        }
+    }
+
+    fn a_service_that_wants_everything_keeps_it_though_no_run_comes() {
+        let (state, bytes) = watched("globalThis.one = 1");
+        // Now: a setup runs a program of its own, and that counts in this process.
+        let other = common::state("globalThis.one = 2");
+        let run = |state: &Snapshot, what| cost(program("export default one").snapshot(state).keep_ready(what));
+        // However long it was between the two.
+        run(&state, KeepReady::Everything);
+        assert!(!look_after_the_spare(), "nothing goes later, so nobody has to look");
+        look_after_the_spare();
+        assert!(run(&state, KeepReady::Everything).2);
+        (0..3).for_each(|_| assert!(!look_after_the_spare()));
+        assert!(has_spare());
+        assert_eq!(run(&state, KeepReady::Everything).1, FOUND_ONE);
+        // There is one in a process. Two runs like each other get it, and that one goes as always.
+        run(&other, KeepReady::Auto);
+        assert!(has_spare(), "one run does not change it");
+        until_there_is_one(|| run(&other, KeepReady::Auto).2);
+        assert_eq!(run(&other, KeepReady::Auto).1, FOUND_ONE);
+        assert!(look_after_the_spare());
+        look_after_the_spare();
+        look_after_the_spare();
+        assert!(!has_spare());
+        drop(state);
+        assert!(bytes.upgrade().is_none());
     }
 
     /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not

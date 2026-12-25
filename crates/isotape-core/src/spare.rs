@@ -22,6 +22,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use isotape_protocol::KeepReady;
+
 use crate::heap::{self, Room};
 use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
@@ -29,12 +31,15 @@ use crate::program::Program;
 use crate::run::{self, Running};
 use crate::{Lost, Snapshot, counts, kept_pages, wasm, watchdog};
 
-/// A state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
+/// With [`KeepReady::Auto`] a state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
 /// V8 stores a row of the same value as one number, so 400 KB can be 400 MiB.
 const LARGEST_STATE: usize = 64 * 1024 * 1024;
 
 /// Nor one that is stored in more than this. That bounds the working memory of V8 for it, which [`Snapshot::takes`] does not
 /// know: the most that stayed was 2.8 times what is stored.
+///
+/// With [`KeepReady::Everything`] only the room for heaps bounds a state, see [`heap::can_be_ahead`]. The rest is memory, and the
+/// service has asked for that.
 const MOST_STORED: usize = 32 * 1024 * 1024;
 
 /// A run that was accepted.
@@ -72,29 +77,37 @@ struct Fits {
     array_buffer_bytes: usize,
     /// [`Snapshot::number`]
     state: Option<u64>,
+    /// It is not forgotten if no run comes: [`KeepReady::Everything`].
+    stays: bool,
 }
 
 impl Fits {
     /// `None` if no isolate is made ahead for such a run.
     fn of(program: &Program) -> Option<Self> {
         let limits = &program.limits;
+        let is_too_large = |state: &Snapshot| match program.keep_ready {
+            KeepReady::Nothing => true,
+            KeepReady::Auto => state.takes() > LARGEST_STATE || state.len() > MOST_STORED,
+            KeepReady::Everything => !heap::can_be_ahead(state.held()),
+        };
         let state = match &program.snapshot {
+            None if program.keep_ready == KeepReady::Nothing => return None,
             None => None,
             // V8 ends the process if the limits leave no room for the state.
-            Some(state)
-                if state.takes() > LARGEST_STATE
-                    || state.len() > MOST_STORED
-                    || !state.least_limits().fit(limits) =>
-            {
-                return None;
-            }
+            Some(state) if is_too_large(state) || !state.least_limits().fit(limits) => return None,
             Some(state) => Some(state.number()?),
         };
         Some(Self {
             heap_bytes: limits.heap_bytes,
             array_buffer_bytes: limits.array_buffer_bytes,
             state,
+            stays: program.keep_ready == KeepReady::Everything,
         })
+    }
+
+    /// One without a state is small, and stays too.
+    fn may_be_forgotten(self) -> bool {
+        self.state.is_some() && !self.stays
     }
 }
 
@@ -206,8 +219,10 @@ impl State {
         self.fits.and_then(|fits| fits.state)
     }
 
-    fn knows_a_state(&self) -> bool {
-        self.last_from_a_state.fits.is_some() || self.state().is_some()
+    /// Whether [`look`] could take something away later, if no run comes.
+    fn may_forget_a_state(&self) -> bool {
+        let all = [self.last_from_a_state.fits, self.fits];
+        all.into_iter().flatten().any(Fits::may_be_forgotten)
     }
 }
 
@@ -228,6 +243,12 @@ impl State {
 /// It does not make the work less, only earlier: a process that is busy all the time gains nothing. So none is made while
 /// as many programs are at work as there are processors, the next one counted too. A program that waits for a host function
 /// or a timer is not at work.
+///
+/// **The program can ask for less or for more,** see [`Program::keep_ready`](crate::Program::keep_ready). After one with
+/// [`KeepReady::Nothing`] none is made for others like it. With [`KeepReady::Everything`] the bounds of 64 and 32 MiB do
+/// not hold, and the isolate does not go because no run comes. But never one that would leave a run without room that can still be
+/// accepted: so none for a state that takes more than 360 MiB of the heaps. If the pages that V8 keeps of the run before are in the way, it
+/// is told to give them back.
 ///
 /// `leaving`: V8 could not go on while it made such an isolate, so **the process has to end soon**. The same goes as for
 /// [`Outlet::leaving`](crate::Outlet::leaving), only that no run fails by it at once. That can happen if programs fill
@@ -319,25 +340,26 @@ pub(crate) fn state_is_gone(number: u64) {
     }
 }
 
-/// Nothing is kept of a state that no run has come for between two looks. Without that, a tenant with a run now and then would
+/// Nothing is kept of a state that no run has come for between two looks, unless the service wants [`KeepReady::Everything`]. Without that, a tenant with a run now and then would
 /// keep the memory for good, and pay for loads that nobody uses. What the thread of [`kept_pages`] does each time: that is its
 /// clock. Whether there is something to look for again.
 pub(crate) fn look() -> bool {
     let mut state = lock();
-    if std::mem::replace(&mut state.is_state_seen, true) {
+    let may_go = |fits: Option<Fits>| fits.is_some_and(Fits::may_be_forgotten);
+    if std::mem::replace(&mut state.is_state_seen, true) && may_go(state.last_from_a_state.fits) {
         state.forget_state();
     }
-    if state.state().is_some()
+    if may_go(state.fits)
         && state.place == Place::Ready
         && std::mem::replace(&mut state.is_spare_seen, true)
     {
         state.drop_spare();
     }
-    state.knows_a_state()
+    state.may_forget_a_state()
 }
 
-pub(crate) fn knows_a_state() -> bool {
-    lock().knows_a_state()
+pub(crate) fn may_forget_a_state() -> bool {
+    lock().may_forget_a_state()
 }
 
 /// Hands the run to the spare isolate. Gives it back if there is none for it.
@@ -469,6 +491,7 @@ impl Spare {
         let Fits {
             heap_bytes,
             array_buffer_bytes,
+            stays,
             ..
         } = reserved.fits;
         let snapshot = reserved.snapshot.take();
@@ -480,7 +503,11 @@ impl Spare {
         let (room, pieces) = match &snapshot {
             None => (Room::ahead(heap::ENOUGH_FOR_A_SPARE)?, None),
             Some(snapshot) => (
-                Room::ahead_for_a_state(snapshot.held())?,
+                if stays {
+                    Room::ahead_for_a_large_state(snapshot.held())?
+                } else {
+                    Room::ahead_for_a_state(snapshot.held())?
+                },
                 Some(heap::Pieces::note()),
             ),
         };

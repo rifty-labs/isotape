@@ -1530,6 +1530,26 @@ fn steps_for_isolate(state: usize) -> u64 {
     (NEW_ISOLATE + state).div_ceil(PIECE) as u64
 }
 
+/// Whether every run that can be accepted has room beside so much that is nobody's.
+fn fits_beside_all_runs(nobodys: usize) -> bool {
+    !cfg!(feature = "ptrcomp") || nobodys <= ROOM - SHARED_HEAP_BYTES
+}
+
+/// The most addresses of a state that an isolate is made ahead for: with them [`Room::ahead_for_a_state`] finds room in a
+/// process that has nothing else. [`READ_ONLY`] is more than what V8 has open there for itself, which is nobody's too.
+///
+/// The service has the same bound, for its warning: `MOST_KEPT_READY_MIB` in packages/isotape/src/environment.ts.
+const MOST_AHEAD: usize = 360 * MIB;
+
+const _: () = assert!(
+    !cfg!(feature = "ptrcomp") || MOST_AHEAD + NEW_ISOLATE + READ_ONLY == ROOM - SHARED_HEAP_BYTES
+);
+
+/// Whether an isolate with this state can ever be made ahead.
+pub(crate) fn can_be_ahead(state: Held) -> bool {
+    !cfg!(feature = "ptrcomp") || state.addresses <= MOST_AHEAD
+}
+
 /// Room in the range for the isolate that is being made on this thread. V8 ends the process if it finds none.
 pub(crate) struct Room(());
 
@@ -1568,8 +1588,23 @@ impl Room {
     /// be accepted fits beside it: those have [`SHARED_HEAP_BYTES`] together.
     pub(crate) fn ahead_for_a_state(state: Held) -> Option<Self> {
         let steps = steps_for_isolate(state.addresses);
-        Self::ahead_if(steps, ENOUGH_FOR_A_SPARE, |nobodys| {
-            !cfg!(feature = "ptrcomp") || nobodys <= ROOM - SHARED_HEAP_BYTES
+        Self::ahead_if(steps, ENOUGH_FOR_A_SPARE, fits_beside_all_runs)
+    }
+
+    /// The same for one that is worth an empty store. The run that has just ended had the same state, and V8 keeps its pages for
+    /// a while: two that are large do not fit there.
+    pub(crate) fn ahead_for_a_large_state(state: Held) -> Option<Self> {
+        Self::ahead_for_a_state(state).or_else(|| {
+            let needs = steps_for_isolate(state.addresses) as usize * PIECE + ENOUGH_FOR_A_SPARE;
+            let is_in_the_way = {
+                let heap = lock();
+                heap.leaving == Leaving::No && heap.taken + heap.awaited + needs <= ROOM
+            };
+            if !is_in_the_way {
+                return None;
+            }
+            empty_the_store_beside_the_spare();
+            Self::ahead_for_a_state(state)
         })
     }
 
@@ -1702,9 +1737,14 @@ pub(crate) fn count(isolate: &mut v8::Isolate, only_looks: bool) {
 /// Not if the isolate for that may find no room itself: V8 would end the process. What the caller needs is not there then.
 /// It is not promised here, unlike with [`Room`]: programs that keep to their share would be refused for it.
 pub(crate) fn empty_the_store() {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     // The first to go. That needs no room.
     spare::let_go();
+    empty_the_store_beside_the_spare();
+}
+
+/// The same for the thread that makes the isolate that no run waits for.
+fn empty_the_store_beside_the_spare() {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
