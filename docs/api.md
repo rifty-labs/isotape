@@ -317,15 +317,15 @@ same everywhere.
 
 ```ts signature
 export interface RunOptions {
-  /** Whose program this is. Required. */
+  /** Whose program this is, in at most 1,000 characters. Required. */
   readonly tenant: string;
   /** The program: the source text of an ES module. */
   readonly code: string;
-  /** Other modules the program may import: the exact name it imports, and the source text. */
+  /** Other modules the program may import: the exact name it imports, in at most 1,000 characters, and the source text. */
   readonly modules?: Readonly<Record<string, string>>;
   /** Given to the program as its first argument. */
   readonly input?: unknown;
-  /** Your functions the program may call, by name: its second argument. */
+  /** Your functions the program may call, by name, each in at most 1,000 characters: its second argument. */
   readonly host?: Readonly<Record<string, HostFunction>>;
   readonly limits?: Limits;
   /** Made by `prepare`. Default: plain JavaScript. */
@@ -396,7 +396,7 @@ const b = await isotape.run({
 await isotape.close();
 ```
 
-- **Imports.** `import` and `import()` find a module by its exact name in `modules`. There are no
+- **Imports.** `import` and `import()` find a module by its exact name in `modules`, of at most 1,000 characters. There are no
   paths, no lookup rules and no request to your service while the program runs. A name that is not
   there fails: `import` ends the run with status `'error'`, `import()` rejects.
 - **Every run evaluates the module again.** Nothing at its top level survives from an earlier run.
@@ -1018,7 +1018,7 @@ const result = await isotape.run({
 export interface PrepareOptions {
   /** The source text of an ES module. Your own code only: every program of every tenant starts from what it leaves. */
   readonly trustedCode: string;
-  /** Other modules `trustedCode` may import. Trusted in the same way. */
+  /** Other modules `trustedCode` may import, with names of at most 1,000 characters. Trusted in the same way. */
   readonly modules?: Readonly<Record<string, string>>;
   /** Limits of the setup itself. The same defaults as `run`. */
   readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;
@@ -1521,6 +1521,7 @@ next `input`.
 - Texts do not count there while a run that names them is on its way to the process. They come on top, at most those of
   `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
   how large `code` and `modules` are, nor how many modules there are, so check both before you call `run` with a program of somebody else.
+  Check the names too, before you make an object of them: V8 gets slow with thousands of names in one object that have more than 16,383 characters each.
   Each module costs your service time in each run, also if it is not imported and was sent before: it holds your event loop, and so every tenant. As a hint, on
   one machine that was about 3 µs for each, and twice that when it is sent. So 1,000 modules are a few milliseconds, and 60,000 almost two tenths of a second.
 - **All processes together, with either placement:** your service keeps a copy of each text that a process has, to recognize it when it comes

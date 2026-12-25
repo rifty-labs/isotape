@@ -39,7 +39,12 @@ test("`run` rejects a wrong option, and starts no process for it", async () => {
     ],
     [
       { host: { ["f".repeat(1001)]: () => 1 } },
-      `A name in \`host\` has 1001 characters: "${"f".repeat(50)}…". Allowed: at most 1000. Give the function a shorter one.`,
+      `A name in \`host\` has 1001 characters: "${"f".repeat(50)}…". Allowed: at most 1000. Give it a shorter one.`,
+    ],
+    [
+      // No value is read before all names are known to be short: V8 looks up each, and compares long ones with each other.
+      { modules: { get a(): string { throw new Error("read"); }, ["m".repeat(1001)]: "" } },
+      `A name in \`modules\` has 1001 characters: "${"m".repeat(50)}…". Allowed: at most 1000. Give it a shorter one.`,
     ],
     [{ code: undefined }, "`code` is missing. Allowed: a string, the source text of an ES module."],
     [{ signal: {} }, "`signal` is an object. Allowed: an AbortSignal."],

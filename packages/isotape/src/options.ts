@@ -30,10 +30,9 @@ export function placesFor(machineBytes: number, containerBytes: number | undefin
 }
 
 /**
- * How long the names of tenants and of host functions may be. V8 hashes one of more than 16,383 characters by its length
- * alone, so many of one length would be compared with each other at each look: those of tenants here, those of functions
- * in the worker. No honest name comes near this. Those of modules need no such bound: the worker has them in a map
- * of its own that hashes all of a name, and here they are in none.
+ * How long the names of tenants, modules and host functions may be. V8 hashes one of more than 16,383 characters by its
+ * length alone, so many of one length would be compared with each other at each look, in a map or in an object. No honest
+ * name comes near this.
  */
 export const MOST_NAME = 1000;
 
@@ -122,7 +121,6 @@ export function readRunOptions(options: RunOptions): RunRequest {
   if (environment !== undefined && state === undefined) throw wrong("environment", environment, "what `prepare` resolved with");
   if (signal !== undefined && !isSignal(signal)) throw wrong("signal", signal, "an AbortSignal");
   const functions = readTable(host, "host", "function", "an object with your functions by name");
-  for (const [name] of functions) if (name.length > MOST_NAME) throw tooLong("A name in `host`", name, "Give the function a shorter one");
   return {
     // Kept for as long as the tenant's process, or a function that holds its `context`.
     tenant: copyOf(tenant),
@@ -268,6 +266,10 @@ function readTable<Kind extends keyof Kinds>(
   // Of a class instance the methods would be missing, of a `Map` everything.
   if (typeof table !== "object" || table === null || !isPlain(Object.getPrototypeOf(table))) {
     throw wrong(option, table, `${allowed}, as a plain object`);
+  }
+  // Before `entries`, which looks up each name.
+  for (const name of Object.keys(table)) {
+    if (name.length > MOST_NAME) throw tooLong(`A name in \`${option}\``, name, "Give it a shorter one");
   }
   const entries = Object.entries(table);
   for (const [name, value] of entries) {

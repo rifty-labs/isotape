@@ -6,6 +6,7 @@ type Method = (this: unknown, ...all: unknown[]) => unknown;
 /**
  * How many things the service goes over in `during`: each step of a loop over an array, a map or a set, and all of an array
  * that is searched or moved. This stands for the time of that, which no test can measure.
+ * It does not see what V8 goes over itself: the gaps that deleted keys leave in a map or a set.
  */
 export function countWalks(during: () => void): number {
   let steps = 0;
