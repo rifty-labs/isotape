@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { ProtocolError } from "../../src/protocol/errors.ts";
+import { cutBody } from "../../src/protocol/frame.ts";
 import {
   type Answer,
   Kind,
@@ -20,9 +21,10 @@ import {
   writeStart,
 } from "../../src/protocol/messages.ts";
 import { encodeInput } from "../../src/protocol/session.ts";
-import { HEADER_BYTES, Writer } from "../../src/protocol/wire.ts";
+import { ALIGNED_FROM, HEADER_BYTES, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
 import { build, hex, vectors } from "./vectors.ts";
+import { bodyOf, longBytes, writeWorkerValue } from "./worker-value.ts";
 
 const noSharedBytes = () => undefined;
 
@@ -114,20 +116,26 @@ for (const { name, kind, body: bytes, error } of vectors.wrongToService) {
   });
 }
 
-/** What crosses in the vectors, without the names of the cases. */
+/**
+ * What crosses in the vectors, without the names of the cases, and one message in frames, for what the vectors do not have:
+ * the headers, and a place of long bytes.
+ */
 function format(): string {
-  return JSON.stringify(vectors, (key, value) => (key === "name" || key === "about" ? undefined : value));
+  const long = bodyOf((writer) => (writer.varint(200), writer.varint(1), writeWorkerValue(writer, [longBytes(ALIGNED_FROM, 1)])));
+  const frames = cutBody(Kind.call, 300, long).flat().map((piece) => Buffer.from(piece).toString("hex"));
+  return JSON.stringify([vectors, frames], (key, value) => (key === "name" || key === "about" ? undefined : value));
 }
 
 test("the format of the messages does not change without the number of the protocol", () => {
-  const known = { version: 2, vectors: "0d832b593947b1624e5b1b151a6a98aca7c0a1871370e33e45ae753d1001af71" };
-  const now = { version: PROTOCOL_VERSION, vectors: createHash("sha256").update(format()).digest("hex") };
+  const known = { version: 2, format: "2fbb8ce92caa5c4758396f79e202a659de6c21d8079288659c66dde9153a926e" };
+  const now = { version: PROTOCOL_VERSION, format: createHash("sha256").update(format()).digest("hex") };
   assert.deepEqual(
     now,
     known,
-    "vectors.json is not the one that this number was given to. If messages look different now, or mean something else, raise " +
-      "PROTOCOL_VERSION by one in crates/isotape-protocol/src/message.rs and in packages/isotape/src/protocol/messages.ts, and in the " +
-      "greetings of vectors.json. Then write number and hash here. Write the hash alone only if you have added cases for what was true before.",
+    "vectors.json, or the message in frames above, is not the one that this number was given to. If messages look different now, " +
+      "or mean something else, raise PROTOCOL_VERSION by one in crates/isotape-protocol/src/message.rs and in " +
+      "packages/isotape/src/protocol/messages.ts, in the greetings of vectors.json and in docs/protocol.md. Then write number and " +
+      "hash here. Write the hash alone only if you have added cases for what was true before.",
   );
 });
 
