@@ -51,12 +51,14 @@ pub(super) fn install() -> io::Result<()> {
     // SAFETY: a zeroed `sigaction` is a valid value; the fields that matter are set below.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = on_refused as *const () as usize;
-    // On the thread's signal stack if it has one: the stack may be nearly full. And SIGSYS is not blocked meanwhile: the
-    // handler can wait for another thread, and what comes for this one then may make a call that has to be answered too.
-    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
+    // On the thread's signal stack if it has one: the stack may be nearly full.
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
     // SAFETY: `on_refused` has the signature SA_SIGINFO asks for and only does what a signal
-    // handler may do. The set holds SIGSYS alone; it is written before it is read.
+    // handler may do. `set` holds SIGSYS alone; it is written before it is read.
     unsafe {
+        // No signal comes while it runs, which is a millisecond at most. Another handler could make a call that has to be
+        // answered too, and that one would end the process. And the signal stack may have no room for two.
+        libc::sigfillset(&mut action.sa_mask);
         if libc::sigaction(libc::SIGSYS, &action, std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }

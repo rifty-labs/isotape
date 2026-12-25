@@ -1059,7 +1059,7 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
 
 /// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a
 /// moment then, three times: the C library starts a thread with all signals blocked, V8's allocator
-/// blocks them all while it holds its lock, and the kernel blocks SIGSYS while our handler answers a call.
+/// blocks them all while it holds its lock, and the kernel blocks them all while our handler answers a call.
 /// So this waits for the thread itself. If it sleeps with SIGSYS alone blocked, it will stay so.
 #[cfg(target_os = "linux")]
 #[track_caller]

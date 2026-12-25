@@ -30,6 +30,7 @@ pub fn main() -> ExitCode {
             wakes,
             waits,
             interrupted_waits,
+            endless_waits,
             many_threads,
             early_thread,
             late_thread,
@@ -69,6 +70,7 @@ pub fn main() -> ExitCode {
             it_cannot_wake_others,
             an_answered_wait_leaves_the_error_number_alone,
             an_answered_wait_lets_other_calls_be_answered,
+            a_signal_during_an_answered_wait_ends_it_with_the_reason,
             many_threads_have_random_numbers,
             threads_may_read_files_during_the_lock,
             a_file_open_during_the_lock_shares_its_number_with_nobody,
@@ -777,15 +779,29 @@ fn an_answered_wait_leaves_the_error_number_alone() {
 }
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
+/// In no file, unlike [`IN_THE_FILE`]: so this wakes nobody in the process of another test.
+static NOBODY_WAITS: AtomicU32 = AtomicU32::new(0);
+
+fn wait_a_moment() {
+    let place = NOBODY_WAITS.as_ptr() as u64;
+    let _ = call(
+        libc::SYS_futex,
+        [place, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+    );
+}
 
 /// Makes a call that has to be answered.
 extern "C" fn tick(_: c_int) {
-    // SAFETY: the place is that of this thread, and nobody has a reference to it.
-    let before = unsafe { libc::__errno_location().read() };
-    wake_shared();
+    let place = NOBODY_WAITS.as_ptr() as u64;
+    let wake = libc::FUTEX_WAKE as u64;
+    // SAFETY: the place is that of this thread, and nobody has a reference to it. The call takes a number of one that is
+    // never gone.
+    unsafe {
+        let before = libc::__errno_location().read();
+        libc::syscall(libc::SYS_futex, place, wake, 1, 0, 0, 0);
+        libc::__errno_location().write(before);
+    }
     TICKS.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: as above.
-    unsafe { libc::__errno_location().write(before) };
 }
 
 fn interrupted_waits(_: &[String]) {
@@ -797,17 +813,8 @@ fn interrupted_waits(_: &[String]) {
         it_interval: moment,
         it_value: moment,
     };
-    // The one that Rust makes has no room for a handler inside a handler.
-    let room = Vec::leak(vec![0_u8; 256 * 1024]);
-    let stack = libc::stack_t {
-        ss_sp: room.as_mut_ptr().cast(),
-        ss_flags: 0,
-        ss_size: room.len(),
-    };
-    // SAFETY: `tick` does only what a signal handler may do, `often` and `stack` live until the calls are over, and nobody
-    // else uses `room`, which stays.
+    // SAFETY: `tick` does only what a signal handler may do, and `often` lives until the call is over.
     unsafe {
-        assert_eq!(libc::sigaltstack(&stack, std::ptr::null_mut()), 0);
         assert_ne!(
             libc::signal(libc::SIGALRM, tick as *const () as usize),
             libc::SIG_ERR
@@ -818,12 +825,10 @@ fn interrupted_waits(_: &[String]) {
         );
     }
     lock(&[]);
-    let place = &raw const IN_THE_FILE as u64;
-    while TICKS.load(Ordering::Relaxed) < 100 {
-        let _ = call(
-            libc::SYS_futex,
-            [place, libc::FUTEX_WAIT as u64, 7, 0, 0, 0],
-        );
+    // Some came before the lock.
+    let before = TICKS.load(Ordering::Relaxed);
+    while TICKS.load(Ordering::Relaxed) < before + 100 {
+        wait_a_moment();
     }
     say("done");
 }
@@ -831,6 +836,27 @@ fn interrupted_waits(_: &[String]) {
 /// The wait is one inside the handler of the lock, and another signal may come then.
 fn an_answered_wait_lets_other_calls_be_answered() {
     run("interrupted_waits", &[]).assert_ok("done\n");
+}
+
+fn endless_waits(_: &[String]) {
+    lock(&[]);
+    say("ready");
+    loop {
+        wait_a_moment();
+    }
+}
+
+/// The stack for signals has room for one handler, not for one inside another.
+fn a_signal_during_an_answered_wait_ends_it_with_the_reason() {
+    let mut child = command("endless_waits", &[]).spawn().unwrap();
+    assert_eq!(first_line(&mut child), "ready");
+    // SAFETY: no pointers. Nobody has waited for the child, so the number is still its own.
+    let sent = unsafe { libc::kill(child.id() as c_int, libc::SIGSYS) };
+    assert_eq!(sent, 0);
+    let end = end(child);
+    assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
+    let said = "isotape: the worker process ends: another process sent it SIGSYS\n";
+    assert_eq!(end.stderr, said);
 }
 
 fn many_threads(_: &[String]) {
