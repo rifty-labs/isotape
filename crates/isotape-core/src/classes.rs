@@ -57,6 +57,8 @@ const LONGEST_NAMES: usize = 1024;
 
 /// What was found out while one value is read. No code of the program runs meanwhile, so it stays true.
 pub(crate) struct Classes<'s> {
+    /// Whether the check has passed. Before, and where no words are read at all, nobody may ask for one.
+    are_tried: bool,
     /// How many objects are still to be read without a look at their class.
     no_look: u32,
     places: Vec<Option<Seen<'s>>>,
@@ -71,12 +73,10 @@ pub(crate) struct Classes<'s> {
 impl Classes<'_> {
     /// Before the first in a process, the words are tried: see [`check`].
     pub(crate) fn new(scope: &mut v8::PinScope<'_, '_>) -> Self {
+        let are_tried = check(scope);
         Self {
-            no_look: if check(scope) {
-                NO_LOOK_FIRST
-            } else {
-                u32::MAX
-            },
+            are_tried,
+            no_look: if are_tried { NO_LOOK_FIRST } else { u32::MAX },
             places: Vec::new(),
             empty: None,
             known: 0,
@@ -242,12 +242,12 @@ impl<'s> Classes<'s> {
     pub(crate) fn may_have(names: u32) -> bool {
         names <= MOST_NAMES
     }
-}
 
-/// Whether an element of `array` can be a getter. V8 has a getter only in arrays whose elements it keeps as a table, as it
-/// does those with an index far behind the others.
-pub(crate) fn may_have_getters(array: v8::Local<'_, v8::Object>) -> bool {
-    !words::ARE_READ || words::elements_are_a_table(array)
+    /// Whether an element of `array` can be a getter. V8 has a getter only in arrays whose elements it keeps as a table, as
+    /// it does those with an index far behind the others.
+    pub(crate) fn may_have_getters(&self, array: v8::Local<'_, v8::Object>) -> bool {
+        !self.are_tried || words::elements_are_a_table(array)
+    }
 }
 
 /// What we read of V8's memory. Each address is used at once: every function begins with the handle, and nothing in here
@@ -682,6 +682,8 @@ mod tests {
                         let mut message = Vec::new();
                         let end = codec::walk(scope, control, |values| {
                             values.classes.no_look = no_look;
+                            // The usual way does without any word of V8's memory, so each element is asked for too.
+                            values.classes.are_tried = no_look != u32::MAX;
                             let value = values.own(value);
                             let end = write_value(&mut message, values, &value, most);
                             known += values.classes.known;

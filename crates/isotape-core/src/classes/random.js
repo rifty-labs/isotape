@@ -131,7 +131,8 @@ const change = (all, it) => {
 // Objects made alike, each inside the next. The innermost is read when none of the others has been read to its end.
 const chain = () => {
   const spoil = pick(pick([odd, refused]));
-  const key = pick(["last", "last", "inner"]);
+  // Of many names: only the first getter or setter under a name leads to a class that objects share.
+  const key = pick(["last" + below(30), "last" + below(30), "inner"]);
   let it = null;
   for (let i = 4 + below(9); i > 0; i--) {
     it = { a: 1, inner: it };

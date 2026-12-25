@@ -531,8 +531,8 @@ fn what_cannot_cross_is_refused_with_its_place() {
         .assert_value(r#"[[1,undefined,3],{"a":undefined}]"#);
 }
 
-/// V8 has getters of its own, which are no JavaScript: that of `stack` runs also where no code of the program may. A program
-/// can put it under any name. So it takes every function it can reach, also those behind getters and setters.
+/// V8 has getters of its own, which are no JavaScript: that of `stack` and those of WebAssembly run also where no code of the
+/// program may. A program can put them under any name. So it takes every function it can reach, also those behind getters and setters.
 #[test]
 fn no_function_a_program_can_reach_crosses_as_a_getter() {
     let code = r#"
@@ -559,6 +559,12 @@ fn no_function_a_program_can_reach_crosses_as_a_getter() {
             look(host, "host");
             look([][Symbol.iterator](), "iterator");
             look((async function* () {})(), "generator");
+            // Each passes for a plain object then, and V8 still knows what it is.
+            const wasm = [
+                new WebAssembly.Table({ initial: 3, element: "anyfunc" }),
+                new WebAssembly.Global({ value: "i32" }, 42),
+                new WebAssembly.Memory({ initial: 1 }),
+            ].map((it) => Object.setPrototypeOf(it, Object.prototype));
             const crossed = [];
             const send = async (it, path) => {
                 try {
@@ -568,7 +574,12 @@ fn no_function_a_program_can_reach_crosses_as_a_getter() {
                     if (!error.message.includes("is a getter or setter")) crossed.push(`${path}: ${error.message}`);
                 }
             };
+            // V8's getter looks at the object itself. Did it look at prototypes too, it would find this one everywhere.
+            captured(Object.prototype);
             for (const [get, path] of found) {
+                for (const it of wasm) {
+                    await send(Object.defineProperty(it, "a", { get, enumerable: true, configurable: true }), `wasm ${path}`);
+                }
                 for (const stack of [undefined, 1]) {
                     const as = (it, key) => Object.defineProperty(captured(it, stack), key, { get, enumerable: true });
                     await send(as({ a: 1 }, "a"), path);
@@ -587,6 +598,23 @@ fn no_function_a_program_can_reach_crosses_as_a_getter() {
     });
     let ended = common::answered(program, &Model::Null, false).0;
     ended.assert_value("[true,[]]");
+}
+
+/// The innermost is read first to its end, and by then what is known of its class is used.
+#[test]
+fn a_getter_is_refused_also_in_an_object_whose_class_is_known() {
+    for property in ["set", "get: set"] {
+        let nested = format!(
+            "const set = () => {{}}; let it = null;
+             for (let i = 0; i < 60; i++) {{
+                 it = {{ a: 1, b: it }};
+                 Object.defineProperty(it, 'last', {{ {property}, enumerable: true }});
+             }}
+             export default it"
+        );
+        let place = format!("{}last", "b.".repeat(59));
+        run(&nested).assert_error(&format!("TypeError: `{place}` is a getter or setter."));
+    }
 }
 
 /// It is a getter of V8's own.

@@ -4,8 +4,9 @@
 //! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
 //! before anything is asked of it; the whole walk happens where V8 throws instead of entering
 //! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
-//! at [`Walking`] and do nothing. V8 has one of its own that a program can put under any name: the getter of
-//! `stack`. It finds nothing where [`Values::nobody`] is its `this`, and an array that may have one is looked at closely.
+//! at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
+//! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
+//! [`Values::nobody`], and an array that may have one is looked at closely.
 
 use std::cell::Cell;
 use std::io;
@@ -297,7 +298,8 @@ impl<'s> Values<'_, 's, '_> {
     }
 
     /// An empty object, the `this` of whatever is read from an object. For a value that changes nothing, and V8's
-    /// getter of `stack` finds none there and gives `undefined`, which is then looked at as any other.
+    /// own getters find nothing there: that of `stack` gives `undefined`, which is then looked at as any other, and those of
+    /// WebAssembly throw.
     fn nobody(&mut self) -> v8::Local<'s, v8::Object> {
         let scope = &*self.scope;
         *self.nobody.get_or_insert_with(|| v8::Object::new(scope))
@@ -482,7 +484,7 @@ impl<'s> Source for Values<'_, 's, '_> {
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
         let array = array.cast::<v8::Object>();
         let element = self.read(array.get_index(self.scope, index))?;
-        if element.is_undefined() || classes::may_have_getters(array) || self.arrays_inherit() {
+        if element.is_undefined() || self.classes.may_have_getters(array) || self.arrays_inherit() {
             self.has_value(array, |scope| {
                 v8::Integer::new_from_unsigned(scope, index).into()
             })?;
