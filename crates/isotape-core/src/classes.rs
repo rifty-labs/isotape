@@ -301,7 +301,7 @@ mod words {
         kind == PLAIN && bits & IS_TABLE == 0
     }
 
-    fn class(object: v8::Local<'_, v8::Object>) -> u32 {
+    pub(super) fn class(object: v8::Local<'_, v8::Object>) -> u32 {
         // SAFETY: whatever lies on V8's heap begins with its class. The address comes from the handle just now, and nothing
         // here can move the object.
         unsafe { address(object).wrapping_add(CLASS).cast::<u32>().read() }
@@ -451,9 +451,10 @@ mod tests {
             object: v8::Local<'s, v8::Object>,
         ) {
             if self.at == Some(self.passed) {
-                let before = words::mixed(object);
-                scope.low_memory_notification();
-                self.has_moved = words::mixed(object) != before;
+                let before = words::class(object);
+                // One collection: a second one could move it back.
+                scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Full);
+                self.has_moved = words::class(object) != before;
             }
             self.passed += 1;
         }
@@ -463,8 +464,8 @@ mod tests {
     #[test]
     fn a_class_may_move_in_the_middle_of_a_message() {
         let name = "classes::tests::a_class_may_move_in_the_middle_of_a_message";
-        // Otherwise V8 moves only what lies on pages with much garbage.
-        if !is_alone_with_flag(name, "--compact-on-every-full-gc") {
+        // Otherwise V8 moves only what lies on pages with much garbage, and does not collect when a test asks for it.
+        if !is_alone_with_flag(name, "--compact-on-every-full-gc --expose-gc") {
             return;
         }
         in_a_run(
