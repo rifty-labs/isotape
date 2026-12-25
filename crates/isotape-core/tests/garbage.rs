@@ -121,22 +121,51 @@ impl Actor {
     fn has_ended(&self) -> bool {
         self.says.try_recv().is_ok()
     }
+
+    /// Until somebody has collected after `before`. If nobody is ever asked, this one ends with `wall`.
+    #[track_caller]
+    fn runs_until_asked(&self, before: u32) {
+        while collected() == before {
+            assert!(!self.has_ended(), "nobody was asked");
+            std::thread::yield_now();
+        }
+    }
+
+    #[track_caller]
+    fn assert_can_be_cancelled(self) {
+        self.run.cancel();
+        let Ok(Said::Ended(ended)) = self.says.recv() else {
+            panic!("it calls nothing")
+        };
+        assert!(
+            matches!(ended.outcome, Outcome::Cancelled),
+            "{:?}",
+            ended.outcome
+        );
+    }
 }
 
 fn collected() -> u32 {
     counts().collected_when_asked
 }
 
-/// One long loop, with no `await` in it. From <https://github.com/rifty-labs/isotape/issues/56>.
+/// A program with no `await` in it. From <https://github.com/rifty-labs/isotape/issues/56>. It loops without an end, so it cannot be
+/// over before the watchdog looks, and it holds 80 MiB for as long as that takes. With much more V8 would collect of its own
+/// accord, and nobody would have to be asked.
 #[test]
 fn a_loop_that_never_waits_is_reached() {
     let _alone = alone();
     let before = collected();
-    let program = "const N = 100_000, w = new Array(N);
-        for (let i = 0; i < 2e7; i++) w[i % N] = { a: i, b: [i, i + 1] };
-        return w.reduce((sum, { a, b }) => sum + b[1] - a, 0)";
-    Actor::start(1, program).assert_ends_with("100000");
-    assert!(collected() > before);
+    let program = "const one = new Array(1000).fill(0.5);
+        let all = Array.from({ length: 8200 }, () => one.slice());
+        // The program says what it holds when V8 collects the small garbage.
+        let last;
+        for (let i = 0; i < 2e6; i++) last = [i];
+        all = null;
+        for (;;);";
+    let program = Actor::start(1, program);
+    program.runs_until_asked(before);
+    program.assert_can_be_cancelled();
 }
 
 /// So is one that waits for its host. It does not even wake up for it. Neither of the two has collected anything before, so
@@ -173,15 +202,20 @@ fn a_program_that_waits_is_reached() {
     assert!(ended.contains(&"true".to_owned()), "{ended:?}");
 }
 
+/// The heap of this one stays small. It drops them in a loop, and is not over before it was asked.
 #[test]
 fn dropped_buffers_count_too() {
     let _alone = alone();
     let before = collected();
     let program = "const last = [];
-        for (let i = 0; i < 3000; i++) last[i % 40] = new ArrayBuffer(1e6);
+        for (let i = 0; i < 1000; i++) last[i % 40] = new ArrayBuffer(1e6);
+        await host.go();
         return last.length";
-    Actor::start(1, program).assert_ends_with("40");
-    assert!(collected() > before);
+    let program = Actor::start(1, program);
+    let call = program.waits();
+    program.runs_until_asked(before);
+    program.go(call);
+    program.assert_ends_with("40");
 }
 
 /// It has dropped nothing yet when it begins.
@@ -271,33 +305,51 @@ fn a_program_that_takes_and_gives_back_does_not_wake_the_watchdog_each_time() {
     holds.assert_ends_with("100");
 }
 
+/// What it has made since its last small collection is no reason to ask it: the next one takes that for much less.
+#[test]
+fn a_program_is_not_asked_each_time_for_what_it_has_just_dropped() {
+    let _alone = alone();
+    let holds = Actor::start(
+        1,
+        "const buffer = new ArrayBuffer(70 << 20); await host.go(); return buffer.byteLength",
+    );
+    let call = holds.waits();
+    let before = collected();
+    let drops = Actor::start(
+        1,
+        "const make = () => Array.from({ length: 80_000 }, (_, i) => ({ a: i, b: [i, i + 1] }));
+        let n = 0;
+        for (let i = 0; i < 200; i++) { n += make().length; await host.go(); }
+        return n",
+    );
+    for _ in 0..200 {
+        drops.go(drops.waits());
+    }
+    drops.assert_ends_with("16000000");
+    // Two. If all it has made before each wait counted, more than 60. With other sizes it can be asked about 60 times anyway:
+    // when a small collection comes while all of it is alive, each time.
+    let asked = collected() - before;
+    assert!(asked < 20, "{asked}");
+    holds.go(call);
+    holds.assert_ends_with("73400320");
+}
+
 /// It hears that only after the collections, and has a second for it among strangers. Else its thread is lost, and with it
 /// the process: `Line::leaving`. The arrays, one inside the other, come in one step, so nobody asks for less of them. V8 cannot
-/// share the work of such a chain between its threads. There are only as many as take a tenth of that second or less: most of what the
-/// program holds is in the buffers.
+/// share the work of such a chain between its threads. There are only as many as take a tenth of that second or less, and the
+/// buffers make it enough to be asked. With 45 of them V8 would collect of its own accord if the watchdog looks late.
 #[test]
 fn a_program_that_is_stopped_while_it_collects_keeps_its_thread() {
     let _alone = alone();
     let beside = Actor::start(2, "await host.go(); return 1");
     let call = beside.waits();
     let before = collected();
-    let program = "const buffers = Array.from({ length: 60 }, () => new ArrayBuffer(1e6));
+    let program = "const buffers = Array.from({ length: 35 }, () => new ArrayBuffer(1e6));
         const N = 1e6, chain = JSON.parse('['.repeat(N) + ']'.repeat(N));
         for (;;) if (chain.length + buffers.length === 0) return 1";
     let stopped = Actor::of(1024 * MIB, 1, program, Program::among_strangers);
-    while collected() == before {
-        assert!(!stopped.has_ended());
-        std::thread::yield_now();
-    }
-    stopped.run.cancel();
-    let Ok(Said::Ended(ended)) = stopped.says.recv() else {
-        panic!("it calls nothing")
-    };
-    assert!(
-        matches!(ended.outcome, Outcome::Cancelled),
-        "{:?}",
-        ended.outcome
-    );
+    stopped.runs_until_asked(before);
+    stopped.assert_can_be_cancelled();
     assert_eq!(collected(), before + 1);
     beside.go(call);
     beside.assert_ends_with("1");
