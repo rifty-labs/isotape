@@ -571,7 +571,7 @@ scenes! {
 
     /// There is room enough in all. But in a range full of holes the isolate would sooner or later be in the only place for
     /// what a run needs, and V8 does not always ask before it gives up. So there is none.
-    fn a_spare_isolate_has_no_part_in_holes() {
+    fn there_is_no_spare_isolate_in_a_range_full_of_holes() {
         let text = |mib: usize| {
             state_of(&format!("globalThis.text = 'ab'.repeat({mib} << 19); text.indexOf('c')"))
         };

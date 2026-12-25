@@ -478,7 +478,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
             counts::spare_dropped();
-            spare.give_up();
+            heap::give_up(spare);
         }
     });
     let Some(share) = share else {
@@ -489,7 +489,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         drop(program);
         drop(running);
         if let Some(spare) = spare {
-            spare.give_up();
+            heap::give_up(spare);
         }
         return None;
     };

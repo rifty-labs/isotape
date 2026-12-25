@@ -33,7 +33,9 @@
 //!
 //! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
 //! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
-//! limit `memory`. An isolate that no run waits for never has a part in that: see [`has_a_place`].
+//! limit `memory`. An isolate that no run waits for is never in the only place for a large object: see [`has_a_place`]. But what was
+//! made while it was there lies elsewhere than it would without it, as beside any run. So when it is gone it can leave a hole of
+//! its own size instead of a longer place.
 //!
 //! The functions V8 calls here run under its locks. They allocate nothing, do not call V8, and hold our
 //! lock for a few steps only.
@@ -1192,9 +1194,13 @@ const LARGEST_OBJECT: usize = (1 << 30) + BLOCK;
 
 /// Whether the range has a place for the largest object there can be, and for `more` beside it.
 ///
-/// Only then is there an isolate that no run waits for. So it is never in the only place for what a run needs, and nobody has
-/// to find out that it is: V8 does not always ask us before it gives up. Small objects of a program do not matter here. V8
+/// Only then is there an isolate that no run waits for. So it is never in the only place for the next object of a run, and nobody
+/// has to find out that it is: V8 does not always ask us before it gives up. Small objects of a program do not matter here. V8
 /// takes the smallest place that is large enough, so they fill up the holes.
+///
+/// It says nothing of the object after that. While that isolate is there others are made beside it, and it leaves a hole when it
+/// goes, as any run does. A place for all that the shares may still open would mean next to no such isolates, and programs that
+/// give back what they have would still spoil it.
 ///
 /// `more` can come from a state, and what that says need not be true.
 pub(crate) fn has_a_place(more: usize) -> bool {

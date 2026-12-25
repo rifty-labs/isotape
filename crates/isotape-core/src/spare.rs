@@ -284,10 +284,11 @@ pub(crate) fn let_go() {
 /// If it has to go: returns when it is gone. Else a program could be refused memory only because of it. One that is still being
 /// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
-/// Not for one that a run was handed. That run may wait for others, and before it does it calls [`Spare::give_up`].
+/// If a run was just handed it: returns when it is that run's, or gone. Until then it counts as nobody's, beside the share of the
+/// run. That takes next to no time: a run that has to wait for others gives it up before.
 pub(crate) fn wait_until_it_is_gone() {
     let mut state = lock();
-    while state.place == Place::Unwanted && !state.is_lost {
+    while matches!(state.place, Place::Unwanted | Place::Taken) && !state.is_lost {
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -454,18 +455,12 @@ impl Spare {
                 Place::Unwanted => {
                     drop(state);
                     counts::spare_dropped();
-                    self.give_up();
+                    heap::give_up(self);
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
             }
         }
-    }
-
-    /// Whoever waits until it is gone waits from here on, also if a run was handed it.
-    pub(crate) fn give_up(self) {
-        lock().place = Place::Unwanted;
-        heap::give_up(self);
     }
 
     /// `None` if there is too little room.
@@ -521,7 +516,7 @@ impl Spare {
         if is_full.get() {
             // The run makes its own, and is stopped there if its limit is too small.
             counts::spare_dropped();
-            spare.give_up();
+            heap::give_up(spare);
             return None;
         }
         Some(spare)
@@ -625,8 +620,9 @@ pub(crate) mod tests {
         wait_until_it_is_gone();
         pretend_one();
         wait_until_it_is_gone();
-        let waits = || {
-            pretend_one_that_goes();
+        let waits = |place| {
+            WAITS.store(0, Ordering::Relaxed);
+            lock().place = place;
             let (says, hears) = mpsc::channel();
             std::thread::spawn(move || {
                 wait_until_it_is_gone();
@@ -635,11 +631,14 @@ pub(crate) mod tests {
             somebody_waits(&hears);
             hears
         };
-        let hears = waits();
-        drop(reserved(None));
-        hears.recv().unwrap();
+        // A run that was handed it has its own share, and it counts twice until it is that run's.
+        for place in [Place::Unwanted, Place::Taken] {
+            let hears = waits(place);
+            drop(reserved(None));
+            hears.recv().unwrap();
+        }
         // One that is lost never goes, and its process ends soon.
-        let hears = waits();
+        let hears = waits(Place::Unwanted);
         is_lost(Lost::OutOfMemory);
         hears.recv().unwrap();
     }
@@ -744,27 +743,6 @@ pub(crate) mod tests {
         pretend_one_that_goes();
         heap::tests::leave_no_place();
         assert_ne!(waits_until_it_is_gone(program, || ()), OK);
-    }
-
-    /// The run may have found out that it has to wait for room. Others that need the place have to know that it is on its way.
-    #[test]
-    fn one_that_its_run_gives_up_has_to_go_before_it_is_gone() {
-        if !is_alone("spare::tests::one_that_its_run_gives_up_has_to_go_before_it_is_gone") {
-            return;
-        }
-        struct Says(mpsc::Sender<bool>);
-        impl Drop for Says {
-            fn drop(&mut self) {
-                self.0.send(has_to_go()).unwrap();
-            }
-        }
-        let mut spare = Spare::make(reserved(None)).unwrap();
-        lock().place = Place::Taken;
-        let (says, hears) = mpsc::channel();
-        // It goes with the isolate.
-        assert!(spare.blank.isolate.set_slot(Says(says)));
-        spare.give_up();
-        assert_eq!(hears.recv(), Ok(true));
     }
 
     #[test]
