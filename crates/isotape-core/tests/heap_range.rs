@@ -1392,6 +1392,38 @@ scenes! {
         beside_large_programs_that_do_not_stop(Program::among_strangers);
     }
 
+    /// Most of what they have is garbage, and only a collection of all of it shows that.
+    fn stopped_programs_are_not_lost_for_their_garbage() {
+        let neighbour = Actor::start(100 * MIB, "const all = [];
+            for (let round = 0; await host.go(); round++) {
+                for (let i = 0; i < 500; i++) {
+                    const some = new Array(1000);
+                    for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                    all[(round * 500 + i) % 2240] = some;
+                }
+            }");
+        let mut call = neighbour.waits().unwrap();
+        let code = long_call(1090, 50_000, "kept.length = 0");
+        let programs = [(); 3].map(|()| Actor::start(1090 * MIB, &code));
+        let calls = programs.each_ref().map(|it| it.waits().unwrap());
+        for (program, call) in programs.iter().zip(calls) {
+            program.go(call);
+        }
+        // Until they are inside of that call.
+        for _ in 0..3 {
+            neighbour.go(call);
+            call = neighbour.waits().unwrap();
+        }
+        for program in &programs {
+            program.run.cancel();
+        }
+        for program in programs {
+            assert_eq!(program.end_for_good().lost, None);
+        }
+        neighbour.go(call);
+        neighbour.waits().unwrap();
+    }
+
     /// The neighbour needs nearly all of its share.
     fn large_programs_in_a_long_call_that_nobody_has_stopped_leave_a_neighbour_its_room() {
         let neighbour = Actor::start(122 * MIB, "await host.go(); const all = [];

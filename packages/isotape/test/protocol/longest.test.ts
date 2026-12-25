@@ -5,7 +5,8 @@ import { test, type TestContext } from "node:test";
 import { cutBody, FrameReader } from "../../src/protocol/frame.ts";
 import { ProtocolError } from "../../src/protocol/index.ts";
 import { findLongest, Kind, readCall, readEnded } from "../../src/protocol/messages.ts";
-import type { Longest } from "../../src/protocol/wire.ts";
+import { Tag, writeValue } from "../../src/protocol/value.ts";
+import type { Longest, Writer } from "../../src/protocol/wire.ts";
 import { cases, type Random } from "./random.ts";
 import { assertSame } from "./same.ts";
 import { bodyOf, longBytes, writeWorkerValue } from "./worker-value.ts";
@@ -130,6 +131,27 @@ test("if the first bytes do not say it whole, the value arrives all the same", (
   const bytes = wire(Kind.call, callOf(value));
   for (let first = 1; first < 40; first++) {
     assert.deepEqual(read(Kind.call, [bytes.subarray(0, first), bytes.subarray(first)]), value);
+  }
+});
+
+test("a value says where its longest bytes are if it may hold some, and only then", () => {
+  const nowhere = Buffer.from([Tag.longInside, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const write = (writer: Writer, value: unknown, says: boolean) => {
+    if (says) writer.raw(nowhere);
+    writeValue(writer, value, () => undefined);
+  };
+  const readBoth = (value: unknown, says: boolean) => {
+    const call = bodyOf((writer) => (writer.raw(new Uint8Array(2)), write(writer, value, says)));
+    const ended = bodyOf((writer) => (writer.u8(0), write(writer, value, says), writer.raw(new Uint8Array(27))));
+    return [() => void readCall(call, Infinity), () => void readEnded(ended, Infinity)];
+  };
+  const long = [new Uint8Array(LONG), new Uint8Array(LONG + 1)];
+  const others = [undefined, null, false, true, 7, 0.5, 7n, "", "Ω", "x".repeat(LONG), new Date(0), new Uint8Array(0), new Uint8Array(LONG - 1)];
+  for (const [values, mayHoldSome] of [[[[], [1], ["Ω", long[0]], {}, { a: 1 }, { a: [] }, ...long], true], [others, false]] as const) {
+    for (const value of values) {
+      for (const right of readBoth(value, mayHoldSome)) right();
+      for (const wrong of readBoth(value, !mayHoldSome)) assert.throws(wrong, { name: "ProtocolError", reason: "bad-field" });
+    }
   }
 });
 

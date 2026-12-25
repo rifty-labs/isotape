@@ -424,13 +424,19 @@ unsafe extern "C" fn collected(
     let mut was_full = is_full;
     let mut after = watched.share.collected(&mut isolate, is_full);
     if after == After::CollectAllNow {
-        // V8 lets a callback collect garbage, and calls neither this one nor `collecting` for that.
-        watched.collecting(true);
-        isolate.low_memory_notification();
-        took();
-        after = watched.share.collected_now(&mut isolate);
-        was_full = true;
-        watched.running.control.collection_ends();
+        after = match watched.share.may_collect_now() {
+            Ok(_turn) => {
+                // V8 lets a callback collect garbage, and calls neither this one nor `collecting` for that.
+                watched.collecting(true);
+                isolate.low_memory_notification();
+                took();
+                let after = watched.share.collected_now(&mut isolate);
+                was_full = true;
+                watched.running.control.collection_ends();
+                after
+            }
+            Err(instead) => instead,
+        };
     }
     match after {
         After::Enough => {}

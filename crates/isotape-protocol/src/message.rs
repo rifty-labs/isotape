@@ -4,8 +4,9 @@ use crate::{
     wire::{ALIGNMENT, Reader, put_bytes, put_text, put_varint, varint_len},
 };
 
-/// Raised with every change of the format; both sides must have the same.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Raised with every change of the format; both sides must have the same. A test in packages/isotape/test/protocol/messages.test.ts
+/// fails if `vectors.json` changes without it.
+pub const PROTOCOL_VERSION: u32 = 2;
 const GREETING: &[u8; 8] = b"isotape\0";
 
 /// The longest name, message, stack or code of a program's error, in UTF-16 units. The writer
