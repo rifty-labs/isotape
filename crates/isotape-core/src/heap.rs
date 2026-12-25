@@ -96,7 +96,8 @@ const STEPS_TO_STOP: usize = 4;
 const LEFT_BY_THE_STOPPED: usize = SLOTS * STEPS_TO_STOP * PIECE + ENOUGH_FOR_A_SPARE / 2;
 
 // With less after those steps the others count as short, and a program would be lost for what it got to stop in: see
-// `takes_from_others`.
+// `takes_from_others`. Many that stop at once can still lose each other. We look at what a piece takes when it is opened,
+// and the next collection of garbage can count large objects for up to twice that: see `addresses_of`.
 const _: () = assert!(ENOUGH_FOR_A_SPARE / 2 >= HEAP_CUSHION);
 
 /// More than those parts of an isolate without a snapshot.
@@ -3993,6 +3994,8 @@ pub(crate) mod tests {
         let rest = SHARED_HEAP_BYTES - lock().taken - HEAP_CUSHION - FREE;
         let grows = share(rest, Held::default());
         finds(&grows, grows.addresses);
+        // They hold little, so it is far from its limit.
+        grows.known_bytes.set(0);
         for program in &near {
             finds(program, program.addresses);
             program.account.stop();
@@ -4004,12 +4007,15 @@ pub(crate) mod tests {
         for program in &near {
             program.may_open(FREE + 2 * PIECE);
         }
+        // Beside all shares, and not only beside those taken yet.
+        assert!(nobodys() <= ROOM - SHARED_HEAP_BYTES - LEFT_BY_THE_STOPPED);
         while grows.may_open(PIECE) {}
+        assert_eq!(grows.more.get(), FREE);
         while near.iter().filter(|it| it.may_open(PIECE)).count() > 0 {}
         assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
     }
 
-    /// Nor for the few steps of others that got some too.
+    /// Nor for the few steps of others that got some too, as long as nothing counts twice: see [`LEFT_BY_THE_STOPPED`].
     #[test]
     fn many_that_stop_do_not_lose_each_other() {
         if !is_alone("heap::tests::many_that_stop_do_not_lose_each_other") {
