@@ -2,9 +2,14 @@
 
 use std::ffi::{CStr, c_int};
 use std::fs;
-use std::io;
-use std::path::Path;
-use std::time::Duration;
+use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::{NO_ROOM_TO_CHECK, NotShown, WORKS, wait};
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
@@ -147,6 +152,100 @@ impl FirstToEnd {
 
     pub fn end(&self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// The process that says whether this macOS ends a process for what the sandbox forbids: `isotape-worker check`. It stands
+/// between this one and that: what it has to do with other processes ends with it, before any worker is used. Dropped, it is
+/// ended.
+pub struct Checker(io::Result<Child>);
+
+impl Checker {
+    /// It takes about as long as the start of a worker, and more on a machine that is busy. It ends by itself before.
+    const LIMIT: Duration = Duration::from_secs(15);
+
+    /// `stand_in` is for tests.
+    pub fn start(stand_in: Option<&str>) -> Option<Self> {
+        let program =
+            stand_in.map_or_else(std::env::current_exe, |program| Ok(PathBuf::from(program)));
+        Some(Self(program.and_then(|program| {
+            Command::new(program)
+                .arg("check")
+                .env_clear()
+                // As for a worker: Ctrl+C is not for it.
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                // Not that of the starter: the service waits until everybody has closed it, and shows its last line.
+                .stderr(Stdio::null())
+                .spawn()
+        })))
+    }
+
+    /// Waits until it has said that all is well. Whatever else it says or does is a reason to use no worker.
+    pub fn verdict(mut self) -> Result<(), NotShown> {
+        let not_shown = |why: &str| {
+            NotShown::Because(format!(
+                "the sandbox for the worker process is not available: it could not be shown that it works. The process \
+                 that tries it out, `isotape-worker check`, {why}. The next run tries it again. If this comes again, \
+                 please report it, with the version of macOS"
+            ))
+        };
+        let checker = match &mut self.0 {
+            Ok(checker) => checker,
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                return Err(NotShown::NoRoom);
+            }
+            Err(error) => return Err(not_shown(&format!("could not start: {error}"))),
+        };
+        let said = Self::listen(checker).map_err(|why| not_shown(&why))?;
+        let status = checker
+            .wait()
+            .map_err(|error| not_shown(&format!("could not be waited for: {error}")))?;
+        match said.trim_end() {
+            WORKS if status.success() => Ok(()),
+            NO_ROOM_TO_CHECK if status.success() => Err(NotShown::NoRoom),
+            why if status.success() && !why.is_empty() => Err(NotShown::Because(why.into())),
+            _ => Err(not_shown(&format!("ended with {status} and did not say"))),
+        }
+    }
+
+    /// All it says until it closes its output, which is when it ends.
+    fn listen(checker: &mut Child) -> Result<String, String> {
+        let Some(mut output) = checker.stdout.take() else {
+            return Err("has no output".into());
+        };
+        let unread = |error| format!("could not be heard: {error}");
+        let began = Instant::now();
+        let mut said = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            let left = Self::LIMIT.saturating_sub(began.elapsed());
+            let [is_ready] = wait([output.as_fd()], Some(left)).map_err(unread)?;
+            if !is_ready {
+                return Err(format!(
+                    "did not answer within {} seconds",
+                    Self::LIMIT.as_secs()
+                ));
+            }
+            match output.read(&mut buffer) {
+                Ok(0) => return Ok(String::from_utf8_lossy(&said).into_owned()),
+                Ok(read) if said.len() + read <= 4096 => said.extend_from_slice(&buffer[..read]),
+                Ok(_) => return Err("said too much".into()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(unread(error)),
+            }
+        }
+    }
+}
+
+impl Drop for Checker {
+    fn drop(&mut self) {
+        if let Ok(checker) = &mut self.0 {
+            // Does nothing to one that was waited for. Nothing else can go wrong with a child.
+            let _ = checker.kill();
+            let _ = checker.wait();
+        }
     }
 }
 

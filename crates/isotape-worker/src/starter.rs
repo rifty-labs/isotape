@@ -54,13 +54,20 @@ const MOST_FILES: libc::rlim_t = 16_384;
 /// The ends of a worker's pipes, in the order the service gets them.
 const PIPES: [&str; 3] = ["stdin", "stdout", "stderr"];
 
+/// What `isotape-worker check` writes to its descriptor 1 if all is well. Otherwise the next one, or the reason.
+#[cfg(target_os = "macos")]
+pub const WORKS: &str = "yes";
+/// The system has no room for the processes that try it.
+#[cfg(target_os = "macos")]
+pub const NO_ROOM_TO_CHECK: &str = "no room";
+
 /// What Node answers to a message with a descriptor.
 const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `runs`: how many one of them may have at a time. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
-/// the machine is short of it, and a file with the system's level.
+/// Ends all workers then. `runs`: how many one of them may have at a time. `for_tests` stands in for what the system says: the MiB a worker may have while
+/// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
 pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     let Ok(runs) = runs.parse::<u32>() else {
         end(&format!("{} is no number of runs", plain(runs)))
@@ -114,7 +121,8 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
         end(&why);
     }
     let level = for_tests.get(1).map(PathBuf::from);
-    let mut starter = Starter::new(program, service, most_threads, level);
+    let checker = for_tests.get(2).copied().map(String::from);
+    let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
@@ -169,6 +177,21 @@ struct Starter {
     killed: Vec<u32>,
     /// The beginning of a line of the service.
     answers: Vec<u8>,
+    /// Whether it was shown that the sandbox works. Until then no pipe of a worker is given to the service.
+    is_checked: bool,
+    /// What shows it, if not this program.
+    checker: Option<String>,
+}
+
+/// Why no worker may be used.
+#[cfg_attr(
+    target_os = "linux",
+    expect(dead_code, reason = "there the lock finds out by itself")
+)]
+enum NotShown {
+    /// The system has no room for the processes that show it. A later try may go well.
+    NoRoom,
+    Because(String),
 }
 
 /// To start a worker.
@@ -186,6 +209,7 @@ impl Starter {
         service: UnixStream,
         most_threads: u64,
         level: Option<PathBuf>,
+        checker: Option<String>,
     ) -> Self {
         Self {
             program,
@@ -205,6 +229,25 @@ impl Starter {
             under_way: VecDeque::new(),
             killed: Vec::new(),
             answers: Vec::new(),
+            is_checked: false,
+            checker,
+        }
+    }
+
+    /// Waits for the checker's word. Without it no worker is used: this process ends, and all workers with it. False if the
+    /// system had no room for it, which says nothing about the sandbox.
+    fn hear_checker(&mut self, checker: Option<system::Checker>) -> Result<bool, String> {
+        match checker.map_or(Ok(()), system::Checker::verdict) {
+            Ok(()) => {
+                self.is_checked = true;
+                Ok(true)
+            }
+            Err(NotShown::NoRoom) => Ok(false),
+            Err(NotShown::Because(why)) => {
+                // The service hears of this process's end in any case.
+                let _ = self.tell(&format!(r#"{{"unavailable":"{}"}}"#, plain(&why)));
+                Err(why)
+            }
         }
     }
 
@@ -475,6 +518,12 @@ impl Starter {
             ref file,
             ..
         } = order;
+        // Beside the first worker, and ready about as soon.
+        let checker = if self.is_checked {
+            None
+        } else {
+            system::Checker::start(self.checker.as_deref())
+        };
         let first = self.first_to_end.as_ref();
         let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
         let spawned = self.spawn(options, file.as_ref());
@@ -483,7 +532,15 @@ impl Starter {
         if let Err(error) = begun.and(ended) {
             self.tell_gap("end-first", &error)?;
         }
+        // Also if there is no worker: the checker has to see its own processes end, and what it says is true for the next one.
+        let is_shown = self.hear_checker(checker);
         match spawned {
+            Ok((mut worker, _)) if !matches!(is_shown, Ok(true)) => {
+                // It is in no list yet, and the service has not heard of it. The end comes at once.
+                kill(&mut worker);
+                let _ = worker.wait();
+                is_shown.map(|_| Some(order))
+            }
             Ok((worker, ends)) => {
                 let mut message = format!(
                     r#"{{"started":{number},"pid":{},"file":{}}}"#,
@@ -516,8 +573,11 @@ impl Starter {
                 }
                 Ok(None)
             }
-            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => Ok(Some(order)),
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                is_shown.map(|_| Some(order))
+            }
             Err(error) => {
+                is_shown?;
                 self.refuse(number, error.raw_os_error().unwrap_or(0))?;
                 Ok(None)
             }
@@ -892,7 +952,7 @@ mod tests {
     #[test]
     fn what_the_system_did_not_say_at_the_beginning_is_asked_again() {
         let (service, _hears) = UnixStream::pair().unwrap();
-        let mut starter = Starter::new("/bin/cat".into(), service, 100, None);
+        let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
         let not_now = || io::Error::other("not now");
         starter
             .bound(Err(not_now()), Err(not_now()), Ok(()))
@@ -913,7 +973,7 @@ mod tests {
     fn a_start_without_room_looks_at_the_workers_at_once() {
         let (service, _hears) = UnixStream::pair().unwrap();
         // One thread is too many.
-        let mut starter = Starter::new("/bin/cat".into(), service, 0, None);
+        let mut starter = Starter::new("/bin/cat".into(), service, 0, None, None);
         let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
         starter.workers.insert(1, worker.unwrap());
         let order = Order {
@@ -945,7 +1005,7 @@ mod tests {
     fn how_much_memory_there_is_is_not_said_if_a_limit_may_be_hidden() {
         let says = |sees_limits: io::Result<()>| {
             let (service, mut hears) = UnixStream::pair().unwrap();
-            let mut starter = Starter::new("/bin/cat".into(), service, 100, None);
+            let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
             let first_to_end = Err(io::Error::other("not now"));
             starter.bound(first_to_end, Ok(400), sees_limits).unwrap();
             assert_eq!(starter.most_memory, Some(400));
