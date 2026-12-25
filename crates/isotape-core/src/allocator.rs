@@ -111,7 +111,7 @@ impl Budget {
     }
 
     /// For a program that is not [among strangers](crate::Program::among_strangers): all that was in this process before
-    /// is of its own tenant. So V8 may get memory as it is where it asks for some that it fills.
+    /// is of its own tenant, or of the worker itself. So V8 may get memory as it is where it asks for some that it fills.
     pub(crate) fn leave_out_zeros(&self) {
         self.gives_zeros.store(false, Ordering::Relaxed);
     }
@@ -302,15 +302,17 @@ mod tests {
             let _last = filled.pop();
             drop(filled);
             let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
-            // SAFETY: this may read bytes that nobody has written. They are read one by one through a `Cell`, and any
-            // value will do.
+            // SAFETY: only `memcmp` below reads them. For C a byte that nobody has written has some value.
             let again = |_| unsafe {
                 v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none).unwrap()
             };
             let stores: Vec<_> = (0..8).map(again).collect();
-            stores
-                .iter()
-                .any(|store| store.iter().any(|byte| byte.get() != 0))
+            let zeros = vec![0_u8; len];
+            stores.iter().any(|store| {
+                let data = store.data().unwrap().as_ptr();
+                // SAFETY: both have `len` bytes.
+                unsafe { libc::memcmp(data, zeros.as_ptr().cast(), len) != 0 }
+            })
         })
     }
 

@@ -101,7 +101,8 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
 
 /// For the calls that honest libraries make and that need not end the process. None for all others.
 fn answer(call: c_long, arguments: [u64; 6]) -> Option<c_int> {
-    let path = path_of(call, &arguments);
+    // SAFETY: `on_refused` has both from the refused call.
+    let path = unsafe { path_of(call, &arguments) };
     if path.is_some_and(is_dispensable) {
         return Some(-libc::EACCES);
     }
@@ -127,7 +128,12 @@ fn answer(call: c_long, arguments: [u64; 6]) -> Option<c_int> {
 }
 
 /// The path that the call would have read.
-fn path_of<'a>(call: c_long, arguments: &[u64; 6]) -> Option<&'a [u8]> {
+///
+/// # Safety
+///
+/// `arguments` are those of `call`, which this thread has made and which was refused. The path may be used until the
+/// thread goes on after it.
+unsafe fn path_of<'a>(call: c_long, arguments: &[u64; 6]) -> Option<&'a [u8]> {
     let path = arguments[arch::path_argument(call)?] as *const c_char;
     // SAFETY: the call that was refused would have read a path from there. If the pointer
     // is wrong, the process ends by SIGSEGV instead of SIGSYS.
@@ -157,7 +163,8 @@ fn name_and_die(refused: &Refused, context: &libc::ucontext_t) -> ! {
         line.text(b" (number ");
         line.number(refused.call as u64, 10);
         line.text(b"), which the sandbox forbids; ");
-        if let Some(path) = path_of(call, &arguments) {
+        // SAFETY: both are from the refused call.
+        if let Some(path) = unsafe { path_of(call, &arguments) } {
             line.text(b"path ");
             line.text(path);
             line.text(b"; ");
@@ -180,8 +187,8 @@ fn name_and_die(refused: &Refused, context: &libc::ucontext_t) -> ! {
 /// that does not come here. So nobody sleeps for long: whoever waits this way has to look again after each time, since
 /// it may always be woken for nothing. A wait with a time limit is not among them, and is not done.
 ///
-/// None if it is another one, or with a limit. That goes for a wait for some of the wakes only, and for a clock where there
-/// is none to go by: the kernel has an error for most of these, and no library that we know makes them.
+/// None if it is another one, or with a limit. That goes for a wait for some of the wakes only, and for a clock with a
+/// plain wait or a wake: the kernel has an error for most of these, and no library that we know makes them.
 fn futex_within_the_process(arguments: [u64; 6]) -> Option<c_int> {
     let [place, operation, number, limit, _, bits] = arguments;
     let moment = libc::timespec {

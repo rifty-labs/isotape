@@ -76,17 +76,16 @@ impl Place<'_> {
         // V8 makes room for a buffer of its own of this length: it collects garbage early or late, tries again and
         // refuses, all as if the bytes were copied. The buffer goes back at once. Nobody has written to it, so it
         // costs addresses and hardly any memory.
+        let watched = isolate::watched(scope);
         // SAFETY: nobody reads it.
-        let room = isolate::watched(scope)
-            .array_buffers
-            .without_zeros(|| unsafe {
-                let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
-                v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none)
-            });
+        let room = watched.array_buffers.without_zeros(|| unsafe {
+            let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
+            v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none)
+        });
         drop(room.ok_or(NoRoom::Buffers)?);
         // The room is still there: only this thread takes from the program's limit, and V8 is not called in between.
         let kept = Box::new(Kept {
-            _held: isolate::watched(scope).hold(len).ok_or(NoRoom::Buffers)?,
+            _held: watched.hold(len).ok_or(NoRoom::Buffers)?,
             _bytes: message.bytes.clone(),
         });
         // SAFETY: the `len` bytes at `data` stay until `let_go` is called, which V8 does once, when nothing of
