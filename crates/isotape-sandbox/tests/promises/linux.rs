@@ -903,8 +903,13 @@ fn waits_until_stdin_ends(_: &[String]) {
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: `stdin` lives until the call is over. It does not wait.
-    while unsafe { libc::poll(&mut stdin, 1, 0) } == 0 {
+    // A test needs a few. The bound is for a handler that answers without a wait: then this process ends, and the test sees
+    // it. Else that would look for ever for a moment when this one sleeps.
+    for _ in 0..30_000 {
+        // SAFETY: `stdin` lives until the call is over. It does not wait.
+        if unsafe { libc::poll(&mut stdin, 1, 0) } != 0 {
+            return;
+        }
         wait_a_moment();
     }
 }
@@ -1398,8 +1403,8 @@ fn arguments_are_checked() {
     run("arguments", &[]).assert_ok("as listed\n");
 }
 
-/// Makes the call of this number the way 32-bit programs do. There 20 is `getpid`, and 202 is `getegid32`. Here they are
-/// `writev` and `futex`.
+/// Makes the call of this number the way 32-bit programs do. There 20 is `getpid`, and 202 is `getegid32`. Here they
+/// are `writev` and `futex`.
 fn other_tables(args: &[String]) {
     if args[0] == "locked" {
         lock(&[]);
