@@ -67,7 +67,7 @@ pub(crate) struct Classes<'s> {
     empty: Option<v8::Local<'s, v8::Object>>,
     /// Objects whose names were not read.
     pub(crate) known: u32,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ptrcomp"))]
     pub(crate) moves: tests::Moves,
 }
 
@@ -78,7 +78,7 @@ impl Default for Classes<'_> {
             places: Vec::new(),
             empty: None,
             known: 0,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "ptrcomp"))]
             moves: tests::Moves::default(),
         }
     }
@@ -171,7 +171,11 @@ impl<'s> Classes<'s> {
         let empty = match self.empty {
             Some(empty) => empty,
             None if check(scope) => *self.empty.insert(v8::Object::new(scope)),
-            None => return Look::Usual,
+            None => {
+                // Not once more for each object of this value.
+                self.no_look = u32::MAX;
+                return Look::Usual;
+            }
         };
         if self.places.is_empty() {
             return Look::Usual;
@@ -361,7 +365,8 @@ mod words {
 static CHECK: Once = Once::new();
 
 /// Ends the process if the words are not where we read them. Once for a process, before the first is used, with objects of
-/// our own. `false` if V8 did not make those, as in a run that is being stopped: then nobody may read a word yet.
+/// our own. `false` if V8 did not make those: then nobody may read a word yet. This does not keep a run that is being stopped
+/// from being read: V8 may well make them there. `Values::shape` in `codec.rs` does, it asks before each value.
 fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
     if words::ARE_READ && !CHECK.is_completed() {
         v8::scope!(let scope, scope);
@@ -382,6 +387,10 @@ fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
 fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str>> {
     use words::{class_has_names, have_one_class, have_the_same_elements};
 
+    #[cfg(all(test, feature = "ptrcomp"))]
+    if tests::V8_MAKES_NONE.take() {
+        return None;
+    }
     let runs = v8::Function::new(
         scope,
         |_: &mut v8::PinScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue| {},
@@ -417,11 +426,6 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
     // A program may have run in here before. V8 notes at the class of `{}` which others came from it, up to a bound, and
     // behind that each object gets a class of its own. So nothing here counts on one class for two objects with names.
     let expected = [
-        // The build compares the version of the crate's bindings. The archive that is linked can be of another.
-        (
-            "another version",
-            v8::V8::get_version() == v8::VERSION_STRING,
-        ),
         ("the class", have_one_class(none, also_none)),
         ("the class with a name", !have_one_class(one, none)),
         ("the class of other names", !have_one_class(one, other)),
@@ -445,6 +449,8 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
 
 #[cfg(all(test, feature = "ptrcomp"))]
 mod tests {
+    use std::cell::Cell;
+
     use isotape_protocol::write_value;
 
     use super::{Classes, GROUP, Look, NO_LOOK_FIRST, Names, PLACES, words};
@@ -453,6 +459,11 @@ mod tests {
     use crate::counts;
     use crate::outcome::Limit;
     use crate::run::tests::{in_a_run, is_alone, is_alone_with_flag};
+
+    thread_local! {
+        /// The next check on this thread gets no objects from V8.
+        pub(super) static V8_MAKES_NONE: Cell<bool> = const { Cell::new(false) };
+    }
 
     /// Makes one random value at each call: lists of objects that were made alike, with something odd here and there.
     /// Between two calls it changes objects of the values before.
@@ -716,6 +727,37 @@ mod tests {
                     write_value(&mut Vec::new(), values, &many, u32::MAX)
                 });
                 assert!(end.is_err() && !super::CHECK.is_completed());
+            },
+        );
+    }
+
+    /// As long as the words were not tried, none is read. Within one message nobody tries again, in the next one they do.
+    #[test]
+    fn without_the_check_all_is_read_the_usual_way() {
+        if !is_alone("classes::tests::without_the_check_all_is_read_the_usual_way") {
+            return;
+        }
+        in_a_run(
+            || {},
+            |scope, control| {
+                let many = run(scope, "Array.from({ length: 100 }, () => ({ a: 1 }))");
+                let mut read = || {
+                    let mut message = Vec::new();
+                    let known = codec::walk(scope, control, |values| {
+                        let many = values.own(many);
+                        write_value(&mut message, values, &many, u32::MAX).unwrap();
+                        values.classes.known
+                    });
+                    (message, known, super::CHECK.is_completed())
+                };
+                // Only the first try fails, so a second one in the same message would show.
+                V8_MAKES_NONE.set(true);
+                let (usual, known, are_tried) = read();
+                assert!(!V8_MAKES_NONE.get(), "nobody tried");
+                assert_eq!((known, are_tried), (0, false));
+                let (message, known, are_tried) = read();
+                assert!(known > 50 && are_tried, "{known}");
+                assert!(message == usual);
             },
         );
     }
