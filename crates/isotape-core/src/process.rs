@@ -113,14 +113,16 @@ struct Bound {
     next: Option<Instant>,
     /// What the last look has found.
     was: Where,
-    /// How many programs had to stop one by one since the process came past the bound.
+    /// How many programs had to stop one by one since all of [`PATIENCE`] was there.
     steps: usize,
-    /// The least that was found since then, and since the last of them had to stop.
+    /// The least that was found since the process came past the bound, and since the last of them had to stop.
     least: Option<[Found; 2]>,
     /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, see [`BACK`].
     waited: Duration,
-    /// When the last look was, and what it has found.
-    last: Option<(Instant, Where)>,
+    /// As much of that went past the bound. The rest went near it.
+    waited_past: Duration,
+    /// When the last look was.
+    last: Option<Instant>,
     /// When a program last came to a process that had none.
     began: Option<Instant>,
     /// It was said that the process takes no more runs.
@@ -284,8 +286,9 @@ impl Place {
     /// Another one may come in its place.
     pub(crate) fn is_free(&self) {
         if !self.is_over.swap(true, Ordering::Relaxed) {
-            RUNS.fetch_sub(1, Ordering::Relaxed);
-            LIMITS.fetch_sub(self.limits, Ordering::Relaxed);
+            // Whoever sees the bound fall has to see that somebody leaves or is gone, and that was said before.
+            RUNS.fetch_sub(1, Ordering::Release);
+            LIMITS.fetch_sub(self.limits, Ordering::Release);
         }
     }
 }
@@ -339,7 +342,8 @@ impl Known {
 
 impl Drop for Known {
     fn drop(&mut self) {
-        KNOWN.fetch_sub(self.0, Ordering::Relaxed);
+        // As for a [`Place`].
+        KNOWN.fetch_sub(self.0, Ordering::Release);
     }
 }
 
@@ -397,6 +401,7 @@ impl Bound {
             steps: 0,
             least: None,
             waited: Duration::ZERO,
+            waited_past: Duration::ZERO,
             last: None,
             began: None,
             is_worn_out: false,
@@ -406,8 +411,8 @@ impl Bound {
 
     /// What docs/api.md has for the runs that are here now, and what the service has given.
     fn may_have(&self) -> isize {
-        let (runs, limits) = (RUNS.load(Ordering::Relaxed), LIMITS.load(Ordering::Relaxed));
-        self.table.sum(runs, limits) + KNOWN.load(Ordering::Relaxed).cast_signed()
+        let (runs, limits) = (RUNS.load(Ordering::Acquire), LIMITS.load(Ordering::Acquire));
+        self.table.sum(runs, limits) + KNOWN.load(Ordering::Acquire).cast_signed()
     }
 
     fn ask_how_much(&mut self) -> io::Result<Found> {
@@ -434,7 +439,8 @@ impl Bound {
         // put the second look off, and neither does a look that comes late.
         let is_new = self
             .next
-            .is_none_or(|next| self.began.is_some_and(|began| began >= next + EVERY));
+            .zip(self.began)
+            .is_some_and(|(next, began)| began >= next + EVERY);
         if is_new {
             self.was = Where::Far;
             self.steps = 0;
@@ -446,20 +452,24 @@ impl Bound {
             _ => Where::Far,
         };
         let was = std::mem::replace(&mut self.was, is);
-        if is != Where::Past {
-            self.steps = 0;
-            self.least = None;
-        }
-        let is_far = is == Where::Far;
-        let (last, was_there) = self.last.replace((now, is)).unwrap_or((now, is));
+        let last = self.last.replace(now).unwrap_or(now);
         let passed = now.saturating_duration_since(last);
-        let delays_no_more = !is_far && are_strangers && !self.is_worn_out;
-        let is_past = [is, was_there].contains(&Where::Past);
-        if !is_new && (is_past || delays_no_more) {
+        let delays_no_more = is == Where::Near && are_strangers && !self.is_worn_out;
+        if !is_new && is == Where::Past {
+            self.waited += passed;
+            self.waited_past += passed;
+        } else if !is_new && delays_no_more {
             self.waited += passed;
         } else {
-            // Only what has passed between two looks that found it so: the bound is high for a moment if many programs come at once.
             self.waited = self.waited.saturating_sub(passed / BACK);
+            self.waited_past = self.waited_past.min(self.waited);
+        }
+        if is != Where::Past {
+            self.least = None;
+            // The bound is high for a moment if many programs come at once: that is no new beginning.
+            if self.waited.is_zero() {
+                self.steps = 0;
+            }
         }
         // The next run would only take the place of one that has just ended.
         let settles = leaves == Leaves::Ended && self.is_patient();
@@ -482,13 +492,14 @@ impl Bound {
             Step::Nothing
         } else if is != Where::Far && was != Where::Far && are_strangers && !self.is_worn_out {
             if is == Where::Near {
-                // Nobody comes any more, so there is an end to those that can still leave.
-                self.waited = Duration::ZERO;
+                // Nobody comes any more, so there is an end to those that can still leave. But what went past the bound is gone.
+                self.waited = self.waited_past;
             }
             Step::NoMore
         } else {
             Step::Nothing
         };
+        self.is_worn_out |= matches!(step, Step::NoMore | Step::All);
         let next = now
             + match is {
                 Where::Far => self.within(EVERY, now),
@@ -499,13 +510,14 @@ impl Bound {
         (step, next)
     }
 
-    /// Between half of it and all. If a tenant knew when we look, it could have many short programs there just then, and the bound would
+    /// Between a fifth of it and all: from half on, whoever has the programs there every three quarters of it would be seen too rarely
+    /// past the bound. If a tenant knew when we look, it could have many short programs there just then, and the bound would
     /// be high each time.
     fn within(&self, most: Duration, now: Instant) -> Duration {
         // The key of the hash is from the system, from before any program, and only these looks use it: no program can read it, and
         // who sees when others are ended sees only one of its results.
         let part = self.dice.hash_one(now) as u32;
-        (most / 2).mul_f64(1.0 + f64::from(part) / f64::from(u32::MAX))
+        (most / 5).mul_f64(1.0 + 4.0 * f64::from(part) / f64::from(u32::MAX))
     }
 
     /// The process is past its bound: whether that has been so for two looks, and nobody is about to give back memory.
@@ -630,7 +642,6 @@ pub(crate) fn act(
         },
         Step::All => true,
     };
-    bound.is_worn_out = true;
     (Some(next), Some(WornOut { all_go }))
 }
 
@@ -675,7 +686,7 @@ mod tests {
         for (excess, most) in [(-NOT_FAR, EVERY), (0, SOON)] {
             let (step, next) = step(excess);
             assert_eq!(step, Step::Nothing);
-            assert!((most / 2..=most).contains(&(next - now)));
+            assert!((most / 5..=most).contains(&(next - now)));
         }
         assert_eq!(step(1), (Step::Nothing, now + AGAIN));
         assert_eq!(step(0).0, Step::Nothing);
@@ -694,8 +705,6 @@ mod tests {
         assert_eq!(step(-NOT_FAR), Step::Nothing);
         assert_eq!(step(1 - NOT_FAR), Step::Nothing);
         assert_eq!(step(1 - NOT_FAR), Step::NoMore);
-        bound.is_worn_out = true;
-        let mut step = |excess| bound.step(at(excess), Nobody, true, now).0;
         assert_eq!(step(0), Step::Nothing, "said once");
         assert_eq!(step(1), Step::Nothing);
         assert_eq!(step(1), Step::All);
@@ -781,36 +790,50 @@ mod tests {
     }
 
     /// A tenant can start many short programs at once, so that the bound is high for a moment, and do so as often as we look: whoever
-    /// knows when that is, is far from the bound each time.
+    /// knows when that is, is within the bound each time. Says how long it lasts if that is so for `lasts` of `every` microseconds.
+    fn until_all_go_with_pulses(
+        are_strangers: bool,
+        within: isize,
+        [every, lasts]: [u128; 2],
+    ) -> Duration {
+        until_all_go(are_strangers, |passed| {
+            let is_within = passed.as_micros() % every < lasts;
+            (if is_within { within } else { 1 }, Ended)
+        })
+    }
+
     #[test]
-    fn nobody_is_far_from_the_bound_only_when_somebody_looks() {
+    fn nobody_is_within_the_bound_only_when_somebody_looks() {
         for are_strangers in [false, true] {
-            for (every, lasts) in [
-                (250, 45),
-                (250, 120),
-                (125, 20),
-                (50, 10),
-                (50, 25),
-                (20, 5),
-            ] {
-                let (mut bound, start) = (bound(), Instant::now());
-                let (mut now, mut far) = (start, 0);
-                let goes = loop {
-                    let is_far = (now - start).as_millis() % every < lasts;
-                    far += u32::from(is_far);
-                    let excess = if is_far { -NOT_FAR } else { 1 };
-                    let (step, next) = bound.step(at(excess), Ended, are_strangers, now);
-                    if step != Step::Nothing {
-                        break now - start;
-                    }
-                    assert!(
-                        now < start + 10 * PATIENCE,
-                        "{every} {lasts}: {far} times far"
-                    );
-                    now = next;
-                };
-                assert!(goes < 5 * PATIENCE, "{every} {lasts}: {goes:?}");
+            for within in [-NOT_FAR, 0] {
+                for pulses in [
+                    [250, 45],
+                    [250, 120],
+                    [125, 20],
+                    [50, 10],
+                    [50, 25],
+                    [20, 5],
+                ] {
+                    let pulses = pulses.map(|ms| ms * 1000);
+                    let went = until_all_go_with_pulses(are_strangers, within, pulses);
+                    // With half of the time past it and one tenant that is 64 seconds, if the looks came evenly.
+                    let most = if are_strangers { 5 } else { 10 };
+                    assert!(went < most * PATIENCE, "{within} {pulses:?}: {went:?}");
+                }
             }
+        }
+    }
+
+    /// The looks are not at one distance from each other most of the time either.
+    #[test]
+    fn no_rhythm_of_pulses_lasts_much_longer_than_others() {
+        const TIMES: u32 = 50;
+        for every in [125_000, 187_500, 250_000] {
+            let all: Duration = (0..TIMES)
+                .map(|_| until_all_go_with_pulses(true, -NOT_FAR, [every, every / 2]))
+                .sum();
+            // Half of the time past it, and a quarter of the other half comes back: 32 seconds.
+            assert!(all / TIMES < 4 * PATIENCE, "{every}: {:?}", all / TIMES);
         }
     }
 
@@ -838,27 +861,101 @@ mod tests {
     /// It has said that it takes no more: those inside have all their time, and one of them that ends is not to take the others with it.
     #[test]
     fn whoever_waited_until_nobody_comes_any_more_waits_again_past_the_bound() {
+        // However long they are near it after that.
+        for near in [Duration::ZERO, 2 * PATIENCE] {
+            let (mut bound, start) = (bound(), Instant::now());
+            let mut now = start;
+            loop {
+                let (step, next) = bound.step(at(0), Ended, true, now);
+                now = next;
+                if step == Step::NoMore {
+                    break;
+                }
+                assert!(now < start + 2 * PATIENCE);
+            }
+            let nearly = now + near;
+            while now < nearly {
+                let (step, next) = bound.step(at(0), Ended, true, now);
+                assert_eq!(step, Step::Nothing, "said once");
+                now = next;
+            }
+            for _ in 0..100 {
+                let (step, next) = bound.step(at(1), Ended, true, now);
+                assert_eq!(step, Step::Nothing);
+                now = next;
+            }
+        }
+    }
+
+    /// Only the time near the bound is given back when the process takes no more runs.
+    #[test]
+    fn whoever_was_past_the_bound_has_no_more_time_there_because_nobody_comes_any_more() {
         let (mut bound, start) = (bound(), Instant::now());
         let mut now = start;
-        loop {
-            let (step, next) = bound.step(at(0), Ended, true, now);
-            now = next;
-            if step == Step::NoMore {
-                break;
+        let mut run = |excess, leaves, lasts| {
+            let (began, mut steps) = (now, Vec::new());
+            while now < began + lasts && !steps.contains(&Step::All) {
+                let (step, next) = bound.step(at(excess), leaves, true, now);
+                steps.push(step);
+                now = next;
             }
-            assert!(now < start + 2 * PATIENCE);
+            steps.retain(|step| *step != Step::Nothing);
+            (steps, now - began)
+        };
+        let nearly_all = PATIENCE - EVERY;
+        assert_eq!(run(1, Ended, nearly_all).0, []);
+        assert_eq!(run(0, Nobody, 3 * SOON).0, [Step::NoMore]);
+        let (steps, went) = run(1, Ended, 2 * PATIENCE);
+        assert_eq!(steps, [Step::All]);
+        assert!(went < 3 * EVERY, "{went:?}");
+    }
+
+    /// What has come back is not taken off a second time when the process takes no more runs.
+    #[test]
+    fn whoever_was_past_the_bound_long_ago_has_all_its_time_when_nobody_comes_any_more() {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        for (excess, leaves, lasts, expected) in [
+            (1, Ended, PATIENCE / 2, None),
+            (-NOT_FAR, Ended, 3 * PATIENCE, None),
+            (0, Nobody, 3 * SOON, Some(Step::NoMore)),
+            (1, Ended, PATIENCE - EVERY, None),
+        ] {
+            let (began, mut found) = (now, None);
+            while now < began + lasts {
+                let (step, next) = bound.step(at(excess), leaves, true, now);
+                if step != Step::Nothing {
+                    assert_eq!(found.replace(step), None);
+                }
+                now = next;
+            }
+            assert_eq!(found, expected, "{excess}");
         }
-        bound.is_worn_out = true;
-        // However long they are near it after that.
-        let nearly = now + 2 * PATIENCE;
-        while now < nearly {
-            now = bound.step(at(0), Ended, true, now).1;
+    }
+
+    /// While no program is there the process is within its bound.
+    #[test]
+    fn a_while_without_programs_gives_the_patience_back() {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        for _ in 0..2 {
+            bound.began = Some(now);
+            let nearly = now + PATIENCE - EVERY;
+            while now < nearly {
+                let (step, next) = bound.step(at(1), Ended, false, now);
+                assert_eq!(step, Step::Nothing);
+                now = next;
+            }
+            now += 5 * PATIENCE;
         }
-        for _ in 0..100 {
-            let (step, next) = bound.step(at(1), Ended, true, now);
-            assert_eq!(step, Step::Nothing);
-            now = next;
-        }
+    }
+
+    /// Else a program could learn from one process when another one looks.
+    #[test]
+    fn two_processes_do_not_look_at_the_same_moments() {
+        let (one, other, now) = (bound(), bound(), Instant::now());
+        let moments = |bound: &Bound| [1, 2, 3].map(|at| bound.within(EVERY, now + at * EVERY));
+        assert_ne!(moments(&one), moments(&other));
     }
 
     /// Near the bound a tenant is within it.
