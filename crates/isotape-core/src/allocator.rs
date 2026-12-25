@@ -282,14 +282,16 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
 mod tests {
     use super::*;
     use crate::counts;
-    use crate::engine;
     use crate::isolate::{Blank, RunIsolate, watched};
     use crate::program::Program;
-    use crate::run::tests::on_a_thread;
+    use crate::run::tests::{is_alone, on_a_thread};
     use std::sync::mpsc;
 
     /// Whether V8 gets bytes that were in a buffer before, where it asks for one that it means to fill: a small one, and
     /// one of many pages. For far larger ones the system is asked each time, so there is nothing to find.
+    ///
+    /// It finds none either if others in this process take the blocks that were freed here, or free many of their own:
+    /// of the empty ones V8's `malloc` keeps 16 for all threads, and gives the others back to the system.
     fn has_old_bytes(scope: &mut v8::PinScope<'_, '_>) -> [bool; 2] {
         [64, 100_000].map(|len| {
             let fill = |_| {
@@ -319,7 +321,10 @@ mod tests {
     /// If V8 ever left a gap in a buffer it means to fill, its program would read there what a neighbour had.
     #[test]
     fn v8_gets_old_bytes_only_for_a_program_alone_in_its_process() {
-        engine::start(engine::abort);
+        if !is_alone("allocator::tests::v8_gets_old_bytes_only_for_a_program_alone_in_its_process")
+        {
+            return;
+        }
         for (is_ahead, is_shared) in [(false, false), (false, true), (true, false), (true, true)] {
             let (says, said) = mpsc::channel();
             on_a_thread(move |running| {
@@ -348,17 +353,27 @@ mod tests {
             let is_old = |found: [bool; 2]| {
                 found == [true; 2] || cfg!(target_os = "macos") && found[0] | found[1]
             };
-            assert!(is_old(ours), "else this test would see none anyway");
+            let run = format!(
+                "[before, ours, after] = {:?}, ahead: {is_ahead}, shared: {is_shared}",
+                [before, ours, after]
+            );
+            // If this fails, `malloc` had nothing old to give, and the test says nothing about what V8 gets.
+            assert!(
+                is_old(ours),
+                "the test sees no old bytes where there must be some: {run}"
+            );
             for found in [before, after] {
-                let is_right = if is_shared {
-                    found == [false; 2]
+                if is_shared {
+                    assert!(
+                        found == [false; 2],
+                        "V8 got old bytes for a program among strangers: {run}"
+                    );
                 } else {
-                    is_old(found)
-                };
-                assert!(
-                    is_right,
-                    "ahead: {is_ahead}, shared: {is_shared}, {found:?}"
-                );
+                    assert!(
+                        is_old(found),
+                        "V8 got zeros for a program alone in its process: {run}"
+                    );
+                }
             }
         }
     }
