@@ -16,7 +16,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
+use crate::{Error, counts, engine, json, late_names, ops, threads, wasm, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -218,6 +218,8 @@ fn evaluate(
     is_made(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     let added_late = wasm::prepare_snapshot(scope)
+        .and_then(|()| json::install(scope))
+        .and_then(|()| json::make(scope))
         .and_then(|()| ops::install(scope))
         .and_then(|()| late_names::watch(scope))
         .expect("no code has run in this context yet that could make this fail");

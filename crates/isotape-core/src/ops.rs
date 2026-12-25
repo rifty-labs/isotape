@@ -18,7 +18,7 @@ use v8::MapFnTo;
 use crate::codec::Walking;
 use crate::run::{RunState, uncaught};
 use crate::timers::Callback;
-use crate::{encoding, output, sys};
+use crate::{encoding, json, output, sys};
 
 type Scope<'s, 'i, 'a> = &'a mut v8::PinScope<'s, 'i>;
 
@@ -216,7 +216,14 @@ pub(crate) fn external_references() -> Cow<'static, [v8::ExternalReference]> {
             message: left_a_job,
         }];
         let others = others.map(|pointer| v8::ExternalReference { pointer });
-        References(functions.chain(listener).chain(others).collect())
+        let json = [json::external_reference()];
+        References(
+            functions
+                .chain(listener)
+                .chain(json)
+                .chain(others)
+                .collect(),
+        )
     });
     Cow::Borrowed(&references.0)
 }

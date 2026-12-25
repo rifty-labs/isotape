@@ -76,6 +76,9 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         forms_used: after.forms_used - before.forms_used,
         forms_refused: after.forms_refused - before.forms_refused,
         forms_made: after.forms_made - before.forms_made,
+        own_forms_used: after.own_forms_used - before.own_forms_used,
+        own_forms_refused: after.own_forms_refused - before.own_forms_refused,
+        own_forms_made: after.own_forms_made - before.own_forms_made,
         answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
         waits_in_vain: after.waits_in_vain - before.waits_in_vain,
@@ -114,6 +117,19 @@ fn a_run_costs_what_is_written_here() {
     };
     assert_eq!(cost(with_module, "1"), (one_more, 0));
 
+    // `JSON.parse` and `JSON.stringify` are made when a program first asks for them, each once.
+    for (code, made) in [
+        ("export default JSON.parse('1')", 1),
+        ("export default JSON.parse('1') * JSON.parse('1')", 1),
+        ("export default JSON.parse(JSON.stringify(1))", 2),
+    ] {
+        let made = Counts {
+            compiles: 2 + made,
+            ..plain
+        };
+        assert_eq!(cost(program(code), "1"), (made, 0), "{code}");
+    }
+
     let state = state("globalThis.one = 1");
     let from_a_state = Counts {
         isolates: 1,
@@ -126,6 +142,9 @@ fn a_run_costs_what_is_written_here() {
         ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
+    assert_eq!(cost(run(), "1"), (from_a_state, 0));
+    // Those of `JSON` too.
+    let run = || program("export default JSON.parse(JSON.stringify(one))").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
 
     // And once each time it sleeps.

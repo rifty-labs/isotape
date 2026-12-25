@@ -26,7 +26,9 @@ use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, host, kept_pages, pages, threads, wasm, watchdog};
+use crate::{
+    Error, counts, engine, guest_error, host, json, kept_pages, pages, threads, wasm, watchdog,
+};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -221,9 +223,10 @@ fn held_by(program: &Program) -> Held {
 }
 
 /// Does now what is done once in a process, so that the first run need not: starts V8, the
-/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. Returns at once.
+/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. There V8 also
+/// compiles the functions around `JSON.parse` and `JSON.stringify`, for all runs. Returns at once.
 ///
-/// For a process that is started before anybody needs it. No code runs in that isolate, and the next
+/// For a process that is started before anybody needs it. No code but ours runs in that isolate, and the next
 /// run gets one of its own as always. It is small and has no share of the heap, so runs that start
 /// meanwhile wait for nothing.
 ///
@@ -238,7 +241,10 @@ pub fn warm_up() -> Result<(), Error> {
         let mut isolate = counts::isolate(params);
         {
             v8::scope!(let scope, &mut isolate);
-            counts::context(scope);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // Without it each run compiles what it needs.
+            let _ = json::make_form(scope);
         }
         heap::give_up(isolate);
     }))
@@ -571,6 +577,7 @@ enum Start {
 /// Our part of a context that did not come out of a snapshot.
 pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     wasm::open(scope)?;
+    json::install(scope)?;
     ops::install(scope)
 }
 
