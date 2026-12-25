@@ -2,7 +2,7 @@
 //! up by `isotape-core`, because V8's own settings are part of the work: the flags, its threads,
 //! the sizes of the heap. Everything else isotape does is what we measure.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use crate::sys::{self, SharedBytes};
 pub struct Bare {
     limits: isotape_core::Limits,
     has_clock: bool,
+    calls_host: bool,
     snapshot: Option<&'static [u8]>,
 }
 
@@ -32,6 +33,10 @@ struct Fresh {
 /// For [`now`], which V8 calls without a pointer to `Bare`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static SHARED: OnceLock<Vec<SharedBytes>> = OnceLock::new();
+thread_local! {
+    /// The call of the host function that has no answer yet.
+    static CALL: Cell<Option<v8::Global<v8::PromiseResolver>>> = const { Cell::new(None) };
+}
 
 impl Side for Bare {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
@@ -148,6 +153,9 @@ impl Bare {
             let this = v8::undefined(scope).into();
             result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
         }
+        if self.calls_host {
+            result = run_with_host(scope, result.cast());
+        }
         assert!(
             result.is_undefined() || result.is_string(),
             "a program gives JSON or nothing"
@@ -251,6 +259,7 @@ impl Bare {
                 ..Default::default()
             },
             has_clock: scenario.has_clock,
+            calls_host: scenario.calls_host,
             snapshot: scenario.snapshot.as_deref().map(build_snapshot),
         }
     }
@@ -291,6 +300,43 @@ fn now(
 ) {
     let started = STARTED.get().expect("set at the start");
     result.set_double(started.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// Calls the function of a program that [calls the host](Scenario::calls_host), and answers its calls until its promise has
+/// the result. An answer comes when the program can do nothing more, as from a service.
+fn run_with_host<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    function: v8::Local<'s, v8::Function>,
+) -> v8::Local<'s, v8::Value> {
+    let host = v8::Object::new(scope);
+    let nothing = v8::Function::new(scope, nothing).expect("V8 makes a function");
+    let key = v8::String::new(scope, "nothing").expect("a short string");
+    host.set(scope, key.into(), nothing.into());
+    let undefined = v8::undefined(scope).into();
+    let promise = function.call(scope, undefined, &[undefined, host.into()]);
+    // V8 has done all that could be done when `call` and `resolve` return.
+    let promise = promise.expect("the program runs").cast::<v8::Promise>();
+    while let Some(call) = CALL.take() {
+        v8::scope!(let scope, scope);
+        let undefined = v8::undefined(scope).into();
+        v8::Local::new(scope, call).resolve(scope, undefined);
+    }
+    assert!(
+        promise.state() == v8::PromiseState::Fulfilled,
+        "the program did not run to its end"
+    );
+    promise.result(scope)
+}
+
+fn nothing(
+    scope: &mut v8::PinScope<'_, '_>,
+    _: v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    let call = v8::PromiseResolver::new(scope).expect("V8 makes a promise");
+    result.set(call.get_promise(scope).into());
+    let before = CALL.replace(Some(v8::Global::new(scope, call)));
+    assert!(before.is_none(), "the program waits for each answer");
 }
 
 fn map_all<'s>(
@@ -366,6 +412,7 @@ mod tests {
             let bare = Bare {
                 limits: Default::default(),
                 has_clock: scenario.has_clock,
+                calls_host: scenario.calls_host,
                 snapshot: None,
             };
             let mut side = UntilResult::of(bare, &scenario);

@@ -505,6 +505,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   that is a string are cut at 8 192 UTF-16 units each; for a thrown value that is not an error, `name`
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
   show them on a page.
+- If WebAssembly caught a value that is not an error and threw it again, `stack` can be empty. If the program caught
+  another exception meanwhile, `stack` can name the place of that one.
 - A `SyntaxError` has the position of the mistake in `stack`.
 - A line of `stack` may name a function and its module but no position, as in `at f (main.js)`. That
   happens when the program has used up its stack: its position is not known then.
@@ -520,8 +522,10 @@ call open and wait for the time to run out. Do not bill anybody on them.
   then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
   the process together, and then the program may have held little itself. One that filled its heap can be behind
   the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
-  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. And a program that
-  broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
+  these names: it says `V8 failed a check of its own` or `V8 says`, and then V8's own words. The line can also say
+  `unknown-owner`: then no program is to blame. V8 kept too much in the process, and isotape does not know for whom, so
+  the runs there had 10 seconds to end. A repeat gets another process and may go well, if your functions can bear a
+  second call. That is a mistake in isotape: please report it. And a program that broke V8 can write a line of its own, so it is cut to 300 characters, and any that is not plain ASCII becomes `?`.
 
 ### Calls that were never sent
 

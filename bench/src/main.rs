@@ -26,6 +26,7 @@ Measures what isotape costs over bare V8. See bench/README.md.
 
 usage: cargo run -p isotape-bench                       measure everything and write a result
        cargo run -p isotape-bench -- try [scenario...]  a short run on any machine, never valid
+                                                        scenarios on request: host-call, host-call-full-heap
        cargo run -p isotape-bench -- show FILE          print a result again
        cargo run -p isotape-bench -- check              build, then run every scenario once, no times
        cargo run --release -p isotape-bench -- spare    isolates made ahead, any machine, never valid";
@@ -141,12 +142,15 @@ fn main() -> ExitCode {
 }
 
 fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
-    let mut all = scenarios::all();
+    if ids.is_empty() {
+        return Ok(scenarios::all());
+    }
+    let mut all = scenarios::every();
     if let Some(id) = ids.iter().find(|id| !all.iter().any(|one| one.id == **id)) {
         let known: Vec<&str> = all.iter().map(|one| one.id.as_str()).collect();
         return Err(format!("no scenario {id}; there are {}", known.join(", ")));
     }
-    all.retain(|one| ids.is_empty() || ids.contains(&one.id.as_str()));
+    all.retain(|one| ids.contains(&one.id.as_str()));
     Ok(all)
 }
 
@@ -495,7 +499,7 @@ fn check() -> Result<(), String> {
         println!("checking {}", program.display());
     }
     let mut identities = Vec::new();
-    for scenario in scenarios::all() {
+    for scenario in scenarios::every() {
         for side in SIDES {
             let mut engine = Engine::start(&programs, side.engine, &scenario)?;
             match scenario.measure {
