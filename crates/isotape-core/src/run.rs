@@ -396,7 +396,6 @@ impl Running {
     }
 
     fn leave(&self, why: Lost) {
-        self.control.memory.javascript.lose();
         let say = || self.outlet.leaving(why);
         match why {
             // Its thread may come back, or there is none.
@@ -405,6 +404,8 @@ impl Running {
                 heap::leave_with_a_lost_thread(say)
             }
         }
+        // After that: no other program can get its slot any more, also if its thread has just come back.
+        self.control.memory.javascript.lose();
     }
 
     /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
@@ -2409,6 +2410,55 @@ pub(crate) mod tests {
         body(scope);
     }
 
+    /// With 3550 it takes V8 more than 20 MiB in one piece. V8 drops the code of an expression that is not used, and equal ones have
+    /// one code together.
+    #[cfg(feature = "ptrcomp")]
+    const MAKE: &str = "const all = [];
+            const make = n => {
+                const it = new RegExp('\\\\p{L}'.repeat(n) + all.length, 'u');
+                const text = '\\u{44f}'.repeat(n + 9) + all.length;
+                all.push(() => it.test(text));
+                for (let k = 0; k < 2; k++) it.test(text);
+                all.forEach(use => use());
+            }; 0";
+
+    #[cfg(feature = "ptrcomp")]
+    const OTHERS: usize = 5;
+
+    /// Programs that leave no more than 36 MiB of the range for machine code, until all [`OTHERS`] and whoever else is counted wait there.
+    #[cfg(feature = "ptrcomp")]
+    fn fill_the_range(leave: &Arc<std::sync::Barrier>) -> Vec<std::thread::JoinHandle<()>> {
+        // One after the other, so that none of these finds too little room itself.
+        (0..OTHERS)
+            .map(|_| {
+                let (fills, has_filled) = mpsc::channel();
+                let leave = leave.clone();
+                let other = std::thread::spawn(move || {
+                    let limits = Limits {
+                        heap_bytes: 256 << 20,
+                        ..Limits::default()
+                    };
+                    let (running, _hears) = running_within(&limits, 1);
+                    in_an_isolate(&running, |scope| {
+                        evaluate(scope, MAKE);
+                        for _ in 0..8 {
+                            let left = code::reserved_bytes() - code::open();
+                            if left > 64 << 20 {
+                                evaluate(scope, "make(3550)");
+                            } else if left > 36 << 20 {
+                                evaluate(scope, "make(400)");
+                            }
+                        }
+                        fills.send(()).unwrap();
+                        leave.wait();
+                    });
+                });
+                has_filled.recv().unwrap();
+                other
+            })
+            .collect()
+    }
+
     /// V8 collects garbage a last time for a buffer too. That needs no room here, and who has filled the range is no reason to wait.
     #[test]
     #[cfg(feature = "ptrcomp")]
@@ -2425,6 +2475,46 @@ pub(crate) mod tests {
                 "let is_refused = false; try { new ArrayBuffer(2 ** 32) } catch { is_refused = true }
                 if (!is_refused) throw 0",
             );
+            assert_eq!(WAITS.get(), 0);
+        });
+    }
+
+    /// V8 collects all garbage of a program now and then. Only two collections with nothing of the program between them can be for a
+    /// piece of machine code.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_waits_for_room_for_machine_code_that_makes_garbage() {
+        if !is_alone("run::tests::nobody_waits_for_room_for_machine_code_that_makes_garbage") {
+            return;
+        }
+        thread_local!(static ALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        unsafe extern "C" fn collected(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            flags: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            assert_eq!(flags, v8::GCCallbackFlags::kNoGCCallbackFlags);
+            ALL.set(ALL.get() + 1);
+        }
+        let (other, _hears) = running(1);
+        collects_in(|scope, _| {
+            other.control.memory.javascript.fill_for_tests();
+            let all = v8::GCType::kGCTypeMarkSweepCompact;
+            scope.add_gc_epilogue_callback(collected, std::ptr::null_mut(), all);
+            // V8 has machine code among the old objects from the beginning. So it seldom collects the new ones in between, which would
+            // say the same.
+            for i in 0..200 {
+                if ALL.get() < 5 {
+                    evaluate(
+                        scope,
+                        &format!(
+                            "new RegExp('\\\\p{{L}}'.repeat(400) + {i}, 'u').test('\\u{{44f}}'.repeat(400)); 0"
+                        ),
+                    );
+                }
+            }
+            assert!(ALL.get() >= 5);
             assert_eq!(WAITS.get(), 0);
         });
     }
@@ -2455,47 +2545,8 @@ pub(crate) mod tests {
         {
             return;
         }
-        // With 3550 it takes V8 more than 20 MiB in one piece. V8 drops the code of an
-        // expression that is not used, and equal ones have one code together.
-        const MAKE: &str = "const all = [];
-            const make = n => {
-                const it = new RegExp('\\\\p{L}'.repeat(n) + all.length, 'u');
-                const text = '\\u{44f}'.repeat(n + 9) + all.length;
-                all.push(() => it.test(text));
-                for (let k = 0; k < 2; k++) it.test(text);
-                all.forEach(use => use());
-            }; 0";
-        const OTHERS: usize = 5;
         let leave = Arc::new(std::sync::Barrier::new(OTHERS + 1));
-        // One after the other, so that none of these finds too little room itself.
-        let others: Vec<_> = (0..OTHERS)
-            .map(|_| {
-                let (fills, has_filled) = mpsc::channel();
-                let leave = leave.clone();
-                let other = std::thread::spawn(move || {
-                    let limits = Limits {
-                        heap_bytes: 256 << 20,
-                        ..Limits::default()
-                    };
-                    let (running, _hears) = running_within(&limits, 1);
-                    in_an_isolate(&running, |scope| {
-                        evaluate(scope, MAKE);
-                        for _ in 0..8 {
-                            let left = code::reserved_bytes() - code::open();
-                            if left > 64 << 20 {
-                                evaluate(scope, "make(3550)");
-                            } else if left > 36 << 20 {
-                                evaluate(scope, "make(400)");
-                            }
-                        }
-                        fills.send(()).unwrap();
-                        leave.wait();
-                    });
-                });
-                has_filled.recv().unwrap();
-                other
-            })
-            .collect();
+        let others = fill_the_range(&leave);
         assert!(code::reserved_bytes() - code::open() <= 36 << 20);
         let (says, waited) = mpsc::channel();
         let hears = on_a_thread(move |running| {
@@ -2511,6 +2562,65 @@ pub(crate) mod tests {
         // It would say that its thread is lost, and that would never say how often it has waited.
         assert_eq!(hears.recv().ok(), None);
         // V8 has collected at least twice for that.
+        assert_eq!(waited.try_recv(), Ok(1));
+        for other in others {
+            other.join().unwrap();
+        }
+    }
+
+    /// V8 needs machine code for each function that a WebAssembly module exports with a signature of its own. If it finds no room for that it
+    /// collects garbage twice, says nothing of a last time, and gives the thread up. Here there is no step left at all, until this one
+    /// waits.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_exports_from_web_assembly_waits_for_one_that_leaves_too() {
+        if !is_alone("run::tests::whoever_exports_from_web_assembly_waits_for_one_that_leaves_too")
+        {
+            return;
+        }
+        const EXPORTS: &str = "const number = n => n < 128 ? [n] : [n & 127 | 128, ...number(n >> 7)];
+            const section = (id, items) => {
+                const all = [number(items.length), items].flat(2);
+                return [id, number(all.length), all].flat();
+            };
+            const each = make => Array.from({ length: 400 }, (_, i) => make(i));
+            const module = new WebAssembly.Module(new Uint8Array([
+                0, 97, 115, 109, 1, 0, 0, 0,
+                section(1, each(i => [96, number(i + 1), 123, Array(i).fill(127), 0].flat())),
+                section(3, each(number)),
+                section(7, each(i => [3, [...String(1000 + i)].slice(1).map(it => it.charCodeAt()), 0, number(i)].flat())),
+                section(10, each(() => [2, 0, 11])),
+            ].flat()));
+            const instance = new WebAssembly.Instance(module);";
+        let leave = Arc::new(std::sync::Barrier::new(OTHERS + 2));
+        let mut others = fill_the_range(&leave);
+        let (fills, has_filled) = mpsc::channel();
+        let leaves = leave.clone();
+        others.push(std::thread::spawn(move || {
+            let (running, _hears) = running(1);
+            in_an_isolate(&running, |scope| {
+                evaluate(scope, MAKE);
+                ONCE_IT_WAITS.set(Some(Box::new(move || {
+                    fills.send(()).unwrap();
+                    leaves.wait();
+                })));
+                while WAITS.get() == 0 {
+                    evaluate(scope, "make(20)");
+                }
+            });
+        }));
+        has_filled.recv().unwrap();
+        let (says, waited) = mpsc::channel();
+        let hears = on_a_thread(move |running| {
+            in_an_isolate(running, |scope| {
+                ONCE_IT_WAITS.set(Some(Box::new(move || {
+                    leave.wait();
+                })));
+                evaluate(scope, EXPORTS);
+                says.send(WAITS.get()).unwrap();
+            });
+        });
+        assert_eq!(hears.recv().ok(), None);
         assert_eq!(waited.try_recv(), Ok(1));
         for other in others {
             other.join().unwrap();

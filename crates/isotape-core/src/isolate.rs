@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::allocator::{self, Budget, Held};
+use crate::code;
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
@@ -48,9 +49,16 @@ impl Watched {
         self.running.control.stop(Stop::Limit(Limit::Memory));
     }
 
+    /// The same for a part of a collection, between which the program goes on.
+    fn collecting_a_part(&self) {
+        if self.array_buffers.collecting() {
+            self.share.collects_for_a_refused_request();
+        }
+    }
+
     /// V8 is about to collect garbage, of the whole heap if `is_full`.
     fn collecting(&self, is_full: bool) {
-        self.array_buffers.collecting();
+        self.collecting_a_part();
         self.share.collecting();
         if is_full {
             self.collects_since.set(Instant::now());
@@ -372,7 +380,7 @@ unsafe extern "C" fn collecting(
     if COLLECTIONS.contains(&kind) {
         watched.collecting(kind == FULL_COLLECTION);
     } else {
-        watched.array_buffers.collecting();
+        watched.collecting_a_part();
     }
 }
 
@@ -412,7 +420,13 @@ unsafe extern "C" fn collected(
     // After V8 has come to its limit it collects garbage first, with this flag, and then makes what it came to it for.
     // A call of its own code may go on for long after that, and no interrupt comes before its end.
     let last_resort = v8::GCCallbackFlags::kGCCallbackFlagLastResort;
-    if flags & last_resort != last_resort {
+    let is_of_its_own_accord = is_full && flags == v8::GCCallbackFlags::kNoGCCallbackFlags;
+    // While there is enough for all nobody would wait, so that costs no interrupt then.
+    if is_of_its_own_accord && !code::is_enough_for_all() {
+        let is_over = || watched.lower_limit(&mut isolate);
+        watched.share.collected_once_more(is_over);
+        watched.share.interrupt(lower_limit, data);
+    } else if flags & last_resort != last_resort {
         watched.lower_limit(&mut isolate);
     }
     let control = &watched.running.control;
@@ -421,7 +435,7 @@ unsafe extern "C" fn collected(
     if is_full {
         control.collection_ends();
     }
-    // Not after any other collection: `lower_limit` has just said that nothing is needed.
+    // Only after the last ones, or a second one: `lower_limit` has just said that nothing else is needed.
     watched.share.wait_for_room_for_code();
 }
 

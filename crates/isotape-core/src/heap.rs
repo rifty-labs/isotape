@@ -51,7 +51,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::allocator::Refusal;
-use crate::limits::HEAP_CUSHION;
+use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
@@ -617,6 +617,7 @@ impl Claim {
             steps_to_stop: Cell::new(4),
             refusal: Refusal::default(),
             waits_for_code: Cell::new(None),
+            has_just_collected: Cell::new(false),
             account: account.clone(),
         }))
     }
@@ -717,6 +718,9 @@ pub(crate) struct Share {
     refusal: Refusal,
     /// V8 collects garbage a last time, and that can be for machine code: how long the program can still wait for room.
     waits_for_code: Cell<Option<Duration>>,
+    /// V8 has collected all garbage of its own accord, and the program has done no step since. See
+    /// [`collected_once_more`](Self::collected_once_more).
+    has_just_collected: Cell<bool>,
     account: Arc<Account>,
 }
 
@@ -828,7 +832,14 @@ impl Share {
     /// V8 is about to collect garbage.
     pub(crate) fn collecting(&self) {
         self.is_collecting.set(true);
-        self.refusal.collecting();
+        if self.refusal.collecting() {
+            self.collects_for_a_refused_request();
+        }
+    }
+
+    /// So not for machine code: we do not refuse that. See [`collected_once_more`](Self::collected_once_more).
+    pub(crate) fn collects_for_a_refused_request(&self) {
+        self.has_just_collected.set(false);
     }
 
     /// V8 has collected garbage, of the whole heap if `is_full`.
@@ -872,8 +883,29 @@ impl Share {
 
     fn last_try_is_over(&self) {
         self.refusal.last_try_is_over();
+        self.has_just_collected.set(false);
         self.waits_for_code.set(None);
         code::has_taken(self.slot);
+    }
+
+    /// V8 has collected all garbage of its own accord. If it finds no room for a piece of machine code, it does so twice, one right after
+    /// the other, and tries again after each. For most it then collects a last time and says so, or does without. But what WebAssembly
+    /// needs to be called it must have, and it gives the program up at once. So after the second one the program waits for room.
+    /// For a request that we have refused V8 does the same, but we know of that, see
+    /// [`collects_for_a_refused_request`](Self::collects_for_a_refused_request).
+    ///
+    /// `says_that_it_is_over`: that what V8 did before this collection is over, which ends any wait for that. The caller has the program do
+    /// that between two steps too.
+    pub(crate) fn collected_once_more(&self, says_that_it_is_over: impl FnOnce()) {
+        let is_second = self.has_just_collected.get();
+        let left = self.waits_for_code.get();
+        says_that_it_is_over();
+        self.has_just_collected.set(true);
+        // One that has filled its own heap is about to be told to stop. Then it has no time for that.
+        if is_second && self.counted() + PIECE < old_heap_of(self.heap_bytes) {
+            self.waits_for_code
+                .set(Some(left.unwrap_or(code::LONGEST_WAIT)));
+        }
     }
 
     /// V8 announces its last collections of garbage, and that can be for machine code.
@@ -4334,6 +4366,49 @@ pub(crate) mod tests {
         assert_eq!(program.waits_for_code.get(), Some(Duration::ZERO));
         program.lowered();
         assert_eq!(program.waits_for_code.get(), None);
+    }
+
+    /// V8 collects all garbage twice in a row for a program that has filled its heap too. What it lets the old objects have is less
+    /// than `heapMiB`.
+    #[test]
+    fn a_program_waits_after_the_second_collection_unless_its_heap_is_full() {
+        if !is_alone(
+            "heap::tests::a_program_waits_after_the_second_collection_unless_its_heap_is_full",
+        ) {
+            return;
+        }
+        let program = program();
+        let over = || {
+            program.lowered();
+        };
+        for (counted, waits) in [
+            (56 * MIB - PIECE, None),
+            (56 * MIB - 2 * PIECE, Some(code::LONGEST_WAIT)),
+        ] {
+            program.known_bytes.set(counted);
+            program.known_code.set(0);
+            program.since.set(0);
+            program.collected_once_more(over);
+            assert_eq!(program.waits_for_code.get(), None);
+            program.collected_once_more(over);
+            assert_eq!(program.waits_for_code.get(), waits, "{counted}");
+            // V8 goes on, and has not collected twice in a row the next time.
+            over();
+        }
+        // The second one is for a piece of the range that was refused.
+        program.known_bytes.set(MIB);
+        program.collected_once_more(over);
+        program.refusal.refused();
+        program.collecting();
+        program.collected_once_more(over);
+        assert_eq!(program.waits_for_code.get(), None);
+        over();
+        // What it has waited is gone also if V8 collects a third time.
+        program.collected_once_more(over);
+        program.collected_once_more(over);
+        program.waits_for_code.set(Some(Duration::from_millis(1)));
+        program.collected_once_more(over);
+        assert_eq!(program.waits_for_code.get(), Some(Duration::from_millis(1)));
     }
 
     #[test]
