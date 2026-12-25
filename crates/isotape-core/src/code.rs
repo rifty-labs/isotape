@@ -168,8 +168,11 @@ static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// much that is.
 static TAKES: AtomicU8 = AtomicU8::new(0);
 
-/// A program that waits for room [has no time](has_no_time) for others to be asked to collect their garbage. So one is stopped at once.
-static HURRY: AtomicBool = AtomicBool::new(false);
+/// One bit for each slot whose program waits for room and [has no time](has_no_time) for others to be asked to collect their garbage. So
+/// one is stopped at once. The program has it until the watchdog has seen it, and no longer than until it goes on, [has its piece](has_taken) or needs none.
+static HURRY: AtomicU64 = AtomicU64::new(0);
+
+const _: () = assert!(SLOTS <= u64::BITS as usize);
 
 /// [`OPEN`] has this once more for each time that there was room again: that can be over before the watchdog looks, or while it
 /// does. In one number, so nobody sees the room gone without having seen that it was there.
@@ -260,7 +263,7 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
     };
     if may_go_on() {
         // It may have waited in vain before, and its collection has made the room since.
-        HURRY.store(false, Ordering::Relaxed);
+        is_not_in_a_hurry(slot);
         return true;
     }
     #[cfg(all(test, feature = "ptrcomp"))]
@@ -273,7 +276,7 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         if let Some(short_for) = short_for(&mut short_since, now)
             && has_no_time(left.get(), short_for)
         {
-            HURRY.store(true, Ordering::Relaxed);
+            HURRY.fetch_or(1 << slot, Ordering::Relaxed);
         }
         if !may_go_on() {
             if now < until {
@@ -282,15 +285,14 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
             }
             let takes = TAKES.load(Ordering::Relaxed);
             if open() > MARK {
-                // The others wait for the room too, not for this one.
-                has_taken(slot);
+                // The others wait for the room too, not for this one. It is still in a hurry: V8 tries once more.
+                ends_its_turn(slot);
                 return false;
             }
             // There is room, and whoever has the turn had as much time for that as this one. It may need none, or be lost.
             let _ = TAKES.compare_exchange(takes, mine, Ordering::Relaxed, Ordering::Relaxed);
         }
-        // If another one waits for long too, it says so again at once.
-        HURRY.store(false, Ordering::Relaxed);
+        is_not_in_a_hurry(slot);
         return true;
     }
 }
@@ -311,8 +313,20 @@ fn has_no_time(left: Duration, short_for: Duration) -> bool {
     left <= LONGEST_WAIT / 2 && short_for >= PATIENCE.min(left)
 }
 
-/// If the program in this slot was the one that took room, it is no more.
+/// The program in this slot has its piece, or needs none any more.
 pub(crate) fn has_taken(slot: usize) {
+    is_not_in_a_hurry(slot);
+    ends_its_turn(slot);
+}
+
+fn is_not_in_a_hurry(slot: usize) {
+    if HURRY.load(Ordering::Relaxed) & 1 << slot != 0 {
+        HURRY.fetch_and(!(1 << slot), Ordering::Relaxed);
+    }
+}
+
+/// If the program in this slot was the one that took room, it is no more.
+fn ends_its_turn(slot: usize) {
     let mine = slot as u8 + 1;
     if TAKES.load(Ordering::Relaxed) == mine {
         let _ = TAKES.compare_exchange(mine, 0, Ordering::Release, Ordering::Relaxed);
@@ -579,7 +593,7 @@ pub(crate) struct Look {
 
 /// If the range is nearly full, picks a program that is to collect its garbage, or stops one.
 pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
-    let is_in_a_hurry = HURRY.swap(false, Ordering::Relaxed);
+    let is_in_a_hurry = HURRY.swap(0, Ordering::Relaxed) != 0;
     let had_room = rooms();
     if SEEN.swap(had_room, Ordering::Relaxed) != had_room {
         for run in runs {
@@ -609,6 +623,8 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     let in_turn = |is_backwards: bool| {
         let (mut running, mut holds) = (Vec::new(), Vec::new());
         let mut goes = 0;
+        // Before and after: what one opens that is about to go is not in what has been read of it.
+        let before = self::open();
         for at in 0..runs.len() {
             let at = if is_backwards {
                 runs.len() - 1 - at
@@ -639,7 +655,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         }
         // In this order: what is gone meanwhile is taken off twice, and not left in.
         goes += going(now, patience);
-        if self::open().saturating_sub(goes) <= MARK {
+        if self::open().min(before).saturating_sub(goes) <= MARK {
             return Vec::new();
         }
         if is_backwards {
@@ -779,8 +795,11 @@ pub(crate) mod tests {
         let control = &run.control;
         control.garbage.begin(0, &Budget::new(usize::MAX));
         control.garbage.grown(heap * MIB);
-        control.memory.javascript.begin(tenant as usize, 128 * MIB);
-        let code = Some((&control.memory.javascript, tenant as usize));
+        // Not one of the first: those the tests give out themselves.
+        static SLOT: AtomicUsize = AtomicUsize::new(SLOTS / 2);
+        let slot = SLOT.fetch_add(1, Ordering::Relaxed);
+        control.memory.javascript.begin(slot, 128 * MIB);
+        let code = Some((&control.memory.javascript, slot));
         assert!(opened(code, at(from * MIB / PIECE), mib * MIB));
         run
     }
@@ -1260,7 +1279,7 @@ pub(crate) mod tests {
             code_of(&other).set(MARK + PIECE);
             // When it has looked at its time once.
             ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
-                assert!(!HURRY.load(Ordering::Relaxed));
+                assert_eq!(HURRY.load(Ordering::Relaxed), 0);
                 code_of(&other).set(PIECE);
                 has_taken(1);
             })));
@@ -1385,6 +1404,37 @@ pub(crate) mod tests {
         code_of(&runs[0]).set(MARK + PIECE);
         assert_eq!(asks(&runs), Some(0));
         assert_eq!(are_over(&runs), [false]);
+    }
+
+    /// It has found room above the mark, and nobody waits any more.
+    #[test]
+    fn whoever_has_its_piece_after_it_has_waited_in_vain_hurries_nobody() {
+        if !is_alone(
+            "code::tests::whoever_has_its_piece_after_it_has_waited_in_vain_hurries_nobody",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        assert!(!wait_for_room(5, &Cell::new(Duration::ZERO)));
+        has_taken(5);
+        assert_eq!(asks(&runs), Some(0));
+        assert_eq!(are_over(&runs), [false]);
+    }
+
+    #[test]
+    fn whoever_has_its_piece_does_not_take_the_hurry_of_another() {
+        if !is_alone("code::tests::whoever_has_its_piece_does_not_take_the_hurry_of_another") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        for slot in [5, 6] {
+            assert!(!wait_for_room(slot, &Cell::new(Duration::ZERO)));
+        }
+        has_taken(6);
+        assert_eq!(asks(&runs), None);
+        assert_eq!(are_over(&runs), [true]);
     }
 
     /// Whoever comes then does not wait either.
@@ -1669,6 +1719,58 @@ pub(crate) mod tests {
         have_collected(&runs);
         look(&runs, Instant::now());
         assert_eq!(are_over(&runs).iter().filter(|it| **it).count(), 1);
+    }
+
+    /// What it opens after it has been read goes with it too.
+    #[test]
+    fn nobody_is_stopped_for_what_a_stopped_program_opens_meanwhile() {
+        if !is_alone("code::tests::nobody_is_stopped_for_what_a_stopped_program_opens_meanwhile") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half),
+            with_code(2, 1, half, half),
+            with_code(3, 1, 2 * half, 4),
+        ];
+        have_collected(&runs);
+        runs[2].control.stop(Stop::Cancelled);
+        let stopped = runs[2].clone();
+        EACH_TIME_IT_READS.set(Some(Box::new(move |read| {
+            if ptr::eq(read, code_of(&stopped)) {
+                read.set(read.open.load(Ordering::Relaxed) + PIECE);
+            }
+        })));
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs)[..2], [false, false]);
+    }
+
+    /// One each time that the programs are read.
+    #[test]
+    fn nobody_is_stopped_for_isolates_that_are_gone_meanwhile() {
+        if !is_alone("code::tests::nobody_is_stopped_for_isolates_that_are_gone_meanwhile") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [with_code(1, 1, 0, half), with_code(2, 1, half, half)];
+        have_collected(&runs);
+        let mut go = [0, 1]
+            .map(|i| with_code(3, 1, 2 * half + 4 * i, 4))
+            .to_vec();
+        go.iter().for_each(|run| code_of(run).goes());
+        let last = runs[1].clone();
+        EACH_TIME_IT_READS.set(Some(Box::new(move |read| {
+            if ptr::eq(read, code_of(&last))
+                && let Some(gone) = go.pop()
+            {
+                code_of(&gone).end(code_of(&gone).slot.load(Ordering::Relaxed));
+            }
+        })));
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [false, false]);
+        assert_eq!(open(), MARK);
     }
 
     /// They could open something each time that it looks, and it would never come to stop one.
