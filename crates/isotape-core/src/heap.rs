@@ -360,9 +360,10 @@ impl Claim {
     ) -> Option<Rc<Share>> {
         let addresses = self.place.needs;
         let mut let_go = Some(let_go);
-        // What was nobody's when the run had tried all it can to make that less, and `GIVEN_UP` and `GIVEN_BACK` before it did.
-        // If one of these has changed the store may have pages again, also if that came while the run emptied it.
-        // Known gap, for which there is no test: all three can be the same though the store is not empty. A program gets
+        // What was nobody's when the run had tried all it can to make that less, what of that programs had `BEYOND` their shares,
+        // and `GIVEN_UP` before it did. `None` also if it may have tried too early.
+        // `BEYOND` alone can become less: then V8 keeps what a program had, and the sum is the same.
+        // Known gap, for which there is no test: they can all be the same though the store is not empty. A program gets
         // pages from it and gives them back before it was counted. Or V8 opens as much for a collection of garbage as it leaves
         // after it, and the program is charged for the same as before. The run waits until one of them changes.
         let mut tried = None;
@@ -386,16 +387,16 @@ impl Claim {
                 continue;
             }
             if may_begin {
-                let left = nobodys();
-                // Read after that: `charge` adds to it before `nobodys` can show what it gave back.
-                let given = (
-                    GIVEN_UP.load(Ordering::Relaxed),
-                    GIVEN_BACK.load(Ordering::Relaxed),
-                );
-                if tried != Some((left, given)) {
+                let given_up = GIVEN_UP.load(Ordering::Relaxed);
+                let left = || (nobodys(), BEYOND.load(Ordering::Acquire));
+                if tried != Some((left(), given_up)) {
                     drop(heap);
+                    let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
-                    tried = Some((nobodys(), given));
+                    let left = left();
+                    // Read last: `charge` adds to it before `nobodys` can show what it gave back.
+                    let is_all = GIVEN_BACK.load(Ordering::Relaxed) == given_back;
+                    tried = is_all.then_some((left, given_up));
                     // Anything may have changed meanwhile.
                     heap = lock();
                     continue;
@@ -1105,8 +1106,8 @@ static CHARGED: AtomicUsize = AtomicUsize::new(0);
 static BEYOND: AtomicUsize = AtomicUsize::new(0);
 
 /// How often a program was charged for less than before: it is over or has collected garbage, and V8 has got pages of it.
-/// So a run that waits empties V8's store once more. [`nobodys`] need not show it: other programs can have as much
-/// [`BEYOND`] their shares, or what this one gave back was nobody's before.
+/// If that comes while a run empties V8's store, it may be too late for that, and has to be done once more. Later the run sees
+/// it by [`nobodys`] and [`BEYOND`].
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// How often [`give_up`] was called. [`nobodys`] never shows that.
@@ -2190,11 +2191,13 @@ mod tests {
         empty_the_store();
         let least = nobodys();
         let other = share(64 * MIB, Held::default());
+        let neighbour = share(64 * MIB, Held::default());
+        neighbour.charge(10 * PIECE);
         // One piece too many for the run.
         let waits = accepted(2048 * MIB);
-        let beyond = ROOM - other.addresses - 2048 * MIB + PIECE;
+        let beyond = ROOM - other.addresses - neighbour.addresses - 2048 * MIB + PIECE;
         other.charge(other.addresses + beyond);
-        let more = other.addresses + beyond - least;
+        let more = other.addresses + 10 * PIECE + beyond - least;
         STEPS.fetch_add((more / PIECE) as u64, Ordering::Relaxed);
         assert_eq!(nobodys(), beyond);
         thread::scope(|threads| {
@@ -2208,16 +2211,25 @@ mod tests {
             }
             // Now it sleeps: it had the lock until then.
             drop(lock());
-            LOOKS.store(0, Ordering::Relaxed);
             let before = counts::counts().isolates;
+            let looks_again = || {
+                assert_eq!(nobodys(), beyond);
+                LOOKS.store(0, Ordering::Relaxed);
+                wake();
+                while LOOKS.load(Ordering::Relaxed) == 0 {
+                    thread::yield_now();
+                }
+                // It has looked, and either sleeps again or empties the store.
+                drop(lock());
+            };
+            // V8 has closed what this one gave back, as it does with large objects. So the store has nothing more. Without that a
+            // neighbour could keep the run busy with each of its collections.
+            neighbour.charge(9 * PIECE);
+            STEPS.fetch_sub(1, Ordering::Relaxed);
+            looks_again();
+            assert_eq!(counts::counts().isolates, before);
             other.charge(other.addresses + beyond - PIECE);
-            assert_eq!(nobodys(), beyond);
-            wake();
-            while LOOKS.load(Ordering::Relaxed) == 0 {
-                thread::yield_now();
-            }
-            // It has looked, and either sleeps again or empties the store.
-            drop(lock());
+            looks_again();
             STEPS.fetch_sub(1, Ordering::Relaxed);
             wake();
             assert!(run.join().unwrap());
