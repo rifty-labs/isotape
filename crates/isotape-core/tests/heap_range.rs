@@ -464,9 +464,6 @@ fn with_code_and_heap(tenant: u32, heap_mib: usize, body: &str) -> Actor {
     Actor::of(program(heap_mib * MIB, &format!("{EXPRESSIONS} {body}")).tenant(tenant))
 }
 
-/// A step of the range. Each expression takes one.
-const STEP: usize = 256 << 10;
-
 /// Takes `steps` of the range and goes on using them.
 fn hold(steps: usize) -> String {
     format!(
