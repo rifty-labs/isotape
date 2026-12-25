@@ -27,6 +27,9 @@ use crate::own_script::OwnScript;
 use crate::run::Running;
 use crate::{malloc, wasm_size};
 
+/// What V8 calls the script below. A program sees it in `error.stack`.
+pub(crate) const SCRIPT: &str = "isotape/WebAssembly";
+
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument is [`count_tag_or_ask`].
 ///
 /// V8's `compile` and `instantiate` go on in tasks of V8's own, which nobody runs here, and `validate` adds
@@ -45,7 +48,7 @@ use crate::{malloc, wasm_size};
 ///
 /// The brackets around functions make V8 compile them at once, so that they are in the form of the script.
 static OPENER: OwnScript = OwnScript::new(
-    "isotape",
+    SCRIPT,
     r#"
 (() => {
   "use strict";
@@ -55,21 +58,21 @@ static OPENER: OwnScript = OwnScript::new(
   const { freeze } = Object;
   const { floor } = Math;
   const { get: byteLength } = getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength");
-  const { get: kindOfArray } = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+  const { get: byteLengthOfArray } = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), "byteLength");
   let Module, Instance, Tag, compileError, customSections, countTagOrAsk;
 
-  const isBytes = (value) => {
-    if (apply(kindOfArray, value, []) !== undefined) return true;
+  const hasBytes = (value) => {
     try {
-      apply(byteLength, value, []);
-      return true;
-    } catch {
-      return false;
-    }
+      return apply(byteLengthOfArray, value, []) > 0;
+    } catch {}
+    try {
+      return apply(byteLength, value, []) > 0;
+    } catch {}
+    return false;
   };
-  // Whatever V8 has something to say about goes to V8 as it is, or as nothing.
+  // Like V8 it asks for nothing if there are no bytes. What V8 would refuse or not look at goes to it as it is, or not at all.
   const readOptions = (bytes, options) => {
-    if (Object(options) !== options || !isBytes(bytes)) return;
+    if (Object(options) !== options || !hasBytes(bytes)) return;
     const read = { __proto__: null };
     const { builtins } = options;
     if (Object(builtins) === builtins) {

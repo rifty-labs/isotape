@@ -941,11 +941,12 @@ Whole numbers:
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
-  There is one exception: V8 cannot stop while it collects garbage, or makes a WebAssembly module or instance. A program that was in the middle of that when it
-  was told may finish it, as long as it holds no more than 576 MiB in all, and for a module only what isotape has foreseen for it and
-  64 MiB. So with many such programs at once all together can have more than 3 GiB. That counts
-  toward [the bound of the whole process](#limits), which has no room of its own for it and ends them if it is too much. After it was told, a program can make no new
-  module, instance or tag: it gets a `RangeError`.
+  There is one exception: V8 cannot stop while it collects garbage, or makes a WebAssembly module or instance. A
+  program that was in the middle of that when it was told may finish it (a collection also if it begins later), as
+  long as it holds no more than 576 MiB in all, and for a module only what isotape has foreseen for it and 64 MiB. So
+  with many such programs at once all together can have more than 3 GiB. That counts toward [the bound of the whole
+  process](#limits), which has no room of its own for it and ends them if it is too much. After it was told, a program
+  can make no new module, instance or tag: it gets a `RangeError`.
   Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces, or for a collection or a module or instance of WebAssembly) inside one of them cannot go on. Its run reports `'memory'`, unless it had
@@ -2190,6 +2191,8 @@ It works as in a browser, with these differences:
   parameters of the function given for it. When there is too much of any, isotape replaces the process; for the runs
   in it see [Placement](#placement). Until then the types of earlier programs can take about 1 MiB from the heap of a run that
   uses WebAssembly.
+- **`WebAssembly.Module`, `Instance` and `Tag` have a function of isotape's in front.** In `error.stack` a call of one has two lines more, `at …
+  (isotape/WebAssembly:…)`, of which your service sees none in `result.error.stack`. The options of a module are read before its bytes.
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a
   value that can leave the program: a result or an argument with one in it is a `TypeError`.
 

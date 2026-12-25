@@ -1226,7 +1226,7 @@ pub(crate) fn empty_cache() {
 pub(crate) use source::{HELPERS_KEEP, KEPT_BY_A_THREAD};
 
 /// The most that one program can hold here, and all together with what ended ones have left. All together can pass theirs for a
-/// while, see [`PROCESS_LOSE_AT`] and [`Account::lets_begin`]. In the bound of the [process](crate::process) that is no more room: it ends
+/// while, see [`PROCESS_LOSE_AT`] and [`Account::may_go_on`]. In the bound of the [process](crate::process) that is no more room: it ends
 /// them if it is too much.
 pub(crate) const MOST_WORKING_MEMORY: [usize; 2] = [LOSE_AT + SMALL_MORE, PROCESS_LOSE_AT];
 
@@ -1804,12 +1804,22 @@ mod tests {
         let stays = block(250);
         let running: Vec<&Account> = tenants.iter().flatten().collect();
         let mut left = LeftBy::default();
+        // The time goes by only here, however slow the machine is.
+        const LONG: Duration = Duration::from_secs(3600);
+        let is_new = |left: &LeftBy| left.found.as_ref().unwrap().is_new;
         left.look();
-        drop(owner);
-        left.look();
-        assert!(stop_largest(&running, &left), "looks again soon");
-        assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 0]);
         left.found.as_mut().unwrap().at -= Duration::from_secs(1);
+        left.look();
+        assert!(!is_new(&left), "nothing has changed");
+        left.found.as_mut().unwrap().at += LONG;
+        drop(owner);
+        for _ in 0..2 {
+            left.look();
+            assert!(!is_new(&left), "nobody would have to stop");
+            assert!(stop_largest(&running, &left), "looks again soon");
+            assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 0]);
+        }
+        left.found.as_mut().unwrap().at -= LONG;
         left.look();
         stop_largest(&running, &left);
         assert_eq!(tenants.each_ref().map(|it| over(it)), [1, 0]);
