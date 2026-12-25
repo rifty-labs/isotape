@@ -1128,14 +1128,16 @@ impl Turn {
     /// `None` if it does not come any more, or if `is_cancelled` says so; see [`wake`].
     pub(crate) fn wait(is_cancelled: impl Fn() -> bool) -> Option<Self> {
         let mut heap = lock();
-        while heap.is_making_room {
+        loop {
             if heap.leaving == Leaving::Said || is_cancelled() {
                 return None;
             }
+            if heap.leaving == Leaving::No && !heap.is_making_room {
+                heap.is_making_room = true;
+                return Some(Self(()));
+            }
             heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
         }
-        heap.is_making_room = true;
-        Some(Self(()))
     }
 }
 
@@ -1162,6 +1164,7 @@ impl Room {
         share.has_isolate();
         if is_short() {
             let Some(_turn) = Turn::wait(is_cancelled) else {
+                share.charge(0);
                 less_is_open(steps << 32);
                 return None;
             };
@@ -1344,6 +1347,30 @@ pub(crate) mod tests {
         assert!(open_for_program(PIECE));
         assert!(!open_for_program(PIECE));
         assert_eq!(heap_range().1, PIECE);
+    }
+
+    #[test]
+    fn a_run_that_makes_no_room_leaves_the_counts_as_they_were() {
+        if !is_alone("heap::tests::a_run_that_makes_no_room_leaves_the_counts_as_they_were") {
+            return;
+        }
+        let program = program();
+        pretend_charged(4050 * MIB);
+        let counts = || {
+            (
+                STEPS.load(Ordering::Relaxed),
+                CHARGED.load(Ordering::Relaxed),
+            )
+        };
+        let before = counts();
+        let turn = Turn::wait(|| false).unwrap();
+        assert!(Room::make(&program, || true).is_none(), "cancelled");
+        assert_eq!(counts(), before);
+        drop(turn);
+        assert!(Room::make(&program, || true).is_none(), "the turn is free");
+        leave(|| ());
+        assert!(Room::make(&program, || false).is_none(), "leaving");
+        assert_eq!(counts(), before);
     }
 
     #[test]

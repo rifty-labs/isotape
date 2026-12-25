@@ -507,7 +507,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         }
         return None;
     };
-    isolate::guarded(&running, || {
+    let has_isolate = isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
             Some(spare) => {
                 let (context, blank) = spare.give_to(&share);
@@ -517,7 +517,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             None => {
                 let is_cancelled = || running.control.is_stopped();
                 let Some(room) = Room::make(&share, is_cancelled) else {
-                    return running.end_unstarted(Outcome::NotBegun);
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
                 };
                 let make = || RunIsolate::new(&program, running.clone(), share.clone());
                 let isolate = match program.snapshot {
@@ -532,7 +533,11 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         if let Some(body) = ended {
             running.say_end(body);
         }
+        true
     });
+    if !has_isolate {
+        return None;
+    }
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other.
