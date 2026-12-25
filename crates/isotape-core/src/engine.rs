@@ -77,6 +77,14 @@ pub const V8_FLAGS: &[&str] = &[
     // five programs could make more than the 65,530 that Linux often allows, which ends the process. The code
     // stays on the program's account either way. For what is left of it afterwards see `pages`.
     "--no-wasm-code-gc",
+    // V8 would hash the whole text of a module at each start from its compiled form, to see that the two belong together:
+    // about 0.3 ms for 100 KB. V8 still compares the length, as it did up to 15.8.62.23. isotape gives V8 a form in two
+    // places, and in both text and form cannot come apart:
+    // - `compile` in `modules.rs`: the form comes out of the same `KeptText` as the text it was made from.
+    // - `compile` in `json.rs`: the text is a constant of this binary, and the one form in the process is made from it there.
+    // **Whoever gives V8 a form in another place has to keep it with its text all the time in the same way, or take this
+    // flag out.** With the form of another text of the same length V8 runs that other program, and says nothing.
+    "--no-code-cache-source-hash-sha256",
     // For `set_late_flag`, which makes up for it.
     KEEP_FLAGS_OPEN,
 ];
@@ -117,7 +125,7 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
     if !malloc::cache_per_thread() {
         die(
             "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
-             what others do; build isotape with the version of the crate `v8` that it asks for",
+             what others do; build isotape with the V8 that `.cargo/config.toml` in its repository names",
         );
     }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
@@ -140,6 +148,7 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
 /// `die` is called then, with one line that says why. It has to end the process at once: V8 may be
 /// in any state, and other threads still run programs. The first `start` decides; a run without one
 /// writes the line to stderr and aborts.
+/// Memory for an isolate that no run waits for is another matter: [`keep_a_spare`](crate::keep_a_spare) takes a function for that.
 ///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
 /// nowhere. Rust's `eprintln` is not affected. Other threads must not print through C during this
@@ -160,8 +169,8 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         if linked != v8::VERSION_STRING {
             die(&format!(
                 "isotape is linked with V8 {linked}, but was built for V8 {}, and would look in the wrong places of its \
-                 memory; build isotape with the version of the crate `v8` that it asks for, and if `RUSTY_V8_ARCHIVE` or \
-                 `RUSTY_V8_SRC_BINDING_PATH` is set, let both name files of one build of V8",
+                 memory; docs/v8-bump.md in the repository of isotape says under `A build has another V8` where that can \
+                 come from",
                 v8::VERSION_STRING
             ));
         }
@@ -183,7 +192,7 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
-                 version of the crate `v8` that it asks for",
+                 V8 that `.cargo/config.toml` in its repository names",
             );
         }
         if let Err(error) = isolate::catch_overflows() {
@@ -327,7 +336,7 @@ pub(crate) const fn is_v8(numbers: [u32; 4]) -> bool {
 /// The version of the V8 this build is linked with.
 ///
 /// ```
-/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.23-rusty
+/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.113-rusty
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()

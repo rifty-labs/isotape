@@ -3,10 +3,13 @@
 //!
 //! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
 //! before anything is asked of it; the whole walk happens where V8 throws instead of entering
-//! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
-//! at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
+//! JavaScript, so a getter does not run; and in an array that may have one each element is looked at
+//! before it is read.
+//!
+//! V8 15.8.62.23 entered native functions even there. 15.8.62.113 throws first, but this does not count on it: ours
+//! look at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
 //! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
-//! [`Values::nobody`], and in an array that may have one each element is looked at before it is read.
+//! [`Values::nobody`]. No test sees whether these two still work, because V8 is before them.
 
 use std::cell::Cell;
 use std::io;
@@ -298,8 +301,7 @@ impl<'s> Values<'_, 's, '_> {
     }
 
     /// An empty object, the `this` of whatever is read from an object. For a value that changes nothing, and V8's
-    /// own getters find nothing there: that of `stack` gives `undefined`, which is then looked at as any other, and those of
-    /// WebAssembly throw.
+    /// own getters, should V8 enter them, find nothing there: that of `stack` gives `undefined`, and those of WebAssembly throw.
     fn nobody(&mut self) -> v8::Local<'s, v8::Object> {
         let scope = &*self.scope;
         *self.nobody.get_or_insert_with(|| v8::Object::new(scope))
@@ -347,10 +349,21 @@ impl<'s> Values<'_, 's, '_> {
         object: v8::Local<'s, v8::Object>,
         key: impl for<'k> FnOnce(&v8::PinScope<'k, '_>) -> v8::Local<'k, v8::Value>,
     ) -> Result<(), Problem> {
+        // Nothing found: V8 has no room, and the run is being stopped.
+        self.looked_for_a_value(object, key)
+            .unwrap_or(Err(Problem::Accessor))
+    }
+
+    /// `None` if V8 cannot say.
+    fn looked_for_a_value(
+        &mut self,
+        object: v8::Local<'s, v8::Object>,
+        key: impl for<'k> FnOnce(&v8::PinScope<'k, '_>) -> v8::Local<'k, v8::Value>,
+    ) -> Option<Result<(), Problem>> {
         // Of its own, so that a long array does not keep all of this on the program's account.
         v8::scope!(let scope, &mut *self.scope);
         let key = key(scope);
-        let found = key.to_string(scope).and_then(|key| {
+        key.to_string(scope).and_then(|key| {
             // An object V8 made just now, with properties of its own; nothing of the program's.
             let found = object.get_own_property_descriptor(scope, key.into())?;
             let Ok(found) = found.try_cast::<v8::Object>() else {
@@ -361,9 +374,7 @@ impl<'s> Values<'_, 's, '_> {
                 true => Some(Ok(())),
                 false => Some(Err(Problem::Accessor)),
             }
-        });
-        // Nothing found: V8 has no room, and the run is being stopped.
-        found.unwrap_or(Err(Problem::Accessor))
+        })
     }
 
     /// Names the class without running code: V8 looks at data properties only.
@@ -543,9 +554,12 @@ impl<'s> Source for Values<'_, 's, '_> {
         let object = object.cast::<v8::Object>();
         let attributes = object.get_property_attributes(self.scope, *key);
         if attributes.is_none_or(|attributes| attributes.is_dont_enum()) {
-            // Not read. If it is a getter too, that is the better word for it.
-            self.has_value(object, |scope| v8::Local::new(scope, *key))?;
-            return Err(Problem::NotEnumerable);
+            // Not read. If it is a getter too, that is the better word for it. V8 cannot say of a `JSON.parse` that has not been
+            // made yet: making it runs code.
+            return Err(self
+                .looked_for_a_value(object, |scope| v8::Local::new(scope, *key))
+                .and_then(Result::err)
+                .unwrap_or(Problem::NotEnumerable));
         }
         let nobody = self.nobody();
         let value = self.read(object.get_with_receiver(self.scope, *key, nobody))?;

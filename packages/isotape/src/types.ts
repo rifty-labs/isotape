@@ -13,10 +13,16 @@ export interface IsotapeOptions {
   readonly maxRunsPerTenant?: number;
   /**
    * Worker processes that take programs, busy and idle together. At least 1. Default 64. Not a bound for all: old ones
-   * may still be finishing. All together are at most the larger of `maxProcesses` and `maxRuns + 1`, and `maxProcesses`
-   * more while setups run.
+   * may still be finishing. All together are at most the larger of `maxProcesses` and `maxRuns + 1`, one more with the
+   * spare process, and `maxProcesses` more while setups run.
    */
   readonly maxProcesses?: number;
+  /**
+   * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
+   * worker process for the next tenant that has none, beside `maxProcesses`. 'nothing' takes the least memory. Fixed for as
+   * long as the instance lives. Default 'auto'.
+   */
+  readonly keepReady?: 'nothing' | 'auto';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */

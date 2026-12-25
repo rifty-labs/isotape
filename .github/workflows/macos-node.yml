@@ -36,7 +36,7 @@ concurrency:
 
 env:
   # The prebuilt V8 for this platform; see ci.yml.
-  RUSTY_V8_ARCHIVE_SHA256: b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab
+  RUSTY_V8_ARCHIVE_SHA256: a25ac11951c187230b56f79d8cf02f3e594e055a81fd18fdcde10ae106cd9f31
 
 jobs:
   test:

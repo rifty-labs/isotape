@@ -32,6 +32,12 @@ pub struct Counts {
     /// Those V8 did not take. Each is in `compiles` too.
     pub forms_refused: u32,
     pub forms_made: u32,
+    /// The same three for the script of ours that is around `JSON.parse` and `JSON.stringify`: no work of any program is in
+    /// these. The first of the two functions that an isolate needs takes the form. For the second V8 still has the script
+    /// in that isolate, and it is counted like the first, or like one that was taken.
+    pub own_forms_used: u32,
+    pub own_forms_refused: u32,
+    pub own_forms_made: u32,
     /// How often a program that goes on was handed answers of host functions. It is woken once each time,
     /// for one answer as for many.
     pub answers_handed: u32,
@@ -67,6 +73,9 @@ static COMPILES: AtomicU32 = AtomicU32::new(0);
 static FORMS_USED: AtomicU32 = AtomicU32::new(0);
 static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
+static OWN_FORMS_USED: AtomicU32 = AtomicU32::new(0);
+static OWN_FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
+static OWN_FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 static WAITS_IN_VAIN: AtomicU32 = AtomicU32::new(0);
@@ -90,6 +99,9 @@ pub fn counts() -> Counts {
         forms_used: FORMS_USED.load(Relaxed),
         forms_refused: FORMS_REFUSED.load(Relaxed),
         forms_made: FORMS_MADE.load(Relaxed),
+        own_forms_used: OWN_FORMS_USED.load(Relaxed),
+        own_forms_refused: OWN_FORMS_REFUSED.load(Relaxed),
+        own_forms_made: OWN_FORMS_MADE.load(Relaxed),
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
         waits_in_vain: WAITS_IN_VAIN.load(Relaxed),
@@ -153,6 +165,12 @@ pub(crate) fn isolate_ahead(params: v8::CreateParams) -> v8::OwnedIsolate {
     isolate(params)
 }
 
+/// The same. `params` have the state in them.
+pub(crate) fn isolate_ahead_from_a_state(params: v8::CreateParams) -> v8::OwnedIsolate {
+    ISOLATES_AHEAD.fetch_add(1, Relaxed);
+    isolate_from_a_state(params)
+}
+
 /// One whose state can be stored.
 pub(crate) fn snapshot_creator(
     references: std::borrow::Cow<'static, [v8::ExternalReference]>,
@@ -179,6 +197,14 @@ pub(crate) fn context_ahead<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'
     context(scope)
 }
 
+/// In an isolate that no run waits for.
+pub(crate) fn context_ahead_from_a_state<'s>(
+    scope: &v8::PinScope<'s, '_, ()>,
+) -> Option<v8::Local<'s, v8::Context>> {
+    CONTEXTS_AHEAD.fetch_add(1, Relaxed);
+    context_from_a_state(scope)
+}
+
 /// `None` if the isolate was not made from a state.
 pub(crate) fn context_from_a_state<'s>(
     scope: &v8::PinScope<'s, '_, ()>,
@@ -195,6 +221,29 @@ pub(crate) fn script<'s>(
 ) -> Option<v8::Local<'s, v8::Script>> {
     COMPILES.fetch_add(1, Relaxed);
     v8::Script::compile(scope, source, Some(origin))
+}
+
+/// One whose form can be made, or that has none yet.
+pub(crate) fn unbound_script<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: &mut v8::script_compiler::Source,
+) -> Option<v8::Local<'s, v8::UnboundScript>> {
+    COMPILES.fetch_add(1, Relaxed);
+    let options = v8::script_compiler::CompileOptions::NoCompileOptions;
+    let reason = v8::script_compiler::NoCacheReason::NoReason;
+    v8::script_compiler::compile_unbound_script(scope, source, options, reason)
+}
+
+/// The same as [`module_from_a_form`] for a script of ours.
+pub(crate) fn script_from_a_form<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: &mut v8::script_compiler::Source,
+) -> Option<v8::Local<'s, v8::UnboundScript>> {
+    let options = v8::script_compiler::CompileOptions::ConsumeCodeCache;
+    let reason = v8::script_compiler::NoCacheReason::NoReason;
+    let script = v8::script_compiler::compile_unbound_script(scope, source, options, reason);
+    is_taken(source, &OWN_FORMS_USED, &OWN_FORMS_REFUSED);
+    script
 }
 
 pub(crate) fn module<'s>(
@@ -214,17 +263,35 @@ pub(crate) fn module_from_a_form<'s>(
     let options = v8::script_compiler::CompileOptions::ConsumeCodeCache;
     let reason = v8::script_compiler::NoCacheReason::NoReason;
     let module = v8::script_compiler::compile_module2(scope, source, options, reason);
+    let is_taken = is_taken(source, &FORMS_USED, &FORMS_REFUSED);
+    (module, is_taken)
+}
+
+/// Whether V8 took the form that `source` has.
+fn is_taken(source: &v8::script_compiler::Source, used: &AtomicU32, refused: &AtomicU32) -> bool {
     let is_taken = source
         .get_cached_data()
         .is_some_and(|form| !form.rejected());
     match is_taken {
-        true => FORMS_USED.fetch_add(1, Relaxed),
+        true => used.fetch_add(1, Relaxed),
         false => {
-            FORMS_REFUSED.fetch_add(1, Relaxed);
+            refused.fetch_add(1, Relaxed);
             COMPILES.fetch_add(1, Relaxed)
         }
     };
-    (module, is_taken)
+    is_taken
+}
+
+/// What V8 has compiled of a script of ours until now.
+pub(crate) fn script_form(
+    script: &v8::UnboundScript,
+) -> Option<v8::UniqueRef<v8::CachedData<'static>>> {
+    script.create_code_cache()
+}
+
+/// It is there for the other isolates.
+pub(crate) fn own_form_made() {
+    OWN_FORMS_MADE.fetch_add(1, Relaxed);
 }
 
 /// What V8 has compiled of the module of `script` until now.

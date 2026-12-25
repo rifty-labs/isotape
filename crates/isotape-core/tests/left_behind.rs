@@ -75,7 +75,7 @@ fn pairs(round: usize) -> String {
 /// named, also if the last bit was another one's.
 #[test]
 fn what_programs_leave_behind_wears_the_process_out() {
-    keep_a_spare();
+    keep_a_spare(|_| std::process::abort());
     let limits = || Limits {
         cpu_time: Duration::from_secs(60),
         wall_time: Duration::from_secs(60),

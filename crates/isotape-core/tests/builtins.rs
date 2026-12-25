@@ -54,6 +54,51 @@ fn a_global_can_be_replaced_and_deleted_before_its_first_use() {
     .assert_value("[3,4,true]");
 }
 
+/// The two that are inside a function of ours, before and after their first use.
+#[test]
+fn json_can_be_replaced_frozen_and_looked_at_like_the_rest() {
+    for first in ["", "JSON.parse('1'); JSON.stringify(1);"] {
+        for (code, expected) in [
+            (
+                "globalThis.JSON = { parse: () => 'mine' }; export default [JSON.parse('1'), typeof JSON.stringify]",
+                r#"["mine","undefined"]"#,
+            ),
+            (
+                "const { stringify } = JSON; JSON.stringify = (x) => 'mine ' + stringify(x); export default JSON.stringify(1)",
+                r#""mine 1""#,
+            ),
+            (
+                "Object.freeze(JSON); try { JSON.parse = 1 } catch {} export default JSON.parse(JSON.stringify([1]))",
+                "[1]",
+            ),
+            (
+                "const { value, ...flags } = Object.getOwnPropertyDescriptor(JSON, 'parse');
+                 export default [value('2'), value === JSON.parse, flags]",
+                r#"[2,true,{"writable":true,"enumerable":false,"configurable":true}]"#,
+            ),
+            (
+                "delete JSON.parse; export default [typeof JSON.parse, JSON.stringify(1)]",
+                r#"["undefined","1"]"#,
+            ),
+        ] {
+            run(&format!("{first} {code}")).assert_value(expected);
+        }
+        // The same refusal whether they are made or not.
+        for code in [
+            "export default JSON",
+            "Object.freeze(JSON); export default JSON",
+        ] {
+            run(&format!("{first} {code}")).assert_error(
+                "TypeError: `parse` is not enumerable. Only ordinary properties cross.",
+            );
+        }
+        // A function is no value that can leave a program.
+        let code =
+            "Object.defineProperty(JSON, 'parse', { enumerable: true }); export default JSON";
+        run(&format!("{first} {code}")).assert_error("TypeError: `parse` is a function.");
+    }
+}
+
 #[test]
 fn eval_and_new_function_work() {
     run("export default eval('1 + 1') + new Function('return 2')()").assert_value("4");

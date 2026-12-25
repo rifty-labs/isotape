@@ -11,7 +11,7 @@ use std::time::Duration;
 use isotape_core::{Counts, KeptText, Limits, Program, Text, counts, has_spare};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{End, Said};
+use crate::engine::{End, Said, prepare};
 use crate::machine::command;
 use crate::scenarios;
 use crate::stats::median;
@@ -46,12 +46,12 @@ const LOADS: [Load; 4] = [
         pauses: false,
     },
     Load {
-        title: "as many callers as processors",
+        title: "a caller for each processor",
         callers_each: 1,
         pauses: false,
     },
     Load {
-        title: "four times as many",
+        title: "four callers for each processor, 60 at most",
         callers_each: 4,
         pauses: false,
     },
@@ -82,7 +82,7 @@ pub fn report() -> Result<(), String> {
     };
     println!("isolates made ahead, isotape-core with and without, {processors} processors{build}");
     println!("[NOT VALID] is behind every time: nobody looked whether the machine was quiet\n");
-    for id in ["empty", "function"] {
+    for id in ["empty", "function", "snapshot"] {
         for load in LOADS {
             let callers = (processors * load.callers_each).clamp(1, MOST_CALLERS);
             let mut sides = [Vec::new(), Vec::new()];
@@ -92,7 +92,7 @@ pub fn report() -> Result<(), String> {
                 }
             }
             let [without, with] = &sides;
-            println!("  {id}: {}", load.title);
+            println!("  {id}: {}, {callers} at a time", load.title);
             for (name, side) in [("without", without), ("with", with)] {
                 println!(
                     "    {name:<8} to the result {:>8.3} ms  {:>8.0} runs/s [NOT VALID]   of 100 runs {:>3.0} made \
@@ -116,18 +116,19 @@ pub fn report() -> Result<(), String> {
 /// No times: with a pause after each run, every one finds its isolate, and none is made for nothing.
 /// `harness`: this program as it was built last. The one that runs may have been replaced by that.
 pub fn check(harness: &Path) -> Result<(), String> {
-    let measured = launch_one(harness, "empty", true, 1, true)?;
-    if (measured.made_on_the_way, measured.dropped) == (0.0, 0.0) {
-        return Ok(());
+    for id in ["empty", "snapshot"] {
+        let Measured {
+            made_on_the_way,
+            dropped,
+            ..
+        } = launch_one(harness, id, true, 1, true)?;
+        if (made_on_the_way, dropped) != (0.0, 0.0) {
+            return Err(format!(
+                "{id}: of 100 runs {made_on_the_way} made their isolate, and {dropped} were made for nothing"
+            ));
+        }
     }
-    let Measured {
-        made_on_the_way,
-        dropped,
-        ..
-    } = measured;
-    Err(format!(
-        "of 100 runs {made_on_the_way} made their isolate, and {dropped} were made for nothing"
-    ))
+    Ok(())
 }
 
 fn of(side: &[Measured], what: fn(&Measured) -> f64) -> f64 {
@@ -162,21 +163,27 @@ pub fn serve(id: &str, on: &str, callers: &str, pauses: &str) -> Result<(), Stri
     #[cfg(not(feature = "ptrcomp"))]
     isotape_core::allow_uncounted_malloc();
     let scenario = scenarios::all().into_iter().find(|one| one.id == id);
-    let text = Text::from(scenario.ok_or("no such scenario")?.program.source.as_str());
+    let scenario = scenario.ok_or("no such scenario")?;
+    let text = Text::from(scenario.program.source.as_str());
+    let snapshot = scenario.snapshot.as_deref().map(prepare);
     let callers: usize = callers.parse().map_err(|_| "no number of callers")?;
     let pauses = pauses == "pauses";
     if on == "with" {
-        isotape_core::keep_a_spare();
+        isotape_core::keep_a_spare(|_| std::process::abort());
     }
     let program = || {
         // Each has the text for itself, so no run leaves the next what V8 compiled.
-        Program::new(KeptText::from(text.clone())).limits(Limits {
+        let program = Program::new(KeptText::from(text.clone())).limits(Limits {
             // So that all callers fit into one process.
             heap_bytes: Limits::MIN_HEAP_BYTES,
             wall_time: Duration::from_secs(60),
             cpu_time: Duration::from_secs(60),
             ..Limits::default()
-        })
+        });
+        match &snapshot {
+            Some(snapshot) => program.snapshot(snapshot),
+            None => program,
+        }
     };
     let one = || {
         let (end, ended) = mpsc::channel();
