@@ -1,10 +1,11 @@
 //! What a forbidden act ends in: a line on stderr that names the system call, and the end of the
 //! process by SIGSYS.
 //!
-//! macOS sends the signal to the process and not to the thread. The main thread gets it, whichever thread
-//! did it, and the other one goes on for a moment, with an error in its hands. So the line can only name
-//! what the main thread was doing. The log of macOS has the right name, but only an administrator may read
-//! it, which a service is often not. So the line gives the command that asks for it.
+//! macOS sends the signal to the process and not to the thread. So far the main thread always got it, whichever
+//! thread did it, but macOS does not promise that. The one that did it goes on for a moment, with an error in its
+//! hands. So the line can only name what the thread that got the signal was doing. The log of macOS has the right
+//! name, but only an administrator may read it, which a service is often not. So the line gives the command that
+//! asks for it.
 //!
 //! The sandbox has refused the act before anything here runs. So this file is about finding mistakes,
 //! not about safety: a guest that owns the process may replace the handler, and gets nothing for it.

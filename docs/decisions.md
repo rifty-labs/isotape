@@ -14,6 +14,15 @@ User. isotape follows the newest `v8` crate. Cost: rifty's "as Node v24.16.0" no
 holds for text that V8 itself produces (error messages, stack frames); rifty records the
 differences.
 
+## 2026-12-25 V8 is built by us, from sources that are not ours
+
+User. The newest `v8` crate lacked fixes for dozens of published holes that the branch it came from already had, so
+isotape builds V8 from that branch itself, on GitHub, with the rest of the crate as it is. This is not the fork that
+`GOAL.md` excludes: V8's sources are those of V8 and Deno, compared by their hash, and a change of our own to them would need
+a new decision. Cost: whoever uses isotape trusts our build of V8 and no longer that of Deno, so each build is made twice,
+and its files are signed by GitHub and never changed; every batch of fixes is a build and a pull request; and between the end of one line of V8 and the first
+crate with the next, seven weeks last time, there is still nothing newer to build.
+
 ## 2026-12-23 Placement is chosen by the consumer
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
