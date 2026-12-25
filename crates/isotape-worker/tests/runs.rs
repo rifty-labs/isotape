@@ -794,7 +794,7 @@ fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
     type Wrong = fn(&mut Service);
     let wrong: [(&str, Wrong); 11] = [
         ("out-of-order", |service| {
-            service.send(1, 0, b"isotape\0\x01\0\0\0")
+            service.send(1, 0, b"isotape\0\x02\0\0\0")
         }),
         ("unknown-kind", |service| service.send(18, 1, &[])),
         ("unknown-object", |service| service.release(9)),
@@ -864,8 +864,8 @@ fn a_wrong_message_ends_the_process_with_the_name_of_the_error() {
 fn a_service_of_another_release_is_refused() {
     for (kind, body, name) in [
         (6, &b"\0"[..], "no-hello"),
-        (1, b"isotapE\0\x01\0\0\0", "no-hello"),
-        (1, b"isotape\0\x02\0\0\0", "wrong-version"),
+        (1, b"isotapE\0\x02\0\0\0", "no-hello"),
+        (1, b"isotape\0\x01\0\0\0", "wrong-version"),
     ] {
         let mut service = Service::silent(command());
         service.send(kind, 0, body);

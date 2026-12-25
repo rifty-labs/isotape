@@ -347,18 +347,21 @@ export function readValue(reader: Reader, most: number): { readonly value: unkno
   return { value, size: reader.size };
 }
 
-/** What a worker says in front of a value that may hold a long `Uint8Array`: where the longest is. */
+/** What a worker says in front of a value that may hold a long `Uint8Array`: where the longest is. Undefined also if it says nothing. */
 export function readLongest(reader: Reader): Longest | undefined {
   if (reader.buffer[reader.position] !== Tag.longInside) return undefined;
   reader.u8();
   return reader.longest();
 }
 
-/** `readValue` for one that a worker sends. */
+/** `readValue` for one that a worker sends. It says where the longest `Uint8Array` is if the value may hold a long one, and only then. */
 export function readValueOfWorker(reader: Reader, most: number): { readonly value: unknown; readonly size: number } {
+  const says = reader.buffer[reader.position] === Tag.longInside;
   reader.expectLongest(readLongest(reader));
+  const tag = reader.buffer[reader.position];
   const read = readValue(reader, most);
-  if (!reader.foundLongest) throw new ProtocolError("bad-field");
+  const mayHoldLong = tag === Tag.array || tag === Tag.object || (tag === Tag.bytes && byteLength(read.value as Uint8Array) >= ALIGNED_FROM);
+  if (says !== mayHoldLong || !reader.foundLongest) throw new ProtocolError("bad-field");
   return read;
 }
 

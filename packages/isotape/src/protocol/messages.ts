@@ -26,8 +26,8 @@ export const Kind = {
   back: 23,
 } as const;
 
-/** Raised with every change of the format; both sides must have the same. */
-export const PROTOCOL_VERSION = 1;
+/** Raised with every change of the format; both sides must have the same. A test fails if vectors.json changes without it. */
+export const PROTOCOL_VERSION = 2;
 const GREETING = "isotape\0";
 
 /**
