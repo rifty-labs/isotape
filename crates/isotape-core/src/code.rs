@@ -173,9 +173,10 @@ const LARGE_PAGE: u64 = 1 << 7;
 /// By slot, how many steps have its mark. One that V8 has closed keeps it until it is opened again.
 static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
-/// Which program takes room now, of those that V8 has found none for: its slot plus one, or 0. The next one that waits has to see first how
-/// much that is.
-static TAKES: AtomicU8 = AtomicU8::new(0);
+/// Which program takes room now, of those that V8 has found none for: its slot plus one, and above [`SLOT_BITS`] since when, see
+/// [`after_began`]. Or 0. The next one that waits has to see first how much that is.
+static TAKES: AtomicU64 = AtomicU64::new(0);
+const SLOT_BITS: u32 = 8;
 
 /// One bit for each slot whose program waits for room and [has no time](has_no_time) for others to be asked to collect their garbage. So
 /// one is stopped at once. The program has it until the watchdog has seen it, and no longer than until it goes on, [has its piece](has_taken) or needs none.
@@ -256,30 +257,33 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
 ///
 /// If the range is nearly full, those that were told to stop are about to leave it, and this waits until they have. One program goes
 /// on at a time, also if there is still room: several that need much could find it at the same moment, and it is enough for one. The
-/// next one goes on once that one [has its piece](has_taken) or needs it no more.
+/// next one goes on once that one [has its piece](has_taken) or needs it no more, or has had [`LONGEST_WAIT`] for that. Whoever has no time
+/// left before goes on without a turn.
 ///
 /// For the thread of the program, which holds no lock here that another one needs to stop. Returns whether it is its turn.
 pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
-    let mine = slot as u8 + 1;
-    // In this order: whoever had the turn before has opened its piece in between.
     let may_go_on = || {
         if is_enough_for_all() {
             return true;
         }
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::takes_its_turn();
-        TAKES
-            .compare_exchange(0, mine, Ordering::Acquire, Ordering::Relaxed)
-            .map_or_else(|takes| takes == mine, |_| true)
-            && open() <= MARK
+        // In this order: whoever had the turn before has opened its piece in between.
+        if !takes_its_turn(slot) {
+            return false;
+        }
+        let has_room = open() <= MARK;
+        if !has_room {
+            // The others wait for the room too, not for this one.
+            ends_its_turn(slot);
+        }
+        has_room
     };
     if may_go_on() {
         // It may have waited in vain before, and its collection has made the room since.
         is_not_in_a_hurry(slot);
         return true;
     }
-    // Only that one has had as much time as this one when that is over.
-    let has_waited_for = (!left.get().is_zero()).then(|| TAKES.load(Ordering::Relaxed));
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::waits();
     let until = Instant::now() + left.get();
@@ -292,28 +296,37 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         {
             HURRY.fetch_or(1 << slot, Ordering::Relaxed);
         }
-        if !may_go_on() {
-            if now < until {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            let takes = TAKES.load(Ordering::Relaxed);
-            if open() > MARK {
-                // The others wait for the room too, not for this one. It is still in a hurry: V8 tries once more.
-                ends_its_turn(slot);
-                return false;
-            }
-            // There is room. Whoever has had the turn all the time may need none, or be lost. Another one keeps it, and this one goes on
-            // beside it.
-            if has_waited_for != Some(takes) {
+        let may_go_on = may_go_on();
+        if may_go_on || now >= until {
+            // V8 tries once more in any case. Without room it is still in a hurry. With room it goes on beside the one that has the turn.
+            if may_go_on || open() <= MARK {
                 is_not_in_a_hurry(slot);
-                return false;
             }
-            let _ = TAKES.compare_exchange(takes, mine, Ordering::Relaxed, Ordering::Relaxed);
+            return may_go_on;
         }
-        is_not_in_a_hurry(slot);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the program in this slot has the turn now. It gets it if nobody has it, or if another one has had it for [`LONGEST_WAIT`]: that
+/// one may need none, or be lost.
+fn takes_its_turn(slot: usize) -> bool {
+    let takes = TAKES.load(Ordering::Relaxed);
+    if whose(takes) == Some(slot) {
         return true;
     }
+    let now = after_began(Instant::now());
+    if takes != 0 && now.saturating_sub(takes >> SLOT_BITS) < LONGEST_WAIT.as_micros() as u64 {
+        return false;
+    }
+    let mine = now << SLOT_BITS | (slot as u64 + 1);
+    TAKES
+        .compare_exchange(takes, mine, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn whose(takes: u64) -> Option<usize> {
+    (takes as usize & ((1 << SLOT_BITS) - 1)).checked_sub(1)
 }
 
 /// For how long there has been too much without a break, or `None` if there is not.
@@ -346,9 +359,9 @@ fn is_not_in_a_hurry(slot: usize) {
 
 /// If the program in this slot was the one that took room, it is no more.
 fn ends_its_turn(slot: usize) {
-    let mine = slot as u8 + 1;
-    if TAKES.load(Ordering::Relaxed) == mine {
-        let _ = TAKES.compare_exchange(mine, 0, Ordering::Release, Ordering::Relaxed);
+    let takes = TAKES.load(Ordering::Relaxed);
+    if whose(takes) == Some(slot) {
+        let _ = TAKES.compare_exchange(takes, 0, Ordering::Release, Ordering::Relaxed);
     }
 }
 
@@ -867,7 +880,7 @@ pub(crate) mod tests {
 
     /// The slot of the program that takes room now.
     pub(crate) fn takes() -> Option<usize> {
-        usize::from(TAKES.load(Ordering::Relaxed)).checked_sub(1)
+        whose(TAKES.load(Ordering::Relaxed))
     }
 
     fn at(step: usize) -> usize {
@@ -1581,7 +1594,7 @@ pub(crate) mod tests {
             return;
         }
         nearly_full();
-        let waits = |slot| wait_for_room(slot, &Cell::new(Duration::from_millis(1)));
+        let waits = |slot| wait_for_room(slot, &Cell::new(LONGEST_WAIT));
         assert!(waits(1) && waits(2));
         assert_eq!(WAITS.get(), 1);
         has_taken(2);
@@ -1601,6 +1614,9 @@ pub(crate) mod tests {
         assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
         has_taken(2);
         assert_eq!(takes(), Some(1));
+        // Or has a moment left of that. The other one has had no more.
+        assert!(!wait_for_room(2, &Cell::new(Duration::from_millis(1))));
+        assert_eq!(takes(), Some(1));
         // The turn goes to another one meanwhile, which has just begun.
         ONCE_IT_WAITS.set(Some(Box::new(|| {
             has_taken(1);
@@ -1612,6 +1628,39 @@ pub(crate) mod tests {
         ONCE_IT_WAITS.set(Some(Box::new(|| has_taken(3))));
         assert!(wait_for_room(2, &Cell::new(Duration::ZERO)));
         assert_eq!(takes(), Some(2));
+    }
+
+    /// Else that would count as time in which it could have taken room, and the next one would not wait for it.
+    #[test]
+    fn whoever_waits_for_room_has_no_turn_yet() {
+        if !is_alone("code::tests::whoever_waits_for_room_has_no_turn_yet") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let other = with_code(3, 1, 0, MARK / MIB + 1);
+        ONCE_IT_WAITS.set(Some(Box::new(move || {
+            assert_eq!(takes(), None);
+            code_of(&other).set(MARK);
+        })));
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        assert_eq!(takes(), Some(1));
+    }
+
+    /// It waits for its turn and no more for others to go.
+    #[test]
+    fn whoever_goes_on_beside_another_hurries_nobody() {
+        if !is_alone("code::tests::whoever_goes_on_beside_another_hurries_nobody") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let other = with_code(3, 1, 0, MARK / MIB);
+        code_of(&other).set(MARK + PIECE);
+        assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
+        assert_ne!(HURRY.load(Ordering::Relaxed), 0);
+        code_of(&other).set(MARK);
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
+        assert_eq!((takes(), HURRY.load(Ordering::Relaxed)), (Some(1), 0));
     }
 
     /// To ask one after the other can take longer than a program can wait, and its thread would be lost.
