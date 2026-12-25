@@ -267,6 +267,11 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// this together, no other is made.
 const MOST_ON_THE_HEAP: usize = 16 << 20;
 
+/// V8 takes less than this from `malloc` for a form: the most we saw was 88 MiB, for a function that is not called and has a
+/// list of 839,000 numbers. Most of it is V8's table of the objects it has written, which has just doubled then. It doubles
+/// again at twice as many, and those do not fit into [`MOST_ON_THE_HEAP`].
+const MOST_FOR_A_FORM: usize = 96 << 20;
+
 /// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.
 fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
     (0..isolate.number_of_heap_spaces())
@@ -323,9 +328,14 @@ pub(crate) fn texts_came(scope: &mut v8::PinScope<'_, '_>) {
     }
 }
 
-/// No form is begun while a run waits for the heap of this one, or the next one could.
 fn may_make_forms(isolate: &mut v8::Isolate) -> bool {
-    heap_bytes(isolate) <= MOST_ON_THE_HEAP && heap::is_half_free()
+    heap_bytes(isolate) <= MOST_ON_THE_HEAP && is_room_for_a_form()
+}
+
+/// No form is begun while a run waits for the heap of this one, or the next one could. Nor if V8 could be refused memory
+/// for it: the thread is lost then, and the process goes with all runs in it.
+fn is_room_for_a_form() -> bool {
+    heap::is_half_free() && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
 }
 
 fn each_text_once(
@@ -348,7 +358,7 @@ impl Forms {
     pub(crate) fn make(mut self, scope: &mut v8::PinScope<'_, '_>) {
         let mut written = 0;
         for (text, script) in std::mem::take(&mut self.texts) {
-            if written > MOST_ON_THE_HEAP || !heap::is_half_free() {
+            if written > MOST_ON_THE_HEAP || !is_room_for_a_form() {
                 break;
             }
             if !text.wants_form(&self.base) {

@@ -506,7 +506,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Made(room))
             }
         };
-        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, start);
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -562,7 +562,6 @@ fn in_isolate(
     isolate: &mut v8::Isolate,
     program: &mut Program,
     running: &Arc<Running>,
-    share: &Share,
     start: Start,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
@@ -577,7 +576,7 @@ fn in_isolate(
         (Start::Made(_), None) => counts::context(scope),
     };
     drop(start);
-    share.run(scope);
+    isolate::begin(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {
@@ -632,6 +631,7 @@ fn in_isolate(
         return Some(body);
     };
 
+    isolate::starts(scope);
     watchdog::add(running, started);
     scope.set_slot(RefCell::new(RunState::new(
         &program.limits,
@@ -889,12 +889,16 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         // Under a lock that others wait for.
         malloc::uncounted(|| state.borrow().running.outlet.waits());
     }
-    match control.wait(due) {
-        News::Stopped => Err(End::Stopped),
-        News::Due => Ok(()),
-        News::Answers(answers) => {
-            host::arrive(scope, answers);
-            Ok(())
+    control.garbage.tell();
+    loop {
+        match control.wait(due) {
+            News::Stopped => return Err(End::Stopped),
+            News::Due => return Ok(()),
+            News::Collect => isolate::collect_if_asked(scope),
+            News::Answers(answers) => {
+                host::arrive(scope, answers);
+                return Ok(());
+            }
         }
     }
 }
@@ -1002,11 +1006,17 @@ pub(crate) mod tests {
         black_box(());
     }
 
-    fn running() -> (Arc<Running>, mpsc::Receiver<&'static str>) {
+    pub(crate) fn running(tenant: u32) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
+        running_within(&Limits::default(), tenant)
+    }
+
+    fn running_within(
+        limits: &Limits,
+        tenant: u32,
+    ) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
         let (said, hears) = mpsc::channel();
-        let limits = Limits::default();
         let running = Arc::new(Running {
-            control: Control::new(limits.wall_time, limits.cpu_time, Account::default()),
+            control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
@@ -1036,7 +1046,7 @@ pub(crate) mod tests {
                 unreachable!("nothing runs");
             }
         }
-        let (mut running, _hears) = running();
+        let (mut running, _hears) = running(0);
         Arc::get_mut(&mut running).unwrap().outlet = Box::new(Says(ended));
         running.control.stop(Stop::Cancelled);
         let program = Program::new("");
@@ -1096,7 +1106,7 @@ pub(crate) mod tests {
             fail_with(black_box(stack_left), fail);
             black_box(());
         }
-        if !is_alone_and_dies_by(name, say_so) {
+        if !is_alone_with(name, say_so, || ()) {
             return;
         }
         // The first that is heard keeps its locks: a process says this once. Below 6000 in small steps, because only
@@ -1229,7 +1239,7 @@ pub(crate) mod tests {
         });
         // A setup looks only at whether its end was early: it must not store what has not run.
         assert!(!began && finish.is_early());
-        let (run, _) = running();
+        let (run, _) = running(0);
         assert!(matches!(run.no_result(&finish), Outcome::InputTooLarge));
         let (began, finish) = with_6_mib_left(|scope, control| {
             let began = control.attach(scope.thread_safe_handle()).is_some();
@@ -1436,13 +1446,14 @@ pub(crate) mod tests {
     /// in one: nothing begins any more in a process that has lost a thread or used up V8's types, and other
     /// tests of this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
-        is_alone_and_dies_by(name, engine::abort)
+        is_alone_with(name, engine::abort, || ())
     }
 
-    /// The same with another end of the process than to abort.
-    fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
+    /// The same with another end of the process than to abort, and with what comes before V8 starts.
+    fn is_alone_with(name: &str, die: fn(&str) -> !, first: impl FnOnce()) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
+            first();
             engine::start(die);
             return true;
         }
@@ -1499,7 +1510,7 @@ pub(crate) mod tests {
     pub(crate) fn on_a_thread(
         body: impl FnOnce(&Arc<Running>) + Send + 'static,
     ) -> mpsc::Receiver<&'static str> {
-        let (running, hears) = running();
+        let (running, hears) = running(0);
         threads::run(Box::new(move || {
             isolate::guarded(&running, || body(&running));
         }))
@@ -1524,7 +1535,7 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        let (running, hears) = running();
+        let (running, hears) = running(0);
         let ours = running.clone();
         threads::run(Box::new(move || {
             isolate::guarded(&running, || {
@@ -1693,6 +1704,66 @@ pub(crate) mod tests {
         process.says(Said::Ended("takes", OK));
     }
 
+    /// A thread that is lost while it makes a form costs the process, and its neighbours with it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_form_is_made_if_the_process_could_be_lost_for_it() {
+        struct Holds(usize, mpsc::Sender<Said>);
+        impl Outlet for Holds {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                let running = isolate::running_here().unwrap();
+                malloc::hold(&running.control.memory, self.0);
+            }
+            fn leaving(&self, _: Lost) {
+                self.1.send(Said::Leaving("it")).unwrap();
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.1.send(Said::Ended("it", body[0])).unwrap();
+            }
+            fn back(&self) {
+                self.1.send(Said::Back("it")).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::no_form_is_made_if_the_process_could_be_lost_for_it") {
+            return;
+        }
+        let run = |code: &KeptText, bytes: usize| {
+            let (says, said) = mpsc::channel();
+            let program = Program::new(code.clone()).host_function("go");
+            drop(start(program, Holds(bytes, says)).unwrap());
+            said
+        };
+        const MIB: usize = 1 << 20;
+        // The next bytes are too many for the program itself, for all programs together, or for both: then the thread
+        // would be lost.
+        for (own, all) in [(255 * MIB, 0), (0, 2040 * MIB), (255 * MIB, 3200 * MIB)] {
+            let functions = "()=>{},".repeat(40_000);
+            let code = format!(
+                "const all = [{functions}]; export default (_, {{ go }}) => {{ go(); return {own} }}"
+            );
+            let code = KeptText::from(code.as_str());
+            let made = counts().forms_made;
+            assert_eq!(
+                run(&code, 0).iter().collect::<Vec<_>>(),
+                [Said::Ended("it", OK)]
+            );
+            malloc::while_others_hold(all, || {
+                let said = run(&code, own);
+                assert_eq!(said.recv(), Ok(Said::Ended("it", OK)));
+                assert_eq!(said.recv().ok(), None);
+            });
+            assert_eq!(counts().forms_made, made);
+            // It is not given up.
+            let said: Vec<_> = run(&code, 0).iter().collect();
+            assert_eq!(said, [Said::Ended("it", OK), Said::Back("it")]);
+            assert_eq!(counts().forms_made, made + 1);
+        }
+    }
+
     /// Whoever hears of the end of a run may start the next one at once, also in this process. That one
     /// must not pay for a thread that is not back yet: not with its time, and not with its life.
     #[test]
@@ -1797,7 +1868,7 @@ pub(crate) mod tests {
             return;
         }
         let process = Process::new();
-        let (late, hears) = running();
+        let (late, hears) = running(0);
         late.control.stop(Stop::Cancelled);
         late.say_overdue();
         assert_eq!(hears.recv(), Ok("ended"));
@@ -2065,10 +2136,79 @@ pub(crate) mod tests {
         script.run(scope).unwrap().cast()
     }
 
+    fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
+        let code = v8::String::new(scope, code).unwrap();
+        let name = v8::String::empty(scope).into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, code, &origin).unwrap();
+        script.run(scope).unwrap();
+    }
+
+    /// V8 gives a program pages it has kept of others without a question to us, so its heap can be much larger than what we
+    /// have counted since its last collection.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_large_heap_in_pages_of_others_is_not_asked_to_collect() {
+        // So that V8 makes no full collection of its own accord, after which everything would be counted, and closes no page
+        // that it keeps, however slow the machine is.
+        let flags = "--initial-old-space-size=512 --memory-pool-timeout=100000";
+        if !is_alone_with(
+            "run::tests::a_large_heap_in_pages_of_others_is_not_asked_to_collect",
+            engine::abort,
+            || v8::V8::set_flags_from_string(flags),
+        ) {
+            return;
+        }
+        let limits = Limits {
+            heap_bytes: 1024 << 20,
+            ..Limits::default()
+        };
+        // The MiB that were counted, those it has, and how often it has collected because it was asked.
+        let grown = |maps: usize| {
+            let (running, _hears) = running_within(&limits, 0);
+            let program = Program::new("").limits(limits.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+            let isolate = &mut isolate.isolate;
+            v8::scope!(let scope, isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            isolate::begin(scope);
+            isolate::starts(scope);
+            // The small objects make V8 move the maps to the old ones. From then on their tables are made there too, and
+            // that takes no collection. The buffer is worth one.
+            let start = format!(
+                "const buffer = new ArrayBuffer(1e8);
+                const maps = Array.from({{ length: {maps} }}, () => new Map([[0, 0]]));
+                let last; for (let i = 0; i < 5e6; i++) last = [i]"
+            );
+            evaluate(scope, &start);
+            evaluate(
+                scope,
+                "for (const map of maps) for (let i = 1; i < 4100; i++) map.set(i, i)",
+            );
+            let control = &running.control;
+            control.attach(scope.thread_safe_handle()).unwrap();
+            let (counted, has) = (share.counted() >> 20, share.held(scope).bytes >> 20);
+            let before = counts::counts().collected_when_asked;
+            assert!(control.ask_to_collect(Instant::now()));
+            isolate::collect_if_asked(scope);
+            let asked = counts::counts().collected_when_asked - before;
+            (counted, has, asked)
+        };
+        // It leaves its pages to those after it.
+        grown(1500);
+        let (counted, has, asked) = grown(1000);
+        assert!(counted < 100 && has > 150, "{counted} MiB counted of {has}");
+        assert_eq!(asked, 0);
+        assert_eq!(grown(300).2, 1);
+    }
+
     #[test]
     fn v8_says_when_it_makes_a_full_collection() {
         engine::start(engine::abort);
-        let (running, _hears) = running();
+        let (running, _hears) = running(0);
         let program = Program::new("");
         let share = running.share().unwrap();
         let mut isolate = RunIsolate::new(&program, running.clone(), share);
@@ -2077,14 +2217,19 @@ pub(crate) mod tests {
             v8::scope!(let scope, isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
-            let code = "globalThis.all = Array.from({ length: 1e5 }, () => [])";
-            let code = v8::String::new(scope, code).unwrap();
-            let name = v8::String::empty(scope).into();
-            let origin =
-                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-            let script = counts::script(scope, code, &origin).unwrap();
-            script.run(scope).unwrap();
+            evaluate(
+                scope,
+                "globalThis.all = Array.from({ length: 1e5 }, () => [])",
+            );
         }
+        // How long one takes, and no more: a program with a long one is not asked again.
+        let garbage = &running.control.garbage;
+        garbage.take_longest();
+        let began = Instant::now();
+        isolate.low_memory_notification();
+        let (took, all) = (garbage.take_longest(), began.elapsed());
+        assert!(took > Duration::ZERO && took <= all, "{took:?} of {all:?}");
+
         let clock = ThreadClock::of_this_thread();
         let (began, worked) = (clock.now(), running.control.worked(clock));
         while clock.now() - began < Duration::from_millis(100) {
