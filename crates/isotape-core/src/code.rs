@@ -1357,11 +1357,11 @@ pub(crate) mod tests {
             return;
         }
         let beyond = [(1, 200), (2, 100)];
-        let are_done = AtomicBool::new(false);
-        let mut seen = [0; 2];
+        let has_seen_enough = AtomicBool::new(false);
+        let (mut seen, mut wrong) = ([0; 2], None);
         thread::scope(|threads| {
             threads.spawn(|| {
-                for _ in 0..500_000 {
+                while !has_seen_enough.load(Ordering::Relaxed) {
                     for (tenant, beyond) in beyond {
                         let code = Code::default();
                         code.begin(0, tenant, 128 * MIB);
@@ -1370,21 +1370,22 @@ pub(crate) mod tests {
                         code.end(0);
                     }
                 }
-                are_done.store(true, Ordering::Relaxed);
             });
-            while !are_done.load(Ordering::Relaxed) {
-                let Err(stays) = OUT_OF_REACH[0].look(Instant::now(), PATIENCE) else {
-                    panic!("it does not go");
-                };
-                if stays.counts == 0 {
+            // Nothing may panic here, or the other thread would go on for ever.
+            while wrong.is_none() && seen.iter().any(|&times| times < 10_000) {
+                let stays = OUT_OF_REACH[0].look(Instant::now(), PATIENCE).err();
+                let Some(stays) = stays.filter(|stays| stays.counts > 0) else {
                     continue;
-                }
+                };
                 let is_there = (stays.tenant, stays.counts / PIECE);
-                let at = beyond.iter().position(|&it| it == is_there);
-                seen[at.unwrap_or_else(|| panic!("{is_there:?}"))] += 1;
+                match beyond.iter().position(|&it| it == is_there) {
+                    Some(at) => seen[at] += 1,
+                    None => wrong = Some(is_there),
+                }
             }
+            has_seen_enough.store(true, Ordering::Relaxed);
         });
-        assert!(seen.iter().all(|&times| times > 0), "{seen:?}");
+        assert_eq!(wrong, None);
     }
 
     /// Whoever gives a program up does so on another thread, and it can come to its end at that moment.

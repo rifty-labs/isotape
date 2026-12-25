@@ -2554,6 +2554,7 @@ pub(crate) mod tests {
         in_an_isolate_of(&Program::new(""), running, body);
     }
 
+    #[cfg(feature = "ptrcomp")]
     fn in_an_isolate_of(
         program: &Program,
         running: &Arc<Running>,
