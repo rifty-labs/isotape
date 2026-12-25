@@ -259,7 +259,7 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
-    /// For its share. Nothing of it has begun then, whatever happens to its thread.
+    /// For its share, or for room for its isolate. Nothing of it has begun then, whatever happens to its thread.
     is_waiting: AtomicBool,
 }
 
@@ -294,16 +294,21 @@ impl Running {
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
     fn share_or(self: &Arc<Self>, let_go: impl FnMut()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        self.is_waiting.store(true, Ordering::Relaxed);
-        // It may make an isolate, so that V8 gives back memory.
-        let share = isolate::guarded(self, || {
-            self.claim.take(&self.control.memory, is_cancelled, let_go)
-        });
-        self.is_waiting.store(false, Ordering::Relaxed);
+        let take = || self.claim.take(&self.control.memory, is_cancelled, let_go);
+        let share = isolate::guarded(self, || self.waits(take));
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
         share
+    }
+
+    /// `body` waits for something, or makes room. That may take an isolate, so that V8 gives back memory. If the thread is
+    /// lost with it, another process can take the run.
+    fn waits<R>(&self, body: impl FnOnce() -> R) -> R {
+        self.is_waiting.store(true, Ordering::Relaxed);
+        let result = body();
+        self.is_waiting.store(false, Ordering::Relaxed);
+        result
     }
 
     /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
@@ -359,7 +364,6 @@ impl Running {
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave(why);
         if self.is_waiting.load(Ordering::Relaxed) {
-            // Another process can take it.
             return self.end_unstarted(Outcome::NotBegun);
         }
         if let GivenUp::Now(finish) = self.control.give_up() {
@@ -505,7 +509,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
-                let room = Room::make(&share);
+                let room = running.waits(|| Room::make(&share));
                 let isolate = RunIsolate::new(&program, running.clone(), share.clone());
                 (isolate, Start::Made(room))
             }

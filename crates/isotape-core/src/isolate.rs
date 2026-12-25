@@ -360,6 +360,8 @@ thread_local! {
 /// If V8 cannot go on in `body`, that is the end of the process, but not at once: the runs beside it may end first.
 /// Whatever makes an isolate that is no run's belongs in here.
 pub(crate) fn for_no_run<R>(body: impl FnOnce() -> R) -> R {
+    // The first look at it on a thread takes memory, and the next one may be in a signal handler: see `hand_over`.
+    RUNNING.with_borrow(|running| debug_assert!(running.is_none()));
     IS_FOR_NO_RUN.set(true);
     let result = body();
     IS_FOR_NO_RUN.set(false);
@@ -702,7 +704,7 @@ mod without_room {
     use isotape_protocol::Violation;
 
     use super::*;
-    use crate::heap::tests::{NO_END, STEPS_LEFT, pretend_open};
+    use crate::heap::tests::{NO_END, STEPS_LEFT, pretend_charged, pretend_open};
     use crate::run::tests::{is_alone, is_alone_and_dies_by, on_a_thread};
     use crate::{Outlet, counts, kept_pages, threads};
 
@@ -738,7 +740,13 @@ mod without_room {
 
     fn start(code: &str) -> (crate::Run, mpsc::Receiver<Said>) {
         let (says, said) = mpsc::channel();
-        let program = Program::new(code).host_function("go");
+        const HOURS: Duration = Duration::from_secs(10_000);
+        let limits = Limits {
+            wall_time: HOURS,
+            cpu_time: HOURS,
+            ..Limits::default()
+        };
+        let program = Program::new(code).host_function("go").limits(limits);
         (crate::start(program, Says(says)).unwrap(), said)
     }
 
@@ -792,6 +800,19 @@ mod without_room {
         }
         let said = a_neighbour_goes_on(|| {
             pretend_open(3900 << 20);
+            Some(start("export default 1").1)
+        });
+        assert_eq!(said, [NOT_BEGUN]);
+    }
+
+    /// The same when the run has its share, and only the range is too full for its isolate.
+    #[test]
+    fn that_makes_room_for_the_isolate_of_a_run() {
+        if !is_alone("isolate::without_room::that_makes_room_for_the_isolate_of_a_run") {
+            return;
+        }
+        let said = a_neighbour_goes_on(|| {
+            pretend_charged(4050 << 20);
             Some(start("export default 1").1)
         });
         assert_eq!(said, [NOT_BEGUN]);

@@ -1264,6 +1264,12 @@ pub(crate) mod tests {
         STEPS.fetch_add((bytes / PIECE) as u64, Ordering::Relaxed);
     }
 
+    /// So much more is open, and programs that run are charged for it.
+    pub(crate) fn pretend_charged(bytes: usize) {
+        CHARGED.fetch_add(bytes, Ordering::Relaxed);
+        pretend_open(bytes);
+    }
+
     /// The share of a run that does not count as accepted any more.
     fn share(heap_bytes: usize, held: Held) -> Rc<Share> {
         let claim = Claim::new(heap_bytes, held).unwrap();

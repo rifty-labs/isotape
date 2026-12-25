@@ -1276,6 +1276,11 @@ next `input`.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The same can happen while the
   environment is loaded ahead: then no run is lost with it. In both cases the other runs in the process have 10 seconds to finish.
+- **So can a small isolate of isotape's own, if the free memory is in pieces too small even for that.** A process makes an empty one now and then, so that V8
+  gives back memory, also just before a run begins that finds too little room. If there is no place for it, the process takes no more runs, and
+  the others in it have 10 seconds to finish. No program is lost with it, and a run that had not begun goes to another process. In `'shared-process'`
+  a tenant can bring this about for all, and again in the next process: each time costs the others what a
+  [program that does not stop](#limits) costs them, see below.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
   stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
