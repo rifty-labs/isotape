@@ -501,7 +501,7 @@ scenes! {
     /// V8 keeps what it had open, and may not look for that again by itself.
     #[cfg(feature = "ptrcomp")]
     fn what_a_state_leaves_that_no_run_came_for_is_looked_after() {
-        let state = state_from_elsewhere("globalThis.all = Array.from({ length: 300_000 }, (_, i) => ({ i, all: [i] }))");
+        let state = state_from_elsewhere("globalThis.all = Array.from({ length: 600_000 }, (_, i) => ({ i, all: [i] }))");
         load_ahead(&state, &large()).unwrap();
         assert!(has_spare());
         assert!(!is_looking_after_kept_pages());
@@ -509,6 +509,18 @@ scenes! {
         assert!(!has_spare());
         assert_eq!(counts().spares_dropped, 1);
         assert!(is_looking_after_kept_pages());
+    }
+
+    /// V8 closes the page of a large object at once. So nobody has to look, and only without the isolate that shows.
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_looks_for_what_goes_with_a_state_that_no_run_came_for() {
+        let state = state_from_elsewhere("globalThis.all = 'a'.repeat(20_000_000); all.indexOf('b')");
+        load_ahead(&state, &large()).unwrap();
+        assert!(has_spare());
+        assert!(isotape_core::heap_range().1 > 16 * MIB);
+        drop(state);
+        assert!(!has_spare());
+        assert!(!is_looking_after_kept_pages());
     }
 
     /// It was a guess. No other run need come for it, so its memory goes at once.

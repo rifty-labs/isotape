@@ -937,20 +937,24 @@ impl Share {
     /// Before all garbage is collected as [`After::CollectAllNow`] says. The program may have to wait here for others that do the
     /// same, and an error says what has to happen instead. Keep the result until the garbage is collected.
     pub(crate) fn may_collect_now(&self) -> Result<InPlace, After> {
-        let is_stopped = self.is_collected_now.get();
-        let turn = InPlace::begin(is_stopped).ok_or(After::Lose)?;
-        // The others may have given back enough meanwhile. One that is not stopped collects all the same: all that wait would see that at
+        let in_place_of_its_thread = self.is_collected_now.get();
+        let turn = InPlace::begin(in_place_of_its_thread).ok_or(After::Lose)?;
+        // The others may have given back enough meanwhile. One that is to be stopped collects all the same: all that wait would see that at
         // once, go on, and take it together.
-        if is_stopped && !self.goes_on_taking() {
+        if in_place_of_its_thread && !self.goes_on_taking() {
             self.is_collected_now.set(false);
             return Err(After::Enough);
         }
         // What V8 opens for this nobody can refuse, and programs that keep to their shares would be refused for it. Where the shares are given
-        // away, one that is not stopped never finds so much, and would be stopped for garbage. But once a thread is lost, the process
+        // away, one that is to be stopped never finds so much, and would be stopped for garbage. But once a thread is lost, the process
         // ends soon, and what that one has does not come back. Then those that keep to their shares go first.
-        let has_room = || open_or_promised(STEPS.load(Ordering::Relaxed)) + MOVES <= ROOM;
-        if (is_stopped || lock().has_lost_a_thread) && !has_room() {
-            return Err(After::Lose);
+        let is_short = || open_or_promised(STEPS.load(Ordering::Relaxed)) + MOVES > ROOM;
+        if (in_place_of_its_thread || lock().has_lost_a_thread) && is_short() {
+            // It may be so only for what V8 keeps of programs that have ended.
+            empty_the_store_and_wait();
+            if is_short() {
+                return Err(After::Lose);
+            }
         }
         Ok(turn)
     }
@@ -2243,8 +2247,8 @@ impl Drop for Emptying {
 /// and what V8 opens for [all of them](MOVES) together would leave the programs beside them too little. Only programs past their shares wait here,
 /// for one collection of each that goes before. No order is promised. That is on its own time.
 ///
-/// Once a thread is [lost for good](leave_with_a_lost_thread) no stopped program gets a turn any more. The others still do: most of what they
-/// have may be garbage. All that wait hear of the loss at once, so without turns they would take the room of the programs beside them just then.
+/// Once a thread is [lost for good](leave_with_a_lost_thread) nobody gets a turn in place of its own thread any more. The others still do: most
+/// of what they have may be garbage. All that wait hear of the loss at once, so without turns they would take the room of the programs beside them just then.
 ///
 /// Whoever is stopped has no more time to end for that. If it is over, the watchdog gives up the program, but its thread may still come back. So it keeps
 /// its place here, and what it has can be free again before the process ends.
@@ -2252,9 +2256,9 @@ pub(crate) struct InPlace(());
 
 impl InPlace {
     /// `None` if there will be none for it.
-    pub(crate) fn begin(is_stopped: bool) -> Option<Self> {
+    pub(crate) fn begin(in_place_of_its_thread: bool) -> Option<Self> {
         let mut heap = lock();
-        let is_in_vain = |heap: &Heap| is_stopped && heap.has_lost_a_thread;
+        let is_in_vain = |heap: &Heap| in_place_of_its_thread && heap.has_lost_a_thread;
         while heap.is_collecting_in_place && !is_in_vain(&heap) {
             #[cfg(all(test, feature = "ptrcomp"))]
             tests::WAIT_TO_COLLECT.fetch_add(1, Ordering::Relaxed);
@@ -2279,8 +2283,10 @@ pub(crate) fn this_thread_is_lost() {
 
 impl Drop for InPlace {
     fn drop(&mut self) {
+        let mut heap = lock();
         HAS_THE_TURN.set(false);
-        lock().is_collecting_in_place = false;
+        heap.is_collecting_in_place = false;
+        drop(heap);
         COLLECTED.notify_one();
     }
 }
@@ -2778,6 +2784,8 @@ pub(crate) mod tests {
         let shut = |at: usize, steps| assert!(close(RANGE_BYTES + at * PIECE, steps * PIECE));
         // What a state says need not be true.
         assert!(!has_a_place(usize::MAX));
+        assert!(can_have_a_place(800 * MIB));
+        assert!(!can_have_a_place(OPEN.len() * BLOCK - LARGEST_OBJECT));
         // Four pieces are left in the end, and none of them has more than 1 GiB.
         for gib in 1..4 {
             assert!(has_a_place(0));
@@ -5131,6 +5139,7 @@ pub(crate) mod tests {
         );
         let limits = crate::Limits {
             heap_bytes: 64 * MIB,
+            cpu_time: Duration::MAX,
             wall_time: Duration::MAX,
             ..crate::Limits::default()
         };
@@ -5177,6 +5186,40 @@ pub(crate) mod tests {
         opens_until(ROOM - MOVES + 4 * MIB);
         program.is_collected_now.set(false);
         assert!(program.may_collect_now().is_ok());
+    }
+
+    /// What V8 keeps of programs that have ended is not a reason to stop one after a loss.
+    #[test]
+    fn whoever_is_not_stopped_gets_the_room_of_kept_pages_after_a_loss() {
+        // V8 closes nothing by itself meanwhile.
+        if !crate::run::tests::is_alone_with_flag(
+            "heap::tests::whoever_is_not_stopped_gets_the_room_of_kept_pages_after_a_loss",
+            "--memory-pool-timeout=3600",
+        ) {
+            return;
+        }
+        let program = share(8 * MIB, Held::default());
+        {
+            let mut isolate = counts::isolate(v8::CreateParams::default());
+            v8::scope!(let scope, &mut isolate);
+            let context = counts::context(scope);
+            fill(&mut v8::ContextScope::new(scope, context));
+        }
+        let open = || open_or_promised(STEPS.load(Ordering::Relaxed));
+        let kept = open();
+        assert!(kept > 40 * MIB, "V8 keeps {kept}");
+        leave_with_a_lost_thread(|| ());
+        STEPS.fetch_add(
+            ((ROOM - MOVES + 8 * MIB - kept) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(program.may_collect_now().is_ok());
+        // Without such pages it is as for the others.
+        STEPS.fetch_add(
+            ((ROOM - MOVES + 8 * MIB - open()) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(matches!(program.may_collect_now(), Err(After::Lose)));
     }
 
     /// Objects of 250 KiB have a step each, and we may take the pages beside them for more of these.

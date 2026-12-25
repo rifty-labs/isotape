@@ -902,9 +902,9 @@ Whole numbers:
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
-  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest. Before that V8 collects all of its garbage,
-  for one program of the process after another. In `'shared-process'` it can wait there for the programs of [other tenants](#placement).
-  Its `heapMiB` and 48 MiB more of these addresses are its part: it is not stopped because others need them, but in [rare cases](#placement) it finds no place for them. When it is stopped, V8 often needs
+  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest. Its `heapMiB` and 48 MiB more of these addresses are its part.
+  Before a program with more than that is stopped, V8 collects all of its garbage, for one program of the process after another.
+  In `'shared-process'` it can wait there for the programs of [other tenants](#placement). One that keeps to its part does not wait there. It is not stopped because others need these addresses, but in [rare cases](#placement) it finds no place among them. When it is stopped, V8 often needs
   a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
   only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. In [the bound of the whole process](#limits) it is part of the 512 MiB for all else. If it is not free, or the program needs
   more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.

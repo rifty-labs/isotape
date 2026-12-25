@@ -75,6 +75,21 @@ impl Spare {
         }
         (self.context, self.blank)
     }
+
+    /// No run had it, so its isolate goes. V8 keeps the pages of that, and may just have looked for some to close. The next isolate can be
+    /// made when what this returns is gone.
+    pub(crate) fn drop_isolate(self) -> Reserved {
+        let Self {
+            context,
+            blank,
+            pieces,
+            ahead,
+            _reserved: reserved,
+        } = self;
+        drop((context, blank, pieces, ahead));
+        kept_pages::pages_were_left();
+        reserved
+    }
 }
 
 /// What is set when an isolate is made. All else is the run's.
@@ -328,12 +343,6 @@ pub(crate) fn keep_none() {
 /// whoever waits for the room hears when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
-}
-
-/// An isolate that was made ahead is about to go, and no run had it. V8 keeps its pages, and may just have looked for some to close.
-pub(crate) fn goes_unused() {
-    counts::spare_dropped();
-    kept_pages::pages_were_left();
 }
 
 /// Whether it has to go and is not gone yet.
@@ -624,8 +633,9 @@ impl Spare {
                 }
                 Place::Unwanted => {
                     drop(state);
-                    goes_unused();
-                    // Runs that wait hear of it from `Reserved`.
+                    counts::spare_dropped();
+                    // Runs that wait hear of it when that goes.
+                    self.drop_isolate();
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
@@ -706,8 +716,8 @@ impl Spare {
         };
         if is_full.get() {
             // The run makes its own, and is stopped there if its limit is too small.
-            goes_unused();
-            heap::give_up(spare);
+            counts::spare_dropped();
+            heap::give_up(spare.drop_isolate());
             return None;
         }
         Some(spare)

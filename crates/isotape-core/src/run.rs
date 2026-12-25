@@ -555,19 +555,19 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     // If it has to wait, or the range is short, the isolate that is here goes first, unless the process is leaving. The run makes one when there is room.
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
-            spare::goes_unused();
-            heap::give_up(spare);
+            counts::spare_dropped();
+            heap::give_up(spare.drop_isolate());
         }
     });
     let Some(share) = share else {
         if spare.is_some() {
-            spare::goes_unused();
+            counts::spare_dropped();
         }
         // The isolate goes after the outlet, for which others may wait.
         drop(program);
         drop(running);
         if let Some(spare) = spare {
-            heap::give_up(spare);
+            heap::give_up(spare.drop_isolate());
         }
         return None;
     };
