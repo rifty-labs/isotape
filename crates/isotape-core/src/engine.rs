@@ -160,6 +160,7 @@ pub fn start(die: fn(&str) -> !) {
         // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
+        heap::get_ready();
         configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
@@ -293,6 +294,16 @@ fn meaning(text: &[u8], after_header: bool) -> Meaning {
     } else {
         Meaning::None
     }
+}
+
+/// Whether V8 is this one, down to the last of its four numbers. For what we took from the inside of V8, which any version
+/// may change without a word. A place that calls this does so while it compiles, with numbers of its own, so that somebody
+/// looks at each one when V8 is a new one. Not every place does: docs/v8-bump.md has them all.
+pub(crate) const fn is_v8(numbers: [u32; 4]) -> bool {
+    numbers[0] == v8::MAJOR_VERSION
+        && numbers[1] == v8::MINOR_VERSION
+        && numbers[2] == v8::BUILD_NUMBER
+        && numbers[3] == v8::PATCH_LEVEL
 }
 
 /// The version of the V8 this build is linked with.

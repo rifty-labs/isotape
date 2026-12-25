@@ -12,7 +12,9 @@ use std::{ptr, thread};
 
 use isotape_sandbox::{Closed, Unavailable};
 use mach2::exception_types::EXC_MASK_BREAKPOINT;
-use mach2::message::{MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, mach_msg};
+use mach2::message::{
+    MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_RCV_MSG, mach_msg,
+};
 use mach2::port::MACH_PORT_RIGHT_RECEIVE;
 use mach2::{mach_port, task};
 
@@ -657,20 +659,36 @@ fn it_cannot_reach_services_of_the_system() {
     assert!(end.stdout.starts_with("Reaches(1)"), "{end:?}");
 }
 
-fn names(_: &[String]) {
-    // SAFETY: only reads a number that the C library has set before `main`.
-    let launchd = unsafe { bootstrap_port };
+fn names(args: &[String]) {
+    let (mut name, mut kind) = (0, 0);
+    if args[0] == "launchd" {
+        // SAFETY: only reads a number that the C library has set before `main`.
+        name = unsafe { bootstrap_port };
+    } else {
+        // A right to send once. That it leads back here cannot be seen from its name.
+        // SAFETY: all places are alive.
+        unsafe {
+            let mut port = 0;
+            let this = mach_task_self_;
+            let code = mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port);
+            assert_eq!(code, 0);
+            let once = MACH_MSG_TYPE_MAKE_SEND_ONCE;
+            let code = mach_port::mach_port_extract_right(this, port, once, &mut name, &mut kind);
+            assert_eq!(code, 0);
+        }
+    }
     close(&[]);
-    let mut kind = 0;
     // SAFETY: `kind` is alive.
-    let code = unsafe { mach_port_type(mach_task_self_, launchd, &mut kind) };
+    let code = unsafe { mach_port_type(mach_task_self_, name, &mut kind) };
     say(&format!("{code} {:#x}", kind & 0x1f_0000));
 }
 
 /// A library may give it back later. By then it could be the name of something of V8.
 fn the_name_of_a_right_that_was_given_back_stays_taken() {
     const DEAD_NAME: u32 = 1 << 20;
-    run("names", &[]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
+    for which in ["launchd", "once"] {
+        run("names", &[which]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
+    }
 }
 
 fn post(name: &str) {

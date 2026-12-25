@@ -579,6 +579,58 @@ test("a process in which a program goes on after its end has 10 seconds to say w
   assert.deepEqual(heard, [true, "a"]);
 });
 
+test("a run whose forms are being made keeps its place among those of its tenant, and nobody else's", time, async (t) => {
+  const options = readPoolOptions({ placement: "shared-process", maxProcesses: 1, maxRunsPerTenant: 1, maxRuns: 1 });
+  const pool = new Pool(options, starterOf("makes forms"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const { turns } = pool.state;
+  // Its result is there before the forms are.
+  assert.equal((await pool.run(request())).status, "ok");
+  const second = pool.run(request());
+  const waits = () => turns.tenants.get("a")!.next !== undefined;
+  assert.deepEqual([waits(), turns.running], [true, 0]);
+  assert.equal((await pool.run(request({ tenant: "b" }))).status, "ok");
+  // The worker has said that the thread is back.
+  assert.equal((await second).status, "ok");
+});
+
+test("a process that makes forms stays for the next run of its tenant if that is ahead of the others", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 1 }), starterOf("makes forms for a while"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const ends: string[] = [];
+  const run = async (name: string, tenant: string) => {
+    assert.equal((await pool.run(request({ tenant }))).status, "ok");
+    ends.push(name);
+  };
+  const first = run("a1", "a");
+  const [process] = pool.state.processes;
+  const second = run("a2", "a").then(() => assert.equal(process!.taken, 2, "in the same process"));
+  await Promise.all([first, second, run("b", "b")]);
+  assert.deepEqual(ends, ["a1", "a2", "b"]);
+});
+
+test("a process that makes forms has a minute for it", time, async (t) => {
+  const { worker, run, owner, early, late, gone } = lone(t, "makes forms");
+  const heard: unknown[] = [];
+  owner.freed = (_process, _run, stays) => heard.push(stays);
+  owner.back = (tenant) => heard.push(tenant);
+  assert.equal((await run.result).status, "ok");
+  early(59_000);
+  assert.deepEqual([heard, worker.isEnding], [[true], false]);
+  late(60_100);
+  assert.equal(worker.isEnding, true);
+  await gone;
+  assert.deepEqual(heard, [true, "a"]);
+});
+
 test("a program that is gone before its run gives up its place counts once", time, async (t) => {
   const host = { ask: () => byPipe(10 << 20) };
   const { worker, run, owner, late, gone } = lone(t, "holds and comes back", { host, limits: { wallMs: 100_000 } });
@@ -632,7 +684,7 @@ test("a process gains no time for a program that goes on by saying late that it 
   await gone;
 });
 
-test("a run that waits for a program to be gone keeps the service alive, and nothing does after that", time, () => {
+test("a run that waits for a thread to be back keeps the service alive, and nothing does after that", time, () => {
   const script = `
     import { workerBinary } from "../src/binary.ts";
     import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -645,12 +697,14 @@ test("a run that waits for a program to be gone keeps the service alive, and not
     await new Promise((resolve) => setImmediate(resolve));
     console.log((await run()).status);
   `;
-  const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script, attacker("is late")], {
-    encoding: "utf8",
-    cwd: import.meta.dirname,
-    timeout: 10_000,
-  });
-  assert.deepEqual({ stdout, status }, { stdout: "limit\nok\n", status: 0 });
+  for (const [name, first] of [["is late", "limit"], ["makes forms for a while", "ok"]] as const) {
+    const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script, attacker(name)], {
+      encoding: "utf8",
+      cwd: import.meta.dirname,
+      timeout: 10_000,
+    });
+    assert.deepEqual({ stdout, status }, { stdout: `${first}\nok\n`, status: 0 }, name);
+  }
 });
 
 test("a program that goes on takes a place of its tenant until its thread is back, and none from the others", time, async (t) => {
@@ -710,6 +764,22 @@ test("the places of a program that goes on are nobody else's until its thread is
     await pool.close(true);
     assert.deepEqual(seen.wrong, []);
   }
+});
+
+test("a thread that makes forms keeps no places: it reads nothing there any more", needsFile, async (t) => {
+  const seen = watchSteps(t);
+  const pool = new Pool(readPoolOptions({}), starterOf("makes forms"));
+  t.after(() => pool.close(true));
+  // The first worker of a service tells whether there are files.
+  assert.equal((await pool.run(request())).status, "ok");
+  const run = pool.run(request({ tenant: "b", input: new Uint8Array(100_000) }));
+  const worker = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+  const places = () => worker.state.file!.state.places.length;
+  assert.equal(places(), 1);
+  assert.equal((await run).status, "ok");
+  assert.deepEqual([worker.state.staying.size, places()], [1, 0]);
+  await pool.close(true);
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {

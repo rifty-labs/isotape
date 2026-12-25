@@ -383,6 +383,7 @@ pub struct Usage {
 pub struct Ended<'a> {
     body: &'a mut Vec<u8>,
     stays: bool,
+    makes_forms: bool,
     calls_not_sent: u32,
 }
 
@@ -400,6 +401,7 @@ impl<'a> Ended<'a> {
         Ok(Self {
             body,
             stays: false,
+            makes_forms: false,
             calls_not_sent: 0,
         })
     }
@@ -449,6 +451,7 @@ impl<'a> Ended<'a> {
         Self {
             body,
             stays: false,
+            makes_forms: false,
             calls_not_sent: 0,
         }
     }
@@ -459,6 +462,16 @@ impl<'a> Ended<'a> {
     pub fn staying(self) -> Self {
         Self {
             stays: true,
+            ..self
+        }
+    }
+
+    /// The program finished with a value, and its thread goes on for a while: it makes the compiled forms that the next runs
+    /// start from. [`Kind::Back`] comes when it is done, as after [`staying`](Self::staying).
+    #[must_use]
+    pub fn making_forms(self) -> Self {
+        Self {
+            makes_forms: true,
             ..self
         }
     }
@@ -485,7 +498,12 @@ impl<'a> Ended<'a> {
         body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>() + more);
         put_bytes(body, stdout);
         put_bytes(body, stderr);
-        body.push(u8::from(truncated) | u8::from(self.stays) << 1 | u8::from(calls.is_some()) << 2);
+        body.push(
+            u8::from(truncated)
+                | u8::from(self.stays) << 1
+                | u8::from(calls.is_some()) << 2
+                | u8::from(self.makes_forms) << 3,
+        );
         for ms in [usage.waited_ms, usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
         }

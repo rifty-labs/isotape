@@ -56,12 +56,12 @@ const tooSmall = hex("05 09 00");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
-function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false, callsNotSent = 0): Buffer {
+function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false, callsNotSent = 0, makesForms = false): Buffer {
   const bytes = body((writer) => {
     writer.raw(outcome);
     writer.bytes(Buffer.alloc(stdout));
     writer.bytes(Buffer.alloc(stderr));
-    writer.u8((stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0));
+    writer.u8((stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0) + (makesForms ? 8 : 0));
     for (let i = 0; i < 3; i++) writer.f64(1);
     if (callsNotSent > 0) writer.varint(callsNotSent);
   });
@@ -253,6 +253,18 @@ test("a worker that is worn out takes nothing more, and may still have to leave"
 });
 
 const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));
+
+test("a thread that makes forms comes back once, and nobody has its id until then", () => {
+  const { session, start } = open();
+  const run = start();
+  const [end] = receive(session, ended(run, ok, 0, 0, false, 0, true));
+  assert.ok(end!.type === "ended" && end.makesForms && !end.stays);
+  // As after 2^32 runs.
+  session.lastRun = run - 1;
+  assert.equal(start(), run + 1);
+  assert.deepEqual(receive(session, back(run)), [{ type: "back", run }]);
+  refuses(session, "unknown-run", back(run));
+});
 
 test("a thread that goes on after the end of its run comes back once, and nobody has its id until then", () => {
   const { session, start } = open();

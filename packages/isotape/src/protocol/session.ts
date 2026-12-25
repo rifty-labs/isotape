@@ -50,9 +50,9 @@ export type FromWorker =
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** The program was given answers whose messages have so many bytes together, since this was said last. */
   | { readonly type: "taken"; readonly run: number; readonly bytes: number }
-  /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays`. */
+  /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays` or `makesForms`. */
   | ({ readonly type: "ended"; readonly run: number } & Ended)
-  /** The thread that stayed is back. Never comes for one that is lost. */
+  /** The thread that went on is back. Never comes for one that is lost. */
   | { readonly type: "back"; readonly run: number };
 
 /** What the worker owes for one id. */
@@ -336,9 +336,9 @@ export class Session {
         return { type: "taken", run: id, bytes: readTaken(body) };
       default: {
         const ended = this.#acceptEnded(id, body, apart);
-        const { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
+        const { outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
         // By name: for fields that are spread into an object V8 allocates again after every three.
-        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent };
+        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent };
       }
     }
   }
@@ -377,7 +377,7 @@ export class Session {
     if (ended.stdout.length + ended.stderr.length > work.outputBytes) throw new ProtocolError("too-large");
     if (outcome.type === "environment" && outcome.state.length > work.stateBytes) throw new ProtocolError("too-large");
     this.#work.delete(id);
-    if (ended.stays) this.#staying.add(id);
+    if (ended.stays || ended.makesForms) this.#staying.add(id);
     return ended;
   }
 
