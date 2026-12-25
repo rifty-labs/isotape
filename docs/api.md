@@ -831,7 +831,7 @@ Whole numbers:
   whole steps of 256 KiB, so this room can be used up sooner. When only an eighth of it is free, a program that has more than its
   [own part](#placement) is asked to collect its garbage, which takes some of its `cpuMs`, and if that is not enough it ends with
   `'process-memory'`. Few programs come near: it takes some hundred functions or expressions that are hundreds of times longer than
-  usual ones.
+  usual ones, or a few expressions that are [much larger still](#placement).
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.

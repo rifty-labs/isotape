@@ -137,7 +137,7 @@ const CANNOT_COLLECT: u8 = 3;
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// What programs have of that which have come to their end, and whose isolates are about to go. All else stays for now, whether the
-/// watchdog knows the program or not.
+/// watchdog knows the program or not. A run without machine code never writes here.
 static GOING: AtomicUsize = AtomicUsize::new(0);
 
 /// Where the first whole step of the range starts. 0 until V8 has reserved it.
@@ -254,6 +254,8 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
             && open() <= MARK
     };
     if may_go_on() {
+        // It may have waited in vain before, and its collection has made the room since.
+        HURRY.store(false, Ordering::Relaxed);
         return true;
     }
     #[cfg(all(test, feature = "ptrcomp"))]
@@ -446,14 +448,21 @@ impl Code {
         }
         let open = self.open.load(Ordering::Relaxed);
         // In this order: whoever takes it back finds it there.
-        GOING.fetch_add(open, Ordering::Relaxed);
+        if open > 0 {
+            GOING.fetch_add(open, Ordering::Relaxed);
+        }
         let before = self.going.swap(open, Ordering::Release);
-        GOING.fetch_sub(before, Ordering::Relaxed);
+        if before > 0 {
+            GOING.fetch_sub(before, Ordering::Relaxed);
+        }
     }
 
     /// Its isolate does not go yet.
     pub(crate) fn stays(&self) {
-        GOING.fetch_sub(self.going.swap(0, Ordering::Relaxed), Ordering::Release);
+        let going = self.going.swap(0, Ordering::Relaxed);
+        if going > 0 {
+            GOING.fetch_sub(going, Ordering::Release);
+        }
     }
 
     /// Its isolate is gone, and its pages with it.
@@ -558,16 +567,24 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         PATIENCE_WITHOUT_ROOM
     };
     // Those that have more than their part, the first to go first. Nobody if there is enough without those that go anyway.
-    let in_turn = || {
+    let in_turn = |is_backwards: bool| {
         let (mut running, mut holds) = (Vec::new(), Vec::new());
         let mut goes = 0;
-        for (run, asked) in runs.iter().zip(&asked) {
+        for at in 0..runs.len() {
+            let at = if is_backwards {
+                runs.len() - 1 - at
+            } else {
+                at
+            };
+            let (run, asked) = (&runs[at], &asked[at]);
             let code = &run.control.memory.javascript;
             // A lost one stays, and nothing can be done about it. One that goes is in `GOING`.
             if code.is_lost.load(Ordering::Relaxed) || code.going.load(Ordering::Acquire) != 0 {
                 continue;
             }
             let has = code.open.load(Ordering::Acquire);
+            #[cfg(all(test, feature = "ptrcomp"))]
+            tests::has_read(code);
             if run.control.leaves_soon(now, patience) {
                 goes += has;
             } else if !run.control.is_stopped() {
@@ -585,17 +602,24 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         if self::open().saturating_sub(goes) <= MARK {
             return Vec::new();
         }
+        if is_backwards {
+            // Among those that have the same, the place decides.
+            running.reverse();
+            holds.reverse();
+        }
         let in_turn = choose::largest(&holds, usize::MAX);
         in_turn.into_iter().map(|at| running[at]).collect()
     };
     loop {
-        let before = in_turn();
+        let before = in_turn(false);
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::has_measured();
         // The programs are read one after the other, and go on meanwhile. So one that has less than another could seem to have the
         // most, or one could be stopped for what is gone. Whoever goes first both times has to. The numbers may change: others
-        // open something all the time. And if there was much room, who has been asked is asked again before anybody is stopped.
-        let in_turn = in_turn();
+        // open something all the time. The second time they are read backwards. So each other one is read once before the first one and
+        // once after it, and has really less at one of the two if it only grows or only shrinks meanwhile. And if there was much room, who
+        // has been asked is asked again before anybody is stopped.
+        let in_turn = in_turn(true);
         let [before, first] = [&before, &in_turn].map(|them| them.first().copied());
         let Some((first, _, first_asked)) = first else {
             return again;
@@ -634,7 +658,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
 
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) mod tests {
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
     use super::*;
     use crate::allocator::Budget;
@@ -643,9 +667,13 @@ pub(crate) mod tests {
     use crate::outcome::GuestError;
     use crate::run::tests::{is_alone, running};
 
+    type EachRead = Box<dyn FnMut(&Code)>;
+
     thread_local! {
         /// What happens the next time that [`look`] on this thread knows what the programs have, and not yet whom to take.
         static ONCE_MEASURED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// What happens each time that [`look`] on this thread has read what a program has.
+        static EACH_TIME_IT_READS: RefCell<Option<EachRead>> = const { RefCell::new(None) };
         /// How often this thread has waited for room.
         pub(crate) static WAITS: Cell<u32> = const { Cell::new(0) };
         /// What happens the next time that this thread is about to look whether it has its turn.
@@ -665,6 +693,14 @@ pub(crate) mod tests {
         if let Some(happens) = ONCE_IT_TAKES_ITS_TURN.take() {
             happens();
         }
+    }
+
+    pub(super) fn has_read(code: &Code) {
+        EACH_TIME_IT_READS.with_borrow_mut(|happens| {
+            if let Some(happens) = happens {
+                happens(code);
+            }
+        });
     }
 
     pub(super) fn has_measured() {
@@ -1240,6 +1276,26 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [false]);
     }
 
+    /// Its last collection has made the room, before the watchdog came to look.
+    #[test]
+    fn whoever_goes_on_at_once_after_it_has_waited_in_vain_hurries_nobody() {
+        if !is_alone(
+            "code::tests::whoever_goes_on_at_once_after_it_has_waited_in_vain_hurries_nobody",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        let left = Cell::new(Duration::ZERO);
+        assert!(!wait_for_room(5, &left));
+        code_of(&runs[0]).set(MARK - PIECE);
+        assert!(wait_for_room(5, &left));
+        assert_eq!(WAITS.get(), 1);
+        code_of(&runs[0]).set(MARK + PIECE);
+        assert_eq!(asks(&runs), Some(0));
+        assert_eq!(are_over(&runs), [false]);
+    }
+
     /// Whoever comes then does not wait either.
     #[test]
     fn nobody_waits_for_its_turn_any_more_once_there_is_enough_for_all() {
@@ -1477,6 +1533,48 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [false, false]);
         look(&runs, Instant::now());
         assert_eq!(are_over(&runs), [false, true]);
+    }
+
+    /// Both open something each time that the first one has been read. So the second one seems to have more, and never has.
+    #[test]
+    fn nobody_is_stopped_for_being_read_later_than_the_largest() {
+        if !is_alone("code::tests::nobody_is_stopped_for_being_read_later_than_the_largest") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 2),
+            with_code(2, 1, half + 2, half + 1),
+        ];
+        have_collected(&runs);
+        let both = runs.clone();
+        EACH_TIME_IT_READS.set(Some(Box::new(move |read| {
+            if ptr::eq(read, code_of(&both[0])) {
+                for code in both.iter().map(code_of) {
+                    code.set(code.open.load(Ordering::Relaxed) + 2 * MIB);
+                }
+            }
+        })));
+        look(&runs, Instant::now());
+        assert!(!are_over(&runs)[1]);
+        EACH_TIME_IT_READS.take();
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [true, false]);
+    }
+
+    /// Else none of them would ever go first both times.
+    #[test]
+    fn one_goes_also_if_all_have_the_same() {
+        if !is_alone("code::tests::one_goes_also_if_all_have_the_same") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let third = MARK / MIB / 3 + 1;
+        let runs = [0, 1, 2].map(|i| with_code(i, 1, i as usize * third, third));
+        have_collected(&runs);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs).iter().filter(|it| **it).count(), 1);
     }
 
     /// They could open something each time that it looks, and it would never come to stop one.
