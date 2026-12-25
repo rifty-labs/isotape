@@ -178,6 +178,8 @@ fn arrays_that_were_long_are_no_room_for_holes() {
 fn ends_with_the_process(code: &str) {
     let mut service = with_little_room(Whose::One, 1);
     let run = service.start(&Job {
+        // On a Mac each of the short arrays keeps 16 KiB.
+        heap_mib: 256,
         buffers_mib: 256,
         input: sizes(&SIZES),
         ..job(1, code)
