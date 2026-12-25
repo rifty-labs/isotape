@@ -982,7 +982,7 @@ pub(crate) mod tests {
     use crate::control::tests::BEFORE_IT_FORGETS;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
-    use crate::{Limits, sys};
+    use crate::{Limits, code, sys};
 
     struct Line(mpsc::Sender<&'static str>);
 
@@ -2241,6 +2241,46 @@ pub(crate) mod tests {
         let before = counts::counts().collected_when_asked;
         body(scope, &running);
         counts::counts().collected_when_asked - before
+    }
+
+    /// Else a program that keeps exactly to its part counts as one with more, and is ended for its neighbours.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn machine_code_beyond_the_part_is_counted_to_the_step() {
+        if !is_alone("run::tests::machine_code_beyond_the_part_is_counted_to_the_step") {
+            return;
+        }
+        collects_in(|scope, running| {
+            // Each has nearly 200 KiB, so a step of its own.
+            evaluate(
+                scope,
+                "const word = n => {
+                    let w = '';
+                    for (let k = 0; k < 6; k++) { w += String.fromCharCode(97 + n % 26); n = (n * 31 + 17) >>> 0 }
+                    return w;
+                };
+                const make = i => {
+                    const words = Array.from({ length: 2000 }, (_, j) => word((i * 7919 + j * 104729 + 12345) >>> 0));
+                    const it = new RegExp(words.join('|'));
+                    it.test('zzzz qqqq xxxx'); it.test('zzzz qqqq xxxx');
+                    return it;
+                };
+                for (let i = 0; i < 50; i++) make(i);
+                const all = Array.from({ length: 100 }, (_, i) => make(i)); 0",
+            );
+            ask_for_code(running);
+            isolate::collect_if_asked(scope);
+            let small = (0..scope.number_of_heap_spaces())
+                .filter_map(|at| scope.get_heap_space_statistics(at))
+                .find(|space| space.space_name().to_bytes() == b"code_space")
+                .unwrap()
+                .space_size();
+            assert!(small > 0);
+            assert_eq!(
+                code::open() / heap::PIECE,
+                100 + small.div_ceil(heap::PIECE)
+            );
+        });
     }
 
     /// As the watchdog does it.

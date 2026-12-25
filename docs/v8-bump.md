@@ -215,9 +215,12 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.
-- [ ] **`code.rs`** counts what programs have of the range for machine code. Three things no test sees in all cases:
+- [ ] **`code.rs`** counts what programs have of the range for machine code. What no test sees in all cases:
       - A step that V8 has opened never begins with two words that are zero: `MemoryChunk` in `src/heap/memory-chunk.h` has its
         flags there, and the address of what V8 knows about it. If both could be zero, a step in use would count as closed.
+      - Of those two words the first has a flag for a piece with one long function, `LARGE_PAGE`, from the beginning on (`LargePage` in
+        `large-page.cc`). `LARGE_PAGE` in `code.rs` has to be the same bit. `machine_code_beyond_the_part_is_counted_to_the_step` in
+        `run.rs` goes red if it is not.
       - V8 closes a page of machine code at once and keeps none for later: `PagedSpaceBase::TearDown` in `paged-spaces.cc`,
         `ReleasePage` and `SweepLargeSpace` in `mark-compact.cc`. One that it kept would count for nobody.
       - What V8 itself takes of the range, in `code-range.cc`: a copy of its own functions, up to 16 MiB that stay empty if

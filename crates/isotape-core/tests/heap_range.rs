@@ -517,27 +517,49 @@ fn end_filling(fillers: Vec<Actor>) -> usize {
         .count()
 }
 
-/// A program that has more than each of the others, but has dropped it, does `then` while they fill the range.
+/// A program that has more than each of the others, but has dropped it, does `then` while they fill the range. Returns it
+/// once it has collected that. The others wait for that: else the speed of the machine decides who comes first, and
+/// it can have to go before it is ready.
 #[track_caller]
-fn assert_dropped_code_is_collected(then: &str) {
+fn collects_dropped_code(then: &str) -> Actor {
     let fill = fill().replace("return 'whole'", "all = []");
     let dropped = with_code(
         1,
         &format!("{fill}; await host.go(); {then}; return 'whole'"),
     );
     let call = dropped.waits().unwrap();
-    let before = isotape_core::javascript_code();
-    assert!(before > 3 * GUARANTEED, "{before}");
+    let has = isotape_core::javascript_code();
+    assert!(has > 3 * GUARANTEED, "{has}");
     dropped.go(call);
-    assert!(fill_the_range_for_code() > 0);
-    let end = match dropped.waits() {
-        Ok(call) => {
-            dropped.go(call);
-            dropped.end_for_good()
+
+    let steps =
+        "for (;;) { await host.go(); for (let i = 0; i < 4; i++) all.push(make(all.length)) }";
+    let mut fillers: Vec<_> = (0..8)
+        .map(|_| with_code(1, steps))
+        .map(|filler| (filler.waits().unwrap(), filler))
+        .collect();
+    let collected = isotape_core::counts().collected_when_asked;
+    let mark = isotape_core::javascript_code_reserved() / 8 * 7;
+    let mut most = 0;
+    let has_gone = |most: usize| most > isotape_core::javascript_code() + 2 * GUARANTEED;
+    for at in (0..fillers.len()).cycle() {
+        most = most.max(isotape_core::javascript_code());
+        if most > mark || has_gone(most) {
+            break;
         }
-        Err(end) => end,
-    };
-    assert_eq!(end, ended("\"whole\""));
+        let (call, filler) = &mut fillers[at];
+        filler.go(*call);
+        *call = filler.waits().unwrap();
+    }
+    // If nobody asks it, it is stopped or comes to the end of its time.
+    while !has_gone(most) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(isotape_core::counts().collected_when_asked > collected);
+    for (_, filler) in fillers {
+        filler.stop();
+    }
+    dropped
 }
 
 /// Expressions with 250 MiB of machine code and hardly anything on the heap. Few new objects are made, so V8 collects
@@ -602,12 +624,17 @@ scenes! {
 
     /// V8 does not collect the code that a program has dropped because the range is short. It does when asked.
     fn whoever_has_dropped_its_code_is_asked_to_collect_it_and_goes_on() {
-        assert_dropped_code_is_collected("let sum = 0; for (let i = 0; i < 3e9; i++) sum += i % 7");
+        let dropped = collects_dropped_code("for (let sum = 0, i = 0;; i++) sum += i % 7");
+        dropped.run.cancel();
+        assert_eq!(dropped.end_for_good(), ended("Cancelled"));
     }
 
     /// The same for one that waits for the host meanwhile.
     fn whoever_waits_is_asked_too() {
-        assert_dropped_code_is_collected("await host.go()");
+        let dropped = collects_dropped_code("await host.go()");
+        let call = dropped.waits().unwrap();
+        dropped.go(call);
+        assert_eq!(dropped.end_for_good(), ended("\"whole\""));
     }
 
     /// The tenant that fills the range pays for it, and not a neighbour whose program has more than each of its own.

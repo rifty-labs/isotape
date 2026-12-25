@@ -747,8 +747,10 @@ Whole numbers:
   while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a
   second the tenant's next program is asked. A program with more than 128 MiB on its heap is not asked, since that would take V8 longer. What it
   has dropped stays until its heap or its `buffersMiB` is nearly full.
-  What other tenants hold does not matter, also in `'shared-process'`: many tenants
+  What other tenants hold in heaps and buffers does not matter, also in `'shared-process'`: many tenants
   there with less than 64 MiB each are not asked, however much that is together, and only their own limits bound it.
+  All this is about heaps and buffers. For the machine code of JavaScript there is [a rule of its own](#placement): when the room for that gets
+  short, a program with more than its part of it is asked too, whether it grows or not, and in `'shared-process'` also for what other tenants have.
 - **While V8 looks through the whole heap, a program does not hear that it has to stop.** Mostly that is a matter of milliseconds, but it goes by
   what is on the heap, and not only by how much: in rare cases it takes a second and more, also with less than 128 MiB. Once that took longer
   than 200 ms, isotape does not ask this program again. So for what isotape asks, a stop can come late like that once in a run, and else only when
@@ -1428,7 +1430,7 @@ next `input`.
   a tenant can bring that about again and again. Two kinds of programs end without that: one with more than 128 MiB on its heap, or
   that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
   meanwhile. There the others with more than their part are asked first. And any program, if the room fills faster than it can collect. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
-  milliseconds others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
+  milliseconds, or 10 if there is hardly any room left, others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with

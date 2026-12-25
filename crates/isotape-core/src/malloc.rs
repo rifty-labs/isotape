@@ -352,10 +352,13 @@ fn stop_until_the_rest_fits(running: &[&Account]) {
         .collect();
     let holds: Vec<Holds> = running
         .iter()
-        .map(|account| Holds {
-            tenant: account.tenant,
-            counts: account.held(),
-            gains: account.held(),
+        .map(|account| {
+            let held = account.held();
+            Holds {
+                tenant: account.tenant,
+                counts: held,
+                gains: held,
+            }
         })
         .collect();
     let all: usize = holds.iter().map(|holds| holds.gains).sum();

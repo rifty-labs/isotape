@@ -22,11 +22,12 @@
 //!
 //! **It is addresses that run out, not bytes.** V8 gives a function its own steps of [`PIECE`] if it is longer than half
 //! of one, and leaves the rest of the last step empty. V8 tells us the bytes of all such functions of a program
-//! together, not how many there are. So that part of the count is the most it can be.
+//! together, not how many there are. So that part of the count is the most it can be, as long as that is within what is
+//! guaranteed. Beyond that we look at the steps themselves, see [`large_steps`].
 //!
 //! **Not closed:** as in the range of the heaps, holes. A function of several steps needs them in one piece. And a program
 //! that never stops keeps all it has, which can be far more than its part: next to that, the parts of the others may not fit.
-//! On macOS the count can stay too high after a collection, see [`forget_closed`]: at most double, and only for steps that
+//! On macOS the count can stay too high after a collection, see [`large_steps`]: at most double, and only for steps that
 //! nobody has opened since.
 
 use std::ptr;
@@ -126,11 +127,15 @@ static OWNERS: [AtomicU8; RANGE_BYTES / PIECE] = [const { AtomicU8::new(0) }; RA
 
 const FOLLOWS: u8 = 1 << 7;
 
+/// V8 has this among the flags at the beginning of a piece if there is one long function in it: `LARGE_PAGE` in its
+/// `src/heap/memory-chunk.h`.
+const LARGE_PAGE: u64 = 1 << 7;
+
 /// By slot, how many steps have its mark. One that V8 has closed keeps it until it is opened again.
 static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
-/// Whether a program was asked since there was room.
-static HAS_ASKED: AtomicBool = AtomicBool::new(false);
+/// Whether there was room since the last [`look`]. It can be gone again before the watchdog comes to look.
+static HAD_ROOM: AtomicBool = AtomicBool::new(false);
 
 /// V8 has reserved `len` addresses for the machine code of JavaScript.
 pub(crate) fn reserved(start: usize, len: usize) {
@@ -165,9 +170,18 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
     };
     let bytes = steps.len() * PIECE;
     let mark = program.map_or(0, |(_, slot)| slot as u8 + 1);
-    for (i, owner) in OWNERS[steps].iter().enumerate() {
+    let (taken, behind) = OWNERS[steps.start..].split_at(steps.len());
+    for (i, owner) in taken.iter().enumerate() {
         let follows = if i > 0 && mark != 0 { FOLLOWS } else { 0 };
         unmark(owner.swap(mark | follows, Ordering::Relaxed));
+    }
+    // What is left of a longer piece that was here. Without its first step it would be taken for a part of this one.
+    for owner in behind {
+        let mark = owner.load(Ordering::Relaxed);
+        if mark & FOLLOWS == 0 {
+            break;
+        }
+        take_off(owner, mark);
     }
     let Some((code, slot)) = program else {
         return true;
@@ -217,27 +231,27 @@ impl Code {
     /// V8 says that the program has `small` bytes in pages for many functions, and `large` in functions with steps of
     /// their own. On the thread of the program, not while V8 opens pages for it.
     pub(crate) fn count(&self, slot: usize, small: usize, large: usize) {
-        let has_been_asked = self.asked.load(Ordering::Relaxed) == ASKED;
-        if has_been_asked && large > 0 {
-            forget_closed(slot);
-        }
+        let small = small.div_ceil(PIECE);
         // No more of them than their bytes allow, nor than we have seen.
-        let most = (large / (PIECE / 2)).min(MARKED[slot].load(Ordering::Relaxed) as usize);
-        let steps = small.div_ceil(PIECE) + most.max(large.div_ceil(PIECE));
+        let most = |seen: usize| (large / (PIECE / 2)).min(seen).max(large.div_ceil(PIECE));
+        let mut steps = small + most(MARKED[slot].load(Ordering::Relaxed) as usize);
+        // Among those we have seen are the small ones, and some that V8 has closed. Whoever has more than its part can be
+        // stopped for one step.
+        if large > 0 && steps * PIECE > self.guaranteed.load(Ordering::Relaxed) {
+            steps = small + most(large_steps(slot));
+        }
         self.set(steps * PIECE);
     }
 
     fn set(&self, open: usize) {
         let before = self.open.swap(open, Ordering::Relaxed);
-        if open >= before {
+        if open > before {
             add(open - before);
-        } else {
+        } else if open < before {
             let less = before - open;
             let all = OPEN.fetch_sub(less, Ordering::Relaxed);
-            // The watchdog has to see that there was room. Else who was asked before that is not asked the next time, but
-            // stopped at once.
             if all > ASK_AGAIN_BELOW && all - less <= ASK_AGAIN_BELOW {
-                watchdog::wake();
+                HAD_ROOM.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -246,7 +260,6 @@ impl Code {
     /// tells it, after this.
     pub(crate) fn ask(&self) {
         self.asked.store(ASKED, Ordering::Relaxed);
-        HAS_ASKED.store(true, Ordering::Relaxed);
     }
 
     /// For tests: as when there was room.
@@ -268,11 +281,12 @@ impl Code {
         watchdog::wake();
     }
 
-    /// The program was asked, and has collected its garbage.
+    /// The program was asked, and has collected its garbage. Whoever sees that sees also what it has now: [`look`] would
+    /// stop it for what it had.
     pub(crate) fn has_collected(&self) {
         let _ =
             self.asked
-                .compare_exchange(ASKED, HAS_COLLECTED, Ordering::Relaxed, Ordering::Relaxed);
+                .compare_exchange(ASKED, HAS_COLLECTED, Ordering::Release, Ordering::Relaxed);
         watchdog::wake();
     }
 
@@ -319,12 +333,13 @@ fn take_off(owner: &AtomicU8, mark: u8) {
     }
 }
 
-/// Finds the steps V8 has closed since they were opened for the program on this thread. The system fills those with
-/// zeros on Linux, and V8 never leaves the first two words of a piece at zero: there are its flags and its number. macOS may
-/// leave them as they were for a while. Then the count stays the most it can be.
-fn forget_closed(slot: usize) {
+/// How many steps the program on this thread has in pieces for one long function. Takes the mark off those that V8 has closed.
+///
+/// The system fills closed ones with zeros on Linux, and V8 never leaves the first two words of a piece at zero: there are its
+/// flags and its number. macOS may leave them as they were for a while. Then the count stays the most it can be.
+fn large_steps(slot: usize) -> usize {
     let start = START.load(Ordering::Relaxed);
-    let mut is_closed = false;
+    let (mut is_closed, mut is_large, mut found) = (false, false, 0);
     for (step, owner) in OWNERS.iter().enumerate() {
         let mark = owner.load(Ordering::Relaxed);
         if usize::from(mark & !FOLLOWS) != slot + 1 {
@@ -332,17 +347,22 @@ fn forget_closed(slot: usize) {
         }
         if mark & FOLLOWS == 0 {
             let words = ptr::with_exposed_provenance_mut::<u64>(start + step * PIECE);
-            is_closed = (0..2).all(|i| {
+            let [flags, number] = [0, 1].map(|i| {
                 // SAFETY: V8 reserves the range once, readable, and never gives it back; a step has more than two words,
                 // and starts at a multiple of 8. Others may write there meanwhile, so the reads are atomic. What they
                 // find decides about a count only.
-                unsafe { AtomicU64::from_ptr(words.add(i)) }.load(Ordering::Relaxed) == 0
+                unsafe { AtomicU64::from_ptr(words.add(i)) }.load(Ordering::Relaxed)
             });
+            is_closed = flags == 0 && number == 0;
+            is_large = flags & LARGE_PAGE != 0;
         }
         if is_closed {
             take_off(owner, mark);
+        } else if is_large {
+            found += 1;
         }
     }
+    found
 }
 
 /// What [`look`] found.
@@ -357,16 +377,21 @@ pub(crate) struct Look {
 
 /// If the range is nearly full, picks a program that is to collect its garbage, or stops one.
 pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
-    let open = open();
-    if open <= ASK_AGAIN_BELOW && HAS_ASKED.swap(false, Ordering::Relaxed) {
+    if HAD_ROOM.swap(false, Ordering::Relaxed) {
         for run in runs {
             let asked = &run.control.memory.javascript.asked;
             asked.store(NOT_ASKED, Ordering::Relaxed);
         }
     }
-    if open <= MARK {
+    if open() <= MARK {
         return Look::default();
     }
+    // Before all that is read of what they have. One that is ready with its collection only after this is looked at again.
+    let asked: Vec<u8> = runs
+        .iter()
+        .map(|run| run.control.memory.javascript.asked.load(Ordering::Acquire))
+        .collect();
+    let open = open();
     let again = Look {
         is_too_much: true,
         asks: None,
@@ -376,11 +401,14 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     } else {
         PATIENCE_WITHOUT_ROOM
     };
-    let codes = || runs.iter().map(|run| (run, &run.control.memory.javascript));
+    let codes = || {
+        let codes = runs.iter().zip(&asked);
+        codes.map(|(run, asked)| (run, &run.control.memory.javascript, *asked))
+    };
     loop {
         let run_on: usize = codes()
-            .filter(|(run, _)| !run.control.leaves_soon(now, patience))
-            .map(|(_, code)| code.open.load(Ordering::Relaxed))
+            .filter(|(run, ..)| !run.control.leaves_soon(now, patience))
+            .map(|(_, code, _)| code.open.load(Ordering::Relaxed))
             .sum();
         let stays = run_on + LOST.load(Ordering::Relaxed);
         if stays <= MARK {
@@ -388,36 +416,39 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         }
         // Nor one that an exception has ended: it hears no order any more.
         let running: Vec<_> = codes()
-            .filter(|(run, _)| !run.control.memory.is_over() && !run.control.is_stopped())
+            .filter(|(run, ..)| !run.control.memory.is_over() && !run.control.is_stopped())
             .collect();
         let holds: Vec<Holds> = running
             .iter()
-            .map(|(run, code)| Holds {
+            .map(|(run, code, _)| Holds {
                 tenant: run.control.memory.tenant(),
                 counts: code.beyond(),
                 gains: code.open.load(Ordering::Relaxed),
             })
             .collect();
+        #[cfg(test)]
+        tests::has_measured();
         // All that have more than their part.
         let in_turn = choose::largest(&holds, usize::MAX);
         let Some(&first) = in_turn.first() else {
             return again;
         };
-        let (first, code) = running[first];
-        let asked = |code: &Code| code.asked.load(Ordering::Relaxed);
+        let (first, _, first_asked) = running[first];
         if open <= WAIT_BELOW {
             // Whoever was asked before has its time first.
-            if running.iter().any(|(_, code)| asked(code) == ASKED) {
+            if running.iter().any(|(.., asked)| *asked == ASKED) {
                 return again;
             }
             // Told to stop while it collects, a program with a large heap could be lost, and among strangers the process with
             // it. So somebody else is asked.
-            let can_be_asked = |(run, code): &(&Arc<Running>, &Code)| {
-                asked(code) == NOT_ASKED && !run.control.garbage.may_take_long()
-            };
-            let next = in_turn.iter().map(|&at| running[at]).find(can_be_asked);
-            if asked(code) != HAS_COLLECTED
-                && let Some((run, code)) = next
+            let next = in_turn
+                .iter()
+                .map(|&at| running[at])
+                .find(|(run, _, asked)| {
+                    *asked == NOT_ASKED && !run.control.garbage.may_take_long()
+                });
+            if first_asked != HAS_COLLECTED
+                && let Some((run, code, _)) = next
             {
                 code.ask();
                 return Look {
@@ -432,11 +463,24 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
 
 #[cfg(all(test, feature = "ptrcomp"))]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::allocator::Budget;
     use crate::control::Stop;
     use crate::outcome::GuestError;
     use crate::run::tests::{is_alone, running};
+
+    thread_local! {
+        /// What happens the next time that [`look`] on this thread knows what the programs have, and not yet whom to take.
+        static ONCE_MEASURED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn has_measured() {
+        if let Some(happens) = ONCE_MEASURED.take() {
+            happens();
+        }
+    }
 
     /// Where V8 would have put the range. Not at a whole step: the first one that is whole is the next.
     const START: usize = (1 << 40) - 4096;
@@ -476,13 +520,27 @@ mod tests {
         code.open.load(Ordering::Relaxed) / PIECE
     }
 
-    /// The range is made up: V8 is not there, and nothing is opened.
+    /// What V8 writes at the beginning of a piece, or the zeros that are there when it has closed one.
+    fn write(range: &[AtomicU64], step: usize, words: [u64; 2]) {
+        for (i, word) in words.into_iter().enumerate() {
+            range[step * PIECE / 8 + i].store(word, Ordering::Relaxed);
+        }
+    }
+
+    /// V8 is not there: the range is our own.
     #[test]
     fn it_counts_addresses_and_never_too_few() {
         if !is_alone("code::tests::it_counts_addresses_and_never_too_few") {
             return;
         }
-        reserved(START, RANGE_BYTES);
+        let range: Vec<AtomicU64> = std::iter::repeat_with(AtomicU64::default)
+            .take(20 * PIECE / 8)
+            .collect();
+        let start = range.as_ptr().expose_provenance();
+        reserved(start, RANGE_BYTES);
+        let whole = start.next_multiple_of(PIECE);
+        let range = &range[(whole - start) / 8..];
+        let at = |step| whole + step * PIECE;
         let (first, second) = (Code::default(), Code::default());
         assert!(!opened(Some((&first, 0)), at(0) - PIECE, PIECE));
         assert!(!opened(Some((&first, 0)), at(0) + RANGE_BYTES, PIECE));
@@ -490,26 +548,42 @@ mod tests {
 
         // A page for small functions, eight large ones in a step each, and one in three.
         assert!(opened(Some((&first, 0)), at(0), PIECE));
+        write(range, 0, [1, 1]);
         for step in 1..9 {
             assert!(opened(Some((&first, 0)), at(step), 180 << 10));
+            write(range, step, [LARGE_PAGE, 1]);
         }
         assert!(opened(Some((&first, 0)), at(9), 2 * PIECE + 1));
+        write(range, 9, [LARGE_PAGE | 1, 1]);
         assert_eq!((open_of(&first), open()), (12, 12 * PIECE));
 
-        // All are still there. Their bytes alone would be 9 steps.
-        first.count(0, PIECE, 8 * (180 << 10) + 2 * PIECE + 4096);
-        assert!((12..=13).contains(&open_of(&first)), "{}", open_of(&first));
+        // All are still there. Their bytes alone would be 9 steps, or up to 17.
+        let large = 8 * (180 << 10) + 2 * PIECE + 4096;
+        first.count(0, PIECE, large);
+        assert_eq!(open_of(&first), 12);
+        // Within its part it need not be exact.
+        first.begin(128 * MIB);
+        first.count(0, PIECE, large);
+        assert_eq!(open_of(&first), 13);
+        first.guaranteed.store(0, Ordering::Relaxed);
         // Two large ones are left. Their bytes allow for no more than that.
         first.count(0, PIECE, 2 * (180 << 10));
         assert_eq!(open_of(&first), 3);
+        // V8 has closed all but three. By their bytes there could be four.
+        for step in 4..10 {
+            write(range, step, [0, 0]);
+        }
+        first.count(0, PIECE, 3 * (180 << 10));
+        assert_eq!(open_of(&first), 4);
+        assert_eq!(MARKED[0].load(Ordering::Relaxed), 4);
         first.count(0, PIECE, 0);
         assert_eq!(open_of(&first), 1);
 
-        // V8 has closed these, and opens them for another.
+        // V8 opens closed ones for another.
         for step in 1..9 {
             assert!(opened(Some((&second, 1)), at(step), PIECE));
         }
-        assert_eq!(MARKED[0].load(Ordering::Relaxed), 4);
+        assert_eq!(MARKED[0].load(Ordering::Relaxed), 1);
         assert_eq!(MARKED[1].load(Ordering::Relaxed), 8);
         assert_eq!(open(), 9 * PIECE);
         first.end(0);
@@ -518,6 +592,14 @@ mod tests {
         second.end(1);
         assert_eq!(open(), 0);
         assert!(OWNERS.iter().all(|it| it.load(Ordering::Relaxed) == 0));
+
+        // A short piece where a long one was. The rest of that is nobody's.
+        assert!(opened(Some((&first, 0)), at(0), 3 * PIECE));
+        first.count(0, 0, 0);
+        assert!(opened(Some((&first, 0)), at(0), 180 << 10));
+        write(range, 0, [LARGE_PAGE, 1]);
+        assert_eq!(MARKED[0].load(Ordering::Relaxed), 1);
+        first.end(0);
     }
 
     /// A program that is told to stop while it collects hears it only afterwards. With a large heap its thread could be lost
@@ -597,32 +679,50 @@ mod tests {
         assert!(is_stopped_after(2 * PATIENCE_WITHOUT_ROOM));
     }
 
-    /// Whoever has collected is stopped if the range fills again, but not if there was room meanwhile. Nobody may have looked then.
+    /// Whoever has collected is stopped if the range fills again, but not if there was room meanwhile. The watchdog may not
+    /// have looked then.
     #[test]
-    fn the_watchdog_hears_that_there_is_room_again() {
-        if !is_alone("code::tests::the_watchdog_hears_that_there_is_room_again") {
+    fn whoever_has_collected_is_asked_again_if_there_was_room_that_nobody_saw() {
+        if !is_alone(
+            "code::tests::whoever_has_collected_is_asked_again_if_there_was_room_that_nobody_saw",
+        ) {
             return;
         }
-        watchdog::start().unwrap();
         reserved(START, RANGE_BYTES);
-        let code = Code::default();
-        assert!(opened(Some((&code, 0)), at(0), MARK));
-        let mut looks = watchdog::looks();
-        // Until it sleeps.
-        loop {
-            std::thread::sleep(Duration::from_millis(50));
-            let now = watchdog::looks();
-            if std::mem::replace(&mut looks, now) == now {
-                break;
-            }
-        }
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        let code = code_of(&runs[0]);
+        assert_eq!(asks(&runs), Some(0));
         code.set(ASK_AGAIN_BELOW);
-        // It takes no time at all. If it does not come the test is to end, too.
-        let has_looked = (0..1000).any(|_| {
-            std::thread::sleep(Duration::from_millis(10));
-            watchdog::looks() != looks
-        });
-        assert!(has_looked);
+        code.set(MARK + PIECE);
+        code.has_collected();
+        // It was asked before there was room, so that counts no more.
+        assert_eq!(asks(&runs), Some(0));
+        code.set(ASK_AGAIN_BELOW + PIECE);
+        code.has_collected();
+        code.set(MARK + PIECE);
+        assert_eq!(asks(&runs), None);
+        assert_eq!(are_over(&runs), [true]);
+    }
+
+    /// What it had before it collected is no reason to stop it.
+    #[test]
+    fn whoever_has_collected_while_the_watchdog_looks_is_not_stopped_for_what_it_had() {
+        if !is_alone(
+            "code::tests::whoever_has_collected_while_the_watchdog_looks_is_not_stopped_for_what_it_had",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        assert_eq!(asks(&runs), Some(0));
+        let collects = runs[0].clone();
+        ONCE_MEASURED.set(Some(Box::new(move || {
+            code_of(&collects).set(PIECE);
+            code_of(&collects).has_collected();
+        })));
+        assert_eq!(asks(&runs), None);
+        assert!(ONCE_MEASURED.take().is_none());
+        assert_eq!(are_over(&runs), [false]);
     }
 
     #[test]
