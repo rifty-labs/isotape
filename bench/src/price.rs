@@ -122,7 +122,27 @@ fn sides() -> Vec<Side> {
         false,
     );
     sides[node].base = node;
-    sides
+    match std::env::var("PRICE_SIDES") {
+        Ok(wanted) => only(&sides, &wanted.split(',').collect::<Vec<_>>()),
+        Err(_) => sides,
+    }
+}
+
+/// Those with one of these words in the name, and what they are compared with.
+fn only(sides: &[Side], wanted: &[&str]) -> Vec<Side> {
+    let has = |at: usize| wanted.iter().any(|word| sides[at].name.contains(word));
+    let kept: Vec<usize> = (0..sides.len())
+        .filter(|&at| {
+            has(at) || (0..sides.len()).any(|other| has(other) && sides[other].base == at)
+        })
+        .collect();
+    kept.iter()
+        .map(|&at| Side {
+            base: (kept.iter().position(|&other| other == sides[at].base))
+                .expect("name what this is compared with too"),
+            ..sides[at].clone()
+        })
+        .collect()
 }
 
 fn sides_base(
@@ -279,32 +299,45 @@ pub fn report(ids: &[&str]) -> Result<(), String> {
         Ok(text) => text.parse().map_err(|_| "PRICE_LAUNCHES is no number")?,
         Err(_) => LAUNCHES,
     };
-    let mut results = Vec::new();
-    for scenario in crate::price::programs() {
-        if is_wanted(&scenario.id) {
-            let one = measure(&programs, &sides, &scenario, launches)?;
-            print!("{}", table(&one, "ms", 1e6));
-            results.push(one);
-        }
-    }
-    if is_wanted("memory") {
-        for one in memory(&programs, &sides, launches.min(5))? {
-            print!("{}", table(&one, "MiB", f64::from(1 << 20)));
-            results.push(one);
-        }
-    }
-    let all = All {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/bench")
+        .join(format!(
+            "price-{platform}-{}.json",
+            started.replace(':', "")
+        ));
+    let mut all = All {
         not_valid: "a hint: this never checks that the machine is quiet, and the binary is patched",
         commit: ask("git", &["rev-parse", "HEAD"])?,
-        started: started.clone(),
-        platform: platform.clone(),
+        started,
+        platform,
         machine: sys::facts()?,
         node: crate::driver::node()?,
         launches,
         load_before,
         load_after: Load::now()?,
-        results,
+        results: Vec::new(),
     };
+    // After each scenario: whoever ends this early keeps what is done.
+    let write = |all: &mut All| -> Result<(), String> {
+        all.load_after = Load::now()?;
+        let json = serde_json::to_string_pretty(all).map_err(|error| error.to_string())?;
+        std::fs::write(&file, json).map_err(|error| format!("cannot write: {error}"))
+    };
+    for scenario in crate::price::programs() {
+        if is_wanted(&scenario.id) {
+            let one = measure(&programs, &sides, &scenario, launches)?;
+            print!("{}", table(&one, "ms", 1e6));
+            all.results.push(one);
+            write(&mut all)?;
+        }
+    }
+    if is_wanted("memory") {
+        for one in memory(&programs, &sides, launches.min(5))? {
+            print!("{}", table(&one, "MiB", f64::from(1 << 20)));
+            all.results.push(one);
+        }
+        write(&mut all)?;
+    }
     println!(
         "load before {:.2}, others {}; after {:.2}, others {}",
         all.load_before.average,
@@ -312,14 +345,6 @@ pub fn report(ids: &[&str]) -> Result<(), String> {
         all.load_after.average,
         all.load_after.others
     );
-    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../target/bench")
-        .join(format!(
-            "price-{platform}-{}.json",
-            started.replace(':', "")
-        ));
-    let json = serde_json::to_string_pretty(&all).map_err(|error| error.to_string())?;
-    std::fs::write(&file, json).map_err(|error| format!("cannot write: {error}"))?;
     println!("wrote {}", file.display());
     Ok(())
 }
