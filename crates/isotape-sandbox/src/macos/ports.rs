@@ -14,7 +14,7 @@ use std::ffi::c_int;
 use mach2::exception_types::{
     EXC_MASK_ALL, EXC_MASK_CORPSE_NOTIFY, EXC_MASK_CRASH, EXCEPTION_DEFAULT,
 };
-use mach2::kern_return::{KERN_INVALID_NAME, KERN_SUCCESS, kern_return_t};
+use mach2::kern_return::{KERN_INVALID_NAME, KERN_INVALID_RIGHT, KERN_SUCCESS, kern_return_t};
 use mach2::mach_init::mach_thread_self;
 use mach2::mach_port::{mach_port_deallocate, mach_port_insert_right, mach_port_mod_refs};
 use mach2::message::MACH_MSG_TYPE_MAKE_SEND;
@@ -100,23 +100,36 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
         mach_port_deallocate(mach_task_self(), thread);
         thread
     };
-    for ToOther { name, is_once } in to_others(Some(thread))? {
-        let right = if is_once {
-            MACH_PORT_RIGHT_SEND_ONCE
-        } else {
-            MACH_PORT_RIGHT_SEND
-        };
-        let mut refs = 0;
-        // SAFETY: `refs` is alive.
-        let code = unsafe { mach_port_get_refs(mach_task_self(), name, right, &mut refs) };
-        check("to count a right to another process", code)?;
-        // SAFETY: takes no pointers. Libraries that know the name get an error when they use it.
-        let code = unsafe { mach_port_mod_refs(mach_task_self(), name, right, -(refs as c_int)) };
-        check("to give up a right to another process", code)?;
-        // SAFETY: the name is free, and there is no other thread to take it.
-        unsafe { keep_taken(name, refs) }?;
+    for other in to_others(Some(thread))? {
+        // SAFETY: there is no other thread to take the name.
+        unsafe { give_up(other) }?;
     }
     fails_if_any(to_others(Some(thread))?)
+}
+
+/// # Safety
+///
+/// No other thread gets a name meanwhile.
+unsafe fn give_up(ToOther { name, is_once }: ToOther) -> Result<(), Unavailable> {
+    let right = if is_once {
+        MACH_PORT_RIGHT_SEND_ONCE
+    } else {
+        MACH_PORT_RIGHT_SEND
+    };
+    let mut refs = 0;
+    // SAFETY: `refs` is alive.
+    let code = unsafe { mach_port_get_refs(mach_task_self(), name, right, &mut refs) };
+    check("to count a right to another process", code)?;
+    // SAFETY: takes no pointers. Libraries that know the name get an error when they use it.
+    let code = unsafe { mach_port_mod_refs(mach_task_self(), name, right, -(refs as c_int)) };
+    // The other process has ended since the list was made. Then nothing can be sent by this name any more, and it stays
+    // taken by itself.
+    if code == KERN_INVALID_RIGHT {
+        return Ok(());
+    }
+    check("to give up a right to another process", code)?;
+    // SAFETY: the name is free now, and the caller promises that nobody takes it.
+    unsafe { keep_taken(name, refs) }
 }
 
 /// Leaves a name that has no right any more taken by nothing, `refs` times. A library that knows it may
@@ -130,20 +143,26 @@ unsafe fn keep_taken(name: mach_port_name_t, refs: u32) -> Result<(), Unavailabl
     // The kernel can make a dead name at once, but then answers that it does not know the name, and nobody
     // could count it. So the name becomes a port of this process with rights to send to it, and then the
     // port goes.
+    let done = |code| check("to keep the name of a right that is gone", code);
+    // Each only if the one before it went well: after that the name is this function's, before it may be another's.
     // SAFETY: none takes a pointer. The caller promises that the name is nobody's.
-    let steps = unsafe {
+    unsafe {
         let this = mach_task_self();
-        [
-            mach_port_allocate_name(this, MACH_PORT_RIGHT_RECEIVE, name),
-            mach_port_insert_right(this, name, name, MACH_MSG_TYPE_MAKE_SEND),
-            mach_port_mod_refs(this, name, MACH_PORT_RIGHT_SEND, refs as c_int - 1),
-            mach_port_mod_refs(this, name, MACH_PORT_RIGHT_RECEIVE, -1),
-        ]
-    };
-    for code in steps {
-        check("to keep the name of a right that is gone", code)?;
+        done(mach_port_allocate_name(this, MACH_PORT_RIGHT_RECEIVE, name))?;
+        done(mach_port_insert_right(
+            this,
+            name,
+            name,
+            MACH_MSG_TYPE_MAKE_SEND,
+        ))?;
+        done(mach_port_mod_refs(
+            this,
+            name,
+            MACH_PORT_RIGHT_SEND,
+            refs as c_int - 1,
+        ))?;
+        done(mach_port_mod_refs(this, name, MACH_PORT_RIGHT_RECEIVE, -1))
     }
-    Ok(())
 }
 
 /// Fails if this process can send a message to another one. The threads are not looked at any more: they come and go by
@@ -226,6 +245,9 @@ fn check(what: &'static str, code: kern_return_t) -> Result<(), Unavailable> {
 
 #[cfg(test)]
 mod tests {
+    use mach2::mach_port::mach_port_allocate;
+    use mach2::port::MACH_PORT_RIGHT_DEAD_NAME;
+
     use super::*;
 
     #[test]
@@ -239,5 +261,54 @@ mod tests {
         assert!(is_harmless(KERNEL[0], other, this, Some(own)));
         // What later versions of macOS may bring.
         assert!(!is_harmless(99, other, this, None));
+    }
+
+    /// A port of this test, with one right to send to it.
+    fn port() -> mach_port_name_t {
+        let mut name = 0;
+        // SAFETY: `name` is alive, and the port is new.
+        unsafe {
+            let this = mach_task_self();
+            assert_eq!(
+                mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut name),
+                KERN_SUCCESS
+            );
+            let code = mach_port_insert_right(this, name, name, MACH_MSG_TYPE_MAKE_SEND);
+            assert_eq!(code, KERN_SUCCESS);
+        }
+        name
+    }
+
+    fn refs(name: mach_port_name_t, right: u32) -> u32 {
+        let mut refs = 0;
+        // SAFETY: `refs` is alive.
+        let code = unsafe { mach_port_get_refs(mach_task_self(), name, right, &mut refs) };
+        assert_eq!(code, KERN_SUCCESS);
+        refs
+    }
+
+    #[test]
+    fn a_right_that_died_since_the_list_was_made_is_no_failure() {
+        let name = port();
+        // SAFETY: takes no pointers. The port is this test's.
+        let code =
+            unsafe { mach_port_mod_refs(mach_task_self(), name, MACH_PORT_RIGHT_RECEIVE, -1) };
+        assert_eq!(code, KERN_SUCCESS);
+        let other = ToOther {
+            name,
+            is_once: false,
+        };
+        // SAFETY: the name is this test's and stays taken, so no other thread can get it.
+        unsafe { give_up(other) }.unwrap();
+        assert_eq!(refs(name, MACH_PORT_RIGHT_DEAD_NAME), 1);
+    }
+
+    #[test]
+    fn a_name_that_somebody_has_is_left_alone() {
+        let name = port();
+        // SAFETY: the name is not free, but it is this test's, and that is what the function has to notice.
+        assert!(unsafe { keep_taken(name, 1) }.is_err());
+        assert_eq!(refs(name, MACH_PORT_RIGHT_RECEIVE), 1);
+        assert_eq!(refs(name, MACH_PORT_RIGHT_SEND), 1);
     }
 }
