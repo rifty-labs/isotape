@@ -76,6 +76,8 @@ function run(name: string, code: number, input: unknown, environment?: number): 
     limits,
   });
   void send(`run ${run}`, frames);
+  // Earlier than a service may: this worker is an honest one.
+  session.sent(run);
   return new Promise<Outcome>((resolve) => ends.set(run, resolve)).finally(() => order.push(name));
 }
 
@@ -130,6 +132,7 @@ async function scenario(): Promise<void> {
 
   const { run: id, frames } = session.prepare({ trustedCode: "setup", modules: [["m", "x"]], limits });
   void send(`run ${id}`, frames);
+  session.sent(id);
   const prepared = await new Promise<Outcome>((resolve) => ends.set(id, resolve));
   assert.ok(prepared.type === "environment" && prepared.state.length === 300_000);
   await send("object 10", session.loadEnvironment(10, prepared.state));
