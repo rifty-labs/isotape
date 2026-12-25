@@ -223,9 +223,8 @@ fn evaluate(
         .expect("no code has run in this context yet that could make this fail");
     scope.set_slot(Modules::new(&setup.modules, None));
 
-    let nothing = Left::State;
     let Some(started) = control.attach(handle) else {
-        return Some((control.finish().ok()?, nothing));
+        return Some((control.finish().ok()?, Left::State));
     };
     isolate::starts(scope);
     watchdog::add(running, started);
@@ -236,9 +235,9 @@ fn evaluate(
     let left = match run_code(scope, setup, control) {
         Ok(()) => what_it_left(scope, added_late),
         Err(End::Error(error)) => Left::Failed(error),
-        Err(End::Stopped) if !control.is_stopped() => Left::Failed(run::nobody_stopped_it()),
-        // `finish` says why.
-        Err(End::Stopped | End::TooLarge) => nothing,
+        // If somebody did, `finish` says why, and that goes first.
+        Err(End::Stopped) => Left::Failed(run::nobody_stopped_it()),
+        Err(End::TooLarge) => unreachable!("nobody asks for the value of a setup"),
     };
     Some((running.finish()?, left))
 }

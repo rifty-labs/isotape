@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::io::Write as _;
 use std::sync::Once;
 
 use common::{Ended, program, small, try_run};
@@ -31,9 +32,9 @@ fn run_with(modules: &[(&str, &str)], code: &str) -> Ended {
     // What the worker does. Without it a test would wait for ever for the end of a run whose thread is gone.
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
-        let says = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |panic| {
-            says(panic);
+        std::panic::set_hook(Box::new(|panic| {
+            // Not `eprintln`: the test harness keeps that, and it goes with the process.
+            _ = writeln!(std::io::stderr(), "{panic}");
             std::process::abort();
         }));
     });

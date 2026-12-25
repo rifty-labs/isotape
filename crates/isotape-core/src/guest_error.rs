@@ -64,6 +64,8 @@ pub(crate) fn read(
 /// V8 made it at the last `throw`, so it knows the place, which only an error knows itself. But V8 has one message for all
 /// exceptions. WebAssembly can catch one, run code that catches another, and throw the first again. Then `last` is that of
 /// the other, or there is none.
+///
+/// The text tells whose it is. If the other has the same one, the place is that of the other: V8 does not say more.
 pub(crate) fn message_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     thrown: v8::Local<'s, v8::Value>,

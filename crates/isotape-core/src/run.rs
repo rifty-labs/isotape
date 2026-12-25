@@ -1,7 +1,7 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
-use std::io::{self, Write as _};
+use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -714,14 +714,10 @@ pub(crate) enum End {
 }
 
 /// The error of a run that V8 ended as if it had been told to. That is a fault of ours, or a new one of V8. It costs this
-/// run and no other, and the log has it too.
+/// run and no other. Only the run says so: whoever started this process may end it if it writes much to its error output.
 pub(crate) fn nobody_stopped_it() -> GuestError {
     let what = "V8 stopped the program, but nobody had asked for it. This is a bug in isotape, please report it.";
-    malloc::uncounted(|| {
-        // Nobody may listen any more.
-        _ = writeln!(io::stderr(), "isotape: {what}");
-        GuestError::ours("Error", what.into())
-    })
+    GuestError::ours("Error", what.into())
 }
 
 impl End {
