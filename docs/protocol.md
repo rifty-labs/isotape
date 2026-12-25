@@ -325,8 +325,9 @@ at once, with `refused` and `killed`. If there is no worker at all nobody can be
 killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
 order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
 whether the worker was killed already, and does not take that for its own doing: `ShdPnd` in `/proc/<pid>/status` has the bit of
-SIGKILL from the moment on in which it is sent until the process is waited for. That the first thread has ended says nothing
-of this. A program that has taken over the worker can end that one and go on.
+SIGKILL from the moment on in which it is sent to the process until that is waited for. It has not if the signal went to one thread
+alone, as by `tgkill` or for broken memory, which ends the process too: then the reason may be wrong. That the first thread has ended
+says nothing of this. A program that has taken over the worker can end that one and go on.
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
