@@ -52,7 +52,7 @@ pub struct Limits {
     /// that it makes shorter: the last step of each stays. It is stopped for that if
     /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
     /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
-    /// and 16 MiB at most, but only if that is free with 64 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
+    /// and 16 MiB at most, but only if that is free with 128 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
     /// others need the rest: see [`Outlet::leaving`](crate::Outlet::leaving). An array or a `Map` that grows can be such a one.
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:

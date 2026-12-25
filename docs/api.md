@@ -830,7 +830,7 @@ Whole numbers:
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
   Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need. When it is stopped, V8 often needs
   a few pieces more until the program sees that. For these it gets a tenth of that on top, once and at most 16 MiB, **but
-  only if that much is free**, with 64 MiB to spare: isotape keeps nothing back for it. If it is not free, or the program needs
+  only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. If it is not free, or the program needs
   more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.
   The more of the 4 GiB the other programs have, the likelier that is. An array or a `Map` that grows without end can need
   more at any time, because its next size is one piece, which can be larger than all the program may have.
@@ -1691,7 +1691,7 @@ next `input`.
 - **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. Programs that were stopped can have [a little
-  more](#limits) until they end, so beside many of them a run finds no room sooner. If a run finds
+  more](#limits) until they end, so beside many of them it happens sooner that a run finds no room. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
   quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. A run also goes back if there is
   room in all, but no free piece is as large as its `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
