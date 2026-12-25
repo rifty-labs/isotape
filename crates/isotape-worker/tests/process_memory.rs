@@ -94,7 +94,7 @@ fn with_little_room(threads: i32) -> Service {
     };
     // As docs/api.md says, "Memory to plan for".
     let (for_helpers, for_a_thread) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        (272, 104)
+        (116, 31)
     } else {
         (109, 31)
     };

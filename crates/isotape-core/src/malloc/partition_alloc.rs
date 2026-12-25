@@ -240,11 +240,12 @@ unsafe extern "C" {
 /// of the process takes one lock, and two programs that allocate much cost several times the processor time
 /// each: <https://github.com/rifty-labs/isotape/issues/227>.
 ///
-/// A thread keeps small blocks it has freed, up to 512 bytes each and 224 KiB together, until [`empty`] or its end.
+/// A thread keeps small blocks it has freed, up to 512 bytes each and 224 KiB together, on macOS 66, until [`empty`] or its end.
 /// They are on nobody's account then, as all that is freed: our hooks sit in front of this and see every block.
 ///
 /// A block that is kept also keeps the pages around it: PartitionAlloc gives back 4 to 16 of them at once, when no block
-/// is left there. Who arranges it that each of the 1664 blocks lies among others has 31 MiB kept, 104 with pages of 16 KiB.
+/// is left there. Who arranges it that each of the 1664 blocks lies among others has 31 MiB kept. The pages of macOS are four
+/// times as large, so a thread keeps [fewer](thread_cache::FEWER) there, 492 at most, and with them 31 MiB as well.
 /// So a thread for runs empties its cache when it is time, see `run::on_threads`, and any other does it often: see
 /// [`super::EMPTY_AFTER`].
 mod thread_cache {
@@ -296,6 +297,15 @@ mod thread_cache {
     /// `BucketDistribution::kNeutral` in `allocator_shim.h`: the sizes of blocks that it has without us.
     const NEUTRAL: u8 = 0;
 
+    /// How many blocks of each size a thread keeps, as a multiple of 64. PartitionAlloc has 2 if nobody asks for another. It
+    /// takes an eighth of them at once from all, so with fewer a thread takes the lock of all more often: once for 4 blocks
+    /// of up to 128 bytes instead of 16.
+    const FEWER: Option<f32> = if cfg!(target_os = "macos") {
+        Some(0.6)
+    } else {
+        None
+    };
+
     /// `ThreadCacheStats` in `partition_stats.h`.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -343,6 +353,9 @@ mod thread_cache {
         /// `partition_alloc::PartitionRoot::EnableThreadCacheIfSupported()`
         #[link_name = "_ZN15partition_alloc13PartitionRoot28EnableThreadCacheIfSupportedEv"]
         fn enable(root: *mut c_void);
+        /// `partition_alloc::ThreadCache::SetThreadCacheMultiplier(float)`
+        #[link_name = "_ZN15partition_alloc11ThreadCache24SetThreadCacheMultiplierEf"]
+        fn keep(times_64: f32);
         /// `partition_alloc::internal::ThreadCacheRegistry::Instance()`
         #[link_name = "_ZN15partition_alloc8internal19ThreadCacheRegistry8InstanceEv"]
         fn registry() -> *mut c_void;
@@ -383,6 +396,7 @@ mod thread_cache {
         // partition from the start, references included: they are how a block that is freed twice ends the process. Only the
         // largest size of a quarantine is another, and there is no quarantine.
         // Nobody else calls this in our process; a second call would end it.
+        // `keep` takes any number above 0, and has no effect before there is a cache.
         unsafe {
             configure(
                 Flag(true),
@@ -397,6 +411,9 @@ mod thread_cache {
                 Flag(false),
             );
             enable(root(0));
+            if let Some(times_64) = FEWER {
+                keep(times_64);
+            }
         }
     }
 
@@ -439,9 +456,13 @@ pub(super) fn empty_cache() {
 
 /// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
 /// each. All that is said about full caches follows from this.
-/// `kDefaultLargeSizeThreshold`, `kDefaultMultiplier` and `SetGlobalLimits` in `thread_cache.h` and `.cc`.
-const CACHED: [(usize, usize, usize, usize); 3] =
-    [(16, 128, 16, 128), (144, 256, 16, 64), (320, 512, 64, 32)];
+/// `kDefaultLargeSizeThreshold`, `kDefaultMultiplier` and `SetGlobalLimits` in `thread_cache.h` and `.cc`. On macOS we ask
+/// for [fewer](thread_cache::FEWER).
+const CACHED: [(usize, usize, usize, usize); 3] = if cfg!(target_os = "macos") {
+    [(16, 128, 16, 38), (144, 256, 16, 19), (320, 512, 64, 9)]
+} else {
+    [(16, 128, 16, 128), (144, 256, 16, 64), (320, 512, 64, 32)]
+};
 
 /// A page of the system, for this `malloc`.
 const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -497,11 +518,13 @@ const fn runs_around(part: usize) -> (usize, usize) {
     (sum, longest)
 }
 
-/// The most that the cache of one thread keeps from going back to the system: 31 MiB, or 104 with pages of 16 KiB.
+/// The most that the cache of one thread keeps from going back to the system: 31 MiB, also on a Mac with
+/// its larger pages and fewer blocks.
 pub(super) const KEPT_BY_A_THREAD: usize = runs_around(1).0;
 
 /// The same for V8's own threads together, 16 at most, which empty theirs [often](super::EMPTY_AFTER): what each has freed since,
-/// and an eighth of its cache, which it takes at once when it needs one block. 109 MiB, or 272.
+/// and an eighth of its cache, which it takes at once when it needs one block. 109 MiB, or 116 on
+/// a Mac with an Apple chip.
 pub(super) const HELPERS_KEEP: usize = {
     let (taken, longest) = runs_around(8);
     16 * (taken + super::EMPTY_AFTER * longest)
@@ -509,7 +532,7 @@ pub(super) const HELPERS_KEEP: usize = {
 
 /// The bytes in the blocks that a thread keeps at most.
 #[cfg(test)]
-pub(super) const MOST_CACHED: usize = {
+pub(crate) const MOST_CACHED: usize = {
     let (mut sum, mut at) = (0, 0);
     while at < CACHED.len() {
         let (mut size, last, step, blocks) = CACHED[at];

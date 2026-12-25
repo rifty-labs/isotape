@@ -172,7 +172,7 @@
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
 //!
 //! A forbidden call ends the process by SIGSYS and one line, as on Linux. The line has no path, and it
-//! can be wrong about the call: macOS tells the main thread, whichever thread it was. The log of the
+//! can be wrong about the call: macOS tells the process and not the thread that made it. The log of the
 //! system has it right, and the line has the command that asks it. Some acts only get an error, because
 //! the call itself is needed or macOS does not ask about it by its number: a signal to another process,
 //! a question about another process. For a process that does not exist `kill` answers just that.

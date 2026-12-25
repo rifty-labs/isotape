@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { rustNotices, thirdPartyNotices } from "./licences.ts";
-import { withLinksOutside } from "./links.ts";
+import { DOCUMENTS, withLinksOutside } from "./links.ts";
 import { releaseVersion, REPOSITORY, workerVersion } from "./version.ts";
 
 const HERE = join(REPOSITORY, "packages/packaging");
@@ -39,10 +39,9 @@ function mainPackage(): void {
   execFileSync(process.execPath, [tsc(), "-p", join(HERE, "tsconfig.client.json"), "--outDir", join(folder, "dist")], {
     stdio: "inherit",
   });
-  const documents = ["README.md", "LICENSE", "docs/api.md"];
-  copy(folder, ...documents);
-  for (const file of documents) {
-    writeFileSync(join(folder, file), withLinksOutside(readFileSync(join(folder, file), "utf8"), file, documents));
+  copy(folder, ...DOCUMENTS);
+  for (const file of DOCUMENTS) {
+    writeFileSync(join(folder, file), withLinksOutside(readFileSync(join(folder, file), "utf8"), file, DOCUMENTS));
   }
   pack(folder, {
     name: "isotape",
