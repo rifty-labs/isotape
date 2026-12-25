@@ -1271,12 +1271,6 @@ const MACH_NOT_ASKED: &[u64] = &[
     49, // macx_swapoff: macOS refuses it to every process
 ];
 
-/// Refused without a signal: the lock is tried out by it.
-const MACH_ONLY_AN_ERROR: u64 = 76; // _kernelrpc_mach_port_type_trap
-
-/// From the kernel's `osfmk/mach/kern_return.h`.
-const KERN_DENIED: c_int = 53;
-
 /// Routines of the kernel that would bring a right to talk to others, or more than a fair share of the
 /// processors. They are called by message and have no short list of numbers to try.
 fn forbidden_routines() -> [(&'static str, c_int); 6] {
@@ -1330,13 +1324,7 @@ fn every_mach_call(args: &[String]) {
                 continue;
             }
             let answer = went_through(number.wrapping_neg(), [NONSENSE; 6]);
-            // The Mach part answers by a number alone, so it may look like an error of the other part.
-            let code = answer.as_ref().map(|answer| match answer {
-                Ok(code) => *code as c_int,
-                Err(error) => error.raw_os_error().unwrap(),
-            });
-            let expected = (number == MACH_ONLY_AN_ERROR).then_some(KERN_DENIED);
-            assert_eq!(code, expected, "call -{number} went through: {answer:?}");
+            assert!(answer.is_none(), "call -{number} went through: {answer:?}");
         }
     }
     let before = REFUSED.load(Ordering::Relaxed);

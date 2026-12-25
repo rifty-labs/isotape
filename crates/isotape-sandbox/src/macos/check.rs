@@ -27,12 +27,23 @@ const TOLD_WITHIN: u32 = 200;
 const KERN_DENIED: kern_return_t = 53;
 
 pub(super) fn run() -> Result<(), Unavailable> {
-    // SAFETY: the path ends in zero.
-    a_file_is_refused(|| unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY) })?;
-    // One of each list of the profile. These get an error and no signal, so the answer alone says it.
+    // One call of each list of the profile, and one that no rule names. So what refuses it is the rule for all that is
+    // not in the list.
+    is_told(
+        a_file_is_refused,
+        "no file can be opened, as it should be, but the signal SIGSYS that has to come with that did not come",
+    )?;
+    is_told(
+        a_mach_call_is_refused,
+        "a forbidden call to the kernel's Mach part is refused, but the signal SIGSYS that has to come with that did \
+         not come",
+    )?;
+    is_told(
+        a_routine_is_refused,
+        "a forbidden routine of the kernel is refused, but the signal SIGSYS that has to come with that did not come",
+    )?;
+    // This one gets an error and no signal, see the profile.
     a_socket_is_refused()?;
-    a_mach_call_is_refused()?;
-    a_routine_is_refused()?;
     let works = std::thread::Builder::new()
         .spawn(|| {
             std::thread::sleep(Duration::from_millis(1));
@@ -48,23 +59,30 @@ pub(super) fn run() -> Result<(), Unavailable> {
     }
 }
 
-/// With an error, and with the signal. `open` makes the call and gives what it returned.
-fn a_file_is_refused(open: impl FnOnce() -> c_int) -> Result<(), Unavailable> {
+/// That a call is refused, and that the process hears of it. `is_refused` makes the call; `silent` says that no signal came.
+fn is_told(
+    is_refused: impl FnOnce() -> Result<(), Unavailable>,
+    silent: &'static str,
+) -> Result<(), Unavailable> {
     expect_one();
-    is_refused(
-        open(),
-        "a file could be opened",
-        "opening a file fails, but not because it is forbidden",
-    )?;
+    is_refused()?;
     // Without it an honest worker would go on after a call that is not in the profile, with an error that may change what
     // it does, and nobody would hear of it.
     if has_come(TOLD_WITHIN) {
         Ok(())
     } else {
-        Err(Unavailable::Check(
-            "no file can be opened, as it should be, but the signal SIGSYS that has to come with that did not come",
-        ))
+        Err(Unavailable::Check(silent))
     }
+}
+
+fn a_file_is_refused() -> Result<(), Unavailable> {
+    // SAFETY: the path ends in zero.
+    let file = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY) };
+    is_refused(
+        file,
+        "a file could be opened",
+        "opening a file fails, but not because it is forbidden",
+    )
 }
 
 fn a_socket_is_refused() -> Result<(), Unavailable> {
@@ -176,12 +194,6 @@ mod tests {
     use super::super::report::{ONE_AT_A_TIME, install};
     use super::*;
 
-    fn returns(descriptor: c_int, error: c_int) -> c_int {
-        // SAFETY: the place is this thread's.
-        unsafe { *libc::__error() = error };
-        descriptor
-    }
-
     fn words(result: Result<(), Unavailable>) -> &'static str {
         match result {
             Ok(()) => "refused",
@@ -191,12 +203,15 @@ mod tests {
     }
 
     fn said(descriptor: c_int, error: c_int) -> &'static str {
-        words(is_refused(returns(descriptor, error), "done", "other"))
+        // SAFETY: the place is this thread's.
+        unsafe { *libc::__error() = error };
+        words(is_refused(descriptor, "done", "other"))
     }
 
     /// Nothing is refused here, because the tests have no lock.
     #[test]
     fn what_goes_through_is_found_in_each_list() {
+        assert_eq!(words(a_file_is_refused()), "a file could be opened");
         assert_eq!(words(a_socket_is_refused()), "a socket could be made");
         let mach = words(a_mach_call_is_refused());
         assert_eq!(
@@ -209,19 +224,18 @@ mod tests {
         assert_eq!(words(is_denied(4, "done", "other")), "other");
     }
 
-    /// macOS cannot be told to refuse without the signal, so the test gives the answer of the call.
+    /// macOS cannot be told to refuse without the signal, so the test takes the place of the call.
     #[test]
-    fn a_refused_file_without_the_signal_is_not_enough() {
+    fn a_refusal_without_the_signal_is_not_enough() {
         let _alone = ONE_AT_A_TIME.lock().unwrap();
         install().unwrap();
-        let silent = words(a_file_is_refused(|| returns(-1, libc::EPERM)));
-        assert!(silent.contains("SIGSYS"), "{silent}");
-        let told = words(a_file_is_refused(|| {
+        assert_eq!(words(is_told(|| Ok(()), "silent")), "silent");
+        let raises = || {
             // SAFETY: the process has the handler, and the signal is expected.
             assert_eq!(unsafe { libc::raise(libc::SIGSYS) }, 0);
-            returns(-1, libc::EPERM)
-        }));
-        assert_eq!(told, "refused");
+            Ok(())
+        };
+        assert_eq!(words(is_told(raises, "silent")), "refused");
     }
 
     #[test]

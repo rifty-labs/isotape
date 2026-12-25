@@ -147,9 +147,9 @@
 //! `sandbox_init`. Browsers stand on it. Apple calls it deprecated, does not document its language and does
 //! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
 //! lock out before it returns: a file, a socket, a call to the kernel's Mach part and a message to it have to be
-//! refused, for the file SIGSYS has to come as well; a new thread has to be able to sleep, and to handle a fault.
-//! **That may hang** where macOS has changed. Whoever starts this process has to wait for its word with a time
-//! limit and end it then. macOS 15.8 is the oldest version it accepts.
+//! refused, and for all but the socket SIGSYS has to come as well; a new thread has to be able to sleep, and to
+//! handle a fault. **That may hang** where macOS has changed. Whoever starts this process has to wait for its word
+//! with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
 //!
 //! The lock consists of
 //!
@@ -175,8 +175,8 @@
 //! system has it right, and the line has the command that asks it. Some acts only get an error, because
 //! the call itself is needed or macOS does not ask about it by its number: a signal to another process,
 //! a question about another process. For a process that does not exist `kill` answers just that.
-//! `sendto` gets an error, too: the C library complains to the system's log by it. So do `socket`,
-//! `_kernelrpc_mach_port_type_trap` and `mach_port_get_refs`: the lock is tried out by them.
+//! `sendto` gets an error, too: the C library complains to the system's log by it. So does `socket`: the lock
+//! is tried out by it.
 //!
 //! Do not drop a kept descriptor: in a debug build Rust's standard library then asks whether it is open,
 //! by a call that is forbidden.
