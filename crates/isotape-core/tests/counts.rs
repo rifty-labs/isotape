@@ -68,6 +68,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
         contexts_ahead: after.contexts_ahead - before.contexts_ahead,
         spares_dropped: after.spares_dropped - before.spares_dropped,
+        caches_emptied: after.caches_emptied - before.caches_emptied,
         compiles: after.compiles - before.compiles,
         forms_used: after.forms_used - before.forms_used,
         forms_refused: after.forms_refused - before.forms_refused,
