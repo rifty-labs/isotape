@@ -2588,6 +2588,50 @@ pub(crate) mod tests {
         assert_eq!(GIVEN_UP.load(Ordering::Relaxed), 1);
     }
 
+    /// A thread is lost just when the run has emptied the store, and the isolate made ahead never goes. The run must not hear that
+    /// there is no room while the service still thinks that this process takes runs, nor wait for that isolate.
+    #[test]
+    fn a_run_that_finds_no_place_has_not_begun_if_a_thread_is_lost() {
+        if !is_alone("heap::tests::a_run_that_finds_no_place_has_not_begun_if_a_thread_is_lost") {
+            return;
+        }
+        let (_claim, _program) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        spare::tests::pretend_one();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let look = {
+            let looks = looks.clone();
+            move || {
+                looks.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        };
+        let (says, may_be_said) = std::sync::mpsc::channel::<()>();
+        let run = thread::spawn(move || {
+            THEN.set(Some(Box::new(|| {
+                thread::spawn(|| leave_with_a_lost_thread(move || may_be_said.recv().unwrap()));
+                while lock().leaving == Leaving::No {
+                    thread::yield_now();
+                }
+            })));
+            let run = limited_to(1024 * MIB);
+            run.take(&Arc::default(), look, || ()).map(drop)
+        });
+        while lock().leaving == Leaving::No {
+            assert!(!run.is_finished(), "no thread was lost");
+            thread::yield_now();
+        }
+        // The first of these looks may have come before the loss, and it is awake for the others only because of us.
+        let before = looks.load(Ordering::Relaxed);
+        while looks.load(Ordering::Relaxed) < before + 3 {
+            assert!(!run.is_finished(), "it did not wait for that");
+            wake();
+            thread::yield_now();
+        }
+        says.send(()).unwrap();
+        assert_eq!(run.join().unwrap(), Err(Refused::NotBegun));
+    }
+
     /// V8 closes what was in the way, and nothing else happens.
     #[test]
     fn a_run_that_waits_for_a_place_sleeps_until_there_is_one() {
