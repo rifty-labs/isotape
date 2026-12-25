@@ -662,6 +662,40 @@ mod tests {
         assert_eq!(bound.step(1, false, now + 2 * EVERY).0, Step::Nothing);
     }
 
+    /// What is known of the first one to go is forgotten when the process was empty, and only then.
+    #[test]
+    fn whoever_acts_knows_that_the_process_was_empty() {
+        if !is_alone("process::tests::whoever_acts_knows_that_the_process_was_empty") {
+            return;
+        }
+        bound_process_at(0, || Ok(0));
+        let first_after_a_look = |account: &Arc<Account>| {
+            {
+                let mut bound = lock(&BOUND);
+                let bound = bound.as_mut().unwrap();
+                bound.first = Some(7);
+                // The next look is a first one, and nobody has to go.
+                bound.is_past = false;
+            }
+            let looked = Looked::Found {
+                excess: 1,
+                is_leaving: false,
+            };
+            act(looked, &[account], Instant::now());
+            lock(&BOUND).as_ref().unwrap().first
+        };
+        let [one, other] = [1, 2].map(|tenant| program(tenant, 128, 0, 0).0);
+        let one_is_here = Allowed::new(&one, 128 * MIB);
+        assert_eq!(first_after_a_look(&one), None);
+        let other_is_here = Allowed::new(&other, 128 * MIB);
+        assert_eq!(first_after_a_look(&one), Some(7));
+        drop(one_is_here);
+        assert_eq!(first_after_a_look(&other), Some(7));
+        drop(other_is_here);
+        let _comes_again = Allowed::new(&one, 128 * MIB);
+        assert_eq!(first_after_a_look(&one), None);
+    }
+
     /// Nobody has to go for what ended programs have left in V8: that is known, and counts elsewhere.
     #[test]
     fn what_is_left_in_v8_is_explained() {

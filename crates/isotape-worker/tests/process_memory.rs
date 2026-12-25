@@ -149,20 +149,25 @@ fn goes_on(mut service: Service) {
     service.close().assert_quiet();
 }
 
+/// Three programs of one hostile tenant at once, and at least one has to go for the memory of the process. One alone takes less than
+/// the bound where that is high: what each thread may keep is in it, for every program that is there.
+#[track_caller]
+fn whoever_leaves_holes_goes(service: &mut Service) {
+    let hostile = [(); 3].map(|()| service.start(&job(99, LEAVES_HOLES)));
+    let ended = hostile.map(|run| service.end_of(run));
+    (ended
+        .iter()
+        .find(|end| !matches!(end.outcome, Outcome::Ok(_))))
+    .expect("all have ended by themselves")
+    .assert_limit("process-memory");
+}
+
 #[test]
 fn whoever_leaves_holes_goes_and_not_the_neighbour() {
     let mut service = Service::new();
     let neighbour = service.start(&job(2, WAITS));
     let call = service.call_of(neighbour);
-    // The real bound, with what threads may keep. One of these takes about as much, both together far more.
-    let hostile = [(); 2].map(|()| service.start(&job(1, LEAVES_HOLES)));
-    let ended = hostile.map(|run| service.end_of(run));
-    let too_much = ended
-        .iter()
-        .find(|end| !matches!(end.outcome, Outcome::Ok(_)));
-    too_much
-        .expect("both have ended by themselves")
-        .assert_limit("process-memory");
+    whoever_leaves_holes_goes(&mut service);
     service.answer(&call, &Model::Undefined);
     service.end_of(neighbour).assert_value("\"done\"");
     goes_on(service);
@@ -390,8 +395,7 @@ fn honest_programs_may_leave_holes_within_their_limits() {
         })
         .collect();
     let calls: Vec<Call> = runs.iter().map(|run| service.call_of(*run)).collect();
-    let hostile = service.start(&job(9, LEAVES_HOLES));
-    service.end_of(hostile).assert_limit("process-memory");
+    whoever_leaves_holes_goes(&mut service);
     for call in &calls {
         service.answer(call, &Model::Undefined);
     }
@@ -406,7 +410,8 @@ fn honest_programs_may_leave_holes_within_their_limits() {
 /// it. One that leaves gaps goes after that, so somebody has looked.
 #[test]
 fn nobody_goes_for_the_blocks_that_threads_keep() {
-    // One block in each run of pages is freed after all others, and is among the last ones that the thread keeps.
+    // One block in each run of pages is freed after all others, and is among the last ones that the thread keeps. With pages of
+    // 16 KiB the runs are longer, and this keeps fewer.
     const FILLS_CACHE: &str = "export default async (_, host) => {
         for (let size = 64; size <= 512; size += size < 256 ? 16 : 64) {
           const all = [], each = Math.floor(16384 / size);
@@ -435,8 +440,7 @@ fn nobody_goes_for_the_blocks_that_threads_keep() {
     });
     calls.push(service.call_of(honest));
     runs.push(honest);
-    let hostile = service.start(&job(3, LEAVES_HOLES));
-    service.end_of(hostile).assert_limit("process-memory");
+    whoever_leaves_holes_goes(&mut service);
     for call in &calls {
         service.answer(call, &Model::Undefined);
     }
@@ -477,8 +481,7 @@ fn a_tenant_does_not_pay_for_what_its_ended_programs_have_given_back() {
             service.end_of(run).assert_value("\"done\"");
         }
     }
-    let hostile = service.start(&job(1, LEAVES_HOLES));
-    service.end_of(hostile).assert_limit("process-memory");
+    whoever_leaves_holes_goes(&mut service);
     for call in &calls {
         service.answer(call, &Model::Undefined);
     }

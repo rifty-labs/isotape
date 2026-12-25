@@ -894,6 +894,24 @@ mod tests {
         assert!((1..=4).contains(&left), "{left}");
     }
 
+    /// Blocks that were left before a program began keep none of its gaps: it was not there when they were taken.
+    #[test]
+    fn what_was_left_before_keeps_nothing_of_a_later_program() {
+        let mut gaps = Gaps::default();
+        let [leaves, later] = [(); 2].map(|()| Holes::default());
+        leaves.fill(1000, 3 * MIB);
+        // And gaps of another size, or nothing of the tenant is remembered.
+        leaves.fill(2000, 10 * MIB);
+        leaves.keep(2000, 100);
+        gaps.ends(1, &leaves, [].into_iter());
+        let before = gaps.left().unwrap().bytes;
+        gaps.starts(1, &later, [].into_iter());
+        later.fill(1000, 100 * MIB);
+        later.keep(1000, 0);
+        gaps.ends(1, &later, [].into_iter());
+        assert_eq!(gaps.left().unwrap().bytes, before);
+    }
+
     /// V8 keeps some blocks for ever. Those keep the holes of a program that is gone, and it stays known whose they are.
     #[test]
     fn what_blocks_keep_that_nobody_frees_stays_known_when_the_last_program_is_gone() {
