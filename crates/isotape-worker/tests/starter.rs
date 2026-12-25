@@ -1373,6 +1373,157 @@ fn workers_go_on_if_the_kernel_cannot_be_told_and_the_service_hears_of_it() {
     }
 }
 
+/// Whether the sandbox works is said by a process of its own. No worker is used without its word.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
+    let level = Level::new("checker");
+    thread::scope(|threads| {
+        for (name, checker, why) in [
+            (
+                "hangs",
+                "exec /bin/sleep 1000",
+                "did not answer within 15 seconds",
+            ),
+            ("is-killed", "kill -9 $$", "ended with signal: 9"),
+            ("fails", "echo yes; exit 3", "ended with exit status: 3"),
+            ("is-silent", "exit 0", "ended with exit status: 0"),
+            ("talks", "exec /usr/bin/yes", "said too much"),
+            (
+                "knows",
+                "echo loud >&2; echo it lets files be opened",
+                "it lets files be opened",
+            ),
+        ] {
+            let level = level.file();
+            threads.spawn(move || {
+                let checker = script(&format!("checker-{name}"), checker);
+                let mut starter = Starter::with(YES, &["400", level, &checker]);
+                starter.order(START, 1);
+                // Not that the worker has started, and none of its pipes.
+                let line = starter.line();
+                assert!(line.starts_with(r#"{"unavailable":""#), "{name}: {line}");
+                assert!(line.contains(why), "{name}: {line}");
+                assert!(starter.descriptors.is_empty(), "{name}");
+                starter.assert_refuses(why);
+                fs::remove_file(checker).unwrap();
+            });
+        }
+    });
+    let mut starter = Starter::with(YES, &["400", level.file(), "/nowhere/checker"]);
+    starter.order(START, 1);
+    assert!(starter.line().contains("could not start: No such file"));
+}
+
+/// The real checker, where a lock cannot work: inside another sandbox.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_says_why_the_sandbox_does_not_work() {
+    let check = |program: &str, args: &[&str]| {
+        let said = Command::new(program).args(args).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        String::from_utf8(said.stdout).unwrap()
+    };
+    assert_eq!(check(WORKER, &["check"]), "yes\n");
+    let all = "(version 1)(allow default)";
+    let said = check("/usr/bin/sandbox-exec", &["-p", all, WORKER, "check"]);
+    assert!(said.contains("in a sandbox already"), "{said}");
+}
+
+/// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room. Once it
+/// is shown, nobody asks again.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_start_is_refused_as_long_as_there_is_no_room_for_the_checker() {
+    let level = Level::new("no-room-to-check");
+    let file = |name| {
+        let name = format!("isotape-{name}-{}", std::process::id());
+        std::env::temp_dir().join(name)
+    };
+    let (room, asked) = (file("there-is-room"), file("asked"));
+    let checker = script(
+        "checker-no-room",
+        &format!(
+            "echo >> '{}'; if [ -e '{}' ]; then echo yes; else echo no room; fi",
+            asked.display(),
+            room.display()
+        ),
+    );
+    let mut starter = Starter::with(YES, &["400", level.file(), &checker]);
+    for _ in 0..2 {
+        starter.order(START, 1);
+        // Nothing else comes, such as the end of a worker that the service never heard of.
+        starter.order(KILL, 99);
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":1,"error":{}}}"#, libc::EAGAIN)
+        );
+        assert_eq!(starter.line(), r#"{"killed":99}"#);
+    }
+    fs::write(&room, "").unwrap();
+    let _workers = [starter.start(1), starter.start(2)];
+    assert_eq!(fs::read_to_string(&asked).unwrap(), "\n\n\n");
+    for file in [checker.into(), room, asked] {
+        fs::remove_file(file).unwrap();
+    }
+}
+
+/// It sees its own processes end, and what it has said is true for the next worker.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_is_heard_to_the_end_if_the_first_worker_cannot_start() {
+    let level = Level::new("no-worker");
+    let ended = std::env::temp_dir().join(format!("isotape-checked-{}", std::process::id()));
+    let checker = script(
+        "checker-slow",
+        &format!("sleep 0.5; echo >> '{}'; echo yes", ended.display()),
+    );
+    let mut starter = Starter::with("/nowhere/worker", &["400", level.file(), &checker]);
+    for number in 1..=2 {
+        starter.order(START, number);
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":{number},"error":{}}}"#, libc::ENOENT)
+        );
+        assert_eq!(fs::read_to_string(&ended).unwrap(), "\n");
+    }
+    fs::remove_file(checker).unwrap();
+    fs::remove_file(ended).unwrap();
+}
+
+/// With the bound of the system itself. It is that of the starter alone: the kernel counts all processes of this user, but
+/// refuses one only to a process with a low bound.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_room_for_processes_is_not_taken_for_a_sandbox_that_does_not_work() {
+    let before = || {
+        let few = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: `few` is alive.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const few) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut starter = Starter::under(before, WORKER, YES, &[]);
+    for number in 1..=2 {
+        starter.order(START, number);
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":{number},"error":{}}}"#, libc::EAGAIN)
+        );
+    }
+    // And for the processes that the checker starts.
+    let mut checker = Command::new(WORKER);
+    // SAFETY: the function makes one call, which is allowed after `fork`.
+    unsafe { checker.arg("check").pre_exec(before) };
+    let said = checker.output().unwrap();
+    assert_eq!(said.stdout, b"no room\n", "{said:?}");
+    assert!(said.status.success(), "{said:?}");
+}
+
 /// Nothing else would bound the workers there.
 #[cfg(target_os = "macos")]
 #[test]

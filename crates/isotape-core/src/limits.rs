@@ -50,7 +50,11 @@ pub struct Limits {
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
     /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
     /// that it makes shorter: the last step of each stays. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start).
+    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
+    /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
+    /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
+    /// others need the rest: see [`Outlet::leaving`](crate::Outlet::leaving). An array or a `Map` that grows can be such a one.
+    /// Many that are stopped at once can be lost too, even if each got its tenth.
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
@@ -89,7 +93,7 @@ pub struct Limits {
     ///
     /// Counted is what is in use. A program that frees most of its buffers but keeps a few of each size
     /// keeps the memory between them too, until it ends: one with the default limits brought its process
-    /// to 1.4 GB, and there may be worse. Watch the memory of the process.
+    /// to 1.4 GB. [`bound_process`](crate::bound_process) bounds that.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
     /// its isolate comes before and does not count. Nor do up to 5 s in which it stands still because an isolate
@@ -161,7 +165,7 @@ impl Limits {
     /// assert_eq!(limits.young_heap_bytes(), 8 * 1024 * 1024);
     /// ```
     pub fn young_heap_bytes(&self) -> usize {
-        (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
+        young_heap_of(self.heap_bytes)
     }
 
     /// The part of [`heap_bytes`](Self::heap_bytes) for objects that survived: all but
@@ -178,7 +182,7 @@ impl Limits {
     /// assert_eq!(limits.old_heap_bytes(), 56 * 1024 * 1024);
     /// ```
     pub fn old_heap_bytes(&self) -> usize {
-        self.heap_bytes.saturating_sub(self.young_heap_bytes())
+        old_heap_of(self.heap_bytes)
     }
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
@@ -188,6 +192,16 @@ impl Limits {
             .min(old.saturating_add(16 * MIB))
             .max(Self::MIN_HEAP_BYTES)
     }
+}
+
+/// Of a heap of `heap_bytes`, the part for new objects. See [`Limits::young_heap_bytes`].
+fn young_heap_of(heap_bytes: usize) -> usize {
+    (heap_bytes / 8).clamp(MIB, 16 * MIB)
+}
+
+/// The rest of it, which is all that V8 lets the old objects have. See [`Limits::old_heap_bytes`].
+pub(crate) fn old_heap_of(heap_bytes: usize) -> usize {
+    heap_bytes.saturating_sub(young_heap_of(heap_bytes))
 }
 
 #[cfg(test)]

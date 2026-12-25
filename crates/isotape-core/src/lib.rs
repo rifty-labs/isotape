@@ -93,8 +93,12 @@
 //! ```
 
 mod allocator;
+mod choose;
 mod classes;
 mod clock;
+// V8 without compressed pointers has a range for each isolate, and nothing is counted.
+#[cfg_attr(not(feature = "ptrcomp"), allow(dead_code))]
+mod code;
 mod codec;
 mod control;
 mod counts;
@@ -122,8 +126,10 @@ mod modules;
 mod ops;
 mod outcome;
 mod output;
+mod own_script;
 mod pages;
 mod platform;
+mod process;
 mod program;
 mod run;
 mod setup;
@@ -158,6 +164,11 @@ pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
 pub use outcome::GuestError;
+#[doc(hidden)]
+pub use pages::{javascript_code, javascript_code_reserved};
+pub use process::bound_process;
+#[doc(hidden)]
+pub use process::bound_process_at;
 pub use program::{Answer, Answered, Input, Program};
 #[doc(hidden)]
 pub use run::has_its_threads;

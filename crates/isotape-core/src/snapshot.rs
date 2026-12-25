@@ -11,6 +11,7 @@ use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
 use crate::malloc::Account;
 use crate::ops;
+use crate::process::Known;
 use crate::program::Program;
 use crate::run::{self, Outlet};
 use crate::{Error, Lost, V8_FLAGS, counts, engine, pages, spare, views, wasm};
@@ -34,18 +35,25 @@ pub struct Snapshot {
 
 /// Another number for each state that programs start from, never used again. It goes with the last clone that a program could
 /// start from, and takes along what was made ahead from the state.
-struct Named(u64);
+struct Named {
+    number: u64,
+    _state: Known,
+}
 
 impl Named {
-    fn new() -> Arc<Self> {
+    /// For a state of so many `bytes`.
+    fn new(bytes: usize) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        Arc::new(Self(NEXT.fetch_add(1, Ordering::Relaxed)))
+        Arc::new(Self {
+            number: NEXT.fetch_add(1, Ordering::Relaxed),
+            _state: Known::new(bytes),
+        })
     }
 }
 
 impl Drop for Named {
     fn drop(&mut self) {
-        spare::state_is_gone(self.0);
+        spare::state_is_gone(self.number);
     }
 }
 
@@ -97,7 +105,7 @@ impl Snapshot {
 
     /// Which state it is, if an isolate may be made ahead from it. Two that a setup has stored with the same content are two.
     pub(crate) fn number(&self) -> Option<u64> {
-        self.named.as_ref().map(|named| named.0)
+        self.named.as_ref().map(|named| named.number)
     }
 
     /// The same bytes for an isolate that no run waits for. It does not count as one that programs could start from.
@@ -112,6 +120,12 @@ impl Snapshot {
     pub(crate) fn takes(&self) -> usize {
         let needs = self.needs();
         (needs.held.addresses).saturating_add(needs.array_buffer_bytes)
+    }
+
+    /// The memory of that. V8 gives a large object more addresses than it fills: up to nearly twice as many.
+    pub(crate) fn fills(&self) -> usize {
+        let needs = self.needs();
+        (needs.held.bytes).saturating_add(needs.array_buffer_bytes)
     }
 
     /// What is stored, in bytes.
@@ -135,8 +149,8 @@ impl Snapshot {
             return Err(Error::ForeignState);
         }
         let snapshot = Self {
+            named: Some(Named::new(state.len())),
             state,
-            named: Some(Named::new()),
         };
         if !snapshot.held().can_be() {
             // A run would wait for that much for ever.
@@ -158,6 +172,8 @@ impl Snapshot {
                     .into(),
             );
         }
+        // Here twice now, and a program runs beside it.
+        let _both = Known::new(HEAD + 2 * blob.len());
         let mut state = Vec::with_capacity(HEAD + blob.len());
         state.extend(build(&ops::names(), V8_FLAGS));
         state.resize(HEAD, 0);
@@ -443,6 +459,8 @@ impl Outlet for Proof {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::process::all_known;
+    use crate::run::tests::is_alone;
 
     /// A state calls the functions by their place, so in another order it would call the wrong ones. And V8 stores and
     /// loads by its flags: without one of them a `DataView` comes out wrong.
@@ -488,6 +506,36 @@ pub(crate) mod tests {
         let state = Arc::new(ended[at..at + length].to_vec());
         // SAFETY: this process has just stored it.
         unsafe { Snapshot::from_state(state) }.unwrap()
+    }
+
+    /// It is the service's, for as long as a program can start from it.
+    #[test]
+    fn a_state_is_known_once() {
+        if !is_alone("snapshot::tests::a_state_is_known_once") {
+            return;
+        }
+        let state = large();
+        let bytes = state.len();
+        // What it was proved with goes when the setup is over.
+        while all_known() != bytes {
+            std::thread::yield_now();
+        }
+        let clone = state.clone();
+        drop(state);
+        assert_eq!(all_known(), bytes);
+        drop(clone);
+        assert_eq!(all_known(), 0);
+    }
+
+    /// The bound of the process grows by it, and is not to grow by what is not there.
+    #[test]
+    fn a_state_fills_its_bytes_and_not_its_addresses() {
+        let mut state = large();
+        let mut needs = state.needs();
+        (needs.held.bytes, needs.held.addresses) = (133 * MIB, 256 * MIB);
+        needs.array_buffer_bytes = 7 * MIB;
+        state.set_needs(needs);
+        assert_eq!((state.fills(), state.takes()), (140 * MIB, 263 * MIB));
     }
 
     /// They need not be true, so no sum of them may wrap around to a small one.

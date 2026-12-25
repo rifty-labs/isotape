@@ -55,6 +55,7 @@ const notBegun = hex("08");
 const tooSmall = hex("05 09 00");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
+const wornOutByNobody = wire(cutBody(Kind.wornOut, 0, hex("00")));
 
 function ended(run: number, outcome: Uint8Array, stdout = 0, stderr = 0, stays = false, callsNotSent = 0, makesForms = false): Buffer {
   const bytes = body((writer) => {
@@ -251,6 +252,20 @@ test("a worker that is worn out takes nothing more, and may still have to leave"
   }
   refuses(open().session, "out-of-order", wire(cutBody(Kind.wornOut, 1, hex("07"))));
   refuses(open().session, "trailing-bytes", wire(cutBody(Kind.wornOut, 0, hex("07 00"))));
+});
+
+test("a worker that is worn out and does not know by whom may still say by whom, once", () => {
+  const { session, start } = open();
+  start();
+  assert.deepEqual(receive(session, wornOutByNobody), [{ type: "worn-out", tenant: 0 }]);
+  assert.throws(() => start(), /is leaving/);
+  assert.deepEqual(receive(session, wornOut), [{ type: "worn-out", tenant: 7 }]);
+  for (const before of [[wornOutByNobody], [wornOut], [wornOutByNobody, wornOut]]) {
+    const { session } = open();
+    receive(session, ...before);
+    refuses(session, "out-of-order", wornOutByNobody);
+  }
+  refuses(session, "out-of-order", wornOut);
 });
 
 const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));

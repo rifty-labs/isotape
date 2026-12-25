@@ -22,6 +22,8 @@ const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 pub(crate) struct Budget {
     limit: usize,
     used: AtomicUsize,
+    /// All that was given back so far. Beside `used`, which is written then anyway.
+    let_go: AtomicUsize,
     refusal: Refusal,
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
@@ -61,10 +63,11 @@ impl Refusal {
     /// V8 collects garbage. What it announces next is about a refused request only if that is refused once
     /// more: V8 asks after each collection, and announces the last one right after a refusal. When the heap
     /// is full, a collection comes in between. So a request V8 has given up can not be taken for one it is at.
-    pub(crate) fn collecting(&self) {
-        let _ = self
-            .0
-            .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed);
+    /// Returns whether that is for a request that was refused.
+    pub(crate) fn collecting(&self) -> bool {
+        self.0
+            .compare_exchange(RETRYING, NONE, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// V8 announces its last collection of garbage, and that is for a request that was not refused here.
@@ -100,6 +103,7 @@ impl Budget {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
+            let_go: AtomicUsize::new(0),
             refusal: Refusal::default(),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
@@ -133,6 +137,11 @@ impl Budget {
 
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes of buffers the program has given back since it began.
+    pub(crate) fn let_go(&self) -> usize {
+        self.let_go.load(Ordering::Relaxed)
     }
 
     /// For a buffer that does not come from the allocator. `None` if it goes over the limit. V8 has not asked,
@@ -171,12 +180,13 @@ impl Budget {
     }
 
     /// See [`Refusal::collecting`].
-    pub(crate) fn collecting(&self) {
-        self.refusal.collecting();
+    pub(crate) fn collecting(&self) -> bool {
+        self.refusal.collecting()
     }
 
     pub(crate) fn release(&self, len: usize) {
         self.used.fetch_sub(len, Ordering::Relaxed);
+        self.let_go.fetch_add(len, Ordering::Relaxed);
     }
 
     /// Counts one more buffer in pages of its own, with `len` addresses.

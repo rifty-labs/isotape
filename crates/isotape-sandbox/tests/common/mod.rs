@@ -8,7 +8,7 @@ use std::panic::catch_unwind;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 
-use isotape_sandbox::{Closed, Unavailable};
+use isotape_sandbox::{Closed, OwnMemory, Unavailable};
 
 /// What a copy does, given the arguments its test passed.
 pub type Inside = fn(&[String]);
@@ -21,7 +21,17 @@ macro_rules! named {
 }
 pub(crate) use named;
 
+#[allow(dead_code, reason = "macOS has tests that run alone")]
 pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitCode {
+    main_with(insides, tests, &[])
+}
+
+/// `alone` are tests that others would disturb: they run one after the other when all `tests` are done.
+pub fn main_with(
+    insides: &[(&str, Inside)],
+    tests: &[(&'static str, fn())],
+    alone: &[(&'static str, fn())],
+) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, name, rest @ ..] = &args[..]
         && flag == "--inside"
@@ -39,6 +49,10 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
     let chosen = |name: &str| args.is_empty() || args.iter().any(|word| name.contains(word));
     let mut failed = 0;
     let mut passed = 0;
+    let mut count = |name: &str, ok| {
+        println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
+        *(if ok { &mut passed } else { &mut failed }) += 1;
+    };
     std::thread::scope(|threads| {
         let running: Vec<_> = tests
             .iter()
@@ -46,19 +60,20 @@ pub fn main(insides: &[(&str, Inside)], tests: &[(&'static str, fn())]) -> ExitC
             .map(|(name, test)| (name, threads.spawn(|| catch_unwind(*test))))
             .collect();
         for (name, thread) in running {
-            let ok = thread.join().unwrap().is_ok();
-            println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
-            *(if ok { &mut passed } else { &mut failed }) += 1;
+            count(name, thread.join().unwrap().is_ok());
         }
     });
+    for (name, test) in alone.iter().filter(|(name, _)| chosen(name)) {
+        count(name, catch_unwind(*test).is_ok());
+    }
     println!("\n{passed} passed; {failed} failed");
     ExitCode::from(u8::from(failed > 0))
 }
 
 /// Locks this process, which has one thread, with stdin, stdout and stderr kept, as well as `others`.
 #[allow(dead_code, reason = "V8 has threads before the lock")]
-pub fn lock(others: &[BorrowedFd<'_>]) {
-    lock_after(close(others));
+pub fn lock(others: &[BorrowedFd<'_>]) -> OwnMemory {
+    lock_after(close(others))
 }
 
 /// The first half of [`lock`], for a process that is to have threads before the second.
@@ -66,9 +81,9 @@ pub fn close(others: &[BorrowedFd<'_>]) -> Closed {
     try_close(others).unwrap()
 }
 
-pub fn lock_after(closed: Closed) {
+pub fn lock_after(closed: Closed) -> OwnMemory {
     // SAFETY: the insides do not use the environment after this.
-    unsafe { isotape_sandbox::lock_down(closed) }.unwrap();
+    unsafe { isotape_sandbox::lock_down(closed) }.unwrap()
 }
 
 pub fn try_close(others: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {
@@ -136,15 +151,11 @@ impl End {
     }
 
     /// The sandbox ended the process because of `call`, and said so.
+    #[allow(dead_code, reason = "macOS does not say which call it was")]
     #[track_caller]
     pub fn assert_forbidden(&self, call: &str) {
         assert_eq!(self.signal, Some(libc::SIGSYS), "{self:?}");
-        let how = if cfg!(target_os = "macos") {
-            "did something the sandbox forbids, in"
-        } else {
-            "made"
-        };
-        let said = format!("isotape: the worker process ends: it {how} the system call {call} (");
+        let said = format!("isotape: the worker process ends: it made the system call {call} (");
         assert!(self.stderr.contains(&said), "no {call} in {self:?}");
     }
 }

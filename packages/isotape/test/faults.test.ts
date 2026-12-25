@@ -15,7 +15,9 @@ const time = { timeout: 60_000 };
 const never = () => new Promise(() => {});
 const killed =
   process.platform === "darwin"
-    ? "The worker process ended with signal SIGKILL."
+    ? "The worker process ended with signal SIGKILL. Maybe macOS ended it because it did something the sandbox forbids. " +
+      'The log of macOS tells: docs/api.md, "Versions of macOS". If it does not, something else ended it, such as another program, ' +
+      "or macOS for want of memory. The process was N."
     : "The worker process ended with signal SIGKILL. Often the system does that because no memory is left, and it takes worker processes first. " +
       'Lower the limits, or for runs `maxRuns`, or give the machine or its container more memory: docs/api.md, "When memory runs out".';
 const statuses = (results: RunResult[]) => results.map(({ status }) => status);
@@ -35,7 +37,7 @@ test("a process killed in the middle of a run loses it, and the next run gets a 
   process.kill(a!, "SIGKILL");
   const result = await first.result;
   assert.ok(result.status === "lost");
-  assert.deepEqual([result.alone, result.reason], [true, killed]);
+  assert.deepEqual([result.alone, result.reason.replace(`The process was ${a}.`, "The process was N.")], [true, killed]);
   assert.deepEqual(result.output, { stdout: "", stderr: "", truncated: false });
   assert.ok("callsNotSent" in result && result.callsNotSent === undefined, "nobody knows, so it is not 0");
   assert.equal((await run("a")).status, "ok");

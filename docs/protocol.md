@@ -68,7 +68,7 @@ nobody has written to costs next to nothing.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](api.md#placement) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
-| 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
+| 21 | `worn-out` | 0 | varint tenant, or 0 if none is known to have done it, see "Worn out" below |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
 | 23 | `back` | run | |
 
@@ -79,7 +79,7 @@ string, or `2` and a double. The outcomes:
 |---|---|---|---|
 | 0 | finished | the result, a value, which may begin with [its longest bytes](#the-longest-bytes) | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
-| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop, `5` the same, but they are of several tenants, nobody can say whose doing it is, and all had to stop | both |
 | 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran: there was no room for the input and what else has to be there first. So it can come with a small input or none | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
@@ -100,8 +100,8 @@ service kills the process, and the runs it was meant for reject with `ISOTAPE_WO
 does so after about 5 seconds, and the runs go to a process started for them, also after an `unavailable`. They do that
 only if it never said `hello`. Both times count from when the starter
 says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
-A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
-too new for isotape just that may hang. There is no message to shut
+A time limit of the worker's own would not do: before `hello` it tries out on macOS whether its sandbox lets threads
+work, and on a version too new for isotape just that may hang. There is no message to shut
 down: the service kills a process it no longer needs, and when the service itself ends, the pipe closes
 between or in the middle of messages, and the worker ends. Should a program that owns it ignore that, the
 end of the service still ends it, by way of [the starter](#the-starter).
@@ -197,13 +197,20 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
+The worker also sends `worn-out` for the memory of the whole process, see `docs/api.md`, "Limits": with `--shared-process` when it is near its bound,
+and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
+a tenant that ever had one there a process of its own for a while, `docs/api.md`, "Placement".
+
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
-of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all
+of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for
+the memory of the whole process, and nobody can say whose doing that is. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
-A worker may only name a tenant that it was sent, in any `start` since it began. Any other number is `unknown-tenant`.
+A worker may only name a tenant that it was sent, in any `start` since it began, or 0. Any other number is `unknown-tenant`.
+It comes once, or twice: first with 0, and then with the tenant, if programs leave too much in V8 after that.
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants of a
-process have different ones, unless their names give the same number and one of them is no longer there. The worker adds up by it what a tenant's programs
+process have different ones, unless their names give the same number and one of them is no longer there. 0 stands for no
+tenant, and the service gives it to none. The worker adds up by it what a tenant's programs
 hold and what they have left. The service makes it from the tenant's name and a key that it chooses when it starts, 32 bits
 in all: so it needs no list of the names of all that ever came, and a name says nothing about the number. For each process
 it keeps the numbers of the tenants of which it has sent a run there, for as long as the process lives, to check `worn-out`.
@@ -319,8 +326,8 @@ Why like this:
 The service does not start workers itself. `isotape-worker start <program> <runs>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. Tests alone also say `start <program> <runs> <MiB> <file>`, which stands in for half of the machine's memory
-and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB or runs that are no number end the starter with a
+give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. Tests alone also say `start <program> <runs> <MiB> <file> <checker>`, which stands in for half of the machine's memory,
+for the system's level, see "Memory on Linux" and "on macOS" below, and for the checker, see "The checker"; what comes last may be left out. MiB or runs that are no number end the starter with a
 line that says so.
 
 **Orders** come on descriptor 0, each of 12 bytes, three `u32`: what to do, the number of the worker, and the number that
@@ -337,7 +344,28 @@ missing for 30 seconds, the service kills the starter. So the starter need not n
 else than these orders, such as the number of a worker that is there, ends it with a line that says why.
 
 A starter that cannot lock itself says `{"unavailable":"…"}`, with what the system lacks, and ends without an answer to any
-order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`.
+order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`. On macOS the same is said if the checker does
+not say that all is well.
+
+**The checker**, only on macOS. The kernel ends a worker by SIGKILL when it does something forbidden. Whether this macOS does so
+cannot be tried in a worker, which would be gone. So the starter runs `isotape-worker check` once, beside
+the first worker, and gives the service nothing of that worker, not even its number, before the checker has ended with `yes` on
+its descriptor 1. Anything else that it says there is the reason why no worker is used. If it says nothing, ends in another
+way or is not done after 15 seconds, the starter says that it could not be shown that the sandbox works. All workers end then, and the starter.
+
+`no room` is a word of its own: the system lets this user have no more processes or threads now, which says nothing about the sandbox. Then, and if there
+was no room for the checker itself, the starter ends that first worker, and refuses the order as it does if there is no room for a
+worker. With the next order it runs the checker again.
+
+- The checker starts three processes at once, `isotape-worker check <act>`. Each locks itself as a worker does and makes one
+  forbidden call: a system call (`call`), a call to the kernel's Mach part (`mach-call`), a routine called by message
+  (`routine`). There is a list of what is allowed for each of the three, and none of these calls has a rule of its own. So each shows
+  that the kernel goes by one list.
+- Such a process writes `1` when it is locked, or `0` and the reason if that fails. If it is still there after the call it writes `2`
+  (refused), `3` (went through) or `4` (failed for another reason). Only `1` and an end by SIGKILL is right.
+- macOS writes a crash report about a process that ends so, unless somebody answers the kernel's question about it. The
+  checker does that, and lets the three keep the one port the question goes by. A worker gives that port up, so for a worker that was ended macOS writes one, unless many processes crash at the same time.
+- The three end by SIGALRM after 10 seconds, and the checker after 12, if something hangs.
 
 **Answers** go out on descriptor 3, a socket that Node's `child_process` makes and reads (`stdio: 'ipc'`): JSON, a line
 each. The pipes of a worker, for its descriptors 0, 1 and 2, are pairs of connected sockets. The starter sends the

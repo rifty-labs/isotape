@@ -44,7 +44,10 @@ impl v8::PlatformImpl for Platform {
                 heap::reserved(start.addr(), len);
                 pages::reserved(start.addr(), len);
             }
-            PagePermission::NoAccessWillJitLater => pages::reserved_for_code(start.addr(), len),
+            PagePermission::NoAccessWillJitLater => {
+                // `code` reads there later.
+                pages::reserved_for_code(start.expose_provenance(), len);
+            }
             _ => {}
         }
     }

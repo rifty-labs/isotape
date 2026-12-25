@@ -118,7 +118,7 @@ export interface ProgramError {
   readonly code?: string | number;
 }
 
-const limitNames = ["memory", "cpu", "wall", "value", "process-memory"] as const;
+const limitNames = ["memory", "cpu", "wall", "value", "process-memory", "process-memory-of-all"] as const;
 
 export type Outcome =
   | { readonly type: "ok"; readonly value: unknown }

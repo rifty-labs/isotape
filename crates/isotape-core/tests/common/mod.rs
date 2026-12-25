@@ -73,7 +73,14 @@ impl Ended {
                 },
             }),
             2 => Outcome::Limit(
-                ["memory", "cpu", "wall", "value", "process-memory"][reader.u8() as usize],
+                [
+                    "memory",
+                    "cpu",
+                    "wall",
+                    "value",
+                    "process-memory",
+                    "process-memory-of-all",
+                ][reader.u8() as usize],
             ),
             3 => Outcome::Cancelled,
             4 => Outcome::InputTooLarge,

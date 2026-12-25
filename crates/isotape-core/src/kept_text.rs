@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::malloc;
+use crate::process::Known;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
 
@@ -39,9 +40,14 @@ pub struct KeptText {
 
 impl<T: Into<Text>> From<T> for KeptText {
     fn from(text: T) -> Self {
+        let text = text.into();
+        let form = Form {
+            _text: Known::new(text.bytes().len()),
+            ..Form::default()
+        };
         Self {
-            text: text.into(),
-            form: Arc::default(),
+            text,
+            form: Arc::new(Mutex::new(form)),
         }
     }
 }
@@ -53,6 +59,9 @@ struct Form {
     /// Where the last run that came to a result without a form had started from.
     last: Option<Base>,
     kept: Option<(Base, Arc<[u8]>)>,
+    /// The service keeps the text, and the form with it.
+    _text: Known,
+    _form: Known,
     is_being_made: bool,
     /// It was too large, or V8 refused it. Another try would cost the same for nothing.
     is_given_up: bool,
@@ -152,11 +161,12 @@ impl KeptText {
         let most = self.text.bytes().len() * MOST_TIMES + SMALL_FORM;
         let bytes = bytes.filter(|bytes| bytes.len() <= most);
         // It stays longer than the program does.
-        let bytes = malloc::uncounted(|| bytes.map(Arc::from));
+        let bytes: Option<Arc<[u8]>> = malloc::uncounted(|| bytes.map(Arc::from));
         let mut form = self.lock();
         form.is_being_made = false;
         form.is_given_up = bytes.is_none();
         // If there was another, its state is gone.
+        form._form = Known::new(bytes.as_ref().map_or(0, |bytes| bytes.len()));
         form.kept = bytes.map(|bytes| (base.clone(), bytes));
     }
 
@@ -164,6 +174,7 @@ impl KeptText {
     pub(crate) fn was_refused(&self) {
         let mut form = self.lock();
         form.kept = None;
+        form._form = Known::default();
         form.is_given_up = true;
     }
 }
@@ -171,6 +182,8 @@ impl KeptText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::all_known;
+    use crate::run::tests::is_alone;
 
     const OWN: Base = Base {
         tenant: 1,
@@ -198,6 +211,25 @@ mod tests {
         assert_eq!(text.clone().form(&OWN).as_deref(), Some(&b"form"[..]));
         // The same text a second time has nothing of the first.
         assert_eq!(KeptText::from("1").form(&OWN), None);
+    }
+
+    /// Both are the service's, and each counts once however many programs have it.
+    #[test]
+    fn a_text_and_its_form_are_known() {
+        if !is_alone("kept_text::tests::a_text_and_its_form_are_known") {
+            return;
+        }
+        let text = KeptText::from("12345");
+        let clone = text.clone();
+        assert_eq!(all_known(), 5);
+        text.keep(&OWN, Some(b"form"));
+        assert_eq!(all_known(), 9);
+        text.was_refused();
+        assert_eq!(all_known(), 5);
+        drop(text);
+        assert_eq!(all_known(), 5);
+        drop(clone);
+        assert_eq!(all_known(), 0);
     }
 
     #[test]

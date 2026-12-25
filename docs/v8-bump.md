@@ -176,11 +176,15 @@ Nothing to do if they are green. If one is red, begin here.
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | V8 does not copy a function into the one that calls it if its bytecode is longer than 100 bytes in Maglev and 460 in Turbofan (`max_maglev_inlined_bytecode_size` and `max_inlined_bytecode_size` in `src/flags/flag-definitions.h`; ours have more than 900), and looks for a stop when it calls it. Else a program that works through much JSON runs on after its limit, and in `'shared-process'` that costs its neighbours their runs. If the test is red, make the lists in `SOURCE` longer | `SOURCE` in `json.rs` | `v8_looks_for_a_stop_at_each_call` in `json.rs`, and with whole programs `packages/isotape/test/json.test.ts` |
 | `JSON` has no functions but those we know, and the two take no more parameters than ours hand on: `parse` two, `stringify` three. If there is a new function, see whether V8 looks for a stop in a loop of it, and else name it in `docs/api.md` under Limits. For a new parameter no test is red: look at `src/builtins/builtins-json.cc` | `SOURCE` in `json.rs` | `they_do_what_those_of_v8_do` in `json.rs`, for the functions |
-| V8 compares its version, its flags and the length of the text before it takes a compiled form, and compiles the text if one is wrong | `FORM` in `json.rs` | `a_form_that_v8_refuses_costs_a_compile_and_no_run` in `json.rs` |
+| V8 compares its version, its flags and the length of the text before it takes a compiled form, and compiles the text if one is wrong | `form` in `own_script.rs` | `a_form_that_v8_refuses_costs_a_compile_and_no_run` in `own_script.rs` |
+| V8 compiles a function in brackets together with the script around it, so that the function that opens `WebAssembly` is in the form. Else each run compiles it, which takes some 25 µs | `OPENER` in `wasm.rs` | `the_form_has_all_that_opening_needs` in `wasm.rs` |
 | V8 shows a program neither a strict function nor its receiver, in `caller` or in a stack trace, and V8's own functions are strict. Else it would find V8's own `JSON.parse` behind ours | `json.rs` | `a_program_finds_no_way_to_those_of_v8` in `json.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | V8 collects garbage twice before it comes to its limit, then says so, and marks the collections after that as the last resort. Its limit can be set lower by taking the callback away and adding it again, but never below what is on the heap and a quarter more | `near_heap_limit` and `collected` in `isolate.rs`, `Share::lift` and `Share::lowered` in `heap.rs` | `machine_code_of_several_programs_costs_no_thread` and `what_moves_to_new_pages_after_the_stop_is_bounded` in `isotape-core/tests/heap_range.rs` |
 | V8 keeps the first 16 MiB of the range that all heaps share for objects that never change (`V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB`), and gives what it does not need of them to nobody | `READ_ONLY` in `heap.rs` | none: look at V8's own number |
+| Machine code of JavaScript is in the areas `code_space` and `code_large_object_space`, and V8 opens its range in steps of 256 KiB (`kRegularPageSize`). If not, programs count with too little or too much of it | `Share::spaces` in `heap.rs`, `PIECE` there | `programs_that_fill_the_range_for_code_cost_no_thread` and `whoever_has_dropped_its_code_is_asked_to_collect_it_and_goes_on` in `isotape-core/tests/heap_range.rs` |
+| That range has 512 MiB, and 256 on arm64 (`kMaximalCodeRangeSize` in `src/common/globals.h`). If not, the process ends when it makes its first isolate, and says so | `RANGE_BYTES` in `code.rs` | any test that runs a program |
+| If V8 finds no room for a piece of machine code it collects all garbage twice with no flag, one right after the other, without a lock of its ranges, and tries once more after each (`CollectGarbageAndRetryAllocation` in `src/heap/heap-allocator.cc`). For what WebAssembly needs to be called (`FinalizeWrapperCompilation` in `src/compiler/pipeline.cc`) it then gives up. For the rest it calls `near_heap_limit`, collects two to seven times more with the flag `kGCCallbackFlagLastResort` and tries a last time. For faster code of JavaScript it also only collects twice, and does without. If not, a program whose code finds no room is lost though others are about to leave | `Share::collected_once_more` in `heap.rs`, `near_heap_limit` and `collected` in `isolate.rs`, `wait_for_room` in `code.rs` | `whoever_finds_no_room_for_machine_code_waits_for_one_that_leaves` and `whoever_exports_from_web_assembly_waits_for_one_that_leaves_too` in `run.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
@@ -256,6 +260,17 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.
+- [ ] **`code.rs`** counts what programs have of the range for machine code. What no test sees in all cases:
+      - A step that V8 has opened never begins with two words that are zero: `MemoryChunk` in `src/heap/memory-chunk.h` has its
+        flags there, and the address of what V8 knows about it. If both could be zero, a step in use would count as closed.
+      - Of those two words the first has a flag for a piece with one long function, `LARGE_PAGE`, from the beginning on (`LargePage` in
+        `large-page.cc`). `LARGE_PAGE` in `code.rs` has to be the same bit. `machine_code_is_counted_to_the_step` in
+        `run.rs` goes red if it is not.
+      - V8 closes a page of machine code at once and keeps none for later: `PagedSpaceBase::TearDown` in `paged-spaces.cc`,
+        `ReleasePage` and `SweepLargeSpace` in `mark-compact.cc`. One that it kept would count for nobody.
+      - What V8 itself takes of the range, in `code-range.cc`: a copy of its own functions, up to 16 MiB that stay empty if
+        there is a multiple of 4 GiB in it (`red_zones_`), and on arm64 the end that its jumps do not reach. `RESERVE` has to
+        have room for all that.
 - [ ] **How long a full collection takes.** `SLOW` and `LARGEST` in `garbage.rs` go by it. The maintainers have a check.
 - [ ] **System calls on rare ways.** A forbidden one ends the worker with a line that names it. Look for that line in the
       output of all test runs, also green ones.

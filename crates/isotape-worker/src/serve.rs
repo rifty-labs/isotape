@@ -107,7 +107,7 @@ impl Outlet for Line {
 
     fn worn_out(&self, by: u32) {
         let mut open = self.0.worker.lock();
-        if open.session.wear_out() {
+        if open.session.wear_out(by) {
             let body = write_worn_out(by);
             self.0.worker.outbox.send_first(Kind::WornOut, 0, body);
         }
@@ -141,6 +141,8 @@ pub enum For {
 #[derive(Clone, Copy)]
 pub struct Task {
     whom: For,
+    /// For tests, in MiB: what the process may have, and what comes on top for each run beside its limits.
+    bound: Option<(isize, isize)>,
     /// There is a file at [`FILE`].
     has_file: bool,
 }
@@ -154,17 +156,34 @@ impl Task {
             [options @ .., "--file"] => (options, true),
             _ => (options, false),
         };
+        let (options, bound) = match options {
+            [options @ .., "--bound", for_all, for_each] => (
+                options,
+                Some((for_all.parse().ok()?, for_each.parse().ok()?)),
+            ),
+            _ => (options, None),
+        };
         let whom = match options {
             [] => For::Tenant,
             ["--ahead"] => For::Later,
             ["--shared-process"] => For::All,
             _ => return None,
         };
-        Some(Self { whom, has_file })
+        Some(Self {
+            whom,
+            bound,
+            has_file,
+        })
     }
 }
 
-pub fn serve(Task { whom, has_file }: Task) -> ! {
+pub fn serve(
+    Task {
+        whom,
+        bound,
+        has_file,
+    }: Task,
+) -> ! {
     allow_reports();
     get_ready();
     std::panic::set_hook(Box::new(|panic| {
@@ -227,12 +246,24 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
         Outbox::new(output),
     )));
     WORKER.get_or_init(|| worker);
-    if let Err(unavailable) = locked {
-        let why = unavailable.to_string();
-        let mut body = write_unavailable(Unavailable::Sandbox, &why);
-        // Instead of the greeting, which says that programs can run here.
-        worker.outbox.send(Kind::Unavailable, 0, &mut body);
-        end(&why);
+    match locked {
+        Ok(mut memory) => {
+            let held = move || memory.held();
+            let bytes = |mib: isize| mib.saturating_mul(1 << 20);
+            match bound {
+                None => isotape_core::bound_process(held),
+                Some((for_all, for_each)) => {
+                    isotape_core::bound_process_at(bytes(for_all), bytes(for_each), held);
+                }
+            }
+        }
+        Err(unavailable) => {
+            let why = unavailable.to_string();
+            let mut body = write_unavailable(Unavailable::Sandbox, &why);
+            // Instead of the greeting, which says that programs can run here.
+            worker.outbox.send(Kind::Unavailable, 0, &mut body);
+            end(&why);
+        }
     }
     begin("isotape-write", || worker.outbox.write_out());
     begin("isotape-late", || worker.late.look());
@@ -257,7 +288,7 @@ fn begin(name: &str, life: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// The lock reports a forbidden call by SIGSYS. Whoever started this process may have blocked it, and
+/// On Linux the lock reports a forbidden call by SIGSYS. Whoever started this process may have blocked it, and
 /// V8's threads will have the mask of this one.
 fn allow_reports() {
     // SAFETY: both calls get a set that lives as long as they run, and the first one fills it.

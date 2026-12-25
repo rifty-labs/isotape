@@ -5,6 +5,7 @@ use std::io;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use crate::process::Known;
 use crate::sys::{Filling, SharedMemory};
 use crate::{Error, isolate};
 
@@ -161,6 +162,7 @@ struct View {
 struct Mapping {
     start: NonNull<c_void>,
     len: usize,
+    _known: Known,
 }
 
 impl Drop for Mapping {
@@ -211,6 +213,7 @@ pub(crate) fn view<'s>(
         Some(memory) => Some(Mapping {
             start: memory.map()?,
             len: memory.len(),
+            _known: Known::new(memory.len()),
         }),
     };
     let start = mapping.as_ref().map(|mapping| mapping.start);

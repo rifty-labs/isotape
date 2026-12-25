@@ -21,9 +21,11 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use crate::isolate;
 use crate::outcome::GuestError;
+use crate::own_script::OwnScript;
 use crate::run::Running;
-use crate::{counts, malloc, wasm_size};
+use crate::{malloc, wasm_size};
 
 /// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
 ///
@@ -36,7 +38,11 @@ use crate::{counts, malloc, wasm_size};
 /// Strict mode: `Error.prepareStackTrace` hands out `this` and the function of every sloppy frame,
 /// and `this` in a trap is the handler. No prototype: a program may add `get` to `Object.prototype`.
 /// Frozen in case there is one more way.
-const OPENER: &str = r#"
+///
+/// The brackets around the function it gives make V8 compile that at once, so that it is in the form of the script.
+static OPENER: OwnScript = OwnScript::new(
+    "isotape",
+    r#"
 (() => {
   "use strict";
   const global = globalThis;
@@ -99,7 +105,7 @@ const OPENER: &str = r#"
   const promising = missing("promising");
   const Suspending = missing("Suspending");
 
-  return (countTag) => {
+  return ((countTag) => {
     const { WebAssembly } = global;
     ({ Module, Instance, CompileError: { prototype: compileError } } = WebAssembly);
     ({ customSections } = Module);
@@ -118,13 +124,19 @@ const OPENER: &str = r#"
     }));
     WebAssembly.Tag = guarded;
     return defineProperty(Tag.prototype, "constructor", { __proto__: null, value: guarded });
-  };
+  });
 })()
-"#;
+"#,
+);
+
+/// See [`OwnScript::make_form`]. Leaves `WebAssembly` as it is.
+pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    OPENER.make_form(scope, |_, _| Some(()))
+}
 
 /// Opens `WebAssembly` in a new context that did not come out of a snapshot.
 pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
-    let opener = evaluate(scope, OPENER)?;
+    let opener = OPENER.function(scope)?;
     call(scope, opener)
 }
 
@@ -132,7 +144,7 @@ pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
 /// snapshot. So the snapshot gets the function that opens it. It holds on to everything it uses, so nothing
 /// the snapshot's source does to the globals can break it.
 pub(crate) fn prepare_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
-    let opener = evaluate(scope, OPENER)?;
+    let opener = OPENER.function(scope)?;
     let context = scope.get_current_context();
     (scope.add_context_data(context, opener) == OPENER_INDEX).then_some(())
 }
@@ -147,19 +159,6 @@ pub(crate) fn open_in_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
 
 /// Nothing else is put into a snapshot this way.
 const OPENER_INDEX: usize = 0;
-
-/// Runs a script of ours, whose result is a function.
-pub(crate) fn evaluate<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    source: &str,
-) -> Option<v8::Local<'s, v8::Function>> {
-    let source = v8::String::new(scope, source)?;
-    let name = v8::String::new(scope, "isotape")?.into();
-    let origin =
-        v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-    let result = counts::script(scope, source, &origin)?.run(scope)?;
-    result.try_cast().ok()
-}
 
 fn call(scope: &mut v8::PinScope<'_, '_>, opener: v8::Local<v8::Function>) -> Option<()> {
     let undefined = v8::undefined(scope);
@@ -255,6 +254,7 @@ unsafe extern "C" fn gate(isolate: v8::UnsafeRawIsolatePtr, source: v8::Local<v8
                 Some((start, len)) => std::slice::from_raw_parts(start, len),
                 None => &[],
             };
+            isolate::watched(scope).share.has_a_module();
             admit(scope, bytes)
         })
     }
@@ -443,5 +443,45 @@ impl Gate {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counts;
+    use crate::run::tests::is_alone;
+
+    /// Else each run would compile it when it opens `WebAssembly`, and no count of ours would tell.
+    #[test]
+    fn the_form_has_all_that_opening_needs() {
+        if !is_alone("wasm::tests::the_form_has_all_that_opening_needs") {
+            return;
+        }
+        let compiled_to_open = || {
+            let isolate = &mut counts::isolate(v8::CreateParams::default());
+            v8::scope!(let scope, isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let opener = OPENER.function(scope).unwrap();
+            let bytecode = |scope: &mut v8::PinScope<'_, '_>| {
+                let statistics = scope.get_heap_code_and_metadata_statistics().unwrap();
+                statistics.bytecode_and_metadata_size()
+            };
+            let before = bytecode(scope);
+            call(scope, opener).unwrap();
+            bytecode(scope) - before
+        };
+        // Also without a form: V8 compiles it with the script.
+        assert_eq!(compiled_to_open(), 0);
+        {
+            let isolate = &mut counts::isolate(v8::CreateParams::default());
+            v8::scope!(let scope, isolate);
+            let context = counts::context(scope);
+            make_form(&mut v8::ContextScope::new(scope, context)).unwrap();
+        }
+        assert_eq!(compiled_to_open(), 0);
+        let counts = counts::counts();
+        assert_eq!((counts.compiles, counts.own_forms_used), (2, 1));
     }
 }
