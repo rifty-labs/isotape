@@ -105,19 +105,27 @@ pub fn allow_uncounted_malloc() {
 /// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
-    // 0 threads means V8 picks a number that suits the machine.
-    configure(flags, v8::new_default_platform(0, false).make_shared());
+    configure(flags, || {
+        v8::new_default_platform(platform::threads(), false).make_shared()
+    });
 }
 
 /// The platform is apart because ours counts pages: that is isotape's own work.
-fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
+fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
+    // Before the platform, which starts V8's threads.
+    if !malloc::cache_per_thread() {
+        die(
+            "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
+             what others do; build isotape with the version of the crate `v8` that it asks for",
+        );
+    }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
-    v8::V8::initialize_platform(platform);
+    v8::V8::initialize_platform(platform());
     v8::V8::initialize();
     if flags.contains(&KEEP_FLAGS_OPEN) {
         set_late_flag();
@@ -145,7 +153,7 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
-        configure(V8_FLAGS, platform::new());
+        configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
@@ -318,6 +326,41 @@ pub fn v8_identity() -> Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Else one side of the bench would have more help than the other. <https://github.com/rifty-labs/isotape/issues/243>
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_baseline_has_as_many_threads_of_v8() {
+        const SIDE: &str = "ISOTAPE_TEST_SIDE";
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        if let Some(side) = std::env::var_os(SIDE) {
+            let before = threads();
+            if side == "baseline" {
+                set_up(V8_FLAGS);
+            } else {
+                // Without the thread of our own that `start` adds.
+                configure(V8_FLAGS, platform::new);
+            }
+            println!("threads: {}.", threads() - before);
+            return;
+        }
+        let [baseline, isotape] = ["baseline", "isotape"].map(|side| {
+            // V8 starts once in a process.
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("engine::tests::the_baseline_has_as_many_threads_of_v8")
+                .env(SIDE, side)
+                .output()
+                .unwrap();
+            assert!(ended.status.success(), "{ended:?}");
+            let said = String::from_utf8(ended.stdout).unwrap();
+            let (_, said) = said.split_once("threads: ").expect("the child says it");
+            let number = said.split_once('.').expect("with a dot behind").0;
+            number.parse::<usize>().unwrap()
+        });
+        assert!(baseline > 0);
+        assert_eq!(baseline, isotape);
+    }
 
     #[test]
     fn only_v8s_words_for_a_long_array_spare_the_process() {

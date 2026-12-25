@@ -84,16 +84,23 @@ fn sizes(sizes: &[f64]) -> Model {
     Model::Array(sizes.iter().map(|size| Model::Number(*size)).collect())
 }
 
-/// A worker in which 128 MiB need no explanation. The option takes the room for machine code too, and there is next to none
-/// here.
-fn with_little_room() -> Service {
+/// A worker in which 128 MiB need no explanation. The option takes the room for machine code too, and that for the small blocks
+/// that threads keep, V8's own and as many `threads` of runs: there is next to none of either here.
+fn with_little_room(threads: i32) -> Service {
     let machine_code = if cfg!(target_arch = "aarch64") {
         256
     } else {
         512
     };
+    // As docs/api.md says, "Memory to plan for".
+    let (for_helpers, for_a_thread) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (272, 104)
+    } else {
+        (109, 31)
+    };
+    let mark = 128 - machine_code - for_helpers - threads * for_a_thread;
     let mut command = command();
-    command.args(["--mark", &(128 - machine_code).to_string()]);
+    command.args(["--mark", &mark.to_string()]);
     let mut service = Service::with(command);
     let first = service.next();
     assert!(matches!(first, Message::Hello), "{first:?}");
@@ -147,8 +154,15 @@ fn whoever_leaves_holes_goes_and_not_the_neighbour() {
     let mut service = Service::new();
     let neighbour = service.start(&job(2, WAITS));
     let call = service.call_of(neighbour);
-    let hostile = service.start(&job(1, LEAVES_HOLES));
-    service.end_of(hostile).assert_limit("process-memory");
+    // The real bound, with what threads may keep. One of these takes about as much, both together far more.
+    let hostile = [(); 2].map(|()| service.start(&job(1, LEAVES_HOLES)));
+    let ended = hostile.map(|run| service.end_of(run));
+    let too_much = ended
+        .iter()
+        .find(|end| !matches!(end.outcome, Outcome::Ok(_)));
+    too_much
+        .expect("both have ended by themselves")
+        .assert_limit("process-memory");
     service.answer(&call, &Model::Undefined);
     service.end_of(neighbour).assert_value("\"done\"");
     goes_on(service);
@@ -171,7 +185,7 @@ const KEEPS_ANOTHER_SIZE: &str = "export default async (slices) => {
 #[test]
 fn a_program_that_keeps_holes_with_another_size_goes_alone() {
     for slices in [0.0, 1.0] {
-        let mut service = with_little_room();
+        let mut service = with_little_room(2);
         let neighbour = service.start(&job(2, WAITS));
         let call = service.call_of(neighbour);
         let hostile = service.start(&Job {
@@ -209,7 +223,7 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
         return 'done';
       }";
     for is_cancelled in [false, true] {
-        let mut service = with_little_room();
+        let mut service = with_little_room(2);
         let neighbour = service.start(&job(2, works));
         let neighbours = service.call_of(neighbour);
         // With what this one may have, all fit: 640 MiB. When it is gone there are 384.
@@ -263,7 +277,7 @@ fn nobody_goes_for_what_programs_have_left_that_are_gone() {
         }
         return 'done';
       }";
-    let mut service = with_little_room();
+    let mut service = with_little_room(1);
     let neighbour = service.start(&job(2, WAITS));
     let call = service.call_of(neighbour);
     let mut runs: Vec<u32> = (1_u8..)
@@ -299,7 +313,7 @@ fn nobody_goes_for_what_programs_have_left_that_are_gone() {
 /// One program fills and another keeps, both of one tenant. Many short ones fill, and each is gone before the next.
 #[test]
 fn a_tenant_pays_for_what_its_programs_do_together() {
-    let mut service = with_little_room();
+    let mut service = with_little_room(3);
     let neighbour = service.start(&job(2, WAITS));
     let neighbours = service.call_of(neighbour);
     let keeps = service.start(&Job {
@@ -330,7 +344,7 @@ fn a_tenant_pays_for_what_its_programs_do_together() {
 /// process takes no more runs. It names the one that has taken and let go.
 #[test]
 fn if_nobody_has_more_than_its_part_all_go() {
-    let mut service = with_little_room();
+    let mut service = with_little_room(3);
     let neighbour = service.start(&job(3, WAITS));
     let and_wait = [&SIZES[..], &[0.0]].concat();
     let [fills, keeps] = [(1, FILLS), (2, KEEPS)].map(|(tenant, code)| {
@@ -348,33 +362,80 @@ fn if_nobody_has_more_than_its_part_all_go() {
     service.close().assert_quiet();
 }
 
-/// Caches that have been large, and now hold one entry in ten, whichever. Together that is far more between the blocks
+/// A cache that has been large, and now holds one entry in ten, whichever.
+const HONEST_CACHE: &str = "export default async (seed, host) => {
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const cache = [];
+    for (let bytes = 0; bytes < 115 * 2 ** 20;) {
+      const size = Math.floor(100 * Math.exp(random() * 4));
+      cache.push(new Uint8Array(size)); bytes += size;
+    }
+    for (const one of cache) if (random() > 0.1) one.buffer.transfer(0);
+    await host.meet();
+    return cache.length > 0 ? 'done' : 'nothing';
+  }";
+
+/// Eight of those. Together that is far more between the blocks
 /// than the mark, but each has had it within its own limit. A hostile one that comes on top goes, and that proves
 /// that the watchdog has looked while all their gaps were there.
 #[test]
 fn honest_programs_may_leave_holes_within_their_limits() {
-    let cache = "export default async (seed, host) => {
-        const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
-        const cache = [];
-        for (let bytes = 0; bytes < 115 * 2 ** 20;) {
-          const size = Math.floor(100 * Math.exp(random() * 4));
-          cache.push(new Uint8Array(size)); bytes += size;
-        }
-        for (const one of cache) if (random() > 0.1) one.buffer.transfer(0);
-        await host.meet();
-        return cache.length > 0 ? 'done' : 'nothing';
-      }";
-    let mut service = with_little_room();
+    let mut service = with_little_room(2);
     let runs: Vec<u32> = (1..=8)
         .map(|seed| {
             service.start(&Job {
                 input: Model::Number(f64::from(seed)),
-                ..job(seed, cache)
+                ..job(seed, HONEST_CACHE)
             })
         })
         .collect();
     let calls: Vec<Call> = runs.iter().map(|run| service.call_of(*run)).collect();
     let hostile = service.start(&job(9, LEAVES_HOLES));
+    service.end_of(hostile).assert_limit("process-memory");
+    for call in &calls {
+        service.answer(call, &Model::Undefined);
+    }
+    for run in runs {
+        service.end_of(run).assert_value("\"done\"");
+    }
+    goes_on(service);
+}
+
+/// Each thread for runs keeps some blocks that its program has freed, and here each of them keeps the pages around it. That is on no
+/// tenant's account, and nobody has to go for it: neither the honest neighbour, which is near its own limit, nor those that did
+/// it. One that leaves gaps goes after that, so somebody has looked.
+#[test]
+fn nobody_goes_for_the_blocks_that_threads_keep() {
+    // One block in each run of pages is freed after all others, and is among the last ones that the thread keeps.
+    const FILLS_CACHE: &str = "export default async (_, host) => {
+        for (let size = 64; size <= 512; size += size < 256 ? 16 : 64) {
+          const all = [], each = Math.floor(16384 / size);
+          for (let i = 0; i < 140 * each; i++) all.push(new ArrayBuffer(size - 16));
+          for (let i = 0; i < all.length; i++) if (i % each) all[i].transfer(0);
+          for (let i = 0; i < all.length; i += each) all[i].transfer(0);
+        }
+        await host.meet();
+        return 'done';
+      }";
+    // Nothing is taken off for the threads: this is what they are to have room for.
+    let mut service = with_little_room(0);
+    let mut runs: Vec<u32> = (0..12)
+        .map(|_| {
+            service.start(&Job {
+                heap_mib: 64,
+                buffers_mib: 3,
+                ..job(1, FILLS_CACHE)
+            })
+        })
+        .collect();
+    let mut calls: Vec<Call> = runs.iter().map(|run| service.call_of(*run)).collect();
+    let honest = service.start(&Job {
+        input: Model::Number(1.0),
+        ..job(2, HONEST_CACHE)
+    });
+    calls.push(service.call_of(honest));
+    runs.push(honest);
+    let hostile = service.start(&job(3, LEAVES_HOLES));
     service.end_of(hostile).assert_limit("process-memory");
     for call in &calls {
         service.answer(call, &Model::Undefined);
@@ -397,7 +458,7 @@ fn a_tenant_does_not_pay_for_what_its_ended_programs_have_given_back() {
         if (waits) await host.meet();
         return 'done';
       }";
-    let mut service = with_little_room();
+    let mut service = with_little_room(4);
     let start = |service: &mut Service, mib: f64, waits: f64, of: &[f64]| {
         service.start(&Job {
             input: sizes(&[&[mib, waits], of].concat()),

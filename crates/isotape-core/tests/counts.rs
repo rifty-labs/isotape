@@ -68,18 +68,22 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
         contexts_ahead: after.contexts_ahead - before.contexts_ahead,
         spares_dropped: after.spares_dropped - before.spares_dropped,
+        caches_emptied: after.caches_emptied - before.caches_emptied,
         compiles: after.compiles - before.compiles,
         forms_used: after.forms_used - before.forms_used,
         forms_refused: after.forms_refused - before.forms_refused,
         forms_made: after.forms_made - before.forms_made,
         answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
+        objects_at_once: after.objects_at_once - before.objects_at_once,
     };
     (cost, pieces)
 }
 
 #[test]
 fn a_run_costs_what_is_written_here() {
+    objects_with_names_that_come_often_are_made_in_one_call();
+
     let plain = Counts {
         isolates: 1,
         contexts: 1,
@@ -258,4 +262,103 @@ fn a_run_costs_what_is_written_here() {
     let code = "export default new Uint8Array(2 ** 20 + 1)";
     let (_, pieces) = cost(program(code), &bytes);
     assert_eq!(pieces, 1, "writing bytes");
+}
+
+/// Which objects are made at once, whoever chooses the names. The small calls around that are not counted. All in one test:
+/// the counts are those of the process.
+fn objects_with_names_that_come_often_are_made_in_one_call() {
+    let object = |names: &[&str]| {
+        let entries = names.iter().map(|name| (*name, Model::Null));
+        common::model::object(entries.collect())
+    };
+    let made = |all: Vec<Model>| {
+        let count = all.len().to_string();
+        let program =
+            program("export default (all) => all.length").input(common::input(&Model::Array(all)));
+        cost(program, &count).0.objects_at_once
+    };
+    let often = |names: &[&str]| made(vec![object(names); 1000]);
+    // The first show that the names come again.
+    const FIRST: u32 = 2;
+    assert_eq!(often(&["id", "name", "price", "open"]), 1000 - FIRST);
+    // Also those inside others, however short their own list is.
+    let items = Model::Array(vec![object(&["article", "count"]); 3]);
+    let order = common::model::object(vec![
+        ("id", Model::Null),
+        ("customer", object(&["name", "city"])),
+        ("items", items),
+    ]);
+    let expected = (64 - FIRST) + (64 - FIRST) + (192 - FIRST);
+    assert_eq!(made(vec![order.clone(); 64]), expected);
+    // In a shorter list nobody even looks at the names, nor at a single one: it would not pay.
+    assert_eq!((made(vec![order; 63]), often(&["id"])), (0, 0));
+
+    // What V8 does not guard itself, so we have to. It ends the process for a name that is an index, and what only looks
+    // like one is not worth a second look.
+    for index in ["0", "7", "4294967294", "4294967295", "01", "1e3"] {
+        assert_eq!(often(&["id", index]), 0, "{index}");
+    }
+    // Neither does it take a name that comes twice.
+    assert_eq!(often(&["id", "name", "id"]), 0);
+    assert_eq!(often(&["", ""]), 0);
+    // It takes for granted that they are ASCII.
+    for name in ["é", "я"] {
+        assert_eq!(often(&["id", name]), 0, "{name}");
+    }
+    let alone = Model::Object(vec![
+        (vec![0xd800], Model::Null),
+        (vec![0xdc00], Model::Null),
+    ]);
+    assert_eq!(made(vec![alone; 1000]), 0);
+    // And these are names like any other. `shapes.rs` looks at what comes out.
+    for name in ["-0", "-1", " 7", "", "__proto__", "constructor"] {
+        assert_eq!(often(&["id", name]), 1000 - FIRST, "{name}");
+    }
+    // We keep the names, so there is an end to them.
+    let long = "x".repeat(1023);
+    assert_eq!(
+        (often(&[&long, "y"]), often(&[&long, "yy"])),
+        (1000 - FIRST, 0)
+    );
+    let many: Vec<String> = (0..101).map(|at| format!("n{at}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!((often(&many[..100]), often(&many)), (1000 - FIRST, 0));
+
+    // Lists of many kinds: each as often as `times` says, and `then` 1000 of one more.
+    let kinds = |kinds: usize, times: usize, then: usize| {
+        let names = |at: usize| [format!("id{at}"), format!("name{at}")];
+        let all = (0..times * kinds).map(|at| at % kinds);
+        let all = all.chain(std::iter::repeat_n(kinds, then));
+        let all = all.map(|kind| object(&names(kind).each_ref().map(String::as_str)));
+        made(all.collect())
+    };
+    assert_eq!(kinds(30, 100, 0), 30 * (100 - FIRST));
+    // After 256 in vain nobody looks at the names of this message any more.
+    assert_eq!(kinds(10_000, 1, 0), 0);
+    assert_eq!(kinds(200, 1, 1000), 1000 - FIRST);
+    assert_eq!(kinds(300, 1, 1000), 0);
+    // But one made at once makes up for one in vain: here 400 were, and never 256 more than at once.
+    let new = |at: usize| object(&[&format!("a{at}"), "b"]);
+    let known = object(&["id", "name"]);
+    let by_turns = (0..400).flat_map(|at| [known.clone(), new(at)]);
+    assert_eq!(made(by_turns.collect()), 400 - FIRST);
+    // There is room for 128 kinds, however many a message has. Each comes 40 times in a row, so none is given up early.
+    let in_a_row = (0..1000 * 40).map(|at| new(at / 40));
+    let many = made(in_a_row.collect());
+    assert!((1..=128 * (40 - FIRST)).contains(&many), "{many}");
+
+    // What is known stays so for the answers of host functions, and what was looked at in vain counts for its own message.
+    let asks = program(
+        "export default async (_, { get }) => { for (let i = 0; i < 3; i++) await get(); return 1; }",
+    );
+    let in_vain = (0..300)
+        .map(|at| object(&[&format!("a{at}"), "b"]))
+        .collect();
+    let asks = asks.input(common::input(&Model::Array(in_vain)));
+    let before = counts().objects_at_once;
+    let some = Model::Array(vec![object(&["id", "name"]); 64]);
+    common::answered(asks.host_function("get"), &some, false)
+        .0
+        .assert_value("1");
+    assert_eq!(counts().objects_at_once - before, 3 * 64 - FIRST);
 }

@@ -295,8 +295,11 @@ fn count(bytes: isize) {
 /// nobody knows of. The sum in docs/api.md has each heap with its limit, and says that they can have more open, up to 4 GiB.
 fn explained() -> isize {
     // Machine code of JavaScript with the whole range it can fill: nobody counts yet how much of it is used.
-    let sum =
-        heap::heap_range().1 + malloc::held_and_left() + pages::code_range() + pages::code_left();
+    let sum = heap::heap_range().1
+        + malloc::held_and_left()
+        + malloc::caches()
+        + pages::code_range()
+        + pages::code_left();
     sum.cast_signed() + OURS.load(Ordering::Relaxed).max(0)
 }
 

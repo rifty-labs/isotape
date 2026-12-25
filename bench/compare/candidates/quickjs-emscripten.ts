@@ -19,8 +19,10 @@ export async function open(): Promise<Candidate> {
       if (!made) modules.set(tenant, (made = newQuickJSWASMModule(engine)));
       const runtime = (await made).newRuntime();
       runtime.setMemoryLimit(HEAP_MIB * 1024 * 1024);
-      // The number of its README. Without a limit, endless recursion leaves a runtime that cannot be disposed.
-      runtime.setMaxStackSize(1024 * 320);
+      // Endless recursion has to come to this limit before it fills V8's own stack, or it leaves a runtime that cannot be
+      // disposed. With the 320 KiB of its README's example that happens now and then. Its author's advice is to tune it:
+      // https://github.com/justjake/quickjs-emscripten/issues/60
+      runtime.setMaxStackSize(1024 * 160);
       const vm = runtime.newContext();
       const handles: QuickJSHandle[] = [];
       const keep = (handle: QuickJSHandle) => (handles.push(handle), handle);

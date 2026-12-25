@@ -38,6 +38,8 @@ export interface Speed {
   readonly work: Work;
   /** Each program belongs to a tenant the service has not seen. */
   readonly newTenant: boolean;
+  /** Bare V8 makes its isolate in the pause. The title says so. */
+  readonly bareIsReady: boolean;
   /** Between one program and the next. What a candidate does meanwhile counts as the event loop's work. */
   readonly pauseMs: number;
   readonly warmUp: number;
@@ -75,25 +77,34 @@ export const SMALL = work(
   JSON.parse(text("price-order.result.json")),
 );
 
-const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => ({
-  title,
-  work,
-  newTenant: false,
-  pauseMs: 1,
-  warmUp: 20,
-  samples: 30,
-  ...more,
-});
+/** Bare V8 has no service that could answer a program, or hand it bytes. */
+export const runsBare = ({ host, id }: Work) => host.length === 0 && !id.startsWith("bytes");
+
+const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => {
+  const newTenant = more.newTenant ?? false;
+  // isotape makes the next isolate in the pause, so bare V8 does, too. Neither does so for a prepared environment.
+  const bareIsReady = !newTenant && work.prepared === undefined && runsBare(work);
+  return {
+    title: title + (bareIsReady ? "; bare V8 has its isolate ready, isotape mostly" : newTenant ? "; bare V8 starts a process for each" : ""),
+    work,
+    pauseMs: 1,
+    warmUp: 20,
+    samples: 30,
+    ...more,
+    newTenant,
+    bareIsReady,
+  };
+};
 
 export const SPEEDS: readonly Speed[] = [
-  speed("A small program, the tenant has run before; bare V8 has its isolate ready, isotape mostly", SMALL),
+  speed("A small program, the tenant has run before", SMALL),
   speed(
-    "A small program, first one of a new tenant, new tenants one right after another; bare V8 starts a process for each",
+    "A small program, first one of a new tenant, new tenants one right after another",
     { ...SMALL, id: "first" },
     { newTenant: true, warmUp: 5, samples: 15 },
   ),
   speed(
-    "A small program, first one of a new tenant, 3 seconds after the last new one; bare V8 starts a process for each",
+    "A small program, first one of a new tenant, 3 seconds after the last new one",
     { ...SMALL, id: "first-after-pause" },
     { newTenant: true, pauseMs: 3_000, warmUp: 1, samples: 3 },
   ),
@@ -102,7 +113,7 @@ export const SPEEDS: readonly Speed[] = [
     prepared: text("runtime.js"),
   }),
   speed(
-    "A program that computes: 3000 rows made, parsed and summed up; bare V8 has its isolate ready, isotape mostly",
+    "A program that computes: 3000 rows made, parsed and summed up",
     work("compute", `() => (\n${text("sales-report.js")}\n)`, null, JSON.parse(text("sales-report.result.json"))),
     { warmUp: 5, samples: 10 },
   ),

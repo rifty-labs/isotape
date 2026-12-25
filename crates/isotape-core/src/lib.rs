@@ -126,6 +126,7 @@ mod process;
 mod program;
 mod run;
 mod setup;
+mod shapes;
 mod shared_bytes;
 mod snapshot;
 mod spare;

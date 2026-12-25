@@ -217,11 +217,14 @@ unsafe extern "C" fn batch_malloc(
 }
 
 unsafe extern "C" fn batch_free(blocks: *mut *mut c_void, count: c_uint, context: Context) {
+    // One after the other: `freed` may empty the cache of this thread, and then all of them would come after that.
     for at in 0..count as usize {
         // SAFETY: the caller's list has `count` places.
-        freed(unsafe { *blocks.add(at) });
+        let block = unsafe { blocks.add(at) };
+        // SAFETY: as above.
+        freed(unsafe { *block });
+        forward!(batch_free(block, 1, context));
     }
-    forward!(batch_free(blocks, count, context));
 }
 
 unsafe extern "C" {
@@ -232,6 +235,295 @@ unsafe extern "C" {
     #[link_name = "_ZN14allocator_shim23InsertAllocatorDispatchEPNS_17AllocatorDispatchE"]
     fn insert_dispatch(dispatch: *mut Dispatch);
 }
+
+/// PartitionAlloc's cache for each thread, which V8's archive has and does not use. Without it every `malloc` and `free`
+/// of the process takes one lock, and two programs that allocate much cost several times the processor time
+/// each: <https://github.com/rifty-labs/isotape/issues/227>.
+///
+/// A thread keeps small blocks it has freed, up to 512 bytes each and 224 KiB together, until [`empty`] or its end.
+/// They are on nobody's account then, as all that is freed: our hooks sit in front of this and see every block.
+///
+/// A block that is kept also keeps the pages around it: PartitionAlloc gives back 4 to 16 of them at once, when no block
+/// is left there. Who arranges it that each of the 1664 blocks lies among others has 31 MiB kept, 104 with pages of 16 KiB.
+/// So a thread for runs empties its cache when it is time, see `run::on_threads`, and any other does it often: see
+/// [`super::EMPTY_AFTER`].
+mod thread_cache {
+    use std::ffi::c_void;
+
+    // We hand over a struct of PartitionAlloc's by value, and the linker does not see what is in it. With another
+    // one it would read other bytes than we wrote.
+    const _: () = assert!(
+        v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
+        "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, then change this number"
+    );
+
+    /// `StrongAlias<Tag, bool>` in `strong_alias.h`. Not a plain `bool`: on macOS those on the stack lie one byte
+    /// apart, and structs eight, so C++ would read a byte that we have not written.
+    #[repr(C)]
+    struct Flag(bool);
+
+    /// `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Quarantine {
+        capacity: usize,
+        leak_on_destruction: bool,
+        enable: bool,
+        zap: bool,
+        purge_by_task: bool,
+        pause_between_tasks: bool,
+        exclude_non_ipc_tasks: bool,
+        largest: usize,
+        headroom_percent: usize,
+        name: [u8; 32],
+    }
+
+    const NO_QUARANTINE: Quarantine = Quarantine {
+        capacity: 0,
+        leak_on_destruction: false,
+        enable: false,
+        zap: false,
+        purge_by_task: false,
+        pause_between_tasks: false,
+        exclude_non_ipc_tasks: false,
+        largest: 0,
+        headroom_percent: 0,
+        name: [0; 32],
+    };
+
+    /// `TagViolationReportingMode::kUndefined` in `tagging.h`.
+    const NO_TAGS: i32 = 0;
+    /// `BucketDistribution::kNeutral` in `allocator_shim.h`: the sizes of blocks that it has without us.
+    const NEUTRAL: u8 = 0;
+
+    /// `ThreadCacheStats` in `partition_stats.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(in super::super) struct Stats {
+        pub(in super::super) allocated: u64,
+        pub(in super::super) allocated_from_cache: u64,
+        not_from_cache: u64,
+        not_as_empty: u64,
+        not_as_too_large: u64,
+        freed: u64,
+        pub(in super::super) freed_to_cache: u64,
+        freed_as_too_large: u64,
+        /// How often it took blocks from all, several at once.
+        pub(in super::super) filled: u64,
+        /// Bytes it keeps.
+        pub(in super::super) keeps: u32,
+        own_size: u32,
+    }
+
+    /// PartitionAlloc clears the whole struct first. In a build for its developers there is more at the end.
+    #[repr(C)]
+    struct AnyStats {
+        stats: Stats,
+        more: [u64; 512],
+    }
+
+    unsafe extern "C" {
+        /// `allocator_shim::ConfigurePartitions`, in `allocator_shim.h`.
+        #[link_name = "_ZN14allocator_shim19ConfigurePartitionsEN15partition_alloc8internal4base11StrongAliasINS_12EnableBrpTagEbEEmNS3_INS_22EnableMemoryTaggingTagEbEENS0_25TagViolationReportingModeENS_18BucketDistributionENS1_29SchedulerLoopQuarantineConfigESA_SA_NS3_INS_28EventuallyZeroFreedMemoryTagEbEENS3_INS_33EnableTighterAlignedAllocBoundTagEbEE"]
+        fn configure(
+            count_references: Flag,
+            more_for_references: usize,
+            tag: Flag,
+            tags: i32,
+            distribution: u8,
+            quarantine: Quarantine,
+            quarantine_of_thread: Quarantine,
+            quarantine_of_sanitized: Quarantine,
+            zero_what_is_freed: Flag,
+            tighter_aligned: Flag,
+        );
+        /// `allocator_shim::internal::PartitionAllocMalloc::Allocator(size_t)`
+        #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc9AllocatorEm"]
+        fn root(index: usize) -> *mut c_void;
+        /// `partition_alloc::PartitionRoot::EnableThreadCacheIfSupported()`
+        #[link_name = "_ZN15partition_alloc13PartitionRoot28EnableThreadCacheIfSupportedEv"]
+        fn enable(root: *mut c_void);
+        /// `partition_alloc::internal::ThreadCacheRegistry::Instance()`
+        #[link_name = "_ZN15partition_alloc8internal19ThreadCacheRegistry8InstanceEv"]
+        fn registry() -> *mut c_void;
+        /// `partition_alloc::internal::ThreadCacheRegistry::DumpStats(bool, ThreadCacheStats*, size_t)`
+        #[link_name = "_ZN15partition_alloc8internal19ThreadCacheRegistry9DumpStatsEbPNS_16ThreadCacheStatsEm"]
+        fn read_stats(
+            registry: *mut c_void,
+            only_this_thread: bool,
+            stats: *mut AnyStats,
+            index: usize,
+        );
+        /// `partition_alloc::ThreadCache::PurgeCurrentThread()`
+        ///
+        /// Safe: it takes nothing, and does no harm on a thread without a cache. It must not be called inside of
+        /// PartitionAlloc, and no code of ours runs there: our hooks come before it, and no signal handler calls this.
+        #[link_name = "_ZN15partition_alloc11ThreadCache18PurgeCurrentThreadEv"]
+        pub(super) safe fn empty();
+    }
+
+    /// Leaves ones on the stack where [`switch_on`] is about to put its arguments, so that C++ does not find a 0 by chance
+    /// where we have written nothing.
+    #[cfg(test)]
+    #[inline(never)]
+    pub(super) fn fill_the_stack() {
+        let mut below = std::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        std::hint::black_box(&mut below).write([1; 4096]);
+        std::hint::black_box(&below);
+    }
+
+    /// Once per process, and best before it has other threads, as `engine::configure` does it. If there are some, they do
+    /// without a cache until all is ready.
+    #[cfg_attr(test, inline(never))]
+    pub(super) fn switch_on() {
+        // `EnableThreadCacheIfSupported` alone ends the process: the partition that is there from the start has no place for
+        // a cache. This makes another one, as Chrome does, that has. A block goes back to the one it came from.
+        //
+        // SAFETY: the arguments are those of the declaration, which the version above pins. Everything is as in the
+        // partition from the start, references included: they are how a block that is freed twice ends the process. Only the
+        // largest size of a quarantine is another, and there is no quarantine.
+        // Nobody else calls this in our process; a second call would end it.
+        unsafe {
+            configure(
+                Flag(true),
+                0,
+                Flag(false),
+                NO_TAGS,
+                NEUTRAL,
+                NO_QUARANTINE,
+                NO_QUARANTINE,
+                NO_QUARANTINE,
+                Flag(false),
+                Flag(false),
+            );
+            enable(root(0));
+        }
+    }
+
+    /// What the cache of this thread has done.
+    pub(in super::super) fn stats() -> Stats {
+        let mut stats = AnyStats {
+            stats: Stats::default(),
+            more: [0; 512],
+        };
+        // SAFETY: writes the struct, which is no longer than ours.
+        unsafe { read_stats(registry(), true, &mut stats, 0) };
+        stats.stats
+    }
+
+    /// Whether this thread has one that works.
+    pub(super) fn works() -> bool {
+        let before = stats();
+        for _ in 0..2 {
+            // SAFETY: plain use of the C functions.
+            unsafe { libc::free(std::hint::black_box(libc::malloc(100))) };
+        }
+        let after = stats();
+        // The second block came from there at the latest.
+        after.allocated_from_cache > before.allocated_from_cache
+            && after.freed_to_cache >= before.freed_to_cache + 2
+    }
+}
+
+/// Called once. Whether this thread, and so each other one, has a cache of its own from now on.
+pub(super) fn cache_per_thread() -> bool {
+    #[cfg(test)]
+    thread_cache::fill_the_stack();
+    thread_cache::switch_on();
+    thread_cache::works()
+}
+
+pub(super) fn empty_cache() {
+    thread_cache::empty();
+}
+
+/// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
+/// each. All that is said about full caches follows from this.
+/// `kDefaultLargeSizeThreshold`, `kDefaultMultiplier` and `SetGlobalLimits` in `thread_cache.h` and `.cc`.
+const CACHED: [(usize, usize, usize, usize); 3] =
+    [(16, 128, 16, 128), (144, 256, 16, 64), (320, 512, 64, 32)];
+
+/// A page of the system, for this `malloc`.
+const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    16 * 1024
+} else {
+    4 * 1024
+};
+
+/// The run of pages that blocks of `size` are cut from: it goes back when none of them is in use. 4 to 16 pages, the
+/// first number of them that leaves next to nothing over, else the one that leaves the least.
+/// `ComputeSystemPagesPerSlotSpan` in `partition_bucket.cc`.
+const fn run_of(size: usize) -> usize {
+    let mut fours = 1;
+    while fours <= 4 {
+        let run = fours * 4 * PAGE;
+        if run % size * 50 <= PAGE {
+            return run;
+        }
+        fours += 1;
+    }
+    let (mut best, mut least) = (0, usize::MAX);
+    let mut fours = 1;
+    while fours <= 4 {
+        let mut fewer = 0;
+        while fewer < fours {
+            let run = (fours * 4 - fewer) * PAGE;
+            if run % size < least {
+                (best, least) = (run, run % size);
+            }
+            fewer += 1;
+        }
+        fours += 1;
+    }
+    best
+}
+
+/// The runs around one in `part` of the blocks that a thread keeps, if each lies in another one. And the longest run.
+const fn runs_around(part: usize) -> (usize, usize) {
+    let (mut sum, mut longest) = (0, 0);
+    let mut at = 0;
+    while at < CACHED.len() {
+        let (mut size, last, step, blocks) = CACHED[at];
+        while size <= last {
+            let run = run_of(size);
+            sum += blocks / part * run;
+            if run > longest {
+                longest = run;
+            }
+            size += step;
+        }
+        at += 1;
+    }
+    (sum, longest)
+}
+
+/// The most that the cache of one thread keeps from going back to the system: 31 MiB, or 104 with pages of 16 KiB.
+pub(super) const KEPT_BY_A_THREAD: usize = runs_around(1).0;
+
+/// The same for V8's own threads together, 16 at most, which empty theirs [often](super::EMPTY_AFTER): what each has freed since,
+/// and an eighth of its cache, which it takes at once when it needs one block. 109 MiB, or 272.
+pub(super) const HELPERS_KEEP: usize = {
+    let (taken, longest) = runs_around(8);
+    16 * (taken + super::EMPTY_AFTER * longest)
+};
+
+/// The bytes in the blocks that a thread keeps at most.
+#[cfg(test)]
+pub(super) const MOST_CACHED: usize = {
+    let (mut sum, mut at) = (0, 0);
+    while at < CACHED.len() {
+        let (mut size, last, step, blocks) = CACHED[at];
+        while size <= last {
+            sum += size * blocks;
+            size += step;
+        }
+        at += 1;
+    }
+    sum
+};
+
+#[cfg(test)]
+pub(super) use thread_cache::stats;
 
 /// Called once. Whether every way to get memory is seen from now on.
 pub(super) fn install() -> bool {
