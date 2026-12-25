@@ -63,8 +63,8 @@ const SOURCE: &str = concat!(
 pub(crate) const SCRIPT: &str = "isotape/JSON";
 
 /// What V8 has compiled of [`SOURCE`], once for the process: in [`warm_up`](crate::warm_up), or else with the first isolate
-/// that is made ahead. Until it is there, or if V8 does not take it, each isolate compiles the text, and nothing else is
-/// different.
+/// that is made ahead without a state. Until it is there, or if V8 does not take it, each isolate compiles the text, and
+/// nothing else is different.
 ///
 /// **V8 trusts what is in it.** It compares its own version and flags, the length of the text and the like, and then takes
 /// the bytes for code. Whoever could choose them would own the process. So:
@@ -78,7 +78,8 @@ pub(crate) const SCRIPT: &str = "isotape/JSON";
 ///   No value of a program refers to them.
 static FORM: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Makes [`FORM`], if there is none. Only for an isolate in which no program has run.
+/// Makes [`FORM`], if there is none. Only for an isolate in which no program has run, and no setup: a state brings what its
+/// setup has left.
 pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     if FORM.get().is_some() {
         return Some(());
@@ -517,8 +518,13 @@ mod tests {
         let differs = [
             "`${JSON.parse}${JSON.stringify}`.includes('[native code]')",
             "(() => { try { JSON.parse('{'); } catch ({ stack }) { return stack.split('\\n').length; } })()",
+            "(function f() { return JSON.parse('1', function inner() { return inner.caller === f; }); })()",
         ];
-        for (source, expected) in differs.into_iter().zip([["true", "false"], ["4", "5"]]) {
+        for (source, expected) in
+            differs
+                .into_iter()
+                .zip([["true", "false"], ["4", "5"], ["true", "false"]])
+        {
             let of = |prepare: fn(&mut v8::PinScope<'_, '_>) -> Option<()>| {
                 in_context(prepare, |scope| evaluate(scope, source))
             };

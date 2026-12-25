@@ -1752,10 +1752,10 @@ It works as in a browser, with these differences:
 
 **`JSON.parse` and `JSON.stringify` are V8's own, each inside a function of isotape's**, so that a program in the
 middle of much JSON can be stopped. They take and return the same, throw the same errors with the same messages, and
-have the same `name`, `length` and property flags. A program can replace or delete them as ever. It can notice three things:
+have the same `name`, `length` and property flags. A program can replace or delete them as ever. It can notice four things:
 `JSON.parse.toString()` shows the text of that function and not `[native code]`; in `error.stack` a call of one of them
-is two lines, `at parse (<anonymous>)` and `at JSON.parse (isotape/JSON:…)`, of which your service sees none in `result.error.stack`; and V8 names a function by its text in a few messages, such as that of
-`class A extends JSON.parse {}`.
+is two lines, `at parse (<anonymous>)` and `at JSON.parse (isotape/JSON:…)`, of which your service sees none in `result.error.stack`; V8 names a function by its text in a few messages, such as that of
+`class A extends JSON.parse {}`; and `caller` of a reviver or a `toJSON` is `null`, and not the function that called one of the two.
 
 There is no `require`, `process`, `Buffer`, `fetch`, `URL` or file system. Bring what your programs need
 in a [prepared environment](#prepared-environment) or as a host function. `eval` and `new Function` work;
@@ -1842,9 +1842,9 @@ nothing of them is used again. It compiles the program and each module it import
 short script of isotape's. The functions around [`JSON.parse` and `JSON.stringify`](#what-a-program-finds) are made when a
 run first uses them, or ahead: with the prepared environment, and with an isolate made ahead, see below. V8
 compiles them once for the process: in a [spare process](#isotape) at its start, in any other with the first isolate it makes
-ahead. Until then a run that uses them compiles them itself, which took about 40 µs on one busy machine: a hint,
-no figure. Each call takes a few nanoseconds more than V8's own, however large the value is. A run that makes a thousand calls or more waits 0.3 to 1 ms
-once, while V8 optimizes the function.
+ahead for runs without a prepared environment. Until then a run that uses them compiles them itself, which took about 40 µs
+on one busy machine: a hint, no figure. Each call takes a few nanoseconds more than V8's own, however large the value is. A run
+that makes a thousand calls or more waits 0.3 to 1 ms once, while V8 optimizes the function.
 
 | | Messages between service and worker process | Copies of the data |
 |---|---|---|
