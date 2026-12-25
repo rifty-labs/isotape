@@ -311,6 +311,11 @@ pub(crate) fn is_half_free() -> bool {
     heap.taken + heap.awaited <= SHARED_HEAP_BYTES / 2
 }
 
+/// Whether the next run finds a place for its largest object, whatever its limit is.
+pub(crate) fn has_a_piece_for_any() -> bool {
+    has_a_piece(LARGEST_OBJECT + PIECE)
+}
+
 /// Runs that have their share: those whose isolate is being made or taken down too.
 pub(crate) fn how_many_run() -> usize {
     lock().tenants.iter().flatten().count()
@@ -519,10 +524,13 @@ impl Claim {
                     let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
                     if !is_short {
-                        // In this order: whoever gives it up adds to it first.
-                        let now = GIVEN_UP.load(Ordering::Relaxed);
-                        spare_goes = spare::is_going().then_some(now);
-                        let all_had_gone = !one_goes && spare_goes.is_none() && now == given_up;
+                        // Whoever gives it up adds to it before the place is empty. So this is from before that if it still goes, and
+                        // if not, what is read after the look has it.
+                        let before = GIVEN_UP.load(Ordering::Relaxed);
+                        spare_goes = spare::is_going().then_some(before);
+                        let all_had_gone = !one_goes
+                            && spare_goes.is_none()
+                            && GIVEN_UP.load(Ordering::Relaxed) == given_up;
                         emptied = Some(emptied.is_some() || all_had_gone);
                     }
                     let left = left();
@@ -2145,6 +2153,20 @@ pub(crate) mod tests {
         let free = (LARGEST_OBJECT + BLOCK + more).div_ceil(BLOCK);
         for block in &OPEN[OPEN.len() - free..] {
             block.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// As if one step were open at each GiB of the range, until the returned function is called. V8 may run beside it: what it
+    /// opens for small programs is not there.
+    pub(crate) fn leave_no_large_piece() -> impl FnOnce() {
+        let marks = || (1..4).map(|gib| &OPEN[(gib << 30) / BLOCK]);
+        for block in marks() {
+            assert_eq!(block.fetch_or(1, Ordering::SeqCst) & 1, 0);
+        }
+        move || {
+            for block in marks() {
+                block.fetch_and(!1, Ordering::SeqCst);
+            }
         }
     }
 

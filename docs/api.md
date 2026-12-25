@@ -1529,12 +1529,12 @@ next `input`.
   its process ends in the same way. Where another tenant must not be able to do that, use the default placement.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
-  half, so others wait only if the rest has no room for them, or no piece that is large enough: many runs that begin meanwhile, or one with a very large
+  half, or while no piece of 1 GiB is free, so others wait only if the rest has no room for them, or no piece that is large enough: many runs that begin meanwhile, or one with a very large
   `heapMiB`. They wait for the one form that is being made. The bounds named there keep that work small, usually far below
   a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more
   threads at work than that. And while more than half is taken, no tenant gets a new form; with the default
-  `heapMiB` that is from 11 runs at once on. The same goes while the programs there have more than some 1.9 GiB of
+  `heapMiB` that is from 11 runs at once on. The same goes while no piece of 1 GiB is free, which one program can bring about, and while the programs there have more than some 1.9 GiB of
   [working memory](#limits) together. One tenant can bring that about within its limits, with 8 programs at once, for as long as
   they run. Forms that are there stay in use. A text of another tenant that has none is compiled in each run until then, which
   counts toward its `cpuMs` and `wallMs`.
