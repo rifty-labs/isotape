@@ -419,6 +419,26 @@ scenes! {
         assert!(run(&state, 28));
     }
 
+    /// Else its pages would stay nobody's, and keep others from beginning, until the program collects garbage.
+    fn a_run_is_charged_for_the_spare_isolate_it_gets() {
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        while !isotape_core::has_spare() {
+            let run = Actor::start(64 * MIB, "return 1");
+            assert_eq!(run.end(), ended("1"));
+            run.gone();
+        }
+        let (_, nobodys) = isotape_core::heap_sums();
+        assert!(nobodys > MIB, "{nobodys}: an isolate that no run has");
+        let before = isotape_core::counts();
+        let run = Actor::start(64 * MIB, "await host.go(); return 1");
+        let call = run.waits().unwrap();
+        let after = isotape_core::counts();
+        assert_eq!(after.isolates, before.isolates, "it got the one there was");
+        assert_eq!(isotape_core::heap_sums().1, 0);
+        run.go(call);
+        assert_eq!(run.end(), ended("1"));
+    }
+
     /// The same for the run that got it: it is better off with the room than with the isolate.
     fn a_run_lets_go_of_its_spare_isolate_if_it_needs_the_room() {
         isotape_core::keep_a_spare(|_| std::process::abort());

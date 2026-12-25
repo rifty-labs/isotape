@@ -438,7 +438,7 @@ impl Outlet for Proof {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A state calls the functions by their place, so in another order it would call the wrong ones. And V8 stores and
@@ -462,7 +462,7 @@ mod tests {
     }
 
     /// Large enough that V8 stops a run that has too little heap for it, as in earnest, and not the process.
-    fn large() -> Snapshot {
+    pub(crate) fn large() -> Snapshot {
         let (says, said) = mpsc::channel();
         let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
         let limits = Limits {

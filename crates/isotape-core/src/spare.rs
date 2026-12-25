@@ -279,7 +279,7 @@ pub(crate) fn keep_none() {
 }
 
 /// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
-/// thread need not empty V8's store: a run that is short of room does so.
+/// thread need not empty V8's store. A run that waits for just that hears when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
 }
@@ -424,24 +424,7 @@ impl Reserved {
             return None;
         }
         let spare = isolate::ahead(|| Spare::make(self))?;
-        let mut state = lock();
-        if state.place == Place::Making {
-            state.place = Place::Ready;
-            CHANGED.notify_all();
-        }
-        loop {
-            match state.place {
-                Place::Taken if state.job.is_some() => {
-                    return state.job.take().map(|job| (job, spare));
-                }
-                Place::Unwanted => {
-                    drop(state);
-                    counts::spare_dropped();
-                    return None;
-                }
-                _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
-            }
-        }
+        spare.wait()
     }
 }
 
@@ -457,6 +440,29 @@ impl Drop for Reserved {
 }
 
 impl Spare {
+    /// Waits until there is a run for it. `None` if it has to go before that.
+    pub(crate) fn wait(self) -> Option<(Job, Self)> {
+        let mut state = lock();
+        if state.place == Place::Making {
+            state.place = Place::Ready;
+            CHANGED.notify_all();
+        }
+        loop {
+            match state.place {
+                Place::Taken if state.job.is_some() => {
+                    return state.job.take().map(|job| (job, self));
+                }
+                Place::Unwanted => {
+                    drop(state);
+                    counts::spare_dropped();
+                    heap::give_up(self);
+                    return None;
+                }
+                _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+    }
+
     /// `None` if there is too little room.
     fn make(mut reserved: Reserved) -> Option<Self> {
         let Fits {
@@ -510,6 +516,7 @@ impl Spare {
         if is_full.get() {
             // The run makes its own, and is stopped there if its limit is too small.
             counts::spare_dropped();
+            heap::give_up(spare);
             return None;
         }
         Some(spare)
@@ -624,10 +631,7 @@ pub(crate) mod tests {
             hears
         };
         let hears = waits();
-        drop(Reserved {
-            fits: Fits::of(&Program::new("")).unwrap(),
-            snapshot: None,
-        });
+        drop(reserved(None));
         hears.recv().unwrap();
         // One that is lost never goes, and its process ends soon.
         pretend_one();
@@ -698,6 +702,42 @@ pub(crate) mod tests {
         lock().place = Place::Making;
         crate::malloc::without_room(&Arc::default(), let_go);
         assert!(has_to_go());
+    }
+
+    /// A place for one from this state.
+    fn reserved(snapshot: Option<&Snapshot>) -> Reserved {
+        let program = Program::new("");
+        let fits = Fits::of(&match snapshot {
+            Some(snapshot) => program.snapshot(snapshot),
+            None => program,
+        });
+        Reserved {
+            fits: fits.expect("the limits leave room for it"),
+            snapshot: snapshot.map(Snapshot::for_a_spare),
+        }
+    }
+
+    /// Without the size of the state it could be loaded into a range that has no place for any object more.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn one_is_made_only_if_there_is_a_place_beside_its_state() {
+        if !is_alone("spare::tests::one_is_made_only_if_there_is_a_place_beside_its_state") {
+            return;
+        }
+        let state = crate::snapshot::tests::large();
+        // Enough for the largest object, but not for the state too.
+        heap::tests::leave_one_place(0);
+        assert!(Spare::make(reserved(None)).is_some());
+        assert!(Spare::make(reserved(Some(&state))).is_none());
+        heap::tests::leave_one_place(LARGEST_STATE);
+        assert!(Spare::make(reserved(Some(&state))).is_some());
+    }
+
+    /// One that waits, but for [`Spare::wait`].
+    pub(crate) fn ready_one() -> Spare {
+        let spare = Spare::make(reserved(None));
+        pretend_one();
+        spare.expect("there is room")
     }
 
     /// As if one waited.

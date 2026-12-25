@@ -64,13 +64,30 @@ function watch(t: TestContext) {
   };
 }
 
+/**
+ * The same as `take`, after the second run of a text in a process. That one costs a message more: its compiled form is made then,
+ * and the worker says when that is done. The runs after it find the form.
+ */
+async function takeWithForm(take: ReturnType<typeof watch>): Promise<ReturnType<typeof take>> {
+  const all = take();
+  await until(() => {
+    const { sent, received, writes } = take();
+    all.sent.push(...sent);
+    all.received.push(...received);
+    all.writes += writes;
+    return all.received.includes("back");
+  });
+  return all;
+}
+
 /** The process that stands ready for the next tenant says hello and is told so. That is all it costs until it is used. */
 async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
   const all = { sent: [] as string[], received: [] as string[], writes: 0 };
   await until(() => {
     const { sent, received, writes } = take();
     all.sent.push(...sent);
-    all.received.push(...received);
+    // Of two runs side by side the later one may find that its text came before, and make the form. Or it may not.
+    all.received.push(...received.filter((kind) => kind !== "back"));
     all.writes += writes;
     return all.received.length > 0;
   });
@@ -115,6 +132,8 @@ test("a run in a process that is there changes only of its output whether it kee
     }
   }
   await run("a");
+  // Its compiled form is made after this run, and until then a run of the tenant may wait for the process.
+  await until(() => seen.length >= 2);
   assert.deepEqual(seen, ["socket ref", "socket unref"]);
 });
 
@@ -129,6 +148,8 @@ test("a run is one message there and one back, in one write", time, async (t) =>
     writes: 1,
     tenants: [numberOf("a")],
   });
+  await run("a", { input: 1 });
+  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
   await run("a", { input: { list: [1, 2], text: "x".repeat(1000) } });
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
@@ -141,6 +162,8 @@ test("a new tenant's first run in a spare process that is up is sent in one writ
   await spareGreets(take);
   await run("b");
   assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
+  await run("b");
+  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("b")] });
   await run("b");
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
 });
@@ -166,6 +189,8 @@ test("answers of 2 MiB together cost one message, which says that the program ha
     await run("a", { code, input: times, host: { get: () => "x".repeat(size) } });
     return take().received.filter((kind) => kind !== "call" && kind !== "hello");
   };
+  for (let i = 0; i < 2; i++) await run("a", { code, input: 0, host: { get: () => 1 } });
+  await takeWithForm(take);
   // Text: large bytes may go by a file, and then only the rest of their message counts.
   assert.deepEqual(await calls(100, 20_000), ["ended"]);
   // Two of them are a little more than 2 MiB with what stands before the text.
@@ -183,6 +208,8 @@ test("a state goes to each process once, and a run from it costs no message more
   // It waits for nothing. The state is in pieces, and `watch` sees messages when they are whole.
   assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
   await spareGreets(take);
+  await run("a", options);
+  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
   await run("a", options);
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
   await Promise.all([run("b", options), run("b", options)]);
@@ -207,6 +234,8 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
     const isShared = placement === "shared-process";
     if (!isShared) await spareGreets(take);
+    await run("a", options);
+    assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
     await run("a", options);
     assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
     await Promise.all([run("b", options), run("b", options)]);
@@ -271,8 +300,9 @@ test("a host call is one message each way, and calls overlap", time, async (t) =
   const { run } = open(t, { maxProcesses: 1 });
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
   const options = { code, host: { echo: (i: unknown) => i } };
-  await run("a", options);
   const take = watch(t);
+  for (let i = 0; i < 2; i++) await run("a", options);
+  await takeWithForm(take);
   await run("a", options);
   const { sent, received } = take();
   assert.deepEqual(sent, ["start", "answer", "answer", "answer"]);
