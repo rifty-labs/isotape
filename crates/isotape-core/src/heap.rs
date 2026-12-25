@@ -867,6 +867,7 @@ impl Share {
 
     /// Finds out what the program has. Some of that can have been nobody's.
     fn measure(&self, isolate: &mut v8::Isolate) -> Held {
+        counts::heap_counted();
         let (held, code) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
         self.known_code.set(code);
@@ -1017,6 +1018,13 @@ impl Drop for Hold {
 ///
 /// Those in one step each look like any page when V8 opens them. There are no more of them than steps that look so,
 /// and each has at least [`LARGE_OBJECT`] of the bytes that are not in steps we know.
+///
+/// V8 cannot tell us which is which, so this stays the most it can be:
+/// - Its figures for each space are sums. To ask for them right after each step does not work either: V8 gives up the place
+///   for the next objects for that (`Heap::FreeMainThreadLinearAllocationAreas`), and a step is opened inside of an
+///   allocation.
+/// - It marks a large object where it starts. But a large object can grow in place, so what stands at the start of a
+///   later step can be bytes of the program, and look like any mark.
 fn addresses_of(bytes: usize, marked: &AtomicU64) -> usize {
     let marked = marked.load(Ordering::Relaxed);
     let count = |unit: u64| (marked / unit % (1 << 20)) as usize;
