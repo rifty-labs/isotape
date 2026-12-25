@@ -106,19 +106,27 @@ pub fn allow_uncounted_malloc() {
 /// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
-    let platform = v8::new_default_platform(platform::threads(), false);
-    configure(flags, platform.make_shared());
+    configure(flags, || {
+        v8::new_default_platform(platform::threads(), false).make_shared()
+    });
 }
 
 /// The platform is apart because ours counts pages: that is isotape's own work.
-fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
+fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
+    // Before the platform, which starts V8's threads.
+    if !malloc::cache_per_thread() {
+        die(
+            "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
+             what others do; build isotape with the version of the crate `v8` that it asks for",
+        );
+    }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
-    v8::V8::initialize_platform(platform);
+    v8::V8::initialize_platform(platform());
     v8::V8::initialize();
     if flags.contains(&KEEP_FLAGS_OPEN) {
         set_late_flag();
@@ -146,7 +154,7 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
-        configure(V8_FLAGS, platform::new());
+        configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
@@ -332,7 +340,7 @@ mod tests {
                 set_up(V8_FLAGS);
             } else {
                 // Without the thread of our own that `start` adds.
-                configure(V8_FLAGS, platform::new());
+                configure(V8_FLAGS, platform::new);
             }
             println!("threads: {}.", threads() - before);
             return;
