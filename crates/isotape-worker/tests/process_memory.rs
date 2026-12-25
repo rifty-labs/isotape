@@ -180,6 +180,21 @@ const KEEPS_ONE_IN_EACH_PAGE: &str = "export default async (sizes) => {
     await new Promise(() => setTimeout(() => {}, 100_000));
   }";
 
+/// All others here have a lower bound. This is the one that users get: 2.2 GiB for this run, and it would take 2.5.
+#[test]
+fn a_worker_has_the_bound_of_the_docs_by_itself() {
+    let smaller = [240.0, 300.0, 360.0, 430.0, 480.0, 600.0];
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        buffers_mib: 320,
+        input: sizes(&[&smaller[..], &SIZES, &[3500.0]].concat()),
+        ..job(1, KEEPS_ONE_IN_EACH_PAGE)
+    });
+    service.end_of(run).assert_limit("process-memory");
+    assert_eq!(service.worn_out(), 0);
+    service.close().assert_quiet();
+}
+
 /// Two tenants fill the process together, maybe without knowing, and a third has nothing to do with it. Nobody can say whose
 /// doing it is, so nobody is accused: all end with the same words, and the process names no tenant.
 #[test]

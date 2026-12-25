@@ -109,13 +109,13 @@ neither number has pages that a process holds and has made inaccessible (#101). 
 would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
 keeps itself (#57). It is to stay below this one where the machine has enough memory; `docs/api.md` says how much that is.
 
-## 2026-12-24 A whole process may take what the limits of its programs add up to, and a fixed part
+## 2026-12-24 A whole process may take what the documented table adds up to, and nothing is explained away
 
-The worker asks the system what
-it has, and stops programs when more than 512 MiB and their `buffersMiB` cannot be explained. A fixed number alone was tried first, and is
-wrong: twenty honest caches that had become small left 2 GiB between their blocks. So a program may use its own share for
-gaps, and the sum that users plan with stays the same. What threads can keep of freed blocks (#227) is in the sum and has a bound
-of its own, so nobody is stopped for it: whoever filled those blocks may be gone, and a neighbour would pay. Nobody is accused of
+The worker asks the system what it has, and stops programs when that is more than the table under "Memory to plan for" in `docs/api.md` adds up to
+for the runs that are there now, and what the service has given. A fixed number for all was tried first, and is wrong: twenty honest caches that had become small left 2 GiB
+between their blocks. Then we took off what we could explain: open heaps, blocks that threads keep, the most that all buffers came to at one time. Each of these was
+a figure that a hostile program could raise without having the memory, and so make room for gaps. The price of the plain sum: one hostile program alone can take the 2.0 GiB
+that the docs state, and the last of twenty runs can be ended when its neighbours leave a great many tiny buffers behind. Nobody is accused of
 a gap. Programs share the pages of `malloc`: one takes and lets go, another keeps a block between, and neither may know. Five ways to say whose a gap is were tried (by the size
 of the blocks, by the most a program ever had, by place, by a sample of small blocks, by who was there before), and each had a case in which an honest tenant paid for
 a hostile one. So where tenants share a process, all its runs end past the bound, and each tenant that ever had a run in it gets processes of its own for a while, because whoever filled it may be gone: whoever does it again harms only

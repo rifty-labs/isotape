@@ -93,36 +93,37 @@ export interface IsotapeOptions {
   turns.
   The queue has no maximum length, and each run holds its input and the source texts you gave it until it ends: to give
   up on a waiting run, pass a `signal`. Waiting never counts against the program's limits.
-- **Memory to plan for.** For one worker process, with programs that use all they may:
+- **Memory to plan for.** For one worker process, with programs that use all they may, and the defaults:
 
-  | What | Allow for | With the defaults, one tenant's process: 8 runs | With the defaults, `'shared-process'`: 20 runs, as many as [fit](#placement) |
-  |---|---|---|---|
-  | Heaps | `heapMiB` + 48 MiB for each run at once | 1.4 GiB | 3.5 GiB |
-  | Buffers, and the gaps that freed ones leave | `buffersMiB` for each run at once. Those of a run that has just ended come on top, until they are given back | 1 GiB | 2.5 GiB |
-  | [Working memory of V8](#limits) | 3 GiB | 3 GiB | 3 GiB |
-  | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB |
-  | [Small blocks that threads keep](#placement), with the memory around them | 31 MiB for each thread of runs, up to 28 and 20 of them, and 116 MiB for V8's own threads | 1 GiB | 0.7 GiB |
-  | What is left: more gaps, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB |
-  | **Together** | | **7.3 GiB** | **10.6 GiB** |
+  | What | Allow for | 1 run | 8 runs, the most in one tenant's process | 20 runs, as many as [fit](#placement) in `'shared-process'` |
+  |---|---|---|---|---|
+  | Heaps | `heapMiB` + 48 MiB for each run at once | 0.2 GiB | 1.4 GiB | 3.4 GiB |
+  | Buffers | `buffersMiB` for each run at once | 0.1 GiB | 1 GiB | 2.5 GiB |
+  | [Working memory of V8](#limits) | 576 MiB for each run at once, and 3 GiB at most | 0.6 GiB | 3 GiB | 3 GiB |
+  | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB | 0.5 GiB |
+  | [Small blocks that threads keep](#placement), with the memory around them | 31 MiB for each run at once, and 109 MiB for V8's own threads, on a Mac with an Apple chip 116 | 0.1 GiB | 0.3 GiB | 0.7 GiB |
+  | All else: gaps that freed buffers leave, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB | 0.5 GiB |
+  | **Together** | | **2.0 GiB** | **6.7 GiB** | **10.6 GiB** |
 
-  On a Mac with an Apple chip it is 7.1 and 10.4 GiB. The line for threads is calculated. Only a program that sets out to
-  fill them comes near it, and it is there so that no other program has to end for that.
+  On a Mac with an Apple chip it is 1.8, 6.5 and 10.4 GiB.
 
-  This is a sum to plan with. isotape does not end a program for each line at just that number. While other programs leave room,
-  the heaps can take more than theirs, up to 4 GiB for all in the process: by a very long string or array, or by
-  [many large ones](#limits). Working memory has programs stopped at 2 GiB, and past 3 the
+  **This sum is also [the bound](#limits) of the process,** for the runs that it has at that moment. A run counts from when the process gets it until its end is
+  said, and longer if it [does not stop](#limits) or its [compiled form](#calling-the-same-function-many-times) is being made. Only the sum
+  counts, not each line: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the process: by a very long string or array, or by
+  [many large ones](#limits). The working memory has a bound of its own besides: programs are stopped at 2 GiB, and past 3 the
   process [ends](#limits) as soon as one of those asks for more.
 
-  To this add what you give the process: its shared bytes if programs write to them, the texts, states and messages below; and what ended
-  programs have left of the machine code of [WebAssembly](#webassembly), as a rule up to 64 MiB. The [isolate made ahead](#what-a-run-costs) takes 1 to 3 MB, for no tenant. For about half a minute the heaps of
-  programs that have ended [stay too](#placement): with those of the runs at most 4 GiB. Once for all processes
+  To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, and its shared bytes, in full for each run that gets them. The bound grows by as much.
+  What has no line of its own takes room from the others: what ended programs have [left in V8](#placement), messages, and small blocks that threads keep after their
+  run, which are few unless a program sets out to fill them. The [isolate made ahead](#what-a-run-costs) takes 1 to 3 MB, for no tenant. V8 keeps the heaps of
+  programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the process comes near its bound, isotape has V8 give them back at once. Once for all processes
   together come the 256 MiB for [large bytes](#large-bytes). Honest
   programs take far less: the last four lines are mostly there for hostile ones. The process can pass the sum by
   what programs take between two [looks](#limits) at it, a few times a second, and until they have stopped. A hostile tenant can keep it
   above for [some seconds](#placement), by some 256 MiB.
 
   **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB` +
-  48 MiB of what the runs can hold, 304 MiB with the defaults:
+  79 MiB, 335 MiB with the defaults, and below six runs 576 MiB more:
 
   - In the default placement there are at most `maxRunsPerTenant`, and never more than `maxRuns` or than [fit](#placement).
   - In `'shared-process'` it is `maxRuns`, but only when that is less than [fit](#placement), 20 with the defaults. For those
@@ -131,11 +132,10 @@ export interface IsotapeOptions {
     `heapMiB`, so lower `maxRuns` too. The same is true of `maxRunsPerTenant` in the default placement, if you have set it to more than fit.
   - `maxProcesses` makes no process smaller. It is how many take new runs, and [some more](#isotape) can be there beside them.
 
-  About 5 GiB hardly depend on any option: the last four lines. Only hostile programs come near them.
-
   An example, a server with 8 GB, which can be as little as 7.4 GiB. 6 GiB are for the service and its workers, the rest is for the system. With
-  `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 304 MiB + 4 GiB = 5.2 GiB without the blocks that threads keep, which leaves 0.8 GiB for the
-  service and all that comes on top. Hostile programs can use up that too, such as with those blocks, also in this one process. In the default placement the tenants then take turns with the one process. Honest programs need much less, so
+  `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 335 MiB + 4 × 576 MiB + 1.1 GiB = 4.7 GiB, which leaves 1.3 GiB for the
+  service and all that comes on top. In the default placement the tenants then take turns with the one process. In `'shared-process'` this
+  is not enough once a process of all has come past its bound: see there, below. Honest programs need much less, so
   more processes are fine for them. With hostile ones each process more makes it likelier that memory runs out, and a second one can be
   there for a while even so. So put a [limit](#limits) of 6 GiB around the service and its workers, in any case: when it is reached, the system ends a
   worker, and its runs are `'lost'`. It can also end your service, so see to it that something
@@ -167,18 +167,8 @@ export interface IsotapeOptions {
   bound of [one process](#limits).
   **In `'shared-process'` it does not bound the processes of honest tenants either:** if a process of all has come past its bound, the runs of
   each tenant that was in it have [processes of their own](#placement) for a while, one for each run. A hostile tenant that comes under new names can
-  bring that about for all tenants. Then there are up to `maxRuns + 1` processes, whatever `maxProcesses` says. One with a single
-  run that uses all it may, and all that a hostile program can fill, has at most
-
-  | What | Allow for | With the defaults |
-  |---|---|---|
-  | Its heap and its buffers | `heapMiB` + 48 MiB + `buffersMiB`. A heap of [many large arrays](#limits) counts for up to twice its `heapMiB` | 304 MiB |
-  | [Working memory of V8](#limits) | 576 MiB | 576 MiB |
-  | Machine code of JavaScript | 512 MiB, on ARM 256 | 512 MiB |
-  | Small blocks that threads keep | 31 MiB for its thread, and 109 MiB for V8's own, on a Mac with an Apple chip 116 | 140 MiB |
-  | What is left: gaps, stacks, V8's own tables | 512 MiB | 512 MiB |
-  | **Together** | `heapMiB` + `buffersMiB` + 1.8 GiB | **2.0 GiB** |
-
+  bring that about for all tenants. Then there are up to `maxRuns + 1` processes, whatever `maxProcesses` says. Each has a single
+  run, and so at most what the table above has for one: `heapMiB` + `buffersMiB` + 1.8 GiB, 2.0 GiB with the defaults,
   and its copy of the shared bytes. So the worst case for all is `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default
   `maxRuns` of 32 that is 66 GiB, with 4 it is 10 GiB. That takes a hostile program in each of them. For an honest one count `heapMiB` + `buffersMiB`, the process
   itself, and the working memory it needs, as a rule far below 100 MiB. **To choose `maxRuns` for your machine,** divide the memory you have for workers by
@@ -335,7 +325,8 @@ export interface Counts {
   out, never up, ended because of a program that did not stop, or there for a single run that had no room elsewhere. If that goes on growing with the runs, a larger
   `maxProcesses` does not help, and a longer `idleProcessMs` only if your tenants pause for longer than that.
 - **With `'shared-process'`** the tenants share processes, so `processesEndedForOthers` stays near 0. `processesStarted` grows there for the reasons of the
-  point before, and the numbers do not tell which it is.
+  point before, and the numbers do not tell which it is. One of them is that a process of all has come past [its bound](#limits): then each run of the tenants
+  that were in it starts [a process of its own](#placement) for a while.
 
 ```ts
 import { Isotape } from 'isotape';
@@ -918,11 +909,10 @@ Whole numbers:
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. Only the system knows of
   that memory, so isotape asks it how much the whole process has, a few times a second while programs run.
 - **A buffer of exactly 4096 or 8192 bytes takes a third more than that in memory.** Some bytes come on top of each, so only
-  three fit where four would. `buffersMiB` does not count that, but [the whole process](#limits) does: its 512 MiB last for 1.5 GiB of such buffers. If a program keeps that many,
+  three fit where four would. `buffersMiB` does not count that, but [the whole process](#limits) does: it has 512 MiB for this and all else that no limit knows. If a program keeps very many of them,
   take one large buffer and cut it into parts.
-- **A whole process has a bound.** Buffers in use and the gaps that freed ones leave share one allowance: the `buffersMiB` of all
-  runs in the process, as much as it came to at one time since the process was last empty, what runs that have ended still hold until they are gone, and 512 MiB more, which are also for stacks, V8's own tables and all else that nobody counts. So a program
-  may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more, for two looks in a row,
+- **A whole process has a bound:** what the table under [Memory to plan for](#isotape) adds up to for the runs that it has at that moment, and what you have
+  given it. With the defaults that is 2.0 GiB for one run, 6.7 for 8 and 10.6 for 20. isotape holds against it what the system says that the process has, whatever it is. If that is more, for two looks in a row,
   programs end with `'process-memory'`. Which ones depends on whose they are, because nobody can say whose a gap is: one program takes and lets go, another keeps a block
   between, and neither may know.
   - **In the default placement** all are of one tenant. They end one after the other until it fits, first the one whose buffers have given back the
@@ -932,8 +922,14 @@ Whole numbers:
     limits, and the next run gets a new process.
   - **So a hostile tenant can end the runs of all others in its process once,** and under new names again and again. A run that has its process to
     itself, like all runs of a tenant in the default placement, never ends for what another tenant does. Use the default placement where that matters.
-  - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others, but no longer than 12 seconds, and not if the process
-    gets 256 MiB more meanwhile. If it does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement).
+  - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others or replaces the process, but no longer than 12 seconds, and not if the process
+    gets 256 MiB more meanwhile. The same goes for the heap of a program that has just ended, until V8 has given it back. After that two looks have to find
+    too much, 20 ms apart. If a program does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement).
+  - **An honest program can end for this too, if its neighbours leave very many tiny buffers behind.** The bound falls with each run that ends. But blocks of all programs lie
+    in the same pages of memory, so the last one keeps the pages of the others if it has a block in each. We measured it with 125 MiB for each program: with buffers of
+    1000 bytes, or in a cache that kept one entry in ten, the last of 20 runs held less than its 2.0 GiB. With buffers of 250 bytes it held 4.4 GiB, and the last of 8 runs 1.9.
+    What helps: `'process-per-tenant'`, where a tenant can bring that only upon itself, fewer runs in a process (`maxRuns` or `maxRunsPerTenant`), or in the program one large buffer
+    that it cuts into parts.
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
   rest of the machine. The limit has to cover swap too, or they can fill
@@ -947,8 +943,8 @@ Whole numbers:
   too, so let something start it again, and do what makes that [less likely](../README.md#before-you-go-live).
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
-  runs is counted as without an `environment`. For [the whole process](#limits) it is part of the 512 MiB that nobody counts, so
-  if you start many runs at once from a large state, do not make `buffersMiB` very small.
+  runs is counted as without an `environment`. For [the whole process](#limits) it counts like all that the system
+  sees, and has room in the line for working memory.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
   for it, with one exception: V8 has one list of the kinds of functions that WebAssembly modules import, for the whole
@@ -957,7 +953,7 @@ Whole numbers:
   can end with `'memory'` for what other programs did, and passes if you repeat it. When programs have left more than
   256 MiB, isotape replaces the process; for the runs in it
   see [Placement](#placement). Those may leave more before they end, within the 2 GiB of all.
-- V8 also holds memory that isotape cannot count, such as its own tables. It is part of the 512 MiB above.
+- V8 also holds memory that isotape cannot count, such as its own tables. For [the whole process](#limits) it counts all the same, and has 512 MiB there with all else.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's own
   background threads, which do most of the work of collecting garbage, are not in it. Nor is the time in which the
   [compiled form](#calling-the-same-function-many-times) is made after a run: that is on nobody's `cpuMs`. In each process it is one
@@ -1419,7 +1415,7 @@ next `input`.
 | Between tenants stands | the operating system's process boundary, and the isolate | the isolate only |
 | A security hole in V8 | exposes only that tenant's own runs, but none of isotape's limits on memory and processor time holds for their process any more | can expose every tenant's data in the process, call your functions and forge results in their name |
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
-| [Working memory of V8](#limits), 2 GiB for a process, and [the room for gaps, stacks and all else](#limits) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
+| [Working memory of V8](#limits), 2 GiB for a process, and [the bound of the whole process](#limits) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#isotape) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1466,14 +1462,15 @@ next `input`.
   waits before it ends others for the memory of the process. If that one does not hear that it has to stop, it lasts until the process ends, about 10
   seconds, and with programs that end one after the other 12 seconds. Then others go too: in `'shared-process'` all, and in the default placement one, and one more every
   12 seconds for as long as that goes on. There it can do so again with new programs, in its own process.
-- **In `'shared-process'` one tenant can have the process of all replaced.** For that it has to fill it to [near its bound](#limits): 256 MiB and the
-  `buffersMiB` of all runs in it, with buffers and the gaps between them. What it costs the others is the start of a process, for one of them, and that
+- **In `'shared-process'` one tenant can have the process of all replaced.** For that it has to fill it to less than 256 MiB below [its bound](#limits): with 20 runs in it to
+  10.4 GiB, and when it is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that
   each compiles its program anew there. It can do that again for each time it fills so much. Those inside go on.
 - **Past that bound tenants are separated.** All runs of the process end, and nobody can say whose doing it was. So each tenant that ever had a run in
   it, also if that is over, gets processes of its own, one for each run, which takes no other and ends with it. Whoever filled it may have ended just before the others had to. Whoever did it harms only itself then.
   - *For how long.* One minute, if one of its runs in that time has had its process to itself, came to an end, and that did not come near its bound. One that was cancelled does not count. Else 10
-    minutes. A tenant that brings a process of its own near its bound or past it, or a process of all past it that nobody else was ever in, is known to have done it: 10 minutes from the last time. That can
-    be an honest one too, if a single run of it holds 256 MiB more than its `buffersMiB` in buffers and gaps.
+    minutes. A tenant that brings a process of its own near its bound or past it, or a process of all past it that nobody else was ever in, is known to have done it: 10 minutes from the last time. So is one that was there
+    when the same happens to another process within ten minutes. That can
+    be an honest one too, if a single run of it takes 1.8 GiB, or if it was there twice by chance.
   - *What it costs an honest one.* Each run waits for the start of a process, and compiles its program anew, which counts for its `cpuMs` and `wallMs`. Its
     texts, prepared states and shared bytes are sent anew too. It never waits for a process because of this, its own or anybody's: see "Processes for one run" below. There can be [more processes](#isotape) than `maxProcesses`, up to `maxRuns + 1`.
   - *What it does not stop.* A hostile tenant that comes under new names is never the one that is known. It can end the runs of all in a process again and again, and keep
@@ -1661,7 +1658,7 @@ next `input`.
   that takes nothing keeps no answer of another run waiting, also in `'shared-process'`.
 - **Small blocks that a program has freed are kept for a while,** so that programs that need many do not wait for each
   other: up to 224 KiB on the thread of each run, on a Mac 66. No limit of a program counts them, and the bound of the process has
-  [room for them](#isotape), so no run ends for what a thread keeps. By default they stay there for the next run of
+  [room for them](#isotape), with the memory around them, for as many threads as there are runs. By default they stay there for the next run of
   the same tenant. They go after a second without one, or before the thread makes an
   [isolate ahead](#what-a-run-costs). In `'shared-process'` they go right after each run, before another can use the
   thread. A hostile program can have each of them keep the memory around it as well. Calculated, that is at
@@ -1683,7 +1680,7 @@ next `input`.
   40 to 70 ms in all on rented machines, and the longest single wait of a neighbour was 12 ms. There the
   smallest runs also take some 5% more processor time.
 - V8's own threads free buffers for all programs of a process, and keep small blocks too. There are as many as the machine
-  has processors, 16 at most. All of them together keep at most 116 MiB until the process ends, also after
+  has processors, 16 at most. All of them together keep at most 109 MiB, on a Mac with an Apple chip 116, until the process ends, also after
   the program is over. By default a tenant can bring that about only in its own processes, in `'shared-process'` one
   tenant can do it for all. The few threads of isotape itself have the same bound, about 7 MiB each.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
@@ -1760,8 +1757,8 @@ next `input`.
 ### When memory runs out
 
 The [limits](#limits) hold in the worker process, those of each program and that of the whole process, and a program that has broken out of V8 can pass them.
-Honest runs can also need more together than there is, and the bound of one process, [7.3 GiB](#isotape) with the defaults, lies
-above half of the memory of a machine that has less than about 15 GiB (21 with `'shared-process'`): there the last resort below can come first. Two things outside the worker process are a last resort then, and no limit to plan
+Honest runs can also need more together than there is, and the bound of one process, [6.7 GiB](#isotape) with the defaults, lies
+above half of the memory of a machine that has less than about 14 GiB (21 with `'shared-process'`): there the last resort below can come first. Two things outside the worker process are a last resort then, and no limit to plan
 with. This is how they work on Linux; for a Mac see [there](#macos).
 
 - **Linux ends worker processes before every other program,** the largest first. When no memory is left, of the machine
