@@ -3,7 +3,7 @@ import { makeEnvironment, type PreparedEnvironment, State } from "./environment.
 import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import type { Keeper } from "./kept.ts";
-import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
+import { cannotCross, type PoolOptions, type PrepareRequest, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
@@ -75,6 +75,7 @@ export class Pool implements Owner, HeldOwner {
 
   run(request: RunRequest): Promise<RunResult> {
     const run = new Run(request, this.#accepted++);
+    run.keepReady = request.environment?.keepReady ?? this.#options.keepReady;
     const { signal } = request;
     if (signal !== undefined) run.listener = this.#listen(signal, run.link);
     const aborted = signal?.aborted;
@@ -112,7 +113,7 @@ export class Pool implements Owner, HeldOwner {
     }
   }
 
-  async prepare(request: Prepare): Promise<PreparedEnvironment> {
+  async prepare(request: PrepareRequest): Promise<PreparedEnvironment> {
     this.#mustBeOpen();
     // From here on it is accepted, and `close` waits for it: it may read or write a file before and after its setup.
     this.#preparing++;
@@ -120,7 +121,11 @@ export class Pool implements Owner, HeldOwner {
       const setUp = () => this.#setUp(request);
       const { bytes, output } = await (this.#keeper === undefined ? setUp() : this.#keeper.get(request, setUp));
       if (this.#isCancelled) throw cancelled();
-      return makeEnvironment(new State(bytes, this), output);
+      // A service that wants nothing gets nothing.
+      const { keepReady: ours } = this.#options;
+      const state = new State(bytes, this, ours === "nothing" ? ours : (request.keepReady ?? ours));
+      state.warnIfTooLarge();
+      return makeEnvironment(state, output);
     } finally {
       this.#preparing--;
       this.update();
@@ -306,10 +311,21 @@ export class Pool implements Owner, HeldOwner {
     else this.#workOff();
   }
 
+  /** Also what is asked for meanwhile. Not by `shift`: that moves all that wait, and one signal can cancel thousands of runs. */
+  #doAsked(): void {
+    if (this.#asked.length === 0) return;
+    let done = 0;
+    try {
+      while (done < this.#asked.length) this.#asked[done++]!();
+    } finally {
+      this.#asked.splice(0, done);
+    }
+  }
+
   #workOff(): void {
     this.#updating = true;
     try {
-      while (this.#asked.length > 0) this.#asked.shift()!();
+      this.#doAsked();
     } finally {
       this.#updating = false;
     }
@@ -329,7 +345,7 @@ export class Pool implements Owner, HeldOwner {
     try {
       while (this.#changed) {
         this.#changed = false;
-        while (this.#asked.length > 0) this.#asked.shift()!();
+        this.#doAsked();
         // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
         if (this.#startSetup() || this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);
@@ -356,9 +372,9 @@ export class Pool implements Owner, HeldOwner {
    * would keep it from all.
    */
   #wantsSpare(): boolean {
-    const { maxProcesses, keepsReady, idleProcessMs, shared } = this.#options;
+    const { maxProcesses, keepReady, idleProcessMs, shared } = this.#options;
     // All tenants of a shared process have it already. And with `idleProcessMs: 0` nothing is to be idle.
-    if (shared || !keepsReady || this.#closing !== undefined || this.#spare !== undefined) return false;
+    if (shared || keepReady === "nothing" || this.#closing !== undefined || this.#spare !== undefined) return false;
     if (this.#processes.size === 0 || this.#processes.size > maxProcesses || this.#owed.size > 0) return false;
     const now = performance.now();
     if (now - this.#spareBrokeAt < SPARE_BROKE_MS || now - this.#lastStart >= idleProcessMs) return false;

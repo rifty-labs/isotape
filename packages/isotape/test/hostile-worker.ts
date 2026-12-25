@@ -379,8 +379,8 @@ input.on("data", (chunk: Buffer) =>
 
 function onStart(id: number, message: Reader): void {
   const calledSo = message.varint();
-  // Environment, four limits, `outputBytes`.
-  for (let i = 0; i < 6; i++) message.varint();
+  // Environment, what is kept ready, four limits, `outputBytes`.
+  for (let i = 0; i < 7; i++) message.varint();
   const [valueBytes, hostCalls, code] = [message.varint(), message.varint(), message.varint()];
   for (let left = message.varint(); left > 0; left--) (message.string(0), message.varint());
   const functions = message.varint();

@@ -95,10 +95,10 @@ test("a text that takes two bytes a character counts so", time, async (t) => {
 
 test("a text cut out of one with wider characters is kept with one byte a character, as it is counted", time, async (t) => {
   const { room, run } = withRoom(t, 1000 * KIB, {});
-  const code = `я${program("cut", 200 * KIB)}`.slice(1);
-  assert.equal(v8.isStringOneByteRepresentation(code), false);
-  // A long name counts too, and must not hide what the text takes.
-  for (const tenant of ["a", "b".repeat(200 * KIB)]) {
+  // What a text counts for on top of its size must not hide what it takes, however short it is and however long the name.
+  for (const [tenant, letters] of [["a", 200 * KIB], ["b".repeat(1000), 200 * KIB], ["c", 3000]] as const) {
+    const code = `я${program("cut", letters)}`.slice(1);
+    assert.equal(v8.isStringOneByteRepresentation(code), false);
     assert.equal(await run(tenant, code), 1);
     const [text] = room.state.shares.get(tenant)!.texts.values();
     assert.equal(text!.source, code);

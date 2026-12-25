@@ -104,6 +104,18 @@ pub struct SetupLimits {
     pub wall_ms: u32,
 }
 
+/// What a worker may keep ready for runs like this one before they come. The service decides it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeepReady {
+    /// Nothing is made ahead.
+    Nothing,
+    /// An isolate, with the state of the run if that is not large, and as long as such runs come.
+    #[default]
+    Auto,
+    /// The same with any state that leaves enough room for the programs, and for as long as the process and the state are there.
+    Everything,
+}
+
 /// Everything a run needs.
 #[derive(Debug)]
 pub struct Start<'a> {
@@ -111,6 +123,8 @@ pub struct Start<'a> {
     pub tenant: u32,
     /// The id of a stored state to start from.
     pub environment: Option<u32>,
+    /// What may be made ahead for the next run like this one.
+    pub keep_ready: KeepReady,
     /// Heap, buffers and time.
     pub limits: SetupLimits,
     /// Output kept, both streams together.
@@ -231,6 +245,12 @@ fn read_start(mut reader: Reader<'_>) -> Result<ToWorker<'_>, Violation> {
     Ok(ToWorker::Start(Start {
         tenant: reader.varint()?,
         environment: Some(reader.varint()?).filter(|&id| id != 0),
+        keep_ready: match reader.u8()? {
+            0 => KeepReady::Nothing,
+            1 => KeepReady::Auto,
+            2 => KeepReady::Everything,
+            _ => return Err(Violation::BadField),
+        },
         limits: read_limits(&mut reader)?,
         output_bytes: reader.varint()?,
         value_bytes: reader.varint()?,

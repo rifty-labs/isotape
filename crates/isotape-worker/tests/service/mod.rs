@@ -69,6 +69,8 @@ pub struct Job<'a> {
     pub modules: &'a [(&'a str, &'a str)],
     /// 0 is none.
     pub environment: u32,
+    /// 0 is nothing, 1 auto, 2 everything.
+    pub keep_ready: u32,
     pub host: &'a [&'a str],
     pub input: Model,
     /// The input is an array of these shared bytes instead, if there are any.
@@ -91,6 +93,7 @@ impl Default for Job<'_> {
             code: "",
             modules: &[],
             environment: 0,
+            keep_ready: 1,
             host: &[],
             input: Model::Undefined,
             shared_bytes: &[],
@@ -371,6 +374,7 @@ impl Service {
         for number in [
             job.tenant,
             job.environment,
+            job.keep_ready,
             job.heap_mib,
             job.buffers_mib,
             job.cpu_ms,
