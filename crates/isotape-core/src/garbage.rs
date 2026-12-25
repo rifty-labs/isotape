@@ -12,10 +12,10 @@
 //! | It sits in one long call of V8's own code | It does not hear us. After [`PATIENCE`] the next one of the tenant is asked. |
 //!
 //! **Who can have garbage:** whoever holds more than was left after its last full collection, or later if it was less
-//! then. The difference is the most that can be garbage; the program may need all of it. It is asked if that is at least
-//! [`WORTH`], and at least as much as was left. So before a program is asked again it has taken that much itself, and
-//! what this costs it stays in proportion to what it takes. One with more than [`LARGEST`] on its heap is not asked,
-//! nor one that had a [`SLOW`] full collection.
+//! then. What it begins with, its input too, counts as left. The difference is the most that can be garbage; the program may
+//! need all of it. It is asked if that is at least [`WORTH`], and at least as much as was left. So before a program is asked
+//! again it has taken that much itself, and what this costs it stays in proportion to what it takes. One with more than
+//! [`LARGEST`] on its heap is not asked, nor one that had a [`SLOW`] full collection.
 //!
 //! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
 //! neighbour collect for as long as that works.
@@ -74,10 +74,12 @@ pub(crate) struct Garbage {
 }
 
 impl Garbage {
-    /// The program begins with `heap` bytes on its heap.
+    /// The program begins with `heap` bytes on its heap. How much that is is news later, when it first [tells](Self::tell):
+    /// others of its tenant may have garbage.
     pub(crate) fn begin(&self, heap: usize, buffers: &Arc<Budget>) {
         let _ = self.buffers.set(buffers.clone());
         self.is_left(heap);
+        self.told.store(0, Ordering::Relaxed);
     }
 
     fn is_left(&self, heap: usize) {
@@ -105,7 +107,7 @@ impl Garbage {
         self.tell();
     }
 
-    /// `heap` bytes can be on the heap now, though V8 has collected nothing.
+    /// `heap` bytes are on the heap now, though V8 has collected nothing.
     pub(crate) fn grown(&self, heap: usize) {
         self.heap.store(heap, Ordering::Relaxed);
     }
@@ -199,6 +201,7 @@ fn ask_one(runs: &[Arc<Running>], now: Instant) -> Option<Instant> {
 mod tests {
     use super::*;
     use crate::control::Stop;
+    use crate::outcome::GuestError;
     use crate::run::tests::running;
 
     const QUICK: Option<Duration> = Some(SLOW);
@@ -259,6 +262,18 @@ mod tests {
         assert_eq!(garbage.worth(), 0);
     }
 
+    /// V8 can collect garbage while the input is read, and nobody looks at the program before it begins.
+    #[test]
+    fn what_a_program_begins_with_is_no_garbage_and_is_news() {
+        let (garbage, buffers) = (Garbage::default(), Budget::new(usize::MAX));
+        garbage.collected(70 * MIB, None);
+        garbage.begin(70 * MIB, &buffers);
+        assert_eq!(garbage.worth(), 0);
+        // Another one of its tenant may have some.
+        assert!(garbage.has_news());
+        assert!(!garbage.has_news());
+    }
+
     /// What it gives back itself does not hide what it drops later.
     #[test]
     fn whoever_held_more_before_has_news() {
@@ -303,7 +318,12 @@ mod tests {
         assert_eq!(ask_one(&runs, now), Some(now + PATIENCE));
         let asked = runs.each_ref().map(|run| run.control.asked_at().is_some());
         assert_eq!(asked, [false, true, false]);
-        assert!(runs[1..].iter().all(|run| run.control.finish().is_ok()));
+        assert!(runs[1].control.finish().is_ok());
+        // Nor does one that an exception has just ended.
+        assert!(runs[2].control.ask_to_collect(now));
+        let thrown = GuestError::ours("Error", "left a job".into());
+        runs[2].control.fail(thrown);
+        assert!(!runs[2].control.ask_to_collect(now));
         assert_eq!(ask_one(&runs, now), None);
     }
 

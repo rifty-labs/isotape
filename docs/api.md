@@ -696,7 +696,7 @@ Whole numbers:
   asks for that when the programs of one tenant hold more than 64 MiB together in a process, heaps and buffers: first the program that can
   have the most garbage. The program stands still meanwhile, and that counts for its `cpuMs` and `wallMs`. It is asked only if it holds at
   least 16 MiB more than was left the last time, and at least twice what was left then; if isotape has seen it hold less since,
-  that counts as what was left. So a program that drops nothing is asked each time it has
+  that counts as what was left. Before the first time it is what the program began with, its `input` too. So a program that drops nothing is asked each time it has
   doubled, and one that no longer grows is not asked again. isotape looks each time
   a program has grown by 8 MiB. It is reached between two steps, also in a loop without `await`, and
   while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a

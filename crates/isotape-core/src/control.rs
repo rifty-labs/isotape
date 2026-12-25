@@ -349,11 +349,12 @@ impl Control {
     }
 
     /// Asks the program to collect its garbage, between two of its steps or while it waits, see
-    /// [`isolate::collect_if_asked`]. From another thread, with no lock of V8 held. False if the program has ended.
+    /// [`isolate::collect_if_asked`]. From another thread, with no lock of V8 held. False if the program has ended,
+    /// or is about to.
     pub(crate) fn ask_to_collect(&self, now: Instant) -> bool {
         let isolate = {
             let mut state = self.lock();
-            if !matches!(state.phase, Phase::Running) {
+            if !matches!(state.phase, Phase::Running) || self.is_stopped() {
                 return false;
             }
             state.asked = Some(now);

@@ -227,6 +227,7 @@ fn evaluate(
     let Some(started) = control.attach(handle) else {
         return Some((control.finish().ok()?, nothing));
     };
+    isolate::starts(scope);
     watchdog::add(running, started);
     // It shares its process with nobody, so its clocks need not be coarse.
     let mut state = RunState::new(&setup.limits, false, running.clone(), started);

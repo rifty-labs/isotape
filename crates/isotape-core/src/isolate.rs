@@ -60,12 +60,16 @@ pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
     watched.expect("every isolate of ours has it").clone()
 }
 
-/// Everything the program starts from is there. None of it is garbage of its own.
+/// Everything V8 needs for the program is there. From here on its heap is bounded.
 pub(crate) fn begin(isolate: &v8::Isolate) {
+    watched(isolate).share.run(isolate);
+}
+
+/// The input is there too, and the program is about to run. Nothing of all that is garbage yet.
+pub(crate) fn starts(isolate: &v8::Isolate) {
     let watched = watched(isolate);
-    watched.share.run(isolate);
     let garbage = &watched.running.control.garbage;
-    garbage.begin(watched.share.known(), &watched.array_buffers);
+    garbage.begin(watched.share.counted(), &watched.array_buffers);
 }
 
 /// An isolate with its limits that is no run's yet.
@@ -347,8 +351,9 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
     if control.asked_at().is_none() {
         return;
     }
-    // Large arrays can come without any collection, and too much of them is a reason not to.
-    control.garbage.grown(watched.share.at_most());
+    // Much can come without any collection, and too much is a reason not to. V8 is asked, since we do not see it all: not the
+    // pages V8 has kept of others, nor machine code.
+    control.garbage.grown(watched.share.holds(isolate));
     // Else V8 has done so of its own accord meanwhile.
     if control.garbage.worth() > 0 {
         // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8 keeps

@@ -6,7 +6,7 @@ mod common;
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
-use common::{Ended, Outcome, show, string};
+use common::{Ended, Outcome, model::Model, show, string};
 use isotape_core::{Answer, Limits, Lost, Outlet, Program, Run, counts, looks};
 use isotape_protocol::Violation;
 
@@ -67,18 +67,20 @@ impl Actor {
         with: impl FnOnce(Program) -> Program,
     ) -> Self {
         let long = Duration::from_secs(120);
-        let program = Program::new(format!("export default async (_, host) => {{ {body} }}"))
-            .tenant(tenant)
-            .host_function("go")
-            .limits(Limits {
-                heap_bytes,
-                array_buffer_bytes: 1024 * MIB,
-                wall_time: long,
-                // Beyond the other: the watchdog looks at everybody when either may be over, and nobody is to be asked
-                // for that alone. Whoever waits for something that does not come ends with `wall` then.
-                cpu_time: 2 * long,
-                ..Limits::default()
-            });
+        let program = Program::new(format!(
+            "export default async (input, host) => {{ {body} }}"
+        ))
+        .tenant(tenant)
+        .host_function("go")
+        .limits(Limits {
+            heap_bytes,
+            array_buffer_bytes: 1024 * MIB,
+            wall_time: long,
+            // Beyond the other: the watchdog looks at everybody when either may be over, and nobody is to be asked
+            // for that alone. Whoever waits for something that does not come ends with `wall` then.
+            cpu_time: 2 * long,
+            ..Limits::default()
+        });
         let (line, says) = mpsc::channel();
         let run = isotape_core::start(with(program), Line(line)).unwrap();
         Self { run, says }
@@ -180,6 +182,39 @@ fn dropped_buffers_count_too() {
         return last.length";
     Actor::start(1, program).assert_ends_with("40");
     assert!(collected() > before);
+}
+
+/// It has dropped nothing yet when it begins.
+#[test]
+fn a_program_does_not_collect_for_its_input() {
+    let _alone = alone();
+    let before = collected();
+    let input = common::input(&Model::Bytes(vec![1; 100 << 20]));
+    let first = Actor::of(
+        1024 * MIB,
+        1,
+        "await host.go(); return input.length",
+        |program| program.input(input),
+    );
+    let call = first.waits();
+    // The watchdog looks at both before it asks this one.
+    let second = Actor::start(
+        2,
+        "let all = Array.from({ length: 100 }, () => new ArrayBuffer(1e6));
+        all = null;
+        await host.go();
+        return 1",
+    );
+    let other = second.waits();
+    while collected() == before {
+        assert!(!first.has_ended() && !second.has_ended());
+        std::thread::yield_now();
+    }
+    first.go(call);
+    first.assert_ends_with("104857600");
+    second.go(other);
+    second.assert_ends_with("1");
+    assert_eq!(collected(), before + 1);
 }
 
 /// V8 could take so long with its heap that the program would not hear in time that it has to stop. The array is more than

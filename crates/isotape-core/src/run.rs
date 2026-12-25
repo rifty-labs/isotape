@@ -621,6 +621,7 @@ fn in_isolate(
         return Some(body);
     };
 
+    isolate::starts(scope);
     watchdog::add(running, started);
     scope.set_slot(RefCell::new(RunState::new(
         &program.limits,
@@ -986,8 +987,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn running(tenant: u32) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
+        running_within(&Limits::default(), tenant)
+    }
+
+    fn running_within(
+        limits: &Limits,
+        tenant: u32,
+    ) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
         let (said, hears) = mpsc::channel();
-        let limits = Limits::default();
         let running = Arc::new(Running {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
@@ -1050,7 +1057,7 @@ pub(crate) mod tests {
             fail_with(black_box(stack_left), fail);
             black_box(());
         }
-        if !is_alone_and_dies_by(name, say_so) {
+        if !is_alone_with(name, say_so, || ()) {
             return;
         }
         // The first that is heard keeps its locks: a process says this once. Below 6000 in small steps, because only
@@ -1390,13 +1397,14 @@ pub(crate) mod tests {
     /// in one: nothing begins any more in a process that has lost a thread or used up V8's types, and other
     /// tests of this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
-        is_alone_and_dies_by(name, engine::abort)
+        is_alone_with(name, engine::abort, || ())
     }
 
-    /// The same with another end of the process than to abort.
-    fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
+    /// The same with another end of the process than to abort, and with what comes before V8 starts.
+    fn is_alone_with(name: &str, die: fn(&str) -> !, first: impl FnOnce()) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
+            first();
             engine::start(die);
             return true;
         }
@@ -2019,6 +2027,74 @@ pub(crate) mod tests {
         script.run(scope).unwrap().cast()
     }
 
+    fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
+        let code = v8::String::new(scope, code).unwrap();
+        let name = v8::String::empty(scope).into();
+        let origin =
+            v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
+        let script = counts::script(scope, code, &origin).unwrap();
+        script.run(scope).unwrap();
+    }
+
+    /// V8 gives a program pages it has kept of others without a question to us, so its heap can be much larger than what we
+    /// have counted since its last collection.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_large_heap_in_pages_of_others_is_not_asked_to_collect() {
+        // So that V8 makes no full collection of its own accord, after which everything would be counted.
+        let flag = "--initial-old-space-size=512";
+        if !is_alone_with(
+            "run::tests::a_large_heap_in_pages_of_others_is_not_asked_to_collect",
+            engine::abort,
+            || v8::V8::set_flags_from_string(flag),
+        ) {
+            return;
+        }
+        let limits = Limits {
+            heap_bytes: 1024 << 20,
+            ..Limits::default()
+        };
+        // The MiB that were counted, those it has, and how often it has collected because it was asked.
+        let grown = |maps: usize| {
+            let (running, _hears) = running_within(&limits, 0);
+            let program = Program::new("").limits(limits.clone());
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+            let isolate = &mut isolate.isolate;
+            v8::scope!(let scope, isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            isolate::begin(scope);
+            isolate::starts(scope);
+            // The small objects make V8 move the maps to the old ones. From then on their tables are made there too, and
+            // that takes no collection. The buffer is worth one.
+            let start = format!(
+                "const buffer = new ArrayBuffer(1e8);
+                const maps = Array.from({{ length: {maps} }}, () => new Map([[0, 0]]));
+                let last; for (let i = 0; i < 5e6; i++) last = [i]"
+            );
+            evaluate(scope, &start);
+            evaluate(
+                scope,
+                "for (const map of maps) for (let i = 1; i < 4100; i++) map.set(i, i)",
+            );
+            let control = &running.control;
+            control.attach(scope.thread_safe_handle()).unwrap();
+            let (counted, has) = (share.counted() >> 20, share.held(scope).bytes >> 20);
+            let before = counts::counts().collected_when_asked;
+            assert!(control.ask_to_collect(Instant::now()));
+            isolate::collect_if_asked(scope);
+            let asked = counts::counts().collected_when_asked - before;
+            (counted, has, asked)
+        };
+        // It leaves its pages to those after it.
+        grown(1500);
+        let (counted, has, asked) = grown(1000);
+        assert!(counted < 100 && has > 150, "{counted} MiB counted of {has}");
+        assert_eq!(asked, 0);
+        assert_eq!(grown(300).2, 1);
+    }
+
     #[test]
     fn v8_says_when_it_makes_a_full_collection() {
         engine::start(engine::abort);
@@ -2031,13 +2107,10 @@ pub(crate) mod tests {
             v8::scope!(let scope, isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
-            let code = "globalThis.all = Array.from({ length: 1e5 }, () => [])";
-            let code = v8::String::new(scope, code).unwrap();
-            let name = v8::String::empty(scope).into();
-            let origin =
-                v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-            let script = counts::script(scope, code, &origin).unwrap();
-            script.run(scope).unwrap();
+            evaluate(
+                scope,
+                "globalThis.all = Array.from({ length: 1e5 }, () => [])",
+            );
         }
         // How long one takes, and no more: a program with a long one is not asked again.
         let garbage = &running.control.garbage;
