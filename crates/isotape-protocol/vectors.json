@@ -104,7 +104,7 @@
     { "name": "bytes in the file without a length", "bytes": "0d 00 10 00 00 00 00", "error": "truncated" }
   ],
   "toWorker": [
-    {"name": "hello", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00", "message": {"type": "hello"}},
+    {"name": "hello", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00 00", "message": {"type": "hello"}},
     {"name": "start, everything", "kind": 2, "body": "ac 02 09 02 80 01 40 e8 07 90 4e 80 80 40 80 80 80 04 40 01 02 02 61 c8 01 03 a9 03 01 02 02 66 02 e9 00 00 00 00 00 00 0a 01 07 03 a9 03", "message": {"type": "start", "tenant": 300, "environment": 9, "keepReady": "everything", "limits": {"heapMiB": 128, "buffersMiB": 64, "cpuMs": 1000, "wallMs": 10000, "outputBytes": 1048576, "valueBytes": 8388608, "hostCalls": 64}, "code": 1, "modules": [["a", 200], ["Ω", 1]], "host": ["f", "é"], "input": {"array": [{"string": "Ω"}]}}},
     {"name": "start, nothing optional", "kind": 2, "body": "01 00 00 08 00 01 01 00 80 08 01 01 00 00 00 00 00", "message": {"type": "start", "tenant": 1, "keepReady": "nothing", "limits": {"heapMiB": 8, "buffersMiB": 0, "cpuMs": 1, "wallMs": 1, "outputBytes": 0, "valueBytes": 1024, "hostCalls": 1}, "code": 1, "modules": [], "host": [], "input": "undefined"}},
     {"name": "answer with a value", "kind": 3, "body": "05 00 0b 01 02 61 04 02", "message": {"type": "answer", "call": 5, "answer": "value", "value": {"object": [["a", {"number": 1}]]}}},
@@ -120,7 +120,7 @@
     {"name": "load ahead", "kind": 10, "body": "8001 40", "message": {"type": "load-ahead", "heapMiB": 128, "buffersMiB": 64}}
   ],
   "toService": [
-    {"name": "hello", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00", "message": {"type": "hello"}},
+    {"name": "hello", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00 00", "message": {"type": "hello"}},
     {"name": "no sandbox", "kind": 17, "body": "00 0e 73 65 63 63 6f 6d 70", "message": {"type": "unavailable", "what": "sandbox", "message": "seccomp"}},
     {"name": "unavailable for another reason", "kind": 17, "body": "01 12 6e 6f 20 6d 65 6d 6f 72 79", "message": {"type": "unavailable", "what": "other", "message": "no memory"}},
     {"name": "call", "kind": 18, "body": "c8 01 01 0e 00 00 00 00 00 00 00 00 0a 03 07 03 a9 03 03 01", "message": {"type": "call", "call": 200, "fn": 1, "size": 282, "value": {"array": [{"string": "Ω"}, {"bool": true}, "null"]}}},
@@ -157,11 +157,11 @@
     {"name": "back", "kind": 23, "body": "", "message": {"type": "back"}}
   ],
   "wrongToWorker": [
-    {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 01 00 00 00", "error": "no-hello"},
-    {"name": "greeting cut", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00", "error": "no-hello"},
-    {"name": "another version", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00 00", "error": "wrong-version"},
-    {"name": "another version, and another layout after it", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 01 00 00 07", "error": "wrong-version"},
-    {"name": "hello with more", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00 00", "error": "trailing-bytes"},
+    {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 02 00 00 00", "error": "no-hello"},
+    {"name": "greeting cut", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00", "error": "no-hello"},
+    {"name": "another version", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00", "error": "wrong-version"},
+    {"name": "another version, and another layout after it", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 01 00 00 07", "error": "wrong-version"},
+    {"name": "hello with more", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00 00 00", "error": "trailing-bytes"},
     {"name": "start that keeps ready what nobody knows", "kind": 2, "body": "01 00 03 08 00 01 01 00 80 08 01 01 00 00 00 00 00", "error": "bad-field"},
     {"name": "start cut in its limits", "kind": 2, "body": "01 00 01 08 00", "error": "truncated"},
     {"name": "start with 4 billion modules", "kind": 2, "body": "01 00 01 08 00 01 01 00 80 08 01 01 ff ff ff ff 0f 00", "error": "truncated"},
@@ -180,11 +180,11 @@
     {"name": "load ahead with more than the limits", "kind": 10, "body": "8001 40 00", "error": "trailing-bytes"}
   ],
   "wrongToService": [
-    {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 01 00 00 00", "error": "no-hello"},
-    {"name": "greeting cut", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00", "error": "no-hello"},
-    {"name": "another version", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00 00", "error": "wrong-version"},
-    {"name": "another version, and another layout after it", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 01 00 00 07", "error": "wrong-version"},
-    {"name": "hello with more", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00 00", "error": "trailing-bytes"},
+    {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 02 00 00 00", "error": "no-hello"},
+    {"name": "greeting cut", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00", "error": "no-hello"},
+    {"name": "another version", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00", "error": "wrong-version"},
+    {"name": "another version, and another layout after it", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 01 00 00 07", "error": "wrong-version"},
+    {"name": "hello with more", "kind": 1, "body": "69 73 6f 74 61 70 65 00 02 00 00 00 00", "error": "trailing-bytes"},
     {"name": "unavailable for a reason there is not", "kind": 17, "body": "02 00", "error": "bad-field"},
     {"name": "unavailable with more", "kind": 17, "body": "00 00 00", "error": "trailing-bytes"},
     {"name": "a place of long bytes that are not there", "kind": 18, "body": "00 00 0e 10 00 00 00 00 00 01 00 0a 00", "error": "bad-field"},
@@ -192,6 +192,12 @@
     {"name": "a place that is no multiple of 8", "kind": 18, "body": "00 00 0e 14 00 00 00 00 00 01 00 0a 00", "error": "bad-field"},
     {"name": "a place before the value", "kind": 18, "body": "00 00 0e 08 00 00 00 00 00 01 00 0a 00", "error": "bad-field"},
     {"name": "a place in the middle of the value", "kind": 18, "body": "00 00 0a 01 0e 00 00 00 00 00 00 00 00 00", "error": "unknown-tag"},
+    {"name": "an array that does not say where its longest bytes are", "kind": 18, "body": "00 00 0a 00", "error": "bad-field"},
+    {"name": "an object that does not say it", "kind": 18, "body": "00 00 0b 00", "error": "bad-field"},
+    {"name": "a text that says it", "kind": 18, "body": "00 00 0e 00 00 00 00 00 00 00 00 07 00", "error": "bad-field"},
+    {"name": "bytes that say it, and are not long", "kind": 18, "body": "00 00 0e 00 00 00 00 00 00 00 00 09 00", "error": "bad-field"},
+    {"name": "said twice", "kind": 18, "body": "00 00 0e 00 00 00 00 00 00 00 00 0e 00 00 00 00 00 00 00 00 0a 00", "error": "unknown-tag"},
+    {"name": "ended ok with an array that does not say it", "kind": 19, "body": "00 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "error": "bad-field"},
     {"name": "a place cut", "kind": 18, "body": "00 00 0e 10 00 00", "error": "truncated"},
     {"name": "call without a value", "kind": 18, "body": "00 00", "error": "truncated"},
     {"name": "call with two values", "kind": 18, "body": "00 00 01 01", "error": "trailing-bytes"},

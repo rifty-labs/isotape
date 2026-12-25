@@ -119,12 +119,6 @@ function valueOf(run: Run, fn?: number, length = random.below(12) === 0 ? 200_00
   return { value, seed, size: readValue(new Reader(writer.finish().subarray(HEADER_BYTES)), Infinity).size };
 }
 
-/** With where its long bytes are in front, or without. */
-function write(writer: Writer, value: unknown): void {
-  if (random.below(4) === 0) writeValue(writer, value, () => undefined);
-  else writeWorkerValue(writer, value);
-}
-
 interface Call {
   readonly id?: number;
   readonly fn?: number;
@@ -147,7 +141,7 @@ function call(run: Run, over: Call = {}): void {
   send(Kind.call, run.id, (writer) => {
     writer.varint(id);
     writer.varint(fn);
-    write(writer, value);
+    writeWorkerValue(writer, value);
   }, over.keep);
 }
 
@@ -198,7 +192,7 @@ function finish(run: Run): void {
   }
   end(run, (writer) => {
     writer.u8(0);
-    write(writer, value);
+    writeWorkerValue(writer, value);
   }, "", false, random.below(3) === 0);
 }
 
@@ -231,7 +225,7 @@ const attacks: ((run: Run) => void)[] = [
   (run) => {
     for (let i = 0; i <= run.hostCalls; i++) call(run);
   },
-  (run) => send(Kind.call, run.id, (writer) => (writer.varint(nextCall++), writer.varint(0), write(writer, new Uint8Array(run.valueBytes)))),
+  (run) => send(Kind.call, run.id, (writer) => (writer.varint(nextCall++), writer.varint(0), writeWorkerValue(writer, new Uint8Array(run.valueBytes)))),
   // Its long bytes are not where it says.
   (run) => {
     const { value } = valueOf(run, 0, LONG);
@@ -242,6 +236,13 @@ const attacks: ((run: Run) => void)[] = [
       writeWorkerValue(writer, value, (longest) => ({ ...longest, ...lie }));
     });
   },
+  // It does not say where they are, or that there are none.
+  (run) =>
+    send(Kind.call, run.id, (writer) => {
+      writer.varint(nextCall++);
+      writer.varint(0);
+      writeValue(writer, valueOf(run, 0).value, () => undefined);
+    }),
   // Each fits, all together do not. At once, or the first has its answer before the next one is there.
   (run) => {
     for (let i = 0; i < 3; i++) call(run, { length: run.valueBytes >> 1, anyway: true });

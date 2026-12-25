@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { ProtocolError } from "../../src/protocol/errors.ts";
 import {
   type Answer,
   Kind,
+  PROTOCOL_VERSION,
   readCall,
   readEnded,
   readHello,
@@ -111,6 +113,30 @@ for (const { name, kind, body: bytes, error } of vectors.wrongToService) {
     assert.throws(() => read(kind, hex(bytes)), { name: "ProtocolError", reason: error });
   });
 }
+
+/** What crosses in the vectors, without the names of the cases. */
+function format(): string {
+  return JSON.stringify(vectors, (key, value) => (key === "name" || key === "about" ? undefined : value));
+}
+
+test("the format of the messages does not change without the number of the protocol", () => {
+  const known = { version: 2, vectors: "0d832b593947b1624e5b1b151a6a98aca7c0a1871370e33e45ae753d1001af71" };
+  const now = { version: PROTOCOL_VERSION, vectors: createHash("sha256").update(format()).digest("hex") };
+  assert.deepEqual(
+    now,
+    known,
+    "vectors.json is not the one that this number was given to. If messages look different now, or mean something else, raise " +
+      "PROTOCOL_VERSION by one in crates/isotape-protocol/src/message.rs and in packages/isotape/src/protocol/messages.ts, and in the " +
+      "greetings of vectors.json. Then write number and hash here. Write the hash alone only if you have added cases for what was true before.",
+  );
+});
+
+test("every kind of message has a vector, so a new one cannot come unseen", () => {
+  const seen = new Set([...vectors.toWorker, ...vectors.toService].map(({ kind }) => kind));
+  // The body of these two is what somebody has given, as it is.
+  const { bytes, environment, ...others } = Kind;
+  assert.deepEqual(Object.entries(others).filter(([, kind]) => !seen.has(kind)), []);
+});
 
 test("no text of an error is longer than 8192 units", () => {
   const ended = (units: number) =>

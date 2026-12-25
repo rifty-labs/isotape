@@ -99,7 +99,7 @@ test("a client and a worker that speak another protocol: a run is refused, and t
   // Somebody has copied one of the two from another release, and the versions in the packages do not show it.
   const file = join(project.folder, "node_modules/isotape/dist/protocol/messages.js");
   const text = readFileSync(file, "utf8");
-  const other = text.replace("const PROTOCOL_VERSION = 1;", "const PROTOCOL_VERSION = 2;");
+  const other = text.replace(/const PROTOCOL_VERSION = \d+;/, "const PROTOCOL_VERSION = 1;");
   assert.notEqual(other, text);
   writeFileSync(file, other);
   project.write("try.mjs", TRY);
