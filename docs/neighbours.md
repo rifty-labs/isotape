@@ -25,9 +25,9 @@ tenants,** and gets around most of what is said here. So bound how many names on
 
 ## How long can others make a run wait?
 
-**Short:** with `maxProcesses` at least as high as `maxRuns`, as by default, a run never waits for programs of others to
-end, but for its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs`.
-Waiting is in `usage.waitedMs` and counts against no limit. A `signal` ends it.
+**Short:** with `maxProcesses` above `maxRuns`, as by default, a run never waits for programs of others to end, but for
+its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs`. Waiting is
+in `usage.waitedMs` and counts against no limit. A `signal` ends it.
 
 ### In the line for a place
 
