@@ -1692,8 +1692,8 @@ next `input`.
   linux-x64 and macOS). 3.5 of them are for programs, as said above: 20 runs at once with the default `heapMiB` of 128. In the
   default placement runs of a tenant that no longer fit into its process wait. This does not bound what a tenant holds: beside a program that
   takes more than counts, each next run can get a process of its own, see the next point. So plan with `maxRunsPerTenant` × `heapMiB` for each tenant.
-- **Each program has its own part of the room for [machine code](#limits), and nobody can take that from it:** an eighth of
-  its `heapMiB` and 48 on x64, a sixteenth on arm64. With the default `heapMiB` of 128 that is 22 MiB, or 11 on arm64. It gets
+- **Each program has its own part of the room for [machine code](#limits), and nobody can take that from it:** its `heapMiB` plus 48,
+  divided by 8 on x64 and by 16 on arm64, in whole quarters of a MiB. With the default `heapMiB` of 128 that is 22 MiB, or 11 on arm64. It gets
   more while there is room. When the room gets short, those with more than their part make way, one after the other: first
   the tenant whose programs have the most beyond their parts together, and of those the program with the most. (If another one has nearly as much and
   they open more at that very moment, it can be that one.) So a program within
@@ -1711,7 +1711,7 @@ next `input`.
   The same can happen to a program that finds no room while it is within 16 MiB of its own `heapMiB`: it is told to stop and does not wait. And
   it can happen if a program compiles a regular expression with many MiB of machine code, or several do at the same moment: one can need more than 80 MiB in one piece, and V8 does not
   hear while it compiles one. Each time that a program finds no room, now and then also for something else on its heap, it waits up to half a second for those that were told to stop, or for one that
-  takes its room first, also for another tenant's. That counts for its own `wallMs`. One that has made a WebAssembly module can also wait so for faster
+  takes its room first, also for another tenant's. That counts for its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster
   code of its JavaScript, each time that V8 tries to make some, though it could do without.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with
   up to twice what it has left, and be ended for that.

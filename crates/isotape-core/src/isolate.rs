@@ -49,7 +49,7 @@ impl Watched {
         self.running.control.stop(Stop::Limit(Limit::Memory));
     }
 
-    /// The same for a part of a collection, between which the program goes on.
+    /// V8 is about to do a part of a collection, or all of it. That can be for a buffer that was refused.
     fn collecting_a_part(&self) {
         if self.array_buffers.collecting() {
             self.share.collects_for_a_refused_request();
