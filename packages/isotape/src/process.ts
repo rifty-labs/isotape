@@ -155,6 +155,13 @@ export interface Owner extends HeldOwner {
   handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
+  /**
+   * The process holds too much memory, and all its runs have to stop. It is one of all tenants. `tenants`: whoever has ever had a run
+   * in it, as `numberOf` has them, for whoever filled it may be gone. Said once.
+   */
+  allHaveToGo(tenants: Iterable<number>): void;
+  /** A run of this tenant is over, and no other was ever in its process. `isWell`: that did not come near the bound on its memory. */
+  ranAlone(tenant: string, isWell: boolean): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
   /** The process has ended, and every run in it is settled. */
@@ -179,7 +186,7 @@ export class WorkerProcess implements ChildOwner, Place {
   isJustGiven = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
-  /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. */
+  /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. Not set if the process names nobody. */
   wornBy: number | undefined;
   readonly isForOne: boolean;
 
@@ -210,6 +217,10 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #mostTenants: number;
   readonly #room: TextRoom;
   #heapMiB = 0;
+  /** It is for one run, and has said that it is worn out, and not by what was left in V8: that program has made it hold too much, or nearly. */
+  #wasNearBound = false;
+  /** It has said so of all its runs. */
+  #allHaveToGo = false;
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
@@ -512,7 +523,7 @@ export class WorkerProcess implements ChildOwner, Place {
     if (tenant === undefined) {
       const own = numberOf(name);
       let number = own;
-      while (this.#numbers.has(number) || (this.#everSent.get(number) ?? own) !== own) number = (number + 1) >>> 0;
+      while (this.#numbers.has(number) || (this.#everSent.get(number) ?? own) !== own) number = (number + 1) >>> 0 || 1;
       this.#numbers.add(number);
       const share = this.#room.join(name);
       tenant = { name, own, number, isSent: false, texts: new Map(), kept: new Map(), share, textBytes: 0, runs: 0, recent: [] };
@@ -529,8 +540,9 @@ export class WorkerProcess implements ChildOwner, Place {
     if (this.#everSent.size >= this.#mostTenants && !this.isLeaving) this.#leaves(Infinity);
   }
 
-  /** What `numberOf` gives for the tenant that the worker calls so. It may only name those that it was sent. */
-  #numberOf(number: number): number {
+  /** What `numberOf` gives for the tenant that the worker calls so. It may only name those that it was sent, or 0: nobody. */
+  #numberOf(number: number): number | undefined {
+    if (number === 0) return undefined;
     const own = this.#everSent.get(number);
     if (own === undefined) throw new ProtocolError("unknown-tenant");
     return own;
@@ -654,7 +666,8 @@ export class WorkerProcess implements ChildOwner, Place {
       if (message.type === "worn-out") {
         const by = this.#numberOf(message.tenant);
         // One for a run alone had nobody else in it. Any other counts, also if it takes no more runs already.
-        if (!this.isForOne) this.wornBy = by;
+        if (!this.isForOne) this.wornBy ??= by;
+        else if (by === undefined) this.#wasNearBound = true;
       }
       this.#leaves(message.type === "worn-out" ? Infinity : performance.now());
       if (this.idle) this.end();
@@ -699,7 +712,19 @@ export class WorkerProcess implements ChildOwner, Place {
   #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
     const { type } = message.outcome;
     if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
-    run.end(message);
+    if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.#allHaveToGo) {
+      this.#allHaveToGo = true;
+      // Before its end reaches the service, which may start the next run of any of them then.
+      this.#owner.allHaveToGo(this.#everSent.values());
+    }
+    run.end(message, this.#given === 1);
+    // One that was stopped for working memory or machine code was chosen for what it had itself, so nobody has to be kept from it.
+    const isWell = !this.#wasNearBound && !(type === "limit" && message.outcome.limit === "process-memory-of-all");
+    // In a process of all it is known who filled it if nobody else was ever there. And one that was cancelled, or never began, has
+    // proved nothing.
+    if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#everSent.size === 1) {
+      this.#owner.ranAlone(run.request.tenant, isWell);
+    }
     const { stays, makesForms } = message;
     if (stays || makesForms) {
       this.#staying.set(run.id, { tenant: run.request.tenant, makesForms, since: performance.now(), places: [] });
@@ -907,6 +932,8 @@ export class WorkerProcess implements ChildOwner, Place {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
         else run.reject(this.#child.refusal(reason));
+        // The system may have ended it for all that it took.
+        if (this.isForOne && this.#wasNearBound) this.#owner.ranAlone(run.request.tenant, false);
       }
       this.#free(run);
     }

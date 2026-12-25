@@ -59,14 +59,19 @@ fn sides() -> Vec<Side> {
 
     let core = add("isotape-core, as it is", "isotape-core", &[], 0, false);
     add("the same again", "isotape-core", &[], core, false);
-    if let Some(harness) = unpatched("PRICE_UNPATCHED_HARNESS") {
-        add(
-            "unpatched main",
-            "isotape-core",
-            &[("BENCH_HARNESS", &harness)],
-            core,
-            false,
-        );
+    for (name, variable) in [
+        ("unpatched main", "PRICE_UNPATCHED_HARNESS"),
+        ("unpatched main before #219", "PRICE_BEFORE_HARNESS"),
+    ] {
+        if let Some(harness) = unpatched(variable) {
+            add(
+                name,
+                "isotape-core",
+                &[("BENCH_HARNESS", &harness)],
+                core,
+                false,
+            );
+        }
     }
     for (name, parts) in [
         ("without malloc's count", "malloc"),
@@ -100,7 +105,14 @@ fn sides() -> Vec<Side> {
     );
 
     let node = add("isotape from Node, as it is", CLIENT, &[], 0, true);
-    sides_base(&mut add, node, unpatched("PRICE_UNPATCHED_WORKER"));
+    let workers = [
+        ("unpatched main", unpatched("PRICE_UNPATCHED_WORKER")),
+        (
+            "unpatched main before #219",
+            unpatched("PRICE_BEFORE_WORKER"),
+        ),
+    ];
+    sides_base(&mut add, node, workers);
     add("bare V8 to its result", "bare-result", &[], node, false);
     add(
         "isotape-core for the same run",
@@ -116,18 +128,14 @@ fn sides() -> Vec<Side> {
 fn sides_base(
     add: &mut impl FnMut(&str, &'static str, &[(&'static str, &str)], usize, bool) -> usize,
     node: usize,
-    unpatched: Option<String>,
+    workers: [(&str, Option<String>); 2],
 ) {
     const WITHOUT: &str = "ISOTAPE_WITHOUT";
     add("the same again", CLIENT, &[], node, true);
-    if let Some(worker) = unpatched {
-        add(
-            "unpatched main",
-            CLIENT,
-            &[("BENCH_WORKER", &worker)],
-            node,
-            true,
-        );
+    for (name, worker) in workers {
+        if let Some(worker) = worker {
+            add(name, CLIENT, &[("BENCH_WORKER", &worker)], node, true);
+        }
     }
     for (name, parts) in [
         ("without the lock on system calls", "lock"),
@@ -138,9 +146,10 @@ fn sides_base(
         ("without JSON/WebAssembly wrappers", "wrappers"),
         ("without the watchdog", "watchdog"),
         ("without looks at the processes", "looks"),
+        ("without the bound on the process", "bound"),
         (
             "without all of these",
-            "lock,malloc,heap,pages,code,wrappers,watchdog,looks",
+            "lock,malloc,heap,pages,code,wrappers,watchdog,looks,bound",
         ),
     ] {
         add(name, CLIENT, &[(WITHOUT, parts)], node, true);

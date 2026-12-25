@@ -102,6 +102,10 @@
 //! - Run machine code of its own: V8 needs memory it can write and then execute, so an owned
 //!   process has it too.
 //! - Use processor time and memory without a limit. Ending it is the service's part.
+//! - Read what the kernel says about this process in `/proc/self/status`: its memory, user, groups and settings,
+//!   the number of its starter, and how many signals wait for all processes of this user. The worker watches its memory by that.
+//!   It stays one file: `pread64` works for that number only. A process that closes it can have the number for memory of its own instead,
+//!   which it can read anyway.
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
 //!   number that a filter cannot tell from another one. So two owned processes can signal to each other: one starts and
@@ -144,8 +148,8 @@
 //! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it is one
 //! for each place in the table, which is as large as that of the service.
 //!
-//! The lock is 11 system calls: 2 to know the thread, 2 settings, 3 to find the environment, 2 to
-//! report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
+//! The lock is 14 system calls: 3 to open the file with the memory of the process and to try it, 2 to know the
+//! thread, 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
 //! system call. Calling JavaScript makes none.
 //!
 //! # macOS
@@ -276,6 +280,48 @@ pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavail
     })
 }
 
+/// How much memory this process has. A locked process cannot ask for that in the usual ways, so
+/// [`lock_down`] gives one of these.
+///
+/// ```standalone_crate,ignore-x86_64-apple,ignore-aarch64-unknown-linux
+/// # use std::io::{stderr, stdin, stdout};
+/// # use std::os::fd::AsFd;
+/// # let (input, output, errors) = (stdin(), stdout(), stderr());
+/// # // SAFETY: this program uses no other descriptor, and nothing has looked at the environment.
+/// # let closed = unsafe {
+/// #     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
+/// # };
+/// # // SAFETY: this program uses no environment from here on.
+/// # let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_down(closed) });
+/// let mut memory = locked.expect("a sandbox");
+/// let before = memory.held()?;
+/// let bytes = vec![1_u8; 64 << 20];
+/// assert!(memory.held()? > before, "{} bytes", bytes.len());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct OwnMemory(system::OwnMemory);
+
+impl OwnMemory {
+    /// THROWAWAY: for a measurement of a worker that has no lock.
+    #[doc(hidden)]
+    pub fn without_a_lock() -> io::Result<Self> {
+        system::OwnMemory::open().map(Self)
+    }
+
+    /// Bytes that nobody else has: neither the pages of program files count nor memory that is shared. On Linux
+    /// it is `RssAnon`, `VmSwap` and `VmPTE` of `/proc/self/status`, on macOS what the system calls the
+    /// footprint. One system call.
+    ///
+    /// # Errors
+    ///
+    /// The system does not answer, or not with these figures. [`lock_down`] has asked once, so that says that
+    /// something has broken since.
+    pub fn held(&mut self) -> io::Result<u64> {
+        self.0.held()
+    }
+}
+
 /// Locks this process, with all its threads, until it ends. What was opened since
 /// [`close_inherited`] stays open, but for sockets on macOS. The [crate's documentation](crate) says
 /// when to call it.
@@ -297,9 +343,9 @@ pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavail
 /// The process has no io_uring, no shared mapping of a file that was opened for writing, and no
 /// thread with its own table of descriptors. The lock would not cover them; see "When to call
 /// it" in the [crate's documentation](crate).
-pub unsafe fn lock_down(closed: Closed) -> Result<(), Unavailable> {
+pub unsafe fn lock_down(closed: Closed) -> Result<OwnMemory, Unavailable> {
     // SAFETY: the contract is the same.
-    unsafe { system::lock_down(&closed.kept) }
+    unsafe { system::lock_down(&closed.kept) }.map(OwnMemory)
 }
 
 /// Locks the process that starts workers, until it ends, and every process it starts. It runs no guest

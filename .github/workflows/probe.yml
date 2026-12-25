@@ -30,16 +30,21 @@ jobs:
         with:
           node-version: 24.14.1
       - run: rustup toolchain install
-      - name: Build the same commit without the switches
+      - name: Build the same commit without the switches, and main before 219
         env:
           RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
         run: |
-          git worktree add -q --detach "$RUNNER_TEMP/plain" 21c54a8624aeef1a3faeccf282eccef3c6df85bd
-          cd "$RUNNER_TEMP/plain" && cargo build --locked --release -p isotape-bench -p isotape-worker
+          git worktree add -q --detach "$RUNNER_TEMP/plain" 33f395ced88d94074837955da3f0292785b6723d
+          git worktree add -q --detach "$RUNNER_TEMP/before" 33f395ced88d94074837955da3f0292785b6723d~1
+          for tree in plain before; do
+            (cd "$RUNNER_TEMP/$tree" && cargo build --locked --release -p isotape-bench -p isotape-worker)
+          done
       - name: Measure
         env:
           PRICE_UNPATCHED_HARNESS: ${{ runner.temp }}/plain/target/release/isotape-bench
           PRICE_UNPATCHED_WORKER: ${{ runner.temp }}/plain/target/release/isotape-worker
+          PRICE_BEFORE_HARNESS: ${{ runner.temp }}/before/target/release/isotape-bench
+          PRICE_BEFORE_WORKER: ${{ runner.temp }}/before/target/release/isotape-worker
         run: |
           lscpu | grep 'Model name'
           cargo run -p isotape-bench -- price ${{ matrix.scenarios }} | tee -a "$GITHUB_STEP_SUMMARY"

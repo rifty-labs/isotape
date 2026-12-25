@@ -1,11 +1,14 @@
 mod check;
 mod checker;
+mod memory;
 mod ports;
 mod trial;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+
+pub(crate) use memory::OwnMemory;
 
 use crate::Unavailable;
 
@@ -119,7 +122,7 @@ fn unblock_faults() -> io::Result<()> {
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<OwnMemory, Unavailable> {
     // SAFETY: has no requirement.
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err(Unavailable::NotMainThread);
@@ -141,7 +144,8 @@ pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };
     ports::none_left()?;
-    check::run()
+    check::run()?;
+    OwnMemory::open().map_err(failed("to say how much memory the worker has"))
 }
 
 /// See [`crate::lock_starter`]. No rules: what this process starts would inherit them, and could not lock itself.

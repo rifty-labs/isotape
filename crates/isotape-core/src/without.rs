@@ -20,6 +20,7 @@ parts! {
     Wrappers = "wrappers",
     Watchdog = "watchdog",
     Looks = "looks",
+    Bound = "bound",
 }
 
 pub const VARIABLE: &str = "ISOTAPE_WITHOUT";

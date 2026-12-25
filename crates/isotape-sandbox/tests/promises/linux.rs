@@ -45,6 +45,7 @@ pub fn main() -> ExitCode {
             shared_memory,
             stopped,
             libraries,
+            own_memory,
             clocks,
             cannot_lock,
             wrong_thread,
@@ -86,6 +87,7 @@ pub fn main() -> ExitCode {
             it_goes_on_after_it_was_stopped,
             an_abort_still_looks_like_one,
             what_libraries_do_without_ends_nothing,
+            it_can_ask_how_much_memory_it_has,
             clocks_work_without_the_fast_path,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
@@ -452,7 +454,9 @@ fn it_cannot_read_or_change_others() {
 fn inherited(args: &[String]) {
     match &args[0][..] {
         "free" => {}
-        "locked" => lock(&[]),
+        "locked" => {
+            lock(&[]);
+        }
         // Linux before 5.9, and containers of that time.
         "locked-one-by-one" => {
             forbid(libc::SYS_close_range, libc::ENOSYS);
@@ -1230,7 +1234,7 @@ fn exactly(
 fn arguments(_: &[String]) {
     // SAFETY: neither has a requirement.
     let (own, parent) = unsafe { (libc::getpid() as u64, libc::getppid() as u64) };
-    lock(&[]);
+    let _open = lock(&[]);
     go_on_after_refusals();
     const HIGH: u64 = 1 << 32;
     let signed = |value: i64| value as u64;
@@ -1392,11 +1396,44 @@ fn arguments(_: &[String]) {
             );
         }
     }
+    // One descriptor, from its beginning: what the kernel says about this process, and nothing else.
+    let mut text = [0_u8; 6];
+    let into = &raw mut text as u64;
+    let read = |fd, at| (libc::SYS_pread64, [fd, into, 6, at, 0, 0]);
+    let open: Vec<u64> = (0..1024)
+        .filter(|fd| {
+            let (number, args) = read(*fd, 0);
+            !is_refused(number, args)
+        })
+        .collect();
+    let [status] = open[..] else {
+        panic!("pread64 is open for {open:?}")
+    };
+    assert_eq!(&text, b"Name:\t");
+    exactly(&[0], 0..256, |at| read(status, at));
+    exactly(&[], (8..64).map(|bit| 1 << bit), |at| read(status, at));
     // The rule leaves it to the kernel that a thread clock is one of this process.
     let foreign = signed((!(parent as i64) << 3) | 6);
     let error = call(libc::SYS_clock_gettime, [foreign, 0, 0, 0, 0, 0]).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     say("as listed");
+}
+
+fn own_memory(_: &[String]) {
+    let mut memory = lock(&[]);
+    let before = memory.held().unwrap();
+    // A release build leaves them out else.
+    let bytes = std::hint::black_box(vec![1_u8; 64 << 20]);
+    let with_them = memory.held().unwrap();
+    assert!(with_them > before, "{before} {with_them}");
+    drop(bytes);
+    let after = memory.held().unwrap();
+    assert!(after < with_them, "{with_them} {after}");
+    say("asked");
+}
+
+fn it_can_ask_how_much_memory_it_has() {
+    run("own_memory", &[]).assert_ok("asked\n");
 }
 
 fn arguments_are_checked() {

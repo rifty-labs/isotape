@@ -577,6 +577,7 @@ impl Control {
         self.memory.javascript.goes();
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
+        self.memory.ends();
         let mut state = self.lock();
         let times = self.times(&state);
         let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {
@@ -619,6 +620,8 @@ impl Control {
 
     /// Ends a run whose thread will not.
     pub(crate) fn give_up(&self) -> GivenUp {
+        // What it holds comes back with the end of the process.
+        self.memory.ends();
         let mut state = self.lock();
         let times = self.times(&state);
         let stopped = match std::mem::replace(&mut state.phase, Phase::Finished) {

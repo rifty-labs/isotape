@@ -16,6 +16,7 @@ use mach2::vm_prot::VM_PROT_NONE;
 use mach2::vm_statistics::VM_FLAGS_ANYWHERE;
 
 use super::printed;
+use crate::process::Known;
 
 /// Bytes in memory that can be mapped many times. Each mapping sees the original bytes and
 /// keeps its own writes.
@@ -26,6 +27,8 @@ use super::printed;
 pub(crate) struct SharedMemory {
     original: NonNull<c_void>,
     len: usize,
+    /// The system counts it as memory of this process, unlike a file in memory on Linux.
+    _known: Known,
 }
 
 // SAFETY: the original is read-only from the end of `Filling::finish` to `drop`, and it belongs to this
@@ -61,7 +64,11 @@ impl Filling {
         let original =
             NonNull::new(start).ok_or_else(|| io::Error::other("mmap returned address 0"))?;
         Ok(Self {
-            shared: SharedMemory { original, len },
+            shared: SharedMemory {
+                original,
+                len,
+                _known: Known::new(len),
+            },
             written: 0,
         })
     }

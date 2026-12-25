@@ -1,7 +1,7 @@
 /** What the service bears from a worker process that a program owns. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,7 @@ import { heapOf } from "../src/schedule.ts";
 import { Setup } from "../src/setup.ts";
 import { Starter } from "../src/starter.ts";
 import { numberOf } from "../src/tenant-number.ts";
+import { attacker, starterOf } from "./attackers.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -30,18 +31,6 @@ const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
 after(() => rmSync(folder, { recursive: true }));
 
-function attacker(name: string): string {
-  const file = join(folder, name.replaceAll(" ", "-"));
-  // Once: the starter may be starting it for the test before this one, and then the system lets nobody write to it.
-  if (existsSync(file)) return file;
-  // The process starts with an empty environment, so nothing can look for `node`.
-  writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${import.meta.dirname}/attacker.ts' '${name}'\n`);
-  chmodSync(file, 0o755);
-  return file;
-}
-
-/** Starts attackers. */
-const starterOf = (name: string) => new Starter(workerBinary(), attacker(name));
 /** The same for processes without a pool, which would end it. */
 function lonely(t: TestContext, name: string): Starter {
   const starter = starterOf(name);
@@ -385,7 +374,7 @@ test("a process may take runs after one that ended at a limit, and leave for tha
 function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}, isForOne = false) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, allHaveToGo() {}, ranAlone() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
   const worker = new WorkerProcess(lonely(t, name), false, "a", owner, undefined, isForOne);
   worker.launch();
   t.after(() => worker.end());
@@ -508,7 +497,7 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   const full = start("full");
   await assert.rejects(full.setup.result, {
     code: "ISOTAPE_SETUP_FAILED",
-    message: /^The process of the setup held too much memory as a whole, and none of its `limits` is the reason\. /,
+    message: /^The process of the setup held too much working memory, machine code or memory in all, and none of its `limits` is the reason\. /,
   });
   await Promise.all([unlocked.gone, early.gone, full.gone]);
 });
@@ -987,6 +976,27 @@ for (const isForOne of [false, true]) {
   });
 }
 
+test("a process may be worn out and not know by whom", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by no tenant");
+  void run("a");
+  const [process] = all();
+  await until(() => process!.isLeaving);
+  // Nobody gets processes of its own for that, and the run goes on.
+  assert.deepEqual([process!.wornBy, pool.state.turns.marked.size, process!.isEnding], [undefined, 0, false]);
+  void run("a");
+  assert.equal(all().at(-1)!.isForOne, false);
+});
+
+test("who wears out a process is kept from the others also if that was near its bound before", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by no tenant, and then by its own");
+  void run("a");
+  const [process] = all();
+  await until(() => process!.wornBy !== undefined);
+  assert.deepEqual([...pool.state.turns.marked], [numberOf("a")]);
+  void run("a");
+  assert.equal(all().at(-1)!.isForOne, true);
+});
+
 test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
   const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });
   for (const result of await Promise.all([run("a"), run("b")])) {
@@ -1105,7 +1115,7 @@ const phases: Record<string, (t: TestContext) => Promise<{ worker: WorkerProcess
 /** A process that takes the place of one that does not go. */
 function waiting(t: TestContext) {
   const { worker: old } = lone(t, "endless");
-  const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
+  const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, allHaveToGo() {}, ranAlone() {}, moved() {}, released() {}, step: (change) => change(), gone() {} };
   const worker = new WorkerProcess(lonely(t, "endless"), false, "a", owner);
   old.successor = worker;
   t.after(() => worker.end());

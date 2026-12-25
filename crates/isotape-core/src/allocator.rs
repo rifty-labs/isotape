@@ -22,6 +22,8 @@ const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 pub(crate) struct Budget {
     limit: usize,
     used: AtomicUsize,
+    /// All that was given back so far. Beside `used`, which is written then anyway.
+    let_go: AtomicUsize,
     refusal: Refusal,
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
@@ -101,6 +103,7 @@ impl Budget {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
+            let_go: AtomicUsize::new(0),
             refusal: Refusal::default(),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
@@ -134,6 +137,11 @@ impl Budget {
 
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes of buffers the program has given back since it began.
+    pub(crate) fn let_go(&self) -> usize {
+        self.let_go.load(Ordering::Relaxed)
     }
 
     /// For a buffer that does not come from the allocator. `None` if it goes over the limit. V8 has not asked,
@@ -178,6 +186,7 @@ impl Budget {
 
     pub(crate) fn release(&self, len: usize) {
         self.used.fetch_sub(len, Ordering::Relaxed);
+        self.let_go.fetch_add(len, Ordering::Relaxed);
     }
 
     /// Counts one more buffer in pages of its own, with `len` addresses.
