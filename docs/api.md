@@ -1438,10 +1438,16 @@ next `input`.
   again. These copies have room for an eighth of the heap that Node allows your service, in all `Isotape` objects of a
   thread together. With 4 GiB of heap that is 512 MiB; `v8.getHeapStatistics().heap_size_limit` says how much heap there is, and
   `node --max-old-space-size` changes it. A character takes one byte, or two if the text has one beyond U+00FF, and each text counts 4 KiB
-  more, or twice the length of the tenant's name. When the room is full, texts of the tenant that has the most in all processes
-  leave first, those not used for the longest time before its others. So a tenant with ever new texts pushes out its own and not those of tenants that have
-  less. No run fails for it: a text that has left is sent and compiled again, which takes time. If all
-  others have little and the room is still full, that happens at each run of the one with the most. Texts of runs on their way to a process come on top here too.
+  more, or twice the length of the tenant's name. When the room is full and tenants have more than an eighth of it in all processes together, the
+  one with the most gives way first, with its texts not used for the longest time. So a tenant with ever new texts takes at most an eighth
+  from the others, and then pushes out its own. If nobody has more than an eighth, the texts not used for the longest time leave, whoever they belong to.
+  No run fails for it: a text that has left is sent and compiled again. Texts of runs on their way to a process come on top here too.
+- **One customer with many tenant names** can push out more than an eighth, since isotape does not know that they belong together. To push out the text
+  of an active tenant with at most an eighth, it has to bring as much as the whole room holds between two runs of that tenant, and again before each
+  further one. That run then takes longer by the time to send and compile its program, some milliseconds for 50 KB and more for a larger one. No run
+  is lost. The same goes for the 64 MiB of one shared process. A larger heap for Node makes the room larger, and a bound
+  on `code` and `modules` in your service makes it more work to fill. If you give one customer many names, bound how many.
+  With a process for each tenant, idle ones end after `idleProcessMs`, and their texts leave the room with them.
 - What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
   but not what. To somebody who knows how large a program is, the size can be a hint. With the default placement it can
   notice this only of the room for all processes, when that is full.

@@ -334,19 +334,21 @@ export function broken(pool: Pool): string[] {
   return wrong;
 }
 
-/** Whether its sums are right and whoever has the most is found first. Notes in `keptIn` how many texts each process has. */
-function isInOrder({ most, state: { bytes, shares, heap } }: TextRoom, keptIn: Map<unknown, number>): boolean {
-  let sum = 0;
-  for (const { texts } of shares.values()) {
-    for (const [{ size }, process] of texts) {
-      sum += size;
+/** Whether its sums are right, and it knows who has more than a part. Notes in `keptIn` how many texts each process has. */
+function isInOrder({ most, part, state: { bytes, shares, large, texts } }: TextRoom, keptIn: Map<unknown, number>): boolean {
+  let [sum, count] = [0, 0];
+  for (const share of shares.values()) {
+    let own = 0;
+    for (const [text, process] of share.texts) {
+      if (texts.get(text) !== process) return false;
+      own += text.size;
+      count++;
       keptIn.set(process, (keptIn.get(process) ?? 0) + 1);
     }
+    if (own !== share.bytes || large.has(share) !== own > part) return false;
+    sum += own;
   }
-  const isRight = ({ tenant, texts, bytes, rank, place }: (typeof heap)[number], i: number) =>
-    shares.get(tenant) === heap[i] && place === i && [...texts.keys()].reduce((sum, { size }) => sum + size, 0) === bytes &&
-    rank >= bytes && (i === 0 || heap[(i - 1) >> 1]!.rank >= rank);
-  return sum === bytes && bytes <= most && heap.length === shares.size && heap.every(isRight);
+  return sum === bytes && bytes <= most && count === texts.size && [...large].every((share) => shares.get(share.tenant) === share);
 }
 
 /** So many processes, and one more where one may stand ready: that one, or the one that ends because it was given away. */

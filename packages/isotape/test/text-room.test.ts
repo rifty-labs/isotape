@@ -26,8 +26,8 @@ function withRoom(t: TestContext, most: number, ...all: IsotapeOptions[]) {
   t.after(async () => {
     await Promise.all(pools.map((pool) => pool.close(true)));
     assert.deepEqual(seen.wrong, []);
-    const { bytes, shares, heap } = room.state;
-    assert.deepEqual([bytes, shares.size, heap.length], [0, 0, 0], "the room still has something of processes that are gone");
+    const { bytes, shares, large, texts } = room.state;
+    assert.deepEqual([bytes, shares.size, large.size, texts.size], [0, 0, 0, 0], "the room still has something of processes that are gone");
   });
   const { loadText } = Session.prototype;
   let sent = 0;
@@ -123,33 +123,58 @@ test("all of `Isotape` in a thread share one room, an eighth of what Node lets i
   assert.deepEqual([textRoom.state.bytes, textRoom.state.shares.size], [before, 0]);
 });
 
-test("whoever has the most gives way first, whatever came before", () => {
+test("one customer who fills the room under many names does not make an active neighbour send its text at every run", time, async (t) => {
+  const { room, run } = withRoom(t, 1000 * KIB, { placement: "shared-process", maxProcesses: 1 });
+  // Little under each name, and together more than there is room for. The neighbour has more than any of them.
+  for (let i = 0; i < 300; i++) assert.equal(await run(`name ${i}`, "export default 1"), 1);
+  assert.ok(room.state.bytes > 990 * KIB, "the room is not full");
+  const code = program("neighbour", 50 * KIB);
+  assert.equal(await run("neighbour", code), 1);
+  for (let i = 0; i < 10; i++) assert.equal(await run("neighbour", code), 0);
+  // Nor if the customer goes on, as long as it does not bring a whole room of texts between two runs of the neighbour.
+  for (let i = 300; i < 700; i++) {
+    assert.equal(await run(`name ${i}`, "export default 1"), 1);
+    if (i % 100 === 0) assert.equal(await run("neighbour", code), 0);
+  }
+});
+
+test("the largest with more than an eighth gives way first, else the text unused for longest", () => {
   // Numbers of a fixed series, so that a failure can be repeated.
   let seed = 345;
   const upTo = (most: number) => (seed = (seed * 48_271) % 2_147_483_647) % most;
   const room = new TextRoom(100_000);
   const shares = Array.from({ length: 50 }, (_, i) => room.join(`tenant ${i}`));
-  let dropped = 0;
+  /** Of all, the longest unused first. */
+  let all: { text: Text; share: number }[] = [];
+  const take = (text: Text, share: number) => {
+    all = all.filter((other) => other.text !== text);
+    room.take(shares[share]!, text);
+  };
+  const dropped = { ofLarge: 0, ofAll: 0 };
   for (let i = 0; i < 20_000; i++) {
-    const share = shares[upTo(50)]!;
-    const [first] = share.texts.keys();
-    if (first !== undefined && upTo(3) === 0) room.take(share, first);
+    // For a while a few bring the most, and then all the same.
+    const at = upTo(i % 4000 < 2000 ? 4 : 50);
+    const text = { size: 1 + upTo(2000) } as Text;
+    all.push({ text, share: at });
     const drop = (text: Text) => {
-      dropped++;
-      const most = Math.max(...shares.map(({ bytes }) => bytes));
-      const owner = shares.find(({ texts }) => texts.has(text))!;
-      assert.equal(owner.bytes, most);
-      assert.equal([...owner.texts.keys()][0], text);
-      room.take(owner, text);
+      const sizes = shares.map(({ bytes }) => bytes);
+      const largest = Math.max(...sizes);
+      const isLarge = largest > 12_500;
+      dropped[isLarge ? "ofLarge" : "ofAll"]++;
+      const { share } = all.find((other) => other.text === text)!;
+      if (isLarge) assert.equal(sizes[share], largest);
+      assert.equal(all.find((other) => !isLarge || other.share === share)!.text, text);
+      take(text, share);
     };
-    room.keep(share, { size: 1 + upTo(2000) } as Text, { drop });
+    room.keep(shares[at]!, text, { drop });
     room.makeRoom();
     assert.ok(room.state.bytes <= 100_000);
-    if (upTo(20) > 0) continue;
-    const at = upTo(50);
-    for (const text of [...shares[at]!.texts.keys()]) room.take(shares[at]!, text);
-    room.leave(shares[at]!);
-    shares[at] = room.join(`tenant ${50 + i}`);
+    assert.equal(room.state.texts.size, all.length);
+    if (upTo(50) > 0) continue;
+    const gone = upTo(50);
+    for (const { text, share } of all) if (share === gone) take(text, share);
+    room.leave(shares[gone]!);
+    shares[gone] = room.join(`tenant ${50 + i}`);
   }
-  assert.ok(dropped > 1000, `${dropped}`);
+  assert.ok(dropped.ofLarge > 1000 && dropped.ofAll > 1000, JSON.stringify(dropped));
 });

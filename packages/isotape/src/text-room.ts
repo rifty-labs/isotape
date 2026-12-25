@@ -15,9 +15,6 @@ export interface Share {
   bytes: number;
   /** Processes that know the tenant. */
   processes: number;
-  /** Its place in the heap goes by this: never less than `bytes`, and made equal only when it matters who has the most. */
-  rank: number;
-  place: number;
 }
 
 /**
@@ -27,27 +24,31 @@ export interface Share {
  */
 export class TextRoom {
   readonly most: number;
+  /** Who has more gives way first. */
+  readonly part: number;
   #bytes = 0;
   readonly #shares = new Map<string, Share>();
-  /** A binary heap by `rank`. A run that takes its texts and brings them back moves nothing in it. */
-  readonly #heap: Share[] = [];
+  /** Those with more than `part`: only a few have room. */
+  readonly #large = new Set<Share>();
+  /** Of all tenants, the longest unused first. */
+  readonly #texts = new Map<Text, Keeper>();
 
   constructor(most: number) {
     this.most = most;
+    this.part = most / 8;
   }
 
   /** For the tests. */
   get state() {
-    return { bytes: this.#bytes, shares: this.#shares, heap: this.#heap };
+    return { bytes: this.#bytes, shares: this.#shares, large: this.#large, texts: this.#texts };
   }
 
   /** For a process that did not know the tenant until now. */
   join(tenant: string): Share {
     let share = this.#shares.get(tenant);
     if (share === undefined) {
-      share = { tenant, texts: new Map(), bytes: 0, processes: 0, rank: 0, place: this.#heap.length };
+      share = { tenant, texts: new Map(), bytes: 0, processes: 0 };
       this.#shares.set(tenant, share);
-      this.#heap.push(share);
     }
     share.processes++;
     return share;
@@ -55,74 +56,40 @@ export class TextRoom {
 
   /** The process has none of its texts any more. */
   leave(share: Share): void {
-    if (--share.processes > 0) return;
-    this.#shares.delete(share.tenant);
-    const last = this.#heap.pop()!;
-    if (last === share) return;
-    this.#put(last, share.place);
-    this.#up(last);
-    this.#down(last);
+    if (--share.processes === 0) this.#shares.delete(share.tenant);
   }
 
   keep(share: Share, text: Text, keeper: Keeper): void {
     share.texts.set(text, keeper);
-    share.bytes += text.size;
-    this.#bytes += text.size;
-    if (share.bytes <= share.rank) return;
-    share.rank = share.bytes;
-    this.#up(share);
+    this.#texts.set(text, keeper);
+    this.#count(share, text.size);
   }
 
   take(share: Share, text: Text): void {
     if (!share.texts.delete(text)) return;
-    share.bytes -= text.size;
-    this.#bytes -= text.size;
+    this.#texts.delete(text);
+    this.#count(share, -text.size);
   }
 
-  /** Whoever has the most gives way first: so a tenant with ever new texts pushes out its own, and not those of others. */
+  #count(share: Share, bytes: number): void {
+    this.#bytes += bytes;
+    share.bytes += bytes;
+    if (share.bytes > this.part) this.#large.add(share);
+    else this.#large.delete(share);
+  }
+
+  /**
+   * A tenant with ever new texts takes no more than its part from the others, and then pushes out its own. If nobody has more,
+   * the text unused for longest leaves: else one customer could fill the room once, under many names with little each, and an
+   * active neighbour with more than those would lose its text after every run.
+   */
   makeRoom(): void {
     while (this.#bytes > this.most) {
-      const [text, keeper] = this.#largest().texts.entries().next().value!;
+      let largest: Share | undefined;
+      for (const share of this.#large) if (largest === undefined || share.bytes > largest.bytes) largest = share;
+      const [text, keeper] = (largest?.texts ?? this.#texts).entries().next().value!;
       keeper.drop(text);
     }
-  }
-
-  #largest(): Share {
-    for (;;) {
-      const first = this.#heap[0]!;
-      if (first.rank === first.bytes) return first;
-      first.rank = first.bytes;
-      this.#down(first);
-    }
-  }
-
-  #put(share: Share, place: number): void {
-    this.#heap[place] = share;
-    share.place = place;
-  }
-
-  #up(share: Share): void {
-    let { place } = share;
-    while (place > 0) {
-      const above = this.#heap[(place - 1) >> 1]!;
-      if (above.rank >= share.rank) break;
-      this.#put(above, place);
-      place = (place - 1) >> 1;
-    }
-    this.#put(share, place);
-  }
-
-  #down(share: Share): void {
-    const heap = this.#heap;
-    let { place } = share;
-    for (;;) {
-      let next = 2 * place + 1;
-      if (next + 1 < heap.length && heap[next + 1]!.rank > heap[next]!.rank) next++;
-      if (next >= heap.length || heap[next]!.rank <= share.rank) break;
-      this.#put(heap[next]!, place);
-      place = next;
-    }
-    this.#put(share, place);
   }
 }
 
