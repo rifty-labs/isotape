@@ -55,13 +55,12 @@ pub(crate) fn walk<R>(
     read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
 ) -> R {
     without_code(scope, |scope| {
-        let classes = Classes::new(scope);
         let mut values = Values {
             scope,
             control,
             prototypes: [None; 4],
             arrays_inherit: None,
-            classes,
+            classes: Classes::default(),
         };
         let result = read(&mut values);
         counts::known_names(values.classes.known);
