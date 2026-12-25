@@ -1862,7 +1862,7 @@ next `input`.
   with a million small buffers on it that can take a second. What such programs keep counts for their tenant: its others go first. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
-  The same can happen to a program that finds no room while it is within 16 MiB of its own `heapMiB`: it is told to stop and does not wait. And
+  The same can happen to a program that finds no room when its own heap is full or nearly full: it is told to stop and does not wait. Full means all but [the part for new objects](#limits), and large strings and arrays count with the whole of their memory pages. And
   it can happen if a program compiles a regular expression with many MiB of machine code, or several do at the same moment: one can need more than 80 MiB in one piece, and V8 does not
   hear while it compiles one. Each time that a program finds no room, now and then also for something else on its heap, it waits up to half a second for those that were told to stop, or for one that
   takes its room first, also for another tenant's. Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster
