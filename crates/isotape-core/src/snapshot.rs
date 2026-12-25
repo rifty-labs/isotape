@@ -66,7 +66,7 @@ struct Needs {
 
 impl Needs {
     fn least_limits(&self) -> LeastLimits {
-        // What a state says need not be true. No limit is as high as the most that fits here.
+        // What a state says need not be true. No heap limit is as high as the most that fits here.
         let mib = |bytes: usize| u32::try_from(bytes.div_ceil(MIB)).unwrap_or(u32::MAX);
         LeastLimits {
             heap_mib: mib(Limits::heap_bytes_for_old(self.heap_bytes)),

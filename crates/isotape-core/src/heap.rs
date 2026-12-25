@@ -211,9 +211,10 @@ static CHANGED: Condvar = Condvar::new();
 static ENOUGH_BELOW: AtomicUsize = AtomicUsize::new(0);
 
 /// For how long a run waits beside programs that go on, for memory that nobody needs any more: pages that V8 has yet to
-/// close, isolates of runs that have ended meanwhile, or the one that no run waits for. More than any of them takes: the last
-/// has to be loaded first if that is under way, and the slowest state we built took 0.18 seconds. If it is not there by then, a
-/// program may have it, which can last as long as that one. [`waits_in_vain`](crate::Counts::waits_in_vain) says how often
+/// close, isolates of runs that have ended meanwhile, or the one that no run waits for. Mostly enough: the last
+/// has to be loaded first if that is under way, and the slowest state we built took 0.18 seconds for all of it, in a release build
+/// on one machine. On a slower or a busy one the wait can be in vain, and the run goes to another process. If the memory is not
+/// there by then, a program may have it, which can last as long as that one. [`waits_in_vain`](crate::Counts::waits_in_vain) says how often
 /// that was so. No test of this module depends on how long that is: there it is
 /// over in a moment, and a wait that lost its bound would never be.
 const FREED_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 250 });
