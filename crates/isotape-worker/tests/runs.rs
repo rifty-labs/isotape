@@ -1057,6 +1057,42 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
     service.close().assert_quiet();
 }
 
+/// The core has the tests of what it does. Here only that a worker asks for it: the thread of the last run waits with the
+/// isolate then, and a run that it does not fit needs another thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_keeps_an_isolate_ready() {
+    let mut service = Service::new();
+    let threads = format!("/proc/{}/task", service.id());
+    // Of those for runs, once all of them sleep.
+    let count = || {
+        loop {
+            let threads = std::fs::read_dir(&threads).unwrap().map(|it| it.unwrap());
+            let states: Vec<_> = threads
+                .map(|thread| std::fs::read_to_string(thread.path().join("stat")).unwrap())
+                .filter_map(|stat| Some(stat.split_once("(isotape-run) ")?.1.starts_with('S')))
+                .collect();
+            if states.iter().all(|sleeps| *sleeps) {
+                return states.len();
+            }
+            std::thread::yield_now();
+        }
+    };
+    for _ in 0..2 {
+        service.run(&Job::new("export default 1")).assert_value("1");
+        // The next run gets the thread of this one if nothing keeps it. A thread can sleep for a moment before it is
+        // free, so once in a while this would not see that no isolate is kept. It is never red without a reason.
+        count();
+    }
+    let other = Job {
+        heap_mib: 65,
+        ..Job::new("export default 1")
+    };
+    service.run(&other).assert_value("1");
+    assert!(count() >= 2, "the thread of the last run was free");
+    service.close().assert_quiet();
+}
+
 /// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a
 /// moment then, three times: the C library starts a thread with all signals blocked, V8's allocator
 /// blocks them all while it holds its lock, and the kernel blocks SIGSYS while our handler answers a call.
