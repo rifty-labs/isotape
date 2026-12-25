@@ -1415,31 +1415,42 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
     assert!(starter.line().contains("could not start: No such file"));
 }
 
-/// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room.
+/// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room. Once it
+/// is shown, nobody asks again.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_start_is_refused_if_there_is_no_room_for_the_checker_and_the_next_one_tries_again() {
+fn a_start_is_refused_as_long_as_there_is_no_room_for_the_checker() {
     let level = Level::new("no-room-to-check");
-    let mark = std::env::temp_dir().join(format!("isotape-was-here-{}", std::process::id()));
+    let file = |name| {
+        let name = format!("isotape-{name}-{}", std::process::id());
+        std::env::temp_dir().join(name)
+    };
+    let (room, asked) = (file("there-is-room"), file("asked"));
     let checker = script(
         "checker-no-room",
         &format!(
-            "if [ -e '{0}' ]; then echo yes; else : > '{0}'; echo no room; fi",
-            mark.display()
+            "echo >> '{}'; if [ -e '{}' ]; then echo yes; else echo no room; fi",
+            asked.display(),
+            room.display()
         ),
     );
     let mut starter = Starter::with(YES, &["400", level.file(), &checker]);
-    starter.order(START, 1);
-    // Nothing else, such as the end of a worker that the service never heard of.
-    starter.order(KILL, 99);
-    assert_eq!(
-        starter.line(),
-        format!(r#"{{"refused":1,"error":{}}}"#, libc::EAGAIN)
-    );
-    assert_eq!(starter.line(), r#"{"killed":99}"#);
+    for _ in 0..2 {
+        starter.order(START, 1);
+        // Nothing else comes, such as the end of a worker that the service never heard of.
+        starter.order(KILL, 99);
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":1,"error":{}}}"#, libc::EAGAIN)
+        );
+        assert_eq!(starter.line(), r#"{"killed":99}"#);
+    }
+    fs::write(&room, "").unwrap();
     let _workers = [starter.start(1), starter.start(2)];
-    fs::remove_file(checker).unwrap();
-    fs::remove_file(mark).unwrap();
+    assert_eq!(fs::read_to_string(&asked).unwrap(), "\n\n\n");
+    for file in [checker.into(), room, asked] {
+        fs::remove_file(file).unwrap();
+    }
 }
 
 /// With the bound of the system itself. It is that of the starter alone: the kernel counts all processes of this user, but
