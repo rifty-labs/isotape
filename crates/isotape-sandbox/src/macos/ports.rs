@@ -22,7 +22,7 @@ use mach2::port::{
     MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, MACH_PORT_RIGHT_SEND_ONCE,
     mach_port_name_t,
 };
-use mach2::task::{task_set_exception_ports, task_set_special_port};
+use mach2::task::{mach_ports_register, task_set_exception_ports, task_set_special_port};
 use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
@@ -94,6 +94,9 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
         )
     };
     check("to keep faults from other processes", code)?;
+    // SAFETY: with 0 ports the list is not read. Without this the process that started this one could leave up to three.
+    let code = unsafe { mach_ports_register(mach_task_self(), std::ptr::null_mut(), 0) };
+    check("to give up the ports its parent registered", code)?;
     // SAFETY: takes no pointers, and gives a right more to the thread, which goes back at once.
     let thread = unsafe {
         let thread = mach_thread_self();

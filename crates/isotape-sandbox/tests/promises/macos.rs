@@ -39,6 +39,8 @@ pub fn main() -> ExitCode {
             late_thread,
             late_close,
             names,
+            registers,
+            registered,
             aborts,
             every_call,
             every_mach_call,
@@ -61,6 +63,7 @@ pub fn main() -> ExitCode {
             it_cannot_share_memory_by_name,
             it_cannot_reach_services_of_the_system,
             the_name_of_a_right_that_was_given_back_stays_taken,
+            ports_that_its_parent_registered_are_given_back,
             a_question_about_its_rights_does_not_end_it,
             it_cannot_reach_inherited_descriptors,
             the_neighbours_of_a_kept_descriptor_are_closed,
@@ -689,6 +692,50 @@ fn the_name_of_a_right_that_was_given_back_stays_taken() {
     for which in ["launchd", "once"] {
         run("names", &[which]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
     }
+}
+
+/// How many ports the kernel keeps for this process and hands to every program it starts. They have no name before
+/// somebody asks.
+fn registered_ports() -> usize {
+    let (mut ports, mut len) = (ptr::null_mut(), 0);
+    // SAFETY: both places are alive, and the kernel gives a list of this length, which nobody frees.
+    unsafe {
+        assert_eq!(
+            task::mach_ports_lookup(mach_task_self_, &mut ports, &mut len),
+            0
+        );
+        let ports = std::slice::from_raw_parts(ports, len as usize);
+        ports.iter().filter(|port| **port != 0).count()
+    }
+}
+
+/// Starts `registered` with a port of its own registered.
+fn registers(_: &[String]) {
+    // SAFETY: `port` is alive, and the port is this process's own.
+    unsafe {
+        let mut port = 0;
+        let this = mach_task_self_;
+        for code in [
+            mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port),
+            mach_port::mach_port_insert_right(this, port, port, MACH_MSG_TYPE_MAKE_SEND),
+            task::mach_ports_register(this, &mut port, 1),
+        ] {
+            assert_eq!(code, 0);
+        }
+    }
+    end(command("registered", &[]).spawn().unwrap()).assert_ok("1 before, 0 after\n");
+    say("went on");
+}
+
+fn registered(_: &[String]) {
+    let before = registered_ports();
+    close(&[]);
+    say(&format!("{before} before, {} after", registered_ports()));
+}
+
+/// Under the lock nobody can ask for them: `forbidden_routines` tries it. They are gone before that.
+fn ports_that_its_parent_registered_are_given_back() {
+    run("registers", &[]).assert_ok("went on\n");
 }
 
 fn post(name: &str) {
