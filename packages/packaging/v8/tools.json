@@ -1,0 +1,15 @@
+{
+  "about": "V8's DEPS names these two by a version only. The hash is that of the package from Chromium's server, which is also its name there. The other tools have their hashes in DEPS.",
+  "gn": {
+    "package": "gn/gn",
+    "version": "git_revision:938087829fcbcc8fd87835ee301dd522c7637685",
+    "linux-amd64": "2d755b51f98e70a8d13cad6ec3b4c3b03fa5df0e657fcd0c444dedb4f2276de8",
+    "mac-arm64": "a61b46e5e40a8c7b152c7509defb4194153a1ffa51c257732f892a2968752ce9"
+  },
+  "ninja": {
+    "package": "infra/3pp/tools/ninja",
+    "version": "version:3@1.12.1.chromium.4",
+    "linux-amd64": "3f1f1cc0f69a1bcfdf67fb6c2bc7419b1dd812bb8d0e79afa9bfa8a3553b5082",
+    "mac-arm64": "c5e9b4ffab3b2edefbc41849fc81f116c8d047b258906becc061be9ecaf04afd"
+  }
+}

@@ -38,6 +38,13 @@ export const LATE_MS = 10_000;
 const STAYS_MS = 15_000;
 
 /**
+ * How long a thread may make compiled forms. The worker makes them only from a small heap, so that takes far less than a second
+ * for usual programs. V8 cannot be stopped in it, and nobody is at fault if the machine is slow: so this is long. Without
+ * an end a worker that a program has taken over could keep the places of all tenants for ever.
+ */
+const FORMS_MS = 60_000;
+
+/**
  * What a process knows of a tenant, for as long as it has a text or a run there. So the store and the places bound how
  * many there are. Texts are not shared between tenants: from the time of a first run one could tell whether another tenant
  * runs the same program.
@@ -58,9 +65,11 @@ export interface Tenant {
 /** A program that has ended and whose thread goes on. */
 interface Staying {
   readonly tenant: string;
+  /** It came to its result, and only makes the forms for the next runs. */
+  readonly makesForms: boolean;
   /** When its end came. */
   readonly since: number;
-  /** What the run had of the file. The thread may still read there. */
+  /** What the run had of the file, if the thread may still read there. One that only makes forms does not. */
   readonly places: FilePlace[];
 }
 
@@ -222,6 +231,11 @@ export class WorkerProcess implements ChildOwner, Place {
     return this.#runs.size === 0;
   }
 
+  get makesForms(): boolean {
+    for (const { makesForms } of this.#staying.values()) if (makesForms) return true;
+    return false;
+  }
+
   get runs(): Iterable<Run> {
     return this.#runs.values();
   }
@@ -328,6 +342,7 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
+      this.#child.session.sent(id);
       this.#releaseTexts(run);
       this.#runs.delete(id);
       this.#runs.set(id, run);
@@ -352,7 +367,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   cancel(run: Run): void {
     if (run.cancelled) return;
-    run.cancelled = true;
+    run.cancelled = run.unwanted = true;
     run.heldAnswers = [];
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
@@ -400,7 +415,10 @@ export class WorkerProcess implements ChildOwner, Place {
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     // If it is leaving, those beside such a program have their 10 seconds from then.
     const most = this.#leavingSince === Infinity ? LATE_MS : STAYS_MS;
-    for (const { since } of this.#staying.values()) if (now - since > most) return "A program in it did not stop.";
+    for (const { since, makesForms } of this.#staying.values()) {
+      if (now - since <= (makesForms ? FORMS_MS : most)) continue;
+      return makesForms ? "It did not finish the compiled form of a program." : "A program in it did not stop.";
+    }
     return undefined;
   }
 
@@ -555,13 +573,14 @@ export class WorkerProcess implements ChildOwner, Place {
       return;
     }
     if (message.type === "back") return this.#back(message.run);
-    const run = this.#runs.get(message.run);
-    // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
-    if (run?.start?.sent !== true) throw new ProtocolError("unknown-run");
+    // The session has heard nothing of a run that is not here.
+    const run = this.#runs.get(message.run)!;
     if (message.type === "call") {
       run.called(message);
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
       if (run.openCalls > run.request.limits.hostCalls) throw new ProtocolError("too-many-calls");
+      // It crossed the cancel on its way. It stays open, so there are no more than `hostCalls` of these.
+      if (run.cancelled) return;
       // Later, because it runs code of the service, which may call `run` or `close`.
       if (run.unstarted.push(message) === 1) queueMicrotask(() => this.#startCalls(run));
       return;
@@ -581,7 +600,10 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #startCalls(run: Run): void {
     for (const call of run.unstarted) {
-      if (!run.settled) answerLater(run.link, call.call, call.fn, run.invoke(call));
+      if (run.settled) break;
+      // One before it may have done that.
+      if (run.unwanted) run.tooLate(call);
+      else answerLater(run.link, call.call, call.fn, run.invoke(call));
     }
     run.unstarted.length = 0;
   }
@@ -593,7 +615,10 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#free(run);
       return;
     }
-    if (message.stays) this.#staying.set(run.id, { tenant: run.request.tenant, since: performance.now(), places: [] });
+    const { stays, makesForms } = message;
+    if (stays || makesForms) {
+      this.#staying.set(run.id, { tenant: run.request.tenant, makesForms, since: performance.now(), places: [] });
+    }
     if (run.unsent === 0) return this.#free(run);
     this.#moved();
   }
@@ -609,6 +634,8 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
+    // The worker gives a cancelled program no more answers. The call stays open until the run ends.
+    if (run.cancelled) return;
     this.#answering = run;
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
@@ -646,8 +673,7 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #sendAnswer(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
     if (run.untaken < ANSWER_WINDOW) return this.#handOver(run, frames, after);
-    // The worker gives a cancelled program no more answers.
-    if (!run.cancelled) run.heldAnswers.push({ frames: apart(frames), after });
+    run.heldAnswers.push({ frames: apart(frames), after });
   }
 
   #handOver(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
@@ -732,7 +758,8 @@ export class WorkerProcess implements ChildOwner, Place {
   /** Gives up the run's place. One that is not settled goes back to the queue, or is rejected if its input is lost. */
   #free(run: Run): void {
     const isOver = run.settled;
-    this.#freePlaces(run, this.#staying.get(run.id));
+    const staying = this.#staying.get(run.id);
+    this.#freePlaces(run, staying?.makesForms === true ? undefined : staying);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
     // Those after it wait for one less.

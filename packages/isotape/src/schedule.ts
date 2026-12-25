@@ -43,6 +43,8 @@ export interface Place {
   /** How many it was ever given. */
   readonly taken: number;
   readonly idle: boolean;
+  /** Whether a run that has ended keeps its place among those of its tenant only until compiled forms are made here. */
+  readonly makesForms: boolean;
   readonly idleSince: number;
   /** Whether the system has started it, and it has said that it can run programs. */
   readonly isReady: boolean;
@@ -518,10 +520,11 @@ function roomOf<R extends Work, P extends Place>(
 }
 
 function candidate<P extends Place>(rules: Rules, process: P, owner: Tenant<Work> | undefined): Candidate<P> {
-  const { idle, isReady } = process;
-  // It is idle and its tenant ahead only if that is at its maximum, with runs elsewhere or programs that did not stop. That
-  // may take long.
-  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next) && !(idle && owner.running >= rules.maxRunsPerTenant);
+  const { idle, makesForms, isReady } = process;
+  // It is idle and its tenant ahead only if that is at its maximum: with runs elsewhere or programs that did not stop, which
+  // may take long, or until a form is made here, which does not.
+  const isElsewhere = idle && !makesForms && owner !== undefined && owner.running >= rules.maxRunsPerTenant;
+  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next) && !isElsewhere;
   // Before it is ready it does not even give back a run that was cancelled.
   return { process, turn: isAwaited ? owner.turn : Infinity, isIdle: idle, isReady, busyUntil: busyUntil(process) };
 }

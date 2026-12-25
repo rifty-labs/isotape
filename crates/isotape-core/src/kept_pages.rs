@@ -137,7 +137,7 @@ pub fn look_after_kept_pages() -> bool {
     let Some(room) = heap::Room::ahead(0) else {
         return false;
     };
-    isolate::for_no_run(|| drop(counts::isolate(v8::CreateParams::default())));
+    isolate::for_no_run(|| heap::give_up(counts::isolate(v8::CreateParams::default())));
     drop(room);
     true
 }

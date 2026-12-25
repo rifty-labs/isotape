@@ -157,6 +157,7 @@ export class Pool implements Owner, HeldOwner {
     if (cancelRuns) {
       this.#isCancelled = true;
       this.#keeper?.cancel();
+      for (const run of this.#runs) run.unwanted = true;
       this.#ask(() => {
         for (const run of [...this.#runs]) this.#cancel(run);
         for (const setup of this.#setups) setup.cancel();
@@ -172,6 +173,7 @@ export class Pool implements Owner, HeldOwner {
       const { run } = link;
       // Settled, or not accepted yet: `aborted` in `run` tells.
       if (run === undefined || !this.#runs.has(run)) return;
+      run.unwanted = true;
       this.#ask(() => this.#cancel(run));
       // Many may be cancelled at once, and one look is enough for all.
       this.#updateSoon ??= setImmediate(() => this.update());

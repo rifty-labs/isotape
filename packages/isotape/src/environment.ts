@@ -18,7 +18,10 @@ export class State extends Held {
   readonly wastedMiB: number;
 
   constructor(bytes: Uint8Array, owner: HeldOwner) {
-    super(bytes, owner);
+    // It comes with what the setup printed, or from a file, and would keep all of that for as long as it lives. A
+    // small rest is not worth the copy.
+    const { byteLength } = bytes.buffer;
+    super(byteLength - bytes.length > bytes.length / 8 ? new Uint8Array(bytes) : bytes, owner);
     this.wastedMiB = wastedBy(bytes);
   }
 

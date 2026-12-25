@@ -9,7 +9,7 @@ import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM } from "../src/protocol/messages.ts";
+import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
@@ -227,8 +227,9 @@ export function broken(pool: Pool): string[] {
     }
     for (const { kind, id, bytes } of session.partial) {
       if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
-        // `hello`, `unavailable` and `leaving` are about no run.
-        must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+        // Once it is ready only `worn-out` can come in pieces of those that are about no run.
+        const room = isReady ? (kind === Kind.wornOut && !process.isLeaving ? WORN_OUT_ROOM : 0) : ENDED_ROOM;
+        must(id === 0 && bytes <= room, "a message about no run has too much room");
         continue;
       }
       must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
@@ -413,12 +414,14 @@ export function watchSteps(t: TestContext): Seen {
       textIds.set(process, { pool, ids });
     }
     for (const process of processes) {
-      const { runs, session, file } = process.state;
+      const { runs, staying, session, file } = process.state;
       const places = had.get(process) ?? new Map<number, readonly Place[]>();
       had.set(process, places);
       for (const [id, run] of runs) if (run.places.length > 0) places.set(id, [...run.places]);
       for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
       for (const id of session.staying) {
+        // The thread of such a one reads nothing there any more.
+        if (staying.get(id)?.makesForms) continue;
         const own = places.get(id) ?? [];
         if (own.length > 0 && !runs.has(id)) seen.kept++;
         if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");
