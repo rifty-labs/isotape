@@ -155,12 +155,13 @@ fn watch() {
         // Reporting takes locks of others, who may be waiting for ours.
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
-        if let Some((run, WornOut { by, all_go })) = worn_out {
-            run.wear_out(by);
+        if let Some((run, WornOut { all_go })) = worn_out {
+            // Nobody knows whose doing it is.
+            run.wear_out(0);
             if all_go {
                 for run in &lock().runs {
                     // Told at the next look.
-                    run.control.memory.stop_for_all();
+                    run.control.memory.stop_with_all();
                 }
             }
         }

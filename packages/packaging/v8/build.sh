@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds V8 as the release of rusty_v8 does, from the sources of source.env, for the system it runs on.
+# Builds V8 with the settings of rusty_v8's release, from the sources of source.env, for the system it runs on. One thing is
+# newer than there: the libclang that makes the bindings. It is the one that this V8 names, and gives a few names another way.
 #
 #   build.sh <ptrcomp|plain> <new folder for the result> <new folder to work in>
 #
@@ -47,14 +48,19 @@ mv "$work/tools/clang" "$built/clang"
 python3 -c 'import sys; sys.path.insert(0, "tools/clang/scripts"); import update; print(update.PACKAGE_VERSION, end="")' \
   > "$built/clang/cr_build_revision"
 resources=$("$built/clang/bin/clang" -print-resource-dir)
+libclang=$(find "$rusty/third_party/llvm-libclang" -name 'libclang.so*' -o -name libclang.dylib)
+libclang=${libclang%%$'\n'*}
+[ -n "$libclang" ] || { echo "there is no libclang in third_party/llvm-libclang" >&2; exit 1; }
 if [ "$(uname)" = Darwin ]; then
   # Beside its compiler, libclang finds the headers of the compiler by itself. The other way fails here.
-  cp "$(find "$rusty/third_party/llvm-libclang" -name libclang.dylib | head -1)" "$built/clang/lib/"
+  cp "$libclang" "$built/clang/lib/"
   export LIBCLANG_PATH=$built/clang/lib
 else
-  LIBCLANG_PATH=$(dirname "$(find "$rusty/third_party/llvm-libclang" -name 'libclang.so*' | head -1)")
+  LIBCLANG_PATH=$(dirname "$libclang")
   export LIBCLANG_PATH
   export RUSTY_V8_BINDGEN_RESOURCE_DIR=$resources BINDGEN_EXTRA_CLANG_ARGS="-isystem $resources/include"
+  # Chromium's build files look for the headers of glib otherwise. V8 uses none of them.
+  export GN_ARGS=use_glib=false
 fi
 
 cargo fetch --locked --target "$target"

@@ -307,6 +307,27 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     onStart(() => wearOut(0));
   },
+  /**
+   * Holds too much as soon as it has runs of three tenants, as a real one says it: nobody is to come any more, and then all have
+   * to go. Fewer go on.
+   */
+  "too full for three": () => {
+    send(Kind.hello, 0, writeHello);
+    const runs: number[] = [];
+    onStart((run) => {
+      if (runs.push(run) !== 3) return;
+      wearOut(0);
+      for (const one of runs) ended(one, Uint8Array.of(2, 5));
+    });
+  },
+  /** Holds too much with any run: near the bound first, and then past it. */
+  "too full for one": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      wearOut(0);
+      ended(run, Uint8Array.of(2, 5));
+    });
+  },
   /** Its second run ends. With the third it is worn out by the tenant of the second, as an honest worker may be. */
   "worn out by one that is gone": () => {
     send(Kind.hello, 0, writeHello);

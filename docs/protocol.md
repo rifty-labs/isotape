@@ -78,7 +78,7 @@ string, or `2` and a double. The outcomes:
 |---|---|---|---|
 | 0 | finished | the result, a value, which may begin with [its longest bytes](#the-longest-bytes) | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
-| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop, `5` the same, but they are of several tenants, nobody can say whose doing it is, and all had to stop | both |
 | 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran: there was no room for the input and what else has to be there first. So it can come with a small input or none | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
@@ -133,7 +133,8 @@ for that program. The worker begins each run whose share is free, whichever came
 - It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
 - If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
 - V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
-  waits 250 ms and then ends as "no room". If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+  waits 250 ms and then ends as "no room". The isolate made ahead of the next run goes for
+  that too, and is waited for in the same way, also if a state is still being loaded into it. If no program goes on, nobody else could have the pages, and it waits for them without that bound.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
@@ -163,8 +164,11 @@ Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and 
 is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
-text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
+text for each. A process says it once: for the first thread that is lost, and of two lost at almost the same
 moment, for either.
+
+The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
+[ahead of the next run](api.md#what-a-run-costs). Then the name is `out-of-memory`, and no `ended` belongs to it. All else is the same.
 
 | Name | What the program did |
 |---|---|
@@ -175,8 +179,7 @@ moment, for either.
 | `unknown-owner` | nothing: V8 keeps too much code for calls from WebAssembly to JavaScript, and most of it was made when no program ran, so there is no tenant that `worn-out` could name. That is a mistake in isotape, and none is known |
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
-that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, working memory, and gaps between its blocks that no other program can
-fill while the process is near its bound.
+that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
 Then the worker says `worn-out`, maybe when no program runs any more: give me nothing more. No program is lost,
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
@@ -184,14 +187,13 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
-The worker also sends `worn-out` just before it stops all its runs because the whole process has too much memory: no
-program is left whose end would help, or eight have ended one by one and it was not enough. See `docs/api.md`, "Limits".
+The worker also sends `worn-out` for the memory of the whole process, see `docs/api.md`, "Limits": with `--shared-process` when it is near its bound,
+and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
+their tenants a process of its own for a while, `docs/api.md`, "Placement".
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
-of them together. It may have no program there any more, and the last bit may be another one's. When all runs stop for the memory of
-the whole process, it is the first one that had to give a program and is known to have filled the process: its buffers and gaps were
-above the `buffersMiB` of its runs, or its gaps were more than half of what all buffers and gaps in the process may have. If there is none, it is the
-one whose ended programs have left gaps of more than that half. 0 is no tenant: nobody is known to have done it. Where the process is for all
+of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for
+the memory of the whole process, and nobody can say whose doing that is. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
 A worker may only name a tenant that it was sent, in any `start` since it began, or 0. Any other number is `unknown-tenant`.
 

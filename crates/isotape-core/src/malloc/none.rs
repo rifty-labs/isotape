@@ -18,13 +18,5 @@ pub(super) fn cache_per_thread() -> bool {
 
 pub(super) fn empty_cache() {}
 
-/// No block is looked at, so nobody asks.
-pub(super) fn run_around(room: usize) -> super::Run {
-    super::Run {
-        bytes: crate::holes::RUN,
-        size: room,
-    }
-}
-
 pub(super) const KEPT_BY_A_THREAD: usize = 0;
 pub(super) const HELPERS_KEEP: usize = 0;

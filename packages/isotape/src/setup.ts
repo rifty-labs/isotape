@@ -137,6 +137,7 @@ export class Setup implements ChildOwner {
                 "V8 may use to work: let the setup do less at once.",
             ];
           case "process-memory":
+          case "process-memory-of-all":
             return [
               "The process of the setup held too much memory as a whole, and none of its `limits` is the reason. " +
                 "Let the setup do less at once.",

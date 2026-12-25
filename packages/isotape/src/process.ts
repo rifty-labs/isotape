@@ -6,7 +6,7 @@ import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, type Outcome, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import { HEADER_BYTES } from "./protocol/wire.ts";
 import type { Link, Run } from "./run.ts";
@@ -144,6 +144,10 @@ export interface Owner extends HeldOwner {
   handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
+  /** The process holds too much memory, and all its runs have to stop. It is one of all tenants. */
+  allHaveToGo(process: WorkerProcess): void;
+  /** A run of this tenant is over that had a process to itself. `isWell`: that did not come near the bound on its memory. */
+  ranAlone(tenant: string, isWell: boolean): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
   /** The process has ended, and every run in it is settled. */
@@ -197,6 +201,8 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #mostTenants: number;
   #heapMiB = 0;
   #isFull = false;
+  /** It is for one run, and has said that it is worn out: that program has made it hold too much, or nearly. */
+  #wasNearBound = false;
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
@@ -599,6 +605,7 @@ export class WorkerProcess implements ChildOwner, Place {
         const by = this.#numberOf(message.tenant);
         // One for a run alone had nobody else in it. Any other counts, also if it takes no more runs already.
         if (!this.isForOne) this.wornBy = by;
+        else this.#wasNearBound = true;
       }
       this.#leaves(message.type === "worn-out" ? Infinity : performance.now());
       if (this.idle) this.end();
@@ -643,7 +650,12 @@ export class WorkerProcess implements ChildOwner, Place {
   #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
     const { type } = message.outcome;
     if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
-    run.end(message);
+    if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.isForOne) {
+      // Before its end reaches the service, which may start the next run of any of them then.
+      this.#owner.allHaveToGo(this);
+    }
+    run.end(message, this.#given === 1);
+    if (this.isForOne) this.#owner.ranAlone(run.request.tenant, !this.#wasNearBound && !isForMemory(message.outcome));
     const { stays, makesForms } = message;
     if (stays || makesForms) {
       this.#staying.set(run.id, { tenant: run.request.tenant, makesForms, since: performance.now(), places: [] });
@@ -885,6 +897,10 @@ function apart(frames: Frame[]): Frame[] {
       return own.subarray(end, (end += piece.length));
     }),
   );
+}
+
+function isForMemory(outcome: Outcome): boolean {
+  return outcome.type === "limit" && outcome.limit.startsWith("process-memory");
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */

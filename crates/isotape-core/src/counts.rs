@@ -153,6 +153,12 @@ pub(crate) fn isolate_ahead(params: v8::CreateParams) -> v8::OwnedIsolate {
     isolate(params)
 }
 
+/// The same. `params` have the state in them.
+pub(crate) fn isolate_ahead_from_a_state(params: v8::CreateParams) -> v8::OwnedIsolate {
+    ISOLATES_AHEAD.fetch_add(1, Relaxed);
+    isolate_from_a_state(params)
+}
+
 /// One whose state can be stored.
 pub(crate) fn snapshot_creator(
     references: std::borrow::Cow<'static, [v8::ExternalReference]>,
@@ -177,6 +183,14 @@ pub(crate) fn context<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8:
 pub(crate) fn context_ahead<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Context> {
     CONTEXTS_AHEAD.fetch_add(1, Relaxed);
     context(scope)
+}
+
+/// In an isolate that no run waits for.
+pub(crate) fn context_ahead_from_a_state<'s>(
+    scope: &v8::PinScope<'s, '_, ()>,
+) -> Option<v8::Local<'s, v8::Context>> {
+    CONTEXTS_AHEAD.fetch_add(1, Relaxed);
+    context_from_a_state(scope)
 }
 
 /// `None` if the isolate was not made from a state.

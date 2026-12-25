@@ -122,9 +122,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// that of the last program: a tenant can see to it that somebody else brings the last bit. If the most is from a time
     /// when no program ran, `leaving` comes instead.
     ///
-    /// Also comes when all programs have to stop because of the [memory of the process](crate::bound_process), and before they do.
-    /// Then `by` is the first tenant that had to give a program and is known to have filled it. If there is none, it is the one
-    /// whose ended programs have left most of it between blocks that V8 keeps, and else 0.
+    /// Also comes because of the [memory of the process](crate::bound_process): among strangers when it is not far to the bound,
+    /// and in any case before all programs have to stop. Nobody knows then whose doing it is, and `by` is 0.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -199,7 +198,7 @@ pub fn start(program: Program, outlet: impl Outlet) -> Result<Run, Error> {
 }
 
 fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run, Error> {
-    let account = Account::of(program.tenant);
+    let account = Account::of(program.tenant).among_strangers(program.among_strangers);
     let running = Running::accept(
         &program.limits,
         held_by(&program),
@@ -506,13 +505,20 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     };
     isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
-            Some(Spare { context, blank }) => {
-                share.has_isolate();
+            Some(spare) => {
+                let (context, blank) = spare.give_to(&share);
                 let isolate =
                     RunIsolate::from_blank(blank, &program, running.clone(), share.clone());
                 (isolate, Start::Open(context))
             }
             None => {
+                if let Some(state) = &program.snapshot
+                    && !heap::has_a_place(state.held().addresses)
+                {
+                    // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
+                    // be about to close what that isolate had in it. That is little, and leaves enough on one side of it.
+                    spare::wait_until_it_is_gone();
+                }
                 let room = Room::make(&share);
                 let isolate = RunIsolate::new(&program, running.clone(), share.clone());
                 (isolate, Start::Made(room))
@@ -543,7 +549,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         }
         spare::keep_none();
     }
-    let has_snapshot = program.snapshot.is_some();
+    let snapshot = program.snapshot.take();
     if program.among_strangers {
         drop(program);
         // Before the share goes. Else the next run would have room and begin on a new thread while this one waits for its turn,
@@ -552,10 +558,10 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     }
     drop(share);
     // Not on the thread of a program that had to be stopped, whatever for.
-    if has_snapshot || !running.control.has_ended_by_itself() {
+    if !running.control.has_ended_by_itself() {
         return None;
     }
-    spare::reserve()
+    spare::reserve(snapshot.as_ref())
 }
 
 /// How far the isolate of a run is when it gets it.

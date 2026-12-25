@@ -3,10 +3,10 @@
 //! `RangeError`.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
-use crate::malloc::{self, Account};
+use crate::malloc;
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
 // V8 can be built to keep small typed arrays on its heap and to move them out when a program
@@ -20,10 +20,10 @@ const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 
 pub(crate) struct Budget {
-    /// Of the program, for what lies [between](crate::holes) its blocks. None yet in an isolate that waits for its run.
-    account: OnceLock<Arc<Account>>,
     limit: usize,
     used: AtomicUsize,
+    /// All that was given back so far. Beside `used`, which is written then anyway.
+    let_go: AtomicUsize,
     refusal: Refusal,
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
@@ -98,12 +98,11 @@ impl Refusal {
 }
 
 impl Budget {
-    /// For no program yet.
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            account: OnceLock::new(),
             limit,
             used: AtomicUsize::new(0),
+            let_go: AtomicUsize::new(0),
             refusal: Refusal::default(),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
@@ -112,14 +111,6 @@ impl Budget {
             is_gone: AtomicBool::new(false),
             gives_zeros: AtomicBool::new(true),
         })
-    }
-
-    /// From now on the buffers are those of a program, and count on its `account`.
-    pub(crate) fn belongs_to(self: &Arc<Self>, account: &Arc<Account>) {
-        // One that is there would be taken off the account when it goes, and was never added.
-        assert_eq!(self.used(), 0, "a buffer that is no program's");
-        self.account.get_or_init(|| account.clone());
-        account.has_buffers(self);
     }
 
     /// For a program that is not [among strangers](crate::Program::among_strangers): all that was in this process before
@@ -143,12 +134,17 @@ impl Budget {
         self.refusal.is_last_try()
     }
 
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn limit(&self) -> usize {
         self.limit
     }
 
-    pub(crate) fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+    /// How many bytes of buffers the program has given back since it began.
+    pub(crate) fn let_go(&self) -> usize {
+        self.let_go.load(Ordering::Relaxed)
     }
 
     /// For a buffer that does not come from the allocator. `None` if it goes over the limit. V8 has not asked,
@@ -193,6 +189,7 @@ impl Budget {
 
     pub(crate) fn release(&self, len: usize) {
         self.used.fetch_sub(len, Ordering::Relaxed);
+        self.let_go.fetch_add(len, Ordering::Relaxed);
     }
 
     /// Counts one more buffer in pages of its own, with `len` addresses.
@@ -226,32 +223,10 @@ impl Budget {
         let data = malloc::uncounted(|| get(len.max(1)));
         if data.is_null() {
             self.release(len);
-        } else {
-            let size = len.max(SMALLEST);
-            if let Some(account) = self.account.get() {
-                account.holes.add(data.addr(), size, size);
-            }
         }
         data
     }
-
-    /// # Safety
-    ///
-    /// `data` comes from [`allocate`](Self::allocate) with the same `len`, and nobody uses it any more.
-    unsafe fn free(&self, data: *mut c_void, len: usize) {
-        // Before it is free: the next one at this place would look like one more.
-        if let Some(account) = self.account.get() {
-            let size = len.max(SMALLEST);
-            account.holes.take_off(data.addr(), size, size);
-        }
-        // SAFETY: as the caller says; `allocate` had it from `malloc`.
-        unsafe { libc::free(data) };
-        self.release(len);
-    }
 }
-
-/// What `malloc` takes for an empty block: that keeps its pages too.
-const SMALLEST: usize = 16;
 
 /// Bytes of a [`Budget`] that a program has until this goes, on any thread.
 pub(crate) struct Held {
@@ -294,7 +269,8 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
         // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
-        unsafe { budget.free(data, len) };
+        unsafe { libc::free(data) };
+        budget.release(len);
     }
     unsafe extern "C" fn drop_handle(budget: *const Budget) {
         // SAFETY: the pointer came from `Arc::into_raw` below; V8 drops its handle once,
@@ -317,12 +293,9 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::counts;
     use crate::engine;
-    use crate::holes::{self, Picture};
     use crate::isolate::{Blank, RunIsolate, watched};
     use crate::program::Program;
     use crate::run::tests::on_a_thread;
@@ -370,7 +343,7 @@ mod tests {
                 let share = running.share().unwrap();
                 let mut isolate = if is_ahead {
                     let limits = &program.limits;
-                    let blank = Blank::ahead(limits.heap_bytes, limits.array_buffer_bytes);
+                    let blank = Blank::ahead(limits.heap_bytes, limits.array_buffer_bytes, None);
                     RunIsolate::from_blank(blank, &program, running.clone(), share)
                 } else {
                     RunIsolate::new(&program, running.clone(), share)
@@ -450,46 +423,5 @@ mod tests {
         let budget = Budget::new(usize::MAX);
         assert!(budget.reserve(1000));
         assert!(!budget.reserve(usize::MAX));
-    }
-
-    /// However it was taken, and also if there is nothing in it.
-    #[cfg(feature = "ptrcomp")]
-    #[test]
-    fn a_buffer_counts_where_it_lies_until_it_is_freed() {
-        assert!(malloc::install());
-        for len in [0, 512, 5000] {
-            let account = Arc::new(Account::of(1));
-            let budget = Budget::new(1 << 24);
-            budget.belongs_to(&account);
-            // SAFETY: takes any size.
-            let zeroed = |size| unsafe { libc::calloc(size, 1) };
-            // SAFETY: as above.
-            let uninitialized = |size| unsafe { libc::malloc(size) };
-            let keeps = || {
-                let programs = vec![account.clone()];
-                Picture::draw(programs, &HashMap::new(), |_| {})
-                    .of(&account)
-                    .keeps
-            };
-            let size = len.max(SMALLEST);
-            let count = 4 * holes::RUN / size;
-            let mut all: Vec<_> = (0..count)
-                .map(|n| match n % 2 {
-                    0 => budget.allocate(len, zeroed),
-                    _ => budget.allocate(len, uninitialized),
-                })
-                .collect();
-            assert_eq!((account.holes.held(), keeps()), (count * size, 0.0));
-            all.sort_unstable();
-            // SAFETY: each came from there, and nothing uses it.
-            let free = |block| unsafe { budget.free(block, len) };
-            let each = holes::RUN / size / 2;
-            let (stay, go): (Vec<_>, Vec<_>) = (0..).zip(all).partition(|(n, _)| n % each == 0);
-            go.into_iter().for_each(|(_, block)| free(block));
-            // The ends of it may lie in places with other blocks of the tests beside this one, but not much of it.
-            assert!(keeps() > 2.0 * holes::RUN as f64, "{len}: {}", keeps());
-            stay.into_iter().for_each(|(_, block)| free(block));
-            assert_eq!((account.holes.held(), budget.used()), (0, 0));
-        }
     }
 }

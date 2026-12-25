@@ -323,6 +323,7 @@ pub enum Limit {
     Wall = 2,
     Value = 3,
     ProcessMemory = 4,
+    ProcessMemoryOfAll = 5,
 }
 
 /// Plain text taken from what a program threw. Longer text is cut.

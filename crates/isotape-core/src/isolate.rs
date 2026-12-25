@@ -23,11 +23,12 @@ use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
 use crate::pages;
-use crate::process::Allowed;
+use crate::process::{Allowed, Known};
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
+use crate::spare;
 use crate::sys::{self, Semaphore};
 use crate::watchdog;
 
@@ -100,30 +101,38 @@ pub(crate) struct Blank {
     array_buffers: Arc<Budget>,
     snapshot: Option<Snapshot>,
     pages: pages::Owner,
+    /// The buffers of its state, while it is no run's.
+    _known: Known,
 }
 
 impl Blank {
-    /// One for the next plain run with these limits, whosever that is.
-    pub(crate) fn ahead(heap_bytes: usize, array_buffer_bytes: usize) -> Self {
+    /// One for the next run with these limits that starts from `snapshot`, or from none, whosever that is.
+    pub(crate) fn ahead(
+        heap_bytes: usize,
+        array_buffer_bytes: usize,
+        snapshot: Option<Snapshot>,
+    ) -> Self {
         let limits = Limits {
             heap_bytes,
             array_buffer_bytes,
             ..Limits::default()
         };
-        Self::make(&limits, None, None, counts::isolate_ahead)
+        let make = match &snapshot {
+            Some(_) => counts::isolate_ahead_from_a_state,
+            None => counts::isolate_ahead,
+        };
+        let array_buffers = Budget::new(limits.array_buffer_bytes);
+        let blank = Self::make(&limits, snapshot, array_buffers, make);
+        let _known = Known::new(blank.array_buffers.used());
+        Self { _known, ..blank }
     }
 
-    /// `account`: of the run it is made for. It has the buffers of the state from the start.
     fn make(
         limits: &Limits,
         snapshot: Option<Snapshot>,
-        account: Option<&Arc<malloc::Account>>,
+        array_buffers: Arc<Budget>,
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
-        let array_buffers = Budget::new(limits.array_buffer_bytes);
-        if let Some(account) = account {
-            array_buffers.belongs_to(account);
-        }
         let mut params = v8::CreateParams::default()
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
@@ -150,6 +159,7 @@ impl Blank {
             array_buffers,
             snapshot,
             pages,
+            _known: Known::default(),
         }
     }
 }
@@ -191,11 +201,14 @@ impl RunIsolate {
         snapshot: Option<Snapshot>,
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
-        let memory = malloc::Owner::enter(running.control.memory.clone());
-        let allowed = Allowed::new(&running.control.memory, limits.array_buffer_bytes);
+        let account = &running.control.memory;
+        let memory = malloc::Owner::enter(account.clone());
+        // First: its state can have buffers.
+        let array_buffers = Budget::new(limits.array_buffer_bytes);
+        let allowed = Allowed::new(account, &array_buffers);
         // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
         let heap = share.enter();
-        let blank = Blank::make(limits, snapshot, Some(&running.control.memory), make);
+        let blank = Blank::make(limits, snapshot, array_buffers, make);
         Self::bind(blank, running, share, heap, memory, allowed)
     }
 
@@ -208,8 +221,7 @@ impl RunIsolate {
     ) -> Self {
         let account = &running.control.memory;
         let memory = malloc::Owner::enter(account.clone());
-        let allowed = Allowed::new(account, blank.array_buffers.limit());
-        blank.array_buffers.belongs_to(account);
+        let allowed = Allowed::new(account, &blank.array_buffers);
         let heap = share.enter();
         Self::bind(blank, running, share, heap, memory, allowed).of(program)
     }
@@ -228,6 +240,7 @@ impl RunIsolate {
             array_buffers,
             snapshot,
             pages,
+            _known,
         } = blank;
         let watched = Rc::new(Watched {
             running,
@@ -322,6 +335,10 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // of the range calls `out_of_memory`.
         return current;
     }
+    // Maybe V8 is here because it finds no place in the range, also for a program at its own limit. The isolate that no run
+    // waits for can still be on its way out of the only one. A look at the range would not do: a piece counts as closed a
+    // moment before V8 can use its place.
+    spare::wait_until_it_is_gone();
     if watched.share.is_full(current) {
         watched.stop();
     }
@@ -456,6 +473,16 @@ unsafe extern "C" fn collect_all(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_voi
 thread_local! {
     /// The run on this thread. V8's handlers for the worst get no pointer to it, so it is here.
     static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
+    /// An isolate that no run waits for is made on this thread.
+    static IS_AHEAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// If V8 cannot go on in `body`, that is the end of the process, but not at once: the runs beside it may end first.
+pub(crate) fn ahead<R>(body: impl FnOnce() -> R) -> R {
+    IS_AHEAD.set(true);
+    let result = body();
+    IS_AHEAD.set(false);
+    result
 }
 
 /// For tests: the run on this thread.
@@ -518,6 +545,7 @@ fn hand_over(why: Lost) {
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),
+        None if IS_AHEAD.get() => no_run_yet(),
         None => nobody(),
     };
     while LOST[why as usize]
@@ -542,6 +570,11 @@ fn nobody() -> *mut Running {
     ptr::without_provenance_mut(1)
 }
 
+/// Nor this one: it stands for an isolate that no run waits for.
+fn no_run_yet() -> *mut Running {
+    ptr::without_provenance_mut(2)
+}
+
 fn report_lost() {
     loop {
         HANDED_OVER.wait();
@@ -552,6 +585,10 @@ fn report_lost() {
             }
             if running == nobody() {
                 die_outside(why);
+            }
+            if running == no_run_yet() {
+                spare::is_lost(why);
+                continue;
             }
             // SAFETY: `hand_over` made it of an `Arc` and left it to us.
             unsafe { Arc::from_raw(running) }.lose(why);
@@ -639,11 +676,11 @@ fn die_outside(why: Lost) -> ! {
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
 /// every other program in it, so this thread sleeps for ever, its isolate with it, until the process
 /// ends for this reason. Another thread reports: here the stack may be nearly full, and then this one
-/// would keep every lock it takes. If it is not the thread of a run, there is nobody to report to,
-/// and the process ends for the reason `why`.
+/// would keep every lock it takes. If it is neither the thread of a run nor of an isolate made ahead, there is nobody to
+/// report to, and the process ends for the reason `why`.
 pub(crate) fn lose_this_thread(why: Lost) -> ! {
     let is_a_runs = RUNNING.try_with(|running| running.borrow().is_some());
-    if !is_a_runs.unwrap_or(false) {
+    if !is_a_runs.unwrap_or(false) && !IS_AHEAD.get() {
         die_outside(why);
     }
     hand_over(why);
@@ -654,8 +691,6 @@ pub(crate) fn lose_this_thread(why: Lost) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
 
     #[derive(Default)]

@@ -258,6 +258,16 @@ export class Pool implements Owner, HeldOwner {
     this.update();
   }
 
+  allHaveToGo({ runs }: WorkerProcess): void {
+    if (!this.#options.shared) return;
+    for (const { request } of runs) this.#turns.separated.add(request.tenant);
+  }
+
+  ranAlone(tenant: string, isWell: boolean): void {
+    // With processes of its own a tenant harms nobody else.
+    if (this.#options.shared) this.#turns.separated.ranAlone(tenant, isWell);
+  }
+
   /** A process is worn out, or one that was is gone. In a process of one tenant there is nobody to keep from it. */
   #mark({ wornBy }: WorkerProcess): void {
     if (!this.#options.shared || wornBy === undefined) return;

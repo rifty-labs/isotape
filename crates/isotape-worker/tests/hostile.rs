@@ -1286,7 +1286,7 @@ fn console_runs_no_guest_code() {
              [Error: <an error whose message cannot be read without running its code>] \
              { message: [Getter/Setter] } ]",
         ),
-        // Ours are native, and V8 enters native functions also where it stops JavaScript.
+        // Ours are native, and V8 15.8.62.23 entered native functions also where it stops JavaScript.
         (
             "log(Object.defineProperty({}, 'a', { get: console.error.bind(null, 'ran'), enumerable: true }))",
             "{ a: [Getter/Setter] }",

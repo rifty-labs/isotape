@@ -2,7 +2,7 @@
 //! for no program, only the system knows of it. Programs that stay within every limit of their own can
 //! take all memory so: <https://github.com/rifty-labs/isotape/issues/57>.
 //!
-//! No test measures memory. The bound is 512 MiB and the `buffersMiB` of the programs that are there; most scenes have a
+//! No test measures memory. The bound is 512 MiB and the `buffersMiB` of the programs that are there; the scenes have a
 //! lower [mark](with_little_room), so that they need not take gigabytes. Each hostile one takes far more than the bound if
 //! nobody stops it, and would come to its end then with a value.
 #![cfg(feature = "ptrcomp")]
@@ -12,7 +12,7 @@ mod service;
 use std::collections::HashMap;
 
 use service::hostile::{DID_NOT_STOP, NEXT, NEXT_RESULT, assert_lost};
-use service::{Call, Ended, Job, Message, Model, Outcome, Service, command};
+use service::{Call, Job, Message, Model, Outcome, Service, command};
 
 fn job(tenant: u32, code: &str) -> Job<'_> {
     Job {
@@ -83,9 +83,17 @@ fn sizes(sizes: &[f64]) -> Model {
     Model::Array(sizes.iter().map(|size| Model::Number(*size)).collect())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Whose {
+    /// The process is for one tenant.
+    One,
+    /// It is for all.
+    Strangers,
+}
+
 /// A worker in which 128 MiB need no explanation. The option takes the room for machine code too, and that for the small blocks
 /// that threads keep, V8's own and as many `threads` of runs: there is next to none of either here.
-fn with_little_room(threads: i32) -> Service {
+fn with_little_room(whose: Whose, threads: i32) -> Service {
     let machine_code = if cfg!(target_arch = "aarch64") {
         256
     } else {
@@ -99,6 +107,9 @@ fn with_little_room(threads: i32) -> Service {
     };
     let mark = 128 - machine_code - for_helpers - threads * for_a_thread;
     let mut command = command();
+    if whose == Whose::Strangers {
+        command.arg("--shared-process");
+    }
     command.args(["--mark", &mark.to_string()]);
     let mut service = Service::with(command);
     let first = service.next();
@@ -106,53 +117,23 @@ fn with_little_room(threads: i32) -> Service {
     service
 }
 
-/// Those that wait for each other in `meet`.
-#[derive(Default)]
-struct Meeting(HashMap<u32, Call>);
-
-impl Meeting {
-    /// What came until all of `runs` have ended. Lets `both` go on when all of them wait that have not ended; the calls of
-    /// others stay open.
-    fn until_ended(
-        &mut self,
-        service: &mut Service,
-        runs: &[u32],
-        both: &[u32],
-    ) -> (HashMap<u32, Ended>, Vec<u32>) {
-        let (mut ended, mut worn_out) = (HashMap::new(), Vec::new());
-        while !runs.iter().all(|run| ended.contains_key(run)) {
-            let mut left = both.iter().filter(|run| !ended.contains_key(*run));
-            if left.all(|run| self.0.contains_key(run)) {
-                for (_, call) in self.0.drain() {
-                    service.answer(&call, &Model::Undefined);
-                }
-            }
-            match service.next() {
-                Message::Call(call) if both.contains(&call.run) => {
-                    self.0.insert(call.run, call);
-                }
-                Message::Call(_) | Message::Taken(..) => {}
-                Message::Ended(run, end) => {
-                    ended.insert(run, end);
-                }
-                Message::WornOut(by) => worn_out.push(by),
-                other => panic!("{other:?}"),
-            }
-        }
-        (ended, worn_out)
-    }
-}
-
 fn goes_on(mut service: Service) {
     service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
     service.close().assert_quiet();
 }
 
-/// Three programs of one hostile tenant at once, and at least one has to go for the memory of the process. One alone takes less than
+/// The process has said that it takes no more, and names nobody.
+#[track_caller]
+fn takes_no_more(service: &mut Service) {
+    let next = service.start(&Job::script(NEXT));
+    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
+}
+
+/// Three programs that leave holes at once, and at least one has to go for the memory of the process. One alone takes less than
 /// the bound where that is high: what each thread may keep is in it, for every program that is there.
 #[track_caller]
 fn whoever_leaves_holes_goes(service: &mut Service) {
-    let hostile = [(); 3].map(|()| service.start(&job(99, LEAVES_HOLES)));
+    let hostile = [(); 3].map(|()| service.start(&job(1, LEAVES_HOLES)));
     let (first, ended) = service.first_end_of(&hostile);
     ended.assert_limit("process-memory");
     for run in hostile.into_iter().filter(|run| *run != first) {
@@ -162,46 +143,108 @@ fn whoever_leaves_holes_goes(service: &mut Service) {
     }
 }
 
+/// In a process of one tenant it is who has let go the most, and the others go on.
 #[test]
-fn whoever_leaves_holes_goes_and_not_the_neighbour() {
-    let mut service = Service::new();
-    let neighbour = service.start(&job(2, WAITS));
-    let call = service.call_of(neighbour);
+fn whoever_leaves_holes_goes_and_not_the_one_beside_it() {
+    let mut service = with_little_room(Whose::One, 4);
+    let beside = service.start(&job(1, WAITS));
+    let call = service.call_of(beside);
     whoever_leaves_holes_goes(&mut service);
     service.answer(&call, &Model::Undefined);
-    service.end_of(neighbour).assert_value("\"done\"");
+    service.end_of(beside).assert_value("\"done\"");
     goes_on(service);
 }
 
-/// `malloc` adds a few bytes to each block, so of 512 bytes it takes the next larger place, with those of 520. It adds
-/// fewer for `slice`, which fills its buffer itself.
-const KEEPS_ANOTHER_SIZE: &str = "export default async (slices) => {
-    const kept = [], from = new ArrayBuffer(8192);
-    for (const size of [384, 512, 768, 1024, 1536, 2048, 3072, 4096]) {
+/// Whatever it has is its own, or stays when it is gone. So the next one gets another process.
+#[test]
+fn one_that_is_there_alone_goes_with_the_process() {
+    let mut service = with_little_room(Whose::One, 1);
+    let run = service.start(&Job {
+        buffers_mib: 256,
+        input: sizes(&SIZES),
+        ..job(1, KEEPS_ONE_IN_EACH_PAGE)
+    });
+    assert_eq!(service.worn_out(), 0);
+    service.end_of(run).assert_limit("process-memory");
+    takes_no_more(&mut service);
+    service.close().assert_quiet();
+}
+
+/// Takes 150 MiB of one size after the other, and keeps one block in each page.
+const KEEPS_ONE_IN_EACH_PAGE: &str = "export default async (sizes) => {
+    const kept = [];
+    for (const size of sizes) {
       const all = [], step = Math.floor(16000 / size);
-      for (let n = 0; n < 100 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
-      for (let i = 0; i < all.length; i += step) all[i].transfer(0);
-      for (let i = 0; i < all.length; i += step) kept.push(slices ? from.slice(0, size + 8) : new ArrayBuffer(size + 8));
-      for (const one of all) if (!one.detached) one.transfer(0);
+      for (let n = 0; n < 150 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
+      for (let i = 0; i < all.length; i++) if (i % step) all[i].transfer(0); else kept.push(all[i]);
     }
     await new Promise(() => setTimeout(() => {}, 100_000));
   }";
 
+/// Two tenants fill the process together, maybe without knowing, and a third has nothing to do with it. Nobody can say whose
+/// doing it is, so nobody is accused: all end with the same words, and the process names no tenant.
 #[test]
-fn a_program_that_keeps_holes_with_another_size_goes_alone() {
-    for slices in [0.0, 1.0] {
-        let mut service = with_little_room(2);
-        let neighbour = service.start(&job(2, WAITS));
-        let call = service.call_of(neighbour);
-        let hostile = service.start(&Job {
-            input: Model::Number(slices),
-            ..job(1, KEEPS_ANOTHER_SIZE)
-        });
-        service.end_of(hostile).assert_limit("process-memory");
-        service.answer(&call, &Model::Undefined);
-        service.end_of(neighbour).assert_value("\"done\"");
-        goes_on(service);
+fn past_the_bound_all_strangers_go_and_nobody_is_named() {
+    let mut service = with_little_room(Whose::Strangers, 3);
+    let neighbour = service.start(&job(3, WAITS));
+    let and_wait = [&SIZES[..], &[0.0]].concat();
+    let [fills, keeps] = [(1, FILLS), (2, KEEPS)].map(|(tenant, code)| {
+        service.start(&Job {
+            input: sizes(if tenant == 1 { &and_wait } else { &SIZES }),
+            ..job(tenant, code)
+        })
+    });
+    let both = [fills, keeps];
+    let mut left = vec![fills, keeps, neighbour];
+    let (mut meeting, mut worn_out) = (HashMap::<u32, Call>::new(), 0);
+    while !left.is_empty() {
+        if both.iter().all(|run| meeting.contains_key(run)) {
+            for (_, call) in meeting.drain() {
+                service.answer(&call, &Model::Undefined);
+            }
+        }
+        match service.next() {
+            Message::Call(call) if both.contains(&call.run) => {
+                meeting.insert(call.run, call);
+            }
+            Message::Call(_) | Message::Taken(..) => {}
+            Message::WornOut(by) => {
+                assert_eq!((by, left.len()), (0, 3), "before the first end");
+                worn_out += 1;
+            }
+            Message::Ended(run, end) => {
+                end.assert_limit("process-memory-of-all");
+                left.retain(|other| *other != run);
+            }
+            other => panic!("{other:?}"),
+        }
     }
+    assert_eq!(worn_out, 1);
+    takes_no_more(&mut service);
+    service.close().assert_quiet();
+}
+
+/// There is no saying who will bring it past the bound, so nobody else is to come, and those that are there have all their time.
+#[test]
+fn near_the_bound_strangers_go_on_and_no_other_comes_to_them() {
+    const HOLDS: &str = "export default async (_, host) => {
+        const kept = new Uint8Array(110 * 2 ** 20).fill(1);
+        await host.meet();
+        return kept[7];
+      }";
+    let mut service = with_little_room(Whose::Strangers, 2);
+    // More than 128 MiB, and less than the 384 they may have.
+    let runs = [1, 2].map(|tenant| service.start(&job(tenant, HOLDS)));
+    let calls = runs.map(|run| service.call_of(run));
+    assert_eq!(service.worn_out(), 0);
+    takes_no_more(&mut service);
+    for call in &calls {
+        service.answer(call, &Model::Undefined);
+    }
+    for run in runs {
+        service.end_of(run).assert_value("1");
+    }
+    service.close().assert_quiet();
 }
 
 /// It was told to stop, does not hear it, and has its memory until the process ends. The others have the seconds that
@@ -227,8 +270,12 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
         while (Date.now() < until);
         return 'done';
       }";
-    for is_cancelled in [false, true] {
-        let mut service = with_little_room(2);
+    for (whose, is_cancelled) in [
+        (Whose::One, false),
+        (Whose::One, true),
+        (Whose::Strangers, true),
+    ] {
+        let mut service = with_little_room(whose, 2);
         let neighbour = service.start(&job(2, works));
         let neighbours = service.call_of(neighbour);
         // With what this one may have, all fit: 640 MiB. When it is gone there are 384.
@@ -259,119 +306,6 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
     }
 }
 
-/// V8 keeps the name of each language that a program has asked about, for ever. Names as long as the buffers lie between them,
-/// and keep the pages when the program is gone, with nothing that counts for it. Nobody can be stopped for that, and the
-/// neighbour least of all: the process takes no more runs, and those in it go on.
-#[test]
-fn nobody_goes_for_what_programs_have_left_that_are_gone() {
-    let leaves = "export default ([size, seed]) => {
-        // One name in each run of pages, which are 16 KiB for these sizes: 'en', parts of 5 to 8 letters, and one that is new
-        // each time, together about as long as a buffer.
-        const parts = ['en'];
-        let left = size - 13;
-        for (let letter = 97; left > 0; letter++) {
-          const length = Math.max(6, left <= 9 ? left : left < 15 ? 6 : 9);
-          parts.push(String.fromCharCode(letter).repeat(length - 1)); left -= length;
-        }
-        const all = [], each = Math.floor(16 * 1024 / size);
-        for (let i = 0; i < 90 * 2 ** 20 / size; i++) {
-          all.push(new ArrayBuffer(size));
-          if (i % each === 0) {
-            const last = 'z' + (seed * 1e6 + i / each).toString(36).padStart(7, '0');
-            new Intl.Locale([...parts, last].join('-')).getWeekInfo();
-          }
-        }
-        return 'done';
-      }";
-    let mut service = with_little_room(1);
-    // They leave up to 450 MiB, and with what this one may have there is room for that.
-    let neighbour = service.start(&Job {
-        buffers_mib: 224,
-        ..job(2, WAITS)
-    });
-    let call = service.call_of(neighbour);
-    let mut runs: Vec<u32> = (1_u8..)
-        .zip([104.0, 120.0, 136.0, 152.0, 168.0])
-        .map(|(seed, size)| {
-            service.start(&Job {
-                heap_mib: 256,
-                input: sizes(&[size, f64::from(seed)]),
-                ..job(1, leaves)
-            })
-        })
-        .collect();
-    let mut by = None;
-    while by.is_none() || !runs.is_empty() {
-        match service.next() {
-            Message::Ended(run, end) => {
-                assert_ne!(run, neighbour, "{end:?}");
-                end.assert_value("\"done\"");
-                runs.retain(|other| *other != run);
-            }
-            Message::WornOut(tenant) => by = Some(tenant),
-            other => panic!("{other:?}"),
-        }
-    }
-    assert_eq!(by, Some(1));
-    let next = service.start(&Job::script(NEXT));
-    assert_eq!(service.end_of(next).outcome, Outcome::NotBegun);
-    service.answer(&call, &Model::Undefined);
-    service.end_of(neighbour).assert_value("\"done\"");
-    service.close().assert_quiet();
-}
-
-/// One program fills and another keeps, both of one tenant. Many short ones fill, and each is gone before the next.
-#[test]
-fn a_tenant_pays_for_what_its_programs_do_together() {
-    let mut service = with_little_room(3);
-    let neighbour = service.start(&job(2, WAITS));
-    let neighbours = service.call_of(neighbour);
-    let keeps = service.start(&Job {
-        input: sizes(&SIZES),
-        ..job(1, KEEPS)
-    });
-    let (mut end, mut meeting) = (None, Meeting::default());
-    for size in SIZES {
-        let fills = service.start(&Job {
-            input: sizes(&[size]),
-            ..job(1, FILLS)
-        });
-        let (mut ended, worn_out) = meeting.until_ended(&mut service, &[fills], &[fills, keeps]);
-        assert_eq!(worn_out, []);
-        end = ended.remove(&keeps);
-        if end.is_some() {
-            break;
-        }
-    }
-    end.unwrap_or_else(|| service.end_of(keeps))
-        .assert_limit("process-memory");
-    service.answer(&neighbours, &Model::Undefined);
-    service.end_of(neighbour).assert_value("\"done\"");
-    goes_on(service);
-}
-
-/// Two tenants share the work, and neither has more than its part. There is nobody to choose then, so all go, and the
-/// process takes no more runs. It names the one that has taken and let go.
-#[test]
-fn if_nobody_has_more_than_its_part_all_go() {
-    let mut service = with_little_room(3);
-    let neighbour = service.start(&job(3, WAITS));
-    let and_wait = [&SIZES[..], &[0.0]].concat();
-    let [fills, keeps] = [(1, FILLS), (2, KEEPS)].map(|(tenant, code)| {
-        service.start(&Job {
-            input: sizes(if tenant == 1 { &and_wait } else { &SIZES }),
-            ..job(tenant, code)
-        })
-    });
-    let all = [fills, keeps, neighbour];
-    let (ended, worn_out) = Meeting::default().until_ended(&mut service, &all, &[fills, keeps]);
-    for run in all {
-        ended[&run].assert_limit("process-memory");
-    }
-    assert_eq!(worn_out, [1]);
-    service.close().assert_quiet();
-}
-
 /// V8 has a block of `malloc` for each of these objects, and only some of the blocks are looked at. This one takes many, lets go
 /// of all but one in each run of pages, and leaves some runs with many: those hide the others.
 const HIDES: &str = "export default async (_, host) => {
@@ -391,22 +325,16 @@ const HIDES: &str = "export default async (_, host) => {
     return kept.length;
   }";
 
-/// We see about a third of these gaps, which is less than its part. So nobody is above it, and it is who has let go the most
-/// that goes. The neighbour has not, and hears nothing of it.
+/// We see some of these gaps only, and the system sees them all.
 #[test]
 fn whoever_hides_its_holes_does_not_get_past_the_bound() {
-    let mut service = with_little_room(7);
-    let neighbour = service.start(&Job {
-        buffers_mib: 8,
-        ..job(1, WAITS)
-    });
-    let call = service.call_of(neighbour);
+    let mut service = with_little_room(Whose::One, 6);
     // Each keeps about 80 MiB, and they may have 32.
     let hostile = [(); 6].map(|()| {
         service.start(&Job {
             heap_mib: 256,
             buffers_mib: 32,
-            ..job(99, HIDES)
+            ..job(1, HIDES)
         })
     });
     let (first, ended) = service.first_end_of(&hostile);
@@ -416,8 +344,6 @@ fn whoever_hides_its_holes_does_not_get_past_the_bound() {
         // Or it had to go as well.
         service.end_of(run);
     }
-    service.answer(&call, &Model::Undefined);
-    service.end_of(neighbour).assert_value("\"done\"");
     goes_on(service);
 }
 
@@ -439,12 +365,12 @@ const HONEST_CACHE: &str = "export default async (seed, host) => {
 /// that the watchdog has looked while all their gaps were there.
 #[test]
 fn honest_programs_may_leave_holes_within_their_limits() {
-    let mut service = with_little_room(2);
+    let mut service = with_little_room(Whose::One, 2);
     let runs: Vec<u32> = (1..=8)
         .map(|seed| {
             service.start(&Job {
                 input: Model::Number(f64::from(seed)),
-                ..job(seed, HONEST_CACHE)
+                ..job(1, HONEST_CACHE)
             })
         })
         .collect();
@@ -459,9 +385,8 @@ fn honest_programs_may_leave_holes_within_their_limits() {
     goes_on(service);
 }
 
-/// Each thread for runs keeps some blocks that its program has freed, and here each of them keeps the pages around it. That is on no
-/// tenant's account, and nobody has to go for it: neither the honest neighbour, which is near its own limit, nor those that did
-/// it. One that leaves gaps goes after that, so somebody has looked.
+/// Each thread for runs keeps some blocks that its program has freed, and here each of them keeps the pages around it. That is on
+/// nobody's account, and nobody has to go for it: neither the honest one, which is near its own limit, nor those that did it. One that leaves gaps goes after that, so somebody has looked.
 #[test]
 fn nobody_goes_for_the_blocks_that_threads_keep() {
     // One block in each run of pages is freed after all others, and is among the last ones that the thread keeps. With pages of
@@ -477,7 +402,7 @@ fn nobody_goes_for_the_blocks_that_threads_keep() {
         return 'done';
       }";
     // Nothing is taken off for the threads: this is what they are to have room for.
-    let mut service = with_little_room(0);
+    let mut service = with_little_room(Whose::One, 0);
     let mut runs: Vec<u32> = (0..12)
         .map(|_| {
             service.start(&Job {
@@ -490,7 +415,7 @@ fn nobody_goes_for_the_blocks_that_threads_keep() {
     let mut calls: Vec<Call> = runs.iter().map(|run| service.call_of(*run)).collect();
     let honest = service.start(&Job {
         input: Model::Number(1.0),
-        ..job(2, HONEST_CACHE)
+        ..job(1, HONEST_CACHE)
     });
     calls.push(service.call_of(honest));
     runs.push(honest);
@@ -501,140 +426,6 @@ fn nobody_goes_for_the_blocks_that_threads_keep() {
     for run in runs {
         service.end_of(run).assert_value("\"done\"");
     }
-    goes_on(service);
-}
-
-/// An honest tenant that always has programs there, and whose others come and go. What those had went back with them, so
-/// it is not between the blocks of the ones that stay. The hostile one goes, and nobody else.
-#[test]
-fn a_tenant_does_not_pay_for_what_its_ended_programs_have_given_back() {
-    const TAKES: &str = "export default async ([mib, waits, ...sizes], host) => {
-        const kept = [];
-        for (const size of sizes) {
-          for (let n = 0; n < mib * 2 ** 20 / sizes.length; n += size) kept.push(new ArrayBuffer(size));
-        }
-        if (waits) await host.meet();
-        return 'done';
-      }";
-    let mut service = with_little_room(4);
-    let start = |service: &mut Service, mib: f64, waits: f64, of: &[f64]| {
-        service.start(&Job {
-            input: sizes(&[&[mib, waits], of].concat()),
-            ..job(2, TAKES)
-        })
-    };
-    let stay: Vec<u32> = (0..4)
-        .map(|_| start(&mut service, 60.0, 1.0, &SIZES[..6]))
-        .collect();
-    let calls: Vec<Call> = stay.iter().map(|run| service.call_of(*run)).collect();
-    for size in &SIZES[..6] {
-        let wave: Vec<u32> = (0..4)
-            .map(|_| start(&mut service, 115.0, 0.0, &[*size]))
-            .collect();
-        for run in wave {
-            service.end_of(run).assert_value("\"done\"");
-        }
-    }
-    whoever_leaves_holes_goes(&mut service);
-    for call in &calls {
-        service.answer(call, &Model::Undefined);
-    }
-    for run in stay {
-        service.end_of(run).assert_value("\"done\"");
-    }
-    goes_on(service);
-}
-
-/// More than the scenes with fewer sizes need: a count of what it has let go, of whatever size, would be far above its part.
-const MANY_SIZES: [f64; 12] = [
-    400.0, 500.0, 600.0, 700.0, 850.0, 1000.0, 1200.0, 1500.0, 1750.0, 2000.0, 2500.0, 3000.0,
-];
-
-/// [`with_little_room`] leaves out what threads keep, and that is not part of these scenes: an honest one that is alone for a
-/// while has nobody else's buffers to make up for it.
-const ROOM_FOR_CACHES: u32 = 256;
-
-/// Works on records of one size after the other, lets all go, and keeps a few new ones of each. Those lie one beside the other:
-/// all pages of the others have gone back. A hostile one goes that comes later, and not this one.
-#[test]
-fn whoever_has_given_its_pages_back_does_not_pay_for_a_few_new_blocks() {
-    const WORKS: &str = "export default async (sizes, host) => {
-        const kept = [];
-        for (const size of sizes) {
-          const all = [];
-          for (let n = 0; n < 100 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
-          for (const one of all) one.transfer(0);
-          for (let n = 0; n < 1.8 * 2 ** 20; n += size) kept.push(new ArrayBuffer(size));
-        }
-        await host.meet();
-        return 'done';
-      }";
-    let mut service = with_little_room(4);
-    let honest = service.start(&Job {
-        input: sizes(&MANY_SIZES),
-        buffers_mib: ROOM_FOR_CACHES,
-        ..job(2, WORKS)
-    });
-    let call = service.call_of(honest);
-    whoever_leaves_holes_goes(&mut service);
-    service.answer(&call, &Model::Undefined);
-    service.end_of(honest).assert_value("\"done\"");
-    goes_on(service);
-}
-
-/// The same for a small cache that takes new blocks while others of its tenant fill pages of that size and end.
-#[test]
-fn a_cache_that_is_renewed_does_not_pay_for_the_programs_beside_it() {
-    const RENEWS: &str = "export default async (sizes, host) => {
-        const caches = [];
-        const renew = (size, cache) => {
-          for (let n = 0; n < 1.8 * 2 ** 20; n += size) cache.push(new ArrayBuffer(size));
-          for (const old of cache.splice(0, cache.length / 2)) old.transfer(0);
-        };
-        for (const size of sizes) {
-          const cache = Array.from({ length: 1.8 * 2 ** 20 / size }, () => new ArrayBuffer(size));
-          caches.push([size, cache]);
-          await host.meet();
-          renew(size, cache);
-          await host.meet();
-        }
-        for (let round = 0; round < 6; round++) for (const [size, cache] of caches) renew(size, cache);
-        await host.meet();
-        return 'done';
-      }";
-    const FILLS_HALF: &str = "export default async (size, host) => {
-        const kept = [];
-        for (let half = 0; half < 2; half++) {
-          for (let n = 0; n < 50 * 2 ** 20; n += size) kept.push(new ArrayBuffer(size));
-          await host.meet();
-        }
-        return 'done';
-      }";
-    let mut service = with_little_room(4);
-    let honest = service.start(&Job {
-        input: sizes(&MANY_SIZES),
-        buffers_mib: ROOM_FOR_CACHES,
-        ..job(2, RENEWS)
-    });
-    for size in MANY_SIZES {
-        let before = service.call_of(honest);
-        let beside = service.start(&Job {
-            input: Model::Number(size),
-            ..job(2, FILLS_HALF)
-        });
-        let half = service.call_of(beside);
-        service.answer(&before, &Model::Undefined);
-        let after = service.call_of(honest);
-        service.answer(&half, &Model::Undefined);
-        let all = service.call_of(beside);
-        service.answer(&all, &Model::Undefined);
-        service.end_of(beside).assert_value("\"done\"");
-        service.answer(&after, &Model::Undefined);
-    }
-    let last = service.call_of(honest);
-    whoever_leaves_holes_goes(&mut service);
-    service.answer(&last, &Model::Undefined);
-    service.end_of(honest).assert_value("\"done\"");
     goes_on(service);
 }
 
@@ -692,9 +483,15 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
             service.answer(call, &Model::Undefined);
         }
         let runs: Vec<u32> = two.iter().map(|(run, _)| *run).collect();
-        let (more, by) = Meeting::default().until_ended(&mut service, &runs, &[]);
-        ended.extend(more);
-        worn_out.extend(by);
+        while !runs.iter().all(|run| ended.contains_key(run)) {
+            match service.next() {
+                Message::Ended(run, end) => {
+                    ended.insert(run, end);
+                }
+                Message::WornOut(by) => worn_out.push(by),
+                other => panic!("{other:?}"),
+            }
+        }
     }
     // That the process is worn out is said when the last one is gone, and the one that has to go may end after it.
     while worn_out.is_empty() || !holders.iter().any(|(run, _)| ended.contains_key(run)) {

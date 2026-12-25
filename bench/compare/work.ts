@@ -82,8 +82,8 @@ export const runsBare = ({ host, id }: Work) => host.length === 0 && !id.startsW
 
 const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => {
   const newTenant = more.newTenant ?? false;
-  // isotape makes the next isolate in the pause, so bare V8 does, too. Neither does so for a prepared environment.
-  const bareIsReady = !newTenant && work.prepared === undefined && runsBare(work);
+  // isotape makes the next isolate in the pause, so bare V8 does, too.
+  const bareIsReady = !newTenant && runsBare(work);
   return {
     title: title + (bareIsReady ? "; bare V8 has its isolate ready, isotape mostly" : newTenant ? "; bare V8 starts a process for each" : ""),
     work,

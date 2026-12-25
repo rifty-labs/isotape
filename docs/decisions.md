@@ -115,13 +115,12 @@ The worker asks the system what
 it has, and stops programs when more than 512 MiB and their `buffersMiB` cannot be explained. A fixed number alone was tried first, and is
 wrong: twenty honest caches that had become small left 2 GiB between their blocks. So a program may use its own share for
 gaps, and the sum that users plan with stays the same. What threads can keep of freed blocks (#227) is in the sum and has a bound
-of its own, so nobody is stopped for it: whoever filled those blocks may be gone, and a neighbour would pay. Who has to go is decided by tenant, by what it is above its share, and not by
-who has asked last, which a hostile tenant could turn against a neighbour. A gap counts for those
-who have let go at that place in memory and have a block there now. Counting what a program has let go, by the size of its
-blocks, was tried first: an honest one with much work paid for memory that went back long ago, and one that kept a block between those of others for theirs. The price: if a hostile tenant takes and lets go,
-and a program of another one keeps a few blocks between, maybe without knowing, both are within their share, and then all runs of the process go. Of blocks under 4 KiB that are no buffers only some are looked at,
-and what the others keep is estimated. The estimate leans to too little: one that saw through a tenant who hides thin runs of pages behind full ones
-gave an honest one, in one process of a hundred, more than twice the gaps that it had. That a locked worker may ask costs one descriptor on Linux,
+of its own, so nobody is stopped for it: whoever filled those blocks may be gone, and a neighbour would pay. Nobody is accused of
+a gap. Programs share the pages of `malloc`: one takes and lets go, another keeps a block between, and neither may know. Five ways to say whose a gap is were tried (by the size
+of the blocks, by the most a program ever had, by place, by a sample of small blocks, by who was there before), and each had a case in which an honest tenant paid for
+a hostile one. So where tenants share a process, all its runs end past the bound, and each of their tenants gets processes of its own for a while: whoever does it again harms only
+itself and is known. A process near its bound takes no more runs. The price: a hostile tenant can end the runs of the others in its process once, and under new names again and again.
+It costs no run a wait for a process, because processes for one run hold no place in `maxProcesses`. Where all programs are of one tenant, they go one by one, by a plain count of what each has let go. That a locked worker may ask costs one descriptor on Linux,
 of its own `/proc/self/status`, opened before the lock, and `pread64` for that alone. On macOS a process may ask for its own footprint (#57).
 
 ## 2026-12-24 In `'shared-process'` there are as many processes as the heaps of the runs need

@@ -116,8 +116,8 @@ export async function priceOrder(customerId: string, order: { item: string; quan
     case 'limit': // 'memory', 'cpu', 'wall', 'value' or 'process-memory'
       if (result.limit === 'wall' && result.waitingFor.length > 0)
         return { http: 504, body: 'timed out waiting for us' };
-      // No fault of this program alone: those in its process held too much together.
-      if (result.limit === 'process-memory') return { http: 503, body: 'busy' };
+      // The programs in its process held too much together. Only if it was alone there it was this one.
+      if (result.limit === 'process-memory' && !result.alone) return { http: 503, body: 'busy' };
       return { http: 422, body: `your function reached its ${result.limit} limit` };
     case 'cancelled': // Our signal: the 5 seconds went by.
       return { http: 503, body: 'busy' };
@@ -293,7 +293,7 @@ What a serious bug in V8 could still do depends on the placement. [Such bugs are
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/api.md#isotape) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and so can [many small buffers](docs/api.md#limits) if a program of somebody else keeps a few of its own between them, maybe without knowing |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/api.md#isotape) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and so can the [memory it leaves between many small buffers](docs/api.md#limits): that ends all runs in the process at once |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
@@ -308,10 +308,11 @@ What isotape does **not** protect against:
 
 ## When V8 has a hole
 
-Holes are found in V8 again and again, and Chrome usually gets the fix first. isotape takes V8 ready-built from the
-[`v8` crate](https://crates.io/crates/v8). We follow its newest version, but the V8 in it is usually behind Chrome: by weeks,
-and at times by months. Even within one line of V8, such as 15.8, Chrome can have fixes that the newest crate does not, and those are
-public. So expect that somebody knows a hole that is still open here.
+Holes are found in V8 again and again, and Chrome usually gets the fix first. isotape uses the newest
+[`v8` crate](https://crates.io/crates/v8), and builds the V8 for it itself, from V8's own sources with the fixes that came after
+the crate. But the line of V8 that the crate is made for, such as 15.8, is usually behind that of Chrome: by weeks, and at times by
+months. Not every fix is carried back to it, and those that are missing are public. So expect that somebody knows a hole that is
+still open here.
 
 That is why V8 is not the only barrier. Behind it stand two more:
 
@@ -326,7 +327,7 @@ That is why V8 is not the only barrier. Behind it stand two more:
 one tenant and the next there is only V8, with the holes that are open in it that day. Do not choose it for code of
 strangers.
 
-A scheduled job looks once a day for a new version of the crate and opens
+A scheduled job looks once a day for a new version of the crate, once a week for new fixes in our line, and opens
 [an issue](https://github.com/rifty-labs/isotape/issues?q=is%3Aissue+in%3Atitle+V8+author%3Aapp%2Fgithub-actions), and
 another one when there has been no new V8 for 30 days. Bringing a new one in goes before other work, and it reaches you with
 the next version of isotape, so install those soon. To see which V8 you have, start the worker
@@ -346,7 +347,8 @@ holds the experiment this grew from; it is not the product. MIT license.
 ## Build and test
 
 Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer (in
-the 25 line 25.8.2) and pnpm. The first build downloads a prebuilt V8 (about 40 MB); no C++ compiler builds it. The tests run
+the 25 line 25.8.2) and pnpm. The first build downloads [our V8](docs/v8-bump.md#our-own-build-of-v8), about 40 MB; no C++ compiler builds it. The first
+`pnpm test` downloads its sources, about 32 MB. The tests run
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a
 Mac run them only where you can spare it, such as in CI. No test that needs the sandbox can run inside
 another one, such as that of a coding agent. On a Mac, one test needs core dumps, and writes one of several GB

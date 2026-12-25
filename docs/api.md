@@ -112,7 +112,7 @@ export interface IsotapeOptions {
   together come the 256 MiB for [large bytes](#large-bytes). Honest
   programs take far less: the last four lines are mostly there for hostile ones. The process can pass the sum by
   what programs take between two [looks](#limits) at it, a few times a second, and until they have stopped. A hostile tenant can keep it
-  above for as long as you let it run, by [less than 1 GiB](#placement).
+  above for [some seconds](#placement), by some 256 MiB.
 
   **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB` +
   48 MiB of what the runs can hold, 304 MiB with the defaults:
@@ -158,6 +158,24 @@ export interface IsotapeOptions {
   that is still going on, so one tenant can keep up to `maxRunsPerTenant` of them, and all tenants together `maxRuns`.
   Each comes with all of the above: the process itself, its own copy of the shared bytes, and its working memory, up to the
   bound of [one process](#limits).
+  **In `'shared-process'` it does not bound the processes of honest tenants either:** if a process of all has come past its bound, the runs of
+  each tenant that was in it have [processes of their own](#placement) for a while, one for each run. A hostile tenant that comes under new names can
+  bring that about for all tenants. Then there are up to `maxRuns + 1` processes, whatever `maxProcesses` says. One with a single
+  run that uses all it may, and all that a hostile program can fill, has at most
+
+  | What | Allow for | With the defaults |
+  |---|---|---|
+  | Its heap and its buffers | `heapMiB` + 48 MiB + `buffersMiB` | 304 MiB |
+  | [Working memory of V8](#limits) | 576 MiB | 576 MiB |
+  | Machine code of JavaScript | 512 MiB, on ARM 256 | 512 MiB |
+  | Small blocks that threads keep | 31 MiB for its thread, and 109 MiB for V8's own, on a Mac with an Apple chip 116 | 140 MiB |
+  | What is left: gaps, stacks, V8's own tables | 512 MiB | 512 MiB |
+  | **Together** | `heapMiB` + `buffersMiB` + 1.8 GiB | **2.0 GiB** |
+
+  and its copy of the shared bytes. So the worst case for all is `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default
+  `maxRuns` of 32 that is 66 GiB, with 4 it is 10 GiB. That takes a hostile program in each of them. For an honest one count `heapMiB` + `buffersMiB`, the process
+  itself, and the working memory it needs, as a rule far below 100 MiB. **To choose `maxRuns` for your machine,** divide the memory you have for workers by
+  what one such process may take, and take one off.
   **A program that [does not stop](#limits) counts toward `maxRunsPerTenant` until it is gone,** but not toward `maxRuns`,
   or one tenant could keep all others waiting. The same goes for a run that has ended and after which a [compiled form](#calling-the-same-function-many-times) is
   being made. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
@@ -165,7 +183,7 @@ export interface IsotapeOptions {
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
-  | nobody | 1, those that are [worn out](#placement) or have had 50,000 tenants, until their runs have ended, and one for each run that found [no room](#placement) beside programs with large strings and arrays; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | nobody | 1, those that are [worn out](#placement) or have had 50,000 tenants, until their runs have ended, and one for each run that found [no room](#placement) beside programs with large strings and arrays; with `'shared-process'` also one for each run of a tenant that has left the most in one of these, or was in one [past its bound](#placement) | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
   | one tenant | up to 9; with `'shared-process'` up to 33, because runs of the others get their own while its programs take their room, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
@@ -208,7 +226,7 @@ export interface IsotapeOptions {
   the next run gets a new process at once: nobody waits for the old one, whoever's it is. If it has no run left, its place
   is free as soon as the system has ended it. A run that
   [was handed back twice](#placement) gets a process that takes no other run. So does one that found [no room](#placement) once, if all runs of its process are of its
-  own tenant or no other process can be had, and each run of a tenant that has [worn out](#placement) one of all. Those do not count either. All
+  own tenant or no other process can be had, each run of a tenant that has [worn out](#placement) one of all, and for a while each run of a tenant that was in one of all [past its bound](#placement). Those do not count either. All
   processes together are at most the larger of `maxProcesses` and `maxRuns + 1`. If that many exist, a run that needs a
   new one takes the place of an idle one too, however few of them still take runs. So a tenant with many old processes
   can take the places of idle processes of others, whose next run then pays for a start.
@@ -454,8 +472,12 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, and this one was chosen to stop. By itself that says nothing against it. */
+  /** `'process-memory'`: the programs of its process held too much together. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
+  /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
+  readonly alone?: boolean;
+  /** Only with `'process-memory'`: what is known about it, for your log. Holds no text of a program and no name of a tenant. */
+  readonly reason?: string;
   /** Names of your host functions that had not answered when your service was told of the limit. */
   readonly waitingFor: readonly string[];
   readonly usage: Usage;
@@ -526,12 +548,15 @@ Where to look first, without reading a message. The first line that fits counts:
 These are hints, not proof. A program can call your function with an argument it fails on, or leave a slow
 call open and wait for the time to run out. Do not bill anybody on them.
 
-- `'limit'` with `'process-memory'` blames nobody: the programs of a process share a [bound](#limits), they had passed
-  it together, and this one was chosen to stop, for no limit of its own. In `'shared-process'` that can be
-  another tenant's doing; in the default placement they were all this tenant's. The bound is on their working memory, or on
-  [all the memory of the process](#limits). A repeat may well succeed, if your
+- `'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share a [bound](#limits) on their working memory, and one on
+  [all the memory of the process](#limits). They had passed one of these together, and this one had to stop for no limit of its own. `reason` says in
+  plain words which it was. In `'shared-process'` it can be another tenant's doing: past the bound on all memory every run of the process ends, and nobody can say
+  whose doing it was. In the default placement they were all this tenant's. A repeat may well succeed, if your
   functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
   `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
+  **To notice a tenant that does this again and again,** count its results with `'process-memory'` and `alone: true`. After the first time in
+  `'shared-process'` its runs have [processes of their own](#placement) for a while, so whoever goes on shows itself. That catches nobody who comes under a new name each time: if
+  many tenants get `alone: false`, one of them may do that.
 - `'limit'` with `'memory'` is nearly always the program's own doing. In rare cases other programs of the process have a
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
@@ -569,8 +594,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   end of the run, so a busy event loop makes it inexact. A function that kept the loop busy past the limit and then
   answered is missing, unless another call of it is open: an empty list does not prove that your functions were
   quick. And one that was called but had not begun is named, and so is one that answered when you had cancelled the run.
-- `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
-  others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
+- `reason` ends with the last line the worker process wrote about itself, if it wrote one. When the others lost
+  their process to a program, or to an environment that was being loaded, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
   then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
   the process together, and then the program may have held little itself. One that filled its heap can be behind
   the first and the last. No text of a program is in the line. If V8 found an error in itself, the line has none of
@@ -765,33 +790,18 @@ Whole numbers:
   that memory, so isotape asks it how much the whole process has, a few times a second while programs run.
 - **A whole process has a bound.** Buffers in use and the gaps that freed ones leave share one allowance: the `buffersMiB` of all
   runs in the process, and 512 MiB more, which are also for stacks, V8's own tables and all else that nobody counts. So a program
-  may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more,
-  programs end with `'process-memory'`, one after the other until it fits: first those of the tenant whose buffers and
-  gaps are the most above the `buffersMiB` of its runs, and of these the one that keeps the most. A gap counts for the tenant
-  that has let go of buffers at this place in memory and still has some there, also if the program that let go has ended. So it does
-  not matter how much a program has taken and given back: memory that is empty goes back to the system, and nobody pays for it. If no tenant is
-  above its part, it is the one that has let go the most between buffers in use, whoever's they are. isotape looks twice before each. While a program is on its way out, for whatever reason, and still
-  has its memory, isotape waits before it ends another one, but not if the process takes much more meanwhile. If eight have ended for this and it is still too much, or if nobody has large gaps, all runs
-  of the process end so, and the next ones get a new process.
-  - While a program that was told to stop does not hear it, the others go on, for the seconds that
-    [the process has left](#placement). Only if the process gets 256 MiB more meanwhile, or 64 once two had to end, the next one
-    ends. As long as a program of a tenant above its part is on its way out, no tenant within its own part gives one: it
-    would not help. If it still goes on, all runs end, after less than 1 GiB more in all.
-    What a program was allowed goes with it, and that does not count as more. How long a tenant can make use of that, and what the process holds then, is under [Placement](#placement).
-  - An honest tenant can lose a run by this in `'shared-process'` if another one brings the process to the bound, and
-    the honest one is above its own part too, by more than the other.
-  - **A hostile tenant can end the runs of all others in `'shared-process'` without going above its part**, if a program of
-    another one keeps a few buffers between those that it takes and lets go. That can be a second hostile tenant, or an honest program
-    whose cache grows at the right moment. The process stays within its bound, but this can happen again in the next one, for
-    as long as you let the hostile tenant run. Use the default placement where that matters.
-  - **The same goes for a tenant that hides what it keeps.** V8 has small blocks of its own for a program's objects, such as those of
-    `Intl`, and isotape looks at some of them only. From these it estimates what lies between all of them, and rather too little than too much:
-    no honest tenant is to lose a run by chance. So a program that mixes blocks on purpose can keep three times what isotape sees, or more. The process
-    stays within its bound. But the run of another tenant can end first, or all of them, and often nobody is known to have done it. Then nobody
-    gets processes of its own for it, and the same tenant can do it again in the next process.
-  - Blocks that V8 keeps of programs that have [ended](#placement) can lie between gaps too, and nobody can be stopped for those. If
-    there can be more than 256 MiB of such gaps, and less than 256 MiB are free up to the bound, the process takes no more runs and those in it go on.
-    Only what these take after that can still bring it to the bound.
+  may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more, for two looks in a row,
+  programs end with `'process-memory'`. Which ones depends on whose they are, because nobody can say whose a gap is: one program takes and lets go, another keeps a block
+  between, and neither may know.
+  - **In the default placement** all are of one tenant. They end one after the other until it fits, first the one whose buffers have given back the
+    most bytes since it began. If eight have ended and it is still too much, or if there is only one, all end, and the next run gets a new process.
+  - **In `'shared-process'` nobody is chosen: all runs of the process end,** and for a while each of their tenants has [processes of its own](#placement).
+    Before it comes to that, when less than 256 MiB are free up to the bound, the process takes no more runs. Those inside go on with all their
+    limits, and the next run gets a new process.
+  - **So a hostile tenant can end the runs of all others in its process once,** and under new names again and again. A run that has its process to
+    itself, like all runs of a tenant in the default placement, never ends for what another tenant does. Use the default placement where that matters.
+  - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others, but not if the process
+    gets 256 MiB more meanwhile. If it does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement).
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
   rest of the machine. The limit has to cover swap too, or they can fill
@@ -1069,7 +1079,7 @@ const result = await isotape.run({
   counts toward no time limit, and `usage` does not show it. V8 needs working memory for it, on top of those limits
   and for each run that starts. For a few large strings, arrays of whole numbers and `ArrayBuffer`s that is less
   than 1 MiB. For many small things it goes by their number. The most we measured while a state loads was 5.3 times
-  its size, for 4 million empty objects. The most that stayed afterwards was 2.1 times its size, for 260,000
+  its size, for 4 million empty objects. The most that stayed afterwards was 2.8 times its size, for 410,000
   `ArrayBuffer`s of one byte.
 - What setup computes from the clock or from randomness is the same in every run: a key from
   `crypto.getRandomValues` too, and every tenant can read it. The functions themselves (`Date.now`, `Math.random`,
@@ -1319,23 +1329,29 @@ next `input`.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
-  or goes back to the queue. A process whose runs had to end [all together](#limits) for its memory counts as worn out too.
-- **A tenant can keep a process above [its bound](#limits), by less than 1 GiB:** counted from the bound at the time when the process
-  passed it, so with the `buffersMiB` of runs that have ended since. More than the sum under
-  [Memory to plan for](#isotape) and this 1 GiB it is never. While one of its programs is on its way out,
-  isotape waits before it ends another one for the memory of the process. By ending programs again and again it can have that for as long as you let it run.
-  When the process gets 256 MiB more meanwhile, one of its programs is stopped, then another one for the next 256 MiB, and one for each 64 MiB after
-  that. After eight of them all runs of the process have to end. If its programs do not hear
-  that they have to stop, it lasts until the process ends, about 10 seconds.
+  or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, takes no more runs either, but names nobody.
+- **A tenant can keep a process above [its bound](#limits) for some seconds, by 256 MiB and what its programs take in less than half a second.** The bound falls when a run ends, by its
+  `buffersMiB`. More than the sum under [Memory to plan for](#isotape) and this it is never. While one of its programs is on its way out, isotape
+  waits before it ends others for the memory of the process, and if that one does not hear that it has to stop, it lasts until the process ends, about 10
+  seconds. In the default placement it can do so again with new programs, in its own process.
+- **In `'shared-process'` one tenant can have the process of all replaced.** For that it has to fill it to [near its bound](#limits): 256 MiB and the
+  `buffersMiB` of all runs in it, with buffers and the gaps between them. What it costs the others is the start of a process, for one of them, and that
+  each compiles its program anew there. It can do that again for each time it fills so much. Those inside go on.
+- **Past that bound tenants are separated.** All runs of the process end, and nobody can say whose doing it was. So each tenant that had a run in
+  it gets processes of its own, one for each run, which takes no other and ends with it. Whoever did it harms only itself then.
+  - *For how long.* One minute, if one of its runs in that time has had its process to itself and that did not come near its bound. Else 10
+    minutes. A tenant that brings a process of its own near its bound, or past it, is known to have done it: 10 minutes from the last time.
+  - *What it costs an honest one.* Each run waits for the start of a process, and compiles its program anew, which counts for its `cpuMs` and `wallMs`. Its
+    texts, prepared states and shared bytes are sent anew too. It never waits for a process because of this, its own or anybody's: see "Processes for one run" below. There can be [more processes](#isotape) than `maxProcesses`, up to `maxRuns + 1`.
+  - *What it does not stop.* A hostile tenant that comes under new names is never the one that is known. It can end the runs of all in a process again and again, and keep
+    all tenants separated. The service then runs like one with a process for each run. Do not let one customer come under many names, or use the default placement.
 - **In `'shared-process'` a process gets no more runs once it has had runs of 50,000 tenants.** It goes on with those it has, like one
   that is worn out, but nobody is to blame, so nobody gets processes of its own for it. No run is lost. The next one gets a new
   process at once, and takes longer by its start. Whoever comes under many names can bring that about, once for every 50,000 of them.
   A tenant whose run still goes on in the old process can have runs in the new one too, and wear out both.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there are several
   at that time, and one more for each other tenant that has left more there. A worn-out process says whose programs have left the most in it, whoever's was the
-  last. If all runs had to end for its memory, it names the first tenant that had to give a run and is known to have
-  filled it: its buffers and gaps were above its part, or its gaps were more than half of what all buffers and gaps in the process
-  [may have](#limits). If there is none, it names the tenant whose ended programs have left gaps of more than that half, and else nobody. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
+  last. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
   own, which takes no other run and ends with it. So it can wear out only processes to which it had come before that. When none is left,
   because the runs in them have ended or because they crashed, the tenant's next run goes to the processes of all again. A program
   that has broken out of V8 could make its process name nobody, or another tenant instead, but only one that has had runs in it: if it names
@@ -1349,7 +1365,7 @@ next `input`.
   | `'shared-process'`, they need several | those it had runs in, each until the runs in it have ended | about 600 MiB each, up to 2 GiB for one | the same |
   | `'process-per-tenant'` | at most 8, each with a run of its own that goes on | up to about 2 GiB each, together about 11 GiB, because it has only 8 runs for all of them | nothing more: its 8 runs are in them |
 
-  How that adds up: a process is worn out when programs have left more than 256 MiB of blocks, or [gaps](#limits) as large when it is near its bound. Those at work in it then go on, whoever's they
+  How that adds up: a process is worn out when programs have left more than 256 MiB. Those at work in it then go on, whoever's they
   are, and each can leave up to 256 MiB more, or [576](#limits) in rare cases. We measured 600 to 800 MiB where a tenant had one
   program at a time, and almost 2 GiB where it had 8 at once, each with some seconds of `cpuMs`. The other figures are calculated.
   Each lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and what
@@ -1436,16 +1452,34 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
-- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
+- **What isolates made ahead hold.** Each process keeps [one](#what-a-run-costs), in both placements. Without an environment we measured 1 to 3 MB. With one
+  it is what the environment takes in memory, at most 64 MiB, and working memory of V8 on top. Mostly that is little. The most we measured was
+  with 405,000 `ArrayBuffer`s of one byte and a large array: about 145 MiB in all. That would be 9 GiB for 64 processes, if all have run from
+  such an environment within the same half minute. While the environment is being loaded it can be more for a moment, see [there](#prepared-environment). These are hints from one machine.
+  An isolate with an environment that no run comes for goes 15 to 30 seconds after it was made, and V8 may keep some of its memory a little
+  longer. One without an environment can stay.
+  A lower `maxProcesses` lowers the total.
+- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, and the same environment or none, whoever's
   it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
   have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are
   processors is enough, or one if there is a single processor. One that
   sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
-  themselves, as without it, and wait for nothing more.
+  themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
+  thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
+  the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
+  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
+- **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
+  no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
+  10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
+  any run it can leave a hole where it was, so in heaps already full of holes a large object of a later run may find no place because of it. If programs fill the heaps just while an
+  environment is loaded ahead, that can end the process in the same way. No run fails by it at once, and those
+  in the process have the same 10 seconds.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
-  stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
+  stopped, whether their programs are at work now, and whether the heaps are nearly full, or full of holes. If it can choose its limits, it can find out by
   trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
+  The environment tells as much. If a run begins sooner than it takes to load its environment, and the tenant's own runs are not the reason, others
+  have run from the same environment with the same limits there not long ago. It does not tell when.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
   one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
@@ -1519,7 +1553,7 @@ next `input`.
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
-  quarter of a second first. What becomes of the run:
+  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
     no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
     ways at most, each with up to a quarter of a second for what V8 may free, and the start of two processes.
@@ -1924,19 +1958,32 @@ three times and writes a short answer to each. A run in a process that is there 
 
 A new isolate loads the prepared state once.
 
-**An isolate made ahead.** A worker process keeps one isolate ready, with its context and isotape's script, for the next run
-without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
+**An isolate made ahead.** A worker process keeps one isolate ready for the next run: with its context and isotape's script, or
+with a [prepared environment](#prepared-environment) loaded. That run then does none of this, and its program begins sooner. No program has run in
 that isolate. `wallMs` and `cpuMs` begin with the program, as always.
 
-- It is made when a run without a prepared environment has ended and its result is on its way, if the last two of these that came to the
-  process had the same `heapMiB` and `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
-- It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
+- It is made when a run has ended and its result is on its way, if the last two of its kind, with an environment or without, had the same
+  `heapMiB` and `buffersMiB`, and the same environment if they have one. Runs for which none is made at all do not count: those from an environment that
+  is too large for it, see below, or with limits too small for theirs. Two calls of `prepare` make two environments, also from the same code. It serves one run that is like
+  these two. So runs that always change get none.
+- If runs of both kinds come to a process in turns, one of the two kinds finds its isolate.
+- It is not made after a program that was stopped, and not if the heaps of the process are nearly full or have no piece of 1 GiB free. All heaps of a
+  process share 4 GiB. If that is so later, the isolate goes.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
   wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
   Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs
   were still sooner then, but the slowest ones could take longer.
-- While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
-- A run that finds none, or one that is still being made, makes its own and does not wait for it.
+- While it waits it takes a thread, and memory: without an environment we measured 1 to 3 MB. It counts for no run, and goes first when the heaps need the room.
+- **With an environment it takes more, and saves more.** It holds all of the environment. What that saves
+  depends on what is in it: 1 to 4 ms for an environment of 1.4 MiB, 6 to 46 ms for one of 17 MiB, as isotape stores it. These are hints from
+  one shared machine. So:
+  - An environment that takes more than 64 MiB in memory, or of which isotape stores more than 32 MiB, is not loaded ahead. Each run loads it, as
+    without this isolate. What is stored can be much smaller: V8 stores a row of equal values as one number.
+  - The isolate goes 15 to 30 seconds after it was made if no run has come for it. A run is also forgotten 15 to 30 seconds after it came,
+    if no other one from an environment follows. So one now and then causes no loading ahead.
+  - After `release()` it goes with the last run from the environment.
+  - How much memory to allow for all processes together is under [Placement](#placement).
+- A run that finds none, or one that is still being made, makes its own and does not wait for it, unless the heaps are [short of room](#placement).
 - **It helps a service with gaps between its runs, not a burst.** There is one in a process, and none is made while the programs of
   that process keep the processors busy. So when many runs come to one process at once, nearly all make their own: 99 to 100 of 100 in a
   test with as many at a time as there are processors, or four times as many. When one comes right after the other, about half do.

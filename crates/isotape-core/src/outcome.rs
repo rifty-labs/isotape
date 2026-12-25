@@ -14,6 +14,8 @@ pub(crate) enum Limit {
     Wall,
     /// The programs of the process held too much together, and this one was chosen to stop.
     ProcessMemory,
+    /// They did, and are of several tenants. Nobody can say whose doing it is, so all had to stop.
+    ProcessMemoryOfAll,
 }
 
 impl Limit {
@@ -23,6 +25,7 @@ impl Limit {
             Self::Cpu => isotape_protocol::Limit::Cpu,
             Self::Wall => isotape_protocol::Limit::Wall,
             Self::ProcessMemory => isotape_protocol::Limit::ProcessMemory,
+            Self::ProcessMemoryOfAll => isotape_protocol::Limit::ProcessMemoryOfAll,
         }
     }
 }

@@ -14,6 +14,11 @@ test("a link to a file that is not in the package leads to GitHub, and every oth
   assert.equal(change("[a](v8-bump.md) [b](../SECURITY.md)", "docs/api.md"), `[a](${GITHUB}/docs/v8-bump.md) [b](${GITHUB}/SECURITY.md)`);
   for (const link of ["[a](docs/api.md#limits)", "[a](#more)", "[a](https://v8.dev/x.md)", "[Symbol.asyncDispose]()"]) assert.equal(change(link), link);
   assert.equal(change("[a](../README.md#more)", "docs/api.md"), "[a](../README.md#more)");
+  // More ways to write one.
+  assert.equal(change('[a](GOAL.md "Goal") [b](GOAL.md#v8 \'Goal\')'), `[a](${GITHUB}/GOAL.md "Goal") [b](${GITHUB}/GOAL.md#v8 'Goal')`);
+  assert.equal(change("[a](/docs/api.md)", "docs/api.md"), `[a](${GITHUB}/docs/api.md)`);
+  assert.equal(change("[a][b]\n\n[b]: GOAL.md#v8\n[c]: docs/api.md\n"), `[a][b]\n\n[b]: ${GITHUB}/GOAL.md#v8\n[c]: docs/api.md\n`);
+  assert.throws(() => change("[b]: docs/gone.md"), /no such file/);
   assert.throws(() => change("[a](docs/gone.md)"), /README\.md has a link to docs\/gone\.md, and there is no such file/);
 });
 

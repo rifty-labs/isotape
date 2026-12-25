@@ -48,12 +48,10 @@ use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::allocator::Budget;
-use crate::holes::Holes;
 use crate::outcome::Limit;
 use crate::{counts, engine, isolate, watchdog};
 
@@ -133,32 +131,11 @@ pub(crate) fn who_left_the_most() -> Option<u32> {
     most(left_by_tenant())
 }
 
-/// What the programs of each tenant have left that are gone.
+/// What the programs of each tenant have left that are gone. Looks at the whole table.
 fn left_by_tenant() -> HashMap<u32, usize> {
-    let mut tenants = HashMap::new();
-    each_block(&mut |block| {
-        if block.is_closed {
-            *tenants.entry(block.tenant).or_default() += block.bytes;
-        }
-    });
-    tenants
-}
-
-/// A block that is on an account.
-pub(crate) struct Block {
-    pub(crate) address: usize,
-    pub(crate) size: usize,
-    /// What it counts for, see [`weight`].
-    pub(crate) bytes: usize,
-    pub(crate) tenant: u32,
-    /// Its program is gone.
-    pub(crate) is_closed: bool,
-}
-
-/// Shows all blocks that are on an account. Looks at the whole table.
-pub(crate) fn each_block(show: &mut dyn FnMut(Block)) {
     // The locks of the table may be waited for by others, and a program must not be lost with one.
     uncounted(|| {
+        let mut tenants = HashMap::new();
         // Has room for a whole shard: nothing may be allocated under its lock.
         let mut found = Vec::with_capacity(SLOTS);
         for shard in &TABLE.shards {
@@ -166,20 +143,19 @@ pub(crate) fn each_block(show: &mut dyn FnMut(Block)) {
                 for entry in entries.slots.iter().filter(|entry| entry.address != 0) {
                     // SAFETY: the entry holds a count of its account, and goes only under this lock.
                     let account = unsafe { &*entry.owner };
-                    // Not freed yet: `freed` takes the entry out before that.
-                    let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
-                    found.push(Block {
-                        address: entry.address,
-                        size,
-                        bytes: weight(scatter(entry.address), size),
-                        tenant: account.tenant,
-                        is_closed: account.is_closed(),
-                    });
+                    if account.is_closed() {
+                        // Not freed yet: `freed` takes the entry out before that.
+                        let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
+                        found.push((account.tenant, weight(scatter(entry.address), size)));
+                    }
                 }
             });
-            found.drain(..).for_each(&mut *show);
+            for (tenant, bytes) in found.drain(..) {
+                *tenants.entry(tenant).or_default() += bytes;
+            }
         }
-    });
+        tenants
+    })
 }
 
 /// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
@@ -209,10 +185,8 @@ pub(crate) struct Account {
     over: AtomicU8,
     /// Its program has come to its end, or its thread is lost.
     has_ended: AtomicBool,
-    /// Where its blocks lie, those of its buffers among them.
-    pub(crate) holes: Holes,
-    /// Weak, because the budget has this account.
-    buffers: OnceLock<Weak<Budget>>,
+    /// The programs of the process may be of several tenants.
+    is_among_strangers: bool,
 }
 
 /// It need not.
@@ -221,6 +195,8 @@ const NOT_OVER: u8 = 0;
 const OVER_ITS_OWN: u8 = 1;
 /// It was among those that held the most when all together had too much.
 const OVER_TOGETHER: u8 = 2;
+/// All together had too much, nobody knows whose doing it is, and so all have to.
+const OVER_WITH_ALL: u8 = 3;
 
 // The numbers guard no other memory, so relaxed ordering is enough for all of them.
 impl Account {
@@ -229,6 +205,17 @@ impl Account {
             tenant,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn among_strangers(self, is_among_strangers: bool) -> Self {
+        Self {
+            is_among_strangers,
+            ..self
+        }
+    }
+
+    pub(crate) fn is_among_strangers(&self) -> bool {
+        self.is_among_strangers
     }
 
     /// Whether its program has to stop.
@@ -250,6 +237,7 @@ impl Account {
         match self.over.load(Ordering::Relaxed) {
             NOT_OVER => None,
             OVER_TOGETHER => Some(Limit::ProcessMemory),
+            OVER_WITH_ALL => Some(Limit::ProcessMemoryOfAll),
             _ => Some(Limit::Memory),
         }
     }
@@ -279,18 +267,17 @@ impl Account {
         self.set_over(OVER_TOGETHER);
     }
 
+    /// The same, and all others of the process have to as well. Among those of one tenant that says nothing more.
+    pub(crate) fn stop_with_all(&self) {
+        self.set_over(if self.is_among_strangers {
+            OVER_WITH_ALL
+        } else {
+            OVER_TOGETHER
+        });
+    }
+
     pub(crate) fn tenant(&self) -> u32 {
         self.tenant
-    }
-
-    pub(crate) fn has_buffers(&self, buffers: &Arc<Budget>) {
-        self.buffers.get_or_init(|| Arc::downgrade(buffers));
-    }
-
-    /// Bytes in its buffers, and how many there may be.
-    pub(crate) fn buffers(&self) -> (usize, usize) {
-        let buffers = self.buffers.get().and_then(Weak::upgrade);
-        buffers.map_or((0, 0), |buffers| (buffers.used(), buffers.limit()))
     }
 
     /// Whether its program is gone.
@@ -342,18 +329,6 @@ impl Account {
 
 pub(crate) fn left() -> usize {
     LEFT.load(Ordering::Relaxed).max(0).cast_unsigned()
-}
-
-/// The run of pages that a block keeps: how long it is, and the size of the blocks in it.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Run {
-    pub(crate) bytes: usize,
-    pub(crate) size: usize,
-}
-
-/// Around a block with so much room, as [`Block::size`] says it.
-pub(crate) fn run_around(room: usize) -> Run {
-    source::run_around(room)
 }
 
 /// What running programs hold, and what those have left that are gone.
@@ -634,7 +609,7 @@ fn scatter(address: usize) -> u64 {
     scatter_by(SECRET.load(Ordering::Relaxed), address)
 }
 
-pub(crate) fn scatter_by(secret: u64, address: usize) -> u64 {
+fn scatter_by(secret: u64, address: usize) -> u64 {
     // Blocks begin at multiples of 16.
     let scaled = (address as u64 >> 4).wrapping_mul(secret);
     // Blocks of one size lie at equal distances, and so do their products. For some secrets those come back to nearly
@@ -646,7 +621,7 @@ pub(crate) fn scatter_by(secret: u64, address: usize) -> u64 {
 const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// What a block counts for: 0 if it is not looked at.
-pub(crate) fn weight(scattered: u64, size: usize) -> usize {
+fn weight(scattered: u64, size: usize) -> usize {
     if size >= GRAIN {
         size
     } else if (scattered >> 52) as usize % GRAIN < size {
@@ -960,7 +935,6 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
         account.add(STOP_AT);
         account
     };
-    account.holes.add(block.addr(), size, weight);
     account.add(weight);
 }
 
@@ -985,15 +959,13 @@ fn freed(block: *mut c_void) {
         return;
     }
     // Before the lock, which is a write to memory that other threads use: most blocks make none.
-    let size = source::size(block);
-    let weight = weight(scatter(block.addr()), size);
+    let weight = weight(scatter(block.addr()), source::size(block));
     if weight == 0 {
         return;
     }
     if let Some(owner) = TABLE.leave(block.addr()) {
         // SAFETY: the count that `allocated` took for the entry, which has just been removed.
         let account = unsafe { Arc::from_raw(owner) };
-        account.holes.take_off(block.addr(), size, weight);
         account.take_off(weight);
         // If it was the last count, this frees the account, and we come back here for its block.
     }
@@ -1943,9 +1915,6 @@ mod tests {
                 black_box(libc::realloc(block, size)).expose_provenance()
             })
         }
-        fn assert_holds_none(account: &Account, size: usize) {
-            assert_eq!((account.held(), account.holes.held()), (0, 0), "{size}");
-        }
         /// All of `size`, or nearly.
         fn assert_holds(account: &Account, size: usize) {
             let held = account.held();
@@ -1962,7 +1931,7 @@ mod tests {
                 let blocks = take(size);
                 assert_holds(account, size);
                 give(blocks);
-                assert_holds_none(account, size);
+                assert_eq!(account.held(), 0, "{size}");
             });
             // On a thread of V8, while it runs.
             as_program(|account| {
@@ -1977,19 +1946,19 @@ mod tests {
                     send.send(blocks).unwrap();
                     other.join().unwrap();
                 });
-                assert_holds_none(account, size);
+                assert_eq!(account.held(), 0, "{size}");
             });
             // After it has ended, by nobody and by another program.
             let (blocks, account) = as_program(|_| take(size));
             assert_holds(&account, size);
             give(blocks);
-            assert_holds_none(&account, size);
+            assert_eq!(account.held(), 0, "{size}");
             let (blocks, account) = as_program(|_| take(size));
             as_program(|other| {
                 give(blocks);
-                assert_holds_none(other, size);
+                assert_eq!(other.held(), 0, "{size}");
             });
-            assert_holds_none(&account, size);
+            assert_eq!(account.held(), 0, "{size}");
             // Across the size, up and down, by itself.
             as_program(|account| {
                 let mut blocks = take(size);
@@ -1998,16 +1967,16 @@ mod tests {
                     assert_holds(account, size);
                 }
                 give(blocks);
-                assert_holds_none(account, size);
+                assert_eq!(account.held(), 0, "{size}");
             });
             // And by another program: then they are its own.
             let (blocks, account) = as_program(|_| take(size));
             as_program(|other| {
                 let blocks = resize(blocks, first - 1);
-                assert_holds_none(&account, size);
+                assert_eq!(account.held(), 0, "{size}");
                 assert_holds(other, first - 1);
                 give(blocks);
-                assert_holds_none(other, size);
+                assert_eq!(other.held(), 0, "{size}");
             });
         }
     }

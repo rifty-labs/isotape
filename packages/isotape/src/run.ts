@@ -4,9 +4,9 @@ import { cannotCross, type RunRequest } from "./options.ts";
 import type { Place } from "./bytes-file.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
-import type { Answer, Call, Ended, Frame } from "./protocol/index.ts";
+import type { Answer, Call, Ended, Frame, Outcome } from "./protocol/index.ts";
 import type { Shared } from "./shared-bytes.ts";
-import type { HostContext, HostError, Output, RunResult } from "./types.ts";
+import type { HostContext, HostError, LimitResult, Output, RunResult } from "./types.ts";
 
 const MAX_HOST_ERRORS = 16;
 
@@ -193,8 +193,8 @@ export class Run {
     this.#hostErrors.push({ name, error });
   }
 
-  /** The worker's last word about it. */
-  end(ended: Ended): void {
+  /** The worker's last word about it. `alone`: no other run was ever in that process. */
+  end(ended: Ended, alone: boolean): void {
     const { outcome, wallMs, cpuMs } = ended;
     const { limits } = this.request;
     // Each result names them again: for fields that are spread into an object V8 allocates again after every three.
@@ -210,7 +210,7 @@ export class Run {
       case "limit":
         return this.#settle({
           status: "limit",
-          limit: outcome.limit,
+          ...limitOf(outcome.limit, alone),
           waitingFor: [...new Set(this.#calls.values())],
           hostErrors,
           callsNotSent,
@@ -285,4 +285,18 @@ export class Run {
     this.unlisten();
     this.link.cut();
   }
+}
+
+/** As the service is to see it. */
+function limitOf(limit: Extract<Outcome, { readonly type: "limit" }>["limit"], alone: boolean): Pick<LimitResult, "limit" | "alone" | "reason"> {
+  if (limit !== "process-memory" && limit !== "process-memory-of-all") return { limit };
+  let reason = "The programs of its worker process held too much memory together, and this one was chosen to stop.";
+  if (alone) reason = "Its worker process held too much memory, and no other program was ever in that process.";
+  else if (limit === "process-memory-of-all") {
+    reason =
+      "The programs of its worker process, which tenants share, held too much memory together, and nobody can say whose doing it was. " +
+      "So all were stopped, and it may not have been this one. For a while the runs of each of these tenants get processes of " +
+      "their own. A run that has its process to itself, or a tenant with the default placement, is never stopped for what others do.";
+  }
+  return { limit: "process-memory", alone, reason };
 }

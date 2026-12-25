@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{Account, MIB, Owner, Run, SIZES, ZEROED_SIZES, admit, allocated, freed};
+use super::{Account, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
 
 // What PartitionAlloc calls on macOS.
 #[cfg(all(target_os = "macos", feature = "without-apple-frameworks"))]
@@ -92,12 +92,9 @@ fn next() -> &'static Dispatch {
     unsafe { &*NEXT.load(Ordering::Acquire) }
 }
 
-/// How much room the block has: what was asked for, rounded up. The same until it is freed. 0 if nothing leads here, which
-/// [`allow_uncounted_malloc`](crate::allow_uncounted_malloc) lets pass.
+/// How much room the block has: what was asked for, rounded up. The same until it is freed.
 pub(super) fn size(block: *mut c_void) -> usize {
-    // SAFETY: as in `next`, if it is there.
-    let next = unsafe { NEXT.load(Ordering::Acquire).as_ref() };
-    match next.and_then(|next| next.size_estimate) {
+    match next().size_estimate {
         // SAFETY: the callers pass blocks that `malloc` has returned and that are not freed yet.
         Some(estimate) => unsafe { estimate(block, ptr::null()) },
         None => 0,
@@ -254,8 +251,8 @@ mod thread_cache {
     // We hand over a struct of PartitionAlloc's by value, and the linker does not see what is in it. With another
     // one it would read other bytes than we wrote.
     const _: () = assert!(
-        crate::engine::is_v8([15, 8, 62, 23]),
-        "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, see docs/v8-bump.md, then change the numbers"
+        crate::engine::is_v8([15, 8, 62, 113]),
+        "another V8. If you did not want one, docs/v8-bump.md says under `A build has another V8` where it can come from. Else compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, see docs/v8-bump.md, then change the numbers"
     );
 
     /// `StrongAlias<Tag, bool>` in `strong_alias.h`. Not a plain `bool`: on macOS those on the stack lie one byte
@@ -486,26 +483,6 @@ const fn run_of(size: usize) -> Option<usize> {
     None
 }
 
-/// The run around a block that has so much `room` for whoever asked for it.
-pub(super) fn run_around(room: usize) -> Run {
-    let size = place_for(room);
-    Run {
-        bytes: run_of(size).unwrap_or(crate::holes::RUN),
-        size,
-    }
-}
-
-/// How large the places are of which one has so much `room`: `malloc` keeps up to 12 bytes of it. 16 bytes more each up to
-/// 256, then four steps for each power of two. `GetIndexForNeutralBuckets` in `partition_alloc/bucket_lookup.h`. If a new
-/// V8 does it otherwise, we know less exactly what is between blocks, and nothing else.
-fn place_for(room: usize) -> usize {
-    let step = match room {
-        0..=256 => 16,
-        _ => 1 << ((room - 1).ilog2() - 2),
-    };
-    room.max(1).next_multiple_of(step)
-}
-
 /// The runs around one in `part` of the blocks that a thread keeps, if each lies in another one. And the longest run.
 const fn runs_around(part: usize) -> (usize, usize) {
     let (mut sum, mut longest) = (0, 0);
@@ -652,43 +629,6 @@ mod tests {
 
     use super::*;
     use crate::run::tests::is_alone;
-
-    /// Against the `malloc` that we have. It shows no places, only the room in them, and that is a little less from `calloc` than
-    /// from `malloc`. So one place follows after the other as the room grows, in both.
-    #[test]
-    fn a_block_has_a_place_of_the_size_we_think() {
-        fn rooms(get: impl Fn(usize) -> *mut c_void) -> Vec<usize> {
-            let mut rooms = Vec::new();
-            for asked in 1..=20_000 {
-                let block = get(asked);
-                rooms.push(size(block));
-                // SAFETY: it has just come from there.
-                unsafe { libc::free(block) };
-            }
-            rooms.dedup();
-            rooms
-        }
-        assert!(crate::malloc::install());
-        // SAFETY: takes any size.
-        let malloc = rooms(|size| unsafe { libc::malloc(size) });
-        // SAFETY: as above.
-        let calloc = rooms(|size| unsafe { libc::calloc(size, 1) });
-        for room in malloc.iter().chain(&calloc) {
-            assert!(place_for(*room) - room <= 16, "{room}");
-        }
-        let places = |rooms: Vec<usize>| {
-            let mut places: Vec<usize> = rooms.into_iter().map(place_for).collect();
-            places.dedup();
-            places
-        };
-        let of_malloc = places(malloc);
-        assert!(of_malloc.is_sorted(), "{of_malloc:?}");
-        assert_eq!(places(calloc), of_malloc);
-        assert_eq!(
-            [1, 16, 17, 256, 257, 5000].map(place_for),
-            [16, 16, 32, 256, 320, 5120]
-        );
-    }
 
     /// V8's allocator writes `next` where its own header has it. If this fails after an update of V8, compare `Dispatch`
     /// with `allocator_dispatch.h`.
