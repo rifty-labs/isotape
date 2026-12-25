@@ -328,6 +328,7 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
+      this.#child.session.sent(id);
       this.#releaseTexts(run);
       this.#runs.delete(id);
       this.#runs.set(id, run);
@@ -555,9 +556,8 @@ export class WorkerProcess implements ChildOwner, Place {
       return;
     }
     if (message.type === "back") return this.#back(message.run);
-    const run = this.#runs.get(message.run);
-    // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
-    if (run?.start?.sent !== true) throw new ProtocolError("unknown-run");
+    // The session has heard nothing of a run that is not here.
+    const run = this.#runs.get(message.run)!;
     if (message.type === "call") {
       run.called(message);
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.

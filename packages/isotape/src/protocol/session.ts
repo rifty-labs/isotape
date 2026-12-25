@@ -70,6 +70,8 @@ interface Work {
   /** Whether there was a call: then the program did run. */
   called: boolean;
   cancelled: boolean;
+  /** Whether the worker has all that began it. Before that it cannot know of it. */
+  sent: boolean;
 }
 
 const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun"] as const);
@@ -202,6 +204,14 @@ export class Session {
     if (work === undefined || work.cancelled) return undefined;
     work.cancelled = true;
     return empty(Kind.cancel, run);
+  }
+
+  /**
+   * The pipe has all frames of its `start` or `prepare`. Until this is called no word about the run is taken: pieces of one
+   * would stay for good if the run is forgotten.
+   */
+  sent(run: number): void {
+    this.#work.get(run)!.sent = true;
   }
 
   /** The frames of its `start` were not written, and never will be. */
@@ -369,12 +379,12 @@ export class Session {
 
   #expect(id: number): Work {
     const work = this.#work.get(id);
-    if (work === undefined) throw new ProtocolError("unknown-run");
+    if (work === undefined || !work.sent) throw new ProtocolError("unknown-run");
     return work;
   }
 
   #add(
-    work: Omit<Work, "calls" | "callsSize" | "called" | "cancelled">,
+    work: Omit<Work, "calls" | "callsSize" | "called" | "cancelled" | "sent">,
     kind: number,
     message: Buffer,
     tail?: Uint8Array,
@@ -386,7 +396,7 @@ export class Session {
     while (this.#work.has(run) || this.#staying.has(run));
     const frames = cutMessage(kind, run, message, tail);
     this.lastRun = run;
-    this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false });
+    this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false, sent: false });
     return { run, frames };
   }
 

@@ -105,6 +105,27 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     ended(1, ok);
   },
+  /**
+   * Ends the first of two runs, so that a third one is on its way here, and begins to end that one too. Then the second
+   * calls and ends. All in one piece: the service can have sent nothing of the third before it has read all this.
+   */
+  "ends the next run too": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 2) return;
+      output.cork();
+      ended(1, ok);
+      const header = Buffer.alloc(HEADER_BYTES + 1);
+      header.writeUInt16LE(Kind.ended, 0);
+      header.writeUInt16LE(1, 2);
+      header.writeUInt32LE(3, 4);
+      header.writeUInt32LE(8 << 20, 8);
+      output.write(header);
+      call(2, 1);
+      ended(2, ok);
+      output.uncork();
+    });
+  },
   /** Calls on and on, and reads no answer. */
   "calls": () => {
     send(Kind.hello, 0, writeHello);

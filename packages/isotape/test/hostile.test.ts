@@ -84,6 +84,21 @@ test("an end of a run that was taken back before it was sent", time, async (t) =
   assert.match(result.reason, /\(unknown-run\)/);
 });
 
+test("pieces of a word about a run that was not sent yet are not kept when that run is taken back", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxRuns: 2 }), starterOf("ends the next run too"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  const host = { ask: () => controller.abort() };
+  const [first, second, third] = [pool.run(request()), pool.run(request({ host })), pool.run(request({ signal: controller.signal }))];
+  assert.equal((await first).status, "ok");
+  const result = await second;
+  await third;
+  assert.deepEqual(seen.wrong, []);
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(unknown-run\)/);
+});
+
 test("calls whose answers nobody reads do not pile up", time, async (t) => {
   const run = open(t, "calls");
   let calls = 0;
