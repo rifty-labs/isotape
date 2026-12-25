@@ -159,6 +159,7 @@ such an `ended` is late. One that says `leaving` is late 10 seconds after that o
 service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
 
 **Forms.** After the second run of a text the worker makes the compiled form that the next runs start from, on the thread of that run.
+It notes that a text came only after the `ended` of that run. So a run that comes right after may end before that, and then the one after it makes the form.
 Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and `back` when it is done. In between the service counts the run toward
 `maxRunsPerTenant`, since a thread of the tenant is at work, but not toward `maxRuns`. Other runs begin as always. If the thread
 is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
