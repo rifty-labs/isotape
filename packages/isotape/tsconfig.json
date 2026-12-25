@@ -9,5 +9,5 @@
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "test", "examples", "../../bench/src/engine/client.ts"]
+  "include": ["src", "test", "examples", "../../bench/src/engine/client.ts", "../../bench/new-tenant.ts"]
 }

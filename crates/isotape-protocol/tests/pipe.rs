@@ -127,6 +127,7 @@ fn a_session_with_node_over_pipes() {
             ToWorker::Bytes => {}
             ToWorker::Environment => state.clone_from(&body),
             ToWorker::Release => state.clear(),
+            ToWorker::LoadAhead(_) => unreachable!("there are runs before it"),
             ToWorker::Prepare(_) => {
                 assert!(session.ended(id));
                 let state = vec![6; 300_000];

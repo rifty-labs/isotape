@@ -40,7 +40,7 @@ export class Separated {
 
   /** These had a run in a process of all that came past the bound. There can be 50,000 of them. */
   add(tenants: Iterable<number>, now = performance.now()): void {
-    this.#forget(now);
+    this.forget(now);
     for (const tenant of tenants) {
       const before = this.#tenants.get(tenant);
       this.#put(tenant, { since: now, ranWell: false, isKnown: before?.isKnown ?? false, isAgain: before !== undefined });
@@ -49,13 +49,14 @@ export class Separated {
 
   /** A run of it that was the only one in its process is over. `isWell`: the process did not come near its bound. */
   ranAlone(tenant: number, isWell: boolean, now = performance.now()): void {
-    this.#forget(now);
+    this.forget(now);
     if (!isWell) return this.#put(tenant, { since: now, ranWell: false, isKnown: true, isAgain: false });
     const entry = this.#tenants.get(tenant);
     if (entry !== undefined) entry.ranWell = true;
   }
 
-  #forget(now: number): void {
+  /** Those whose time is over. Also called from time to time: there may never be another one. */
+  forget(now: number): void {
     for (const [tenant, { since }] of this.#tenants) {
       if (now - since < LATEST_MS) break;
       this.#tenants.delete(tenant);

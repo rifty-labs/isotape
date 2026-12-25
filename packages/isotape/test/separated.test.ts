@@ -216,6 +216,39 @@ test("a run that has not begun proves nothing", time, async (t) => {
   assert.ok(separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is free after a minute");
 });
 
+test("a process that says all had to go, and not that it takes no more, is ended and separates nobody", time, async (t) => {
+  const { all, pool, run } = shared(t, "full without a word");
+  for (const tenant of ["a", "b", "b"]) {
+    const result = await run(tenant).result;
+    assert.ok(result.status === "lost", result.status);
+    assert.match(result.reason, /out-of-order/);
+    await until(() => all().length === 0);
+  }
+  assert.equal(pool.state.turns.separated.size, 0);
+});
+
+test("who was separated is forgotten when the time is over, though nobody is separated after that", time, async (t) => {
+  const { all, pool, run } = shared(t, "too full for two");
+  const { separated } = pool.state.turns;
+  let now = Math.ceil(performance.now());
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.method(performance, "now", () => now);
+  const pass = (ms: number) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+  };
+  await Promise.all([run("a").result, run("b").result]);
+  await until(() => all().length === 0);
+  pass(LATEST_MS - 1000);
+  assert.equal(separated.size, 2);
+  // Nothing goes on meanwhile, so the pool does not look.
+  pass(1000);
+  run("c");
+  await until(() => all().some(({ isReady }) => isReady));
+  pass(1000);
+  assert.equal(separated.size, 0);
+});
+
 test("a process of one tenant that says all had to go separates nobody", time, async (t) => {
   const pool = new Pool(readPoolOptions({}), starterOf("too full for one"));
   t.after(() => pool.close(true));

@@ -329,6 +329,20 @@ pub fn check_value(bytes: &[u8]) {
 /// A session in which the worker has the texts 1, 5 and 200, the environment 9 and the run 1, which
 /// waits for the calls 5 and 200.
 pub fn opened() -> Session {
+    opened_with(true)
+}
+
+/// Where a message of this kind can come next.
+pub fn before(kind: u16) -> Session {
+    match kind {
+        1 => Session::new(),
+        // Only before the first run.
+        10 => opened_with(false),
+        _ => opened(),
+    }
+}
+
+fn opened_with(has_run: bool) -> Session {
     let mut session = Session::new();
     // The last is the input, `undefined`, at a multiple of 8.
     let start = [1, 0, 1, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 0, 0, 0, 0, 0];
@@ -342,6 +356,9 @@ pub fn opened() -> Session {
         (2, 1, &start),
     ];
     for (kind, id, body) in messages {
+        if kind == 2 && !has_run {
+            continue;
+        }
         let header = Header {
             kind,
             id,
@@ -351,7 +368,7 @@ pub fn opened() -> Session {
         };
         assert!(session.receive(&header, body).unwrap().is_some());
     }
-    assert!(session.called(1, 5) && session.called(1, 200));
+    assert_eq!(session.called(1, 5) && session.called(1, 200), has_run);
     session
 }
 
@@ -360,12 +377,16 @@ pub fn check_message(kind: u16, body: &[u8]) -> bool {
     let header = Header {
         kind,
         // The run that is there, an object that is there, or an id not in use.
-        id: if matches!(kind, 3 | 4 | 9) { 1 } else { 2 },
+        id: match kind {
+            3 | 4 | 9 => 1,
+            10 => 9,
+            _ => 2,
+        },
         length: 0,
         offset: 0,
         total: 0,
     };
-    let mut session = if kind == 1 { Session::new() } else { opened() };
+    let mut session = before(kind);
     let received = session.receive(&header, body);
     match &received {
         Ok(Some(ToWorker::Start(start))) => {

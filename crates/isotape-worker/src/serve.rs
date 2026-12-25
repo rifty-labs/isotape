@@ -26,6 +26,8 @@ use crate::calls::{Calls, Late};
 use crate::end::{end, exit, get_ready, say_lost};
 use crate::outbox::Outbox;
 
+const MIB: usize = 1024 * 1024;
+
 /// How long the other runs may go on after a program that did not stop. docs/protocol.md has it too.
 const LEAVE_WITHIN: Duration = Duration::from_secs(10);
 
@@ -401,6 +403,19 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                     end(&error.to_string());
                 }
             }
+            ToWorker::LoadAhead(ahead) => {
+                let limits = Limits {
+                    heap_bytes: ahead.heap_mib as usize * MIB,
+                    array_buffer_bytes: ahead.buffers_mib as usize * MIB,
+                    ..Limits::default()
+                };
+                // The session has checked that it is there.
+                if let Err(error) = isotape_core::load_ahead(&objects.states[&id], &limits) {
+                    end(&format!(
+                        "an environment could not be loaded ahead: {error}"
+                    ));
+                }
+            }
             ToWorker::Start(start) => {
                 // SAFETY: `bytes` is of this body, which has not changed since. The program is made and started
                 // here, and `body` goes before that.
@@ -613,7 +628,6 @@ fn setup(body: &Arc<Vec<u8>>, prepare: &Prepare<'_>) -> Setup {
 }
 
 fn limits(limits: &SetupLimits) -> Limits {
-    const MIB: usize = 1024 * 1024;
     Limits {
         heap_bytes: limits.heap_mib as usize * MIB,
         array_buffer_bytes: limits.buffers_mib as usize * MIB,

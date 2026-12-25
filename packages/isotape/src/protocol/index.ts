@@ -6,6 +6,7 @@ export type {
   Call,
   Ended,
   ErrorCode,
+  HeapLimits,
   KeepReady,
   Outcome,
   Prepare,
