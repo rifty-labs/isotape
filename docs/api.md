@@ -770,6 +770,22 @@ Whole numbers:
   background threads, which do most of the work of collecting garbage, are not in it. Nor is the time in which the
   [compiled form](#calling-the-same-function-many-times) is made after a run: that is on nobody's `cpuMs`. In each process it is one
   thread for a tenant at a time, in one of its `maxRunsPerTenant` places, and [once for each text](#calling-the-same-function-many-times) as a rule.
+- **What a program has dropped does not go at once.** V8 looks through the whole heap only when it is nearly full. So isotape
+  asks for that when the programs of one tenant hold more than 64 MiB together in a process, heaps and buffers: first the program that can
+  have the most garbage. The program stands still meanwhile, and that counts for its `cpuMs` and `wallMs`. It is asked only if it holds at
+  least 16 MiB more than was left the last time, and at least twice what was left then; if isotape has seen it hold less since,
+  that counts as what was left. Before the first time, what the program began with counts so, its `input` too. So a program that
+  drops nothing is asked each time it has doubled, and one that no longer grows is not asked again. isotape looks each time
+  a program has grown by 8 MiB. It is reached between two steps, also in a loop without `await`, and
+  while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a
+  second the tenant's next program is asked. A program with more than 128 MiB on its heap is not asked, since that would take V8 longer. What it
+  has dropped stays until its heap or its `buffersMiB` is nearly full.
+  What other tenants hold does not matter, also in `'shared-process'`: many tenants
+  there with less than 64 MiB each are not asked, however much that is together, and only their own limits bound it.
+- **While V8 looks through the whole heap, a program does not hear that it has to stop.** Mostly that is a matter of milliseconds, but it goes by
+  what is on the heap, and not only by how much: in rare cases it takes a second and more, also with less than 128 MiB. Once that took longer
+  than 200 ms, isotape does not ask this program again. So for what isotape asks, a stop can come late like that once in a run, and else only when
+  V8 looks of its own accord because a limit is near. In `'shared-process'` a program that has not stopped after a second [costs all tenants in the process their process](#placement).
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each

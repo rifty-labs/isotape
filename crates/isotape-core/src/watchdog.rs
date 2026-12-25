@@ -1,11 +1,13 @@
 //! One thread for all runs of the process. It stops programs whose time is over or that hold too much
 //! memory outside the heap, and reports for those that do not stop.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::control::Look;
+use crate::garbage;
 use crate::malloc::{self, Account, LeftBy};
 use crate::process::{self, Looked, WornOut};
 use crate::run::Running;
@@ -90,20 +92,66 @@ pub(crate) fn wake() {
     }
 }
 
+/// Somebody holds much more than before, or has collected its garbage.
+static NEWS: AtomicBool = AtomicBool::new(false);
+
+/// Looks for garbage soon. Like [`wake`], but however often it is called, it wakes the thread at most twice in each
+/// [`OFTEN`], to take the news and to hear that there is more: a program can take and give back memory without end, and nobody
+/// pays for the looks.
+pub(crate) fn news() {
+    if !NEWS.swap(true, Ordering::Release) {
+        wake();
+    }
+}
+
+/// When the thread last heard of news.
+#[derive(Default)]
+struct Heard(Option<Instant>);
+
+impl Heard {
+    /// Takes `news`, or returns when to do so: until then more of it wakes nobody.
+    fn hear(&mut self, news: &AtomicBool, now: Instant) -> Option<Instant> {
+        if let Some(at) = self.0.map(|last| last + OFTEN).filter(|&at| now < at) {
+            return news.load(Ordering::Relaxed).then_some(at);
+        }
+        if news.swap(false, Ordering::Acquire) {
+            self.0 = Some(now);
+        }
+        None
+    }
+}
+
+static LOOKS: AtomicU32 = AtomicU32::new(0);
+
+/// How often it has looked at all runs. For tests.
+pub fn looks() -> u32 {
+    LOOKS.load(Ordering::Relaxed)
+}
+
 fn watch() {
     let mut left = LeftBy::default();
+    let mut heard = Heard::default();
     loop {
+        LOOKS.fetch_add(1, Ordering::Relaxed);
+        // Before the look: what comes later wakes this thread again.
+        let again = heard.hear(&NEWS, Instant::now());
         // Both without the lock, for which starts, ends and cancels wait: this looks at a large table, and the next one asks
         // the system.
         left.look();
         let has_runs = !lock().runs.is_empty();
         let looked = has_runs.then(|| process::look(Instant::now())).flatten();
+        let (found, runs) = {
+            let mut watched = lock();
+            let found = look_at_all(&mut watched, looked, &left);
+            let is_too_much = garbage::is_too_much(&watched.runs);
+            (found, is_too_much.then(|| watched.runs.clone()))
+        };
         let Found {
             stuck,
             overdue,
             worn_out,
-            next,
-        } = look_at_all(&mut lock(), looked, &left);
+            mut next,
+        } = found;
         // Reporting takes locks of others, who may be waiting for ours.
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
@@ -123,6 +171,13 @@ fn watch() {
         for run in overdue {
             run.say_overdue();
         }
+        // Without our lock: V8 allocates for an interrupt.
+        if let Some(runs) = runs
+            && let Some(until) = garbage::ask(runs, Instant::now())
+        {
+            next = Some(next.map_or(until, |next| until.min(next)));
+        }
+        let next = next.into_iter().chain(again).min();
         // Whoever has woken this thread meanwhile keeps it from sleeping.
         match next {
             None => thread::park(),
@@ -130,6 +185,9 @@ fn watch() {
         }
     }
 }
+
+/// While all programs together hold too much, or have news without end. Another one may pass the first in the meantime.
+const OFTEN: Duration = Duration::from_millis(5);
 
 type Runs = Vec<Arc<Running>>;
 
@@ -146,8 +204,6 @@ struct Found {
 
 /// Stops the runs that have to. `looked`: what was found about the memory of the whole process.
 fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> Found {
-    /// While all programs together hold too much. Another one may pass the first in the meantime.
-    const OFTEN: Duration = Duration::from_millis(5);
     let now = Instant::now();
     let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
@@ -185,5 +241,28 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
         overdue,
         worn_out,
         next,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.
+    #[test]
+    fn news_without_end_is_heard_now_and_then_and_none_is_lost() {
+        let (news, mut heard, now) = (AtomicBool::new(true), Heard::default(), Instant::now());
+        let is_there = || news.load(Ordering::Relaxed);
+        assert_eq!(heard.hear(&news, now), None);
+        assert!(!is_there());
+        // Nothing to look for.
+        assert_eq!(heard.hear(&news, now), None);
+        news.store(true, Ordering::Relaxed);
+        for later in [now, now + OFTEN / 2] {
+            assert_eq!(heard.hear(&news, later), Some(now + OFTEN));
+            assert!(is_there());
+        }
+        assert_eq!(heard.hear(&news, now + OFTEN), None);
+        assert!(!is_there());
     }
 }

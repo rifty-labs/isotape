@@ -520,6 +520,16 @@ impl Share {
         Inside(self.clone())
     }
 
+    /// What V8 held on the heap after its last collection of garbage, machine code included.
+    pub(crate) fn known(&self) -> usize {
+        self.known_bytes.get() + self.known_code.get()
+    }
+
+    /// The same, and what V8 has opened since. The pages it has taken from those it keeps are missing.
+    pub(crate) fn counted(&self) -> usize {
+        self.known() + self.since.get()
+    }
+
     /// For its isolate, and what the state brings.
     fn steps_at_first(&self) -> u64 {
         (NEW_ISOLATE + self.known_addresses.get()).div_ceil(PIECE) as u64
@@ -605,8 +615,7 @@ impl Share {
             // There is no range, and nothing is counted.
             return true;
         }
-        let known = self.known_bytes.get() + self.known_code.get() + self.since.get();
-        let is_full = known + PIECE >= limit;
+        let is_full = self.counted() + PIECE >= limit;
         if !is_full {
             self.is_past_limit.set(true);
         }
@@ -707,7 +716,13 @@ impl Share {
         self.spaces(isolate).0
     }
 
-    /// The same, and the bytes of machine code.
+    /// All bytes on the heap, machine code included.
+    pub(crate) fn holds(&self, isolate: &mut v8::Isolate) -> usize {
+        let (held, code) = self.spaces(isolate);
+        held.bytes + code
+    }
+
+    /// What [`held`](Self::held) says, and the bytes of machine code.
     fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize) {
         let (mut bytes, mut large, mut code) = (0, 0, 0);
         for index in 0..isolate.number_of_heap_spaces() {
