@@ -89,13 +89,14 @@ const AGAIN: Duration = Duration::from_millis(20);
 /// How many programs of one tenant are stopped one by one: as many as it has by default.
 const STEPS: usize = 8;
 
-/// What may come on top while a program is on its way out, before others go for it.
+/// What may come on top while a program is on its way out, before others go for it. Twice that for all who had to
+/// stop together, then all go: a tenant can always send another one to be stopped.
 const MEANWHILE: isize = NOT_FAR;
 
 /// How long others wait for programs on their way out while the process is past its bound, or for the memory of those that have
-/// ended. After that they go too, whoever
-/// leaves: programs that end one after the other could keep it there else. A program that does not hear that it has to stop takes
-/// the process with it before that.
+/// ended, all together. After that they go too, whoever leaves: programs that end one after the other could keep it there else.
+/// For each that had to stop there is an eighth more, for it has to go too. A program that does not hear that it has to stop
+/// takes the process with it before that.
 const PATIENCE: Duration = Duration::from_secs(12);
 
 type Ask = Box<dyn FnMut() -> io::Result<u64> + Send>;
@@ -109,12 +110,12 @@ struct Bound {
     was: Where,
     /// How many programs had to stop one by one since the process came past the bound.
     steps: usize,
-    /// The least that was found since then.
-    least: Option<Found>,
-    /// When that was.
-    since: Option<Instant>,
-    /// Since when it has not been far.
-    near_since: Option<Instant>,
+    /// The least that was found since then, and since the last of them had to stop.
+    least: Option<[Found; 2]>,
+    /// How much of [`PATIENCE`] is used up. It comes back while the process is far from its bound, as slowly as it went.
+    waited: Duration,
+    /// When the last look was, if there was one, and whether it was far then.
+    last: Option<(Instant, bool)>,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
 }
@@ -197,7 +198,7 @@ fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
 /// ```
 /// use std::io;
 ///
-/// /// On Linux: `RssAnon` and `VmSwap` of `/proc/self/status`.
+/// /// On Linux: `RssAnon`, `VmSwap` and `VmPTE` of `/proc/self/status`.
 /// fn held() -> io::Result<u64> {
 /// #   if !cfg!(target_os = "linux") { return Ok(0); }
 ///     let status = std::fs::read_to_string("/proc/self/status")?;
@@ -205,8 +206,8 @@ fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
 ///         let line = status.lines().find_map(|line| line.strip_prefix(name))?;
 ///         line.split_whitespace().next()?.parse().ok()
 ///     };
-///     match (kib("RssAnon:"), kib("VmSwap:")) {
-///         (Some(memory), Some(swap)) => Ok((memory + swap) * 1024),
+///     match (kib("RssAnon:"), kib("VmSwap:"), kib("VmPTE:")) {
+///         (Some(memory), Some(swap), Some(tables)) => Ok((memory + swap + tables) * 1024),
 ///         _ => Err(io::Error::other("no figure for the memory")),
 ///     }
 /// }
@@ -355,8 +356,8 @@ impl Bound {
             was: Where::Far,
             steps: 0,
             least: None,
-            since: None,
-            near_since: None,
+            waited: Duration::ZERO,
+            last: None,
             is_worn_out: false,
         }
     }
@@ -389,10 +390,11 @@ impl Bound {
     ) -> (Step, Instant) {
         // Nobody was there to look for a while, so the last look says nothing. But short programs, one after the other, do not
         // put the second look off.
-        if self.next.is_none_or(|next| now >= next + EVERY) {
+        let is_new = self.next.is_none_or(|next| now >= next + EVERY);
+        if is_new {
             self.was = Where::Far;
-            self.since = None;
-            self.near_since = None;
+            self.steps = 0;
+            self.least = None;
         }
         let is = match found.excess {
             1.. => Where::Past,
@@ -403,23 +405,26 @@ impl Bound {
         if is != Where::Past {
             self.steps = 0;
             self.least = None;
-            self.since = None;
         }
-        if is == Where::Far {
-            self.near_since = None;
+        let is_far = is == Where::Far;
+        let (last, was_far) = self.last.replace((now, is_far)).unwrap_or((now, true));
+        let passed = now.saturating_duration_since(last);
+        if is_new || (was_far && is_far) {
+            // One look is not enough: the bound is high for a moment if many programs come at once.
+            self.waited = self.waited.saturating_sub(passed);
+        } else if is == Where::Past || (!is_far && are_strangers && !self.is_worn_out) {
+            self.waited += passed;
         }
         // The next run would only take the place of one that has just ended.
-        let settles = is != Where::Far
-            && leaves == Leaves::Ended
-            && now < *self.near_since.get_or_insert(now) + PATIENCE;
-        let step = if is == Where::Past && self.has_to_act(found, was, leaves, now) {
-            if are_strangers || self.steps == STEPS {
+        let settles = !is_far && leaves == Leaves::Ended && self.is_patient();
+        let step = if is == Where::Past && self.has_to_act(found, was, leaves) {
+            let is_much = self.on_top(found)[0] > 2 * MEANWHILE;
+            if are_strangers || is_much || self.steps == STEPS {
                 Step::All
             } else {
                 self.steps += 1;
                 // Others wait for this one too, and what it has is not on top any more.
-                self.since = Some(now);
-                self.least = Some(found);
+                self.least = self.least.map(|[of_all, _]| [of_all, found]);
                 self.was = Where::Near;
                 Step::One
             }
@@ -445,11 +450,12 @@ impl Bound {
     }
 
     /// The process is past its bound: whether that has been so for two looks, and nobody is about to give back memory.
-    fn has_to_act(&mut self, found: Found, was: Where, leaves: Leaves, now: Instant) -> bool {
-        let least = self.least.map_or(found, |least| least.least(found));
-        self.least = Some(least);
-        let is_patient = now < *self.since.get_or_insert(now) + PATIENCE;
-        if leaves != Leaves::Nobody && is_patient && found.on_top_of(least) <= MEANWHILE {
+    fn has_to_act(&mut self, found: Found, was: Where, leaves: Leaves) -> bool {
+        let least = self.least.unwrap_or([found; 2]);
+        self.least = Some(least.map(|least| least.least(found)));
+        let [of_all, since_the_last] = self.on_top(found);
+        let is_little = since_the_last <= MEANWHILE && of_all <= 2 * MEANWHILE;
+        if leaves != Leaves::Nobody && self.is_patient() && is_little {
             // What it gives back shows at the next look, and then there are two again.
             self.was = match leaves {
                 Leaves::Ended => Where::Far,
@@ -458,6 +464,16 @@ impl Bound {
             return false;
         }
         was == Where::Past
+    }
+
+    /// What has come on top since the process came past its bound, and since the last program had to stop.
+    fn on_top(&self, found: Found) -> [isize; 2] {
+        let least = self.least.unwrap_or([found; 2]);
+        least.map(|least| found.on_top_of(least))
+    }
+
+    fn is_patient(&self) -> bool {
+        self.waited < PATIENCE + PATIENCE / 8 * self.steps as u32
     }
 }
 
@@ -663,7 +679,87 @@ mod tests {
             }
             now = next;
         }
-        assert!(went[1] - went[0] >= PATIENCE);
+        assert!(went[1] - went[0] >= PATIENCE / 8);
+    }
+
+    /// Looks until all have to go, each time at what `finds` says for the time that has passed. Says when that was.
+    fn until_all_go(
+        are_strangers: bool,
+        mut finds: impl FnMut(Duration) -> (isize, Leaves),
+    ) -> Duration {
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        loop {
+            let passed = now - start;
+            assert!(passed < 10 * PATIENCE, "it stays there");
+            let (excess, leaves) = finds(passed);
+            let (step, next) = bound.step(at(excess), leaves, are_strangers, now);
+            if step == Step::All {
+                return passed;
+            }
+            now = next;
+        }
+    }
+
+    /// A tenant can send a new program for each that had to stop, which has let go of more than the one that holds the memory.
+    #[test]
+    fn whoever_goes_for_it_buys_the_others_no_second_time_like_the_first() {
+        assert!(until_all_go(false, |_| (1, Ended)) < 2 * PATIENCE + EVERY);
+        const EACH: isize = MIB.cast_signed();
+        let mut excess = 0;
+        until_all_go(false, |_| {
+            excess += EACH;
+            (excess, Ended)
+        });
+        assert!(excess < 2 * MEANWHILE + 32 * EACH, "{}", excess / EACH);
+    }
+
+    /// The bound is high for as long as a tenant has many programs there, and they can be short.
+    #[test]
+    fn a_moment_far_from_the_bound_is_no_new_patience() {
+        for are_strangers in [false, true] {
+            let mut was_far = 0;
+            let went = until_all_go(are_strangers, |passed| {
+                let is_far = passed.as_secs() / 5 > was_far;
+                was_far += u64::from(is_far);
+                (if is_far { -NOT_FAR } else { 1 }, Ended)
+            });
+            assert!(went < 2 * PATIENCE + 2 * EVERY, "{went:?}");
+        }
+        // But whoever is far from it for as long as it was past it has all of it again.
+        let (mut bound, start) = (bound(), Instant::now());
+        let mut now = start;
+        while now < start + 6 * PATIENCE {
+            let is_far = (now - start).as_secs() / 10 % 2 == 1;
+            let excess = if is_far { -NOT_FAR } else { 1 };
+            let (step, next) = bound.step(at(excess), Ended, true, now);
+            assert_eq!(step, Step::Nothing, "{:?}", now - start);
+            now = next;
+        }
+    }
+
+    /// Near the bound and past it is one time.
+    #[test]
+    fn whoever_waited_near_the_bound_has_only_the_rest_past_it() {
+        let went = until_all_go(true, |passed| {
+            let is_near = passed < PATIENCE - 2 * EVERY;
+            (isize::from(!is_near), Ended)
+        });
+        assert!(went < PATIENCE + EVERY, "{went:?}");
+    }
+
+    /// What was found before all programs had ended says nothing about the next ones.
+    #[test]
+    fn after_a_while_without_programs_all_begins_anew() {
+        let (mut bound, now) = (bound(), Instant::now());
+        bound.steps = STEPS;
+        assert_eq!(bound.step(at(1), Ended, false, now).0, Step::Nothing);
+        let (later, much) = (now + 2 * EVERY, 2 * MEANWHILE);
+        for _ in 0..3 {
+            let step = bound.step(at(much), Ended, false, later).0;
+            assert_eq!(step, Step::Nothing);
+        }
+        assert_eq!(bound.steps, 0);
     }
 
     /// Programs that end one after the other, others before them and others behind: somebody is always on its way out.
@@ -724,8 +820,9 @@ mod tests {
             assert_eq!(step(2 + MEANWHILE), Step::Nothing);
         }
         // As much once more.
+        assert_eq!(step(1 + 2 * MEANWHILE), Step::Nothing);
         assert_eq!(step(3 + 2 * MEANWHILE), Step::Nothing);
-        assert_eq!(step(3 + 2 * MEANWHILE), Step::One);
+        assert_eq!(step(3 + 2 * MEANWHILE), Step::All);
     }
 
     /// The bound falls when a run ends, and rises when one comes. Those that stay do not go for that. What really comes on top still
@@ -734,7 +831,7 @@ mod tests {
     fn a_bound_that_falls_or_rises_is_nothing_on_top() {
         const MUCH: isize = MEANWHILE;
         for leaves in [Stopped, Ended] {
-            for (may_have, held) in [(MUCH, 6 * MUCH), (5 * MUCH, 9 * MUCH)] {
+            for (may_have, held) in [(MUCH, 6 * MUCH), (5 * MUCH, 7 * MUCH)] {
                 let (mut bound, now) = (bound(), Instant::now());
                 let mut step = |may_have: isize, held: isize| {
                     let excess = held - may_have;
