@@ -388,8 +388,8 @@ impl Account {
     /// program is [over](Self::is_over) none may begin, so nobody can have one after the other.
     ///
     /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time, or in a collection: each up
-    /// to its own bound, of which we know no way to more than about 220 MiB in the call, and 290 on ARM. For that there is the bound of the
-    /// [process](crate::process), as for programs that are not over yet.
+    /// to its own bound, of which we know no way to more than 289 MiB in the call, measured on ARM (macOS), and about 220 on x64.
+    /// For that there is the bound of the [process](crate::process), as for programs that are not over yet.
     pub(crate) fn lets_begin_a_module(&self, needs: usize) {
         let up_to = self.held().saturating_add(needs).saturating_add(SMALL_MORE);
         self.module_up_to.store(up_to, Ordering::Relaxed);

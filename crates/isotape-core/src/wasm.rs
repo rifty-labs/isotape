@@ -98,6 +98,7 @@ static OPENER: OwnScript = OwnScript::new(
     try {
       return construct(Module, args, newTarget);
     } finally {
+      // No test notices if this is missing: we know no program that needs it.
       if (begun > 0) goOn();
     }
   });
