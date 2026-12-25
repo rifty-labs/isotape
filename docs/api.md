@@ -1200,7 +1200,8 @@ size: by 4 KiB, or by twice the length of the tenant's name if that is more. For
 
 The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
 functions that run had called; V8 compiles others when they are first called, in each run. For a program that runs once
-none is made. A run that begins before the form is ready compiles too.
+none is made. A run that begins before the form is ready compiles too. If the second run comes right after the first, on a busy
+machine or one with a single processor, the form can be made a run or a few later.
 
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
   small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more than
@@ -1408,13 +1409,20 @@ next `input`.
   themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
-  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
+  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that. The wait is shorter if V8 cannot go on with one of the threads of the process, so that the process takes no more runs: from then on a program waits a quarter of a second at most, even if that environment is still being loaded.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
   10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
   any run it can leave a hole where it was, so in heaps already full of holes a large object of a later run may find no place because of it. If programs fill the heaps just while an
   environment is loaded ahead, that can end the process in the same way. No run fails by it at once, and those
   in the process have the same 10 seconds.
+- **So can an empty isolate, if V8 finds no place for it in the 4 GiB that all heaps share.** That is rare. Runs without an environment begin with
+  one, and a process also makes one now and then so that V8 gives back memory. If it fails, the process takes no more runs, and those in it have
+  10 seconds to finish. Runs that had not begun go to another process. If the memory was to be given back for a program that is running, that
+  program ends with `'memory'`. Should a tenant in `'shared-process'` find a way to bring this about, then each time costs the others what a
+  [program that does not stop](#limits) costs them, see below.
+  The process can end at once, and the runs in it are `'lost'` then, if the system itself refuses V8 memory or addresses for an isolate, or if no other
+  run is at work in the process.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
   stopped, whether their programs are at work now, and whether the heaps are nearly full, or full of holes. If it can choose its limits, it can find out by
