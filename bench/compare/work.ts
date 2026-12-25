@@ -149,8 +149,8 @@ export const SPEEDS: readonly Speed[] = [
 ];
 
 /**
- * Many tenants, each with the small program, so many programs at once. isotape keeps 64 processes by default, one for
- * each tenant, so there is a line with more tenants than that.
+ * Many tenants, each with the small program, so many programs at once. isotape keeps a process for each tenant, by default
+ * 64 on a machine with up to 16 GiB of memory, so there is a line with more tenants than that.
  */
 export const CROWDS = [
   { tenants: 64, atOnce: 16, rounds: 5 },

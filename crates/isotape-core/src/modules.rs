@@ -332,10 +332,12 @@ fn may_make_forms(isolate: &mut v8::Isolate) -> bool {
     heap_bytes(isolate) <= MOST_ON_THE_HEAP && is_room_for_a_form()
 }
 
-/// No form is begun while a run waits for the heap of this one, or the next one could. Nor if V8 could be refused memory
+/// No form is begun while a run waits for the heap of this one, or the next one could, if it is for the room in all. Nor if V8 could be refused memory
 /// for it: the thread is lost then, and the process goes with all runs in it.
 fn is_room_for_a_form() -> bool {
-    heap::is_half_free() && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
+    heap::is_half_free()
+        && !heap::may_wait_for_a_piece()
+        && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
 }
 
 fn each_text_once(
@@ -649,6 +651,8 @@ mod tests {
 
     use super::*;
     use crate::lost::Lost;
+    #[cfg(feature = "ptrcomp")]
+    use crate::run::tests::is_alone;
     use crate::{Outlet, Program};
 
     struct End(mpsc::Sender<Vec<u8>>);
@@ -710,6 +714,27 @@ mod tests {
         let other = KeptText::from("export default 8");
         other.keep(&own(2), Some(&form));
         run(&other, 2);
+    }
+
+    /// Or a run that needs one could wait for all forms of a program that has ended, and not only for the one that is being made.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_form_is_made_while_a_run_may_wait_for_a_large_piece() {
+        if !is_alone("modules::tests::no_form_is_made_while_a_run_may_wait_for_a_large_piece") {
+            return;
+        }
+        let text = KeptText::from("export default 7");
+        run(&text, 1);
+        heap::tests::leave_no_large_piece();
+        let waits = heap::Claim::new(8 << 20, heap::Held::default()).unwrap();
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_none());
+        // Or one program that leaves none would keep all others from having forms.
+        drop(waits);
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_some());
     }
 
     #[test]

@@ -212,8 +212,8 @@ impl State {
         }
     }
 
-    /// Whether the isolate counts as nobody's for a while only.
-    fn is_going(&self) -> bool {
+    /// Whether the isolate is about to go or to be a run's, and is nobody's only until then.
+    fn is_changing_hands(&self) -> bool {
         matches!(self.place, Place::Unwanted | Place::Taken)
     }
 
@@ -311,6 +311,11 @@ pub(crate) fn let_go() {
     lock().drop_spare();
 }
 
+/// Whether it has to go and is not gone yet.
+pub(crate) fn is_going() -> bool {
+    lock().place == Place::Unwanted
+}
+
 /// If it has to go: returns when it is gone. Else a program could be refused memory only because of it. One that is still being
 /// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
@@ -319,7 +324,7 @@ pub(crate) fn let_go() {
 ///
 /// Whether it had to wait. That is not on the time of the program on this thread.
 pub(crate) fn wait_until_it_is_gone() -> Wait {
-    if !lock().is_going() {
+    if !lock().is_changing_hands() {
         return Wait::NotNeeded;
     }
     isolate::stand_still(sleep_until_it_is_gone)
@@ -327,7 +332,7 @@ pub(crate) fn wait_until_it_is_gone() -> Wait {
 
 fn sleep_until_it_is_gone() -> Wait {
     let mut state = lock();
-    while state.is_going() {
+    while state.is_changing_hands() {
         let left = (state.goes_by).map(|by| by.saturating_duration_since(Instant::now()));
         if left.is_some_and(|left| left.is_zero()) {
             return Wait::InVain;
@@ -512,9 +517,18 @@ impl Drop for Reserved {
         // First: whoever sees that the place is empty knows that nothing is left of the state here.
         self.snapshot = None;
         let mut state = lock();
+        let had_to_go = state.place == Place::Unwanted;
+        if had_to_go {
+            // Its isolate is gone, or was never made. Before anybody can see that the place is empty.
+            heap::is_given_up();
+        }
         state.place = Place::Empty;
         state.fits = None;
         CHANGED.notify_all();
+        drop(state);
+        if had_to_go {
+            heap::wake();
+        }
     }
 }
 
@@ -534,7 +548,7 @@ impl Spare {
                 Place::Unwanted => {
                     drop(state);
                     counts::spare_dropped();
-                    heap::give_up(self);
+                    // Runs that wait hear of it from `Reserved`.
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
@@ -567,9 +581,8 @@ impl Spare {
             && let Some(snapshot) = snapshot.as_ref().filter(|_| stays)
             && heap::empty_the_store_ahead_for(snapshot.held())
         {
-            // That took a while, and loading cannot be broken off. A run may wait for the room by now, and for word of this.
-            if lock().place == Place::Unwanted {
-                heap::give_up(reserved);
+            // That took a while, and loading cannot be broken off. A run may wait for the room by now.
+            if is_going() {
                 return None;
             }
             room = take_room();
@@ -1121,7 +1134,9 @@ pub(crate) mod tests {
             Spare::make(reserved).is_some()
         };
         assert!(make(true, || ()));
+        let given_up = heap::tests::given_up();
         assert!(!make(true, let_go));
+        assert_eq!(heap::tests::given_up() - given_up, 1, "the run hears of it");
         assert!(!make(false, || ()), "that is not worth it");
     }
 
@@ -1137,7 +1152,13 @@ pub(crate) mod tests {
         lock().place = Place::Ready;
     }
 
+    /// A thread is about to make one.
+    pub(crate) fn about_to_make_one() -> Reserved {
+        lock().place = Place::Making;
+        reserved(None)
+    }
+
     pub(crate) fn has_to_go() -> bool {
-        lock().place == Place::Unwanted
+        is_going()
     }
 }

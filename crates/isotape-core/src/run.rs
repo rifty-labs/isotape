@@ -186,8 +186,8 @@ impl Run {
 /// limit of time, but little to do, see [`KeptText`](crate::KeptText).
 ///
 /// It never waits for a program that goes on. Some hold more than their limits because they waste addresses, see
-/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). If they leave too little, the new one ends as "no room", with
-/// nothing of it begun. It is given a moment before that, a quarter of a second, if some of what is taken may be memory
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). If they leave too little, or no free piece as large as
+/// the limit of the new one (1 GiB if that is less) and 256 KiB more, that one ends as "no room", with nothing of it begun. It is given a moment before that, a quarter of a second, if some of what is taken may be memory
 /// that V8 has yet to give back.
 ///
 /// It does not wait for limits either: if those of the programs that run leave too little for its own, that is

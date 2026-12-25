@@ -198,11 +198,12 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #everSent = new Map<number, number>();
   readonly #mostTenants: number;
   #heapMiB = 0;
-  #isFull = false;
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
   #taken = 0;
+  /** How many these were when one last found no room. */
+  #takenWhenFull = 0;
   /** The last of these that came while others were here. */
   #lastBeside = 0;
   #isLeaving: boolean;
@@ -273,7 +274,10 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   get isFull(): boolean {
-    return this.#isFull;
+    if (this.#takenWhenFull === 0) return false;
+    // In the order in which they came. In the worker one can begin before another that came first, so all that were there count.
+    const [oldest] = this.#runs.values();
+    return oldest !== undefined && oldest.nth <= this.#takenWhenFull;
   }
 
   get taken(): number {
@@ -819,7 +823,7 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#freePlaces(run, staying?.makesForms === true ? undefined : staying);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
-    this.#isFull = isFull && !this.idle;
+    if (isFull) this.#takenWhenFull = this.#taken;
     const tenant = this.#tenants.get(run.request.tenant)!;
     tenant.runs--;
     this.#forgetUnused(tenant);
