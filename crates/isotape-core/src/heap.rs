@@ -738,6 +738,8 @@ impl Share {
         drop(heap);
         // The pages that V8 has just collected are nobody's now, and V8 would give them to any program.
         if is_short {
+            // What it leaves goes with the rest.
+            spare::let_go_and_wait();
             empty_the_store();
             is_held = self.hold(next);
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.

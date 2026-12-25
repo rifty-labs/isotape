@@ -27,10 +27,15 @@ use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
 use crate::program::Program;
 use crate::run::{self, Running};
-use crate::{Lost, Snapshot, counts, kept_pages, malloc, wasm, watchdog};
+use crate::{Lost, Snapshot, counts, kept_pages, wasm, watchdog};
 
-/// A state that is stored in more than this is not loaded ahead. Loaded it takes one to two times as much.
-const LARGEST_STATE: usize = 32 * 1024 * 1024;
+/// A state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
+/// V8 stores a row of the same value as one number, so 400 KB can be 400 MiB.
+const LARGEST_STATE: usize = 64 * 1024 * 1024;
+
+/// Nor one that is stored in more than this. That bounds the working memory of V8 for it, which nobody measures: the most that
+/// stayed was 2.1 times what is stored.
+const MOST_STORED: usize = 32 * 1024 * 1024;
 
 /// A run that was accepted.
 pub(crate) struct Job {
@@ -76,7 +81,11 @@ impl Fits {
         let state = match &program.snapshot {
             None => None,
             // V8 ends the process if the limits leave no room for the state.
-            Some(state) if state.len() > LARGEST_STATE || !state.least_limits().fit(limits) => {
+            Some(state)
+                if state.takes() > LARGEST_STATE
+                    || state.len() > MOST_STORED
+                    || !state.least_limits().fit(limits) =>
+            {
                 return None;
             }
             Some(state) => Some(state.number()?),
@@ -172,13 +181,8 @@ impl State {
         if !self.is_wanted || self.place != Place::Empty {
             return None;
         }
-        let (plain, stated) = (&self.last_plain, &self.last_from_a_state);
-        let is_plain_first = self.last.fits.is_some_and(|fits| fits.state.is_none());
-        let kinds = if is_plain_first {
-            [plain, stated]
-        } else {
-            [stated, plain]
-        };
+        // The one with a state saves more.
+        let kinds = [&self.last_from_a_state, &self.last_plain];
         (kinds.into_iter().filter_map(Last::that_came_again))
             .find(|fits| fits.state.is_none() || fits.state == state)
     }
@@ -213,10 +217,11 @@ impl State {
 /// [`heap_bytes`](crate::Limits::heap_bytes) and [`array_buffer_bytes`](crate::Limits::array_buffer_bytes), and both the same
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
-/// 1 to 3 MB and a thread. It goes when the heaps of the programs need the room, and no run is refused because of it.
+/// 1 to 3 MB and a thread. It goes when the heaps of the programs need the room, and no run is refused because of it: one that
+/// finds no place for a large object waits until it is gone.
 ///
-/// **With a snapshot** it has the state loaded, and takes one to two times what is stored. So there is none for a state of more
-/// than 32 MiB, and it goes when no run has come for it for 15 to 30 seconds, or when the last clone of the snapshot goes.
+/// **With a snapshot** it has the state loaded. So there is none for a state that takes more than 64 MiB then, or is stored
+/// in more than 32, and it goes when no run has come for it for 15 to 30 seconds, or when the last clone of the snapshot goes.
 /// One that was made twice from the same bytes counts as two.
 ///
 /// It does not make the work less, only earlier: a process that is busy all the time gains nothing. So none is made while
@@ -230,12 +235,12 @@ impl State {
 /// Asks the system how many processors there are for this process, so call it before the process gives up its access
 /// to files. If the system does not say, it counts as one.
 ///
+/// Call it once: of a second call only the number of processors counts, and `leaving` stays the first one.
+///
 /// ```
-/// isotape_core::keep_a_spare(|why| {
-///     // Better: take no more runs, and exit when those that go on have ended.
-///     eprintln!("{why:?}");
-///     std::process::exit(1);
-/// });
+/// // The shortest that is right. To let the other runs end first, wake a thread here that ends the process after some
+/// // seconds. Do that before anything that can wait, such as a line to stderr.
+/// isotape_core::keep_a_spare(|_| std::process::abort());
 /// ```
 pub fn keep_a_spare(leaving: impl Fn(Lost) + Send + Sync + 'static) {
     // Whoever calls this twice has said it already.
@@ -268,12 +273,27 @@ pub(crate) fn keep_none() {
     let mut state = lock();
     state.is_wanted = false;
     state.drop_spare();
+    // `let_go_and_wait` may wait for one that is lost.
+    CHANGED.notify_all();
 }
 
 /// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
 /// thread need not empty V8's store: a run that is short of room does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
+}
+
+/// The same, and returns when it is gone. Without that, a program could be refused memory only because of it. One that is still
+/// being made has to be finished first: that takes no longer than any run from its state waits for the same.
+///
+/// Not for one that a run was handed: that run may wait for others.
+pub(crate) fn let_go_and_wait() {
+    let mut state = lock();
+    state.drop_spare();
+    // A lost thread never makes it go. The process is leaving then, and nothing is wanted any more.
+    while state.place == Place::Unwanted && state.is_wanted {
+        state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// V8 could not go on with an isolate that no run waited for. Its thread never comes back, and may hold a lock of V8's.
@@ -459,7 +479,7 @@ impl Spare {
         let context = {
             v8::scope!(let scope, &mut blank.isolate);
             let context = if is_from_a_state {
-                malloc::uncounted(|| counts::context_ahead_from_a_state(scope))
+                counts::context_ahead_from_a_state(scope)
                     .expect("a snapshot has a context at index 0")
             } else {
                 counts::context_ahead(scope)

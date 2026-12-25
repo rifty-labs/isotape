@@ -344,6 +344,71 @@ scenes! {
         }
     }
 
+    /// Loading a state cannot be broken off, so it is not begun where a run could need the room meanwhile. An isolate without
+    /// one still fits there.
+    fn no_state_is_loaded_ahead_while_so_much_is_nobodys() {
+        let state = state_of("globalThis.one = 1");
+        fill_with_pages_of_ended_programs();
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        let has_one = |state: Option<&Snapshot>| {
+            for _ in 0..2 {
+                let run = program(16 * MIB, "return 1");
+                let run = Actor::of(match state {
+                    Some(state) => run.snapshot(state),
+                    None => run,
+                });
+                assert_eq!(run.end(), ended("1"));
+                run.gone();
+            }
+            isotape_core::has_spare()
+        };
+        assert!(!has_one(Some(&state)));
+        assert_eq!(isotape_core::counts().isolates_ahead, 0);
+        assert!(has_one(None));
+    }
+
+    /// There is room enough in all, so nobody is asked to go. But V8 needs the one place in which the isolate is.
+    fn a_spare_isolate_goes_when_a_run_needs_its_place() {
+        let state = state_of("globalThis.text = 'ab'.repeat(14 << 20); text.indexOf('c')");
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        // Not filled: V8 would make a second array for other values, and leave the place of the first one.
+        let place = Actor::start(200 * MIB, "const it = new Array(56 * 262144 - 1000);
+            await host.go(); return it.length");
+        let leave = place.waits().unwrap();
+        // Each large array is cut short, and what stays of it pins its place.
+        let pins = Actor::start(600 * MIB, "const pins = [];
+            for (;;) {
+                await host.go();
+                const it = new Array(24 * 262144 - 1000);
+                it.length = 40_000;
+                pins.push(it);
+            }");
+        let mut call = pins.waits().unwrap();
+        // V8 gives back what was cut off when it collects garbage.
+        while largest_hole() >= 25 * MIB {
+            pins.go(call);
+            call = pins.waits().unwrap();
+        }
+        place.go(leave);
+        place.end();
+        place.gone();
+        let without = largest_hole();
+        for _ in 0..2 {
+            let run = Actor::of(program(128 * MIB, "return text.length").snapshot(&state));
+            assert_eq!(run.end(), ended("29360128"));
+            run.gone();
+        }
+        assert!(isotape_core::has_spare());
+        let with = largest_hole();
+        assert!(with + 16 * MIB <= without, "{with} and {without}");
+        let half = usize::midpoint(with, without) / 2;
+        let next = Actor::start(256 * MIB, &format!(
+            "const text = 'ab'.repeat({half}); text.indexOf('c'); return text.length"
+        ));
+        assert_eq!(next.end(), ended(&(2 * half).to_string()));
+        assert_eq!(isotape_core::counts().spares_dropped, 1);
+    }
+
     /// The same for the run that got it: it is better off with the room than with the isolate.
     fn a_run_lets_go_of_its_spare_isolate_if_it_needs_the_room() {
         isotape_core::keep_a_spare(|_| std::process::abort());

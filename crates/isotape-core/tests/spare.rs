@@ -360,6 +360,25 @@ scenes! {
         assert_eq!(run(&less).1, FOUND_ONE);
     }
 
+    /// V8 stores a row of the same value as one number.
+    fn none_is_made_from_a_state_that_is_large_only_when_it_is_loaded() {
+        let of = |rows: usize| {
+            let state = bytes_from(roomy(&format!(
+                "globalThis.all = Array.from({{ length: {rows} }}, () => new Array(4 << 20).fill(null))"
+            )));
+            assert!(state.len() < MIB);
+            from_bytes(&state)
+        };
+        let has_one = |state: &Snapshot| {
+            (0..2).any(|_| {
+                let program = program("export default all.length").limits(large());
+                cost(program.snapshot(state)).2
+            })
+        };
+        assert!(!has_one(&of(4)));
+        assert!(has_one(&of(3)));
+    }
+
     /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not
     /// decide what is made on the thread of another one.
     fn limits_that_are_too_small_for_the_state_make_none() {

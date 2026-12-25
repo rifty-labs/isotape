@@ -106,6 +106,12 @@ impl Snapshot {
         }
     }
 
+    /// What an isolate has open for it, in bytes, without the working memory of V8.
+    pub(crate) fn takes(&self) -> usize {
+        let needs = self.needs();
+        needs.held.addresses + needs.array_buffer_bytes
+    }
+
     /// What is stored, in bytes.
     pub(crate) fn len(&self) -> usize {
         self.state.len()
@@ -585,7 +591,7 @@ mod tests {
     fn why_no_program_runs_from_a_state_is_said_in_words() {
         assert_eq!(
             lost(Lost::OutOfMemory),
-            "An empty program does not run from what the setup left: V8 had no memory left to go on with a program."
+            "An empty program does not run from what the setup left: V8 had no memory left to go on."
         );
     }
 }

@@ -135,7 +135,8 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
 /// Starts V8 if this process has not done so yet. The first run does it by itself; call this if
 /// V8 has to be up before that, such as before a process gives up its access to files.
 ///
-/// When V8 finds itself broken, or out of memory outside a program, the process cannot go on.
+/// When V8 finds itself broken, or out of memory outside a program, the process cannot go on. Not for memory while it makes
+/// an isolate that no run waits for: [`keep_a_spare`](crate::keep_a_spare) has a function of its own for that.
 /// `die` is called then, with one line that says why. It has to end the process at once: V8 may be
 /// in any state, and other threads still run programs. The first `start` decides; a run without one
 /// writes the line to stderr and aborts.

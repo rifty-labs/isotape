@@ -1,6 +1,7 @@
-//! Why a program is lost, and the process with it.
+//! Why a thread of V8's is lost, and the process with it.
 
-/// Why a program [is lost](crate::Outlet::leaving). A fixed list, so that whoever passes one on passes
+/// Why the process has to end soon: a program [is lost](crate::Outlet::leaving), or an isolate that
+/// [no run waited for](crate::keep_a_spare). A fixed list, so that whoever passes one on passes
 /// on nothing a program could have written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lost {
@@ -34,7 +35,7 @@ impl Lost {
     /// ```
     pub fn reason(self) -> &'static str {
         match self {
-            Self::OutOfMemory => "out-of-memory: V8 had no memory left to go on with a program",
+            Self::OutOfMemory => "out-of-memory: V8 had no memory left to go on",
             Self::ArrayTooLong => {
                 "array-too-long: a program asked for an array longer than V8 can make"
             }

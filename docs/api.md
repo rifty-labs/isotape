@@ -1258,21 +1258,29 @@ next `input`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
 - **What isolates made ahead hold.** Each process keeps [one](#what-a-run-costs), in both placements. Without an environment that is 1 to 3 MB. With one
-  it is 1 to 2 times what isotape stores of it, up to 32 MiB, so at worst about 64 MiB times `maxProcesses`: 4 GiB for 64 processes. It takes
-  runs from an environment of that size in every process within the same half minute, and 15 to 30 seconds after the last of them the
-  memory is free again. A lower `maxProcesses` lowers the total. These sizes were measured on one machine: take them as a hint.
+  it is what the environment takes in memory, at most 64 MiB: 4 GiB for 64 processes, if all have run from one of that size within the
+  same half minute. Working memory of V8
+  comes on top. Mostly it is little. With hundreds of thousands of small `ArrayBuffer`s it is the most, and such an isolate can take about
+  100 MiB in all. While the environment is being loaded it can be more for a moment, see [there](#prepared-environment). These are hints from one machine.
+  An isolate that no run comes for goes 15 to 30 seconds after it was made. V8 may keep some of its memory a little longer.
+  A lower `maxProcesses` lowers the total.
 - In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, and the same environment or none, whoever's
   it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
   have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are processors is enough. One that
   sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
-  themselves, as without it, and wait for nothing more. Nor do they wait while an environment is loaded ahead for another tenant: that has a
-  thread of its own, and begins only if every run that isotape can still accept there has its room beside it.
+  themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
+  thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. A
+  program that finds no place for a large object makes the isolate made ahead go, and waits until it is gone. If its environment is still being
+  loaded, that has to end first: it takes as long as that environment takes to load for any run.
+- **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
+  no place. If that happens to a run from an environment, the run ends with an error, and its process takes no more runs. The same can happen while the
+  environment is loaded ahead: then no run is lost with it. In both cases the other runs in the process have 10 seconds to finish.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
   depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
   stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
   trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
-  The environment tells as much: a run that begins sooner than it takes to load its environment tells the tenant that somebody started
-  from the same one within the last 30 seconds.
+  The environment tells as much. If a run begins sooner than it takes to load its environment, and the tenant's own runs are not the reason, others
+  have run from the same environment with the same limits there not long ago. It does not tell when.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
   one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
@@ -1727,22 +1735,24 @@ A new isolate loads the prepared state once.
 with a [prepared environment](#prepared-environment) loaded. That run then does none of this, and its program begins sooner. No program has run in
 that isolate. `wallMs` and `cpuMs` begin with the program, as always.
 
-- It is made when a run has ended and its result is on its way, if the last two runs that came to the process had the same `heapMiB` and
-  `buffersMiB`, and the same environment or none. It serves one run that is the same in these three. So runs that always change there get
-  none. Runs with an environment and runs without one are looked at apart. If both come to a process in turns, one of the two
-  kinds finds its isolate.
+- It is made when a run has ended and its result is on its way, if the last two runs of its kind that came to the process were alike. Runs
+  without an environment are one kind: they are alike if `heapMiB` and `buffersMiB` are the same. Runs with one are the other kind, and need the same
+  environment too: two calls of `prepare` make two environments, also from the same code. It serves one run that is like these two. So runs
+  that always change get none. If both kinds come to a process in turns, one of them finds its isolate.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
   wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
   Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs
   were still sooner then, but the slowest ones could take longer.
 - While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
-- **With an environment it takes more, and saves more.** It holds 1 to 2 times what isotape stores of the environment. What that saves
-  depends on what is in it: 1 to 4 ms for 1.4 MiB, 6 to 46 ms for 17 MiB. These are hints from one shared machine. So:
-  - An environment of which isotape stores more than 32 MiB is not loaded ahead. Each run loads it, as without this isolate.
-  - The isolate goes 15 to 30 seconds after it was made if no run has come for it. The same time holds between the two runs
-    before it: one now and then causes no loading ahead.
-  - `release()` of the environment takes it along.
+- **With an environment it takes more, and saves more.** It holds all of the environment. What that saves
+  depends on what is in it: 1 to 4 ms for an environment of 1.4 MiB, 6 to 46 ms for one of 17 MiB, as isotape stores it. These are hints from
+  one shared machine. So:
+  - An environment that takes more than 64 MiB in memory, or of which isotape stores more than 32 MiB, is not loaded ahead. Each run loads it, as
+    without this isolate. What is stored can be much smaller: V8 stores a row of equal values as one number.
+  - The isolate goes 15 to 30 seconds after it was made if no run has come for it. A run is also forgotten 15 to 30 seconds after it came,
+    if no other one from an environment follows. So one now and then causes no loading ahead.
+  - After `release()` it goes with the last run from the environment.
   - The worst case for all processes together is under [Placement](#placement).
 - A run that finds none, or one that is still being made, makes its own and does not wait for it.
 - **It helps a service with gaps between its runs, not a burst.** There is one in a process, and none is made while the programs of

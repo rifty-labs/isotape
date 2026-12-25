@@ -149,6 +149,9 @@ Before `leaving` the worker says on descriptor 2 why: one of these names, a colo
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
 moment, for either.
 
+The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
+[ahead of the next run](api.md#what-a-run-costs). Then the name is `out-of-memory`, and no `ended` belongs to it. All else is the same.
+
 | Name | What the program did |
 |---|---|
 | `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it needed more working memory there than a program may hold, or was told to stop and needed more than all of the process may hold, see `docs/api.md` |

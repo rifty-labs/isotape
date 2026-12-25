@@ -92,7 +92,7 @@ pub fn report() -> Result<(), String> {
                 }
             }
             let [without, with] = &sides;
-            println!("  {id}: {}", load.title);
+            println!("  {id}: {}, {callers} at a time", load.title);
             for (name, side) in [("without", without), ("with", with)] {
                 println!(
                     "    {name:<8} to the result {:>8.3} ms  {:>8.0} runs/s [NOT VALID]   of 100 runs {:>3.0} made \

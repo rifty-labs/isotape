@@ -273,6 +273,9 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     }
     if watched.share.is_full(current) {
         watched.stop();
+    } else {
+        // Maybe V8 finds no place in the range: the isolate that waits for a run can be in the only one.
+        spare::let_go_and_wait();
     }
     // Always the same number: the first call makes room to stop the program in, later calls
     // give nothing more, so a program cannot grow through repeated calls.
