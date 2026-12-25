@@ -12,6 +12,7 @@ import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { ObjectIds } from "../src/process.ts";
+import { Spare } from "../src/spare.ts";
 import { numberOf } from "../src/tenant-number.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
@@ -27,7 +28,11 @@ const onSpawn = (message: unknown) => void spawned.push((message as { process: C
 subscribe("child_process", onSpawn);
 after(() => unsubscribe("child_process", onSpawn));
 
-/** Notes every message both ways, and each write to a pipe of a worker. For one worker at a time. */
+/**
+ * Notes every message both ways, and each write to a pipe of a worker. For one worker at a time, so a spare process starts
+ * only when `spareGreets` waits for it: else its greeting could come at any moment. One that is on its way before this is
+ * called is noted, so a test that runs something before has no place for one.
+ */
 function watch(t: TestContext) {
   const seen = { sent: [] as string[], received: [] as string[], writes: 0, tenants: [] as number[] };
   const [toWorker, toService] = [new FrameReader(), new FrameReader()];
@@ -57,11 +62,21 @@ function watch(t: TestContext) {
     toService.receive(chunk, () => Infinity, (kind) => void seen.received.push(names.get(kind)!));
     return receive.call(this, chunk, ...rest);
   });
-  return () => {
+  const spares: Spare[] = [];
+  const { launch } = Spare.prototype;
+  t.mock.method(Spare.prototype, "launch", function (this: Spare) {
+    spares.push(this);
+  });
+  const take = () => {
     const { sent, received, writes, tenants } = seen;
     Object.assign(seen, { sent: [], received: [], writes: 0, tenants: [] });
     return { sent, received, writes, tenants };
   };
+  const startSpare = async () => {
+    await until(() => spares.length > 0);
+    launch.call(spares.shift()!);
+  };
+  return Object.assign(take, { startSpare });
 }
 
 /**
@@ -83,6 +98,7 @@ async function takeWithForm(take: ReturnType<typeof watch>): Promise<ReturnType<
 /** The process that stands ready for the next tenant says hello and is told so. That is all it costs until it is used. */
 async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
   const all = { sent: [] as string[], received: [] as string[], writes: 0 };
+  await take.startSpare();
   await until(() => {
     const { sent, received, writes } = take();
     all.sent.push(...sent);
@@ -467,7 +483,7 @@ test("a process keeps 64 MiB of texts of all tenants; the one not used for longe
 });
 
 test("a process keeps 8 MiB of texts of a tenant; the one not used for longest leaves first and comes back", time, async (t) => {
-  const { run } = open(t);
+  const { run } = open(t, { maxProcesses: 1 });
   const code = (i: number) => `export default ${i}; //${"x".repeat(1 << 20)}`;
   const value = async (i: number) => {
     const result = await run("a", { code: code(i) });
