@@ -34,9 +34,9 @@ pub struct Counts {
     /// Those V8 did not take. Each is in `compiles` too.
     pub forms_refused: u32,
     pub forms_made: u32,
-    /// The same three for the script of ours that is around `JSON.parse` and `JSON.stringify`: no work of any program is in
-    /// these. The first of the two functions that an isolate needs takes the form. For the second V8 still has the script
-    /// in that isolate, and it is counted like the first, or like one that was taken.
+    /// The same three for the scripts of ours, the one that opens `WebAssembly` and the one around `JSON.parse` and
+    /// `JSON.stringify`: no work of any program is in these. Of the second, the first function that an isolate needs takes the
+    /// form. For the other V8 still has the script in that isolate, and it is counted like the first, or like one that was taken.
     pub own_forms_used: u32,
     pub own_forms_refused: u32,
     pub own_forms_made: u32,
@@ -217,6 +217,7 @@ pub(crate) fn context_from_a_state<'s>(
     v8::Context::from_snapshot(scope, 0, Default::default())
 }
 
+#[cfg(test)]
 pub(crate) fn script<'s>(
     scope: &v8::PinScope<'s, '_>,
     source: v8::Local<v8::String>,
