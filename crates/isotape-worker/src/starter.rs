@@ -518,8 +518,7 @@ impl Starter {
             ref file,
             ..
         } = order;
-        // Beside the first worker, and ready about as soon. If that one cannot start, the checker is ended, too: with the next
-        // order things may be different.
+        // Beside the first worker, and ready about as soon.
         let checker = if self.is_checked {
             None
         } else {
@@ -533,23 +532,22 @@ impl Starter {
         if let Err(error) = begun.and(ended) {
             self.tell_gap("end-first", &error)?;
         }
+        // Also if there is no worker: the checker has to see its own processes end, and what it says is true for the next one.
+        let is_shown = self.hear_checker(checker);
         match spawned {
-            Ok((mut worker, ends)) => {
+            Ok((mut worker, _)) if !matches!(is_shown, Ok(true)) => {
+                // It is in no list yet, and the service has not heard of it. The end comes at once.
+                kill(&mut worker);
+                let _ = worker.wait();
+                is_shown.map(|_| Some(order))
+            }
+            Ok((worker, ends)) => {
                 let mut message = format!(
                     r#"{{"started":{number},"pid":{},"file":{}}}"#,
                     worker.id(),
                     file.is_some()
                 );
                 message.push('\n');
-                let is_shown = self.hear_checker(checker);
-                if !matches!(is_shown, Ok(true)) {
-                    // It is in no list yet, and the service has not heard of it. The end comes at once.
-                    kill(&mut worker);
-                    let _ = worker.wait();
-                }
-                if !is_shown? {
-                    return Ok(Some(order));
-                }
                 self.workers.insert(number, worker);
                 for (end, pipe) in ends.into_iter().zip(PIPES) {
                     let before = message.len();
@@ -575,8 +573,11 @@ impl Starter {
                 }
                 Ok(None)
             }
-            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => Ok(Some(order)),
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                is_shown.map(|_| Some(order))
+            }
             Err(error) => {
+                is_shown?;
                 self.refuse(number, error.raw_os_error().unwrap_or(0))?;
                 Ok(None)
             }

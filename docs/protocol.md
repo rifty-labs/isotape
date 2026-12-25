@@ -322,7 +322,7 @@ the first worker, and gives the service nothing of that worker, not even its num
 its descriptor 1. Anything else that it says there is the reason why no worker is used. If it says nothing, ends in another
 way or is not done after 15 seconds, the starter says that it could not be shown that the sandbox works. All workers end then, and the starter.
 
-`no room` is a word of its own: the system lets this user have no more processes now, which says nothing about the sandbox. Then, and if there
+`no room` is a word of its own: the system lets this user have no more processes or threads now, which says nothing about the sandbox. Then, and if there
 was no room for the checker itself, the starter ends that first worker, and refuses the order as it does if there is no room for a
 worker. With the next order it runs the checker again.
 

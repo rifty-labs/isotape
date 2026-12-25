@@ -1468,6 +1468,29 @@ fn a_start_is_refused_as_long_as_there_is_no_room_for_the_checker() {
     }
 }
 
+/// It sees its own processes end, and what it has said is true for the next worker.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_is_heard_to_the_end_if_the_first_worker_cannot_start() {
+    let level = Level::new("no-worker");
+    let ended = std::env::temp_dir().join(format!("isotape-checked-{}", std::process::id()));
+    let checker = script(
+        "checker-slow",
+        &format!("sleep 0.5; echo >> '{}'; echo yes", ended.display()),
+    );
+    let mut starter = Starter::with("/nowhere/worker", &["400", level.file(), &checker]);
+    for number in 1..=2 {
+        starter.order(START, number);
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":{number},"error":{}}}"#, libc::ENOENT)
+        );
+        assert_eq!(fs::read_to_string(&ended).unwrap(), "\n");
+    }
+    fs::remove_file(checker).unwrap();
+    fs::remove_file(ended).unwrap();
+}
+
 /// With the bound of the system itself. It is that of the starter alone: the kernel counts all processes of this user, but
 /// refuses one only to a process with a low bound.
 #[cfg(target_os = "macos")]

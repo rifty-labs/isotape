@@ -29,7 +29,7 @@ const SECONDS: u32 = 12;
 /// Why [`check`] has not shown that the lock works.
 #[derive(Debug)]
 pub enum NotShown {
-    /// The system lets this user have no more processes now. That says nothing about the lock: try again later.
+    /// The system lets this user have no more processes or threads now. That says nothing about the lock: try again later.
     NoRoom,
     /// A text for people: what is wrong, and what to do.
     Because(String),
@@ -39,7 +39,7 @@ impl fmt::Display for NotShown {
     fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoom => to.write_str(
-                "it could not be tried whether the sandbox works: the system lets this user have no more processes \
+                "it could not be tried whether the sandbox works: the system lets this user have no more processes or threads \
                  (`ulimit -u`)",
             ),
             Self::Because(why) => to.write_str(why),
@@ -78,7 +78,13 @@ impl std::error::Error for NotShown {}
 pub fn check(trial: impl Fn() -> Command) -> Result<(), NotShown> {
     end_within(SECONDS);
     let not_shown = |what: String| NotShown::Because(not_shown(&what));
-    let port = answer_for_crashes().map_err(not_shown)?;
+    let port = port_for_crashes().map_err(not_shown)?;
+    std::thread::Builder::new()
+        .spawn(move || while answer_one(port) {})
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::EAGAIN) => NotShown::NoRoom,
+            _ => not_shown(format!("The system refused a thread: {error}")),
+        })?;
     // What is started from here on inherits it. This process itself must not have it any longer than that: it would wait for its
     // own answer if it crashed.
     tell_crashes_to(port).map_err(not_shown)?;
@@ -86,17 +92,25 @@ pub fn check(trial: impl Fn() -> Command) -> Result<(), NotShown> {
     tell_crashes_to(MACH_PORT_NULL).map_err(not_shown)?;
     // All of them, so that none is left when this returns.
     let ends = trials.map(|(act, trial)| (act, trial.and_then(end)));
+    let mut has_room = true;
     for (act, end) in ends {
-        let (id, said, status) = end.map_err(|error| match error.raw_os_error() {
-            Some(libc::EAGAIN) => NotShown::NoRoom,
-            _ => not_shown(format!(
-                "The process that tries {} could not run: {error}",
-                act.what()
-            )),
-        })?;
-        judge(act, id, &said, status).map_err(NotShown::Because)?;
+        match end {
+            Ok((id, said, status)) => judge(act, id, &said, status).map_err(NotShown::Because)?,
+            // Another one may still show that something is wrong.
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => has_room = false,
+            Err(error) => {
+                return Err(not_shown(format!(
+                    "The process that tries {} could not run: {error}",
+                    act.what()
+                )));
+            }
+        }
     }
-    Ok(())
+    if has_room {
+        Ok(())
+    } else {
+        Err(NotShown::NoRoom)
+    }
 }
 
 fn start(mut trial: Command, act: Act) -> std::io::Result<Child> {
@@ -160,9 +174,8 @@ fn not_shown(why: &str) -> String {
     ))
 }
 
-/// A port, and a thread that answers what the kernel says there about processes that crash: that somebody has seen to it. Then
-/// the system writes no report.
-fn answer_for_crashes() -> Result<mach_port_t, String> {
+/// A port, with a right to send to it.
+fn port_for_crashes() -> Result<mach_port_t, String> {
     let mut port = MACH_PORT_NULL;
     // SAFETY: `port` is alive, and then a port of this process.
     unsafe {
@@ -175,12 +188,10 @@ fn answer_for_crashes() -> Result<mach_port_t, String> {
             MACH_MSG_TYPE_MAKE_SEND,
         ))?;
     }
-    std::thread::Builder::new()
-        .spawn(move || while answer_one(port) {})
-        .map_err(|error| format!("The system refused a thread: {error}"))?;
     Ok(port)
 }
 
+/// Answers what the kernel says there about a process that crashes: that somebody has seen to it. Then the system writes no report.
 /// False if nothing can be heard or answered any more. Then a trial that crashes waits for the end of this process.
 fn answer_one(port: mach_port_t) -> bool {
     /// `mach_exception_raise`, from the kernel's `mach_exc.defs`. An answer has the number 100 higher.
