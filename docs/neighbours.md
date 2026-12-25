@@ -25,9 +25,10 @@ tenants,** and gets around most of what is said here. So bound how many names on
 
 ## How long can others make a run wait?
 
-**Short:** with `maxProcesses` above `maxRuns`, as by default, a run never waits for programs of others to end, but for
-its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs`. Waiting is
-in `usage.waitedMs` and counts against no limit. A `signal` ends it.
+**Short:** with a `maxProcesses` of at least `maxRuns`, as by default, a run never waits for programs of others to end,
+but for its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs`.
+Waiting is in `usage.waitedMs` and counts against no limit. A `signal` ends it, with [one
+exception](#for-an-isolate-made-ahead).
 
 ### In the line for a place
 
@@ -62,8 +63,8 @@ isotape has found that there is no file for them.
 
 ### For a process
 
-**Short:** isotape ends an idle process of somebody else, or starts a further one. Processes that take no more runs hold
-nobody's place.
+**Short:** isotape ends an idle process of somebody else, or starts a further one. If it can do neither, the run waits
+until a process is idle. Processes that take no more runs hold nobody's place.
 
 When the next run needs a new process and `maxProcesses` exist, an idle one is ended: the longest idle of those no run
 waits for, or else the one whose tenant's turn comes last, if that is after this one's. If there is none, the run waits
@@ -103,8 +104,8 @@ second time a run gets a process of its own, where no other program can come bef
 most, however often a tenant repeats it. A [spare process](api.md#processes-and-keepready) that never was up does not
 count there: no program had anything to do with that.
 
-**How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs
-of others. If there are as many processes as there may be, it can wait for a [compiled
+**How long a run waits for a process.** With a `maxProcesses` of at least `maxRuns`, as by default, it never waits for
+programs of others. If there are as many processes as there may be, it can wait for a [compiled
 form](api.md#calling-the-same-function-many-times) that is being made for a tenant ahead of it in line: that tenant's
 next run gets the process then. This is usually far below a second, and about a minute at most if a program has broken
 out of V8 and owns the process.
@@ -132,7 +133,7 @@ exception](api.md#macos).
 
 ### For the spare process
 
-**Short:** no tenant has a right to it, and nobody waits longer for want of it than without `keepReady`.
+**Short:** no tenant has a right to it, and nobody waits longer for want of it than with `keepReady: 'nothing'`.
 
 - **Who gets it.** No program has run in it. The tenant that gets it keeps it like any other, and it never becomes the
   spare one again. If several new tenants come at once, one gets it and the others wait for a start. If all of
@@ -236,7 +237,7 @@ ones often do. So a program with large strings and arrays keeps nobody waiting f
 cost you one more process for as long as it goes on.
 
 Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it
-came, see [limits](#for-a-program-that-does-not-stop). `usage.waitedMs` has all of this, and the run's own time limits
+came, see [there](#for-a-program-that-does-not-stop). `usage.waitedMs` has all of this, and the run's own time limits
 begin after it.
 
 ### For a program that does not stop
@@ -254,16 +255,17 @@ process, where it may have to wait for a place. If it needs the heap of that pro
 that down. All this is in `waitedMs`, and never in `wallMs`. With `'shared-process'` nobody [waits for such a
 thread](#by-a-program-that-does-not-stop).
 
-**Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds of
-its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After the wall
-limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of the prepared
+**Your service does not rely on the worker process to end a run.** One that does not end a run within about 10 seconds
+of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After the
+wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of the prepared
 state. A process that has not made a [compiled form](api.md#calling-the-same-function-many-times) within a minute is
 ended too.
 
 ### For an isolate made ahead
 
-**Short:** a quarter of a second at most beside other programs, and for a program that is at work already up to 5
-seconds that count for no limit.
+**Short:** as a rule a quarter of a second at most beside other programs. A program that is at work already can stand
+still for longer: 5 seconds of that count for no limit, the rest for its `wallMs`. With `keepReady: 'everything'` a run
+that starts from an environment can have to wait until a load is over.
 
 Runs do not wait while an environment is loaded ahead for another tenant: that has a thread of its own, and begins only
 if every run that isotape can still accept there has its room beside it. There is one exception. If the heaps run short
@@ -300,8 +302,8 @@ there, whoever's they are, then get new memory from the system, which takes a li
 
 ## Can a tenant end the runs of others?
 
-**Short:** in `'process-per-tenant'` only by filling the memory of the machine, or by [threads](#by-threads) after it
-has broken out of V8. In `'shared-process'` yes, again and again under new names.
+**Short:** in `'process-per-tenant'` not directly, but it can use up the memory of the machine, and after it has broken
+out of V8 also its processor time and [threads](#by-threads). In `'shared-process'` yes, and again and again.
 
 ### By a program that does not stop
 
@@ -317,10 +319,11 @@ Which programs do that is under [Programs that do not stop](api.md#programs-that
 
 ### By the memory of the process
 
-**In `'shared-process'` nobody is chosen: all runs of the process end,** and for a while each tenant that ever had a run
-in it has processes of its own. **So a hostile tenant can end the runs of all others in its process once,** and under
-new names again and again. A run that has its process to itself, like all runs of a tenant in the default placement,
-never ends for what another tenant does. Use the default placement where that matters.
+When a process has more memory than [its bound](api.md#a-whole-process-has-a-bound), programs in it end. **In
+`'shared-process'` nobody is chosen: all runs of the process end,** and for a while each tenant that ever had a run in
+it has processes of its own. **So a hostile tenant can end the runs of all others in its process once,** and under new
+names again and again. A run that has its process to itself, like all runs of a tenant in the default placement, never
+ends for what another tenant does. Use the default placement where that matters.
 
 **Before the bound,** one tenant can have the process of all replaced. For that it has to fill it to less than 256 MiB
 below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.4 GiB, and when it is alone there to
@@ -350,13 +353,13 @@ An honest program can end for this too: [two cases](memory.md#can-an-honest-prog
 
 ### By working memory, machine code or heaps
 
-**Working memory.** In `'shared-process'` a tenant can lose a program this way who did nothing wrong. One program of
-another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the bound, and one of
-the eight ends. Past the bound, programs end with `'process-memory'` until the others fit: those of the tenant who has
-the most at that moment, the largest first, whoever took the last of it. What its ended programs left counts for a
-tenant. One that has no more than an equal part of the 2 GiB, shared by all tenants that hold or have left some of it,
-loses no program for this, unless there are more than 3 GiB. For [the whole process](api.md#a-whole-process-has-a-bound)
-that promise does not hold.
+**Working memory.** In `'shared-process'` a tenant who did nothing wrong can lose a program for it. One program of
+another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the bound of 2 GiB for
+all in the process, and one of the eight ends. Past the bound, programs end with `'process-memory'` until the others
+fit: those of the tenant who has the most at that moment, the largest first, whoever took the last of it. What its ended
+programs left counts for a tenant. One that has no more than an equal part of the 2 GiB, shared by all tenants that hold
+or have left some of it, loses no program for this, unless there are more than 3 GiB. For [the whole
+process](api.md#a-whole-process-has-a-bound) that promise does not hold.
 
 **Machine code.** Each program has a part of the room for it. A program within its part is never ended for the others,
 but for some gaps. One with more can be ended because of another tenant in `'shared-process'`, though not before that
@@ -381,12 +384,12 @@ Mac](memory.md#on-a-mac).
 ### By threads
 
 The [starter](api.md#life-cycle) looks at least four times a second how many threads each worker process has, and ends
-one that has [more than isotape ever starts](memory.md#how-many-processes-and-threads-can-there-be). Only a program that
-has broken out of V8 can start more. **What stays open:** between two looks such a program can start as many as the
-system allows. A start of a process that is refused then is tried again for one to two seconds, so as a rule it only
-takes longer. But if another worker process needs a new thread in that quarter of a second, that process ends and its
-runs are `'lost'`, or `run` rejects `ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again
-with each run you give it ([#183](https://github.com/rifty-labs/isotape/issues/183)).
+one that has [more than isotape ever starts](memory.md#how-many-processes-and-threads-can-there-be). A program that has
+broken out of V8 can start more. **What stays open:** between two looks such a program can start as many as the system
+allows. A start of a process that is refused then is tried again for one to two seconds, so as a rule it only takes
+longer. But if another worker process needs a new thread in that quarter of a second, that process ends and its runs are
+`'lost'`, or `run` rejects `ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each
+run you give it ([#183](https://github.com/rifty-labs/isotape/issues/183)).
 
 What to allow is under [How many processes and threads can there
 be?](memory.md#how-many-processes-and-threads-can-there-be)
@@ -578,9 +581,11 @@ their isolates themselves, as without it.
 
 ## What can a tenant learn about others?
 
-**Short:** in `'shared-process'` whether others are at work, and with which limits, but not whose runs they were, nor
-their code, `input` or results. In the default placement next to nothing. A hole in V8 is another matter: in
-`'shared-process'` it can expose [everything](api.md#placement).
+**Short:** in `'shared-process'` whether others are at work, with which limits, whether from the same environment, and
+whether a handle was used there before. From its start times it cannot learn whose runs they were, nor their code,
+`input` or results. In both placements it can learn how busy the machine is, and about how much source text others have
+brought, and with `keepReady: 'everything'` some more. A hole in V8 is another matter: in `'shared-process'` it can
+expose [everything](api.md#placement).
 
 **From how soon its runs begin.** In `'shared-process'` a tenant can learn from its own start times whether others are
 working. Its next run begins sooner or later, depending on what the runs of the others in that process did since its
@@ -605,8 +610,8 @@ the spare process does not load it, and a tenant learns at most that somebody ha
 stands ready yet. In `'shared-process'` no `keepReady` hides it: the environment is sent to that process once, and only
 the first run from it waits for that.
 
-**From a busy machine.** And all processes share the processors of the machine. While others keep these busy everything
-takes longer, the start of a run too, and a tenant can measure that, with this isolate or without it.
+**From a busy machine.** All processes share the processors of the machine. While others keep these busy everything
+takes longer, the start of a run too, and a tenant can measure that, with an isolate made ahead or without it.
 
 **From source texts.** What a tenant can still notice: that its own texts have left, and from that about how much the
 others have brought, but not what. To somebody who knows how large a program is, the size can be a hint. With the

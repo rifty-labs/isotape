@@ -59,7 +59,7 @@ nobody has written to costs next to nothing.
 | 7 | `bytes` | object | shared bytes |
 | 8 | `environment` | object | a state, as outcome 6 gave it |
 | 9 | `release` | object | |
-| 10 | `load-ahead` | object | varints `heapMiB`, `buffersMiB`. The worker loads this environment now, for a first run with these limits and `keepReady` `2`. At most once, and before any `start` or `prepare`; else it is `out-of-order`. If the isolate cannot be made, for the bounds in [`keepReady`](api.md#an-environment-that-stays-loaded), nothing happens |
+| 10 | `load-ahead` | object | varints `heapMiB`, `buffersMiB`. The worker loads this environment now, for a first run with these limits and `keepReady` `2`. At most once, and before any `start` or `prepare`; else it is `out-of-order`. If the isolate cannot be made, for the bounds of [`keepReady`](memory.md#how-does-an-environment-stay-loaded), nothing happens |
 
 | Kind | To the service | Id | Body |
 |---|---|---|---|
