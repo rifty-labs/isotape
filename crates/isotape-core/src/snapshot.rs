@@ -109,7 +109,7 @@ impl Snapshot {
     /// What an isolate has open for it, in bytes, without the working memory of V8.
     pub(crate) fn takes(&self) -> usize {
         let needs = self.needs();
-        needs.held.addresses + needs.array_buffer_bytes
+        (needs.held.addresses).saturating_add(needs.array_buffer_bytes)
     }
 
     /// What is stored, in bytes.

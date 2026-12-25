@@ -306,12 +306,10 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
         // of the range calls `out_of_memory`.
         return current;
     }
+    // Maybe V8 is here because it finds no place in the range. That can be so for a program at its own limit too.
+    heap::wait_for_a_place(0);
     if watched.share.is_full(current) {
         watched.stop();
-    } else {
-        // Maybe V8 finds no place in the range. The isolate that no run waits for can still be on its way out of the only
-        // one: see `heap::has_a_place`.
-        spare::wait_until_it_is_gone();
     }
     let limit = watched.share.lift(current, initial);
     if limit > current {

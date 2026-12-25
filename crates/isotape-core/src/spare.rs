@@ -199,9 +199,6 @@ impl State {
 
     fn forget_state(&mut self) {
         self.last_from_a_state = Last::NONE;
-        if self.last.fits.is_some_and(|fits| fits.state.is_some()) {
-            self.last = Last::NONE;
-        }
     }
 
     /// The state of the isolate that is there or being made.
@@ -216,7 +213,7 @@ impl State {
 
 /// From now on the process keeps one isolate ready for the next run, so that this run begins sooner. Off if this is not called.
 ///
-/// It is made when a run has come to its own end, if the last two had the same
+/// It is made when a run has come to its own end, if the last two that it could have served had the same
 /// [`heap_bytes`](crate::Limits::heap_bytes) and [`array_buffer_bytes`](crate::Limits::array_buffer_bytes), and both the same
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
@@ -232,7 +229,7 @@ impl State {
 /// or a timer is not at work.
 ///
 /// `leaving`: V8 could not go on while it made such an isolate, so **the process has to end soon**. The same goes as for
-/// [`Outlet::leaving`](crate::Outlet::leaving), only that no run is lost with it. That can happen if programs fill
+/// [`Outlet::leaving`](crate::Outlet::leaving), only that no run fails by it at once. That can happen if programs fill
 /// the range that all heaps share just while a state with a large object is loaded.
 ///
 /// Asks the system how many processors there are for this process, so call it before the process gives up its access
@@ -287,7 +284,7 @@ pub(crate) fn let_go() {
 /// If it has to go: returns when it is gone. Else a program could be refused memory only because of it. One that is still being
 /// made has to be finished first. That takes no longer than any run from its state waits for the same.
 ///
-/// Not for one that a run was handed. That run may wait for others, and gives it up before it does.
+/// Not for one that a run was handed. That run may wait for others, and before it does it calls [`Spare::give_up`].
 pub(crate) fn wait_until_it_is_gone() {
     let mut state = lock();
     while state.place == Place::Unwanted && !state.is_lost {
@@ -457,12 +454,18 @@ impl Spare {
                 Place::Unwanted => {
                     drop(state);
                     counts::spare_dropped();
-                    heap::give_up(self);
+                    self.give_up();
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
             }
         }
+    }
+
+    /// Whoever waits until it is gone waits from here on, also if a run was handed it.
+    pub(crate) fn give_up(self) {
+        lock().place = Place::Unwanted;
+        heap::give_up(self);
     }
 
     /// `None` if there is too little room.
@@ -518,7 +521,7 @@ impl Spare {
         if is_full.get() {
             // The run makes its own, and is stopped there if its limit is too small.
             counts::spare_dropped();
-            heap::give_up(spare);
+            spare.give_up();
             return None;
         }
         Some(spare)
@@ -712,14 +715,56 @@ pub(crate) mod tests {
 
     /// V8 gives up at once if it finds no place for a large object of the state.
     #[test]
-    fn a_run_loads_its_state_only_when_it_is_gone() {
-        if !is_alone("spare::tests::a_run_loads_its_state_only_when_it_is_gone") {
+    fn a_run_that_may_find_no_place_for_its_state_waits_until_it_is_gone() {
+        if !is_alone(
+            "spare::tests::a_run_that_may_find_no_place_for_its_state_waits_until_it_is_gone",
+        ) {
             return;
         }
         let state = crate::snapshot::tests::large();
+        let program = || Program::new("export default m.size").snapshot(&state);
+        // It can go for another reason, for instance because its state was released. Nobody pays for that who has room.
         pretend_one_that_goes();
-        let program = Program::new("export default m.size").snapshot(&state);
-        assert_eq!(waits_until_it_is_gone(program, || ()), OK);
+        let (says, ended) = mpsc::channel();
+        let _run = crate::start(program(), OnCall(says, || ())).unwrap();
+        assert_eq!(ended.recv(), Ok(OK));
+        assert_eq!(WAITS.load(Ordering::Relaxed), 0);
+
+        heap::tests::leave_one_place(0);
+        assert_eq!(waits_until_it_is_gone(program(), || ()), OK);
+    }
+
+    /// V8 can come to the limit of a program because it finds no place, and loses the thread if there is none after that.
+    #[test]
+    fn a_program_at_its_limit_waits_until_it_is_gone() {
+        if !is_alone("spare::tests::a_program_at_its_limit_waits_until_it_is_gone") {
+            return;
+        }
+        let program = Program::new("const all = []; while (true) all.push({ all: [1, 2, 3] })");
+        pretend_one_that_goes();
+        heap::tests::leave_no_place();
+        assert_ne!(waits_until_it_is_gone(program, || ()), OK);
+    }
+
+    /// The run may have found out that it has to wait for room. Others that need the place have to know that it is on its way.
+    #[test]
+    fn one_that_its_run_gives_up_has_to_go_before_it_is_gone() {
+        if !is_alone("spare::tests::one_that_its_run_gives_up_has_to_go_before_it_is_gone") {
+            return;
+        }
+        struct Says(mpsc::Sender<bool>);
+        impl Drop for Says {
+            fn drop(&mut self) {
+                self.0.send(has_to_go()).unwrap();
+            }
+        }
+        let mut spare = Spare::make(reserved(None)).unwrap();
+        lock().place = Place::Taken;
+        let (says, hears) = mpsc::channel();
+        // It goes with the isolate.
+        assert!(spare.blank.isolate.set_slot(Says(says)));
+        spare.give_up();
+        assert_eq!(hears.recv(), Ok(true));
     }
 
     #[test]

@@ -478,7 +478,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
             counts::spare_dropped();
-            heap::give_up(spare);
+            spare.give_up();
         }
     });
     let Some(share) = share else {
@@ -489,7 +489,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         drop(program);
         drop(running);
         if let Some(spare) = spare {
-            heap::give_up(spare);
+            spare.give_up();
         }
         return None;
     };
@@ -501,9 +501,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
-                if program.snapshot.is_some() {
-                    // V8 gives up at once if it finds no place for a large object of the state.
-                    spare::wait_until_it_is_gone();
+                if let Some(state) = &program.snapshot {
+                    heap::wait_for_a_place(state.held().addresses);
                 }
                 let room = Room::make(&share);
                 let isolate = RunIsolate::new(&program, running.clone(), share.clone());

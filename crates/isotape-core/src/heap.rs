@@ -1195,8 +1195,10 @@ const LARGEST_OBJECT: usize = (1 << 30) + BLOCK;
 /// Only then is there an isolate that no run waits for. So it is never in the only place for what a run needs, and nobody has
 /// to find out that it is: V8 does not always ask us before it gives up. Small objects of a program do not matter here. V8
 /// takes the smallest place that is large enough, so they fill up the holes.
+///
+/// `more` can come from a state, and what that says need not be true.
 pub(crate) fn has_a_place(more: usize) -> bool {
-    let needed = (LARGEST_OBJECT + more).div_ceil(BLOCK);
+    let needed = LARGEST_OBJECT.saturating_add(more).div_ceil(BLOCK);
     let mut free = 0;
     OPEN.iter().any(|block| {
         free = if block.load(Ordering::SeqCst) == 0 {
@@ -1206,6 +1208,14 @@ pub(crate) fn has_a_place(more: usize) -> bool {
         };
         free == needed
     })
+}
+
+/// Before V8 looks for a place for the largest object there can be, or for `more` beside it: it gives up at once if there is
+/// none. The isolate that no run waits for can still be on its way out of the only one. Where there is another, nobody waits.
+pub(crate) fn wait_for_a_place(more: usize) {
+    if !has_a_place(more) {
+        spare::wait_until_it_is_gone();
+    }
 }
 
 /// The bits of these steps, block by block. None if an object only grew inside of its last step.
@@ -1818,11 +1828,16 @@ pub(crate) mod tests {
         STEPS.fetch_add((ROOM / PIECE) as u64, Ordering::Relaxed);
     }
 
-    /// As if all of the range were open but its end, which has room for the largest object and `more`.
-    pub(crate) fn leave_one_place(more: usize) {
+    /// As if all of the range were open.
+    pub(crate) fn leave_no_place() {
         for block in &OPEN {
             block.store(u64::MAX, Ordering::SeqCst);
         }
+    }
+
+    /// As if all of the range were open but its end, which has room for the largest object and `more`.
+    pub(crate) fn leave_one_place(more: usize) {
+        leave_no_place();
         let free = (LARGEST_OBJECT + more).div_ceil(BLOCK);
         for block in &OPEN[OPEN.len() - free..] {
             block.store(0, Ordering::SeqCst);
@@ -1861,6 +1876,10 @@ pub(crate) mod tests {
         shut(4000, 1);
         shut(4199, 1);
         assert!(has_a_place(800 * MIB));
+        // It takes the last place away, although it ends in a block where something was open before.
+        spare::tests::pretend_one();
+        open(4096, 4095);
+        assert!(spare::tests::has_to_go());
     }
 
     /// Without the marks a run would count too little for the large objects of its state.

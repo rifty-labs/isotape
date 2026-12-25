@@ -1240,6 +1240,20 @@ scenes! {
         assert!(matches!(with_held(&state, 0, 3000 * MIB), Err(Error::ForeignState)));
     }
 
+    /// Nor is it loaded ahead, whatever comes out if its numbers are added up.
+    fn a_state_that_says_too_much_is_not_loaded_ahead() {
+        let state = bytes_of("globalThis.buffer = new ArrayBuffer(1 << 20)");
+        let state = with_held(&state, usize::MAX, usize::MAX).unwrap();
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        for _ in 0..2 {
+            let run = program(120 * MIB, "return buffer.byteLength").snapshot(&state);
+            let run = Actor::of(run);
+            assert_eq!(run.end(), ended("1048576"));
+            run.gone();
+        }
+        assert!(!isotape_core::has_spare());
+    }
+
     /// Both states have 1000 MiB of addresses and say none. When the second is there the range is short, and what
     /// each has must be found out although neither collects garbage. There is room for one of them.
     ///
