@@ -78,13 +78,16 @@ from the libraries to the settings, is that of rusty_v8 at the tag of our crate.
   keeps a tag for the commit, `<version>-denoland-<commit>`. V8's tag stays, the patches are here, and the sources are a file of the release.
 - `fetch-tools.py` compares every tool with a hash: compiler, libclang and Rust with those in V8's `DEPS`, gn and ninja with
   those in `tools.json`. rusty_v8 itself does not look at them.
-- The build has no network. The libraries come by the commits that rusty_v8 names, its crates by its `Cargo.lock`.
+- The build has no network. The libraries come by the commits that rusty_v8 names. `fetch-tools.py` compares them with those in
+  V8's `DEPS`; only `build`, V8's build files, is one of Deno's own. The crates come by rusty_v8's `Cargo.lock`.
 - Each build is made twice, on two machines, and one byte that differs stops the release. Each of the two writes the hashes of
   its files into its own log, which no other job can change. The archive of V8's sources is packed once, after the builds, and
   its tree is compared.
 - Only the last job may write. It is started by hand on `main`, and runs nothing that was built or checked out.
 - GitHub signs which workflow, branch and commit made each file. With `gh` 2.97 or newer, this says whether a file is from that
-  workflow on `main`. It looks at the bytes only: a file of an earlier build, or one with the name of another, passes too.
+  workflow on `main`. It looks at the bytes only: a file of an earlier build, or one with the name of another, passes too. With
+  `--source-digest <commit>` it also says whether it was built from that commit. The tag of the release does not say it: that is
+  at the newest commit of `main`, which can be a later one.
 
   ```
   gh attestation verify <file> -R rifty-labs/isotape --signer-workflow rifty-labs/isotape/.github/workflows/v8.yml --source-ref refs/heads/main
@@ -96,8 +99,7 @@ from the libraries to the settings, is that of rusty_v8 at the tag of our crate.
 
 - Both twins start from the same image of GitHub: what is wrong there is wrong in both. Every program and header that this section
   does not name comes from it, such as Python, the linker, the headers of Linux's C library and, on a Mac, Apple's SDK.
-- Two things are taken by name or version while the job runs: rustup gets the Rust compiler for rusty_v8's own build script, and
-  `apt-get` gets `libglib2.0-dev` with what it needs, which V8's scripts ask for.
+- One thing is taken by its version while the job runs: rustup gets the Rust compiler for rusty_v8's own build script.
 - Between the builds and the release. A job can replace what another job of the same run has uploaded, its twin's files too, and
   the machines that compare and release have no twin. The logs of the builds show it to whoever looks: step 6 below.
 - Whoever can push to this repository, to any branch, can change the workflow there, or make a release called `v8-…` by hand. The
@@ -115,8 +117,9 @@ In each case the hashes that isotape asks for do not change by themselves.
    fails if `CRATE` is not the version that isotape builds with.
 2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
    than build and portability is a question for the owner of the project.
-3. If `DEPS` is another one than in the V8 of our crate, V8 may want other libraries than rusty_v8 has: then wait for rusty_v8. If
-   only gn or ninja changed, `fetch-tools.py` stops, and `tools.json` needs the new version and hashes.
+3. `fetch-tools.py` stops the build if this V8 wants other libraries than rusty_v8 has: then wait for rusty_v8. It also stops if
+   V8 wants another gn or ninja. `tools.json` then needs the new version and, for both systems, the SHA-256 that
+   `https://chrome-infra-packages.appspot.com/p/<package>/<system>/+/<version>` shows.
 4. Push a branch with `v8-build` in its name. The workflow builds everything and releases nothing. One to two hours.
 5. After the merge, start the workflow `V8` on `main`. It builds once more and makes the release. Nothing uses it before the second
    pull request.

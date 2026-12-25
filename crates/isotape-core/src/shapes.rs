@@ -11,13 +11,13 @@ use std::ptr::NonNull;
 
 use isotape_protocol::Str;
 
-use crate::{counts, engine};
+use crate::counts;
 
 // One function of V8 is called here by the name its compiler made. It has the types of all arguments in it, so with others
 // this does not link. What is inside `std::span` and `v8::Local` it does not say, nor what V8 takes for granted about the
 // names of the properties.
 const _: () = assert!(
-    engine::is_v8([15, 8, 62, 113]),
+    crate::engine::is_v8([15, 8, 62, 113]),
     "another V8: compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md, then change the numbers"
 );
 

@@ -122,9 +122,9 @@ order matters.
    `hand-in` asks for it and stops if the repository is not public.
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`.
 3. In the settings of the repository:
-   - `main` is protected: changes only by a pull request that somebody else has approved. **Today it is not.** GitHub lets
-     nobody approve their own. A single maintainer asks for the pull request and green checks only. Switch on "Do not allow
-     bypassing the above settings", or none of it holds for administrators.
+   - `main` is protected. **Today:** changes only by a pull request, and only if the four jobs of `ci.yml` are green, for
+     administrators too. Nobody else has to approve: GitHub lets nobody approve their own, and there is one maintainer. With two or
+     more, ask for that as well.
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
@@ -165,8 +165,8 @@ There is no token of npm, neither in the repository nor in its secrets.
 ## Releases on GitHub
 
 "Immutable releases" is on in the settings of the repository. **It holds for every release here, whatever it is for:** once
-one is published, nobody can change, add or remove a file or move its tag, administrators included. Only the title and the
-notes can still be edited. So make a draft, add everything, look at it, and publish then. A release with a mistake can be
+one is published, nobody can change, add or remove a file or move its tag, administrators included. Only the title, the
+notes and the marks "pre-release" and "latest" can still be edited. So make a draft, add everything, look at it, and publish then. A release with a mistake can be
 deleted, but [its tag cannot be used again](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases):
 the next one needs another name. `gh release verify <tag>` says whether a release is such a one.
 
