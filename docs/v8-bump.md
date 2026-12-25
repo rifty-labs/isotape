@@ -140,6 +140,8 @@ Nothing to do if they are green. If one is red, begin here.
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
+| V8 collects garbage twice before it comes to its limit, then says so, and marks the collections after that as the last resort. Its limit can be set lower by taking the callback away and adding it again, but never below what is on the heap and a quarter more | `near_heap_limit` and `collected` in `isolate.rs`, `Share::lift` and `Share::lowered` in `heap.rs` | `machine_code_of_several_programs_costs_no_thread` and `what_moves_to_new_pages_after_the_stop_is_bounded` in `isotape-core/tests/heap_range.rs` |
+| V8 keeps the first 16 MiB of the range that all heaps share for objects that never change (`V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB`), and gives what it does not need of them to nobody | `READ_ONLY` in `heap.rs` | none: look at V8's own number |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 

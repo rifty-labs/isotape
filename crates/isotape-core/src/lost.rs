@@ -6,7 +6,8 @@
 pub enum Lost {
     /// V8 needed memory inside one of its own functions, and the program's heap was full. Or it needed
     /// more [outside the heap](crate::Limits::heap_bytes) than the program may hold, or was told to stop and
-    /// needed more than all programs together may hold.
+    /// needed more than all programs together may hold. Or the program was told to stop, and went on filling its heap
+    /// with what the others may need.
     OutOfMemory,
     /// V8 ends the process over an array longer than it can make, before it begins to make it.
     ArrayTooLong,
