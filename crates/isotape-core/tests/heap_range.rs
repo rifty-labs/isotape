@@ -1332,6 +1332,23 @@ scenes! {
         assert!(isotape_core::heap_range().1 > 200 * MIB);
     }
 
+    /// There is room for it in all, but no piece that is large enough.
+    fn a_large_state_is_loaded_ahead_although_v8_keeps_the_pages_of_others() {
+        let state = state_of("globalThis.all = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))");
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        end_large_programs();
+        assert!(isotape_core::heap_range().1 > 2500 * MIB);
+        let run = || {
+            let run = program(600 * MIB, "return all.length").snapshot(&state);
+            let run = Actor::of(run.keep_ready(KeepReady::Everything));
+            assert_eq!(run.end(), ended("19"));
+            run.gone();
+            isotape_core::has_spare()
+        };
+        run();
+        assert!(run());
+    }
+
     /// One tenant's runs have 300 MiB loaded ahead, which stay also if no run comes. The programs of others then have
     /// all shares that there are, and fill them, once while it is being loaded and once when it is there. None is lost for it.
     fn a_large_state_that_is_kept_costs_no_neighbour_its_run() {

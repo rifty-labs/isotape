@@ -1591,23 +1591,6 @@ impl Room {
         Self::ahead_if(steps, ENOUGH_FOR_A_SPARE, fits_beside_all_runs)
     }
 
-    /// The same for one that is worth an empty store. The run that has just ended had the same state, and V8 keeps its pages for
-    /// a while: two that are large do not fit there.
-    pub(crate) fn ahead_for_a_large_state(state: Held) -> Option<Self> {
-        Self::ahead_for_a_state(state).or_else(|| {
-            let needs = steps_for_isolate(state.addresses) as usize * PIECE + ENOUGH_FOR_A_SPARE;
-            let is_in_the_way = {
-                let heap = lock();
-                heap.leaving == Leaving::No && heap.taken + heap.awaited + needs <= ROOM
-            };
-            if !is_in_the_way {
-                return None;
-            }
-            empty_the_store_beside_the_spare();
-            Self::ahead_for_a_state(state)
-        })
-    }
-
     /// `may_be`: whether so much may be nobody's with it.
     fn ahead_if(steps: u64, beside: usize, may_be: impl FnOnce(usize) -> bool) -> Option<Self> {
         let needs = steps as usize * PIECE;
@@ -1742,7 +1725,21 @@ pub(crate) fn empty_the_store() {
     empty_the_store_beside_the_spare();
 }
 
-/// The same for the thread that makes the isolate that no run waits for.
+/// For an isolate with this state that no run waits for, on the thread that makes it. The run that has just ended had the same
+/// state, and V8 keeps its pages for a while: two that are large do not fit there. Whether it was done: not if programs have the
+/// room, for then nothing comes of it.
+pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
+    let needs = steps_for_isolate(state.addresses) as usize * PIECE + ENOUGH_FOR_A_SPARE;
+    let could_fit = {
+        let heap = lock();
+        heap.leaving == Leaving::No && heap.taken + heap.awaited + needs <= ROOM
+    };
+    if could_fit {
+        empty_the_store_beside_the_spare();
+    }
+    could_fit
+}
+
 fn empty_the_store_beside_the_spare() {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     // What this isolate opens is not for the program on this thread, and must not be refused.
@@ -1788,6 +1785,10 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn when_the_store_is_empty(then: impl FnOnce() + 'static) {
+        THEN.set(Some(Box::new(then)));
+    }
+
     /// The share of a run that does not count as accepted any more.
     fn share(heap_bytes: usize, held: Held) -> Rc<Share> {
         let claim = Claim::new(heap_bytes, held).unwrap();
@@ -1829,6 +1830,29 @@ pub(crate) mod tests {
             empty_the_store();
             assert_eq!(counts::counts().isolates - before, isolates, "{left}");
         }
+    }
+
+    /// Or each run from a large state would cost an isolate for nothing, for as long as programs have the room.
+    #[test]
+    fn the_store_is_emptied_ahead_only_if_the_state_could_fit_then() {
+        if !is_alone("heap::tests::the_store_is_emptied_ahead_only_if_the_state_could_fit_then") {
+            return;
+        }
+        let state = Held {
+            bytes: 0,
+            addresses: MOST_AHEAD,
+        };
+        let empties = || {
+            let before = counts::counts().isolates;
+            let says = empty_the_store_ahead_for(state);
+            (says, counts::counts().isolates - before)
+        };
+        assert_eq!(empties(), (true, 1));
+        let left = steps_for_isolate(MOST_AHEAD) as usize * PIECE + ENOUGH_FOR_A_SPARE;
+        lock().taken = ROOM - left;
+        assert_eq!(empties(), (true, 1));
+        lock().taken += PIECE;
+        assert_eq!(empties(), (false, 0));
     }
 
     /// The room for that isolate is what it is emptied for.

@@ -1075,7 +1075,7 @@ import { Isotape } from 'isotape';
 
 await using isotape = new Isotape();
 
-// Large, and nearly every run needs it.
+// Nearly every run needs it, so it may take memory between runs.
 const environment = await isotape.prepare({
   trustedCode: `
     globalThis.prices = new Map(Array.from({ length: 200_000 }, (_, i) => ['item-' + i, i]));
@@ -1098,9 +1098,10 @@ const result = await isotape.run({
   [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
   they are: it never takes that from a run. So in `'shared-process'` it is there less often when that process is full. The next is loaded after a run that
-  ends with room enough again. If only memory that V8 keeps of ended programs is in the way, isotape has V8 give it back first. The programs of that process then get
-  new memory from the system, which takes a little longer.
-- **How large it can be.** It is loaded ahead only if all runs that a process can still accept have room beside it. So it
+  ends with room enough again. If only memory that V8 keeps of ended programs is in the way, isotape has V8 give it back first. What all this can cost the
+  other tenants of a shared process is under [Placement](#placement).
+- **How large it can be.** It is loaded ahead only if all runs that a process can still accept have room beside it, and a piece of 1 GiB
+  stays free. As [always](#what-a-run-costs), it also needs a processor that no program uses. So it
   can take 360 MiB of the memory for heaps; `ArrayBuffer`s are not in that. For a larger one `prepare` still gives the environment, and each run loads it.
   You see that by a warning with the code `ISOTAPE_NOT_KEPT_READY` (`process.on('warning')`, by default on your service's error output), once for
   each such environment. It names the size it has and the size that fits.
@@ -1472,8 +1473,13 @@ next `input`.
   themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
-  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. With `keepReady: 'everything'` it can be up to six times
-  as large, and take as much longer. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
+  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
+- **With `keepReady: 'everything'` those waits can be longer.** How long is up to the environments that you prepare, no program can change it.
+  The slowest that we built, 17 million empty arrays, took six times as long as the 3 million above in the same test. `ArrayBuffer`s come on top of the
+  360 MiB that such an environment can take, and take time too, above all many small ones. So a load can last longer than the quarter of a second for which a run waits beside others: a
+  run that needs just that room then goes to another process. A tenant can cause one load after each of its runs from such an environment, one at a
+  time, and none while the programs there leave too little room for all runs that can still be accepted. Before a load isotape may also have V8 give back the memory that it keeps of ended programs, at most once
+  after each such run. The next programs there, whoever's they are, then get new memory from the system, which takes a little longer.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
   10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
