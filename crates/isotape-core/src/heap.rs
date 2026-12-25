@@ -168,7 +168,7 @@ struct Tenant {
 impl Heap {
     /// Whether the shares and what is nobody's leave no room for `more`.
     fn is_short(&self, more: usize) -> bool {
-        cfg!(feature = "ptrcomp") && self.taken + more + nobodys() > ROOM
+        is_counted() && self.taken + more + nobodys() > ROOM
     }
 
     /// The program that runs there.
@@ -809,7 +809,7 @@ impl Share {
     /// Everything the program starts from is on the heap.
     pub(crate) fn run(&self, isolate: &mut v8::Isolate) {
         self.has_begun.set(true);
-        if !cfg!(feature = "ptrcomp") {
+        if !is_counted() {
             return;
         }
         // Until now it is charged for all that its isolate might open, and most open far less. A program that waits may
@@ -908,7 +908,7 @@ impl Share {
     /// we cannot tell. Then it goes on, and what V8 asks for next is not refused: it stops the program if that is
     /// more than its limit has room for.
     pub(crate) fn is_full(&self, limit: usize) -> bool {
-        if !cfg!(feature = "ptrcomp") {
+        if !is_counted() {
             // There is no range, and nothing is counted.
             return true;
         }
@@ -931,7 +931,7 @@ impl Share {
     /// Once the program is stopped, V8 gets that one time more. A call that does not stop when told would go on growing.
     pub(crate) fn lift(&self, current: usize, initial: usize) -> usize {
         let limit = initial + HEAP_CUSHION;
-        if !cfg!(feature = "ptrcomp") {
+        if !is_counted() {
             return limit;
         }
         if self.account.is_over() && self.is_last_lift.replace(true) {
@@ -1588,14 +1588,20 @@ fn has_a_piece(len: usize) -> bool {
 /// V8 has reserved `len` addresses for no program.
 pub(crate) fn reserved(start: usize, len: usize) {
     // The first of this size. V8 reserves it when it starts, and never gives it back.
-    if cfg!(feature = "ptrcomp") && start != 0 && len == RANGE_BYTES {
+    if is_counted() && start != 0 && len == RANGE_BYTES {
         let _ = START.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
+/// THROWAWAY: without the shares a build does what it does without pointer compression.
+#[inline]
+fn is_counted() -> bool {
+    cfg!(feature = "ptrcomp") && !crate::without::is_off(crate::without::Part::Heap)
+}
+
 /// Whether we know where the range is, or there is none.
 pub(crate) fn is_known() -> bool {
-    !cfg!(feature = "ptrcomp") || START.load(Ordering::Relaxed) != 0
+    !is_counted() || START.load(Ordering::Relaxed) != 0
 }
 
 /// What all shares have, and what is nobody's. For tests.
@@ -1743,7 +1749,7 @@ fn steps_for_isolate(state: usize) -> u64 {
 
 /// Whether every run that can be accepted has room beside so much that is nobody's.
 fn fits_beside_all_runs(nobodys: usize) -> bool {
-    !cfg!(feature = "ptrcomp") || nobodys <= ROOM - SHARED_HEAP_BYTES
+    !is_counted() || nobodys <= ROOM - SHARED_HEAP_BYTES
 }
 
 /// The most addresses of a state that an isolate is made ahead for: with them [`Room::ahead_for_a_state`] finds room in a
@@ -1758,7 +1764,7 @@ const _: () = assert!(
 
 /// Whether an isolate with this state can ever be made ahead.
 pub(crate) fn can_be_ahead(state: Held) -> bool {
-    !cfg!(feature = "ptrcomp") || state.addresses <= MOST_AHEAD
+    !is_counted() || state.addresses <= MOST_AHEAD
 }
 
 /// One run after another makes room for its isolate, so that none begins while another still has V8 close pages. A thread that
@@ -1796,8 +1802,7 @@ impl Room {
     /// For the isolate of `share`, which is charged for it from now on. `None` as for [`Turn::wait`].
     pub(crate) fn make(share: &Share, is_cancelled: impl Fn() -> bool) -> Option<Self> {
         // Programs keep off the whole of `SPARE`, isolates off half of it.
-        let is_short =
-            |steps| cfg!(feature = "ptrcomp") && open_or_promised(steps) > RANGE_BYTES - SPARE / 2;
+        let is_short = |steps| is_counted() && open_or_promised(steps) > RANGE_BYTES - SPARE / 2;
         let steps = share.steps_at_first();
         let promise = steps << 32;
         if is_short(STEPS.fetch_add(promise, Ordering::Relaxed) + promise) {
@@ -1959,7 +1964,7 @@ unsafe extern "C" fn look(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
 /// The program on this thread is about to sleep. Nobody can ask it then what it has, and V8 may have given it pages that
 /// it had kept: we do not see that.
 pub(crate) fn sleeps(isolate: &mut v8::Isolate) {
-    if cfg!(feature = "ptrcomp") {
+    if is_counted() {
         count(isolate, true);
     }
 }

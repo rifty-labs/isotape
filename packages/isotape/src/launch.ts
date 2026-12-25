@@ -12,7 +12,7 @@ export function launch(program: string, args: readonly string[], stdio: StdioOpt
   return inNoContext(() =>
     spawn(program, args, {
       stdio,
-      env: { TZ: "UTC", LC_ALL: "en_US.UTF-8" },
+      env: { TZ: "UTC", LC_ALL: "en_US.UTF-8", ISOTAPE_WITHOUT: process.env.ISOTAPE_WITHOUT ?? "" },
       cwd: "/",
       // A process group of its own: Ctrl+C in a terminal goes to the service, which may want to finish.
       detached: true,

@@ -3,6 +3,7 @@
 mod driver;
 mod engine;
 mod machine;
+mod price;
 mod programs;
 mod report;
 mod scenarios;
@@ -122,6 +123,7 @@ fn main() -> ExitCode {
     let done = match args[..] {
         [] => measure(FULL, scenarios::all(), true),
         ["try", ref ids @ ..] => choose(ids).and_then(|scenarios| measure(TRIAL, scenarios, false)),
+        ["price", ref ids @ ..] => price::report(ids),
         ["show", file] => show(file),
         ["check"] => check(),
         ["engine", side] => engine::serve(side),
@@ -399,7 +401,7 @@ fn cargo() -> std::ffi::OsString {
 
 /// Builds the engines as isotape is released, with this V8. Each V8 has a target directory of its
 /// own, see [`driver::verify`].
-fn build(v8: &V8, sha256: &str) -> Result<Programs, String> {
+pub(crate) fn build(v8: &V8, sha256: &str) -> Result<Programs, String> {
     let directory = target_directory().join(v8.name);
     eprintln!("building into {}", directory.display());
     let cargo = || {

@@ -163,6 +163,7 @@ impl Task {
 }
 
 pub fn serve(Task { whom, has_file }: Task) -> ! {
+    isotape_core::without::read();
     allow_reports();
     get_ready();
     std::panic::set_hook(Box::new(|panic| {
@@ -206,7 +207,14 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
     // descriptors, which stay open. Nothing made an io_uring, a thread with descriptors of its own or a shared
     // mapping of a file that was opened for writing: `BytesFile::map` refuses such a one.
-    let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
+    let is_off = isotape_core::without::is_off(isotape_core::without::Part::Lock);
+    let locked = closed.and_then(|closed| {
+        if is_off {
+            Ok(())
+        } else {
+            unsafe { lock_down(closed) }
+        }
+    });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
         .stack_size(64 * 1024)

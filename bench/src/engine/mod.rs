@@ -63,6 +63,7 @@ pub fn serve(side: &str) -> Result<(), String> {
         "bare" => serve_as::<bare::Bare>(),
         "bare-result" => serve_as::<bare::UntilResult>(),
         "bare-default-flags" => serve_as::<bare::DefaultFlags>(),
+        "bare-one-isolate" => serve_as::<bare::OneIsolate>(),
         "isotape-core" => serve_as::<isotape_core::IsotapeCore>(),
         _ => Err(format!("there is no engine {side}")),
     }

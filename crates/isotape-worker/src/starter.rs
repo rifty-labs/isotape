@@ -69,6 +69,10 @@ const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 /// Ends all workers then. `runs`: how many one of them may have at a time. `for_tests` stands in for what the system says: the MiB a worker may have while
 /// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
 pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
+    isotape_core::without::read();
+    // The environment is wiped below, and the workers need it.
+    let without = std::env::var(isotape_core::without::VARIABLE).unwrap_or_default();
+    let is_unlocked = isotape_core::without::is_off(isotape_core::without::Part::Lock);
     let Ok(runs) = runs.parse::<u32>() else {
         end(&format!("{} is no number of runs", plain(runs)))
     };
@@ -111,7 +115,13 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     let closed = unsafe { close_inherited(&keep) };
     let first_to_end = system::FirstToEnd::new();
     // SAFETY: this process has one thread, and uses no environment.
-    if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_starter(closed) }) {
+    if let Err(unavailable) = closed.and_then(|closed| {
+        if is_unlocked {
+            Ok(())
+        } else {
+            unsafe { lock_starter(closed) }
+        }
+    }) {
         let why = unavailable.to_string();
         let _ = send(
             &service,
@@ -123,6 +133,8 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     let level = for_tests.get(1).map(PathBuf::from);
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
+    starter.without = without;
+    starter.is_checked |= is_unlocked;
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
@@ -181,6 +193,7 @@ struct Starter {
     is_checked: bool,
     /// What shows it, if not this program.
     checker: Option<String>,
+    without: String,
 }
 
 /// Why no worker may be used.
@@ -231,6 +244,7 @@ impl Starter {
             answers: Vec::new(),
             is_checked: false,
             checker,
+            without: String::new(),
         }
     }
 
@@ -367,6 +381,9 @@ impl Starter {
     fn look_at_workers(&mut self) -> Result<(), String> {
         self.looked = Instant::now();
         self.pause = pause();
+        if isotape_core::without::is_off(isotape_core::without::Part::Looks) {
+            return Ok(());
+        }
         match self.end_those_with_too_much() {
             Ok(()) => Ok(()),
             Err(error) => self.cannot_look(&error),
@@ -623,6 +640,7 @@ impl Starter {
             .args(file.map(|_| "--file"))
             .env_clear()
             .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")])
+            .env(isotape_core::without::VARIABLE, &self.without)
             // Ctrl+C in a terminal goes to the service, which may want to finish.
             .process_group(0)
             .stdin(stdio(input.1))

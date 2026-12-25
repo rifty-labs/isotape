@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { copyBytes, readPoolOptions, readPrepareOptions, readRunOptions } from "../../../packages/isotape/src/options.ts";
 import { Pool } from "../../../packages/isotape/src/pool.ts";
 import { Starter } from "../../../packages/isotape/src/starter.ts";
-import type { RunOptions } from "../../../packages/isotape/src/types.ts";
+import type { IsotapeOptions, RunOptions } from "../../../packages/isotape/src/types.ts";
 
 /** What this needs of `Scenario` in `scenarios.rs`. */
 interface Scenario {
@@ -29,12 +29,14 @@ interface Program {
   readonly shared: number;
 }
 
-const worker = process.argv[2]!;
+const worker = process.env.BENCH_WORKER || process.argv[2]!;
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const scenario = JSON.parse((await lines.next()).value!) as Scenario;
 const { measure } = scenario;
 
-const open = () => new Pool(readPoolOptions({}), new Starter(worker));
+/** For `price`: another placement, or room for many programs that wait. */
+const poolOptions = JSON.parse(process.env.BENCH_POOL ?? "{}") as IsotapeOptions;
+const open = () => new Pool(readPoolOptions(poolOptions), new Starter(worker));
 const pool = open();
 const environment =
   scenario.snapshot === null ? undefined : await pool.prepare(readPrepareOptions({ trustedCode: scenario.snapshot }));
@@ -87,6 +89,24 @@ if (measure === "new_process") for (let i = 0; i < 5; i++) await timeFirst();
 for await (const line of lines) {
   if (line === "identity") {
     process.stdout.write(execFileSync(worker, ["--v8"]));
+    continue;
+  }
+  if (line.startsWith("wait ")) {
+    // So many programs that wait for the host until the end of this process.
+    const count = Number(line.slice("wait ".length));
+    let waiting = 0;
+    await new Promise<void>((resolve, reject) => {
+      const wait = () => {
+        if (++waiting === count) resolve();
+        return new Promise<void>(() => {});
+      };
+      for (let i = 0; i < count; i++) {
+        const code = `export default async (_, host) => { await host.wait(); }\n// waits ${i}`;
+        const limits = { heapMiB: 16, wallMs: 600_000, cpuMs: 60_000 };
+        pool.run(readRunOptions({ tenant: "bench", code, host: { wait }, limits })).then((result) => reject(new Error(JSON.stringify(result))), reject);
+      }
+    });
+    process.stdout.write(`${JSON.stringify(waiting)}\n`);
     continue;
   }
   const isWithout = line.startsWith("without ");

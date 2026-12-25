@@ -174,8 +174,10 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
                 v8::VERSION_STRING
             ));
         }
+        crate::without::read();
         // Before V8 allocates anything.
-        if !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
+        if !crate::without::is_off(crate::without::Part::Malloc)
+            && !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
             die(
                 "what V8 takes from `malloc` cannot be counted with this build of V8, so no \
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",

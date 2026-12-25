@@ -40,7 +40,7 @@ pub const SIDES: &[Side] = &[
 ];
 
 /// The engine in `engine/client.ts`.
-const CLIENT: &str = "client";
+pub const CLIENT: &str = "client";
 
 /// The oldest Node of the 24 line that isotape runs on, and the oldest one after that line, as in `node.ts` of the npm
 /// package. A test of `packages/packaging` compares them.
@@ -248,6 +248,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(programs: &Programs, side: &str, scenario: &Scenario) -> Result<Self, String> {
+        Self::start_with(programs, side, scenario, &[])
+    }
+
+    /// `settings`: variables of its environment.
+    pub fn start_with(
+        programs: &Programs,
+        side: &str,
+        scenario: &Scenario,
+        settings: &[(&str, &str)],
+    ) -> Result<Self, String> {
         let mut process = match side {
             CLIENT => {
                 let mut node = command("node");
@@ -258,12 +268,17 @@ impl Engine {
                 node
             }
             _ => {
-                let mut engine = command(programs.harness());
+                let other = settings.iter().find(|(name, _)| *name == "BENCH_HARNESS");
+                let mut engine = match other {
+                    Some((_, harness)) => command(harness),
+                    None => command(programs.harness()),
+                };
                 engine.args(["engine", side]);
                 engine
             }
         };
         let mut process = process
+            .envs(settings.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -285,7 +300,11 @@ impl Engine {
     }
 
     /// As many runs of each program as so many samples have, one right after the other.
-    fn warm_up(&mut self, samples: usize) -> Result<(), String> {
+    pub fn id(&self) -> u32 {
+        self.process.id()
+    }
+
+    pub fn warm_up(&mut self, samples: usize) -> Result<(), String> {
         if let Measure::PerOperation { .. } = self.measure {
             self.runs("without ", samples)?;
         }
@@ -355,7 +374,7 @@ impl Engine {
         }
     }
 
-    fn ask<T: serde::de::DeserializeOwned>(&mut self, command: &str) -> Result<T, String> {
+    pub fn ask<T: serde::de::DeserializeOwned>(&mut self, command: &str) -> Result<T, String> {
         self.send(command)?;
         let mut line = String::new();
         let read = self.answers.read_line(&mut line);

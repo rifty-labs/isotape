@@ -1,0 +1,48 @@
+name: Price of each protection (temporary, not for main)
+on:
+  push:
+    branches: [throwaway-price]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios:
+          - empty empty-after-pause memory
+          - snapshot first-run
+          - function function-after-pause function-again
+          - hot-functions
+          - native-call shared-bytes
+          - host-call
+          - json-call buffer
+          - large-buffer intl
+          - wasm heap-page
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+      - run: rustup toolchain install
+      - name: Build the same commit without the switches
+        env:
+          RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
+        run: |
+          git worktree add -q --detach "$RUNNER_TEMP/plain" d399dd8b76b9ac2981483364d9f54fc28d6db50f
+          cd "$RUNNER_TEMP/plain" && cargo build --locked --release -p isotape-bench -p isotape-worker
+      - name: Measure
+        env:
+          PRICE_UNPATCHED_HARNESS: ${{ runner.temp }}/plain/target/release/isotape-bench
+          PRICE_UNPATCHED_WORKER: ${{ runner.temp }}/plain/target/release/isotape-worker
+        run: |
+          lscpu | grep 'Model name'
+          cargo run -p isotape-bench -- price ${{ matrix.scenarios }} | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The raw results
+        if: always()
+        run: cat target/bench/price-*.json

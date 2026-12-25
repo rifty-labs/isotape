@@ -130,11 +130,17 @@ static OPENER: OwnScript = OwnScript::new(
 
 /// See [`OwnScript::make_form`]. Leaves `WebAssembly` as it is.
 pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return Some(());
+    }
     OPENER.make_form(scope, |_, _| Some(()))
 }
 
 /// Opens `WebAssembly` in a new context that did not come out of a snapshot.
 pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return Some(());
+    }
     let opener = OPENER.function(scope)?;
     call(scope, opener)
 }
@@ -150,6 +156,9 @@ pub(crate) fn prepare_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
 
 /// Opens `WebAssembly` in a context that came out of a snapshot.
 pub(crate) fn open_in_snapshot(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return Some(());
+    }
     let opener = scope
         .get_context_data_from_snapshot_once::<v8::Function>(OPENER_INDEX)
         .ok()?;
@@ -209,6 +218,9 @@ struct Gate {
 
 /// Puts the gate in front of the compiler, for a run. Comes before all code of the program.
 pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return;
+    }
     /// What V8 calls `WasmModuleCallback` and `WasmInstanceCallback`.
     type Callback = unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, v8::Local<v8::Value>) -> bool;
     // The binding does not have them. Declared in V8's `include/v8-isolate.h`. If a new V8 has them no

@@ -63,6 +63,9 @@ static OURS: OwnScript = OwnScript::new(SCRIPT, SOURCE);
 
 /// See [`OwnScript::make_form`].
 pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return Some(());
+    }
     OURS.make_form(scope, |scope, wrap| {
         let original = json(scope)?.get(scope, v8::String::new(scope, NAMES[0])?.into())?;
         let undefined = v8::undefined(scope).into();
@@ -93,6 +96,9 @@ fn call(scope: &mut v8::PinScope<'_, '_>, function: v8::Local<v8::Function>) -> 
 
 /// Puts ours in the place of V8's own, before any code of a program or a setup. Runs no JavaScript.
 pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return Some(());
+    }
     let json = json(scope)?;
     for name in NAMES {
         let name = v8::String::new(scope, name)?;
@@ -113,6 +119,9 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
 
 /// Makes both now, and has V8 compile them, so that no run has to: for a state, and for an isolate made ahead.
 pub(crate) fn make(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if crate::without::is_off(crate::without::Part::Wrappers) {
+        return Some(());
+    }
     let json = json(scope)?;
     for name in NAMES {
         let ours = function(scope, json, name)?;

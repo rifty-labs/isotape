@@ -140,6 +140,8 @@ mod views;
 mod wasm;
 mod wasm_size;
 mod watchdog;
+#[doc(hidden)]
+pub mod without;
 
 pub use control::{LOST_AFTER, STOP_GRACE};
 #[doc(hidden)]

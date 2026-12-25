@@ -85,14 +85,23 @@ impl Bare {
     /// It does not look for what only isotape refuses, such as a module without a default export or a
     /// rejected promise that nobody waits for: isotape runs the same program, and fails there.
     fn run_to_its_end(&self, fresh: Fresh, program: &Program) -> (Option<String>, Duration) {
-        let Program { program, form } = program;
-        let known = form.as_ref().and_then(OnceCell::get);
         // In this order: the isolate has to go last.
         let Fresh {
             mut isolate,
             context,
         } = fresh;
-        v8::scope!(let scope, &mut isolate);
+        self.run_in(&mut isolate, context, program)
+    }
+
+    fn run_in(
+        &self,
+        isolate: &mut v8::Isolate,
+        context: v8::Global<v8::Context>,
+        program: &Program,
+    ) -> (Option<String>, Duration) {
+        let Program { program, form } = program;
+        let known = form.as_ref().and_then(OnceCell::get);
+        v8::scope!(let scope, isolate);
         let context = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
         if self.has_clock {
@@ -215,6 +224,40 @@ impl UntilResult {
             makes_ahead: scenario.measure.has_pauses(),
             ahead: None,
         }
+    }
+}
+
+/// THROWAWAY: what a fresh isolate for each run costs. This has one for all, and each run a new context in it.
+pub struct OneIsolate {
+    isolate: v8::OwnedIsolate,
+    bare: Bare,
+}
+
+impl Side for OneIsolate {
+    const FLAGS: &'static [&'static str] = Bare::FLAGS;
+
+    type Program = Program;
+
+    fn start(scenario: &Scenario) -> Self {
+        let bare = Bare::start(scenario);
+        let isolate = bare.fresh().isolate;
+        Self { isolate, bare }
+    }
+
+    fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
+        self.bare.program(scenario, program)
+    }
+
+    fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
+        let context = {
+            v8::scope!(let scope, &mut self.isolate);
+            let context = v8::Context::new(scope, Default::default());
+            v8::Global::new(scope, context)
+        };
+        (
+            self.bare.run_in(&mut self.isolate, context, program).0,
+            None,
+        )
     }
 }
 

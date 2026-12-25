@@ -48,6 +48,9 @@ pub(crate) fn is_started() -> bool {
 /// Watches `run`, whose guest code is about to start, until its thread is back, see
 /// [`forget`], or lost.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
+    if crate::without::is_off(crate::without::Part::Watchdog) {
+        return;
+    }
     let mut watched = lock();
     // Others wait for the lock.
     malloc::uncounted(|| watched.runs.push(run.clone()));
@@ -57,6 +60,9 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
 }
 
 pub(crate) fn forget(run: &Arc<Running>) {
+    if crate::without::is_off(crate::without::Part::Watchdog) {
+        return;
+    }
     lock().runs.retain(|other| !Arc::ptr_eq(other, run));
 }
 

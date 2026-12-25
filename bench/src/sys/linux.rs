@@ -225,3 +225,16 @@ mod tests {
         assert_eq!((others.busy, others.stolen), (0.5, 0.1));
     }
 }
+
+/// The memory that only this process has: what a locked worker still shows.
+pub fn memory_of(process: u32) -> Result<u64, String> {
+    let status = std::fs::read_to_string(format!("/proc/{process}/status"))
+        .map_err(|error| format!("cannot read what {process} has: {error}"))?;
+    let kib = ["RssAnon:", "VmSwap:", "VmPTE:"].map(|name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+    });
+    let kib: Option<u64> = kib.into_iter().sum();
+    kib.map(|kib| kib * 1024)
+        .ok_or_else(|| "the system does not say it all".into())
+}

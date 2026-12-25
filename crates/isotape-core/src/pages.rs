@@ -241,6 +241,9 @@ fn owner() -> Option<&'static Budget> {
 
 /// V8 is about to reserve `len` addresses without access. Whether it may.
 pub(crate) fn may_reserve(len: usize) -> bool {
+    if crate::without::is_off(crate::without::Part::Pages) {
+        return true;
+    }
     // Without an owner it is for V8 itself, such as the range of all heaps.
     let Some(owner) = owner() else {
         return true;
@@ -263,6 +266,9 @@ pub(crate) fn may_reserve(len: usize) -> bool {
 
 /// What came of it. `start` is 0 if the system had none.
 pub(crate) fn reserved(start: usize, len: usize) {
+    if crate::without::is_off(crate::without::Part::Pages) {
+        return;
+    }
     let pending = PENDING.replace(0);
     let Some(owner) = owner().filter(|_| pending != 0) else {
         return;
@@ -293,6 +299,9 @@ pub(crate) fn reserved(start: usize, len: usize) {
 
 /// V8 is about to let the program use the first `len` bytes from `start`. Whether it may.
 pub(crate) fn may_open(start: usize, len: usize) -> bool {
+    if crate::without::is_off(crate::without::Part::Pages) {
+        return true;
+    }
     let Some(mut buffers) = BUFFERS.lock_unless_empty() else {
         return true;
     };
@@ -350,6 +359,9 @@ pub(crate) fn who_left_the_most_code() -> Option<Option<u32>> {
 
 /// V8 has reserved `len` addresses for machine code.
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
+    if crate::without::is_off(crate::without::Part::Pages) {
+        return;
+    }
     if start == 0 {
         return;
     }
@@ -385,6 +397,9 @@ pub(crate) fn reserved_for_code(start: usize, len: usize) {
 
 /// V8 takes `len` bytes for machine code from `start`.
 pub(crate) fn code_opened(start: usize, len: usize) {
+    if crate::without::is_off(crate::without::Part::Pages) {
+        return;
+    }
     // V8 without compressed pointers has a range for each isolate.
     if !cfg!(feature = "ptrcomp") {
         return;
@@ -398,6 +413,9 @@ pub(crate) fn code_opened(start: usize, len: usize) {
 
 /// V8 is about to give back what it reserved.
 pub(crate) fn freed(start: usize) {
+    if crate::without::is_off(crate::without::Part::Pages) {
+        return;
+    }
     let found = BUFFERS
         .lock_unless_empty()
         .and_then(|mut buffers| buffers.remove(start));

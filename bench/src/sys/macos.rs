@@ -257,3 +257,16 @@ mod tests {
         heat().unwrap();
     }
 }
+
+/// What the Activity Monitor shows.
+pub fn memory_of(process: u32) -> Result<u64, String> {
+    // SAFETY: all zeros is a valid value, and with this flavor the kernel writes at most its size.
+    unsafe {
+        let mut about: libc::rusage_info_v0 = std::mem::zeroed();
+        let into = (&raw mut about).cast();
+        match libc::proc_pid_rusage(process as i32, libc::RUSAGE_INFO_V0, into) {
+            0 => Ok(about.ri_phys_footprint),
+            _ => Err(std::io::Error::last_os_error().to_string()),
+        }
+    }
+}
