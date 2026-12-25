@@ -72,8 +72,8 @@ unsafe fn read(view: &v8::ArrayBufferView, place: usize) -> *mut c_void {
 }
 
 const _: () = assert!(
-    engine::is_v8([15, 8, 62, 23]),
-    "another V8: compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
+    engine::is_v8([15, 8, 62, 113]),
+    "another V8. If you did not want one, docs/v8-bump.md says under `A build has another V8` where it can come from. Else compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
 );
 
 /// V8's class `QueryObjectPredicate`, as C++ lays it out: a pointer to its table of methods, then our own data.
