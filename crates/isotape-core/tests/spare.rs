@@ -88,9 +88,10 @@ scenes! {
     /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
     fn a_run_that_works_with_json_finds_the_functions_made() {
         warm();
-        // The text was compiled once, for the form. Both functions of the isolate that waits are out of it.
+        // Each text was compiled once, for its form. In the isolate that waits both functions are out of it, and `WebAssembly`
+        // was opened from the other.
         let Counts { own_forms_made, own_forms_used, .. } = counts();
-        assert_eq!((own_forms_made, own_forms_used), (1, 2));
+        assert_eq!((own_forms_made, own_forms_used), (2, 3));
         // What a run and the isolate that is made after it take: the same whether the program uses the two or not. They are made
         // for the next run each time, and not once more in this one.
         for code in ["export default '[1]'", "export default JSON.stringify(JSON.parse('[1]'))"] {
@@ -99,8 +100,9 @@ scenes! {
             ended.assert_value(r#""[1]""#);
             assert_eq!((cost, has_one), (FOUND_ONE, true));
             let after = counts();
-            assert_eq!(after.compiles - before.compiles, 2, "{code}");
-            assert_eq!(after.own_forms_used - before.own_forms_used, 2, "{code}");
+            // The program.
+            assert_eq!(after.compiles - before.compiles, 1, "{code}");
+            assert_eq!(after.own_forms_used - before.own_forms_used, 3, "{code}");
         }
     }
 
@@ -116,11 +118,11 @@ scenes! {
         let after = counts();
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
-        // Our script too, and each program.
-        assert_eq!(after.compiles - before.compiles, 6);
-        // The functions around `JSON.parse` and `JSON.stringify` were compiled once, for the first that was made ahead.
-        assert_eq!(after.own_forms_made, 1);
-        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 2);
+        // Each program.
+        assert_eq!(after.compiles - before.compiles, 3);
+        // Our scripts were compiled once, for the first that was made ahead.
+        assert_eq!(after.own_forms_made, 2);
+        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 3);
     }
 
     /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.
@@ -213,6 +215,8 @@ scenes! {
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
         assert_eq!(after.compiles - before.compiles, 3);
+        // Never where a setup has run: V8 takes for code what is in a form, and all tenants get it.
+        assert_eq!(after.own_forms_made, 0);
     }
 
     /// The bytes of the last two are the same, and still the second one's program must not start from the first one: whoever
