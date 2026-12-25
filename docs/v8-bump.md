@@ -46,6 +46,12 @@ too, the way that is left is to ask [rusty_v8](https://github.com/denoland/rusty
 `.github/workflows/v8.yml` builds it on GitHub's machines, from `packages/packaging/v8`. **Until isotape takes it, which is a
 change of its own, all builds still take the V8 of the crate.**
 
+That change has to say in every build where our V8 lies, with a variable of the `v8` crate such as `RUSTY_V8_ARCHIVE`. Five places
+hand on only the variables they name, and have to learn it: `packages/packaging/linux/build.sh`, the jobs `old-c-library` and
+`new-c-library` in `ci.yml`, `build` in `bench/src/main.rs`, and `buildIsotape` in `bench/compare/setup.ts`. The first three run in
+a container, which has to see the files too. A build that does not get the variable takes the V8 of the crate from GitHub, and only the
+new hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
+
 **What it is made from.** The sources of V8 at one of V8's own tags, and four small patches of Deno, which every release of
 rusty_v8 has as well: they concern the build, a check on Macs and a processor we do not use. None is ours, and none will be. The rest,
 from the libraries to the settings, is that of rusty_v8 at the tag of our crate. `source.env` names each commit.
@@ -127,6 +133,8 @@ Nothing to do if they are green. If one is red, begin here.
 | For a buffer it is asked for, V8 collects young ones at 64 MiB, and all garbage before it refuses (`Heap::AllocateExternalBackingStore`) | `Place::array` in `in_place.rs` | `isotape-core/tests/counts.rs`, `isotape-core/tests/in_place.rs` |
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
+| An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check before the first class is read in a process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
+| In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
@@ -138,20 +146,39 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
-- [ ] **The build stops with "another V8" in `malloc/partition_alloc.rs`** when the first two numbers of V8's version change.
-      isotape calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the compiler nor the linker sees
-      when their fields change. Compare three declarations in `third_party/partition_alloc/src/partition_alloc` of the new crate
-      with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
+- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
+      version of V8, also if only the last of its four numbers is another. At a V8 we have built ourselves it stops only if that
+      has other numbers and comes with its `src_binding_….rs`: with one commit put onto the same V8, compare by hand. The next
+      three points say what to compare. Each file has the numbers itself: change them there when you have looked. `views.rs` and
+      `snapshot.rs` stop the build in the same way, see below.
+- [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
+      the new V8:
+
+      | In `classes.rs` | In V8 |
+      |---|---|
+      | `CLASS` 0 | `kHeapObjectMapOffset` in `include/v8-internal.h` |
+      | `TYPE` 8 | `kMapInstanceTypeOffset` in the same file |
+      | `PLAIN` 0x421 | `kJSObjectType` there. Objects with interceptors or access checks still have another |
+      | `ELEMENTS` 8 | `JSObject::elements_` in `src/objects/js-objects.h`, behind the class and the properties, 4 bytes each |
+      | `BITS` 12 | `Map::bit_field3_` in `src/objects/map.h` |
+      | `IS_TABLE` bit 21 | `Map::Bits3::IsDictionaryMapBit` there |
+      | `address` | `Local` is a pointer to a handle: V8 is built without `V8_ENABLE_DIRECT_HANDLE` |
+      | `class_has_names` | The heap of a program lies in 4 GiB: `v8_enable_pointer_compression_8gb` is off |
+
+      Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
+      that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the
+      two versions of V8, over the files that the list names, shows quickly whether there is anything to look at.
+- [ ] **`malloc/partition_alloc.rs`** calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the
+      compiler nor the linker sees when their fields change. Compare three declarations in
+      `third_party/partition_alloc/src/partition_alloc` of the new crate with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
       `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Look at the type of each argument, too: a class
-      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so. Then change the number.
-- [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
-      `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance` of the crate allocates
-      twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
-      `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
+      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so.
+- [ ] **`shapes.rs`** calls `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance`
+      of the crate allocates twice for each object. If it no longer does, use that. In the new crate look at
+      `DictionaryTemplateInfo` in `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
       granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
       and from how many on its objects are of another kind (128). `Local` is still a
-      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number. Then change
-      the number.
+      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
@@ -182,6 +209,7 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.
+- [ ] **How long a full collection takes.** `SLOW` and `LARGEST` in `garbage.rs` go by it. The maintainers have a check.
 - [ ] **System calls on rare ways.** A forbidden one ends the worker with a line that names it. Look for that line in the
       output of all test runs, also green ones.
 - [ ] **Reasons that may be gone.** Several flags work around something in V8; each names its issue.

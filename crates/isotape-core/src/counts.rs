@@ -39,6 +39,11 @@ pub struct Counts {
     /// [`BytesFile`](crate::BytesFile). One that is nearly all of its message is not: see
     /// [`Input::in_place`](crate::Input::in_place).
     pub long_copies: u32,
+    /// Objects of programs that were read without asking V8 for their names: others made like them had been read before.
+    pub known_names: u32,
+    /// How often a program began to collect its garbage because isotape asked it to, since those of its tenant held much together.
+    /// V8 goes through the heap at least twice for that.
+    pub collected_when_asked: u32,
     /// Objects of a message made in one call into V8. Any other takes one call, and two for each property.
     pub objects_at_once: u32,
 }
@@ -57,6 +62,8 @@ static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
 static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
+static KNOWN_NAMES: AtomicU32 = AtomicU32::new(0);
+static COLLECTED_WHEN_ASKED: AtomicU32 = AtomicU32::new(0);
 static OBJECTS_AT_ONCE: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
@@ -76,8 +83,14 @@ pub fn counts() -> Counts {
         forms_made: FORMS_MADE.load(Relaxed),
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
+        known_names: KNOWN_NAMES.load(Relaxed),
+        collected_when_asked: COLLECTED_WHEN_ASKED.load(Relaxed),
         objects_at_once: OBJECTS_AT_ONCE.load(Relaxed),
     }
+}
+
+pub(crate) fn collects_when_asked() {
+    COLLECTED_WHEN_ASKED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn long_copy() {
@@ -90,6 +103,10 @@ pub(crate) fn objects_at_once(count: u32) {
 
 pub(crate) fn spare_dropped() {
     SPARES_DROPPED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn known_names(objects: u32) {
+    KNOWN_NAMES.fetch_add(objects, Relaxed);
 }
 
 pub(crate) fn cache_emptied() {

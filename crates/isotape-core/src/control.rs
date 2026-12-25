@@ -2,6 +2,7 @@
 //! [`Control`] per run, never reused.
 
 use std::collections::VecDeque;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,7 +10,9 @@ use std::time::{Duration, Instant};
 use isotape_protocol::Usage;
 
 use crate::counts;
+use crate::garbage::Garbage;
 use crate::heap::Hold;
+use crate::isolate;
 use crate::malloc::Account;
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answered, Program};
@@ -69,7 +72,7 @@ impl Grace {
 const OFTEN: Duration = Duration::from_millis(5);
 
 /// 584 years fit.
-fn nanos(time: Duration) -> u64 {
+pub(crate) fn nanos(time: Duration) -> u64 {
     time.as_nanos() as u64
 }
 
@@ -83,6 +86,7 @@ pub(crate) struct Control {
     cpu_time: Duration,
     /// What V8 holds for the run outside its heap.
     pub(crate) memory: Arc<Account>,
+    pub(crate) garbage: Garbage,
     grace: Grace,
     accepted: Instant,
     worked: Worked,
@@ -105,6 +109,8 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<Answered>,
+    /// When the program was asked to collect its garbage, until it has.
+    asked: Option<Instant>,
 }
 
 /// `wall` and `cpu` are 0 if no guest code has run.
@@ -228,6 +234,8 @@ pub(crate) enum News {
     Answers(VecDeque<Answered>),
     /// The time it was given has come.
     Due,
+    /// Collect the garbage, and wait again: see [`Control::ask_to_collect`].
+    Collect,
     Stopped,
 }
 
@@ -245,6 +253,7 @@ impl Control {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
             memory: Arc::new(memory),
+            garbage: Garbage::default(),
             grace: Grace::USUAL,
             accepted: Instant::now(),
             worked: Worked::default(),
@@ -337,6 +346,38 @@ impl Control {
     /// Whether the program was told to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         self.is_stopped.load(Ordering::Relaxed)
+    }
+
+    /// Asks the program to collect its garbage, between two of its steps or while it waits, see
+    /// [`isolate::collect_if_asked`]. From another thread, with no lock of V8 held. False if the program has ended,
+    /// or is about to.
+    pub(crate) fn ask_to_collect(&self, now: Instant) -> bool {
+        let isolate = {
+            let mut state = self.lock();
+            if !matches!(state.phase, Phase::Running) || self.is_stopped() {
+                return false;
+            }
+            state.asked = Some(now);
+            self.news.notify_all();
+            state.isolate.clone()
+        };
+        // Without the lock: V8 allocates for that.
+        if let Some(isolate) = isolate {
+            isolate.request_interrupt(isolate::collect_between_steps, ptr::null_mut());
+        }
+        true
+    }
+
+    /// When it was asked, if it has not collected since and still runs.
+    pub(crate) fn asked_at(&self) -> Option<Instant> {
+        let state = self.lock();
+        state
+            .asked
+            .filter(|_| matches!(state.phase, Phase::Running) && !self.is_stopped())
+    }
+
+    pub(crate) fn has_collected(&self) {
+        self.lock().asked = None;
     }
 
     /// A full collection begins, on the run's own thread.
@@ -509,6 +550,9 @@ impl Control {
         loop {
             if !matches!(state.phase, Phase::Running) {
                 return News::Stopped;
+            }
+            if state.asked.is_some() {
+                return News::Collect;
             }
             if !state.answers.is_empty() {
                 return News::Answers(std::mem::take(&mut state.answers));

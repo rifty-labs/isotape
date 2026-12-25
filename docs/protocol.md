@@ -555,8 +555,9 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
   24.14.1 and 25 before 25.8.2 it does not protect strings that look like array indexes
   (CVE-2026-21717). As keys the latter did not slow the reader in any version measured, 22.22.1 to
   26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
-- The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
-  of its words exists beside it, one bigint at a time.
+- The size is what the value takes once it is there. While a bigint of more than one word is read, a copy
+  of its words exists beside it. Those under 8 KiB are copied into 16 KiB that each thread keeps, a longer one has a
+  copy of its own for that moment.
 
 `node --expose-gc packages/isotape/test/protocol/memory.ts` compares the charges with the real heap for
 the worst shapes known. Run it after a change of the charges or the reader, and for a new Node version.
