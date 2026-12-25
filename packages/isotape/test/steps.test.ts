@@ -4,8 +4,9 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type SharedBytes } from "isotape";
+import { readPoolOptions } from "../src/options.ts";
 import { Session } from "../src/protocol/index.ts";
-import { watchSteps } from "./holds.ts";
+import { mostWithSpare, watchSteps } from "./holds.ts";
 import { signalIfThere, workers } from "./processes.ts";
 import { onStart } from "./starts.ts";
 import { cases, limit, Random } from "./protocol/random.ts";
@@ -39,14 +40,16 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   const tenants = isHeavy ? 2 : isBusy ? 3 : 6;
   const maxProcesses = isBusy ? 2 : 1 + random.below(3);
   const maxRuns = isBusy ? 1000 : random.pick([1, 3, 8, 1000]);
-  const isotape = new Isotape({
-    placement: isBusy ? "process-per-tenant" : random.pick(["process-per-tenant", "process-per-tenant", "shared-process"]),
+  const options = {
+    placement: isBusy ? "process-per-tenant" as const : random.pick(["process-per-tenant", "process-per-tenant", "shared-process"] as const),
     maxProcesses,
     maxRuns,
     maxRunsPerTenant: random.pick([1, 2, 8]),
     idleProcessMs: random.pick([0, 20, 10_000]),
     keepReady: random.pick(["nothing", "auto", "auto"] as const),
-  });
+  };
+  const isotape = new Isotape(options);
+  const most = mostWithSpare(readPoolOptions(options), Math.max(maxProcesses, maxRuns + 1));
   const handles: SharedBytes[] = [];
   const bytes = () => random.pick(handles.slice(-3));
   const share = () => {
@@ -160,7 +163,7 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
     }
     if (random.below(5) === 0) await sleep(random.below(8));
     seen.look();
-    if (random.below(8) === 0 && workers().length > Math.max(maxProcesses, maxRuns + 1) + 1 + (hasStates ? maxProcesses : 0)) seen.wrong.push("more processes live than may");
+    if (random.below(8) === 0 && workers().length > most + (hasStates ? maxProcesses : 0)) seen.wrong.push("more processes live than may");
   }
   await isotape.close({ cancelRuns: random.below(2) === 0 });
   stop();

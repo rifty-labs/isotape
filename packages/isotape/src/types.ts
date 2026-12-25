@@ -18,8 +18,9 @@ export interface IsotapeOptions {
    */
   readonly maxProcesses?: number;
   /**
-   * What isotape keeps ready before there is a run for it. 'auto': a worker process for the next new tenant, beside
-   * `maxProcesses`. 'nothing' takes the least memory. Fixed for as long as the instance lives. Default 'auto'.
+   * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant', a worker process for the next
+   * tenant that has none, beside `maxProcesses`. 'nothing' takes the least memory. Fixed for as long as the instance lives.
+   * Default 'auto'.
    */
   readonly keepReady?: 'nothing' | 'auto';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */

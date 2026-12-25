@@ -57,8 +57,9 @@ export interface IsotapeOptions {
    */
   readonly maxProcesses?: number;
   /**
-   * What isotape keeps ready before there is a run for it. 'auto': a worker process for the next new tenant, beside
-   * `maxProcesses`. 'nothing' takes the least memory. Fixed for as long as the instance lives. Default 'auto'.
+   * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant', a worker process for the next
+   * tenant that has none, beside `maxProcesses`. 'nothing' takes the least memory. Fixed for as long as the instance lives.
+   * Default 'auto'.
    */
   readonly keepReady?: 'nothing' | 'auto';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
@@ -115,8 +116,9 @@ export interface IsotapeOptions {
   programs hold more than 2 GiB of that together, isotape stops some, and what these still hold until they are gone [comes on top](#limits).
   **A program that [does not stop](#limits) counts toward `maxRunsPerTenant` until it is gone,** but not toward `maxRuns`,
   or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant` programs in memory, and
-  all together can have more than `maxRuns`. With the other options at their defaults, and 256 MiB for a program, and the
-  [spare process](#isotape) on top where there is one:
+  all together can have more than `maxRuns`. With the other options at their defaults, and 256 MiB for a program. One process more
+  comes on top where there is a [spare one](#isotape). Mostly it is empty. But while a process that was driven out for it ends, that is
+  the one more, with up to `maxRunsPerTenant` programs that do not stop:
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
@@ -152,44 +154,63 @@ export interface IsotapeOptions {
   [was handed back twice](#placement) gets a process that takes no other run, and so does each run of a tenant that has
   [worn out](#placement) one of all. Those do not count either. All
   processes for runs together are at most the larger of `maxProcesses` and `maxRuns + 1`, and one more with the
-  [spare process](#isotape): 65 with the defaults, and with `maxProcesses: 1` it is 2 as long as no old one still has a run and no run has a process to itself. If that
-  many exist, a run that needs a new one takes the place of an idle one too, however few of them still take runs. So a tenant with many old processes
-  can take the places of idle processes of others, whose next run then pays for a start.
+  spare process: [the numbers](#isotape) are there. If that many exist, a run that needs a new one takes the place of an idle one
+  too, however few of them still take runs. So a tenant with many old processes can take the places of idle processes of others, whose next run then pays for a start.
   If you have more active tenants than `maxProcesses`, many runs pay for starting a
   process: raise it if you have the memory. A process that has run one tenant's program is never given
   to another tenant. V8 does not give back
   all memory of a finished run; a process that keeps too much of it gets no new runs.
   The heaps of programs that have ended go back to the system about half a minute later, see [Placement](#placement).
-- **The spare process.** One process stands ready for the next tenant that has none, so that its first run does not
-  wait for a start, or only for the rest of one if it comes soon. No program has run in it. The tenant that gets it keeps
-  it like any other, and it never becomes the spare one again. If several new tenants come at once, one gets the spare
-  process and the others wait for a start.
-  **It is there beside `maxProcesses`,** so also when all of these exist. Then the tenant that gets it drives out an idle
-  process as usual, but does not wait for the end of that one. isotape starts the next spare process when the old one is gone, so there
-  is never more than one process beside the others. It does not save a start, only the wait for it: with more active tenants than
-  `maxProcesses` it helps while they come one by one, and no longer if starts take all the time of your processors.
-  **`keepReady: 'nothing'`: no process is started before a run needs it,** so each tenant without a process waits for a start. Then
-  `maxProcesses` is the limit for the processes that take runs. On top come only old ones that still had a run to finish, until the
-  system has ended them, those for one run alone (see Processes above), and those of `prepare`. With `'auto'` it is one more, never two.
-  Take `'nothing'` for a machine that has no room for one more process.
-  With `'auto'` there is none before your first run either. isotape starts one when the first runs in the process of each tenant have ended or
-  have gone on for one to two seconds, and while there are no more processes than `maxProcesses`: old ones that still have a run
-  count here. If the spare process itself breaks, the next one comes ten seconds later at the
-  earliest. One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended. If a
-  tenant had it by then, or if it breaks before it is up, the runs of that tenant get a process started for them, and only
-  if that one does not start either do they reject. They leave the old one when isotape ends it, and neither they nor others wait until it is
-  gone, which can take long if it hangs in the system. Until then it is the one beside the others, and there is no new spare process.
-  If all of `maxProcesses` are taken, the runs wait for the next turn of their
-  tenant, and there is no new spare process before they have one of their own. If the sandbox is missing, starting
-  again would not help: the runs reject with `ISOTAPE_SANDBOX_UNAVAILABLE`, as in any other process.
-  Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
-  being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
-  there were no spare process. It costs them that time, never a place.
-  A run that [was handed back twice](#placement) gets the spare process only if that is up already, so that it does not wait for one
-  that hangs.
-  It costs the memory of one idle worker process, and a start: if your service has pauses longer than `idleProcessMs`, each
-  time two processes start where one may do. It does not keep your service from ending, and ends with `close()`, or when no
-  run has begun for `idleProcessMs`. With `idleProcessMs: 0`, and with `'shared-process'`, there is none.
+- **The spare process, and `keepReady`.** With `'auto'`, the default, isotape keeps one process ready for the next tenant that has none, so that its
+  first run does not wait for a start, or only for the rest of one if it comes soon. That costs the memory of one idle worker
+  process. It saves no start, it only hides the wait: with more active tenants than `maxProcesses` it helps while they come one by one.
+  With `'nothing'` no process is started before a run needs it, and each tenant without a process waits for a start. Take that for a
+  machine that has no room for one more process. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
+  `keepReady` says.
+
+  **It stands beside `maxProcesses`.** So many processes for runs exist at most, with the other options at their defaults:
+
+  | | `'auto'` | `'nothing'` |
+  |---|---|---|
+  | `maxProcesses: 64`, the default | 65 | 64 |
+  | `maxProcesses: 1`, while no old process still has a run and no run has a process to itself | 2 | 1 |
+  | `maxProcesses: 1`, the most there can be, see Processes above | 34 | 33 |
+
+  Those of `prepare` come on top, up to `maxProcesses`, and the small [starter](#life-cycle). So `'nothing'` alone does not
+  make `maxProcesses` a hard limit. With `maxRuns` below `maxProcesses` it is one for all processes for runs:
+
+  ```ts
+  import { Isotape } from 'isotape';
+
+  // Never more than 4 processes for runs, whatever the programs do.
+  await using isotape = new Isotape({ keepReady: 'nothing', maxProcesses: 4, maxRuns: 3 });
+
+  const result = await isotape.run({
+    tenant: 'customer-42',
+    code: 'export default (x) => x * 2',
+    input: 21,
+  }); // result.value is 42
+  ```
+
+  - **Who gets it.** No program has run in it. The tenant that gets it keeps it like any other, and it never becomes the spare one again.
+    If several new tenants come at once, one gets it and the others wait for a start. If all of `maxProcesses` exist, the tenant drives
+    out an idle process as usual, but does not wait for the end of that one.
+    Nobody has a right to it. A tenant can keep it from the others: its programs crash their process, or do not stop, or go on in one that
+    is [worn out](#placement). So can a customer who comes under ever new names. Then other new tenants wait for a start, as if there were no spare process. It
+    costs them that time, never a place.
+  - **When it starts.** Not before your first run. isotape starts one when the first runs in the process of each tenant have ended or
+    have gone on for one to two seconds, and while there are no more processes than `maxProcesses`. Old ones that still have a
+    run count here, and those that the system has not ended yet. So there is one process more, never two.
+  - **When it ends.** With `close()`, or when no run has begun for `idleProcessMs`. It does not keep your service from ending. If your
+    service has pauses longer than that, each time two processes start where one may do.
+  - **If it does not start.** One that is not up a few seconds after its start (5, and up to 2 more until isotape sees it) is ended.
+    If it breaks by itself, the next one comes ten seconds later at the earliest. If a tenant had it before it was up, the runs of that
+    tenant get a process started for them, and only if that one does not start either do they reject. They leave the old one when isotape ends it. Neither they
+    nor others wait until it is gone, which can take long if it hangs in the system. Until then there is no new spare process.
+    If all of `maxProcesses` are taken, the runs wait for the next turn of their tenant, and there is no new spare process before they have one of
+    their own. If the sandbox is missing, starting again would not help: the runs reject with
+    `ISOTAPE_SANDBOX_UNAVAILABLE`, as in any other process. A run that [was handed back twice](#placement) gets the spare process only if that
+    is up already.
 - **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
   [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
   processes.
@@ -1136,7 +1157,7 @@ next `input`.
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
 | [Working memory of V8](#limits), 2 GiB for a process | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
-| Cost | a process per active tenant, and a [spare one](#isotape) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
+| Cost | a process per active tenant, and by default a [spare one](#isotape) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
 - In both, V8 runs outside your service's process, in an operating system sandbox: a worker process
   cannot open files or network connections, start programs, or read or signal other processes. The sandbox
@@ -1219,7 +1240,7 @@ next `input`.
   runs count toward `maxRuns` like all others. Their tenant has at most `maxRunsPerTenant` runs at a time, as always:
   if it has those, its next run waits for one of its own, and the runs of others go ahead.
   If there are as many processes as [there may ever be](#isotape) and a run may start, one of them is idle or about to be gone. The
-  new one waits until the system has ended that, and takes its place.
+  new one waits until the system has ended that, and takes its place, unless it gets the [spare one](#isotape).
 - **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
   back those it has not begun, and one whose programs hold too much heap [sends back](#placement) what has no room; what no process had begun waits for another turn of its tenant, and what had no room goes on as told there. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
@@ -1496,7 +1517,7 @@ export interface CloseOptions {
 }
 ```
 
-- **Start.** Processes start when needed, and one [ahead of time](#isotape). A worker process that waits for runs does not keep your service alive. A
+- **Start.** Processes start when needed, and by default one [ahead of time](#isotape). A worker process that waits for runs does not keep your service alive. A
   program that [has not stopped](#limits) when its run ended does, until it stops or its process ends.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. While a process starts another one, Linux copies

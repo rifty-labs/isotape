@@ -2,14 +2,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import type { IsotapeOptions, Limits, RunOptions } from "isotape";
+import { Isotape, type IsotapeOptions, type Limits, type RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
@@ -335,6 +335,43 @@ test("one that hangs in its start keeps nobody waiting where all places are take
   }
 });
 
+
+test("a tenant that drives out one that hangs in its start does not wait for the end of that one", time, async (t) => {
+  for (const maxProcesses of [1, 2]) {
+    const { pool, run, held, started, spare } = open(t, { maxProcesses }, ahead("silent"));
+    // It stays busy, where there are two places.
+    const beside = maxProcesses === 2 ? await held("a") : undefined;
+    await run("a");
+    const hangs = await spare();
+    hangs.staysOn = true;
+    const cancel = new AbortController();
+    const cancelled = run("b", { signal: cancel.signal });
+    cancel.abort();
+    assert.equal((await cancelled).status, "cancelled");
+    assert.equal(started.length, 2, "it was in that one");
+    assert.equal((await run("c")).status, "ok");
+    assert.deepEqual([hangs.kills, hangs.hasEnded, started.length], [1, false, 3]);
+    await hangs.kill();
+    beside?.end();
+    await beside?.result;
+    await pool.close(false);
+  }
+});
+
+test("a run that cannot be sent drives out nobody, also if it got the spare one", time, async (t) => {
+  const { pool, run, started, spare } = open(t, { maxProcesses: 1 });
+  await run("a");
+  await spare();
+  await until(() => pool.state.spare!.isReady);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  await assert.rejects(run("b"), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  start.mock.restore();
+  await cleared(pool);
+  assert.equal((await run("a")).status, "ok");
+  assert.deepEqual([started[0]!.kills, pool.state.processes.size], [0, 1]);
+});
 
 test("one that was up and had a tenant holds its place until it is gone, like any other", time, async (t) => {
   const { pass } = clock(t);
@@ -1103,4 +1140,18 @@ test("it does not keep the service from ending, and ends with it", time, async (
   const [[line], [code]] = (await Promise.all([once(service.stdout, "data"), once(service, "exit")])) as [[Buffer], [number]];
   assert.equal(code, 0);
   await until(() => !line.toString().trim().split(",").map(Number).some(isKnown));
+});
+
+test("the example of docs/api.md is a file, and does what it says", time, async (t) => {
+  const file = "../examples/few-processes.ts";
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  // It stands in a list there.
+  const example = read(file).replace(/^(?=.)/gm, "  ");
+  assert.ok(read("../../../docs/api.md").includes(`  \`\`\`ts\n${example}  \`\`\`\n`));
+  const started = watchStarts(t);
+  const run = t.mock.method(Isotape.prototype, "run");
+  await import(file);
+  const result = await run.mock.calls[0]!.result!;
+  assert.equal(result.status === "ok" && result.value, 42);
+  assert.equal(started.length, 1);
 });

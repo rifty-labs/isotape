@@ -341,8 +341,8 @@ export class Pool implements Owner, HeldOwner {
   }
 
   /**
-   * Whether it is time to start a spare process. There is one more than there are places at most, so not while one that was
-   * ended for the last spare one is still there. Starting one takes a processor from those that work, so it
+   * Whether it is time to start a spare process. There is one more than there are places at most, so not while there is one
+   * already, such as one that was ended for the last spare one. Starting one takes a processor from those that work, so it
    * waits until the first runs in each tenant's process are over or have gone on for a while: whoever has just been
    * given the spare one does not pay for the next. Runs that wait do not put it off, or one tenant that always has some
    * would keep it from all.
@@ -428,6 +428,11 @@ export class Pool implements Owner, HeldOwner {
       this.#turns.kept = step.keep;
       return true;
     }
+    if (step.instead?.isSpareStart) {
+      // From now on it is beside the others, and the run need not wait for its end.
+      step.instead.end();
+      return true;
+    }
     const run = step.tenant.next!;
     try {
       this.#start(run, step);
@@ -468,8 +473,8 @@ export class Pool implements Owner, HeldOwner {
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
       run.reject(cannotCross("The run cannot be sent to a worker process.", error));
       this.#drop(run);
-      if (isAlone) process.end();
-      this.#endIfNeverUsed(process);
+      // One that was there for this run only: nobody is driven out for it.
+      if (isNew) process.end();
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;
