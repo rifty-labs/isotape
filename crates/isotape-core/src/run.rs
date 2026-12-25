@@ -952,8 +952,7 @@ pub(crate) fn why(caught: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>)
     match caught.exception() {
         Some(thrown) => {
             let last = caught.message();
-            let message = guest_error::message_of(caught, thrown, last);
-            End::Error(guest_error::read(caught, thrown, message))
+            End::Error(guest_error::read(caught, thrown, last))
         }
         None => End::Stopped,
     }
@@ -965,8 +964,7 @@ fn rejection(scope: &v8::PinScope<'_, '_>, promise: v8::Local<v8::Promise>) -> E
 
 /// What the service hears of an exception that nobody caught, when the call it left is over.
 pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value>) -> GuestError {
-    let message = v8::Exception::create_message(scope, thrown);
-    guest_error::read(scope, thrown, message)
+    guest_error::read(scope, thrown, None)
 }
 
 #[cfg(test)]

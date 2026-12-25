@@ -116,9 +116,30 @@ fn a_program_can_catch_what_is_thrown_again() {
 /// V8 knows where something was thrown that is no error, if it was thrown last.
 #[test]
 fn the_place_of_the_last_throw_stays() {
-    let ended = run_with(&[], "\nexport default () => {\n  throw 'text' }");
-    let stack = &ended.assert_error("text").stack;
-    assert!(stack.starts_with("at default (main.js:"), "{stack}");
+    // The second is as long as V8 can make them, two bytes for each letter.
+    for (thrown, text) in [
+        ("'text'", "text"),
+        ("'\\u0100'.repeat(2 ** 29 - 24)", "\u{100}\u{100}"),
+    ] {
+        let ended = run_with(
+            &[],
+            &format!("\nexport default () => {{\n  throw {thrown} }}"),
+        );
+        let stack = &ended.assert_error(text).stack;
+        assert!(stack.starts_with("at default (main.js:"), "{stack}");
+    }
+}
+
+/// It would take 1 GiB on the heap.
+#[test]
+fn the_text_of_the_other_is_not_asked_for() {
+    for how in ["rethrow", "throwRef"] {
+        let code = format!(
+            "const long = '\\u0100'.repeat(2 ** 29 - 33);
+             export default () => again(1, bind(swallow, () => {{ throw long }}), {how})"
+        );
+        run_with(&[], &code).assert_error("1");
+    }
 }
 
 /// The code of a setup finds no `WebAssembly`. With it, what is thrown again would have to be looked for there too.
@@ -177,7 +198,7 @@ fn a_program_is_asked_nothing_about_what_it_throws() {
     }
 }
 
-/// V8 copies a text to put a word before it. There is room for one copy of the last of these and not for two.
+/// V8 copies a text to put a word before it. There is no room for a copy of most of these, and for only one of the last.
 #[test]
 fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
     for (thrown, begins) in [
@@ -189,6 +210,8 @@ fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
         ),
         // As long as V8 can make them. It has no room for its word there, and would say `<error>`.
         ("'a'.repeat(2 ** 29 - 24)", "aaaa"),
+        // With its word it is just as long as that, and takes 1 GiB in one piece.
+        ("'\\u0100'.repeat(2 ** 29 - 33)", "\u{100}\u{100}"),
         // Deep on one side, and on the other.
         (
             "(() => { let text = 'begin'.repeat(4); for (let i = 0; i < 100_000; i++) text += 'x'; return text })()",
@@ -210,7 +233,8 @@ fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
                 &format!("export default () => {{ const thrown = {thrown}; {throws} }}"),
             );
             let message = &ended.assert_error(begins).message;
-            assert!(message.len() <= 8192, "{}", message.len());
+            let units = message.encode_utf16().count();
+            assert!(units <= 8192, "{units}");
         }
     }
 }

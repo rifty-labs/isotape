@@ -18,12 +18,20 @@ const OVERFLOW: &str = "Maximum call stack size exceeded";
 
 const UNREADABLE: &str = "<an error whose message cannot be read without running its code>";
 
-pub(crate) fn read(
-    scope: &v8::PinScope<'_, '_>,
+/// `last` is the message that V8 has when it gives us an exception. It made that at the last `throw`, so it knows the
+/// place, which only an error knows itself.
+///
+/// But V8 has one message for all exceptions. WebAssembly can catch one, run code that catches another, and throw the first
+/// again. Then `last` is that of the other, or there is none. V8 does not say which, so nothing but the place is taken from
+/// it, and that only for what is no error.
+pub(crate) fn read<'s>(
+    scope: &v8::PinScope<'s, '_>,
     thrown: v8::Local<v8::Value>,
-    message: v8::Local<v8::Message>,
+    last: Option<v8::Local<'s, v8::Message>>,
 ) -> GuestError {
-    let stack = stack(scope, thrown, message);
+    let own = v8::Exception::create_message(scope, thrown);
+    let last = last.filter(|_| !thrown.is_native_error());
+    let stack = stack(scope, thrown, last.unwrap_or(own));
     if thrown.is_native_error() {
         let error = thrown.cast::<v8::Object>();
         let text = |key| match data(scope, error, key) {
@@ -47,7 +55,7 @@ pub(crate) fn read(
             code,
         };
     }
-    let message = match text(scope, thrown, message) {
+    let message = match text(scope, thrown, own) {
         text if text.is_empty() && thrown.is_object() => UNREADABLE.into(),
         text => text,
     };
@@ -59,52 +67,17 @@ pub(crate) fn read(
     }
 }
 
-/// The message to [`read`] `thrown` with. `last` is the one that V8 has when it gives us an exception.
-///
-/// V8 made it at the last `throw`, so it knows the place, which only an error knows itself. But V8 has one message for all
-/// exceptions. WebAssembly can catch one, run code that catches another, and throw the first again. Then `last` is that of
-/// the other, or there is none.
-///
-/// The text tells whose it is. If the other has the same one, the place is that of the other: V8 does not say more. And if
-/// V8 has no room to put its word before a string, which is then nearly as long as a string can be, the place is lost.
-pub(crate) fn message_of<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    thrown: v8::Local<'s, v8::Value>,
-    last: Option<v8::Local<'s, v8::Message>>,
-) -> v8::Local<'s, v8::Message> {
-    let own = v8::Exception::create_message(scope, thrown);
-    let Some(last) = last.filter(|_| !thrown.is_native_error()) else {
-        return own;
-    };
-    // V8 copies the text each time, and it may be half of the heap. In a scope of its own the first copy can go before
-    // the second is made.
-    let own_text = {
-        v8::scope!(let scope, scope);
-        text(scope, thrown, own)
-    };
-    let last_text = {
-        v8::scope!(let scope, scope);
-        said(scope, last)
-    };
-    if last_text == own_text { last } else { own }
-}
-
-/// The text of `thrown`, which is no error, cut. `message` is its own.
+/// The text of `thrown`, which is no error, cut. `own` is a message made from it.
 fn text(
     scope: &v8::PinScope<'_, '_>,
     thrown: v8::Local<v8::Value>,
-    message: v8::Local<v8::Message>,
+    own: v8::Local<v8::Message>,
 ) -> String {
-    match thrown.try_cast::<v8::String>() {
-        // V8 would say the same, and copy it for that.
-        Ok(thrown) => cut(scope, thrown, LONGEST_TEXT),
-        Err(_) => said(scope, message),
+    // V8 would say the same, and make a copy of the whole for that, in one piece.
+    if let Ok(thrown) = thrown.try_cast::<v8::String>() {
+        return cut(scope, thrown, LONGEST_TEXT);
     }
-}
-
-/// What V8 says in `message`, cut. V8 makes one text in one piece of it, however long it is.
-fn said(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
-    let text = cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT);
+    let text = cut(scope, own.get(scope), PREFIX.len() + LONGEST_TEXT);
     text.strip_prefix(PREFIX).unwrap_or(&text).to_owned()
 }
 
