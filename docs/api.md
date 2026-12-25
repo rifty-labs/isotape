@@ -1501,7 +1501,8 @@ next `input`.
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
   gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits for its place in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that. The wait is shorter if V8 cannot go on with one of the threads of the process, so that the process takes no more runs: from then on a program waits a quarter of a second at most, even if that environment is still being loaded.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
-  no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
+  no place. A run that comes then goes to another process, as told below. But if the last large piece goes just while a run from an environment
+  begins, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
   10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
   any run it can leave a hole where it was, so in heaps already full of holes a large object of a later run may find no place because of it. If programs fill the heaps just while an
   environment is loaded ahead, that can end the process in the same way. No run fails by it at once, and those
@@ -1611,7 +1612,11 @@ next `input`.
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
-  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. What becomes of the run:
+  quarter of a second first. The same goes for the room of the [isolate made ahead](#what-a-run-costs), which goes then. A run also goes back if there is
+  room in all, but no free piece is as large as its `heapMiB`, or as 1 GiB if that is less, and 256 KiB more: V8 needs one for a large array or string.
+  That is at once too, unless the isolate made ahead is on its way out: then it waits as long for that.
+  So a run with a large `heapMiB` is sent back more often, and some hundred MiB of one other program can be enough for that with the default one.
+  What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
     no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
     ways at most, each with up to a quarter of a second for what V8 may free, and the start of two processes.
@@ -1619,21 +1624,22 @@ next `input`.
   - It waits behind nobody, whoever else needs a process or has no room. Only [`maxRuns` and `maxRunsPerTenant`](#isotape) still hold: if `maxRuns`
     programs are always at work, those ahead of it in line start first each time it was sent back, one run of each tenant.
 
-  The next runs go to other processes first. Where there is no other and may be none, they are sent to that one all the same: only
+  As long as a program goes on there that was there then, the next runs go to other processes first. Where there is no other and may be none, they are sent to that one all the same: only
   there it is known whether they have room, and small ones often do. So a program with large strings and arrays keeps nobody waiting for
   its end, but each run beside it may cost you one more process for as long as it goes on.
 
   Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
   [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
-  in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
+  in many small pieces. No run begins beside them unless one piece is large enough for it, see the point before. But that can change
+  while it goes on. If it then needs a larger piece than there is, it ends with `'memory'` within its own limits, and its
   process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
-  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. A run
-  whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
-  its process ends in the same way.
+  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. If the last large piece goes just while a run
+  begins whose `environment` holds such an array or text, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
+  its process ends in the same way. Where another tenant must not be able to do that, use the default placement.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
-  half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large
+  half, or while one waits and no piece of 1 GiB is free, so others wait only if the rest has no room for them, or no piece that is large enough: many runs that begin meanwhile, or one with a very large
   `heapMiB`. They wait for the one form that is being made. The bounds named there keep that work small, usually far below
   a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more

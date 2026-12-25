@@ -362,9 +362,9 @@ pub enum Outcome<'a> {
     /// has said that it is [leaving](crate::Session::leave), or V8 has no room for the types of one more program
     /// here, see [`wear_out`](crate::Session::wear_out). The service gives it to another process.
     NotBegun,
-    /// Nothing of the run has begun, and nothing will: programs that go on in this process have the heap it needs.
-    /// They may have more than their limits, which the service cannot know. It gives the run to another
-    /// process, and asks here last until a run here has ended. Never if no other run was there.
+    /// Nothing of the run has begun, and nothing will: programs that go on in this process have the heap it needs,
+    /// or have left it in pieces that are too small. They may have more than their limits, which the service cannot know. It gives the run to another
+    /// process, and asks here last while a run goes on that was here then. Never if no other run was there.
     NoRoom,
 }
 

@@ -153,7 +153,7 @@ pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version
 pub use error::Error;
 pub use file::BytesFile;
 #[doc(hidden)]
-pub use heap::{heap_range, heap_sums};
+pub use heap::{heap_has_a_piece, heap_range, heap_sums};
 pub use kept_pages::{
     is_looking_after_kept_pages, look_after_kept_pages, look_after_kept_pages_every,
     look_after_the_spare,

@@ -261,6 +261,32 @@ for (const maxProcesses of [64, 1]) {
   });
 }
 
+test("a neighbour with too much of the heap sends away one run of another tenant, and not the next ones", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process" });
+  // Small runs of the same tenant, whose ends say nothing of the heap.
+  const limits = { heapMiB: 8, wallMs: 25_000 };
+  const small = [await held("a", limits), await held("a", limits), await held("a", limits)];
+  const large = [await wasteful(run, "a"), await wasteful(run, "a")];
+  assert.equal(workers().length, 1);
+  const started = starts(t);
+  const next = async () => {
+    const before = started.all.length;
+    assert.equal((await run("b", { limits: { heapMiB: 500 } })).status, "ok");
+    return started.all.length - before;
+  };
+  const times = [await next()];
+  for (const { end, result } of small) {
+    end();
+    assert.equal((await result).status, "ok");
+    times.push(await next());
+  }
+  // The first asks there, and goes on to a new one.
+  assert.deepEqual([times, started.processes.size], [[2, 1, 1, 1], 2]);
+  assert.equal(await Promise.race([...large.map(({ result }) => result), "goes on"]), "goes on");
+  for (const { end } of large) end();
+  for (const { result } of large) assert.equal((await result).status, "ok");
+});
+
 test("a run that found no room waits for no program of others that need a process too", time, async (t) => {
   const { run, held } = open(t, { maxProcesses: 1 });
   const own = [await wasteful(run, "a"), await wasteful(run, "a")];
