@@ -1418,7 +1418,7 @@ next `input`.
   themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
-  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
+  gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits for its place in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`. Should the wait last on after that time is over, the program is one that [does not stop](#limits) until it ends: no load that we built comes near that.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
   10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
@@ -1513,10 +1513,11 @@ next `input`.
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
   The same can happen if several programs compile regular expressions with many MiB of machine code at the same moment, since V8 does not
-  hear while it compiles one. A program that finds no room then waits up to half a second for those that were told to stop, or for one that takes its room first, also for another tenant's.
+  hear while it compiles one. Each time that a program finds no room it waits up to half a second for those that were told to stop, or for one that
+  takes its room first, also for another tenant's. That counts for its own `wallMs`.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with
   up to twice what it has left, and be ended for that.
-- **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
+- **No run waits for its place in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a

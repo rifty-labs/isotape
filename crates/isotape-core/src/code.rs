@@ -288,8 +288,8 @@ fn add(bytes: usize) {
 
 fn give_back(bytes: usize) {
     let less = |all: usize| {
-        // More often than it says does no harm: it is only compared with the last time.
-        let has_room_again = all % ROOM - bytes <= ASK_AGAIN_BELOW;
+        // Below that more often would do no harm, but the watchdog would go through all programs each time.
+        let has_room_again = all % ROOM > ASK_AGAIN_BELOW && all % ROOM - bytes <= ASK_AGAIN_BELOW;
         let rooms = if has_room_again { ROOM } else { 0 };
         Some((all - bytes).wrapping_add(rooms))
     };
@@ -421,7 +421,7 @@ impl Code {
         self.set(0);
         has_taken(slot);
         let lost = self.lost.swap(GONE, Ordering::Relaxed);
-        if lost != GONE {
+        if lost != 0 && lost != GONE {
             LOST.fetch_sub(lost, Ordering::Relaxed);
         }
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
@@ -519,7 +519,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         codes.map(|(run, asked)| (run, &run.control.memory.javascript, *asked))
     };
     loop {
-        // Once for all that follows. Else who had the most could have given it back in between, and another one would go for that.
+        // Once for all that follows.
         let has: Vec<usize> = codes()
             .map(|(_, code, _)| code.open.load(Ordering::Acquire))
             .collect();
@@ -547,9 +547,11 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
             .unzip();
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::has_measured();
-        // Some may have given back enough meanwhile. And if there was much room, who has been asked is asked again before anybody
-        // is stopped.
-        if self::open() <= MARK || rooms() != had_room {
+        // These were read one after the other. If nobody has less by now, they had all this at the same moment, and it is still
+        // too much. And if there was much room, who has been asked is asked again before anybody is stopped.
+        let has_less =
+            |((_, code, _), has): ((_, &Code, _), &usize)| code.open.load(Ordering::Acquire) < *has;
+        if codes().zip(&has).any(has_less) || rooms() != had_room {
             return again;
         }
         // All that have more than their part.
@@ -1089,6 +1091,36 @@ pub(crate) mod tests {
         assert!(ONCE_MEASURED.take().is_none());
         assert_eq!(are_over(&runs), [false, false]);
         assert!(open() > ASK_AGAIN_BELOW);
+    }
+
+    /// Also if another one takes all that at once.
+    #[test]
+    fn whoever_gives_back_its_code_while_the_watchdog_looks_is_not_stopped_for_it() {
+        if !is_alone(
+            "code::tests::whoever_gives_back_its_code_while_the_watchdog_looks_is_not_stopped_for_it",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 2),
+            with_code(2, 1, half + 2, half),
+        ];
+        for run in &runs {
+            code_of(run).ask();
+            code_of(run).has_collected();
+        }
+        let [gives_back, takes] = runs.clone();
+        ONCE_MEASURED.set(Some(Box::new(move || {
+            code_of(&takes).set(MARK + PIECE);
+            code_of(&gives_back).set(PIECE);
+        })));
+        look(&runs, Instant::now());
+        assert!(ONCE_MEASURED.take().is_none());
+        assert_eq!(are_over(&runs), [false, false]);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [false, true]);
     }
 
     /// What it had before it collected is no reason to stop it.

@@ -2414,10 +2414,10 @@ pub(crate) mod tests {
                 says.send(WAITS.get()).unwrap();
             });
         });
-        // V8 has collected at least twice for that.
-        assert_eq!(waited.recv(), Ok(1));
-        // It would say that its thread is lost.
+        // It would say that its thread is lost, and that would never say how often it has waited.
         assert_eq!(hears.recv().ok(), None);
+        // V8 has collected at least twice for that.
+        assert_eq!(waited.try_recv(), Ok(1));
         for other in others {
             other.join().unwrap();
         }
