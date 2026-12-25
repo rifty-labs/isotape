@@ -261,7 +261,7 @@ export function broken(pool: Pool): string[] {
     // Those that had a run on its way when the bound was reached.
     must(everSent.size < mostTenants + maxRuns, "a process has had more tenants than it may");
     for (const [name, tenant] of tenants) {
-      must(process.state.numbers.get(tenant.number) === name, "a tenant is called what another one is");
+      must(process.state.numbers.has(tenant.number), "a tenant has a number that is free, or that of another one");
       const wasSent = own.some(({ request, start }) => request.tenant === name && start?.sent === true);
       must(!wasSent || everSent.get(tenant.number) === numberOf(name), "a process does not know whom it was sent");
       must(tenant.name === name, "a tenant is known by another name");

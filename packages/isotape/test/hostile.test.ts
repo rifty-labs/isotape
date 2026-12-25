@@ -322,11 +322,11 @@ test("a process may take runs after one that ended at a limit, and leave for tha
 });
 
 /** A process of its own, whose clock the test sets. */
-function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
+function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}, isForOne = false) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
-  const worker = new WorkerProcess(lonely(t, name), false, "a", owner);
+  const worker = new WorkerProcess(lonely(t, name), false, "a", owner, undefined, isForOne);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -938,6 +938,16 @@ test("a process that has had as many tenants as it may can still be worn out by 
   void run("b");
   assert.ok(all().at(-1)!.isForOne);
 });
+
+for (const isForOne of [false, true]) {
+  test(`a process of one ${isForOne ? "run alone" : "tenant"} cannot name another one`, time, async (t) => {
+    const { run, gone } = lone(t, "worn out by another", {}, isForOne);
+    const result = await run.result;
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+    await gone;
+  });
+}
 
 test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
   const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });

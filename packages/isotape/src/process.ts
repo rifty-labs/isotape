@@ -190,8 +190,8 @@ export class WorkerProcess implements ChildOwner, Place {
   #answering: Run | undefined;
   #named: Set<Shared> | undefined;
   readonly #tenants = new Map<string, Tenant>();
-  /** Their names, by their numbers here. */
-  readonly #numbers = new Map<number, string>();
+  /** Their numbers here. */
+  readonly #numbers = new Set<number>();
   /**
    * By the numbers here of all tenants of which a run was ever sent, what `numberOf` gives for them. The worker may still name
    * one that is gone, so its number is given to no other.
@@ -478,7 +478,7 @@ export class WorkerProcess implements ChildOwner, Place {
       const own = numberOf(name);
       let number = own;
       while (this.#numbers.has(number) || (this.#everSent.get(number) ?? own) !== own) number = (number + 1) >>> 0;
-      this.#numbers.set(number, name);
+      this.#numbers.add(number);
       tenant = { name, own, number, isSent: false, texts: new Map(), textBytes: 0, runs: 0, recent: [] };
       this.#tenants.set(name, tenant);
     }
