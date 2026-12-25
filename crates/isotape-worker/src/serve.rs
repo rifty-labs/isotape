@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::iter;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
 use isotape_core::{
-    Answer, Answered, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
+    Answer, Answered, BytesFile, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
     SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
@@ -133,19 +133,34 @@ pub enum For {
     All,
 }
 
-impl For {
-    /// By the options after `serve`.
+/// The options after `serve`.
+#[derive(Clone, Copy)]
+pub struct Task {
+    whom: For,
+    /// There is a file at [`FILE`].
+    has_file: bool,
+}
+
+/// The descriptor of the file by which long bytes come. docs/protocol.md, "The file".
+pub const FILE: RawFd = 3;
+
+impl Task {
     pub fn read(options: &[&str]) -> Option<Self> {
-        match options {
-            [] => Some(Self::Tenant),
-            ["--ahead"] => Some(Self::Later),
-            ["--shared-process"] => Some(Self::All),
-            _ => None,
-        }
+        let (options, has_file) = match options {
+            [options @ .., "--file"] => (options, true),
+            _ => (options, false),
+        };
+        let whom = match options {
+            [] => For::Tenant,
+            ["--ahead"] => For::Later,
+            ["--shared-process"] => For::All,
+            _ => return None,
+        };
+        Some(Self { whom, has_file })
     }
 }
 
-pub fn serve(whom: For) -> ! {
+pub fn serve(Task { whom, has_file }: Task) -> ! {
     allow_reports();
     get_ready();
     std::panic::set_hook(Box::new(|panic| {
@@ -157,19 +172,32 @@ pub fn serve(whom: For) -> ! {
     // else here uses them.
     let (input, output) = unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) };
     let errors = io::stderr();
+    let file = has_file.then(|| {
+        // SAFETY: whoever starts this process with `--file` gives it this descriptor, and it stays open until
+        // `close_inherited` below.
+        let file = unsafe { BorrowedFd::borrow_raw(FILE) };
+        BytesFile::map(file).unwrap_or_else(|error| {
+            end(&format!("descriptor {FILE} is not a file to read: {error}"))
+        })
+    });
     // Before V8 starts its threads. They open files, and one closed under them would let them close shared
     // bytes later that got its number.
     // SAFETY: nothing here has opened a descriptor yet, and the process uses no other it was started with.
-    // Nothing has looked at the environment.
+    // Nothing has looked at the environment. The file is needed no more: its mapping stays, and by that nobody can write
+    // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
+    // It reads how many processors there are, and the lock forbids to open files.
+    isotape_core::keep_a_spare();
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
-    // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
-    // only others, and they do not either. Nothing here uses a socket but the kept descriptors, which stay
-    // open. Nothing made an io_uring, a shared mapping of a file or a thread with descriptors of its own.
+    // SAFETY: the process uses no environment from here on. The only other threads are V8's and one of the core, and all of
+    // them wait: there has been no isolate yet, so nobody gave them work. V8 looks at variables only for what a program
+    // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
+    // descriptors, which stay open. Nothing made an io_uring, a thread with descriptors of its own or a shared
+    // mapping of a file that was opened for writing: `BytesFile::map` refuses such a one.
     let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
@@ -191,8 +219,7 @@ pub fn serve(whom: For) -> ! {
     if let Err(unavailable) = locked {
         let why = unavailable.to_string();
         let mut body = write_unavailable(Unavailable::Sandbox, &why);
-        // The service needs the greeting first to know who says it.
-        worker.outbox.send(Kind::Hello, 0, &mut write_hello());
+        // Instead of the greeting, which says that programs can run here.
         worker.outbox.send(Kind::Unavailable, 0, &mut body);
         end(&why);
     }
@@ -205,7 +232,7 @@ pub fn serve(whom: For) -> ! {
     {
         end(&format!("V8 could not be warmed up: {error}"));
     }
-    read(worker, input, whom == For::All)
+    read(worker, input, whom == For::All, file)
 }
 
 /// A thread for as long as the process lives.
@@ -250,8 +277,11 @@ fn do_not_wait(pipe: &File) -> io::Result<()> {
 const LARGEST_MESSAGE: u32 = 2032 << 20;
 
 /// Reads until the service closes the pipe. Never waits for a program.
-fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
-    let mut objects = Objects::default();
+fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFile>) -> ! {
+    let mut objects = Objects {
+        file,
+        ..Objects::default()
+    };
     let mut arriving = Arriving::default();
     let mut has_work = false;
     let mut has_setup = false;
@@ -324,7 +354,9 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
             ToWorker::Hello => {}
             ToWorker::Text(_) | ToWorker::Environment | ToWorker::Release => {
                 // SAFETY: the service sends only what a setup's process of its own gave it, a build of
-                // this program, and nobody else writes to this pipe. The descriptor is not shared.
+                // this program, now or before a restart: then it kept the bytes in a file that no other
+                // user can write or replace, and has checked the hash of the very bytes it sends. Nobody
+                // else writes to this pipe. The descriptor is not shared.
                 if let Err(error) = unsafe { objects.take(id, &message, &body) } {
                     end(&error.to_string());
                 }
@@ -349,7 +381,7 @@ fn read(worker: &'static Worker, input: File, shared: bool) -> ! {
                 let len = body.len() as u32;
                 // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run by
                 // `give`, once, and nothing here looks at `body` after this.
-                let answer = unsafe { in_message(&body, bytes, answer, &objects.shared_bytes) };
+                let answer = unsafe { in_message(&body, bytes, answer, &objects) };
                 let answer = Answered {
                     call,
                     answer,
@@ -448,11 +480,11 @@ unsafe fn in_message(
     body: &Arc<Vec<u8>>,
     bytes: *mut u8,
     answer: protocol::Answer<'_>,
-    shared_bytes: &SharedBytesById,
+    objects: &Objects,
 ) -> Answer {
     match answer {
         protocol::Answer::Value(value) => {
-            let mut value = Input::in_message(body, value.offset()).shared_bytes(shared_bytes);
+            let mut value = objects.value(body, value.offset());
             if body.len() >= ALIGNED_FROM {
                 // SAFETY: the caller promises it.
                 value = unsafe { value.in_place(bytes) };
@@ -477,9 +509,26 @@ struct Objects {
     texts: HashMap<u32, KeptText>,
     states: HashMap<u32, Snapshot>,
     shared_bytes: SharedBytesById,
+    /// Not named, and never another one.
+    file: Option<BytesFile>,
 }
 
 impl Objects {
+    /// The value at `at` in `body`, and what it may name.
+    fn value(&self, body: &Arc<Vec<u8>>, at: usize) -> Input {
+        let value = Input::in_message(body, at).shared_bytes(&self.shared_bytes);
+        match &self.file {
+            // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
+            // again after it has read the end of the run, and `back` too if that says that the program did not stop. The worker
+            // says these after `Outlet::ended` and `Outlet::back` were called. A program that came to its result reads no value
+            // any more, also while its thread makes forms. All this is in docs/protocol.md, "The
+            // file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
+            // other processes of the service's user are trusted not to.
+            Some(file) => unsafe { value.file(file) },
+            None => value,
+        }
+    }
+
     /// Keeps the text or state that `message` brings, or lets go of the object it releases. Other
     /// messages change nothing.
     ///
@@ -543,8 +592,7 @@ unsafe fn program(
     start: &Start<'_>,
     objects: &Objects,
 ) -> Program {
-    let mut input =
-        Input::in_message(body, start.input.offset()).shared_bytes(&objects.shared_bytes);
+    let mut input = objects.value(body, start.input.offset());
     // A name stays for the whole run. In a long message it would keep an input that the program has let go of.
     let is_long = body.len() >= ALIGNED_FROM;
     let name = |name| {
@@ -706,7 +754,7 @@ mod tests {
         let (body, bytes) = message_with_1_mib();
         let value = protocol::Answer::Value(protocol::EncodedValue::at(&body, 8));
         // SAFETY: `bytes` is of this body, and nothing looks at `body` after this.
-        let answer = unsafe { in_message(&body, bytes, value, &objects.shared_bytes) };
+        let answer = unsafe { in_message(&body, bytes, value, &objects) };
         drop(body);
         run.answer(call, answer);
         let Said::Ended(ended) = says.recv().unwrap() else {

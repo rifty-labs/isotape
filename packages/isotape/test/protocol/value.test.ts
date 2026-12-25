@@ -4,13 +4,14 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { test, type TestContext } from "node:test";
 import { isDeepStrictEqual, types } from "node:util";
-import { setFlagsFromString } from "node:v8";
+import { Deserializer, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { ProtocolError, ValueError } from "../../src/protocol/errors.ts";
 import { MAX_VALUE_BYTES } from "../../src/protocol/names.ts";
 import { readValue, writeValue } from "../../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../../src/protocol/wire.ts";
 import { cases } from "./random.ts";
+import { assertSame } from "./same.ts";
 import { build, hex, vectors } from "./vectors.ts";
 
 const writer = new Writer();
@@ -42,27 +43,6 @@ function refusal(value: unknown): string {
     throw error;
   }
   assert.fail("was accepted");
-}
-
-function isInvalidDate(value: unknown): value is Date {
-  return types.isDate(value) && Object.getPrototypeOf(value) === Date.prototype && Number.isNaN(value.getTime());
-}
-
-/** Where both have an invalid date, `expected` gets that of `actual`. */
-function shareInvalidDates(actual: object, expected: object): void {
-  if (ArrayBuffer.isView(expected)) return;
-  for (const key of Object.keys(expected)) {
-    const [left, right] = [actual, expected].map((side) => Object.getOwnPropertyDescriptor(side, key)?.value as unknown);
-    if (isInvalidDate(left) && isInvalidDate(right)) Object.defineProperty(expected, key, { value: left });
-    else if (left instanceof Object && right instanceof Object) shareInvalidDates(left, right);
-  }
-}
-
-/** `deepEqual`, for which two invalid dates differ in Node 24.14.1, but not in 24.16.0. */
-function assertSame(actual: unknown, expected: unknown): void {
-  const sides = [{ value: actual }, { value: expected }] as const;
-  shareInvalidDates(...sides);
-  assert.deepEqual(...sides);
 }
 
 for (const { name, bytes, size, value } of vectors.values) {
@@ -151,6 +131,27 @@ function elsewhere(encoded: unknown, before: string, code: string, ...flags: str
 test("names of Object.prototype can be read where the service froze it", () => {
   const read = elsewhere({ toString: 1 }, "Object.freeze(Object.prototype);", "JSON.stringify(value)");
   assert.equal(read, '{"toString":1}');
+});
+
+test("a setter that the service has at an index does not run when an array is read", () => {
+  // One of 3 and one of 20 are made in different ways.
+  const value = [[1, 2, 3], new Array(20).fill(4)];
+  const encoded = encode(value);
+  const fail = () => assert.fail("it ran");
+  for (const prototype of [Array.prototype, Object.prototype]) {
+    for (const property of [{ get: () => 5, set: fail }, { get: () => 5 }, { value: 5 }]) {
+      const indexes = [0, 1, 19];
+      for (const i of indexes) Object.defineProperty(prototype, i, { ...property, configurable: true });
+      let read: unknown;
+      try {
+        read = readValue(new Reader(encoded), Infinity).value;
+      } finally {
+        for (const i of indexes) Reflect.deleteProperty(prototype, i);
+        Array.prototype.length = 0;
+      }
+      assert.deepEqual(read, value);
+    }
+  }
 });
 
 test("a high index does not make V8 make room for the lower ones", () => {
@@ -557,6 +558,67 @@ test("a bigint is not read by way of text, which takes six times its size", (t) 
   assert.equal(strings.mock.callCount(), 0);
   // Nor word by word when it is long: that is quadratic.
   assert.ok(words.mock.callCount() < 50);
+});
+
+// The service reads on its event loop, where every tenant waits. A program can send so many in each message.
+test("many bigints are read with few objects of Node's", (t) => {
+  for (const words of [2, 8, 9, 33, 500]) {
+    const values = Array.from({ length: 3000 }, (_, i) => (i % 2 === 0 ? 1n : -1n) * ((1n << BigInt(words * 64 - 1)) + BigInt(i)));
+    const encoded = encode(values);
+    const deserializers = t.mock.method(Deserializer.prototype, "readHeader");
+    const buffers = (["from", "concat", "alloc", "allocUnsafe", "allocUnsafeSlow"] as const).map((name) => t.mock.method(Buffer, name));
+    const singly = t.mock.method(Buffer.prototype, "readBigUInt64LE");
+    const read = decode(encoded);
+    assert.equal(singly.mock.callCount(), 0, "a bigint was read word by word");
+    const made = [deserializers, ...buffers].reduce((sum, { mock }) => sum + mock.callCount(), 0);
+    t.mock.restoreAll();
+    assert.ok(isDeepStrictEqual(read, values), `${words} words`);
+    // One for about 16 KiB, of which a value may leave the last part unused.
+    assert.ok(made <= encoded.length / 8192 + 2, `${made} for ${encoded.length} bytes of ${words} words each`);
+  }
+});
+
+test("a bigint of any length is read right after any other", () => {
+  const lengths = [0, 1, 2, 7, 1000, 1015, 1016, 1017, 1023, 1024, 1025, 2046, 2047, 2048, 2049, 5000];
+  const values = lengths.flatMap((first) => lengths.map((words, i) => {
+    const value = words === 0 ? 0n : (1n << BigInt(words * 64 - 1)) + BigInt(first * 7 + i);
+    return i % 3 === 0 ? -value : value;
+  }));
+  assert.ok(isDeepStrictEqual(decode(encode(values)), values));
+  // Short ones of many lengths, so that some end close to where the room for them ends.
+  const mixed = Array.from({ length: 20_000 }, (_, i) => (1n << BigInt((2 + (Math.imul(i, 0x9e3779b1) >>> 28)) * 64 - 1)) + BigInt(i));
+  assert.ok(isDeepStrictEqual(decode(encode(mixed)), mixed));
+});
+
+test("a bigint is read right after one that could not be read", (t) => {
+  const [first, second] = [encode([5n << 100n]), encode([7n << 200n, -3n << 300n])];
+  // As when the stack of the service is full.
+  t.mock.method(Deserializer.prototype, "readValue", () => { throw new RangeError("full") }, { times: 1 });
+  assert.throws(() => decode(first), RangeError);
+  assert.deepEqual(decode(second), [7n << 200n, -3n << 300n]);
+});
+
+test("bigints are read where Node copies the bytes for a deserializer when it is made", async (t) => {
+  const values = [5n << 100n, -7n << 600n, 1n << 9000n];
+  const encoded = encode(values);
+  const copies = new WeakMap<Deserializer, Buffer>();
+  const { readHeader, readValue: late } = Deserializer.prototype;
+  // No such Node is known. Here what comes after the header is wiped while it reads, as if it had not been there yet.
+  t.mock.method(Deserializer.prototype, "readHeader", function (this: Deserializer & { buffer: Buffer }) {
+    copies.set(this, Buffer.from(this.buffer));
+    return readHeader.call(this);
+  });
+  t.mock.method(Deserializer.prototype, "readValue", function (this: Deserializer & { buffer: Buffer }) {
+    const now = Buffer.from(this.buffer);
+    this.buffer.set(copies.get(this)!);
+    try {
+      return late.call(this);
+    } finally {
+      this.buffer.set(now);
+    }
+  });
+  const fresh: typeof import("../../src/protocol/value.ts") = await import(`../../src/protocol/value.ts?${t.name}`);
+  assert.ok(isDeepStrictEqual(fresh.readValue(new Reader(encoded), Infinity).value, values));
 });
 
 test("bytes over 2032 MiB are refused", () => {

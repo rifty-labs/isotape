@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Isotape, PreparedEnvironment, type PrepareOptions, type RunResult } from "isotape";
-import { stateOf } from "../src/environment.ts";
+import { State, stateOf } from "../src/environment.ts";
+import { ObjectIds } from "../src/process.ts";
 import { open } from "./open.ts";
 import { hasBegunSetup, until, workers } from "./processes.ts";
 import { living, watchStarts } from "./starts.ts";
@@ -27,6 +28,38 @@ test("the example of docs/api.md is a file, and does what it says", time, async 
   const run = t.mock.method(Isotape.prototype, "run");
   await import(file);
   assert.equal(valueOf(await run.mock.calls[0]!.result!), "12.50 EUR");
+});
+
+// docs/protocol.md, "Heap": too little would be a breach, and the worker would end with all its runs.
+test("what a state wastes is read from its head, and never too little", () => {
+  const MIB = 1024 * 1024;
+  const wasted = (held: bigint, addresses: bigint) => {
+    // Not at the start of its buffer, as it comes from a pipe.
+    const bytes = new Uint8Array(new ArrayBuffer(200), 7, 100);
+    const head = new DataView(bytes.buffer, bytes.byteOffset);
+    head.setBigUint64(32, held, true);
+    head.setBigUint64(40, addresses, true);
+    return new State(bytes, { ids: new ObjectIds(), released: () => {} }).wastedMiB;
+  };
+  const held = 5_000_000n;
+  for (const [more, mib] of [[0, 0], [1, 1], [MIB, 1], [MIB + 1, 2], [48 * MIB, 48], [48 * MIB + 1, 49], [632 * MIB, 632]] as const) {
+    assert.equal(wasted(held, held + BigInt(more)), mib, `${more} bytes`);
+  }
+  // No state is like that, and the worker refuses it. Its run must not wait for a room that no process has.
+  assert.equal(wasted(held, 0n), 0);
+  assert.equal(wasted(0n, 2n ** 64n - 1n), 632);
+});
+
+test("a state does not keep what arrived together with it", time, async (t) => {
+  const { isotape } = open(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.answer = 42; console.log('x'.repeat(1_000_000))" });
+  assert.equal(environment.output.stdout.length, 1_000_001);
+  const { bytes } = stateOf(environment)!;
+  assert.ok(bytes.buffer.byteLength <= bytes.length * 1.125, `${bytes.length} bytes keep ${bytes.buffer.byteLength}`);
+  // A small rest is not worth a copy of a state that may have gigabytes.
+  const owner = { ids: new ObjectIds(), released: () => {} };
+  const whole = new Uint8Array(new ArrayBuffer(900), 100, 800);
+  assert.equal(new State(whole, owner).bytes, whole);
 });
 
 test("every run starts from the same state, whatever the one before did, in any process", time, async (t) => {

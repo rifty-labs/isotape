@@ -2,13 +2,14 @@ import { EventEmitter } from "node:events"; // Not `{ addAbortListener }`: Node 
 import { makeEnvironment, type PreparedEnvironment, State } from "./environment.ts";
 import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
+import type { Keeper } from "./kept.ts";
 import { cannotCross, type PoolOptions, type RunRequest } from "./options.ts";
 import { ObjectIds, type Owner, WorkerProcess } from "./process.ts";
 import { inNoContext } from "./launch.ts";
 import type { Prepare } from "./protocol/index.ts";
 import { type Link, Run } from "./run.ts";
 import { domainOf, handedBack, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
-import { Setup } from "./setup.ts";
+import { cancelled, type Prepared, Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
@@ -27,11 +28,15 @@ export class Pool implements Owner, HeldOwner {
   readonly ids = new ObjectIds();
   readonly #options: PoolOptions;
   readonly #starter: Starter;
+  /** Only with `cacheDirectory`. */
+  readonly #keeper: Keeper | undefined;
   readonly #turns = new Turns<Run, WorkerProcess>();
   /** Until they are gone, so while others take their places there are more than `mostProcesses`. */
   readonly #processes = new Set<WorkerProcess>();
   /** In the order of `prepare`. The first `maxProcesses` have a process of their own, beside those; the others wait. */
   readonly #setups = new Set<Setup>();
+  /** Calls of `prepare` that have not settled. */
+  #preparing = 0;
   /** The one that belongs to nobody, for the next tenant without a process. It has one of the `maxProcesses` places. */
   #spare: Spare | undefined;
   /** When the last one broke that nobody had yet, or that was not up yet. */
@@ -54,10 +59,13 @@ export class Pool implements Owner, HeldOwner {
   #updateSoon: NodeJS.Immediate | undefined;
   #timer: NodeJS.Timeout | undefined;
   #closing: PromiseWithResolvers<void> | undefined;
+  /** With `cancelRuns`. */
+  #isCancelled = false;
 
-  constructor(options: PoolOptions, starter: Starter) {
+  constructor(options: PoolOptions, starter: Starter, keeper?: Keeper) {
     this.#options = options;
     this.#starter = starter;
+    this.#keeper = keeper;
   }
 
   run(request: RunRequest): Promise<RunResult> {
@@ -83,21 +91,46 @@ export class Pool implements Owner, HeldOwner {
     this.#ask(() => this.#turns.wait(run));
     if (aborted) this.#ask(() => this.#cancel(run));
     this.update();
+    // From here on the caller may change what was given. If a process has the run, it has the bytes, too.
+    if (run.process === undefined && !run.settled) this.#copyInput(run);
     return run.result;
+  }
+
+  #copyInput(run: Run): void {
+    try {
+      run.request.input.whole();
+    } catch (error) {
+      run.reject(cannotCross("The input cannot be sent to the program.", error));
+      this.#ask(() => this.#drop(run));
+      this.update();
+    }
   }
 
   async prepare(request: Prepare): Promise<PreparedEnvironment> {
     this.#mustBeOpen();
+    // From here on it is accepted, and `close` waits for it: it may read or write a file before and after its setup.
+    this.#preparing++;
+    try {
+      const setUp = () => this.#setUp(request);
+      const { bytes, output } = await (this.#keeper === undefined ? setUp() : this.#keeper.get(request, setUp));
+      if (this.#isCancelled) throw cancelled();
+      return makeEnvironment(new State(bytes, this), output);
+    } finally {
+      this.#preparing--;
+      this.update();
+    }
+  }
+
+  #setUp(request: Prepare): Promise<Prepared> {
     const setup = new Setup(this.#starter, request, () => {
       this.#setups.delete(setup);
       this.update();
     });
-    // Again: a hook of the service may have closed the pool meanwhile.
-    this.#mustBeOpen();
+    // Asked last: a hook of the service may have closed the pool meanwhile.
+    if (this.#isCancelled) throw cancelled();
     this.#setups.add(setup);
     this.update();
-    const { bytes, output } = await setup.result;
-    return makeEnvironment(new State(bytes, this), output);
+    return setup.result;
   }
 
   /** Starts nothing: a process gets them with the first run that needs them. */
@@ -122,6 +155,9 @@ export class Pool implements Owner, HeldOwner {
     const closing = Promise.withResolvers<void>();
     this.#closing ??= closing;
     if (cancelRuns) {
+      this.#isCancelled = true;
+      this.#keeper?.cancel();
+      for (const run of this.#runs) run.unwanted = true;
       this.#ask(() => {
         for (const run of [...this.#runs]) this.#cancel(run);
         for (const setup of this.#setups) setup.cancel();
@@ -137,6 +173,7 @@ export class Pool implements Owner, HeldOwner {
       const { run } = link;
       // Settled, or not accepted yet: `aborted` in `run` tells.
       if (run === undefined || !this.#runs.has(run)) return;
+      run.unwanted = true;
       this.#ask(() => this.#cancel(run));
       // Many may be cancelled at once, and one look is enough for all.
       this.#updateSoon ??= setImmediate(() => this.update());
@@ -196,15 +233,14 @@ export class Pool implements Owner, HeldOwner {
   }
 
   leaving(process: WorkerProcess): void {
-    const { open } = this.#turns;
-    if (open.get(process.domain) === process) open.delete(process.domain);
+    this.#turns.closes(process);
     this.#mark(process);
     this.update();
   }
 
   gone(process: WorkerProcess): void {
     // Here and not with its runs: they may all be cancelled.
-    if (process.isSpareStart) this.#spareBrokeAt = performance.now();
+    if (process.isSpareStart && !process.wasUnused) this.#spareBrokeAt = performance.now();
     this.#processes.delete(process);
     this.#mark(process);
     const { predecessor, successor } = process;
@@ -297,7 +333,7 @@ export class Pool implements Owner, HeldOwner {
       this.#updating = false;
     }
     if (this.#closing !== undefined) this.#spare?.retire();
-    if (this.#runs.size + this.#processes.size + this.#setups.size === 0 && this.#spare === undefined) {
+    if (this.#runs.size + this.#processes.size + this.#setups.size + this.#preparing === 0 && this.#spare === undefined) {
       this.#closing?.resolve(this.#starter.close());
     }
     // Not now: what a run has just given should reach the service first.
@@ -371,15 +407,14 @@ export class Pool implements Owner, HeldOwner {
    * Whether the run has to wait until the spare one is gone. That has its place until then, in a moment, and those behind in
    * line wait with the first. It is there only if `nextStep` finds a place free.
    */
-  #waitsForSpare({ tenant, isAlone }: Step<Run, WorkerProcess>): boolean {
-    if (this.#spare === undefined || this.#spareFor(isAlone) !== undefined) return false;
-    const needsPlace = isAlone || !this.#turns.open.has(domainOf(tenant.name, this.#options));
-    return needsPlace && this.#processes.size + 1 >= this.#options.maxProcesses;
+  #waitsForSpare({ process, isAlone }: Step<Run, WorkerProcess>): boolean {
+    if (this.#spare === undefined || process !== undefined || this.#spareFor(isAlone) !== undefined) return false;
+    return this.#processes.size + 1 >= this.#options.maxProcesses;
   }
 
-  #next(): Step<Run, WorkerProcess> | undefined {
+  #next(): ReturnType<typeof nextStep<Run, WorkerProcess>> {
     const step = nextStep(this.#options, this.#turns, this.#processes);
-    return step === undefined || this.#waitsForSpare(step) ? undefined : step;
+    return step !== undefined && "tenant" in step && this.#waitsForSpare(step) ? undefined : step;
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */
@@ -404,6 +439,10 @@ export class Pool implements Owner, HeldOwner {
   #advance(): boolean {
     const step = nextStep(this.#options, this.#turns, this.#processes);
     if (step === undefined) return false;
+    if ("keep" in step) {
+      this.#turns.kept = step.keep;
+      return true;
+    }
     if (this.#waitsForSpare(step)) {
       // If it ends already, this does nothing.
       this.#spare!.retire();
@@ -421,17 +460,17 @@ export class Pool implements Owner, HeldOwner {
     return true;
   }
 
-  #start(run: Run, { isAlone, instead }: Step<Run, WorkerProcess>): void {
+  #start(run: Run, { process: open, isAlone, instead }: Step<Run, WorkerProcess>): void {
     this.#keepLooking();
     this.#lastStart = performance.now();
-    const domain = domainOf(run.request.tenant, this.#options);
-    let process = isAlone ? undefined : this.#turns.open.get(domain);
+    let process = open;
     const isNew = process === undefined;
     if (process === undefined) {
+      const domain = domainOf(run.request.tenant, this.#options);
       const spare = this.#spareFor(isAlone);
       process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
       if (spare !== undefined) this.#spare = undefined;
-      if (!isAlone) this.#turns.open.set(domain, process);
+      if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);
       if (instead !== undefined) {
         instead.successor = process;
@@ -465,11 +504,15 @@ export class Pool implements Owner, HeldOwner {
     if (!this.#endIfUnused(process, idleMs)) process.sleep();
   }
 
-  /** Not one whose tenant has a run waiting, such as for a place in `maxRuns`. */
+  /**
+   * Not the only one that takes runs of a tenant that has some waiting, such as for a place in `maxRuns`. Of several that take
+   * those of all the oldest with room gets the next run, so one that is idle for so long is not needed.
+   */
   #endIfUnused(process: WorkerProcess, idleMs: number): boolean {
     if (!process.idle || process.isLeaving || performance.now() - process.idleSince < idleMs) return false;
-    const { line, tenants } = this.#turns;
-    if (this.#options.shared ? line.size > 0 : tenants.get(process.domain)?.next !== undefined) return false;
+    const { line, tenants, open } = this.#turns;
+    const isAwaited = this.#options.shared ? line.size > 0 : tenants.get(process.domain)?.next !== undefined;
+    if (isAwaited && open.get(process.domain)?.length === 1) return false;
     process.end();
     return true;
   }

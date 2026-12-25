@@ -1,10 +1,15 @@
 //! What is measured. A scenario is plain data: it goes to every engine as one line of JSON, so
 //! an engine may be written in any language.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// `bench/compare` writes it as JSON, so a field that is not there or not known is an error. For an `Option` serde
+/// takes `None` where nothing stands, unless it is told how to read it.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scenario {
     /// A short name for the command line.
     pub id: String,
@@ -13,9 +18,11 @@ pub struct Scenario {
     pub measure: Measure,
     /// Trusted source. The engine runs it once, keeps the state as a startup snapshot, and
     /// starts every program from it.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub snapshot: Option<String>,
     /// The program calls `performance.now()`: milliseconds on a clock that never goes back.
     pub has_clock: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub shared_bytes: Option<SharedBytes>,
     /// Every run is one of the same text, and the engine may start from what V8 compiled in the runs before. If
     /// not, V8 compiles the text in each run, as in the first of a program.
@@ -31,6 +38,7 @@ pub struct Scenario {
 /// engine compares every result, outside the measured time. The source and the JSON are ASCII, so
 /// that no engine needs more than one way to write or read them.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Program {
     pub source: String,
     pub result: Value,
@@ -45,16 +53,30 @@ pub enum Measure {
     /// One run in an engine that has run before: from handing over the program to holding its
     /// result, with the isolate made, and gone again.
     Run,
+    /// The same after a [`PAUSE`], in which an engine may make the isolate for it. The harness waits, not the engine.
+    RunAfterPause,
     /// The time of one operation among `count` in a run: a run of the program less a run of
-    /// `without`, the same program that does none, divided by `count`.
+    /// `without`, the same program that does none, divided by `count`. Each of the two comes after a [`PAUSE`], so that
+    /// both or none find an isolate ready.
     PerOperation { count: u32, without: Program },
     /// From starting the engine's process to holding the result of its first run.
     NewProcess,
 }
 
+impl Measure {
+    /// Whether there is a [`PAUSE`] before each run that counts.
+    pub fn has_pauses(&self) -> bool {
+        matches!(self, Self::RunAfterPause | Self::PerOperation { .. })
+    }
+}
+
+/// Long enough for what an engine still does when a run has ended: taking its isolate down, and making the next one.
+pub const PAUSE: Duration = Duration::from_millis(10);
+
 /// Stored once per process, `len` bytes for each `Uint8Array` a program finds: those of the first are
 /// all 1, of the second 2, and so on. The program may write to them, and no other run sees that.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SharedBytes {
     pub len: usize,
 }
@@ -117,8 +139,14 @@ pub fn all() -> Vec<Scenario> {
         shared,
     };
 
-    vec![
+    let mut all = vec![
         run("empty", "fresh isolate, empty program", "", "null"),
+        after_pause(run(
+            "empty-after-pause",
+            "fresh isolate, empty program",
+            "",
+            "null",
+        )),
         Scenario {
             snapshot: Some(include_str!("../scenarios/runtime.js").into()),
             ..run(
@@ -134,6 +162,12 @@ pub fn all() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         ),
+        after_pause(run(
+            "function-after-pause",
+            "small customer function on an input",
+            &function,
+            include_str!("../scenarios/price-order.result.json"),
+        )),
         Scenario {
             is_known: true,
             ..run(
@@ -180,7 +214,32 @@ pub fn all() -> Vec<Scenario> {
             measure: Measure::NewProcess,
             ..run("first-run", "first run in a new process", "1 + 1", "2")
         },
-    ]
+    ];
+    for scenario in &mut all {
+        scenario.title += &who_is_ready(scenario);
+    }
+    all
+}
+
+fn after_pause(run: Scenario) -> Scenario {
+    Scenario {
+        measure: Measure::RunAfterPause,
+        ..run
+    }
+}
+
+/// Who has an isolate ready when a run comes. isotape's worker makes one ahead, and the table is read without the README.
+fn who_is_ready(scenario: &Scenario) -> String {
+    match scenario.measure {
+        Measure::RunAfterPause | Measure::PerOperation { .. } => format!(
+            "; before each run a pause of {} ms, in which \"to its result\" and \"from Node\" make their isolate",
+            PAUSE.as_millis()
+        ),
+        // It makes none for a snapshot, nor before the first run.
+        Measure::NewProcess => String::new(),
+        _ if scenario.snapshot.is_some() => String::new(),
+        Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
+    }
 }
 
 /// Of an expression. An empty one stands for a program that does nothing.
@@ -192,5 +251,27 @@ fn program(expression: &str, result: &str) -> Program {
         },
         result: serde_json::from_str(result).expect("the results above are JSON"),
         shared: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scenario_is_read_with_all_of_its_fields_and_no_others() {
+        for scenario in all() {
+            let whole = serde_json::to_value(&scenario).unwrap();
+            assert!(serde_json::from_value::<Scenario>(whole.clone()).is_ok());
+            for field in whole.as_object().unwrap().keys() {
+                let mut less = whole.clone();
+                less.as_object_mut().unwrap().remove(field);
+                let read = serde_json::from_value::<Scenario>(less);
+                assert!(read.is_err(), "read without {field}");
+            }
+            let mut more = whole;
+            more["new"] = Value::Null;
+            assert!(serde_json::from_value::<Scenario>(more).is_err());
+        }
     }
 }

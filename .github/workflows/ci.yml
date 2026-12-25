@@ -64,6 +64,12 @@ jobs:
       # still for ever where a debug build did not.
       - name: What loses programs, in a release build too
         run: cargo test --locked --release -p isotape-core -p isotape-worker
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
+      # The rest of bench/compare runs by hand. It speaks to the bench in JSON, which no compiler looks at.
+      - name: bench/compare still fits isotape and the bench
+        run: node bench/compare/compare.ts own
 
   # The oldest C library the worker is for, glibc 2.28. An old one opens other files and makes other system calls,
   # and the sandbox ends a process for what it does not know.
@@ -78,6 +84,32 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - name: The tests of the sandbox and the worker, built and run there
+        run: |
+          mkdir -p target ~/.cargo/registry
+          docker run --rm --init -u "$(id -u):$(id -g)" \
+            -v ~/.rustup:/rustup:ro -v ~/.cargo:/cargo -v "$PWD:/isotape" -w /isotape \
+            -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e RUSTY_V8_ARCHIVE_SHA256 \
+            "$IMAGE" /cargo/bin/cargo test --locked --no-fail-fast -p isotape-sandbox -p isotape-worker
+
+  # The newest C library there is, as Debian's unstable has it: a new one makes new system calls too. Glibc 2.41 brought a flag of
+  # `mmap` that the machines above never use. No hash here, or it would soon be an old one. So this can turn red by a new
+  # image alone. Then the sandbox has something to learn before users have that system.
+  new-c-library:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      IMAGE: docker.io/library/buildpack-deps:sid
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # What the C library does depends on the kernel too, and that is the one of the machine.
+      - name: Which ones these are
+        run: |
+          uname -r
+          docker run --rm "$IMAGE" ldd --version
       - name: The tests of the sandbox and the worker, built and run there
         run: |
           mkdir -p target ~/.cargo/registry

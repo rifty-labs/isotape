@@ -46,6 +46,10 @@ pub struct Ended {
     pub truncated: bool,
     /// Its thread is not back.
     pub stays: bool,
+    /// Its thread makes compiled forms now, and will be back.
+    pub makes_forms: bool,
+    /// `None` if its thread is not back: nobody can count them then.
+    pub calls_not_sent: Option<u32>,
     pub waited_ms: f64,
     pub wall_ms: f64,
     pub cpu_ms: f64,
@@ -90,16 +94,24 @@ impl Ended {
         };
         let (stdout, stderr) = (output(), output());
         let flags = reader.u8();
-        assert!(flags < 4, "{flags}");
+        let stays = flags & 2 != 0;
+        assert!(flags < if stays { 4 } else { 14 }, "{flags}");
+        let makes_forms = flags & 8 != 0;
+        assert!(!makes_forms || matches!(outcome, Outcome::Ok(_)));
         let ended = Self {
             outcome,
             stdout,
             stderr,
             truncated: flags & 1 != 0,
-            stays: flags & 2 != 0,
+            stays,
+            makes_forms,
             waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),
+            calls_not_sent: match flags & 4 {
+                0 => (!stays).then_some(0),
+                _ => Some(reader.varint()),
+            },
         };
         assert_eq!(reader.1, body.len(), "bytes after the end");
         ended
@@ -218,6 +230,11 @@ impl<'a> Reader<'a> {
                     .map(|_| (self.string(), self.value()))
                     .collect(),
             ),
+            // Where the longest bytes in it are. The service may do without.
+            14 => {
+                self.take(8);
+                self.value()
+            }
             tag => panic!("no value has the tag {tag}"),
         }
     }
@@ -252,6 +269,19 @@ pub fn show(value: &Model) -> String {
 
 pub fn string(text: &str) -> Model {
     Model::String(model::units(text))
+}
+
+/// An array of long bytes that are in the file, each as where it begins and how long it is.
+pub fn put_places(body: &mut Vec<u8>, places: &[(u32, u32)]) {
+    body.extend([10, places.len() as u8]);
+    for &(at, len) in places {
+        body.push(13);
+        body.extend(at.to_le_bytes());
+        body.extend(len.to_le_bytes());
+        while body.len() % 8 != len as usize % 8 {
+            body.push(0);
+        }
+    }
 }
 
 pub fn input(value: &Model) -> Input {

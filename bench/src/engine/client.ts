@@ -14,7 +14,7 @@ import type { RunOptions } from "../../../packages/isotape/src/types.ts";
 
 /** What this needs of `Scenario` in `scenarios.rs`. */
 interface Scenario {
-  readonly measure: "run" | "new_process" | { readonly per_operation: { readonly count: number; readonly without: Program } };
+  readonly measure: "run" | "run_after_pause" | "new_process" | { readonly per_operation: { readonly count: number; readonly without: Program } };
   readonly snapshot: string | null;
   readonly is_known: boolean;
   readonly shared_bytes: { readonly len: number } | null;
@@ -76,17 +76,8 @@ async function timeFirst(): Promise<number> {
   return elapsed;
 }
 
-let withoutFirst = false;
-
-async function sample(): Promise<number> {
-  if (measure === "run") return time(pool, scenario.program);
-  if (measure === "new_process") return timeFirst();
-  const { count, without } = measure.per_operation;
-  withoutFirst = !withoutFirst;
-  const first = await time(pool, withoutFirst ? without : scenario.program);
-  const second = await time(pool, withoutFirst ? scenario.program : without);
-  return (withoutFirst ? second - first : first - second) / count;
-}
+/** The other program, which does none of the operations. */
+const without = typeof measure === "object" ? measure.per_operation.without : undefined;
 
 // Code that Node has not run before is slow, and a service has. In the other scenarios the harness asks for this.
 if (measure === "new_process") for (let i = 0; i < 5; i++) await timeFirst();
@@ -96,8 +87,12 @@ for await (const line of lines) {
     process.stdout.write(execFileSync(worker, ["--v8"]));
     continue;
   }
-  const samples: number[] = [];
-  for (let left = Number(line); left > 0; left--) samples.push(await sample());
-  process.stdout.write(`${JSON.stringify(samples)}\n`);
+  const isWithout = line.startsWith("without ");
+  const program = isWithout ? without! : scenario.program;
+  const times: number[] = [];
+  for (let left = Number(isWithout ? line.slice("without ".length) : line); left > 0; left--) {
+    times.push(await (measure === "new_process" ? timeFirst() : time(pool, program)));
+  }
+  process.stdout.write(`${JSON.stringify(times)}\n`);
 }
 await pool.close(false);

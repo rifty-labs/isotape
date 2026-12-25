@@ -1,12 +1,14 @@
-import type { Buffer } from "node:buffer";
-import { ProtocolError, ValueError } from "./errors.ts";
+import { Buffer } from "node:buffer";
+import { ProtocolError } from "./errors.ts";
 import { cutBody, cutMessage, type Frame, FrameReader } from "./frame.ts";
+import { composeLoose, type Loose } from "./loose.ts";
 import {
   type Answer,
   type Call,
   CALL_ROOM,
   type Ended,
   ENDED_ROOM,
+  findLongest,
   Kind,
   type Outcome,
   type Prepare,
@@ -17,24 +19,26 @@ import {
   readTaken,
   readUnavailable,
   readWornOut,
+  type RunLimits,
   type Start,
   TAKEN_ROOM,
   type Unavailable,
+  WORN_OUT_ROOM,
   writeAnswer,
   writeHello,
   writePrepare,
   writeStart,
 } from "./messages.ts";
 import { type SharedBytesId, writeValue } from "./value.ts";
-import { compose, HEADER_BYTES, MAX_BODY, MAX_U32, TOO_LARGE } from "./wire.ts";
+import { type Apart, compose, HEADER_BYTES, type Long, MAX_U32 } from "./wire.ts";
 
 /** Setup code has no output limit of its own; this is the default of a run. */
 const PREPARE_OUTPUT_BYTES = 1024 * 1024;
 
 export type FromWorker =
-  /** The worker is up. Nothing of any program has run before this. */
+  /** The worker is up, and can run programs. Nothing of any program has run before this. */
   | { readonly type: "ready" }
-  /** The worker cannot run programs, and is about to end. */
+  /** Comes instead of `ready`: the worker cannot run programs, and is about to end. */
   | ({ readonly type: "unavailable" } & Unavailable)
   /** The worker takes nothing more. End it when nothing is left in it; it ends itself after 10 seconds. */
   | { readonly type: "leaving" }
@@ -46,9 +50,9 @@ export type FromWorker =
   | ({ readonly type: "call"; readonly run: number } & Call)
   /** The program was given answers whose messages have so many bytes together, since this was said last. */
   | { readonly type: "taken"; readonly run: number; readonly bytes: number }
-  /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays`. */
+  /** What its calls still get as an answer goes nowhere. The last message about this run, unless its thread `stays` or `makesForms`. */
   | ({ readonly type: "ended"; readonly run: number } & Ended)
-  /** The thread that stayed is back. Never comes for one that is lost. */
+  /** The thread that went on is back. Never comes for one that is lost. */
   | { readonly type: "back"; readonly run: number };
 
 /** What the worker owes for one id. */
@@ -58,6 +62,8 @@ interface Work {
   readonly hostCalls: number;
   readonly valueBytes: number;
   readonly outputBytes: number;
+  /** The limits that its environment may need more than. Undefined without one. */
+  readonly environmentIn: RunLimits | undefined;
   /** Most bytes of the state it gives. */
   readonly stateBytes: number;
   /** Most bytes of the last message. */
@@ -68,6 +74,8 @@ interface Work {
   /** Whether there was a call: then the program did run. */
   called: boolean;
   cancelled: boolean;
+  /** Whether the worker has all that began it. Before that it cannot know of it. */
+  sent: boolean;
 }
 
 const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun"] as const);
@@ -77,14 +85,15 @@ const ofStopped: ReadonlySet<Outcome["type"]> = new Set(["limit", "cancelled", "
 const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
 
 /**
- * Copies the input of a run, before it is known which process will get it. Throws `ValueError` if
- * it cannot cross.
+ * Writes the input of a run, before it is known which process will get it. Its long bytes are still to be copied, see
+ * `Loose`. Throws `ValueError` if it cannot cross.
  */
-export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8Array {
-  const body = compose((writer) => writeValue(writer, input, sharedBytesId)).subarray(HEADER_BYTES);
-  if (body.length > MAX_BODY) throw new ValueError("", TOO_LARGE);
-  return body;
+export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Loose {
+  return composeLoose((writer) => writeValue(writer, input, sharedBytesId));
 }
+
+/** Puts long bytes into the worker's file, and says where. Undefined if they have to go in the message. */
+export type Put = (long: readonly Long[]) => readonly number[] | undefined;
 
 /**
  * The service's end of the pipe to one worker process: gives the frames to write, and reads what
@@ -102,7 +111,7 @@ export function encodeInput(input: unknown, sharedBytesId: SharedBytesId): Uint8
  * A message larger than `MAX_BODY` is refused with `ValueError`, and nothing has changed then.
  */
 export class Session {
-  readonly #reader = new FrameReader();
+  readonly #reader = new FrameReader(findLongest);
   readonly #sharedBytesId: SharedBytesId;
   readonly #work = new Map<number, Work>();
   /** Runs that have ended, and whose threads are not back. No other one gets such an id. */
@@ -110,8 +119,8 @@ export class Session {
   readonly #objects = new Set<number>();
   /** The next run gets the id after this one. For tests. */
   lastRun = 0;
-  /** What the worker has said so far. */
-  #stage: "nothing" | "hello" | "of runs" | "unavailable" = "nothing";
+  /** What the worker has said of itself so far. */
+  #stage: "nothing" | "ready" | "unavailable" = "nothing";
   #leaving = false;
   #wornOut = false;
   #broken: { readonly error: unknown } | undefined;
@@ -153,6 +162,7 @@ export class Session {
       hostCalls,
       valueBytes,
       outputBytes,
+      environmentIn: start.environment === undefined ? undefined : start.limits,
       stateBytes: 0,
       endedBytes: valueBytes + outputBytes + ENDED_ROOM,
     };
@@ -169,6 +179,7 @@ export class Session {
       hostCalls: 0,
       valueBytes: 0,
       outputBytes: PREPARE_OUTPUT_BYTES,
+      environmentIn: undefined,
       stateBytes,
       endedBytes: stateBytes + PREPARE_OUTPUT_BYTES + ENDED_ROOM,
     };
@@ -176,16 +187,20 @@ export class Session {
   }
 
   /**
-   * The answer to a host call. Undefined when the run has ended: it goes nowhere. Throws
-   * `ValueError` if the value cannot cross; the call still waits for an answer then.
+   * The answer to a host call. Undefined when the run has ended or was cancelled: it goes nowhere. Throws
+   * `ValueError` if the value cannot cross; the call still waits for an answer then. `put` is asked if there are long
+   * bytes in it.
    */
-  answer(run: number, call: number, answer: Answer): Frame[] | undefined {
+  answer(run: number, call: number, answer: Answer, put?: Put): Frame[] | undefined {
     const work = this.#work.get(run);
     if (work === undefined) return undefined;
     const size = work.calls.get(call);
     if (size === undefined) throw new Error(`Host call ${call} of run ${run} is not waiting for an answer`);
-    const message = compose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
-    const frames = cutMessage(Kind.answer, run, message);
+    const loose = composeLoose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
+    // What the answer is made of can be code of the service, and that may have cancelled the run.
+    if (work.cancelled) return undefined;
+    const places = loose.long.length === 0 ? undefined : put?.(loose.long);
+    const frames = cutMessage(Kind.answer, run, places === undefined ? loose.whole() : loose.named(places));
     work.calls.delete(call);
     work.callsSize -= size;
     return frames;
@@ -197,6 +212,14 @@ export class Session {
     if (work === undefined || work.cancelled) return undefined;
     work.cancelled = true;
     return empty(Kind.cancel, run);
+  }
+
+  /**
+   * The pipe has all frames of its `start` or `prepare`. Until this is called no word about the run is taken: pieces of one
+   * would stay for good if the run is forgotten.
+   */
+  sent(run: number): void {
+    this.#work.get(run)!.sent = true;
   }
 
   /** The frames of its `start` were not written, and never will be. */
@@ -234,7 +257,7 @@ export class Session {
   receive(chunk: Buffer, deliver: (message: FromWorker) => void): void {
     if (this.#broken !== undefined) throw this.#broken.error;
     try {
-      this.#reader.receive(chunk, this.#limit, (kind, id, body) => deliver(this.#accept(kind, id, body)));
+      this.#reader.receive(chunk, this.#limit, (kind, id, body, apart) => deliver(this.#accept(kind, id, body, apart)));
     } catch (error) {
       this.#broken = { error };
       throw error;
@@ -242,22 +265,24 @@ export class Session {
   }
 
   readonly #limit = (kind: number, id: number): number => {
-    if (this.#stage === "nothing" && kind !== Kind.hello) throw new ProtocolError("no-hello");
-    if (this.#stage === "unavailable") throw new ProtocolError("out-of-order");
+    if (this.#stage !== "ready") {
+      if (this.#stage === "unavailable") throw new ProtocolError("out-of-order");
+      if (kind !== Kind.hello && kind !== Kind.unavailable) throw new ProtocolError("no-hello");
+    }
     switch (kind) {
       case Kind.hello:
       case Kind.unavailable:
-        // `unavailable` says that nothing has run, so that the caller may try again elsewhere.
-        if (id !== 0 || this.#stage !== (kind === Kind.hello ? "nothing" : "hello")) {
-          throw new ProtocolError("out-of-order");
-        }
+        // One of the two, and once. `unavailable` says that nothing has run, so that the caller may try again: from a
+        // worker that was ready it may come from a program that owns it.
+        if (id !== 0 || this.#stage === "ready") throw new ProtocolError("out-of-order");
+        // Also for a longer greeting of another version, which is `wrong-version`.
         return ENDED_ROOM;
       case Kind.leaving:
         if (id !== 0 || this.#leaving) throw new ProtocolError("out-of-order");
-        return ENDED_ROOM;
+        return 0;
       case Kind.wornOut:
         if (id !== 0 || !this.#takesMore) throw new ProtocolError("out-of-order");
-        return ENDED_ROOM;
+        return WORN_OUT_ROOM;
       case Kind.back:
         if (!this.#staying.has(id)) throw new ProtocolError("unknown-run");
         return 0;
@@ -279,11 +304,13 @@ export class Session {
     }
   };
 
-  #accept(kind: number, id: number, body: Buffer): FromWorker {
+  #accept(kind: number, id: number, body: Buffer, apart: Apart | undefined): FromWorker {
     switch (kind) {
       case Kind.hello:
         readHello(body);
-        this.#stage = "hello";
+        this.#noPieces(Kind.hello);
+        this.#noPieces(Kind.unavailable);
+        this.#stage = "ready";
         return { type: "ready" };
       case Kind.unavailable: {
         const unavailable = readUnavailable(body);
@@ -292,12 +319,12 @@ export class Session {
       }
       case Kind.leaving:
         readLeaving(body);
-        this.#stage = "of runs";
+        this.#noPieces(Kind.wornOut);
         this.#leaving = true;
         return { type: "leaving" };
       case Kind.wornOut: {
         const tenant = readWornOut(body);
-        this.#stage = "of runs";
+        this.#noPieces(Kind.wornOut);
         this.#wornOut = true;
         return { type: "worn-out", tenant };
       }
@@ -305,22 +332,23 @@ export class Session {
         this.#staying.delete(id);
         return { type: "back", run: id };
       case Kind.call:
-        this.#stage = "of runs";
-        return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body) };
+        return { type: "call", run: id, ...this.#acceptCall(this.#expect(id), body, apart) };
       case Kind.taken:
-        this.#stage = "of runs";
         this.#expect(id);
         return { type: "taken", run: id, bytes: readTaken(body) };
-      default:
-        this.#stage = "of runs";
-        return { type: "ended", run: id, ...this.#acceptEnded(id, body) };
+      default: {
+        const ended = this.#acceptEnded(id, body, apart);
+        const { outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent } = ended;
+        // By name: for fields that are spread into an object V8 allocates again after every three.
+        return { type: "ended", run: id, outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent };
+      }
     }
   }
 
-  #acceptCall(work: Work, body: Buffer): Call {
+  #acceptCall(work: Work, body: Buffer, apart: Apart | undefined): Call {
     if (work.calls.size >= work.hostCalls) throw new ProtocolError("too-many-calls");
     // The arguments of all calls in flight share one limit.
-    const call = readCall(body, work.valueBytes - work.callsSize);
+    const call = readCall(body, work.valueBytes - work.callsSize, apart);
     if (call.fn >= work.functions) throw new ProtocolError("unknown-call");
     if (work.calls.has(call.call)) throw new ProtocolError("call-in-use");
     work.calls.set(call.call, call.size);
@@ -329,27 +357,35 @@ export class Session {
     return call;
   }
 
-  #acceptEnded(id: number, body: Buffer): Ended {
+  #acceptEnded(id: number, body: Buffer, apart: Apart | undefined): Ended {
     const work = this.#expect(id);
     // It overtook the pieces of another one, which would stay in memory for good.
     if (this.#reader.isPartial(Kind.ended, id)) throw new ProtocolError("out-of-order");
-    const ended = readEnded(body, work.valueBytes);
+    const ended = readEnded(body, work.valueBytes, apart);
     const { outcome } = ended;
     const { type } = outcome;
     if (
       !work.outcomes.has(type) ||
       (type === "cancelled" && !work.cancelled) ||
       (type === "not-begun" && this.#takesMore) ||
+      (type === "limits-too-small" && !needsMore(outcome, work.environmentIn)) ||
       (work.called && nothingRan.has(type)) ||
-      (ended.stays && !ofStopped.has(type))
+      (ended.stays && !ofStopped.has(type)) ||
+      // The first call always has room.
+      (!work.called && (ended.callsNotSent ?? 0) > 0)
     ) {
       throw new ProtocolError("out-of-order");
     }
     if (ended.stdout.length + ended.stderr.length > work.outputBytes) throw new ProtocolError("too-large");
     if (outcome.type === "environment" && outcome.state.length > work.stateBytes) throw new ProtocolError("too-large");
     this.#work.delete(id);
-    if (ended.stays) this.#staying.add(id);
+    if (ended.stays || ended.makesForms) this.#staying.add(id);
     return ended;
+  }
+
+  /** Of a message that may not come any more: they would stay for good. */
+  #noPieces(kind: number): void {
+    if (this.#reader.isPartial(kind, 0)) throw new ProtocolError("out-of-order");
   }
 
   get #takesMore(): boolean {
@@ -358,12 +394,12 @@ export class Session {
 
   #expect(id: number): Work {
     const work = this.#work.get(id);
-    if (work === undefined) throw new ProtocolError("unknown-run");
+    if (work === undefined || !work.sent) throw new ProtocolError("unknown-run");
     return work;
   }
 
   #add(
-    work: Omit<Work, "calls" | "callsSize" | "called" | "cancelled">,
+    work: Omit<Work, "calls" | "callsSize" | "called" | "cancelled" | "sent">,
     kind: number,
     message: Buffer,
     tail?: Uint8Array,
@@ -375,7 +411,7 @@ export class Session {
     while (this.#work.has(run) || this.#staying.has(run));
     const frames = cutMessage(kind, run, message, tail);
     this.lastRun = run;
-    this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false });
+    this.#work.set(run, { ...work, calls: new Map(), callsSize: 0, called: false, cancelled: false, sent: false });
     return { run, frames };
   }
 
@@ -390,6 +426,12 @@ export class Session {
   }
 }
 
+/** Whether an environment that needs so much does not fit. False if there is none. */
+function needsMore(least: Pick<RunLimits, "heapMiB" | "buffersMiB">, limits: RunLimits | undefined): boolean {
+  return limits !== undefined && (least.heapMiB > limits.heapMiB || least.buffersMiB > limits.buffersMiB);
+}
+
+/** Not in a buffer that others share: it would keep all of that while it waits, and nobody counts how many `release` do. */
 function empty(kind: number, id: number): Frame[] {
-  return cutMessage(kind, id, compose(() => {}));
+  return cutMessage(kind, id, Buffer.allocUnsafeSlow(HEADER_BYTES));
 }

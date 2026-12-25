@@ -56,7 +56,7 @@ function write(message: (typeof vectors.toWorker)[number]["message"]): Buffer {
     case "hello":
       return body(writeHello);
     case "start":
-      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes)]);
+      return Buffer.concat([body((writer) => writeStart(writer, message)), encodeInput(build(message.input), noSharedBytes).whole().subarray(HEADER_BYTES)]);
     case "answer": {
       const answer: Answer = {
         type: message.answer,
@@ -93,6 +93,8 @@ for (const { name, kind, body: bytes, message } of vectors.toService) {
       expected.stdout = hex(expected.stdout);
       expected.stderr = hex(expected.stderr);
       expected.stays ??= false;
+      expected.makesForms ??= false;
+      expected.callsNotSent ??= expected.stays ? undefined : 0;
       const { outcome } = expected;
       if (outcome.type === "ok") outcome.value = build(outcome.value);
       if (outcome.type === "environment") outcome.state = hex(outcome.state);

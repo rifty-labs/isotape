@@ -10,9 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { workerBinary } from "../src/binary.ts";
+import { bytesTaken } from "../src/bytes-file.ts";
 import { Child, type ChildOwner } from "../src/child.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { WorkerProcess } from "../src/process.ts";
+import type { Run } from "../src/run.ts";
 import { type Asker, Starter } from "../src/starter.ts";
 import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
@@ -56,6 +59,7 @@ function note() {
   const stdin = Promise.withResolvers<Socket>();
   const pipes: Socket[] = [];
   const asker: Asker = {
+    started: () => {},
     piped: (name, pipe) => {
       pipes.push(pipe);
       if (name === "stdin") stdin.resolve(pipe);
@@ -254,7 +258,7 @@ test("why the starter has ended a worker is said, also if the worker's output en
   const says = {
     start: (whom, asker) => {
       heard = asker;
-      return starter.start(whom, { piped: (name, pipe) => asker.piped(name, pipe), ended() {}, failed() {} });
+      return starter.start(whom, { started: (hasFile) => asker.started(hasFile), piped: (name, pipe) => asker.piped(name, pipe), ended() {}, failed() {} });
     },
   } as Starter;
   const ready = Promise.withResolvers<void>();
@@ -342,12 +346,12 @@ const onMac = { ...time, skip: !isMac && "Linux tells shared bytes from others: 
 /** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
 const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
 
-/** 800 MiB, within its limits if they say so. */
+/** 800 MiB, within its limits if they say so. It needs them after it has waited too, else isotape has them collected. */
 const takesMuch = `
   export default (_, host) => {
     const kept = [];
     for (let i = 0; i < 80; i++) kept.push(new Uint8Array(10 << 20).fill(1));
-    return host.wait(kept.length);
+    return host.wait(kept.length).then(() => kept.length);
   };
 `;
 
@@ -372,6 +376,32 @@ test("a worker with too much for a machine short of memory is ended with the run
     );
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+});
+
+test("the file of a worker that is ended for its memory gives its room back, and the next long input has it", { ...time, skip: isMac && "macOS has no such files" }, async (t) => {
+  const level = join(folder, "short-with-a-file");
+  writeFileSync(level, "2");
+  const pool = new Pool(readPoolOptions({}), withLevel(level));
+  t.after(() => pool.close(true));
+  const places: number[] = [];
+  const { start } = WorkerProcess.prototype;
+  t.mock.method(WorkerProcess.prototype, "start", function (this: WorkerProcess, run: Run) {
+    start.call(this, run);
+    places.push(run.places.length);
+  });
+  // Until one is up the service does not know that workers can have a file.
+  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  const input = new Uint8Array(20 << 20).fill(7);
+  const wait = () => new Promise<never>(() => {});
+  const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, input, host: { wait }, limits: { buffersMiB: 1000 } }));
+  assert.equal(bytesTaken(), input.length);
+  const result = await takes;
+  assert.ok(result.status === "lost" && result.reason.includes("short of memory"), JSON.stringify(result));
+  await until(() => bytesTaken() === 0);
+  const code = "export default (x) => [x.length, x.every((byte) => byte === 7)]";
+  const next = await pool.run(readRunOptions({ tenant: "a", code, input }));
+  assert.ok(next.status === "ok", JSON.stringify(next));
+  assert.deepEqual([next.value, bytesTaken(), places], [[input.length, true], input.length, [0, 1, 1]]);
 });
 
 test("in the default placement a tenant that takes too much loses its own worker, and its neighbour runs on", time, async (t) => {
@@ -598,6 +628,7 @@ test("a service whose first start has no room for the pipes can end by itself", 
     import { closeSync, openSync } from "node:fs";
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     const starter = new Starter(workerBinary());
     const open = [];
     try {
@@ -607,7 +638,7 @@ test("a service whose first start has no room for the pipes can end by itself", 
     for (let i = 0; i < 11; i++) closeSync(open.pop());
     let said = "started";
     try {
-      starter.start("one", { piped() {}, ended() {}, failed() {} }).keepsService(false);
+      starter.start("one", deaf).keepsService(false);
     } catch (error) {
       said = error.message;
     }
@@ -647,11 +678,12 @@ test("what one start has left is what the next one finds, also when pipes come i
     import { closeSync, openSync } from "node:fs";
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     const starter = new Starter(workerBinary());
     const start = (piped) => {
       const ended = Promise.withResolvers();
       const pipes = [];
-      const asker = { piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
+      const asker = { ...deaf, piped: (_, pipe) => (pipes.push(pipe), piped(pipes)), ended: ended.resolve, failed: ended.resolve };
       starter.start("one", asker).keepsService(true);
       return ended.promise;
     };
@@ -697,6 +729,7 @@ test("what comes from it is not in the context of the caller that started it", t
   const ended = Promise.withResolvers<void>();
   storage.run("the first caller", () => {
     const worker = starter.start("one", {
+      started: () => {},
       piped: (name) => {
         if (name !== "stdin") return;
         seen.push(storage.getStore());
@@ -718,6 +751,7 @@ test("what the caller that started it has in its context is not kept, in both wa
     import { AsyncLocalStorage } from "node:async_hooks";
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     import { left } from "./garbage.ts";
     const storage = new AsyncLocalStorage();
     const starter = new Starter(workerBinary());
@@ -725,7 +759,7 @@ test("what the caller that started it has in its context is not kept, in both wa
       const store = {};
       await storage.run(store, () => {
         const { promise, resolve } = Promise.withResolvers();
-        const asked = starter.start("one", { piped() {}, ended: resolve, failed: resolve });
+        const asked = starter.start("one", { ...deaf, ended: resolve, failed: resolve });
         asked.keepsService(true);
         asked.kill();
         return promise;
@@ -749,10 +783,11 @@ test("one who throws when the starter has died does not keep the others from hea
   const script = `
     import { workerBinary } from "../src/binary.ts";
     import { Starter } from "../src/starter.ts";
+    import { deaf } from "./deaf.ts";
     process.on("uncaughtException", ({ message }) => console.log(message));
     const starter = new Starter(workerBinary());
     for (const name of ["first", "second"]) {
-      const worker = starter.start("one", { piped() {}, ended() {}, failed() { throw new Error(name); } });
+      const worker = starter.start("one", { ...deaf, failed() { throw new Error(name); } });
       // Nothing else does.
       worker.keepsService(true);
     }

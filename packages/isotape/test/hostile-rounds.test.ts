@@ -19,12 +19,11 @@ import { writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
-import { cases, limit, pattern, Random } from "./protocol/random.ts";
+import { cases, limit, pattern, patternOf, Random } from "./protocol/random.ts";
 
 const RUNS = 60;
 const LARGE = 1 << 20;
 const HOST_CALLS = 4;
-const large = pattern(LARGE);
 
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
 after(() => rmSync(folder, { recursive: true }));
@@ -86,6 +85,8 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
   const start = (i: number) => {
     const tenant = `tenant ${random.below(4)}`;
     const token = `${tenant}, run ${i}`;
+    // Its own, so that those of another run show.
+    const large = patternOf(token, LARGE);
     const controller = new AbortController();
     let [calls, atWork] = [0, 0];
     const host = (fn: number) => async (value: unknown, context: HostContext): Promise<unknown> => {
@@ -127,7 +128,7 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
     const request = readRunOptions({
       tenant,
       code: begins.includes(token) ? begins.padEnd(3 << 20, "x") : begins,
-      input: { token, begins, large: random.below(8) === 0 ? large : undefined },
+      input: { token, begins, large: random.below(3) === 0 ? large : undefined },
       host: { one: host(0), two: host(1) },
       signal: controller.signal,
       limits: { wallMs: random.pick([50, 5000]), hostCalls: HOST_CALLS, valueBytes: LARGE, outputBytes: 1000 },
@@ -155,6 +156,9 @@ async function play(t: TestContext, seed: number, wrong: string[], counts: Count
         const isRight = /^[\x20-\x7e]{1,500}$/.test(ours) && /^[\x20-\x7e]{0,300}$/.test(its);
         if (!isRight) wrong.push(`${token}: odd reason: ${JSON.stringify(result.reason.slice(0, 2000))}`);
       }
+      // Its first call may have come too late, if it was cancelled.
+      const noneCame = calls === 0 && !controller.signal.aborted;
+      if (noneCame && (result.callsNotSent ?? 0) > 0) wrong.push(`${token} left calls unsent, and sent none`);
       const { stdout, stderr } = result.output;
       const hasOutput = result.status !== "lost" && result.status !== "cancelled";
       if ((hasOutput || stdout + stderr !== "") && !(stdout === `${token} out` && stderr === `${token} err`)) {
@@ -245,4 +249,7 @@ test("a worker taken over reaches no other run, and none stays open", limit(300_
   }
   t.diagnostic(`${counts.calls} calls, ${counts.values} values, ${JSON.stringify(counts.ends)}`);
   assert.ok(counts.calls > count && counts.values > count);
+  // Else nobody looked whether such places are kept.
+  t.diagnostic(`${seen.kept} looks at places of programs that go on`);
+  if (process.platform === "linux") assert.ok(seen.kept > count);
 });

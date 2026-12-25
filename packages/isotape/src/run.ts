@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { badOption, ErrorForGuest, IsotapeError } from "./errors.ts";
 import { cannotCross, type RunRequest } from "./options.ts";
+import type { Place } from "./bytes-file.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
 import type { Answer, Call, Ended, Frame } from "./protocol/index.ts";
@@ -72,7 +73,9 @@ export class Run {
   #reject!: (error: unknown) => void;
   /** Set when nothing more may come of it: no answer, no error, no second result. */
   settled = false;
-  /** Whether the caller has asked for its end. */
+  /** Whether the caller has asked for its end. No function is called from then on. */
+  unwanted = false;
+  /** Whether its process knows of that: later, if the pool was in the middle of a step. */
   cancelled = false;
   /** On the caller's signal. */
   listener: Disposable | undefined;
@@ -86,6 +89,10 @@ export class Run {
   texts: readonly Text[] = [];
   /** Those the input names, and those its host functions have returned. Its process may name them until it leaves. */
   sharedBytes: Set<Shared> | undefined;
+  /** Of the file of its process. Those of its input come first. */
+  places: Place[] = [];
+  /** What its host functions have returned takes so much of them. */
+  answersInFile = 0;
   /** Messages after `start` that the pipe has not been given whole. */
   unsent = 0;
   lastAnswer: Outgoing | undefined;
@@ -97,6 +104,8 @@ export class Run {
   heldAnswers: HeldAnswer[] = [];
   /** Host calls that have come and whose functions were not called yet. */
   readonly unstarted: Call[] = [];
+  /** Host calls that came when the caller had asked for its end. Their functions are not called. */
+  #lateCalls = 0;
   /** How many processes it has been given to. */
   handed = 0;
   /** How many of them were spare ones that never were up. */
@@ -129,11 +138,18 @@ export class Run {
 
   /** Host calls the worker cannot have an answer to yet. */
   get openCalls(): number {
-    return this.#calls.size + this.unsent + this.heldAnswers.length;
+    return this.#calls.size + this.unsent + this.heldAnswers.length + this.#lateCalls;
   }
 
   called({ call, fn }: Call): void {
-    this.#calls.set(call, this.request.hostNames[fn]!);
+    if (this.cancelled) this.#lateCalls++;
+    else this.#calls.set(call, this.request.hostNames[fn]!);
+  }
+
+  /** It had come, but the caller asked for the end before its function was called. */
+  tooLate({ call }: Call): void {
+    this.#calls.delete(call);
+    this.#lateCalls++;
   }
 
   answered(call: number): void {
@@ -177,25 +193,28 @@ export class Run {
   end(ended: Ended): void {
     const { outcome, wallMs, cpuMs } = ended;
     const { limits } = this.request;
-    const base = {
-      hostErrors: this.#hostErrors,
-      output: outputOf(ended),
-      usage: { waitedMs: this.startedAt - this.#called + ended.waitedMs, wallMs, cpuMs },
-    };
+    // Each result names them again: for fields that are spread into an object V8 allocates again after every three.
+    const hostErrors = this.#hostErrors;
+    const callsNotSent = ended.callsNotSent === undefined ? undefined : ended.callsNotSent + this.#lateCalls;
+    const output = outputOf(ended);
+    const usage = { waitedMs: this.startedAt - this.#called + ended.waitedMs, wallMs, cpuMs };
     switch (outcome.type) {
       case "ok":
-        return this.#settle({ status: "ok", value: outcome.value, ...base });
+        return this.#settle({ status: "ok", value: outcome.value, hostErrors, callsNotSent, output, usage });
       case "error":
-        return this.#settle({ status: "error", error: outcome.error, ...base });
+        return this.#settle({ status: "error", error: outcome.error, hostErrors, callsNotSent, output, usage });
       case "limit":
         return this.#settle({
           status: "limit",
           limit: outcome.limit,
           waitingFor: [...new Set(this.#calls.values())],
-          ...base,
+          hostErrors,
+          callsNotSent,
+          output,
+          usage,
         });
       case "cancelled":
-        return this.#settle({ status: "cancelled", ...base });
+        return this.#settle({ status: "cancelled", hostErrors, callsNotSent, output, usage });
       case "input-too-large":
         return this.reject(
           new IsotapeError(
@@ -223,12 +242,14 @@ export class Run {
       status: "cancelled",
       output: noOutput(),
       hostErrors: this.#hostErrors,
+      callsNotSent: 0,
       usage: { waitedMs: performance.now() - this.#called, wallMs: 0, cpuMs: 0 },
     });
   }
 
   lose(alone: boolean, reason: string): void {
-    this.#settle({ status: "lost", alone, reason, output: noOutput(), hostErrors: this.#hostErrors });
+    const hostErrors = this.#hostErrors;
+    this.#settle({ status: "lost", alone, reason, output: noOutput(), hostErrors, callsNotSent: undefined });
   }
 
   #settle(result: RunResult): void {

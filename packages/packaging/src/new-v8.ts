@@ -67,11 +67,15 @@ async function ask(path: string): Promise<Response> {
   return answer;
 }
 
-/** The number of V8 itself. The README of each crate has it. */
-async function v8Of(crate: string): Promise<string> {
-  const v8 = /V8 Version: (\d+(?:\.\d+){2,3})/.exec(await (await ask(`/${crate}/readme`)).text())?.[1];
-  if (v8 === undefined) throw new Error(`the README of v8 ${crate} does not say which V8 it has`);
+/** The number of V8 itself, from the README of a crate, which crates.io gives as HTML. */
+export function v8InReadme(crate: string, readme: string): string {
+  const v8 = /V8 Version: ([^\s<]*)/.exec(readme)?.[1];
+  if (v8 === undefined || !/^\d+(\.\d+){2,3}$/.test(v8)) throw new Error(`the README of v8 ${crate} does not say which V8 it has`);
   return v8;
+}
+
+async function v8Of(crate: string): Promise<string> {
+  return v8InReadme(crate, await (await ask(`/${crate}/readme`)).text());
 }
 
 if (import.meta.main) {

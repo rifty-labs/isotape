@@ -1,7 +1,7 @@
 use crate::{
     EncodeError, EncodedValue, Frame, Source, Str, Violation, frames,
+    value::write_value_for_service,
     wire::{ALIGNMENT, Reader, put_bytes, put_text, put_varint, varint_len},
-    write_value,
 };
 
 /// Raised with every change of the format; both sides must have the same.
@@ -116,7 +116,7 @@ pub struct Start<'a> {
     /// Output kept, both streams together.
     pub output_bytes: u32,
     /// The largest size of a result, and of the arguments of all host calls in flight together: see
-    /// [`write_value`].
+    /// [`write_value`](crate::write_value).
     pub value_bytes: u32,
     /// Host calls in flight at once.
     pub host_calls: u32,
@@ -254,7 +254,8 @@ fn read_limits(reader: &mut Reader<'_>) -> Result<SetupLimits, Violation> {
     })
 }
 
-/// The first message, before any program runs. Kind [`Kind::Hello`], id 0.
+/// The first message, before any program runs. From a worker it says that programs can run in it, and one where they
+/// cannot sends [`write_unavailable`] instead. Kind [`Kind::Hello`], id 0.
 pub fn write_hello() -> Vec<u8> {
     [GREETING.as_slice(), &PROTOCOL_VERSION.to_le_bytes()].concat()
 }
@@ -268,8 +269,8 @@ pub enum Unavailable {
     Other,
 }
 
-/// The last message of a worker that cannot run programs. `message` names the missing feature or
-/// has the system's reason. Kind [`Kind::Unavailable`], id 0.
+/// The only message of a worker that cannot run programs, instead of its greeting. `message` names the missing
+/// feature or has the system's reason. Kind [`Kind::Unavailable`], id 0.
 pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
     let mut body = vec![what as u8];
     put_text(&mut body, message, MAX_ERROR_TEXT);
@@ -301,7 +302,7 @@ pub fn write_call<S: Source>(
     body.clear();
     put_varint(body, call);
     put_varint(body, function);
-    write_value(body, source, value, most)
+    write_value_for_service(body, source, value, most)
 }
 
 /// The program was given answers whose messages have `bytes` bytes together, since this was said last. At least
@@ -382,6 +383,8 @@ pub struct Usage {
 pub struct Ended<'a> {
     body: &'a mut Vec<u8>,
     stays: bool,
+    makes_forms: bool,
+    calls_not_sent: u32,
 }
 
 impl<'a> Ended<'a> {
@@ -394,8 +397,13 @@ impl<'a> Ended<'a> {
     ) -> Result<Self, EncodeError> {
         body.clear();
         body.push(0);
-        write_value(body, source, value, most)?;
-        Ok(Self { body, stays: false })
+        write_value_for_service(body, source, value, most)?;
+        Ok(Self {
+            body,
+            stays: false,
+            makes_forms: false,
+            calls_not_sent: 0,
+        })
     }
 
     /// It ended in another way.
@@ -440,7 +448,12 @@ impl<'a> Ended<'a> {
             }
             Outcome::NotBegun => body.push(8),
         }
-        Self { body, stays: false }
+        Self {
+            body,
+            stays: false,
+            makes_forms: false,
+            calls_not_sent: 0,
+        }
     }
 
     /// The program did not stop, and its thread goes on. If it comes back, [`Kind::Back`] says so, with the id of the
@@ -453,18 +466,49 @@ impl<'a> Ended<'a> {
         }
     }
 
+    /// The program finished with a value, and its thread goes on for a while: it makes the compiled forms that the next runs
+    /// start from. [`Kind::Back`] comes when it is done, as after [`staying`](Self::staying).
+    #[must_use]
+    pub fn making_forms(self) -> Self {
+        Self {
+            makes_forms: true,
+            ..self
+        }
+    }
+
+    /// Host calls of the program that were never sent, because they still waited for room when it ended. Without
+    /// this: none. If the program is [`staying`](Self::staying), nobody can count them, and the message says no number.
+    #[must_use]
+    pub fn calls_not_sent(self, calls: u32) -> Self {
+        Self {
+            calls_not_sent: calls,
+            ..self
+        }
+    }
+
     /// Adds what the program printed, at most [`Start::output_bytes`] or
     /// [`PREPARE_OUTPUT_BYTES`] together, and its times. The message is complete then.
     pub fn finish(self, stdout: &[u8], stderr: &[u8], truncated: bool, usage: Usage) {
         let body = self.body;
         // Exactly: doubling a large body could be more than a worker can get at once.
         let printed = [stdout, stderr].map(|it| varint_len(it.len()) + it.len());
-        body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>());
+        // Most programs leave none, and their message is no byte longer for it.
+        let calls = Some(self.calls_not_sent).filter(|&calls| calls > 0 && !self.stays);
+        let more = calls.map_or(0, |calls| varint_len(calls as usize));
+        body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>() + more);
         put_bytes(body, stdout);
         put_bytes(body, stderr);
-        body.push(u8::from(truncated) | u8::from(self.stays) << 1);
+        body.push(
+            u8::from(truncated)
+                | u8::from(self.stays) << 1
+                | u8::from(calls.is_some()) << 2
+                | u8::from(self.makes_forms) << 3,
+        );
         for ms in [usage.waited_ms, usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
+        }
+        if let Some(calls) = calls {
+            put_varint(body, calls);
         }
     }
 }

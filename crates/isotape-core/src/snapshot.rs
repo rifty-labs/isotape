@@ -12,7 +12,7 @@ use crate::malloc::Account;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, Lost, V8_FLAGS, counts, pages, views, wasm};
+use crate::{Error, Lost, V8_FLAGS, counts, engine, pages, views, wasm};
 
 const MIB: usize = 1024 * 1024;
 
@@ -220,7 +220,7 @@ impl Snapshot {
         // Only to see what is opened. It goes after the isolate.
         let share = Claim::new(Limits::MIN_HEAP_BYTES, Held::default())
             .map_err(|error| error.to_string())?
-            .take(&account, || false)
+            .take(&account, || false, || ())
             .ok_or("The process is about to end.")?;
         let _inside = share.enter();
         let mut isolate = counts::isolate_from_a_state(params);
@@ -288,6 +288,10 @@ const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not s
 /// a setup can make say when it changes. Data of the setup can hold the same bytes. That is refused too:
 /// telling the two apart would take V8's own reader, and a mistake there would end the processes of programs.
 fn has_lost_contents(blob: &[u8]) -> bool {
+    const _: () = assert!(
+        engine::is_v8([15, 8, 62, 23]),
+        "another V8: look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
+    );
     const SHELL: [u8; 9] = [0x01, 0x07, 0x39, 0x10, 0x60, 0, 0, 0, 0];
     // SAFETY: both ranges are what the slices say, and nothing is written.
     let found = unsafe {

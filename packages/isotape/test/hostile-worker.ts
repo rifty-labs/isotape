@@ -3,13 +3,17 @@
  * puts into every message what came in with the run that message is about. So the service can tell when it takes one
  * for another run's. Then, at random, it breaks the protocol, stops or dies. It runs no program.
  */
-import { closeSync, writeSync } from "node:fs";
+import { closeSync, readSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { FrameReader, MAX_PAYLOAD } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
-import { pattern, Random } from "./protocol/random.ts";
+import { pattern, patternOf, Random } from "./protocol/random.ts";
+import { writeWorkerValue } from "./protocol/worker-value.ts";
+
+/** From so many bytes on an array has its place named in front of the value. */
+const LONG = 64 * 1024;
 
 const [, , seed] = process.argv;
 const { ppid } = process;
@@ -26,6 +30,7 @@ interface Run {
   readonly valueBytes: number;
   /** Calls without an answer. */
   readonly open: Map<number, { readonly size: number; readonly seed: number }>;
+  hasCalled: boolean;
   cancelled: boolean;
   /** Bytes of answers that it has not said it took. */
   taken: number;
@@ -34,8 +39,10 @@ interface Run {
 const runs = new Map<number, Run>();
 /** Those it has ended. */
 const over: Run[] = [];
-/** Those of them whose threads go on. */
+/** Those of them whose threads go on, or make forms. */
 const staying: number[] = [];
+/** The long bytes each run was given, and where in the file: until its end is said, or its thread is back. */
+const places = new Map<number, { readonly at: number; readonly bytes: Uint8Array }[]>();
 const texts = new Map<number, string>();
 let tenant: string | undefined;
 /** What the service calls it. */
@@ -112,7 +119,11 @@ function valueOf(run: Run, fn?: number, length = random.below(12) === 0 ? 200_00
   return { value, seed, size: readValue(new Reader(writer.finish().subarray(HEADER_BYTES)), Infinity).size };
 }
 
-const write = (writer: Writer, value: unknown) => writeValue(writer, value, () => undefined);
+/** With where its long bytes are in front, or without. */
+function write(writer: Writer, value: unknown): void {
+  if (random.below(4) === 0) writeValue(writer, value, () => undefined);
+  else writeWorkerValue(writer, value);
+}
 
 interface Call {
   readonly id?: number;
@@ -132,6 +143,7 @@ function call(run: Run, over: Call = {}): void {
   if (!deaf && over.anyway !== true && used + size > run.valueBytes) return;
   const id = over.id ?? nextCall++;
   run.open.set(id, { size, seed });
+  run.hasCalled = true;
   send(Kind.call, run.id, (writer) => {
     writer.varint(id);
     writer.varint(fn);
@@ -140,18 +152,22 @@ function call(run: Run, over: Call = {}): void {
 }
 
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
-function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false): void {
+function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false, makesForms = false): void {
   runs.delete(run.id);
+  // A second end does not count: with the first one the places may be another run's. A thread that makes forms reads none.
+  if (!stays || over.includes(run)) places.delete(run.id);
   over.push(run);
-  if (stays) staying.push(run.id);
+  if (stays || makesForms) staying.push(run.id);
   send(Kind.ended, run.id, (writer) => {
     outcome(writer);
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
-    writer.u8(random.below(2) + (stays ? 2 : 0));
+    const callsNotSent = !stays && run.hasCalled ? random.pick([0, 3, 0xffff_ffff]) : 0;
+    writer.u8(random.below(2) + (stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0) + (makesForms ? 8 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
+    if (callsNotSent > 0) writer.varint(callsNotSent);
   });
 }
 
@@ -183,7 +199,7 @@ function finish(run: Run): void {
   end(run, (writer) => {
     writer.u8(0);
     write(writer, value);
-  });
+  }, "", false, random.below(3) === 0);
 }
 
 function take(run: Run, bytes = run.taken): void {
@@ -216,6 +232,16 @@ const attacks: ((run: Run) => void)[] = [
     for (let i = 0; i <= run.hostCalls; i++) call(run);
   },
   (run) => send(Kind.call, run.id, (writer) => (writer.varint(nextCall++), writer.varint(0), write(writer, new Uint8Array(run.valueBytes)))),
+  // Its long bytes are not where it says.
+  (run) => {
+    const { value } = valueOf(run, 0, LONG);
+    const lie = random.pick([{ at: 8 }, { at: 2 ** 32 - 8 }, { length: 2 * LONG }, { length: LONG - 8 }]);
+    send(Kind.call, run.id, (writer) => {
+      writer.varint(nextCall++);
+      writer.varint(0);
+      writeWorkerValue(writer, value, (longest) => ({ ...longest, ...lie }));
+    });
+  },
   // Each fits, all together do not. At once, or the first has its answer before the next one is there.
   (run) => {
     for (let i = 0; i < 3; i++) call(run, { length: run.valueBytes >> 1, anyway: true });
@@ -244,6 +270,8 @@ const attacks: ((run: Run) => void)[] = [
   },
   (run) => begin(run, random.pick([Kind.call, Kind.ended]), random.pick([run.valueBytes + 100, 4 * run.valueBytes])),
   (run) => (begin(run, Kind.ended, run.valueBytes), begin(run, Kind.call, run.valueBytes)),
+  // Of the run that comes next, if this one's end makes room for it.
+  (run) => (finish(run), begin({ ...run, id: Math.max(run.id, ...runs.keys()) + 1 }, random.pick([Kind.call, Kind.ended]), run.valueBytes)),
   () => output.write(Buffer.from(Array.from({ length: 1 + random.below(40) }, () => random.below(256)))),
   () => (output.write(Buffer.alloc(1 + random.below(HEADER_BYTES - 1), Kind.call)), setImmediate(() => process.exit())),
   // It leaves, goes on with the runs it has, and hands back what comes.
@@ -253,6 +281,8 @@ const attacks: ((run: Run) => void)[] = [
   () => staying.length > 0 && (staying.push(staying[0]!), comeBack(), comeBack()),
   (run) => send(Kind.back, random.pick([0, run.id, run.id + 1000])),
   (run) => end(run, nothing(random.pick([5, 8]), 1, 1), "", true),
+  // Only a program that has finished has forms made, and its thread cannot go on as well.
+  (run) => end(run, nothing(random.pick([3, 8])), "", random.below(2) === 0, true),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),
@@ -284,7 +314,13 @@ function wearOut(): void {
 }
 
 function comeBack(): void {
-  send(Kind.back, staying.splice(random.below(staying.length), 1)[0]!);
+  const [id] = staying.splice(random.below(staying.length), 1);
+  // It could have read there until now.
+  for (const { at, bytes } of places.get(id!) ?? []) {
+    if (Buffer.compare(inFile(at, bytes.length), bytes) !== 0) wrong("the bytes of a program that goes on are not there any more");
+  }
+  places.delete(id!);
+  send(Kind.back, id!);
 }
 
 function act(run: Run): void {
@@ -297,9 +333,22 @@ function act(run: Run): void {
 }
 
 const reader = new FrameReader();
+
+/** Long bytes, as a worker finds them. */
+function inFile(at: number, length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  if (readSync(3, bytes, 0, length, at) !== length) wrong("a place lies behind the end of the file");
+  return bytes;
+}
+
 input.on("data", (chunk: Buffer) =>
   reader.receive(chunk, () => Infinity, (kind, id, body) => {
     const message = new Reader(body);
+    message.file = (at, length) => {
+      const bytes = inFile(at, length);
+      if (!over.some((run) => run.id === id)) places.set(id, [...(places.get(id) ?? []), { at, bytes }]);
+      return bytes;
+    };
     switch (kind) {
       case Kind.text:
         texts.set(id, message.string(0));
@@ -337,15 +386,19 @@ function onStart(id: number, message: Reader): void {
   for (let i = 0; i < functions; i++) message.string(0);
   while (message.position % 8 !== 0) message.u8();
   const { token, begins, large } = readValue(message, Infinity).value as { token: string; begins: string; large?: Uint8Array };
-  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${token} gets an input that was changed`);
+  if (large !== undefined && Buffer.compare(large, patternOf(token, large.length)) !== 0) wrong(`${token} gets an input that was changed`);
   // `tenant 3, run 17`
   const of = token.split(",")[0]!;
   if (tenant === undefined) [tenant, number] = [of, calledSo];
   if (number !== calledSo) wrong(`${tenant} has two numbers`);
   if (tenant !== of) wrong(`a process of ${tenant} gets a run of ${of}`);
   if (texts.get(code)?.startsWith(begins) !== true) wrong(`${token} gets another one's text`);
-  const run = { id, token, functions, hostCalls, valueBytes, open: new Map(), cancelled: false, taken: 0 };
+  const run = {
+    id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false, taken: 0,
+  };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
+  // With long bytes it often goes on after its end: nobody else may get their places then.
+  if (places.has(id) && random.below(2) === 0) return end(run, nothing(2, 1), "", true);
   runs.set(id, run);
   if (greeted) act(run);
 }
@@ -366,8 +419,10 @@ function onAnswer(id: number, message: Reader, bytes: number): void {
   if (answer.token !== run.token) wrong(`${run.token} gets an answer for ${answer.token}`);
   else if (answer.seed !== seed) wrong(`${run.token} gets the answer to another call`);
   const { large } = answer as { large?: Uint8Array };
-  if (large !== undefined && Buffer.compare(large, pattern(large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
-  if (runs.has(id)) act(run);
+  // A real worker drops what comes after the end: its place may be another run's by then.
+  if (!runs.has(id)) return;
+  if (large !== undefined && Buffer.compare(large, patternOf(run.token, large.length)) !== 0) wrong(`${run.token} gets an answer that was changed`);
+  act(run);
 }
 
 setTimeout(() => {

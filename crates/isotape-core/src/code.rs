@@ -226,6 +226,11 @@ impl Code {
         }
     }
 
+    /// Whether the program was asked to collect its garbage for this, and has not yet.
+    pub(crate) fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) == ASKED
+    }
+
     /// The program was asked, and has collected its garbage.
     pub(crate) fn has_collected(&self) {
         let _ =
@@ -350,7 +355,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> bool {
         if code.asked.load(Ordering::Relaxed) == NOT_ASKED && open <= WAIT_BELOW {
             code.asked.store(ASKED, Ordering::Relaxed);
             HAS_ASKED.store(true, Ordering::Relaxed);
-            run.control.collect();
+            run.control.ask_to_collect(now);
             return true;
         }
         run.control.memory.stop_for_all();

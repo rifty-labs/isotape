@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use isotape_protocol::Usage;
 
 use crate::counts;
+use crate::garbage::Garbage;
 use crate::heap::Hold;
 use crate::isolate;
 use crate::malloc::Account;
@@ -71,7 +72,7 @@ impl Grace {
 const OFTEN: Duration = Duration::from_millis(5);
 
 /// 584 years fit.
-fn nanos(time: Duration) -> u64 {
+pub(crate) fn nanos(time: Duration) -> u64 {
     time.as_nanos() as u64
 }
 
@@ -85,12 +86,15 @@ pub(crate) struct Control {
     cpu_time: Duration,
     /// What V8 holds for the run outside its heap.
     pub(crate) memory: Arc<Account>,
+    pub(crate) garbage: Garbage,
     grace: Grace,
     accepted: Instant,
     worked: Worked,
     state: Mutex<State>,
     /// An answer came, or the order to stop.
     news: Condvar,
+    /// The thread sleeps in [`wait`](Self::wait). Only that thread writes it, and nobody waits for it to change.
+    is_waiting: AtomicBool,
     /// The program has to stop: `state` says so too, or an exception has left a job. For loops that ask
     /// often.
     is_stopped: AtomicBool,
@@ -105,8 +109,8 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<Answered>,
-    /// The program was asked to collect its garbage, and has not begun.
-    is_to_collect: bool,
+    /// When the program was asked to collect its garbage, until it has.
+    asked: Option<Instant>,
 }
 
 /// `wall` and `cpu` are 0 if no guest code has run.
@@ -185,6 +189,8 @@ pub(crate) struct Finish {
     /// Whether guest code has run.
     pub(crate) has_begun: bool,
     pub(crate) usage: Usage,
+    /// Host calls that still waited for room. Only the thread of the program can count them, and does it last.
+    pub(crate) calls_not_sent: u32,
 }
 
 impl Finish {
@@ -228,7 +234,7 @@ pub(crate) enum News {
     Answers(VecDeque<Answered>),
     /// The time it was given has come.
     Due,
-    /// Collect the garbage, and wait again: see [`Control::collect`].
+    /// Collect the garbage, and wait again: see [`Control::ask_to_collect`].
     Collect,
     Stopped,
 }
@@ -247,11 +253,13 @@ impl Control {
             wall_time: wall_time.min(NEVER),
             cpu_time: cpu_time.min(NEVER),
             memory: Arc::new(memory),
+            garbage: Garbage::default(),
             grace: Grace::USUAL,
             accepted: Instant::now(),
             worked: Worked::default(),
             state: Mutex::default(),
             news,
+            is_waiting: AtomicBool::new(false),
             is_stopped: AtomicBool::new(false),
         }
     }
@@ -328,17 +336,28 @@ impl Control {
         }
     }
 
+    /// Whether the program has begun, and has ended within its limits and without having been told to stop.
+    pub(crate) fn has_ended_by_itself(&self) -> bool {
+        let state = self.lock();
+        let has_ended = matches!(state.phase, Phase::Finished) && state.started.is_some();
+        has_ended && !self.is_stopped() && !self.memory.is_over()
+    }
+
     /// Whether the program was told to stop.
     pub(crate) fn is_stopped(&self) -> bool {
         self.is_stopped.load(Ordering::Relaxed)
     }
 
-    /// Asks the program to collect its garbage, between two of its steps or while it waits. It says when it has:
-    /// [`isolate::collect_for_all`].
-    pub(crate) fn collect(&self) {
+    /// Asks the program to collect its garbage, between two of its steps or while it waits, see
+    /// [`isolate::collect_if_asked`]. From another thread, with no lock of V8 held. False if the program has ended,
+    /// or is about to.
+    pub(crate) fn ask_to_collect(&self, now: Instant) -> bool {
         let isolate = {
             let mut state = self.lock();
-            state.is_to_collect = true;
+            if !matches!(state.phase, Phase::Running) || self.is_stopped() {
+                return false;
+            }
+            state.asked = Some(now);
             self.news.notify_all();
             state.isolate.clone()
         };
@@ -346,11 +365,19 @@ impl Control {
         if let Some(isolate) = isolate {
             isolate.request_interrupt(isolate::collect_between_steps, ptr::null_mut());
         }
+        true
     }
 
-    /// Whether the program still has to collect its garbage for [`collect`](Self::collect).
-    pub(crate) fn takes_order_to_collect(&self) -> bool {
-        std::mem::take(&mut self.lock().is_to_collect)
+    /// When it was asked, if it has not collected since and still runs.
+    pub(crate) fn asked_at(&self) -> Option<Instant> {
+        let state = self.lock();
+        state
+            .asked
+            .filter(|_| matches!(state.phase, Phase::Running) && !self.is_stopped())
+    }
+
+    pub(crate) fn has_collected(&self) {
+        self.lock().asked = None;
     }
 
     /// Whether what the program holds is about to be free: it was told to stop no longer than `patience` ago, or is told
@@ -481,6 +508,9 @@ impl Control {
             Phase::Running if times.cpu >= self.cpu_time => Some(Stop::Limit(Limit::Cpu)),
             Phase::Running => None,
         };
+        if stopped.is_some() {
+            self.is_stopped.store(true, Ordering::Relaxed);
+        }
         Ok(state.finish(stopped, times))
     }
 
@@ -532,18 +562,22 @@ impl Control {
             if !matches!(state.phase, Phase::Running) {
                 return News::Stopped;
             }
-            if std::mem::take(&mut state.is_to_collect) {
+            if state.asked.is_some() {
                 return News::Collect;
             }
             if !state.answers.is_empty() {
                 return News::Answers(std::mem::take(&mut state.answers));
             }
-            state = match due.map(|due| due.saturating_duration_since(Instant::now())) {
+            let left = due.map(|due| due.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                return News::Due;
+            }
+            self.is_waiting.store(true, Ordering::Relaxed);
+            state = match left {
                 None => self
                     .news
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner),
-                Some(Duration::ZERO) => return News::Due,
                 Some(left) => {
                     self.news
                         .wait_timeout(state, left)
@@ -551,7 +585,13 @@ impl Control {
                         .0
                 }
             };
+            self.is_waiting.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the program waits for an answer or a timer, and needs no processor.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.is_waiting.load(Ordering::Relaxed)
     }
 }
 
@@ -571,6 +611,7 @@ impl State {
                 wall_ms: ms(times.wall),
                 cpu_ms: ms(times.cpu),
             },
+            calls_not_sent: 0,
         }
     }
 }
@@ -669,6 +710,22 @@ mod tests {
         assert!(stops.is_stopped() && fails.is_stopped());
         // The last one made goes first.
         isolates.into_iter().rev().for_each(drop);
+    }
+
+    /// The watchdog looks a moment later than a limit is over, and the program may have come to its end by then.
+    #[test]
+    fn a_program_past_its_time_has_not_ended_by_itself() {
+        crate::engine::start(crate::engine::abort);
+        let ends = |wall_time, cpu_time| {
+            let control = Control::new(wall_time, cpu_time, Account::default());
+            let isolate = crate::counts::isolate(Default::default());
+            control.attach(isolate.thread_safe_handle()).unwrap();
+            control.finish().unwrap();
+            control.has_ended_by_itself()
+        };
+        assert!(ends(Duration::MAX, Duration::MAX));
+        assert!(!ends(Duration::ZERO, Duration::MAX));
+        assert!(!ends(Duration::MAX, Duration::ZERO));
     }
 
     #[test]

@@ -108,6 +108,40 @@ fn long_bytes_are_at_a_multiple_of_8_wherever_the_value_starts() {
     }
 }
 
+/// The place takes the content's part in the message, and moves nothing that comes after it off its even offset.
+#[test]
+fn long_bytes_in_the_file_are_as_those_in_the_message() {
+    const LONG: usize = 64 * 1024;
+    let file: Vec<u8> = (0..3 * LONG).map(|i| (i % 251) as u8).collect();
+    for length in LONG..LONG + 9 {
+        for before in 0..8 {
+            // [bytes, "Ω"]
+            let start = before + 2;
+            let mut message = [vec![0xee; before], vec![10, 2, 13]].concat();
+            message.extend(4096_u32.to_le_bytes());
+            message.extend((length as u32).to_le_bytes());
+            while message.len() % 8 != length % 8 {
+                message.push(0);
+            }
+            let end = message.len();
+            assert!((9..17).contains(&(end - start)));
+            encode_into(&mut message, &Model::String(units("Ω")), u32::MAX).unwrap();
+            let mut sink = common::ModelSink {
+                file: file.clone(),
+                ..Default::default()
+            };
+            let value = EncodedValue::at(&message, before).read(&mut sink);
+            let bytes = Model::Bytes(file[4096..4096 + length].to_vec());
+            let expected = Model::Array(vec![bytes.clone(), Model::String(units("Ω"))]);
+            assert_eq!(value, Ok(expected.clone()));
+
+            let mut whole = vec![0xee; before];
+            encode_into(&mut whole, &expected, u32::MAX).unwrap();
+            assert_eq!(whole[whole.len() - (message.len() - end)..], message[end..]);
+        }
+    }
+}
+
 fn nested(depth: usize) -> Model {
     (0..depth).fold(Model::Null, |inner, _| Model::Array(vec![inner]))
 }
@@ -328,6 +362,9 @@ impl Sink for Careless {
         Ok(1)
     }
     fn shared_bytes(&mut self, _: u32) -> Result<u32, ()> {
+        Err(())
+    }
+    fn bytes_in_file(&mut self, _: u32, _: u32) -> Result<u32, ()> {
         Err(())
     }
     fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<u32, DecodeError<()>> {

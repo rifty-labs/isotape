@@ -83,6 +83,9 @@ impl Sink for Nowhere {
     fn shared_bytes(&mut self, _: u32) -> Result<(), ()> {
         Ok(())
     }
+    fn bytes_in_file(&mut self, _: u32, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
     fn array(&mut self, elements: &mut Elements<'_, '_>) -> Result<(), DecodeError<()>> {
         while elements.next(self)?.is_some() {}
         Ok(())
@@ -140,6 +143,23 @@ fn the_hot_path_allocates_only_the_message() {
         assert_eq!(calls, 0, "writing a message into a buffer of its size");
     }
 
+    // The same with the number of the calls that were not sent, which comes last.
+    let end = |body: &mut Vec<u8>| {
+        let ended = Ended::other(body, Outcome::Cancelled).calls_not_sent(300);
+        ended.finish(b"", b"", false, usage);
+    };
+    end(&mut whole);
+    let mut body = Vec::with_capacity(whole.len());
+    let (_, calls, _) = count(|| end(&mut body));
+    assert_eq!(calls, 0, "writing that number into a buffer of its size");
+    let mut body = Vec::with_capacity(whole.len() - 1);
+    let (_, calls, _) = count(|| end(&mut body));
+    assert_eq!(
+        (calls, body.capacity()),
+        (1, whole.len()),
+        "one byte too few"
+    );
+
     let large = common::object(vec![
         ("bytes", Model::Bytes(vec![1; 2 << 20])),
         ("more", Model::Null),
@@ -183,6 +203,17 @@ fn the_hot_path_allocates_only_the_message() {
         calls
     });
     assert_eq!(with_more, alone, "small values after a large one");
+
+    // Also if the value is as large as it may be, when there is only what a message needs beside its value.
+    let alone = three_mib();
+    let alone = source(&alone);
+    let size = write_call(&mut body, 1, 1, &mut from, &alone, u32::MAX).unwrap();
+    let mut body = Vec::with_capacity(100);
+    let (_, calls, _) = count(|| {
+        let ended = Ended::ok(&mut body, &mut from, &alone, size).unwrap();
+        ended.finish(b"", b"", false, usage);
+    });
+    assert_eq!(calls, 1, "a result exactly at its limit");
 
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![

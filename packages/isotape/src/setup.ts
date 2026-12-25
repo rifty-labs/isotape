@@ -2,7 +2,6 @@ import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import { NOTE_KEPT } from "./end.ts";
 import { IsotapeError } from "./errors.ts";
 import { cannotCross } from "./options.ts";
-import type { Outgoing } from "./outbox.ts";
 import { LATE_MS, SEND_MS } from "./process.ts";
 import type { Ended, Prepare, ProgramError } from "./protocol/index.ts";
 import { outputOf } from "./run.ts";
@@ -32,7 +31,6 @@ export class Setup implements ChildOwner {
   readonly #onGone: () => void;
   /** Undefined while it waits. */
   #child: Child | undefined;
-  #message: Outgoing | undefined;
   /** When its process is ended if the setup has not. */
   deadline = Infinity;
 
@@ -51,7 +49,8 @@ export class Setup implements ChildOwner {
     // No program wrote its last line, and all of it helps.
     const child = (this.#child = new Child(this.#starter, "one", this, NOTE_KEPT));
     try {
-      this.#message = child.outbox.send(child.session.prepare(this.#request).frames, []);
+      const { run, frames } = child.session.prepare(this.#request);
+      child.outbox.send(frames, [], () => child.session.sent(run));
     } catch (error) {
       // Such as a message that is too large. No process was started for it.
       return this.fail(cannotCross("The setup cannot be sent to a worker process.", error));
@@ -65,7 +64,7 @@ export class Setup implements ChildOwner {
 
   /** Ends it, whatever it is doing. */
   cancel(): void {
-    this.fail(new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed, and with it the setup."));
+    this.fail(cancelled());
   }
 
   /** Ends it for this reason. */
@@ -87,7 +86,6 @@ export class Setup implements ChildOwner {
   message(message: WorkMessage): void {
     // `leaving` comes before or after the end of a setup that did not stop when told, and changes nothing here.
     if (message.type !== "ended") return;
-    if (this.#message?.sent !== true) throw new Error("It has not been given the setup yet");
     const { outcome } = message;
     const output = outputOf(message);
     if (outcome.type === "environment") this.#resolve({ bytes: outcome.state, output });
@@ -152,6 +150,11 @@ export class Setup implements ChildOwner {
         throw new Error(`A setup does not end with "${outcome.type}"`);
     }
   }
+}
+
+/** Why a setup ended that `close` has cancelled. */
+export function cancelled(): IsotapeError {
+  return new IsotapeError("ISOTAPE_CLOSED", "This Isotape was closed, and with it the setup.");
 }
 
 function title({ name, message }: ProgramError): string {

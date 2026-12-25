@@ -106,6 +106,7 @@ fn an_argument_that_cannot_cross_rejects_the_call_and_nothing_is_sent() {
     ended.assert_value(&format!(
         r#"[{refused},{refused},{refused},{refused},{refused},{refused},"RangeError VALUE_TOO_LARGE"]"#
     ));
+    assert_eq!(ended.calls_not_sent, Some(0), "refused, and not waiting");
 }
 
 #[test]
@@ -146,6 +147,7 @@ fn calls_over_the_limit_wait_and_keep_their_order_and_their_arguments() {
     let all: Vec<String> = (0..50).map(|i| i.to_string()).collect();
     let ended = service.end_of(run);
     ended.assert_value(&format!("{:?}", all.join(",")));
+    assert_eq!(ended.calls_not_sent, Some(0), "all that waited were sent");
 }
 
 /// Small calls go out together and large ones alone. Together the small ones are more than one frame.
@@ -405,6 +407,7 @@ fn no_more_calls_go_out_than_the_limits_allow() {
         };
         assert_eq!(id, run);
         ended.assert_value("undefined");
+        assert_eq!(ended.calls_not_sent, Some(4 - sent));
     }
 }
 
@@ -431,6 +434,7 @@ fn a_stopped_program_calls_nothing_more() {
         panic!("a call after the stop");
     };
     ended.assert_limit("cpu");
+    assert_eq!(ended.calls_not_sent, Some(2));
     assert_next_works(service);
 }
 
@@ -663,6 +667,9 @@ fn cancel_at_any_moment_gives_one_end() {
             panic!("something else than the end");
         };
         assert_eq!(id, run);
+        if ended.makes_forms {
+            service.back(run);
+        }
         if ended.outcome != Outcome::Cancelled {
             ended.assert_value("1");
         }
@@ -699,7 +706,9 @@ fn many_runs_at_once_do_not_mix() {
             })
             .collect();
         let mut ends = Vec::new();
-        while ends.len() < runs.len() {
+        // The runs that make compiled forms after their end.
+        let mut making = Vec::new();
+        while ends.len() < runs.len() || !making.is_empty() {
             match service.next() {
                 Message::Call(call) => {
                     let Model::Array(value) = &call.value else {
@@ -712,7 +721,11 @@ fn many_runs_at_once_do_not_mix() {
                     // Belongs to this run and to no other.
                     service.answer(&call, &number(call.run));
                 }
-                Message::Ended(run, ended) => ends.push((run, ended)),
+                Message::Ended(run, ended) => {
+                    making.extend(ended.makes_forms.then_some(run));
+                    ends.push((run, ended));
+                }
+                Message::Back(run) if making.contains(&run) => making.retain(|&other| other != run),
                 other => panic!("{other:?}"),
             }
         }
@@ -970,7 +983,6 @@ fn assert_refuses(command: Command) {
     let mut service = Service::with(command);
     // The service sends more before it has an answer; none of it may run.
     service.start(&Job::new("export default 1"));
-    assert!(matches!(service.next(), Message::Hello));
     let Message::Unavailable(why) = service.next() else {
         panic!("it went on without the lock");
     };
@@ -1041,6 +1053,42 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
         threads > 2,
         "V8's threads and that of the run are among them"
     );
+    service.close().assert_quiet();
+}
+
+/// The core has the tests of what it does. Here only that a worker asks for it: the thread of the last run waits with the
+/// isolate then, and a run that it does not fit needs another thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_keeps_an_isolate_ready() {
+    let mut service = Service::new();
+    let threads = format!("/proc/{}/task", service.id());
+    // Of those for runs, once all of them sleep.
+    let count = || {
+        loop {
+            let threads = std::fs::read_dir(&threads).unwrap().map(|it| it.unwrap());
+            let states: Vec<_> = threads
+                .map(|thread| std::fs::read_to_string(thread.path().join("stat")).unwrap())
+                .filter_map(|stat| Some(stat.split_once("(isotape-run) ")?.1.starts_with('S')))
+                .collect();
+            if states.iter().all(|sleeps| *sleeps) {
+                return states.len();
+            }
+            std::thread::yield_now();
+        }
+    };
+    for _ in 0..2 {
+        service.run(&Job::new("export default 1")).assert_value("1");
+        // The next run gets the thread of this one if nothing keeps it. A thread can sleep for a moment before it is
+        // free, so once in a while this would not see that no isolate is kept. It is never red without a reason.
+        count();
+    }
+    let other = Job {
+        heap_mib: 65,
+        ..Job::new("export default 1")
+    };
+    service.run(&other).assert_value("1");
+    assert!(count() >= 2, "the thread of the last run was free");
     service.close().assert_quiet();
 }
 

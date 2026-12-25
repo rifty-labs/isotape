@@ -70,7 +70,7 @@ export class Random {
         Buffer.concat([bytes.subarray(0, at), Buffer.from(run), bytes.subarray(at)]);
       bytes = this.pick([
         () => bytes.subarray(0, at),
-        () => insert(this.below(14)),
+        () => insert(this.below(15)),
         () => insert(0xff, 0xff, 0xff, 0xff, this.pick([0x0f, 0x10])),
         () => insert(this.pick([10, 11]), 0xff, 0x7f),
         () => Buffer.concat([bytes.subarray(0, at), bytes.subarray(at + 1)]),
@@ -81,11 +81,17 @@ export class Random {
   }
 }
 
-const bytes = Uint8Array.from({ length: 1 << 20 }, (_, i) => i % 251);
+const bytes = Uint8Array.from({ length: (1 << 20) + 251 }, (_, i) => i % 251);
 
 /** So many bytes, up to 1 MiB, that show when some are missing, doubled or in another place. */
 export function pattern(length: number): Uint8Array<ArrayBuffer> {
   return bytes.subarray(0, length);
+}
+
+/** The same, and other bytes for each of 251 runs in a row. `token` ends with the number of the run. */
+export function patternOf(token: string, length: number): Uint8Array<ArrayBuffer> {
+  const first = Number(/\d+$/.exec(token)) % 251;
+  return bytes.subarray(first, first + length);
 }
 
 /** The time limit of a randomized test: longer for a long run. */

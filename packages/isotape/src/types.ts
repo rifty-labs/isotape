@@ -7,8 +7,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop. Others wait. At least 1.
-   * Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
+   * form is being made. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
@@ -19,7 +19,7 @@ export interface IsotapeOptions {
   readonly maxProcesses?: number;
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
-  /** A directory to keep prepared environments in between service starts. Default: not kept. */
+  /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
 }
 
@@ -52,6 +52,13 @@ export interface ResultBase {
   readonly output: Output;
   /** Failures of your own host functions in this run, the first 16. */
   readonly hostErrors: readonly HostError[];
+  /**
+   * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had
+   * cancelled the run. `undefined` if nobody knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose
+   * program did not stop when told, or that V8 had to give up in the middle of one of its functions, such as when the
+   * memory is full there.
+   */
+  readonly callsNotSent: number | undefined;
 }
 
 /** The program finished. */

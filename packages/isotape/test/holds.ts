@@ -3,18 +3,21 @@
  * break without any run showing it at once: more processes than allowed, a place given out twice, a run that is lost.
  */
 import type { TestContext } from "node:test";
+import { bytesTaken, type Place } from "../src/bytes-file.ts";
 import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM } from "../src/protocol/messages.ts";
+import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
 const TEXT_BYTES = 64 * 1024 * 1024;
+const FILE_BYTES = 256 * 1024 * 1024;
+const ANSWERS_IN_FILE = 64 * 1024 * 1024;
 const LATE_MS = 10_000;
 const SEND_MS = 30_000;
 
@@ -61,7 +64,7 @@ export function broken(pool: Pool): string[] {
       must(!isLeaving || taken === 1, "a process that waits to be launched takes no runs, and is not for one alone");
     }
     if (successor !== undefined) must(successor.predecessor === process, "a process is replaced by one that does not wait");
-    const isOpen = turns.open.get(process.domain) === process;
+    const isOpen = turns.open.get(process.domain)?.includes(process) === true;
     must(isLeaving !== isOpen, "a process takes runs and is not found for them, or the reverse");
   }
 
@@ -80,7 +83,17 @@ export function broken(pool: Pool): string[] {
     }
   }
   const waiting = new Set<Run>();
-  for (const process of turns.open.values()) must(state.processes.has(process), "a process that is gone takes runs");
+  for (const [domain, open] of turns.open) {
+    must(open.length > 0 && open.every((process) => state.processes.has(process) && process.domain === domain), "a process that is gone or another's takes runs");
+    must(state.options.shared || open.length === 1, "a tenant has several processes that take its runs");
+    must(processes.filter((process) => open.includes(process)).every((process, i) => process === open[i]), "the processes of all are not in the order they came");
+  }
+  if (turns.kept !== undefined) {
+    const { tenant, process } = turns.kept;
+    must(state.options.shared && process?.isLeaving !== true, "a process is kept for a run and takes none");
+    must(turns.tenants.get(tenant.name) === tenant && tenant.next !== undefined, "a process is kept for a run that is not there");
+    must(tenant.running === 0, "a process is kept for a tenant that has a run at work");
+  }
   let inLine = 0;
   for (const [name, { waiting: own, next, running, turn }] of turns.tenants) {
     for (const run of own) {
@@ -136,13 +149,42 @@ export function broken(pool: Pool): string[] {
     }
   }
 
+  // The files. A place is of one run, in the file of the process that has the run or its thread, and no process has the
+  // file of another.
+  const files = new Set<number>();
+  let inFiles = 0;
+  const none = { runs: new Map<number, Run>(), staying: new Map<number, { readonly places: readonly Place[] }>() };
+  for (const { runs, staying, file } of [...processes.map(({ state }) => state), ...(spare === undefined ? [] : [{ ...none, file: spare.state.child.file }])]) {
+    const owned = [...runs.values(), ...staying.values()].flatMap(({ places }) => places);
+    if (file === undefined) {
+      must(owned.length === 0, "a run has places in a file that is not there");
+      continue;
+    }
+    must(!files.has(file.descriptor), "two processes have one file");
+    files.add(file.descriptor);
+    const { places, length, isClosed } = file.state;
+    must(!isClosed, "a process has a file that is closed");
+    must(places.length === owned.length && owned.every((place) => places.includes(place)), "the places of a file are not those of the runs");
+    must(places.every(({ at }, i) => at % 4096 === 0 && at >= (i === 0 ? 0 : places[i - 1]!.at + places[i - 1]!.length)), "two places share bytes");
+    must(places.every((place) => place.at + place.length <= length), "a place is behind the end of its file");
+    inFiles += length;
+  }
+  // Also those of other pools and setups.
+  must(inFiles <= bytesTaken() && bytesTaken() <= FILE_BYTES, "the files take more than is counted, or than they may");
+  for (const run of state.runs) {
+    const { places, answersInFile, process } = run;
+    must(process !== undefined || places.length === 0, "a run without a process has places in a file");
+    const answers = places.reduce((sum, { length }) => sum + length, 0) - (run.request.input.long.some(({ bytes }) => bytes === undefined) ? run.request.input.long.reduce((sum, { length }) => sum + length, 0) : 0);
+    must(answers === answersInFile && answers <= ANSWERS_IN_FILE, "the answers for a run have more of the file than is counted, or than they may");
+  }
+
   // What each process holds.
   const now = performance.now();
   for (const process of processes) {
     const { heapMiB, isReady } = process;
     const { runs, staying, tenants, texts, textBytes, held, wasEnded, session, outbox } = process.state;
     const own = [...runs.values()];
-    const heap = own.reduce((sum, { request }) => sum + request.limits.heapMiB + HEAP_MARGIN_MIB, 0);
+    const heap = own.reduce((sum, run) => sum + shareOf(run), 0);
     must(heap === heapMiB && heap <= HEAP_MIB, `the runs of a process have ${heap} MiB, and ${heapMiB} are counted`);
     const until = own.reduce((max, run) => {
       const { settled, cancelled, startedAt, stoppedAt, request } = run;
@@ -185,8 +227,9 @@ export function broken(pool: Pool): string[] {
     }
     for (const { kind, id, bytes } of session.partial) {
       if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
-        // `hello`, `unavailable` and `leaving` are about no run.
-        must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+        // Once it is ready only `worn-out` can come in pieces of those that are about no run.
+        const room = isReady ? (kind === Kind.wornOut && !process.isLeaving ? WORN_OUT_ROOM : 0) : ENDED_ROOM;
+        must(id === 0 && bytes <= room, "a message about no run has too much room");
         continue;
       }
       must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
@@ -275,6 +318,11 @@ export function broken(pool: Pool): string[] {
   return wrong;
 }
 
+/** docs/protocol.md, "Heap". */
+function shareOf({ request: { limits, environment } }: Run): number {
+  return limits.heapMiB + HEAP_MARGIN_MIB + (environment?.wastedMiB ?? 0);
+}
+
 function neededBy({ request: { environment }, sharedBytes = new Set() }: Run): Held[] {
   return environment === undefined ? [...sharedBytes] : [environment, ...sharedBytes];
 }
@@ -292,6 +340,8 @@ interface Stuck {
 interface Seen {
   readonly wrong: string[];
   steps: number;
+  /** Looks at places of a program that goes on, once its run has left the process. */
+  kept: number;
   /** Looks now, between two steps: something may have changed, and the pool did not notice. */
   look(): void;
 }
@@ -316,9 +366,12 @@ export function watchSteps(t: TestContext): Seen {
   const haveMore = new WeakSet<Pool>();
   /** Of each run, in the process it is in. */
   const deadlines = new WeakMap<Run, { readonly handed: number; readonly mayGrow: boolean; readonly deadline: number }>();
+  /** What each run had of the file, by its id, until no thread of it can read there: seen from outside, whatever the process says. */
+  const had = new WeakMap<WorkerProcess, Map<number, readonly Place[]>>();
   const seen: Seen = {
     wrong: [],
     steps: 0,
+    kept: 0,
     look: () => {
       for (const pool of pools) {
         note(pool);
@@ -359,6 +412,20 @@ export function watchSteps(t: TestContext): Seen {
     for (const process of processes) {
       const ids = [...process.state.tenants.values()].flatMap(({ texts }) => [...texts.values()].map(({ id }) => id));
       textIds.set(process, { pool, ids });
+    }
+    for (const process of processes) {
+      const { runs, staying, session, file } = process.state;
+      const places = had.get(process) ?? new Map<number, readonly Place[]>();
+      had.set(process, places);
+      for (const [id, run] of runs) if (run.places.length > 0) places.set(id, [...run.places]);
+      for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
+      for (const id of session.staying) {
+        // The thread of such a one reads nothing there any more.
+        if (staying.get(id)?.makesForms) continue;
+        const own = places.get(id) ?? [];
+        if (own.length > 0 && !runs.has(id)) seen.kept++;
+        if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");
+      }
     }
     for (const process of processes) {
       const { fullSince, runs, wasEnded, leavingSince: now } = process.state;

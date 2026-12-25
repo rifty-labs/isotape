@@ -25,6 +25,8 @@ mod tag {
     pub const ARRAY: u8 = 10;
     pub const OBJECT: u8 = 11;
     pub const SHARED_BYTES: u8 = 12;
+    pub const BYTES_IN_FILE: u8 = 13;
+    pub const LONG_INSIDE: u8 = 14;
 }
 
 /// What a value takes in the service's memory, roughly and never much less: the unit of
@@ -95,6 +97,22 @@ pub trait Source {
     /// The value under `key`.
     fn property(&mut self, object: &Self::Value, key: &Self::Value)
     -> Result<Self::Value, Problem>;
+
+    /// The key at `index`, if the source has it ready: its units, all of them Latin-1, and how it stands in a message, made
+    /// with [`put_text_head`]. Then nobody asks for [`Self::key`] and [`Self::property`], but for
+    /// [`Self::known_property`].
+    fn known_key<'k>(&self, _keys: &'k Self::Keys, _index: u32) -> Option<(usize, &'k [u8])> {
+        None
+    }
+    /// The value under the key at `index` that [`Self::known_key`] gave.
+    fn known_property(
+        &mut self,
+        _object: &Self::Value,
+        _keys: &Self::Keys,
+        _index: u32,
+    ) -> Result<Self::Value, Problem> {
+        unreachable!("only a source that knows keys is asked")
+    }
 
     /// Makes room for `bytes` more in a message that has become large. For a source that has to
     /// know where such memory goes.
@@ -265,11 +283,34 @@ pub fn write_value<S: Source>(
     value: &S::Value,
     most: u32,
 ) -> Result<u32, EncodeError> {
+    write(message, source, value, most, false)
+}
+
+/// Like [`write_value`], for the service. In front of a value that may hold a long `Uint8Array` stands where the
+/// longest one is, so that the service can put its bytes where they stay while they arrive.
+pub(crate) fn write_value_for_service<S: Source>(
+    message: &mut Vec<u8>,
+    source: &mut S,
+    value: &S::Value,
+    most: u32,
+) -> Result<u32, EncodeError> {
+    write(message, source, value, most, true)
+}
+
+fn write<S: Source>(
+    message: &mut Vec<u8>,
+    source: &mut S,
+    value: &S::Value,
+    most: u32,
+    says_longest: bool,
+) -> Result<u32, EncodeError> {
     let start = message.len();
     let mut encoder = Encoder {
         room: most,
         message,
         source,
+        says_longest,
+        longest: None,
     };
     match encoder.value(value, 0) {
         Ok(()) => Ok(most - encoder.room),
@@ -285,6 +326,16 @@ struct Encoder<'a, S> {
     source: &'a mut S,
     /// What the rest of the value may take.
     room: u32,
+    /// Whether the value begins with where its longest `Uint8Array` is.
+    says_longest: bool,
+    longest: Option<Longest>,
+}
+
+/// The longest `Uint8Array` of [`ALIGNED_FROM`] bytes or more so far.
+struct Longest {
+    /// Where the message says it.
+    said_at: usize,
+    length: usize,
 }
 
 impl<S: Source> Encoder<'_, S> {
@@ -326,10 +377,15 @@ impl<S: Source> Encoder<'_, S> {
                 Ok(())
             }
             Shape::Bytes(length) => {
+                if length >= ALIGNED_FROM {
+                    // First, or the room that is made for the content is too small by this.
+                    self.leave_room_for_longest(depth);
+                }
                 self.charge(charge::BYTES, length)?;
                 self.head(tag::BYTES, length as u32);
                 if length >= ALIGNED_FROM {
                     put_padding(self.message, ALIGNMENT);
+                    self.may_be_longest(length);
                 }
                 let into = self.space(length);
                 self.source.copy_bytes(value, &mut self.message[into..]);
@@ -349,17 +405,23 @@ impl<S: Source> Encoder<'_, S> {
             Shape::Object { count, keys } => {
                 self.container(tag::OBJECT, count, depth)?;
                 for index in 0..count {
-                    let key = self.source.key(&keys, index);
                     let at = self.message.len();
-                    let Shape::String { units, two_byte } = self.source.shape(&key) else {
-                        return Err(Problem::SymbolKey.into());
+                    let property = if let Some((units, key)) = self.source.known_key(&keys, index) {
+                        let fixed = name_charge(units).ok_or(Problem::LongKey)?;
+                        self.charge_text(fixed, units, false)?;
+                        self.message.extend_from_slice(key);
+                        self.source.known_property(value, &keys, index)
+                    } else {
+                        let key = self.source.key(&keys, index);
+                        let Shape::String { units, two_byte } = self.source.shape(&key) else {
+                            return Err(Problem::SymbolKey.into());
+                        };
+                        let fixed = name_charge(units).ok_or(Problem::LongKey)?;
+                        self.charge_text(fixed, units, two_byte)?;
+                        self.text(&key, units, two_byte);
+                        self.source.property(value, &key)
                     };
-                    let fixed = name_charge(units).ok_or(Problem::LongKey)?;
-                    self.charge_text(fixed, units, two_byte)?;
-                    self.text(&key, units, two_byte);
-                    let written = self
-                        .source
-                        .property(value, &key)
+                    let written = property
                         .map_err(EncodeError::from)
                         .and_then(|property| self.value(&property, depth + 1));
                     if let Err(error) = written {
@@ -390,8 +452,32 @@ impl<S: Source> Encoder<'_, S> {
             return Err(Problem::TooDeep.into());
         }
         self.charge(charge::OBJECT, 0)?;
+        self.leave_room_for_longest(depth);
         self.head(tag, count);
         Ok(())
+    }
+
+    /// Before the whole value, if it may hold a long `Uint8Array`.
+    fn leave_room_for_longest(&mut self, depth: usize) {
+        if depth == 0 && self.says_longest {
+            self.message.push(tag::LONG_INSIDE);
+            self.longest = Some(Longest {
+                said_at: self.message.len(),
+                length: 0,
+            });
+            self.message.extend([0; 8]);
+        }
+    }
+
+    /// The content of a long one begins here.
+    fn may_be_longest(&mut self, length: usize) {
+        let at = self.message.len();
+        if let Some(longest) = self.longest.as_mut().filter(|it| it.length < length) {
+            longest.length = length;
+            // Both fit: no value is larger than `most`.
+            let said = [at as u32, length as u32].map(u32::to_le_bytes);
+            self.message[longest.said_at..][..8].copy_from_slice(said.as_flattened());
+        }
     }
 
     fn head(&mut self, tag: u8, number: u32) {
@@ -450,9 +536,14 @@ impl<S: Source> Encoder<'_, S> {
     }
 }
 
-/// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing: two lengths, a flag
-/// and three times.
+/// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing and left no call
+/// unsent: two lengths, a flag and three times.
 const ENDED_TAIL: usize = 1 + 1 + 1 + 24;
+
+/// What stands in front of a text of so many units that are all Latin-1.
+pub fn put_text_head(message: &mut Vec<u8>, units: usize) {
+    put_varint(message, units as u32 * 2);
+}
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {
@@ -506,6 +597,9 @@ pub trait Sink {
     fn bytes(&mut self, value: &[u8]) -> Result<Self::Value, Self::Error>;
     /// The `Uint8Array` over the shared bytes with this id. An id nobody sent is an error.
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, Self::Error>;
+    /// A new `Uint8Array` with a copy of the `length` bytes at `at` of the file. `at` is a multiple of 8, and there are at
+    /// least [`ALIGNED_FROM`]. Whether the file is so long the reader does not know: a place outside is an error.
+    fn bytes_in_file(&mut self, at: u32, length: u32) -> Result<Self::Value, Self::Error>;
 
     /// An array of `elements`: all of them, or the error that came instead of one. After a value for
     /// some of them the rest would be read as something else, so [`EncodedValue::read`] panics.
@@ -695,6 +789,10 @@ fn read<S: Sink>(
         }
         tag::BYTES => sink.bytes(reader.bytes()?),
         tag::SHARED_BYTES => sink.shared_bytes(reader.varint()?),
+        tag::BYTES_IN_FILE => {
+            let (at, length) = reader.bytes_in_file()?;
+            sink.bytes_in_file(at, length)
+        }
         tag::ARRAY => {
             if depth == MAX_DEPTH {
                 return Err(Violation::TooDeep.into());

@@ -14,6 +14,15 @@ User. isotape follows the newest `v8` crate. Cost: rifty's "as Node v24.16.0" no
 holds for text that V8 itself produces (error messages, stack frames); rifty records the
 differences.
 
+## 2026-12-25 V8 is built by us, from sources that are not ours
+
+User. The newest `v8` crate lacked fixes for dozens of published holes that the branch it came from already had, so
+isotape builds V8 from that branch itself, on GitHub, with the rest of the crate as it is. This is not the fork that
+`GOAL.md` excludes: V8's sources are those of V8 and Deno, compared by their hash, and a change of our own to them would need
+a new decision. Cost: whoever uses isotape trusts our build of V8 and no longer that of Deno, so each build is made twice,
+and its files are signed by GitHub and never changed; every batch of fixes is a build and a pull request; and between the end of one line of V8 and the first
+crate with the next, seven weeks last time, there is still nothing newer to build.
+
 ## 2026-12-23 Placement is chosen by the consumer
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
@@ -56,11 +65,12 @@ ways to its compiler have to be looked through again.
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
-document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand
-on the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is
-no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
-socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
-only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
+document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand on
+the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is no OS
+sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file, a socket, a
+call to the kernel's Mach part and a message to it are refused and that threads still work, and refuses to
+run, by name, if not. A break in any other rule only our tests on that version show, so each new macOS needs a
+run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
 
 ## 2026-12-24 A small process starts the workers
 
@@ -98,3 +108,27 @@ This is a backstop against a worker that was taken over, and not against one tha
 neither number has pages that a process holds and has made inaccessible (#101). A lack of memory alone ends nobody: that
 would end every tenant's worker because something else is hungry. The limit for users to plan with is one the worker
 keeps itself (#57), and has to stay below this one.
+
+## 2026-12-24 In `'shared-process'` there are as many processes as the heaps of the runs need
+
+Manager, on a proposal with a model of the line (#177). All heaps of a process share 4 GiB, so with one process for all, two runs of
+one tenant could keep every run of its neighbours waiting, again and again and within its limits. Now a run without room
+gets a further process, up to `maxProcesses`, and with the default options nobody waits for heap. Cost: more memory than one
+process. All programs together stay within the bound of the default placement, and one tenant can hold more at a time than there,
+where its runs share one process; and a hostile tenant can wear out each process it
+has had runs in, not only one. Whoever wants one process sets `maxProcesses: 1`. For all who set it below `maxRuns`, one tenant's runs
+take at most half of the heap, also when it is alone, and a large run gets a process kept for it once `maxRuns` others have gone past.
+Holding everybody back for a large run, as before, was one tenant's way to stop all others; never holding anybody back would
+let small runs keep a large one waiting for ever.
+
+## 2026-12-24 Long bytes go to a worker by a file in memory, and are copied out of it
+
+Manager, on measurements of issue 120. Through the pipe the system copies them twice, 64 KiB at a time, with
+the service's event loop in between. A file in `/dev/shm` takes them in one write, and the worker copies them out on
+the thread of the run. It has no name, belongs to one worker for the whole life of that, and no worker can write to it. Cost: up
+to 256 MiB of memory, or an eighth of what there is, that stays with the workers; other processes of the same user can open it through
+`/proc`, which they cannot with a pipe; a worker that was taken over can read the inputs of earlier runs in it; and
+without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has no such files and keeps the pipe.
+The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
+it. And a place in it is used again only when no thread reads there any more, so the bytes of a program that does not stop
+stay until its thread is back or its process has ended. To give programs the file itself and copy nothing is a step of its own.

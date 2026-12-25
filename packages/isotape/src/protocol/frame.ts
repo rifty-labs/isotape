@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { ProtocolError, ValueError } from "./errors.ts";
-import { byteLength, HEADER_BYTES, MAX_BODY, TOO_LARGE } from "./wire.ts";
+import { type Apart, byteLength, gapOf, HEADER_BYTES, type Longest, MAX_BODY, TOO_LARGE } from "./wire.ts";
 
 /** Where a longer message is cut, so that with its header a frame is 64 KiB. */
 export const MAX_PAYLOAD = 64 * 1024 - HEADER_BYTES;
@@ -62,15 +62,53 @@ function cut(kind: number, id: number, rest: Uint8Array, total: number): Frame[]
   return frames;
 }
 
-/** A message that has begun to arrive, in a buffer of its final size. */
-interface Part {
-  readonly bytes: Buffer;
-  length: number;
+/** A message that has begun to arrive. Room for all of it is made at its first bytes, and it is never moved. */
+class Part {
+  /** Bytes of the whole message, and those that have arrived. */
+  readonly total: number;
+  length = 0;
+  bytes: Buffer | undefined;
+  /** Its longest `Uint8Array`, which goes where it stays. */
+  apart: Apart | undefined;
+
+  constructor(total: number) {
+    this.total = total;
+  }
+
+  /** `longest` finds the array in the first bytes. */
+  add(piece: Buffer, longest: (first: Buffer) => Longest | undefined): void {
+    if (piece.length === 0) return;
+    this.bytes ??= this.#makeRoom(longest(piece));
+    const start = this.length;
+    this.length += piece.length;
+    if (this.apart === undefined) {
+      this.bytes.set(piece, start);
+      return;
+    }
+    const { at, bytes } = this.apart;
+    const end = at + bytes.length;
+    // How much of the piece is before the array, and how much before its end.
+    const before = Math.min(Math.max(at - start, 0), piece.length);
+    const upTo = Math.min(Math.max(end - start, 0), piece.length);
+    if (before > 0) this.bytes.set(piece.subarray(0, before), start);
+    if (upTo > before) bytes.set(piece.subarray(before, upTo), start + before - at);
+    if (piece.length > upTo) this.bytes.set(piece.subarray(upTo), start + upTo - bytes.length + gapOf(bytes.length));
+  }
+
+  #makeRoom(longest: Longest | undefined): Buffer {
+    if (longest === undefined || longest.at + longest.length > this.total) return Buffer.allocUnsafeSlow(this.total);
+    const { at, length } = longest;
+    const { buffer } = Buffer.allocUnsafeSlow(length);
+    this.apart = { at, bytes: new Uint8Array(buffer) };
+    const gap = gapOf(length);
+    return Buffer.allocUnsafeSlow(this.total - length + gap).fill(0, at, at + gap);
+  }
 }
 
 /**
  * Puts messages together from whatever pieces the pipe gives. A message that arrives in one piece
- * is handed on as a view of that piece; any other is copied, once, into a buffer of its own.
+ * is handed on as a view of that piece; any other is copied, once, into a buffer of its own, and its longest
+ * `Uint8Array` into another one if `longest` finds that in the first piece.
  */
 export class FrameReader {
   readonly #header = Buffer.alloc(HEADER_BYTES);
@@ -83,6 +121,11 @@ export class FrameReader {
   #part: Part | undefined;
   /** Messages of several frames, by kind and id. */
   readonly #parts = new Map<number, Part>();
+  readonly #longest: (kind: number, first: Buffer) => Longest | undefined;
+
+  constructor(longest: (kind: number, first: Buffer) => Longest | undefined = () => undefined) {
+    this.#longest = longest;
+  }
 
   /**
    * `limit` gives the largest body a message may have, or throws if it may not come at all. It is
@@ -91,7 +134,7 @@ export class FrameReader {
   receive(
     chunk: Buffer,
     limit: (kind: number, id: number) => number,
-    deliver: (kind: number, id: number, body: Buffer) => void,
+    deliver: (kind: number, id: number, body: Buffer, apart: Apart | undefined) => void,
   ): void {
     let position = 0;
     for (;;) {
@@ -113,30 +156,29 @@ export class FrameReader {
       position += piece.length;
       if (this.#part === undefined && piece.length === this.#left) {
         this.#left = -1;
-        deliver(this.#kind, this.#id, piece);
+        deliver(this.#kind, this.#id, piece, undefined);
         continue;
       }
-      const part = (this.#part ??= { bytes: Buffer.allocUnsafeSlow(this.#left), length: 0 });
-      part.bytes.set(piece, part.length);
-      part.length += piece.length;
+      const part = (this.#part ??= new Part(this.#left));
+      part.add(piece, (first) => this.#longest(this.#kind, first));
       this.#left -= piece.length;
       if (this.#left > 0) return;
       this.#left = -1;
       this.#part = undefined;
-      if (part.length === part.bytes.length) {
+      if (part.length === part.total) {
         // A frame that was a whole message is not in the map, but another of the same name may be.
         const name = key(this.#kind, this.#id);
         if (this.#parts.get(name) === part) this.#parts.delete(name);
-        deliver(this.#kind, this.#id, part.bytes);
+        deliver(this.#kind, this.#id, part.bytes!, part.apart);
       }
     }
   }
 
   /** For the tests: messages that have begun to arrive in several frames, and the room made for them. */
   get partial(): { readonly kind: number; readonly id: number; readonly bytes: number }[] {
-    return [...this.#parts].map(([name, { bytes }]) => {
+    return [...this.#parts].map(([name, { total }]) => {
       const id = name % 2 ** 32;
-      return { kind: (name - id) / 2 ** 32, id, bytes: bytes.length };
+      return { kind: (name - id) / 2 ** 32, id, bytes: total };
     });
   }
 
@@ -159,9 +201,9 @@ export class FrameReader {
     let part = this.#parts.get(name);
     if (part === undefined) {
       if (length === 0 || length > total) throw new ProtocolError("bad-frame");
-      part = { bytes: Buffer.allocUnsafeSlow(total), length: 0 };
+      part = new Part(total);
       this.#parts.set(name, part);
-    } else if (length === 0 || total !== part.bytes.length || length > total - part.length) {
+    } else if (length === 0 || total !== part.total || length > total - part.length) {
       throw new ProtocolError("bad-frame");
     }
     this.#part = part;

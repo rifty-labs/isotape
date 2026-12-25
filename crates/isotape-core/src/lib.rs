@@ -94,6 +94,7 @@
 
 mod allocator;
 mod choose;
+mod classes;
 mod clock;
 // V8 without compressed pointers has a range for each isolate, and nothing is counted.
 #[cfg_attr(not(feature = "ptrcomp"), allow(dead_code))]
@@ -104,12 +105,15 @@ mod counts;
 mod encoding;
 mod engine;
 mod error;
+mod file;
+mod garbage;
 mod guest_error;
 mod heap;
 mod host;
 mod in_place;
 mod inspect;
 mod isolate;
+mod kept_pages;
 mod kept_text;
 mod late_names;
 mod limits;
@@ -126,8 +130,10 @@ mod platform;
 mod program;
 mod run;
 mod setup;
+mod shapes;
 mod shared_bytes;
 mod snapshot;
+mod spare;
 mod sys;
 mod text;
 mod threads;
@@ -144,8 +150,12 @@ pub use counts::{Counts, counts};
 pub use engine::{Identity, set_up as set_up_v8, v8_identity};
 pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version};
 pub use error::Error;
+pub use file::BytesFile;
 #[doc(hidden)]
 pub use heap::{heap_range, heap_sums};
+pub use kept_pages::{
+    is_looking_after_kept_pages, look_after_kept_pages, look_after_kept_pages_every,
+};
 pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
@@ -153,8 +163,15 @@ pub use outcome::GuestError;
 #[doc(hidden)]
 pub use pages::{javascript_code, javascript_code_reserved};
 pub use program::{Answer, Answered, Input, Program};
+#[doc(hidden)]
+pub use run::has_its_threads;
 pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
+pub use spare::keep_a_spare;
+#[doc(hidden)]
+pub use spare::{has_spare, keep_a_spare_beside};
 pub use text::Text;
+#[doc(hidden)]
+pub use watchdog::looks;

@@ -1,7 +1,7 @@
 import type { Buffer } from "node:buffer";
 import { ProtocolError } from "./errors.ts";
-import { readValue, type SharedBytesId, writeValue } from "./value.ts";
-import { Reader, type Writer } from "./wire.ts";
+import { readLongest, readValueOfWorker, type SharedBytesId, writeValue } from "./value.ts";
+import { type Apart, type Longest, Reader, type Writer } from "./wire.ts";
 
 /** What a message is. The numbers are the wire's; docs/protocol.md has the table. */
 export const Kind = {
@@ -42,6 +42,9 @@ export const CALL_ROOM = 10;
 /** The most a `taken` holds. */
 export const TAKEN_ROOM = 5;
 
+/** The most a `worn-out` holds. */
+export const WORN_OUT_ROOM = 5;
+
 /**
  * A run gets no more answers while so many bytes of them are on their way to its worker or wait there: a program that
  * computes takes none, and no limit of the run counts them.
@@ -75,7 +78,7 @@ export interface Start {
   /** Modules it may import: exact name, and the id of the text. */
   readonly modules: readonly (readonly [name: string, text: number])[];
   readonly environment?: number | undefined;
-  /** Of `encodeInput`. */
+  /** The body of what `encodeInput` gave. */
   readonly input: Uint8Array;
   /** Names of the host functions. A call refers to one by its place here. */
   readonly host: readonly string[];
@@ -129,10 +132,14 @@ export interface Ended {
   readonly truncated: boolean;
   /** The program did not stop, and its thread goes on. */
   readonly stays: boolean;
+  /** The program has finished, and its thread makes the compiled forms for the next runs. `back` comes when that is done. */
+  readonly makesForms: boolean;
   /** In the process, until its code began to run or was given up. */
   readonly waitedMs: number;
   readonly wallMs: number;
   readonly cpuMs: number;
+  /** Host calls that still waited for room when the program ended. Nobody can say it if the thread goes on. */
+  readonly callsNotSent: number | undefined;
 }
 
 export interface Call {
@@ -249,34 +256,59 @@ export function readTaken(body: Buffer): number {
   return bytes;
 }
 
-export function readCall(body: Buffer, valueBytes: number): Call {
-  const reader = new Reader(body);
+/** Where the longest `Uint8Array` of a message is, if it is known from the first bytes of it. */
+export function findLongest(kind: number, first: Buffer): Longest | undefined {
+  const reader = new Reader(first);
+  try {
+    if (kind === Kind.call) {
+      reader.varint();
+      reader.varint();
+    } else if (kind !== Kind.ended || reader.u8() !== 0) return undefined;
+    return readLongest(reader);
+  } catch {
+    // They are not all there, or wrong: whoever reads the whole message finds out.
+    return undefined;
+  }
+}
+
+export function readCall(body: Buffer, valueBytes: number, apart?: Apart): Call {
+  const reader = new Reader(body, apart);
   const call = reader.varint();
   const fn = reader.varint();
-  const { value, size } = readValue(reader, valueBytes);
+  const { value, size } = readValueOfWorker(reader, valueBytes);
   reader.end();
   return { call, fn, value, size };
 }
 
-export function readEnded(body: Buffer, valueBytes: number): Ended {
-  const reader = new Reader(body);
+export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ended {
+  const reader = new Reader(body, apart);
   const outcome = readOutcome(reader, valueBytes);
   const stdout = reader.bytes();
   const stderr = reader.bytes();
   const flags = reader.u8();
-  if (flags > 3) throw new ProtocolError("bad-field");
+  const stays = (flags & 2) !== 0;
+  // The sum of 1, 2, 4 and 8, and 2 excludes 4 and 8.
+  if (flags > 13 || (stays && flags > 3)) throw new ProtocolError("bad-field");
   const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
+  let callsNotSent = stays ? undefined : 0;
+  if ((flags & 4) !== 0) {
+    callsNotSent = reader.varint();
+    if (callsNotSent === 0) throw new ProtocolError("bad-field");
+  }
   reader.end();
   const truncated = (flags & 1) !== 0;
-  return { outcome, stdout, stderr, truncated, stays: (flags & 2) !== 0, waitedMs, wallMs, cpuMs };
+  const makesForms = (flags & 8) !== 0;
+  // Only of a program that came to its result.
+  if (makesForms && outcome.type !== "ok") throw new ProtocolError("bad-field");
+  return { outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {
   switch (reader.u8()) {
     case 0:
-      return { type: "ok", value: readValue(reader, valueBytes).value };
+      return { type: "ok", value: readValueOfWorker(reader, valueBytes).value };
     case 1:
       return { type: "error", error: readProgramError(reader) };
     case 2: {

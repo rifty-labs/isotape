@@ -1,8 +1,9 @@
 import { Buffer } from "node:buffer";
+import { resolve } from "node:path";
 import { types } from "node:util";
 import { type State, stateOf } from "./environment.ts";
 import { badOption, IsotapeError } from "./errors.ts";
-import { encodeInput, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
+import { encodeInput, type Loose, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
 import { MAX_VALUE_BYTES } from "./protocol/names.ts";
 import { isGone, isPlain } from "./protocol/value.ts";
 import { byteLength, MAX_BODY, MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
@@ -42,7 +43,7 @@ const prepareNames = ["trustedCode", "modules", "limits"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
-export type PoolOptions = { readonly shared: boolean } & { readonly [name in keyof typeof poolRanges]: number };
+export type PoolOptions = { readonly shared: boolean; readonly cacheDirectory: string | undefined } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -53,7 +54,8 @@ export interface RunRequest {
   readonly hostNames: readonly string[];
   readonly hostFunctions: readonly HostFunction[];
   readonly limits: RunLimits;
-  readonly input: Uint8Array;
+  /** Its long bytes are still the caller's until the pool has it. */
+  readonly input: Loose;
   /** Those the input names. */
   readonly sharedBytes: Set<Shared> | undefined;
   readonly signal: AbortSignal | undefined;
@@ -61,12 +63,19 @@ export interface RunRequest {
 
 export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   checkNames(options, "The options of `new Isotape`", "", poolNames);
-  const { placement = "process-per-tenant" } = options;
+  const { placement = "process-per-tenant", cacheDirectory } = options;
   if (placement !== "process-per-tenant" && placement !== "shared-process") {
     throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
   }
-  if (options.cacheDirectory !== undefined) throw notYet("`cacheDirectory`");
-  return { shared: placement === "shared-process", ...readNumbers(options, "", poolRanges) };
+  if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
+    throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
+  }
+  return {
+    shared: placement === "shared-process",
+    // Now: the service may change its working directory later.
+    cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
+    ...readNumbers(options, "", poolRanges),
+  };
 }
 
 export function readCloseOptions(options: CloseOptions): boolean {
@@ -185,10 +194,6 @@ export function cannotCross(what: string, error: unknown): IsotapeError {
     // Not even that can be read. Nobody waits for an error from here, so it would end the service.
   }
   return new IsotapeError(code, `${what} Reading it failed; \`cause\` has the error.`, { cause: error });
-}
-
-export function notYet(what: string): IsotapeError {
-  return badOption(`${what} is not built yet. This version of isotape runs programs without it.`);
 }
 
 function checkNames(options: object, what: string, prefix: string, allowed: readonly string[]): void {

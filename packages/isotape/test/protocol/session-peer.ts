@@ -14,6 +14,7 @@ import {
   Session,
   type SharedBytesId,
 } from "../../src/protocol/index.ts";
+import { HEADER_BYTES } from "../../src/protocol/wire.ts";
 import { Random } from "./random.ts";
 
 const random = new Random(3);
@@ -71,10 +72,12 @@ function run(name: string, code: number, input: unknown, environment?: number): 
     modules: [["m", 1]],
     environment,
     host: ["other", "ask"],
-    input: encodeInput(input, sharedBytesId),
+    input: encodeInput(input, sharedBytesId).whole().subarray(HEADER_BYTES),
     limits,
   });
   void send(`run ${run}`, frames);
+  // Earlier than a service may: this worker is an honest one.
+  session.sent(run);
   return new Promise<Outcome>((resolve) => ends.set(run, resolve)).finally(() => order.push(name));
 }
 
@@ -129,6 +132,7 @@ async function scenario(): Promise<void> {
 
   const { run: id, frames } = session.prepare({ trustedCode: "setup", modules: [["m", "x"]], limits });
   void send(`run ${id}`, frames);
+  session.sent(id);
   const prepared = await new Promise<Outcome>((resolve) => ends.set(id, resolve));
   assert.ok(prepared.type === "environment" && prepared.state.length === 300_000);
   await send("object 10", session.loadEnvironment(10, prepared.state));

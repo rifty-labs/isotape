@@ -37,6 +37,7 @@ test("a process killed in the middle of a run loses it, and the next run gets a 
   assert.ok(result.status === "lost");
   assert.deepEqual([result.alone, result.reason], [true, killed]);
   assert.deepEqual(result.output, { stdout: "", stderr: "", truncated: false });
+  assert.ok("callsNotSent" in result && result.callsNotSent === undefined, "nobody knows, so it is not 0");
   assert.equal((await run("a")).status, "ok");
   other.end();
   assert.equal((await other.result).status, "ok");
@@ -163,7 +164,8 @@ test("a cancel does not overtake the run it is for", time, async (t) => {
   await run("a");
   const { pid } = starts[0]!;
   const controller = new AbortController();
-  const over = { code: "for (;;);", input: new Uint8Array(20 << 20), limits: { wallMs: 3000, cpuMs: 3000 } };
+  // Bytes would go by a file, and leave the pipe free.
+  const over = { code: "for (;;);", input: "x".repeat(20 << 20), limits: { wallMs: 3000, cpuMs: 3000 } };
   // It reads nothing for now, so the pipe has the first part of the run and no more. The worker drops a cancel of a run
   // it does not know.
   process.kill(pid!, "SIGSTOP");
@@ -215,7 +217,8 @@ test("a run after a large answer that nobody read has a clean pipe", time, async
   const { run } = open(t, { maxProcesses: 1 });
   const result = await run("a", {
     code: "export default async (_, host) => { host.large(); await host.small(); return 1; }",
-    host: { large: () => new Uint8Array(50 << 20), small: () => 1 },
+    // Bytes would go by a file.
+    host: { large: () => "x".repeat(50 << 20), small: () => 1 },
   });
   assert.equal(result.status, "ok");
   const next = await run("a", { input: "next" });
@@ -229,11 +232,12 @@ test("a stopped process with large answers: they wait here, and the socket holds
   let calls = 0;
   const result = run("a", {
     code: "export default async (_, host) => (await Promise.all(Array.from({ length: 100 }, (_, i) => host.call(i)))).length",
-    limits: { hostCalls: 4, buffersMiB: 1024 },
+    limits: { hostCalls: 4, heapMiB: 1024 },
     host: {
       call: () => {
         if (calls++ === 0) stopped = kill("SIGSTOP");
-        return new Uint8Array(1 << 20);
+        // Bytes would go by a file.
+        return "x".repeat(1 << 20);
       },
     },
   });

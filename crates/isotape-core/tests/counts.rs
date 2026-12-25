@@ -5,10 +5,12 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::os::fd::AsFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use common::{Ended, model::Model, program, state, string};
-use isotape_core::{Counts, Input, KeptText, Limits, Program, counts};
+use isotape_core::{BytesFile, Counts, Input, KeptText, Limits, Program, counts};
 
 /// Counts the pieces of memory with room for [`LARGE`] bytes.
 struct Counting;
@@ -48,6 +50,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Without a range that all heaps share there is nothing to count.
+const IS_COUNTED: u32 = cfg!(feature = "ptrcomp") as u32;
+
 /// What one run of `program` costs, and the large pieces of memory it took from Rust's allocator.
 #[track_caller]
 fn cost(program: Program, result: &str) -> (Counts, u32) {
@@ -61,25 +66,38 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
     let cost = Counts {
         isolates: after.isolates - before.isolates,
         isolates_from_a_state: after.isolates_from_a_state - before.isolates_from_a_state,
+        isolates_ahead: after.isolates_ahead - before.isolates_ahead,
         contexts: after.contexts - before.contexts,
         contexts_from_a_state: after.contexts_from_a_state - before.contexts_from_a_state,
+        contexts_ahead: after.contexts_ahead - before.contexts_ahead,
+        spares_dropped: after.spares_dropped - before.spares_dropped,
+        caches_emptied: after.caches_emptied - before.caches_emptied,
         compiles: after.compiles - before.compiles,
         forms_used: after.forms_used - before.forms_used,
         forms_refused: after.forms_refused - before.forms_refused,
         forms_made: after.forms_made - before.forms_made,
         answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
+        known_names: after.known_names - before.known_names,
+        collected_when_asked: after.collected_when_asked - before.collected_when_asked,
+        objects_at_once: after.objects_at_once - before.objects_at_once,
+        heaps_counted: after.heaps_counted - before.heaps_counted,
     };
     (cost, pieces)
 }
 
 #[test]
 fn a_run_costs_what_is_written_here() {
+    objects_that_were_made_alike_are_asked_for_their_names_once();
+    objects_with_names_that_come_often_are_made_in_one_call();
+
     let plain = Counts {
         isolates: 1,
         contexts: 1,
         // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
+        // When it begins.
+        heaps_counted: IS_COUNTED,
         ..Counts::default()
     };
     let small = || program("export default (x) => x").input(common::input(&Model::Number(1.0)));
@@ -103,10 +121,27 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
+        heaps_counted: IS_COUNTED,
         ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
+
+    // And once each time it sleeps.
+    for sleeps in [1, 5] {
+        let code = format!(
+            "export default async (_, {{ get }}) => {{
+                for (let i = 0; i < {sleeps}; i++) await get();
+            }}"
+        );
+        let program = program(&code).host_function("get");
+        let before = counts();
+        common::answered(program, &Model::Number(1.0), false);
+        let after = counts();
+        assert_eq!(after.answers_handed - before.answers_handed, sleeps);
+        let counted = after.heaps_counted - before.heaps_counted;
+        assert_eq!(counted, IS_COUNTED * (1 + sleeps));
+    }
 
     // Texts that come again: `cost` waits for what is done after the end, too.
     let texts = [
@@ -167,6 +202,20 @@ fn a_run_costs_what_is_written_here() {
         assert_eq!(copies(common::input_in_place(&not_all), &lengths), expected);
         // And whoever cannot promise that nobody else uses the message gets a copy.
         assert_eq!(copies(common::input(&bytes(len)), &len.to_string()), 1);
+    }
+    // From a file it is one copy, straight into the memory that V8 has made for the array.
+    let path = std::env::temp_dir().join(format!("isotape-counts-{}", std::process::id()));
+    std::fs::write(&path, vec![7; 4 * LARGE]).unwrap();
+    let file = BytesFile::map(std::fs::File::open(&path).unwrap().as_fd()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    for len in [LARGE, 4 * LARGE] {
+        let mut message = Vec::new();
+        common::put_places(&mut message, &[(0, len as u32)]);
+        // SAFETY: the place is inside the file, which nobody changes.
+        let input = unsafe { Input::in_message(&Arc::new(message), 0).file(&file) };
+        let code = "export default ([x]) => x.length";
+        let (counts, pieces) = cost(program(code).input(input), &len.to_string());
+        assert_eq!((counts.long_copies, pieces), (1, 0));
     }
     // The rest of the message may be a sixteenth, and not a byte more. Here it is a list of two, the bytes with
     // 4 of head and up to 7 of padding, and a string that takes what is left.
@@ -239,4 +288,154 @@ fn a_run_costs_what_is_written_here() {
     let code = "export default new Uint8Array(2 ** 20 + 1)";
     let (_, pieces) = cost(program(code), &bytes);
     assert_eq!(pieces, 1, "writing bytes");
+}
+
+/// However a program makes them. All in one test: the counts are those of the process.
+fn objects_that_were_made_alike_are_asked_for_their_names_once() {
+    // Until the 16th object of a message nobody looks. The list is the first. From there on four of a kind are read as if
+    // there were no others, and from the fifth we learn the names.
+    const NO_LOOK: u32 = 14;
+    const FIRST: u32 = 5;
+    let known = |make: &str| {
+        let code = format!(
+            "const all = Array.from({{ length: 1000 }}, (_, i) => ({make})); export default async (_, {{ get }}) => {{ \
+             await get(all); await get(all); return 1; }}"
+        );
+        let before = counts().known_names;
+        let program = program(&code).host_function("get").limits(Limits {
+            value_bytes: 64 << 20,
+            ..common::small()
+        });
+        common::answered(program, &Model::Null, false)
+            .0
+            .assert_value("1");
+        counts().known_names - before
+    };
+    // What is known is dropped after each message.
+    let two = |objects: u32| 2 * objects;
+    assert_eq!(
+        known("{ id: i, name: 'x', open: true }"),
+        two(1000 - NO_LOOK - FIRST)
+    );
+    // The names of the inner ones are others, and known as well. Here four of the first 15 are lists.
+    let inner = "{ id: i / 2, all: [{ a: 1 }, { a: 1.5 }], of: { id: i, name: '' } }";
+    assert_eq!(known(inner), two(4000 - 11 - 3 * FIRST));
+    // Names that are not Latin-1, more than a hundred, or more than 1 KiB of them.
+    assert_eq!(known("{ я: 1 }"), 0);
+    let many = |names: u32, tail: &str| {
+        known(&format!(
+            "Object.fromEntries(Array.from({{ length: {names} }}, (_, i) => ['n' + i + '{tail}', 1]))"
+        ))
+    };
+    assert_eq!(many(100, ""), two(1000 - NO_LOOK - FIRST));
+    assert_eq!(many(101, ""), 0);
+    assert_eq!(many(10, &"x".repeat(101)), 0);
+    // Names that are not in the hidden class: numbers, and those V8 keeps in a table.
+    assert_eq!(known("{ a: 1, 0: 1 }"), 0);
+    assert_eq!(
+        known("(() => { const it = { a: 1, b: 2 }; delete it.a; return it; })()"),
+        0
+    );
+    // There is room for 64 kinds, but those that would lie too close together share it.
+    let kinds = known("{ ['a' + i % 40]: 1, b: 2 }");
+    assert!(kinds > two(600), "{kinds}");
+}
+
+/// Which objects are made at once, whoever chooses the names. The small calls around that are not counted. All in one test:
+/// the counts are those of the process.
+fn objects_with_names_that_come_often_are_made_in_one_call() {
+    let object = |names: &[&str]| {
+        let entries = names.iter().map(|name| (*name, Model::Null));
+        common::model::object(entries.collect())
+    };
+    let made = |all: Vec<Model>| {
+        let count = all.len().to_string();
+        let program =
+            program("export default (all) => all.length").input(common::input(&Model::Array(all)));
+        cost(program, &count).0.objects_at_once
+    };
+    let often = |names: &[&str]| made(vec![object(names); 1000]);
+    // The first show that the names come again.
+    const FIRST: u32 = 2;
+    assert_eq!(often(&["id", "name", "price", "open"]), 1000 - FIRST);
+    // Also those inside others, however short their own list is.
+    let items = Model::Array(vec![object(&["article", "count"]); 3]);
+    let order = common::model::object(vec![
+        ("id", Model::Null),
+        ("customer", object(&["name", "city"])),
+        ("items", items),
+    ]);
+    let expected = (64 - FIRST) + (64 - FIRST) + (192 - FIRST);
+    assert_eq!(made(vec![order.clone(); 64]), expected);
+    // In a shorter list nobody even looks at the names, nor at a single one: it would not pay.
+    assert_eq!((made(vec![order; 63]), often(&["id"])), (0, 0));
+
+    // What V8 does not guard itself, so we have to. It ends the process for a name that is an index, and what only looks
+    // like one is not worth a second look.
+    for index in ["0", "7", "4294967294", "4294967295", "01", "1e3"] {
+        assert_eq!(often(&["id", index]), 0, "{index}");
+    }
+    // Neither does it take a name that comes twice.
+    assert_eq!(often(&["id", "name", "id"]), 0);
+    assert_eq!(often(&["", ""]), 0);
+    // It takes for granted that they are ASCII.
+    for name in ["é", "я"] {
+        assert_eq!(often(&["id", name]), 0, "{name}");
+    }
+    let alone = Model::Object(vec![
+        (vec![0xd800], Model::Null),
+        (vec![0xdc00], Model::Null),
+    ]);
+    assert_eq!(made(vec![alone; 1000]), 0);
+    // And these are names like any other. `shapes.rs` looks at what comes out.
+    for name in ["-0", "-1", " 7", "", "__proto__", "constructor"] {
+        assert_eq!(often(&["id", name]), 1000 - FIRST, "{name}");
+    }
+    // We keep the names, so there is an end to them.
+    let long = "x".repeat(1023);
+    assert_eq!(
+        (often(&[&long, "y"]), often(&[&long, "yy"])),
+        (1000 - FIRST, 0)
+    );
+    let many: Vec<String> = (0..101).map(|at| format!("n{at}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!((often(&many[..100]), often(&many)), (1000 - FIRST, 0));
+
+    // Lists of many kinds: each as often as `times` says, and `then` 1000 of one more.
+    let kinds = |kinds: usize, times: usize, then: usize| {
+        let names = |at: usize| [format!("id{at}"), format!("name{at}")];
+        let all = (0..times * kinds).map(|at| at % kinds);
+        let all = all.chain(std::iter::repeat_n(kinds, then));
+        let all = all.map(|kind| object(&names(kind).each_ref().map(String::as_str)));
+        made(all.collect())
+    };
+    assert_eq!(kinds(30, 100, 0), 30 * (100 - FIRST));
+    // After 256 in vain nobody looks at the names of this message any more.
+    assert_eq!(kinds(10_000, 1, 0), 0);
+    assert_eq!(kinds(200, 1, 1000), 1000 - FIRST);
+    assert_eq!(kinds(300, 1, 1000), 0);
+    // But one made at once makes up for one in vain: here 400 were, and never 256 more than at once.
+    let new = |at: usize| object(&[&format!("a{at}"), "b"]);
+    let known = object(&["id", "name"]);
+    let by_turns = (0..400).flat_map(|at| [known.clone(), new(at)]);
+    assert_eq!(made(by_turns.collect()), 400 - FIRST);
+    // There is room for 128 kinds, however many a message has. Each comes 40 times in a row, so none is given up early.
+    let in_a_row = (0..1000 * 40).map(|at| new(at / 40));
+    let many = made(in_a_row.collect());
+    assert!((1..=128 * (40 - FIRST)).contains(&many), "{many}");
+
+    // What is known stays so for the answers of host functions, and what was looked at in vain counts for its own message.
+    let asks = program(
+        "export default async (_, { get }) => { for (let i = 0; i < 3; i++) await get(); return 1; }",
+    );
+    let in_vain = (0..300)
+        .map(|at| object(&[&format!("a{at}"), "b"]))
+        .collect();
+    let asks = asks.input(common::input(&Model::Array(in_vain)));
+    let before = counts().objects_at_once;
+    let some = Model::Array(vec![object(&["id", "name"]); 64]);
+    common::answered(asks.host_function("get"), &some, false)
+        .0
+        .assert_value("1");
+    assert_eq!(counts().objects_at_once - before, 3 * 64 - FIRST);
 }
