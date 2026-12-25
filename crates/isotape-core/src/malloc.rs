@@ -1943,14 +1943,17 @@ mod tests {
             "posix_memalign",
             "free",
         ];
+        /// Made before: to make one takes as much of the stack as it is large, and more than once in a debug build. That would
+        /// count for "nothing", too, and hide a part of what the others reach.
+        static ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
         /// One of them on the thread of a program. What it returns stays: to free it reaches ahead
         /// as well.
         extern "C" fn ask(which: *mut c_void) -> *mut c_void {
-            let account = Arc::new(Account::default());
+            let account = ACCOUNT.get().unwrap();
             // SAFETY: plain use of the C functions: `before` is given back once at most.
             unsafe {
                 let before = libc::malloc(100);
-                owner::set(Arc::as_ptr(&account));
+                owner::set(Arc::as_ptr(account));
                 match NAMES[which.addr()] {
                     "malloc" => _ = black_box(libc::malloc(100)),
                     "calloc" => _ = black_box(libc::calloc(100, 1)),
@@ -1967,6 +1970,7 @@ mod tests {
             ptr::null_mut()
         }
         assert!(install());
+        ACCOUNT.get_or_init(Arc::default);
         let nothing = written(ask, 0);
         for (which, name) in NAMES.iter().enumerate().skip(1) {
             let more = written(ask, which).saturating_sub(nothing);
