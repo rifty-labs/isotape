@@ -166,8 +166,8 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         if linked != v8::VERSION_STRING {
             die(&format!(
                 "isotape is linked with V8 {linked}, but was built for V8 {}, and would look in the wrong places of its \
-                 memory; build isotape with the V8 that `.cargo/config.toml` in its repository names, and if a variable \
-                 `RUSTY_V8_…` is set, take it away or let the library and the bindings be of one build of V8",
+                 memory; docs/v8-bump.md in the repository of isotape says under `A build has another V8` where that can \
+                 come from",
                 v8::VERSION_STRING
             ));
         }

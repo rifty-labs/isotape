@@ -47,20 +47,18 @@ test("the bindings are those of that release", () => {
   }
 });
 
-/** The crate that the V8 in use was built for. `source.env` does not say it while it is about the next one. */
-function crateOfOurV8(source = read("packages/packaging/v8/source.env")): string | undefined {
-  return sourceOfV8("TAG", source) === v8InUse().tag ? sourceOfV8("CRATE", source) : undefined;
-}
-
 test("our V8 was built with the sources of the `v8` crate we use", () => {
   // Another crate has other C++ around V8, and the two would not fit.
-  assert.equal(crateOfOurV8() ?? versionInLock(), versionInLock());
-  assert.equal(crateOfOurV8(`CRATE=1.2.3\nTAG=${v8InUse().tag}\n`), "1.2.3");
+  assert.equal(v8InUse().crate, versionInLock());
 });
 
-test("the next V8 can be built from `main` before anything takes it", () => {
-  // Its release is made from `main` only, so `source.env` is there first: docs/v8-bump.md.
-  assert.equal(crateOfOurV8("CRATE=1.2.3\nTAG=v8-99.0.0.1\n"), undefined);
+test("source.env is about the V8 in use, or already about the next one", () => {
+  const { tag, crate } = v8InUse();
+  const fits = (source?: string) => sourceOfV8("TAG", source) !== tag || sourceOfV8("CRATE", source) === crate;
+  assert.ok(fits());
+  // The release is made from `main` only, so the next one is in there before anything takes it: docs/v8-bump.md.
+  assert.ok(fits("CRATE=1.2.3\nTAG=v8-99.0.0.1\n"));
+  assert.ok(!fits(`CRATE=1.2.3\nTAG=${tag}\n`));
 });
 
 test("the oldest Node is the one CI runs and the documents name", () => {

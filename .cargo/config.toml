@@ -5,6 +5,7 @@
 [env]
 RUSTY_V8_MIRROR = "https://github.com/rifty-labs/isotape/releases/download"
 RUSTY_V8_MIRROR_TAG = "v8-15.8.62.113"
+# Built for `v8` 158.1.0: the C++ of that crate is in the archive, so no other version of it fits.
 # The build script compares no hash of the bindings, so they are here and not downloaded. And it would write downloaded ones
 # into the folder of the crate in Cargo's cache, where every other project on this machine would get them too.
 RUSTY_V8_SRC_BINDING_PATH = { value = ".cargo/v8/src_binding.rs", relative = true }

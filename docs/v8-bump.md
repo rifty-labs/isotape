@@ -24,8 +24,8 @@ number of the bug in the commits of the branch.
    the same version.
 2. In a second pull request, take it:
    - for a new crate `v8` in `Cargo.toml`, then `cargo update -p v8`;
-   - `RUSTY_V8_MIRROR_TAG` in `.cargo/config.toml`;
-   - into `.cargo/v8`, from the release: `SHA256SUMS`, and the two bindings with `ptrcomp` in their names, here without it.
+   - `RUSTY_V8_MIRROR_TAG` in `.cargo/config.toml`, and in the line below it the version of the crate that V8 was built for;
+   - into `.cargo/v8`, from the release: `SHA256SUMS`, and the two `src_binding_ptrcomp_release_<system>.rs`, here `src_binding_<system>.rs`.
      Only what [step 6 there](#the-next-v8) says yes to;
    - the hashes in `ci.yml`, `macos.yml`, `macos-node.yml` and `packaging.yml`. A test of `packages/packaging` fails until all
      places agree.
@@ -67,10 +67,17 @@ Cargo reads these settings for every build inside this repository, also in the c
 bench. A program elsewhere that uses `isotape-core` as a library has to set the three variables itself. Without them it gets the V8
 of the crate, and the build stops with "another V8".
 
-The crate keeps the archive with pointer compression and the one without in the same place of a target folder. If you have built both
-there, and git has then written the files in `.cargo/v8` anew, such as after a visit to an older branch, cargo can link the one built last:
-`undefined symbol: partition_alloc::…`, or no error at all in a build without pointer compression. `cargo clean -p v8` mends it. A
-target folder for each, as the bench has, avoids it.
+**A build has another V8,** or the process ends at its start and names two versions, and nobody wanted that:
+
+- cargo was started outside this repository, and has not read `.cargo/config.toml`;
+- a variable `RUSTY_V8_…` or `V8_FROM_SOURCE` is set. It wins over `.cargo/config.toml`: take it away;
+- there is an archive from before in the target folder. `cargo clean -p v8` removes it, and for a release build
+  `cargo clean --release -p v8`.
+
+The last one also mends another mix. The crate keeps the archive with pointer compression and the one without in the same place of
+a target folder. If you have built both there, and git has then written the files in `.cargo/v8` anew, such as after a visit to an
+older branch, cargo can link the one built last: `undefined symbol: partition_alloc::…`, or no error at all in a build without pointer
+compression. A target folder for each, as the bench has, avoids it.
 
 **What it is made from.** The sources of V8 at one of V8's own tags, and four small patches of Deno, which the V8 of our crate has
 as well: they concern the build, a check on Macs and a processor we do not use. None is ours, and none will be. The rest,
@@ -118,8 +125,8 @@ In each case the hashes that isotape asks for do not change by themselves.
 1. The newest commit of the branch `<line>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), with the
    line of our crate, such as 15.8. Below Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
    In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`. If our crate is another one
-   than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. A test
-   fails if `CRATE` is not the version that isotape builds with, as soon as isotape takes this `TAG`.
+   than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. Nothing
+   takes it yet, so isotape goes on with the V8 and the crate that `.cargo` names.
 2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
    than build and portability is a question for the owner of the project.
 3. `fetch-tools.py` stops the build if this V8 wants other libraries than rusty_v8 has: then wait for rusty_v8. It also stops if
@@ -162,7 +169,7 @@ Nothing to do if they are green. If one is red, begin here.
 | An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check before the first class is read in a process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
 | In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
 | There too: whether the elements of an array are a table. Only then one of them can be a getter | `ELEMENTS_KIND`, `LAST_LIST` in `classes.rs` | the check before the first class is read in a process, and `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
-| The getters of V8's own that run while a value is read, that of an error's `stack` and those of WebAssembly's objects, look only at their `this`, and not at its prototypes. Since 15.8.62.113 V8 does not get to them: `Builtins::InvokeApiFunction` in `src/builtins/builtins-api.cc` throws first | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs`, which is green if one of the two holds |
+| The getters of V8's own that run while a value is read, that of an error's `stack` and those of WebAssembly's objects, look only at their `this`, and not at its prototypes. 15.8.62.113 does not get to them: `Builtins::InvokeApiFunction` in `src/builtins/builtins-api.cc` throws first | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs`, which is green if one of the two holds |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |

@@ -19,12 +19,14 @@ export function hashesOfV8(sums = read(".cargo/v8/SHA256SUMS")): ReadonlyMap<str
   return new Map([...sums.matchAll(/^([0-9a-f]{64}) [ *](.+)$/gm)].map(([, hash, file]) => [file!, hash!]));
 }
 
-/** The V8 that every build takes now, by its release: `.cargo` names it. */
-export function v8InUse(settings = read(".cargo/config.toml"), hashes = hashesOfV8()): { readonly tag: string; readonly version: string } {
+/** The V8 that every build takes now, by its release, and the version of the `v8` crate it was built for: `.cargo` names them. */
+export function v8InUse(): { readonly tag: string; readonly version: string; readonly crate: string } {
+  const settings = read(".cargo/config.toml");
   const tag = /^RUSTY_V8_MIRROR_TAG = "(.+)"$/m.exec(settings)?.[1];
-  const [version] = [...hashes.keys()].flatMap((file) => /^v8-([\d.]+)-sources\.tar\.gz$/.exec(file)?.[1] ?? []);
-  if (tag === undefined || version === undefined) throw new Error(".cargo does not say which V8 we take, or where its sources are");
-  return { tag, version };
+  const crate = /^# Built for `v8` ([\d.]+): /m.exec(settings)?.[1];
+  const [version] = [...hashesOfV8().keys()].flatMap((file) => /^v8-([\d.]+)-sources\.tar\.gz$/.exec(file)?.[1] ?? []);
+  if (tag === undefined || version === undefined || crate === undefined) throw new Error(".cargo does not say which V8 we take, for which crate it is built, or where its sources are");
+  return { tag, version, crate };
 }
 
 /**

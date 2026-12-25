@@ -6,7 +6,7 @@
 //! JavaScript, so a getter does not run; and in an array that may have one each element is looked at
 //! before it is read.
 //!
-//! V8 before 15.8.62.113 entered native functions even there. Now it throws first, but this does not count on it: ours
+//! V8 15.8.62.23 entered native functions even there. 15.8.62.113 throws first, but this does not count on it: ours
 //! look at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
 //! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
 //! [`Values::nobody`]. No test sees whether these two still work, because V8 is before them.
