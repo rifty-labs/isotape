@@ -10,20 +10,26 @@
 //! code of the program, and dropped after it. So nobody can change an object between the look at a class and its use.
 //!
 //! **What V8 itself may change on a class meanwhile,** in place and without making a new one, by its sources
-//! (`objects/map.h`, `map.cc`, `map-updater.cc`, `keys.cc`, `heap/mark-compact.cc`):
+//! (`objects/map.h`, `map.cc`, `map-updater.cc`, `keys.cc`, `heap/mark-compact.cc`). Classes that come from one another share
+//! one list of properties, and each has the number of those that are its own:
 //!
 //! - Where it lies: a collection moves it. So we keep an object that has it, never its address.
 //! - The list of enumerable names, once somebody has asked for it (`InitializeFastPropertyEnumCache`). A copy.
-//! - The rest of a list of properties it shares with classes that are gone (`TrimDescriptorArray`): those behind its own.
+//! - The list behind its own properties: a new class adds one there (`ShareDescriptor`), and what only classes that are gone
+//!   had is cut off (`TrimDescriptorArray`).
+//! - Which list it has: a copy with more room, the same up to its number (`EnsureDescriptorSlack`).
 //! - What kinds of values a field may hold, that it is no constant any more, that the class is out of date
-//!   (`UpdateFieldType`, `ReplaceDescriptors`, `set_is_deprecated`). For that somebody has to write to an object, and
-//!   nobody does. Even then names, order, attributes and whether it is a getter stay: `UpdateFieldType` checks that the
-//!   property is a value, and all else makes a new class.
-//! - Its size, while the first objects of a constructor are made. None are.
+//!   (`UpdateFieldType`, `ReplaceDescriptors`, `set_is_deprecated`). For that somebody has to write to an object. No
+//!   program does meanwhile, only V8 itself when it makes the text of an error's `stack`. Even then names, order, attributes
+//!   and whether it is a getter stay: `UpdateFieldType` checks that the property is a value, and all else makes a new class.
+//! - The size of its objects, once enough of a constructor's were made (`CompleteInobjectSlackTracking`), and what V8 keeps
+//!   about it for itself: which classes came from it, what compiled code relies on it, whose the list is. Nothing of that is
+//!   about its properties.
 //!
 //! Its names, their order, their attributes and its prototype are never changed in place. Another prototype, another name
-//! or a getter instead of a value is another class. Reading a value does not move an object to another class: only a write
-//! does (`JSObject::MigrateInstance`).
+//! or a getter instead of a value is another class. Reading a value does not move an object to another class: a write does
+//! (`JSObject::MigrateInstance`), and the first look at one of V8's own properties that are made only then, as `globalThis` has
+//! them (`ReplaceAccessorWithDataProperty`). We read the class of each object anew, so that would be another one from then on.
 
 use std::rc::Rc;
 use std::sync::Once;
@@ -62,10 +68,15 @@ pub(crate) struct Classes<'s> {
     pub(crate) moves: tests::Moves,
 }
 
-impl Default for Classes<'_> {
-    fn default() -> Self {
+impl Classes<'_> {
+    /// Before the first in a process, the words are tried: see [`check`].
+    pub(crate) fn new(scope: &mut v8::PinScope<'_, '_>) -> Self {
         Self {
-            no_look: NO_LOOK_FIRST,
+            no_look: if check(scope) {
+                NO_LOOK_FIRST
+            } else {
+                u32::MAX
+            },
             places: Vec::new(),
             empty: None,
             known: 0,
@@ -76,7 +87,7 @@ impl Default for Classes<'_> {
 }
 
 struct Seen<'s> {
-    /// The last one that was read the usual way. It has the class, wherever that is now.
+    /// One that was read the usual way. It has the class, wherever that is now.
     object: v8::Local<'s, v8::Object>,
     names: Is<'s>,
 }
@@ -163,18 +174,22 @@ impl<'s> Classes<'s> {
         }
         // Before anything is read: this may collect garbage.
         let empty = *self.empty.get_or_insert_with(|| v8::Object::new(scope));
+        // Asked of each object, not only of the first of its class: what V8 keeps as a table can share a class with objects of
+        // other names.
+        if !words::class_has_names(object) {
+            return Look::Usual;
+        }
         let (true, Some(seen)) = self.place(object) else {
             return Look::Usual;
         };
-        // It is a plain object as the other. Names that are numbers are not in the class.
-        let has_numbers = !words::have_the_same_elements(object, empty);
         match &mut seen.names {
             Is::Read(times) if *times < USUAL_FIRST => {
                 *times += 1;
                 Look::Usual
             }
             Is::Unfit => Look::Usual,
-            _ if has_numbers => Look::Usual,
+            // Names that are numbers are not in the class.
+            _ if !words::have_the_same_elements(object, empty) => Look::Usual,
             Is::Read(_) => Look::Learn,
             Is::Known(names) => {
                 let names = names.clone();
@@ -186,7 +201,7 @@ impl<'s> Classes<'s> {
 
     /// `object` is a plain one, and is being read the usual way.
     pub(crate) fn remember(&mut self, object: v8::Local<'s, v8::Object>) {
-        if !words::ARE_READ || self.no_look > 0 {
+        if !words::ARE_READ || self.no_look > 0 || !words::class_has_names(object) {
             return;
         }
         if self.places.is_empty() {
@@ -204,9 +219,7 @@ impl<'s> Classes<'s> {
         object: v8::Local<'s, v8::Object>,
         names: Option<Names<'s>>,
     ) -> Option<Rc<Names<'s>>> {
-        let names = names
-            .filter(|_| words::class_has_names(object))
-            .map(Rc::new);
+        let names = names.map(Rc::new);
         // The collector may have moved the class since `look`: then it has another place.
         let is = names.clone().map_or(Is::Unfit, Is::Known);
         *self.place(object).1 = Some(Seen { object, names: is });
@@ -285,7 +298,7 @@ mod words {
         class(one) == class(other)
     }
 
-    /// Both are plain objects: `{}`, or of the class of one.
+    /// Both are plain objects: `{}`, or one of which [`class_has_names`] is true.
     pub(super) fn have_the_same_elements(
         one: v8::Local<'_, v8::Object>,
         other: v8::Local<'_, v8::Object>,
@@ -366,13 +379,13 @@ mod words {
     }
 }
 
+static CHECK: Once = Once::new();
+
 /// Ends the process if the words are not where we read them. Once for a process, before the first is used, with objects of
-/// our own.
-pub(crate) fn check(scope: &mut v8::PinScope<'_, '_>) {
-    static CHECK: Once = Once::new();
+/// our own. `false` if there was no room for those: then nobody may read a word yet.
+fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
     if words::ARE_READ && !CHECK.is_completed() {
         v8::scope!(let scope, scope);
-        // Without room for the objects the run is being stopped, and nothing more is read.
         if let Some(wrong) = what_is_wrong(scope) {
             if let Some(wrong) = wrong {
                 engine::die(format!(
@@ -383,6 +396,7 @@ pub(crate) fn check(scope: &mut v8::PinScope<'_, '_>) {
             CHECK.call_once(|| {});
         }
     }
+    CHECK.is_completed()
 }
 
 /// `None` if V8 has no room for the objects.
@@ -461,7 +475,7 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
 mod tests {
     use isotape_protocol::write_value;
 
-    use super::{NO_LOOK_FIRST, words};
+    use super::{Classes, GROUP, Look, NO_LOOK_FIRST, Names, PLACES, words};
     use crate::codec;
     use crate::counts;
     use crate::run::tests::{in_a_run, is_alone, is_alone_with_flag};
@@ -507,12 +521,7 @@ mod tests {
         in_a_run(
             || {},
             |scope, control| {
-                // The pages that V8 fills before a program starts never move, and have room left. This takes it: each prototype
-                // has a class of its own, and so has what inherits from it.
-                run(
-                    scope,
-                    "globalThis.kept = Array.from({ length: 5000 }, () => Object.create({}))",
-                );
+                leave_the_first_pages(scope);
                 // Two kinds in turn, with the same names in another order.
                 let program = "Array.from({ length: 24 }, (_, i) => (i % 2 ? { a: i, b: 'x' } : { b: i, a: 'x' }))";
                 let list = run(scope, program);
@@ -550,6 +559,66 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// Where a class was, another can lie after a collection. So nobody may go by its old address: one that has moved is the
+    /// same as before.
+    #[test]
+    fn a_class_is_known_by_an_object_and_not_by_its_address() {
+        let name = "classes::tests::a_class_is_known_by_an_object_and_not_by_its_address";
+        if !is_alone_with_flag(name, "--compact-on-every-full-gc --expose-gc") {
+            return;
+        }
+        let known = in_a_run(
+            || {},
+            |scope, _| {
+                leave_the_first_pages(scope);
+                let program = "Array.from({ length: 400 }, (_, i) => [1, 2, 3, 4, 5, 6].map((it) => ({ ['name' + i]: it })))";
+                let kinds = run(scope, program).cast::<v8::Array>();
+                let mut all = Vec::new();
+                for kind in 0..kinds.length() {
+                    let objects = kinds.get_index(scope, kind).unwrap().cast::<v8::Array>();
+                    let mut classes = Classes::new(scope);
+                    classes.no_look = 0;
+                    let [.., last] = [0, 1, 2, 3, 4, 5].map(|at| {
+                        let object = objects.get_index(scope, at).unwrap().cast();
+                        match classes.look(scope, object) {
+                            Look::Usual => classes.remember(object),
+                            Look::Learn => {
+                                classes.learn(object, Some(Names::default()));
+                            }
+                            Look::Known(_) => {}
+                        }
+                        object
+                    });
+                    assert_eq!(classes.known, 1);
+                    all.push((classes, last, words::class(last), words::mixed(last)));
+                }
+                scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Full);
+                let mut known = 0;
+                for (mut classes, object, class, mixed) in all {
+                    if words::class(object) == class {
+                        continue;
+                    }
+                    // Its new address mostly leads to another group. We want to know what is found there, so all move along.
+                    let groups = PLACES / GROUP;
+                    let further =
+                        (groups + words::mixed(object) % groups - mixed % groups) % groups;
+                    classes.places.rotate_right(further * GROUP);
+                    assert!(matches!(classes.look(scope, object), Look::Known(_)));
+                    known += 1;
+                }
+                known
+            },
+        );
+        assert!(known > 200, "only {known} of 400 classes have moved");
+    }
+
+    /// The pages that V8 fills before a program starts never move, and have room left. This takes it: each prototype has a
+    /// class of its own, and so has what inherits from it.
+    fn leave_the_first_pages(scope: &v8::PinScope<'_, '_>) {
+        let program = "globalThis.kept = Array.from({ length: 5000 }, () => Object.create({}))";
+        run(scope, program);
     }
 
     fn run<'s>(scope: &v8::PinScope<'s, '_>, program: &str) -> v8::Local<'s, v8::Value> {
@@ -642,6 +711,7 @@ mod tests {
                 (known, written, refused)
             },
         );
+        assert!(super::CHECK.is_completed(), "nobody tried the words");
         assert!(
             known > 20_000 && written > 1000 && refused > 1000,
             "{known} {written} {refused}"
