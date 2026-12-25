@@ -21,8 +21,8 @@ export interface IsotapeOptions {
    * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
    * worker process for the next tenant that has none, beside `maxProcesses`. And in each process an isolate for the next run, with
    * its prepared environment loaded if that is not large, for as long as such runs come. 'everything': also with a large
-   * environment, and for as long as the process is there. 'nothing': none of it, which takes the least memory. Fixed for as long as
-   * the instance lives. Default 'auto'.
+   * environment, for as long as the process is there, and in the process for the next tenant too. 'nothing': none of it, which
+   * takes the least memory. Fixed for as long as the instance lives. Default 'auto'.
    */
   readonly keepReady?: 'nothing' | 'auto' | 'everything';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
@@ -58,7 +58,7 @@ export type RunResult =
 
 export interface ResultBase {
   readonly output: Output;
-  /** Failures of your own host functions in this run, the first 16. */
+  /** Failures of your own host functions that isotape knew of when the run ended or you cancelled it, the first 16. */
   readonly hostErrors: readonly HostError[];
   /**
    * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had

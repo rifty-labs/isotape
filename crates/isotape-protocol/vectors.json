@@ -116,7 +116,8 @@
     {"name": "prepare", "kind": 5, "body": "80 01 80 01 e8 07 90 4e 02 78 01 02 61 02 79", "message": {"type": "prepare", "limits": {"heapMiB": 128, "buffersMiB": 128, "cpuMs": 1000, "wallMs": 10000}, "trustedCode": "x", "modules": [["a", "y"]]}},
     {"name": "text", "kind": 6, "body": "02 e9", "message": {"type": "text", "source": "é"}},
     {"name": "wide text", "kind": 6, "body": "03 00 a9 03", "message": {"type": "text", "source": "Ω"}},
-    {"name": "release", "kind": 9, "body": "", "message": {"type": "release"}}
+    {"name": "release", "kind": 9, "body": "", "message": {"type": "release"}},
+    {"name": "load ahead", "kind": 10, "body": "8001 40", "message": {"type": "load-ahead", "heapMiB": 128, "buffersMiB": 64}}
   ],
   "toService": [
     {"name": "hello", "kind": 1, "body": "69 73 6f 74 61 70 65 00 01 00 00 00", "message": {"type": "hello"}},
@@ -174,7 +175,9 @@
     {"name": "prepare cut in a module", "kind": 5, "body": "08 00 01 01 02 78 01 02 61", "error": "truncated"},
     {"name": "text cut", "kind": 6, "body": "04 78", "error": "truncated"},
     {"name": "text with more", "kind": 6, "body": "02 78 00", "error": "trailing-bytes"},
-    {"name": "release with a body", "kind": 9, "body": "00", "error": "trailing-bytes"}
+    {"name": "release with a body", "kind": 9, "body": "00", "error": "trailing-bytes"},
+    {"name": "load ahead without the second limit", "kind": 10, "body": "8001", "error": "truncated"},
+    {"name": "load ahead with more than the limits", "kind": 10, "body": "8001 40 00", "error": "trailing-bytes"}
   ],
   "wrongToService": [
     {"name": "no greeting", "kind": 1, "body": "69 73 6f 74 61 70 65 21 01 00 00 00", "error": "no-hello"},

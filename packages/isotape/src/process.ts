@@ -4,7 +4,7 @@ import * as v8 from "node:v8";
 import type { BytesFile, Place as FilePlace } from "./bytes-file.ts";
 import { Child, type ChildOwner, type WorkMessage } from "./child.ts";
 import { IsotapeError } from "./errors.ts";
-import type { Held, HeldOwner } from "./held.ts";
+import type { Held, HeldOwner, Holder } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
 import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, ProtocolError, type Session } from "./protocol/index.ts";
@@ -169,7 +169,7 @@ export interface Owner extends HeldOwner {
 }
 
 /** One worker process: hands it runs, calls host functions for it, and ends it when it breaks a rule. */
-export class WorkerProcess implements ChildOwner, Place {
+export class WorkerProcess implements ChildOwner, Holder, Place {
   /** For its owner: whom it runs programs for. */
   readonly domain: string;
   /** Whether its owner ended it because nothing was in it. */
@@ -184,6 +184,8 @@ export class WorkerProcess implements ChildOwner, Place {
   isNew = true;
   /** See `givenNow`. */
   isJustGiven = false;
+  /** For its owner: whether it is known what its first run began with. */
+  isNoted = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
   /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. Not set if the process names nobody. */
@@ -245,7 +247,9 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#owner = owner;
     this.isForOne = this.#isLeaving = isForOne;
     this.#wasSpare = spare !== undefined;
-    this.#child = spare?.giveTo(this) ?? new Child(starter, shared ? "all" : "one", this);
+    const given = spare?.giveTo(this);
+    this.#child = given?.child ?? new Child(starter, shared ? "all" : "one", this);
+    if (given?.has !== undefined) this.#held.set(...given.has);
   }
 
   launch(): void {
@@ -758,8 +762,10 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#answering = run;
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
+    // Making the answer has cancelled the run.
+    if (frames === undefined) return this.#dropNamed(run);
     run.answered(call);
-    if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
+    if (this.#child.isEnding) return this.#dropNamed(run);
     const named = this.#named;
     this.#named = undefined;
     if (named === undefined) this.#sendAnswer(run, frames, []);

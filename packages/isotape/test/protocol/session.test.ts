@@ -268,6 +268,17 @@ test("a worker that is worn out and does not know by whom may still say by whom,
   refuses(session, "out-of-order", wornOut);
 });
 
+test("all runs of a process have to go only after it has said that it takes no more", () => {
+  const allHadToGo = hex("02 05");
+  const { session, start } = open();
+  refuses(session, "out-of-order", ended(start(), allHadToGo));
+  for (const first of [wornOutByNobody, wornOut, leaving]) {
+    const { session, start } = open();
+    const runs = [start(), start()];
+    assert.equal(receive(session, first, ...runs.map((run) => ended(run, allHadToGo))).length, 3);
+  }
+});
+
 const back = (run: number) => wire(cutBody(Kind.back, run, new Uint8Array(0)));
 
 test("a thread that makes forms comes back once, and nobody has its id until then", () => {

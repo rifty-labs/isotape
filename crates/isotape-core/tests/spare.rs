@@ -4,6 +4,7 @@
 mod common;
 
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use common::{Ended, Outcome, program, small, state};
 use isotape_core::{
     Answer, Counts, KeptText, Limits, Lost, Outlet, Program, Run, Setup, Snapshot, counts,
     has_spare, is_looking_after_kept_pages, is_making_a_spare, keep_a_spare, keep_a_spare_beside,
-    look_after_kept_pages_every, look_after_the_spare,
+    load_ahead, look_after_kept_pages_every, look_after_the_spare,
 };
 use isotape_protocol::{KeepReady, Violation};
 
@@ -484,6 +485,86 @@ scenes! {
         assert!(bytes.upgrade().is_none());
     }
 
+    /// Without a run before it. And after that run the next one is made at once.
+    fn the_first_run_finds_a_state_that_was_loaded_for_it() {
+        let state = state_from_elsewhere("globalThis.one = new Uint8Array(33 << 20).fill(1)");
+        load_ahead(&state, &large()).unwrap();
+        assert!(has_spare());
+        for _ in 0..3 {
+            let first = program("export default one[7]").snapshot(&state).limits(large()).tenant(1);
+            let (ended, cost, has_one) = cost(first.keep_ready(KeepReady::Everything));
+            ended.assert_value("1");
+            assert_eq!((cost, has_one), (FOUND_ONE, true));
+        }
+    }
+
+    /// It was a guess. No other run need come for it, so its memory goes at once.
+    fn a_first_run_of_another_kind_makes_a_state_go_that_was_loaded() {
+        let state = state_from_elsewhere("globalThis.one = 1");
+        load_ahead(&state, &small()).unwrap();
+        assert!(has_spare());
+        let (ended, cost, has_one) = cost(program("export default 1"));
+        ended.assert_value("1");
+        assert_eq!((cost, has_one), ([1, 1, 1], false));
+    }
+
+    /// Also if it is from the same state, and wants the same kept.
+    fn a_first_run_with_another_heap_makes_a_state_go_that_was_loaded() {
+        first_run_with_other_limits(Limits { heap_bytes: 17 * MIB, ..small() });
+    }
+
+    fn a_first_run_with_other_buffers_makes_a_state_go_that_was_loaded() {
+        first_run_with_other_limits(Limits { array_buffer_bytes: 127 * MIB, ..small() });
+    }
+
+    /// Nor does what the service wants for this run have to be the same.
+    fn a_first_run_that_nothing_is_kept_for_makes_a_state_go_that_was_loaded() {
+        let state = state_from_elsewhere("globalThis.one = 1");
+        load_ahead(&state, &small()).unwrap();
+        assert!(has_spare());
+        let run = program("export default one").snapshot(&state);
+        assert_eq!(cost(run.keep_ready(KeepReady::Nothing)).1, [1, 1, 1]);
+        assert!(!has_spare());
+    }
+
+    /// One load for a process. What its runs need later is known from them.
+    fn a_state_is_loaded_ahead_once_and_only_before_the_first_run() {
+        let (one, other) = (state_from_elsewhere("globalThis.one = 1"), state_from_elsewhere("globalThis.one = 2"));
+        load_ahead(&one, &small()).unwrap();
+        load_ahead(&other, &small()).unwrap();
+        assert!(has_spare());
+        assert_eq!(counts().isolates_ahead, 1);
+        let run = |state| cost(program("export default one").snapshot(state).keep_ready(KeepReady::Everything));
+        assert_eq!(run(&one).1, FOUND_ONE);
+        drop(one);
+        assert!(!has_spare());
+        let ahead = counts().isolates_ahead;
+        load_ahead(&other, &small()).unwrap();
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, ahead);
+    }
+
+    /// Before its thread has begun, in the middle, or after: that is up to the system.
+    fn a_state_that_was_loaded_ahead_goes_when_it_is_released() {
+        let kept = Arc::new(bytes_from_elsewhere("globalThis.all = Array.from({ length: 1000 }, (_, i) => ({ i }))"));
+        let bytes = Arc::downgrade(&kept);
+        // SAFETY: a build of this program has just stored it.
+        let state = unsafe { Snapshot::from_state(kept) }.unwrap();
+        load_ahead(&state, &small()).unwrap();
+        drop(state);
+        assert!(!has_spare());
+        assert!(bytes.upgrade().is_none());
+        assert_eq!(cost(program("export default 1")).1, MADE_ITS_OWN);
+    }
+
+    /// The bound of [`KeepReady::Everything`], and limits that the state does not fit in.
+    fn a_state_is_not_loaded_ahead_where_it_has_no_room() {
+        let large_one = state_from_elsewhere("globalThis.all = Array.from({ length: 3 }, () => new Array(4 << 20).fill(null))");
+        load_ahead(&large_one, &small()).unwrap();
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, 0);
+    }
+
     /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not
     /// decide what is made on the thread of another one.
     fn limits_that_are_too_small_for_the_state_make_none() {
@@ -926,6 +1007,18 @@ fn waits(program: Program) -> (Run, mpsc::Receiver<u32>) {
     (run, called)
 }
 
+fn first_run_with_other_limits(limits: Limits) {
+    let state = state_from_elsewhere("globalThis.one = 1");
+    load_ahead(&state, &small()).unwrap();
+    assert!(has_spare());
+    let run = program("export default one")
+        .snapshot(&state)
+        .limits(limits);
+    let (ended, cost, has_one) = cost(run.keep_ready(KeepReady::Everything));
+    ended.assert_value("1");
+    assert_eq!((cost, has_one), ([1, 1, 1], false));
+}
+
 /// For states of some MiB.
 fn large() -> Limits {
     Limits {
@@ -941,6 +1034,39 @@ fn roomy(source: &str) -> Setup {
         cpu_time: long,
         ..large()
     })
+}
+
+/// The same, but no program has run in this process for it: a setup runs one.
+fn state_from_elsewhere(code: &str) -> Snapshot {
+    from_bytes(&bytes_from_elsewhere(code))
+}
+
+fn bytes_from_elsewhere(code: &str) -> Vec<u8> {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let number = LAST.fetch_add(1, Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!("isotape-state-{}-{number}", std::process::id()));
+    let ended = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stores_a_state_for_another_process"])
+        .env(STATE_CODE, code)
+        .env(STATE_FILE, &file)
+        .status()
+        .unwrap();
+    assert!(ended.success());
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    bytes
+}
+
+const STATE_CODE: &str = "ISOTAPE_STATE_CODE";
+const STATE_FILE: &str = "ISOTAPE_STATE_FILE";
+
+/// Only for [`bytes_from_elsewhere`].
+#[test]
+fn stores_a_state_for_another_process() {
+    let Ok(code) = std::env::var(STATE_CODE) else {
+        return;
+    };
+    std::fs::write(std::env::var(STATE_FILE).unwrap(), bytes_from(roomy(&code))).unwrap();
 }
 
 /// What a setup with this code leaves, as it is stored.

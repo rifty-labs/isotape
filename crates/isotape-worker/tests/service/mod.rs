@@ -36,6 +36,7 @@ pub const CANCEL: u16 = 4;
 pub const TEXT: u16 = 6;
 pub const BYTES: u16 = 7;
 pub const RELEASE: u16 = 9;
+pub const LOAD_AHEAD: u16 = 10;
 
 /// More than any program here needs, so that a slow machine does not change an outcome.
 pub const LONG: u32 = 120_000;
@@ -317,6 +318,13 @@ impl Service {
         self.last_object += 1;
         self.send(ENVIRONMENT, self.last_object, state);
         self.last_object
+    }
+
+    pub fn load_ahead(&mut self, environment: u32, job: &Job) {
+        let mut body = Vec::new();
+        put_varint(&mut body, job.heap_mib);
+        put_varint(&mut body, job.buffers_mib);
+        self.send(LOAD_AHEAD, environment, &body);
     }
 
     pub fn shared_bytes(&mut self, bytes: &[u8]) -> u32 {
