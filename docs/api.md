@@ -623,7 +623,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
   a program that uses it and has hardly any left. Or they hold so much of the room for [machine code](#placement) that a
-  regular expression finds none for its own. Or its large strings and arrays took more than its part of the heaps, and
+  regular expression, or a function that a WebAssembly module exports, finds none for its own. Or its large strings and arrays took more than its part of the heaps, and
   the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
   small pieces, and none is large enough for one array or string. The program that needs it then ends with
   `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.

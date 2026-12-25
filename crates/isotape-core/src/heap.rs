@@ -883,9 +883,20 @@ impl Share {
 
     fn last_try_is_over(&self) {
         self.refusal.last_try_is_over();
+        self.needs_no_room_for_code();
+    }
+
+    /// V8 has the piece of machine code that it has collected garbage for, or did so for something else.
+    fn needs_no_room_for_code(&self) {
         self.has_just_collected.set(false);
         self.waits_for_code.set(None);
         code::has_taken(self.slot);
+    }
+
+    /// Whether V8 has a higher limit for now. See [`lift`](Self::lift).
+    #[cfg(test)]
+    pub(crate) fn is_lifted(&self) -> bool {
+        self.lifted.get() != 0
     }
 
     /// V8 has collected all garbage of its own accord. If it finds no room for a piece of machine code, it does so twice, one right after
@@ -1396,7 +1407,8 @@ pub(crate) fn code_opened(start: usize, len: usize) -> bool {
     let is_in_the_range = code::opened(program, start, len);
     // While V8 collects garbage it opens pages to move small functions there. That is not what it had no room for.
     if let Some(share) = share.filter(|share| is_in_the_range && !share.is_collecting.get()) {
-        code::has_taken(share.slot);
+        // The next piece has a time of its own, also in the same call of V8.
+        share.needs_no_room_for_code();
     }
     is_in_the_range
 }
@@ -4327,6 +4339,12 @@ pub(crate) mod tests {
         assert!(has_its_turn());
         assert!(code_opened(start + 2 * PIECE, PIECE));
         assert!(!has_its_turn());
+        // The next piece in the same call of V8.
+        assert_eq!(program.waits_for_code.get(), None);
+        program.collected_once_more(|| ());
+        assert_eq!(program.waits_for_code.get(), None);
+        program.collected_once_more(|| ());
+        assert_eq!(program.waits_for_code.get(), Some(code::LONGEST_WAIT));
         program.wait_for_room_for_code();
         assert!(has_its_turn());
         program.lowered();

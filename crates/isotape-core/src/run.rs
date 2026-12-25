@@ -2489,12 +2489,16 @@ pub(crate) mod tests {
         }
         thread_local!(static ALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
         unsafe extern "C" fn collected(
-            _: v8::UnsafeRawIsolatePtr,
+            isolate: v8::UnsafeRawIsolatePtr,
             _: v8::GCType,
             flags: v8::GCCallbackFlags,
             _: *mut std::ffi::c_void,
         ) {
             assert_eq!(flags, v8::GCCallbackFlags::kNoGCCallbackFlags);
+            // SAFETY: V8 passes the isolate that calls, on its own thread.
+            let isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+            // V8 has its limit back at once: a call of its own code may go on for long.
+            assert!(!isolate::watched(&isolate).share.is_lifted());
             ALL.set(ALL.get() + 1);
         }
         let (other, _hears) = running(1);
@@ -2504,8 +2508,10 @@ pub(crate) mod tests {
             scope.add_gc_epilogue_callback(collected, std::ptr::null_mut(), all);
             // V8 has machine code among the old objects from the beginning. So it seldom collects the new ones in between, which would
             // say the same.
+            let share = isolate::watched(scope).share.clone();
             for i in 0..200 {
                 if ALL.get() < 5 {
+                    share.lift(112 << 20, 112 << 20);
                     evaluate(
                         scope,
                         &format!(
@@ -2515,6 +2521,11 @@ pub(crate) mod tests {
                 }
             }
             assert!(ALL.get() >= 5);
+            // One that was asked to collect does so in this way.
+            scope.remove_gc_epilogue_callback(collected, std::ptr::null_mut());
+            for _ in 0..2 {
+                scope.low_memory_notification();
+            }
             assert_eq!(WAITS.get(), 0);
         });
     }

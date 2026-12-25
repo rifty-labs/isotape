@@ -36,7 +36,7 @@ use crate::watchdog;
 pub(crate) struct Watched {
     running: Arc<Running>,
     pub(crate) array_buffers: Arc<Budget>,
-    share: Rc<Share>,
+    pub(crate) share: Rc<Share>,
     /// When the last full collection began.
     collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.

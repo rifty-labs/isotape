@@ -106,7 +106,7 @@ const PATIENCE: Duration = Duration::from_millis(50);
 /// more than there is left.
 const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
 
-/// How long a program waits for room, for one piece, or for all that one call of V8 makes. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
+/// How long a program waits for room, for one piece. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
 pub(crate) const LONGEST_WAIT: Duration = STOP_GRACE.checked_div(2).unwrap();
 
 /// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage twice need
@@ -560,8 +560,8 @@ impl OutOfReach {
             return;
         }
         self.counts.store(counts, Ordering::Relaxed);
-        let has = |what| (what != 0).then_some(what >> STEPS << STEPS | steps as u64);
-        let _ = (self.what).try_update(Ordering::Release, Ordering::Relaxed, has);
+        let has = |what| what >> STEPS << STEPS | steps as u64;
+        self.what.update(Ordering::Release, Ordering::Relaxed, has);
     }
 
     /// What it has that is about to go, in bytes of addresses, or else what counts for its tenant. How long an isolate takes to go is up to
