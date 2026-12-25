@@ -118,7 +118,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// that of the last program: a tenant can see to it that somebody else brings the last bit.
     ///
     /// Also comes when all programs have to stop because of the [memory of the process](crate::bound_process), and before they do.
-    /// Then `by` is the first tenant that had to give a program and is known to have filled it, or 0 if there is none.
+    /// Then `by` is the first tenant that had to give a program and is known to have filled it. If there is none, it is the one
+    /// whose ended programs have left most of it between blocks that V8 keeps, and else 0.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did

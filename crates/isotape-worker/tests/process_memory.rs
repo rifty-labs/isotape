@@ -350,7 +350,7 @@ fn if_nobody_has_more_than_its_part_all_go() {
 
 /// Caches that have been large, and now hold one entry in ten, whichever. Together that is far more between the blocks
 /// than the mark, but each has had it within its own limit. A hostile one that comes on top goes, and that proves
-/// that the watchdog has looked while all their gaps were there. It lets them go on, then and after it.
+/// that the watchdog has looked while all their gaps were there.
 #[test]
 fn honest_programs_may_leave_holes_within_their_limits() {
     let cache = "export default async (seed, host) => {
@@ -380,6 +380,48 @@ fn honest_programs_may_leave_holes_within_their_limits() {
         service.answer(call, &Model::Undefined);
     }
     for run in runs {
+        service.end_of(run).assert_value("\"done\"");
+    }
+    goes_on(service);
+}
+
+/// An honest tenant that always has programs there, and whose others come and go. What those had went back with them, so
+/// it is not between the blocks of the ones that stay. The hostile one goes, and nobody else.
+#[test]
+fn a_tenant_does_not_pay_for_what_its_ended_programs_have_given_back() {
+    const TAKES: &str = "export default async ([mib, waits, ...sizes], host) => {
+        const kept = [];
+        for (const size of sizes) {
+          for (let n = 0; n < mib * 2 ** 20 / sizes.length; n += size) kept.push(new ArrayBuffer(size));
+        }
+        if (waits) await host.meet();
+        return 'done';
+      }";
+    let mut service = with_little_room();
+    let start = |service: &mut Service, mib: f64, waits: f64, of: &[f64]| {
+        service.start(&Job {
+            input: sizes(&[&[mib, waits], of].concat()),
+            ..job(2, TAKES)
+        })
+    };
+    let stay: Vec<u32> = (0..4)
+        .map(|_| start(&mut service, 60.0, 1.0, &SIZES[..6]))
+        .collect();
+    let calls: Vec<Call> = stay.iter().map(|run| service.call_of(*run)).collect();
+    for size in &SIZES[..6] {
+        let wave: Vec<u32> = (0..4)
+            .map(|_| start(&mut service, 115.0, 0.0, &[*size]))
+            .collect();
+        for run in wave {
+            service.end_of(run).assert_value("\"done\"");
+        }
+    }
+    let hostile = service.start(&job(1, LEAVES_HOLES));
+    service.end_of(hostile).assert_limit("process-memory");
+    for call in &calls {
+        service.answer(call, &Model::Undefined);
+    }
+    for run in stay {
         service.end_of(run).assert_value("\"done\"");
     }
     goes_on(service);

@@ -272,7 +272,7 @@ impl Account {
     }
 
     /// Whether its program is gone.
-    pub(crate) fn is_closed(&self) -> bool {
+    fn is_closed(&self) -> bool {
         !self.held.load(Ordering::Relaxed).is_multiple_of(2)
     }
 
@@ -365,6 +365,11 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
     result
 }
 
+#[cfg(test)]
+pub(crate) fn pretend_left(bytes: usize) {
+    LEFT.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
+}
+
 /// Who left what, for [`stop_largest`]. To know it takes a look at the whole table, two million places, so it is
 /// apart: no start, end or cancel of a run may wait for that.
 #[derive(Default)]
@@ -399,14 +404,16 @@ pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
         return true;
     };
     stop_until_the_rest_fits(running, left);
-    // What is left stays as long as the process. If it is that alone, nothing changes by looking.
+    // What is left stays as long as the process. If it is that alone, there is no hurry: whoever takes much more is seen at the
+    // next look, and there is one for the memory of the [process](crate::process) every quarter of a second.
     TOTAL.load(Ordering::Relaxed) > PROCESS_STOP_AT
         || running.iter().any(|account| account.is_over())
 }
 
 /// `left` is what each tenant has from programs that are gone. Nobody can give that back, so a tenant that has no more
 /// than an equal part of the whole is left alone, even if it does not fit then: with more than its part
-/// goes who does it. Past [`PROCESS_LOSE_AT`] that does not help any more, and all count.
+/// goes who does it. Tenants that have next to nothing do not make that part smaller: nobody else could use it.
+/// Past [`PROCESS_LOSE_AT`] that does not help any more, and all count.
 fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
     let mut rest: Vec<(usize, &Account)> = running
         .iter()
@@ -417,7 +424,10 @@ fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
     for (held, account) in &rest {
         *tenants.entry(account.tenant).or_default() += held;
     }
-    let part = PROCESS_STOP_AT / tenants.len().max(1);
+    let share = tenants
+        .values()
+        .filter(|bytes| **bytes > PROCESS_STOP_AT / 100);
+    let part = PROCESS_STOP_AT / share.count().max(1);
     loop {
         let all: usize = tenants.values().sum();
         if all <= PROCESS_STOP_AT {
@@ -1108,6 +1118,12 @@ mod tests {
         stop_until_the_rest_fits(&running, &HashMap::from([(7, 2100 * MIB)]));
         assert_eq!(over(), 3);
         assert!(!neighbour.is_over());
+        // Many others have left a block, and one runs that holds little.
+        let left = (100..600).map(|tenant| (tenant, 4096));
+        let little = Account::of(9);
+        little.held.store(25 * MIB * 2, Ordering::Relaxed);
+        stop_until_the_rest_fits(&[&little], &left.chain([(7, 2100 * MIB)]).collect());
+        assert!(!little.is_over());
         // This is so much that the process has to become empty.
         stop_until_the_rest_fits(&running, &HashMap::from([(7, 3000 * MIB)]));
         assert!(neighbour.is_over());

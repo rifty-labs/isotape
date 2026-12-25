@@ -171,7 +171,7 @@ program is left whose end would help, or eight have ended one by one and it was 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. When all runs stop for the memory of
 the whole process, it is the first one that had to give a program and is known to have filled the process: its buffers and gaps were
-above the `buffersMiB` of its runs, or its programs had freed more than half of what all buffers and gaps in the process may have. If there is none, it is the
+above the `buffersMiB` of its runs, or its gaps were more than half of what all buffers and gaps in the process may have. If there is none, it is the
 one whose ended programs have left gaps of more than that half. 0 is no tenant: nobody is known to have done it. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
 

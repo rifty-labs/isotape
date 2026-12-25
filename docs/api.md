@@ -714,16 +714,16 @@ Whole numbers:
   runs in the process, and 512 MiB more, which are also for stacks, V8's own tables and all else that nobody counts. So a program
   may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more,
   programs end with `'process-memory'`, one after the other until it fits: first those of the tenant whose buffers and
-  gaps are the most above the `buffersMiB` of its runs, and of these the one that keeps the most. If no tenant is above its part, it is
-  the one whose programs have freed the most. isotape looks twice before each. While a program is on its way out, for whatever reason, and still
-  has its memory, isotape waits before it ends another one, but not if the process takes much more meanwhile. If eight have ended for this and it is still too much, or if nobody has freed much, all runs
+  gaps are the most above the `buffersMiB` of its runs, and of these the one that keeps the most. A gap counts for the tenant
+  whose blocks keep it, also if the program that made it has ended. When the last of these blocks goes, so does the gap, and nobody pays for it any more. If no tenant is above its part, it is
+  the one with the largest gaps. isotape looks twice before each. While a program is on its way out, for whatever reason, and still
+  has its memory, isotape waits before it ends another one, but not if the process takes much more meanwhile. If eight have ended for this and it is still too much, or if nobody has large gaps, all runs
   of the process end so, and the next ones get a new process.
   - While a program that was told to stop does not hear it, the others go on, for the seconds that
     [the process has left](#placement). Only if the process gets 256 MiB more meanwhile, or 64 once two had to end, the next one
     ends. How long a tenant can make use of that, and what the process holds then, is under [Placement](#placement).
   - An honest tenant can lose a run by this in `'shared-process'` if another one brings the process to the bound, and
-    the honest one is above its own part too, by more than the other. In our tries hostile programs were hundreds of MiB above it, and
-    honest ones 67 at most.
+    the honest one is above its own part too, by more than the other.
   - **A hostile tenant can end the runs of all others in `'shared-process'` without going above its part**, if a program of
     another one keeps a few buffers between those that it takes and lets go. That can be a second hostile tenant, or an honest program
     whose cache grows at the right moment. The process stays within its bound, but this can happen again in the next one, for
@@ -1239,7 +1239,7 @@ next `input`.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there are several
   at that time, and one more for each other tenant that has left more there. A worn-out process says whose programs have left the most in it, whoever's was the
   last. If all runs had to end for its memory, it names the first tenant that had to give a run and is known to have
-  filled it: its buffers and gaps were above its part, or its programs had freed more than half of what all buffers and gaps in the process
+  filled it: its buffers and gaps were above its part, or its gaps were more than half of what all buffers and gaps in the process
   [may have](#limits). If there is none, it names the tenant whose ended programs have left gaps of more than that half, and else nobody. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
   own, which takes no other run and ends with it. So it can wear out only processes to which it had come before that. When none is left,
   because the runs in them have ended or because they crashed, the tenant's next run goes to the processes of all again. In the

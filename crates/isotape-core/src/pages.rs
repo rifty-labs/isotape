@@ -330,6 +330,11 @@ pub(crate) fn code_range() -> usize {
     end - JAVASCRIPT.0.load(Ordering::Relaxed).min(end)
 }
 
+#[cfg(test)]
+pub(crate) fn pretend_code_left(bytes: usize) {
+    CODE_LEFT.fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// Machine code of WebAssembly whose programs are gone.
 pub(crate) fn code_left() -> usize {
     CODE_LEFT.load(Ordering::Relaxed)

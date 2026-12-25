@@ -351,7 +351,7 @@ mod tests {
             let zeroed = |size| unsafe { libc::calloc(size, 1) };
             // SAFETY: as above.
             let uninitialized = |size| unsafe { libc::malloc(size) };
-            let made = || holes::Past::default().made(&[(1, &account.holes)])[0].by_tenant;
+            let made = || holes::Gaps::default().made(&[(1, &account.holes)])[0].by_tenant;
 
             let filled = [(); 100].map(|()| budget.allocate(512, zeroed));
             let kept = if keeps_uninitialized {
