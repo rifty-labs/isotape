@@ -63,9 +63,9 @@ nobody has written to costs next to nothing.
 | Kind | To the service | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the same as above |
-| 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. The worker cannot run programs |
+| 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. Instead of `hello`: the worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on and `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent; three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
@@ -80,22 +80,24 @@ string, or `2` and a double. The outcomes:
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
 | 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
 | 3 | cancelled | | both, after `cancel` |
-| 4 | input too large | nothing of the program ran | run |
+| 4 | input too large | nothing of the program ran: there was no room for the input and what else has to be there first. So it can come with a small input or none | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
 | 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs | run, if there was another one in the process while it was |
 
-**Start and end.** Both sides send `hello` first; the service need not wait for the worker's before it
+**Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
 and must not have begun then. Greeting and version keep their place in every future version, so that two releases that
-do not fit always say so (`wrong-version`) instead of misreading each other. The
-worker sends `hello` when it is locked and ready, or knows that it cannot be: `unavailable` follows then.
-If `hello` does not come within about 30 seconds of its start, the
+do not fit say so (`wrong-version`) instead of misreading each other: all but a worker that cannot run programs, which names no version. The
+worker sends `hello` when it is locked and ready. If it knows that it cannot be, it sends `unavailable` instead, and nothing more.
+So `hello` is the last word about that: `unavailable` says that nothing has run and that the caller may try again, and after
+`hello` it could come from a program that owns the process.
+If neither comes within about 30 seconds of its start, the
 service kills the process, and the runs it was meant for reject with `ISOTAPE_WORKER_START_FAILED`. With `--ahead` it
-does so after about 5 seconds, and the runs go to a process started for them. They do that only if it never said `hello`:
-what comes after that, also `unavailable`, may come from a program that owns the process. Both times count from when the starter
+does so after about 5 seconds, and the runs go to a process started for them, also after an `unavailable`. They do that
+only if it never said `hello`. Both times count from when the starter
 says `started`: how long it took for that is its own matter, see [the starter](#the-starter).
 A time limit of the worker's own would not do: before `hello` it tries its sandbox out, and on a macOS
 too new for isotape just that may hang. There is no message to shut
@@ -154,6 +156,11 @@ For a thread that is lost `back` never comes. Until `back`, or until the process
 program toward `maxRunsPerTenant` of its tenant. A process that says neither `back` nor `leaving` within 10 seconds of
 such an `ended` is late. One that says `leaving` is late 10 seconds after that or 15 after the `ended`, whichever comes first. By default the
 service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
+
+**Forms.** After the second run of a text the worker makes the compiled form that the next runs start from, on the thread of that run.
+Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and `back` when it is done. In between the service counts the run toward
+`maxRunsPerTenant`, since a thread of the tenant is at work, but not toward `maxRuns`. Other runs begin as always. If the thread
+is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
@@ -224,7 +231,9 @@ tenants. So the service sends a run no more answers while 4 MiB of them were sen
 beyond. The rest wait in the order the host functions finished, and a call whose answer waits is still in flight. The
 worker says `taken` once a program was given 2 MiB, so a run whose answers have less than that in all never causes this message. What it has not
 said is always less than the window: the next answer never waits for a word that does not come. The window is each run's
-own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped.
+own, and nobody else waits for it. When the run is cancelled or has ended, what waits is dropped. After its `cancel` the
+service makes no answers either, and a `call` that crossed it on its way reaches no function. It is no error: it stays
+open until the `ended`, so a worker that goes on with them breaks `too-many-calls` in the end.
 
 Both sides count the length of the body, also of an answer whose long bytes are in [the file](#the-file): then that is a few bytes. Those
 bytes are in no memory of the worker until the program is given them, and then they count toward its limits. What bounds them is the
@@ -247,8 +256,8 @@ What each side holds the other to, before it acts on a message:
 | `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole; for `back`, of none whose thread went on |
 | `unknown-call` | the run was not given that function |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
-| `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | a second `hello`; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8, 9) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; "no room" for a run that was alone there all the time; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; `unavailable` after a `call`, `ended`, `leaving` or `worn-out`, and anything after `unavailable` |
+| `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; `leaving` or `back` has a body; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
+| `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8, 9) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; "no room" for a run that was alone there all the time; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|
@@ -418,7 +427,7 @@ It has no descriptors but its orders, its answers, `/dev/null`, descriptor 2, tw
 of a worker, and the file of a worker while it starts that one. Its environment is erased, it leaves no core dump, and others cannot read its memory. `isotape-sandbox` has both lists.
 
 So a worker starts with more rights than a guest may have. It puts on the stricter lock of its own before it reads one
-byte from the service, and says `hello` only after that. If the lock fails, it says `hello` and `unavailable`, and ends
+byte from the service, and says `hello` only after that. If the lock fails, it says `unavailable` instead, and ends
 with everything unread.
 
 **On macOS** the starter refuses itself nothing of this list. What a process starts there inherits its sandbox, and a
@@ -452,7 +461,7 @@ includes the bytes of earlier runs in the same worker. With a process for each t
 **Places.** Each array has a place of its own, from the start of a page of 4096 bytes. The service
 
 - writes the bytes first and sends the message after that;
-- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that says that the thread goes on, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
+- keeps the place until no thread of the worker reads there any more: until the `ended` of the run has arrived and, if that has the flag `2`, its `back` too; or the worker is gone, or the run was taken back before any of it was sent. Only then it writes others there;
 - never makes the file shorter while the worker lives: the system ends a process that reads behind the end of a file;
 - writes all long bytes of a message there or none, and makes the file longer only if there is room for all;
 - overwrites nothing for secrecy. The bytes of a run stay until those of a later run of the worker are written over them, or the worker ends;
@@ -556,8 +565,9 @@ Text counts as it is sent: 1 byte a unit, or 2 if wide.
   24.14.1 and 25 before 25.8.2 it does not protect strings that look like array indexes
   (CVE-2026-21717). As keys the latter did not slow the reader in any version measured, 22.22.1 to
   26.15.1, since V8 keeps them as numbers. Elsewhere in the service they may.
-- The size is what the value takes once it is there. While a bigint of more than 8 words is read, a copy
-  of its words exists beside it, one bigint at a time.
+- The size is what the value takes once it is there. While a bigint of more than one word is read, a copy
+  of its words exists beside it. Those under 8 KiB are copied into 16 KiB that each thread keeps, a longer one has a
+  copy of its own for that moment.
 
 `node --expose-gc packages/isotape/test/protocol/memory.ts` compares the charges with the real heap for
 the worst shapes known. Run it after a change of the charges or the reader, and for a new Node version.

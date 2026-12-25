@@ -149,10 +149,13 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
 ### What the baseline does
 
 - It is `src/engine/bare.rs`, linked into the same program as isotape: one V8, one set of features.
-- V8 is set up by the same code of `isotape-core` as for isotape: flags, locale, as many threads of V8's own, and
-  where V8 takes random numbers from. The heap sizes come from there, too. So the two cannot drift apart. Two of the flags
-  make a program wait while V8 compiles its hot functions, for safety. Both sides pay for that, so **the
-  overhead does not show it**.
+- V8 is set up by the same code of `isotape-core` as for isotape: flags, locale, as many threads of V8's own, where V8 takes
+  random numbers from, and that its `malloc` keeps small blocks for each thread. V8 by itself leaves that off, and a
+  program that makes many small buffers is slower then. Whoever uses V8 can switch it on, so it is no merit of isotape
+  and both sides have it, the line with the default flags too. On a Mac both keep fewer blocks than V8's `malloc` does when it
+  is only switched on, so what that costs is not in the overhead. The heap sizes come from there as well. So the two cannot
+  drift apart. Two of the flags make a program wait while V8 compiles its hot functions, for safety. Both sides pay for
+  that, so **the overhead does not show it**.
 - That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
   them, `--no-extensible-ro-snapshot`. The harness has an isolate with a snapshot and one without in the same
   process, and without the flag V8 then corrupts memory. What that one flag costs is not measured. A result
@@ -165,8 +168,9 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales, and `--no-large-page-pool` to one that makes and drops many objects of more than 128 KiB.
   For the first there is a hint from shared GitHub runners with 2 processors, not a figure of this harness (#54):
-  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also makes some programs take
-  more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also keeps what a
+  program has dropped for longer. So isotape asks a program to collect once those of a tenant hold more than
+  64 MiB together (#56); bare V8 is not asked. The flags about WebAssembly, and `--single-threaded`, which
   comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. What
   isotape does beyond that is overhead. For every program: it puts its globals in place, reads the input, makes

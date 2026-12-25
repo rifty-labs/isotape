@@ -9,6 +9,7 @@ import { faultsOfVersions, REPOSITORY } from "../src/version.ts";
 
 const WORKER = "@isotape/linux-x64-gnu";
 const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
+const DOCUMENTS = { "README.md": "[a](docs/api.md)", LICENSE: "MIT", "docs/api.md": "[a](#limits)" };
 const main = {
   name: "isotape",
   version: "1.2.3",
@@ -22,12 +23,12 @@ function faults(name: string, manifest: object, files: Readonly<Record<string, s
 }
 
 test("a package that fits has no faults", () => {
-  assert.equal(faults("isotape", main), "");
+  assert.equal(faults("isotape", main, DOCUMENTS), "");
   assert.equal(faults(WORKER, worker, NOTICES), "");
 });
 
 test("no package of a release has scripts or a dependency that nobody named, and each is of its version", () => {
-  for (const [name, manifest, files] of [["isotape", main, {}], [WORKER, worker, NOTICES]] as const) {
+  for (const [name, manifest, files] of [["isotape", main, DOCUMENTS], [WORKER, worker, NOTICES]] as const) {
     // npm installs peers too.
     for (const field of ["dependencies", "peerDependencies", "bundleDependencies", "bundledDependencies"]) {
       assert.match(faults(name, { ...manifest, [field]: { other: "1.0.0" } }, files), new RegExp(`has ${field}`));
@@ -44,6 +45,15 @@ test("a platform package without one of its two notices, or with others, is no r
     assert.ok(faults(WORKER, worker, rest).includes(file));
     assert.ok(faults(WORKER, worker, { ...NOTICES, [file]: "ICU" }).includes(file));
   }
+});
+
+test("the main package has its documents, and no link in them leads to a file that is only in the repository", () => {
+  for (const file of Object.keys(DOCUMENTS)) {
+    const { [file as keyof typeof DOCUMENTS]: _, ...rest } = DOCUMENTS;
+    assert.equal(faults("isotape", main, rest), `isotape has no ${file}`);
+  }
+  const linked = { ...DOCUMENTS, "docs/api.md": "[a](../SECURITY.md)" };
+  assert.equal(faults("isotape", main, linked), "docs/api.md of isotape has a link to a file that is not in the package");
 });
 
 test("the list of what is in a worker names V8 by its own version, which programs that know its holes look for", () => {

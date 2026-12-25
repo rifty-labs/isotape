@@ -22,6 +22,9 @@ pub struct Counts {
     pub contexts_ahead: u32,
     /// Isolates made ahead that went without a run: work for nothing.
     pub spares_dropped: u32,
+    /// How often the thread of a run gave back what `malloc` had kept for it, before another run could come. Not those that
+    /// had nothing to do for a while.
+    pub caches_emptied: u32,
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
     /// Texts taken from what an earlier run compiled, instead of compiling them.
@@ -39,8 +42,17 @@ pub struct Counts {
     /// How often a run waited for memory that nobody needed any more, until its time for that was up, and was sent
     /// away. V8 asks nobody then, it is only late.
     pub waits_in_vain: u32,
+    /// Objects of programs that were read without asking V8 for their names: others made like them had been read before.
+    pub known_names: u32,
+    /// How often a program began to collect its garbage because isotape asked it to, since those of its tenant held much together.
+    /// V8 goes through the heap at least twice for that.
+    pub collected_when_asked: u32,
     /// Objects of a message made in one call into V8. Any other takes one call, and two for each property.
     pub objects_at_once: u32,
+    /// How often V8 was asked what is on the heap of a program: when the program begins, before it sleeps, and after each
+    /// collection of garbage. V8 gives up the place where it puts the next small objects for that, and has to find one again.
+    /// None without the feature `ptrcomp`.
+    pub heaps_counted: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -50,6 +62,7 @@ static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_AHEAD: AtomicU32 = AtomicU32::new(0);
 static SPARES_DROPPED: AtomicU32 = AtomicU32::new(0);
+static CACHES_EMPTIED: AtomicU32 = AtomicU32::new(0);
 static COMPILES: AtomicU32 = AtomicU32::new(0);
 static FORMS_USED: AtomicU32 = AtomicU32::new(0);
 static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -57,7 +70,10 @@ static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 static WAITS_IN_VAIN: AtomicU32 = AtomicU32::new(0);
+static KNOWN_NAMES: AtomicU32 = AtomicU32::new(0);
+static COLLECTED_WHEN_ASKED: AtomicU32 = AtomicU32::new(0);
 static OBJECTS_AT_ONCE: AtomicU32 = AtomicU32::new(0);
+static HEAPS_COUNTED: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -69,6 +85,7 @@ pub fn counts() -> Counts {
         contexts_from_a_state: CONTEXTS_FROM_A_STATE.load(Relaxed),
         contexts_ahead: CONTEXTS_AHEAD.load(Relaxed),
         spares_dropped: SPARES_DROPPED.load(Relaxed),
+        caches_emptied: CACHES_EMPTIED.load(Relaxed),
         compiles: COMPILES.load(Relaxed),
         forms_used: FORMS_USED.load(Relaxed),
         forms_refused: FORMS_REFUSED.load(Relaxed),
@@ -76,8 +93,15 @@ pub fn counts() -> Counts {
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
         waits_in_vain: WAITS_IN_VAIN.load(Relaxed),
+        known_names: KNOWN_NAMES.load(Relaxed),
+        collected_when_asked: COLLECTED_WHEN_ASKED.load(Relaxed),
         objects_at_once: OBJECTS_AT_ONCE.load(Relaxed),
+        heaps_counted: HEAPS_COUNTED.load(Relaxed),
     }
+}
+
+pub(crate) fn collects_when_asked() {
+    COLLECTED_WHEN_ASKED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn long_copy() {
@@ -92,8 +116,20 @@ pub(crate) fn objects_at_once(count: u32) {
     OBJECTS_AT_ONCE.fetch_add(count, Relaxed);
 }
 
+pub(crate) fn heap_counted() {
+    HEAPS_COUNTED.fetch_add(1, Relaxed);
+}
+
 pub(crate) fn spare_dropped() {
     SPARES_DROPPED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn known_names(objects: u32) {
+    KNOWN_NAMES.fetch_add(objects, Relaxed);
+}
+
+pub(crate) fn cache_emptied() {
+    CACHES_EMPTIED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn answers_are_handed() {
