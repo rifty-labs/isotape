@@ -13,7 +13,7 @@ export function releaseVersion(cargo = readFileSync(join(REPOSITORY, "Cargo.toml
   return version;
 }
 
-/** What a worker says of itself, such as `isotape-worker 1.2.3 (V8 15.8.62.23-rusty)`. Only on its own system. */
+/** What a worker says of itself, such as `isotape-worker 1.2.3 (V8 15.8.62.113-rusty)`. Only on its own system. */
 export function askWorker(file: string): string {
   return execFileSync(file, ["--version"], { encoding: "utf8" }).trim();
 }
@@ -30,7 +30,7 @@ export function faultsOfVersions(said: string, version: string, listedV8: string
   if (v8 === undefined || v8 !== listedV8) {
     wrong.push(
       `it says "${said}", and the list of its contents has ${listedV8 === undefined ? "no V8" : `V8 ${listedV8}`}. The list and the notices are made from the ` +
-        "sources in the v8 crate: a V8 of another build needs its sources there too. See docs/v8-bump.md",
+        "sources of the V8 that .cargo names: this worker was built with another V8. See docs/v8-bump.md",
     );
   }
   return wrong;

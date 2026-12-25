@@ -42,8 +42,13 @@ const JARS: Readonly<Record<string, string>> = {
   "com/google/code/gson/gson/2.15.0": "96d3dd843dc2911de01cdabcd50064cb9e860353102a0a78c96fd833d396fc7d",
 };
 
-/** The prebuilt V8 for the `v8` crate, as in `bench/src/main.rs`. After an update the build fails and prints the new one. */
-const V8_SHA256 = "9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375";
+/** The hash of the prebuilt V8, as `bench/src/main.rs` finds it. */
+function v8Hash(): string {
+  const file = "librusty_v8_ptrcomp_release_x86_64-unknown-linux-gnu.a.gz";
+  const line = readFileSync(join(ROOT, ".cargo/v8/SHA256SUMS"), "utf8").split("\n").find((line) => line.endsWith(`  ${file}`));
+  if (line === undefined) throw new Error(`.cargo/v8/SHA256SUMS has no ${file}`);
+  return line.slice(0, 64);
+}
 
 export interface Tools {
   readonly node: string;
@@ -88,7 +93,7 @@ export async function setUp(afresh: boolean): Promise<Tools> {
 export function buildIsotape(afresh: boolean): string {
   refuseCargoSettings();
   const cargo = (...args: string[]) =>
-    execFileSync("cargo", args, { cwd: ROOT, env: environment({ RUSTY_V8_ARCHIVE_SHA256: V8_SHA256 }), stdio: "inherit" });
+    execFileSync("cargo", args, { cwd: ROOT, env: environment({ RUSTY_V8_ARCHIVE_SHA256: v8Hash() }), stdio: "inherit" });
   // As `bench/` does. Cargo goes by the times of files, and does not see a source dated before the last build. `v8` checks
   // its download only when it is built.
   if (afresh) cargo("clean", "--locked", "--release", "--workspace", "-p", "v8");
@@ -101,7 +106,10 @@ function refuseCargoSettings(): void {
   const above = [ROOT];
   while (dirname(above[0]!) !== above[0]) above.unshift(dirname(above[0]!));
   const folders = [process.env.CARGO_HOME ?? join(homedir(), ".cargo"), ...above.map((folder) => join(folder, ".cargo"))];
-  const found = folders.flatMap((folder) => [join(folder, "config.toml"), join(folder, "config")]).find(existsSync);
+  // Ours says which V8 to take, and is in the commit.
+  const ours = join(ROOT, ".cargo/config.toml");
+  const files = folders.flatMap((folder) => [join(folder, "config.toml"), join(folder, "config")]);
+  const found = files.find((file) => file !== ours && existsSync(file));
   if (found) throw new Error(`${found} can change how isotape is built. Move it away and start again.`);
 }
 
