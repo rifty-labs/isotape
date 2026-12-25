@@ -50,7 +50,8 @@ impl fmt::Display for NotShown {
 impl std::error::Error for NotShown {}
 
 /// Starts one trial for each [`Act`], all at the same time, and says what is wrong if this macOS does not end each of them for
-/// what it did. `trial` gives the command, and the process has to call [`try_out`](super::try_out) with the same act.
+/// what it did. `trial` gives the command for one. It gets the [name](Act::name) of an act as its last argument, and the process has to
+/// call [`try_out`](super::try_out) with that act.
 ///
 /// For a process that does nothing else: it ends by SIGALRM after 12 seconds, whether this has returned or not. macOS writes no
 /// reports about the trials, which all end by a signal if all is well.
@@ -66,11 +67,7 @@ impl std::error::Error for NotShown {}
 ///     unsafe { try_out(act) }
 /// }
 /// let this = std::env::current_exe()?;
-/// check(|act| {
-///     let mut trial = Command::new(&this);
-///     trial.arg(act.name());
-///     trial
-/// })?;
+/// check(|| Command::new(&this))?;
 /// // Now a worker can rely on its lock.
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -78,14 +75,14 @@ impl std::error::Error for NotShown {}
 /// # Errors
 ///
 /// Do not use a locked process then. After [`NotShown::NoRoom`] another try may go well.
-pub fn check(trial: impl Fn(Act) -> Command) -> Result<(), NotShown> {
+pub fn check(trial: impl Fn() -> Command) -> Result<(), NotShown> {
     end_within(SECONDS);
     let not_shown = |what: String| NotShown::Because(not_shown(&what));
     let port = answer_for_crashes().map_err(not_shown)?;
     // What is started from here on inherits it. This process itself must not have it any longer than that: it would wait for its
     // own answer if it crashed.
     tell_crashes_to(port).map_err(not_shown)?;
-    let trials = Act::ALL.map(|act| (act, start(trial(act))));
+    let trials = Act::ALL.map(|act| (act, start(trial(), act)));
     tell_crashes_to(MACH_PORT_NULL).map_err(not_shown)?;
     // All of them, so that none is left when this returns.
     let ends = trials.map(|(act, trial)| (act, trial.and_then(end)));
@@ -102,8 +99,9 @@ pub fn check(trial: impl Fn(Act) -> Command) -> Result<(), NotShown> {
     Ok(())
 }
 
-fn start(mut trial: Command) -> std::io::Result<Child> {
+fn start(mut trial: Command, act: Act) -> std::io::Result<Child> {
     trial
+        .arg(act.name())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

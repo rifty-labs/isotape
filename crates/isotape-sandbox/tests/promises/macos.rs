@@ -1762,7 +1762,7 @@ fn checks(args: &[String]) {
     let [how, list] = args else {
         panic!("which trials?")
     };
-    let verdict = check(|act| command("trial", &[how, list, act.name()]));
+    let verdict = check(|| command("trial", &[how, list]));
     say(&verdict.map_or_else(|why| why.to_string(), |()| "all is well".into()));
 }
 

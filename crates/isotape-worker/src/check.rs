@@ -16,9 +16,9 @@ pub fn check() {
             ))
         })
         .and_then(|this| {
-            isotape_sandbox::check(|act| {
+            isotape_sandbox::check(|| {
                 let mut trial = Command::new(&this);
-                trial.args(["check", act.name()]).env_clear();
+                trial.arg("check").env_clear();
                 trial
             })
         });

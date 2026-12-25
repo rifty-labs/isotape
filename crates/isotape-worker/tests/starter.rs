@@ -1415,6 +1415,21 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
     assert!(starter.line().contains("could not start: No such file"));
 }
 
+/// The real checker, where a lock cannot work: inside another sandbox.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_says_why_the_sandbox_does_not_work() {
+    let check = |program: &str, args: &[&str]| {
+        let said = Command::new(program).args(args).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        String::from_utf8(said.stdout).unwrap()
+    };
+    assert_eq!(check(WORKER, &["check"]), "yes\n");
+    let all = "(version 1)(allow default)";
+    let said = check("/usr/bin/sandbox-exec", &["-p", all, WORKER, "check"]);
+    assert!(said.contains("in a sandbox already"), "{said}");
+}
+
 /// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room. Once it
 /// is shown, nobody asks again.
 #[cfg(target_os = "macos")]
