@@ -726,6 +726,13 @@ Whole numbers:
 - The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
+- **While your service reads what a program sent, every tenant waits, in both placements.** One value is read in one go,
+  so a high `valueBytes` lets one program hold your event loop for longer. And Node may read up to 2 MiB of messages from one
+  process before anything else gets its turn: a program with several host calls open can fill them with values that take few
+  bytes and much time. As a hint, on GitHub's runners the slowest kinds, objects whose names or numeric keys are all different,
+  took 3 to 5 ms for each MiB of `valueBytes`: about 40 ms for one value with the default, and by that seconds with 1 GiB. With
+  the default `valueBytes`, one program that kept four calls open held the event loop for up to 270 ms at a time, and a
+  short run of another tenant took up to 500 ms. The output of a program becomes text in one go too, up to `outputBytes`.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
