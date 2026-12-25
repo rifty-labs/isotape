@@ -3981,6 +3981,45 @@ pub(crate) mod tests {
         assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
     }
 
+    /// Whichever is there first. A stopped program can keep what it got for some seconds, while other runs end and begin.
+    #[test]
+    fn a_loaded_state_and_room_to_stop_leave_every_run_its_share() {
+        if !is_alone("heap::tests::a_loaded_state_and_room_to_stop_leave_every_run_its_share") {
+            return;
+        }
+        let loads = |addresses| {
+            let state = Held {
+                bytes: 0,
+                addresses,
+            };
+            Room::ahead_for_a_state(state)
+        };
+        for is_loaded_first in [false, true] {
+            let (both, rest) = two_that_stop();
+            let own = CHARGED.load(Ordering::Relaxed) + READ_ONLY;
+            STEPS.store((own / PIECE) as u64, Ordering::Relaxed);
+            let bytes = rest.heap_bytes;
+            let _loaded = if is_loaded_first {
+                drop(rest);
+                loads(MOST_AHEAD).unwrap()
+            } else {
+                assert!(both[0].may_open(TO_STOP));
+                drop(rest);
+                assert!(loads(MOST_AHEAD).is_none());
+                loads(MOST_AHEAD - TO_STOP).unwrap()
+            };
+            // Another run begins, and all shares are taken again.
+            let run = share(bytes, Held::default());
+            assert_eq!(lock().taken, SHARED_HEAP_BYTES);
+            assert!(!both[1].may_open(TO_STOP));
+            assert!((0..run.addresses / PIECE).all(|_| run.may_open(PIECE)));
+            STEPS.fetch_sub(
+                STEPS.load(Ordering::Relaxed) & 0xffff_ffff,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Nobody has taken anything since.
     #[test]
     fn who_gets_room_to_stop_is_not_lost_for_that() {
