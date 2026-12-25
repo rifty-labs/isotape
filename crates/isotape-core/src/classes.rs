@@ -30,8 +30,9 @@ use std::sync::Once;
 
 use crate::engine;
 
-/// This many objects of a message, lists among them, are read the usual way before we look at any class. With fewer there is
-/// nothing to gain, and even the little that a look costs showed in runs with a handful of objects.
+/// So many objects of a message, lists among them, are read the usual way without a look for others of their class. The last
+/// of them is the first that others can be compared with. With fewer there is nothing to gain, and even the little that a
+/// look costs showed in runs with a handful of objects.
 const NO_LOOK_FIRST: u32 = 16;
 
 /// This many objects of a class are read the usual way then. To read the names for all others costs as much as three or
@@ -544,8 +545,8 @@ mod tests {
         assert!(!have_one_class, "the program has to reach the bound");
     }
 
-    /// Random programs, ordinary and hostile. What crosses must not depend on what was read before it: the same bytes, or
-    /// the same refusal of the same place.
+    /// Random programs, ordinary and hostile. What crosses must not depend on what was read before it: the same bytes with the
+    /// same size, or the same refusal of the same place.
     #[test]
     fn an_object_is_read_the_same_whatever_was_read_before() {
         if !is_alone("classes::tests::an_object_is_read_the_same_whatever_was_read_before") {
@@ -578,7 +579,8 @@ mod tests {
                             known += values.classes.known;
                             end
                         });
-                        end.map(|_| message).map_err(|error| format!("{error:?}"))
+                        end.map(|size| (size, message))
+                            .map_err(|error| format!("{error:?}"))
                     };
                     // Never by the class, as early as can be, and as in a run.
                     let [usual, by_class, as_in_a_run] =

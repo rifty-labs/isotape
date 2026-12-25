@@ -8,7 +8,7 @@ const pick = (all) => all[below(all.length)];
 let calls = 0;
 const runs = () => ++calls;
 
-const names = ["a", "b", "id", "name", "price", "__proto__", "constructor", "toString", "", "é", "я", "\ud800", "01", "-1"];
+const names = ["a", "b", "id", "name", "price", "__proto__", "constructor", "toString", "", "é", "я", "\ud800", "01", "-1", "n".repeat(70)];
 const plain = [
   () => below(100),
   () => -below(100),
