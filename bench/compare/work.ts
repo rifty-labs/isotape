@@ -161,7 +161,7 @@ export const CROWDS = [
 export const WAITING = work("waiting", "async (input, host) => { await host.wait(null); return input + 1; }", 1, 2, {
   host: ["wait"],
 });
-/** So many of them for the memory of one. 32 with 128 MiB each do not fit into isotape's `shared-process`. */
+/** So many of them for the memory of one. 32 with 128 MiB each do not fit into one process of isotape's `shared-process`. */
 export const HELD = 16;
 
 /** One line of table 2. */
