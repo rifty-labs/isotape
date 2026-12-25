@@ -37,9 +37,9 @@
 //!
 //! Everything here runs inside `malloc` and `free`, on any thread and under any lock of V8. So
 //! it takes no memory and holds a lock of ours for a few steps only. Of V8 it calls one function that is
-//! made to be called anywhere, for a program past its bound: see [`isolate::is_in_atomics_wait`].
+//! made to be called anywhere, for a program past a bound: see [`isolate::is_in_atomics_wait`] and [`isolate::called_here`].
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hint::black_box;
@@ -82,6 +82,10 @@ const LOSE_AT: usize = 512 * MIB;
 
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
+///
+/// V8 takes a large one under such a lock too now and then. Where a program can bring that about and V8 does not stop when
+/// told, [`Account::lets_begin`] keeps it from being lost. Elsewhere V8 stops it before, but for a few steps after it was told: if
+/// all together have more than [`PROCESS_LOSE_AT`] just then, it can still be lost with a lock.
 const LARGE: usize = 8 * 1024;
 
 /// How far past [`LOSE_AT`] and [`PROCESS_LOSE_AT`] small blocks are given. Some programs take nothing
@@ -116,6 +120,9 @@ static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 /// What closed accounts still hold. Signed: a block can be taken off just before its account is added.
 static LEFT: AtomicIsize = AtomicIsize::new(0);
+
+/// How often that has changed: see [`LeftBy`].
+static LEFT_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
 /// As much as one program may hold. V8 remembers which wrapper it made for an import, and never forgets it: a
 /// program can leave 170 MiB of that in two seconds.
@@ -195,6 +202,9 @@ pub(crate) struct Account {
     buffers: OnceLock<Arc<Budget>>,
     /// The programs of the process may be of several tenants.
     is_among_strangers: bool,
+    /// See [`lets_begin`](Self::lets_begin): the function of V8, and how much the program may hold in it.
+    call: AtomicUsize,
+    call_up_to: AtomicUsize,
 }
 
 /// Its isolate is there.
@@ -341,6 +351,7 @@ impl Account {
             TOTAL.fetch_sub(bytes, Ordering::Relaxed);
         } else {
             LEFT.fetch_sub(bytes.cast_signed(), Ordering::Relaxed);
+            LEFT_CHANGES.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -352,13 +363,45 @@ impl Account {
         TOTAL.fetch_sub(before / 2, Ordering::Relaxed);
         let left = before / 2 - self.code.load(Ordering::Relaxed);
         LEFT.fetch_add(left.cast_signed(), Ordering::Relaxed);
+        if left > 0 {
+            LEFT_CHANGES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether the program may have a block of `size` bytes more.
-    fn has_room(&self, size: usize) -> bool {
+    pub(crate) fn has_room(&self, size: usize) -> bool {
         let more = if size < LARGE { SMALL_MORE } else { 0 };
-        self.held().saturating_add(size) <= LOSE_AT + more
-            && !(self.is_over() && held_and_left().saturating_add(size) > PROCESS_LOSE_AT + more)
+        let holds = self.held().saturating_add(size);
+        let all = || held_and_left().saturating_add(size);
+        holds <= LOSE_AT + more
+            && (!self.is_over() || all() <= PROCESS_LOSE_AT + more || self.may_end_its_call(holds))
+    }
+
+    /// The function of V8 that the program is calling now cannot be stopped before its end, and holds a lock of the whole
+    /// process now and then. So the program is not lost in it for what all programs hold together before it has taken what the
+    /// call `needs`, and a little more. If nobody can say what that is, only its own bound holds.
+    ///
+    /// It ends with this one call, however that ends. A function of the program that V8 calls meanwhile is not in it, nor is what
+    /// V8 does on the heap: it cannot hold such a lock there. While a program is [over](Self::is_over) none may begin, so nobody can have
+    /// one after the other.
+    ///
+    /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time: each up to its own bound, of
+    /// which we know no way to more than about 220 MiB in the call. For that there is the bound of the [process](crate::process), as for
+    /// programs that are not over yet.
+    pub(crate) fn lets_begin(&self, needs: Option<usize>) {
+        let up_to = needs.map_or(LOSE_AT + SMALL_MORE, |needs| {
+            self.held().saturating_add(needs).saturating_add(SMALL_MORE)
+        });
+        self.call_up_to.store(up_to, Ordering::Relaxed);
+        self.call.store(isolate::called_here(), Ordering::Relaxed);
+    }
+
+    /// Can be called inside `malloc`.
+    fn may_end_its_call(&self, holds: usize) -> bool {
+        let call = self.call.load(Ordering::Relaxed);
+        call != 0
+            && holds <= self.call_up_to.load(Ordering::Relaxed)
+            && call == isolate::called_here()
     }
 }
 
@@ -421,19 +464,48 @@ pub(crate) fn hold(account: &Account, bytes: usize) {
 /// Who left what, for [`stop_largest`]. To know it takes a look at the whole table, two million places, so it is
 /// apart: no start, end or cancel of a run may wait for that.
 #[derive(Default)]
-pub(crate) struct LeftBy(Option<(Instant, HashMap<u32, usize>)>);
+pub(crate) struct LeftBy {
+    found: Option<Found>,
+    /// Somebody would have to stop, but what was found may not be so any more.
+    is_wanted: Cell<bool>,
+}
+
+struct Found {
+    at: Instant,
+    /// [`LEFT_CHANGES`] before the look.
+    changes: usize,
+    /// It is from the last [`look`](LeftBy::look).
+    is_new: bool,
+    by_tenant: HashMap<u32, usize>,
+}
 
 impl LeftBy {
-    /// Looks if all together have too much, and not again for a while.
+    /// Looks if all together have too much. Not again if nothing has changed, and else only after a while or if it is wanted.
     pub(crate) fn look(&mut self) {
         const EVERY: Duration = Duration::from_millis(50);
-        if self.0.as_ref().is_some_and(|(at, _)| at.elapsed() > EVERY) {
-            self.0 = None;
+        let is_wanted = self.is_wanted.take();
+        if let Some(found) = &mut self.found {
+            found.is_new = false;
+            if found.is_so_no_more() && (is_wanted || found.at.elapsed() > EVERY) {
+                self.found = None;
+            }
         }
-        if self.0.is_none() && held_and_left() > PROCESS_STOP_AT {
-            let left = left_by_tenant();
-            self.0 = Some((Instant::now(), left));
+        if self.found.is_none() && held_and_left() > PROCESS_STOP_AT {
+            let changes = LEFT_CHANGES.load(Ordering::Relaxed);
+            let by_tenant = left_by_tenant();
+            self.found = Some(Found {
+                at: Instant::now(),
+                changes,
+                is_new: true,
+                by_tenant,
+            });
         }
+    }
+}
+
+impl Found {
+    fn is_so_no_more(&self) -> bool {
+        self.changes != LEFT_CHANGES.load(Ordering::Relaxed)
     }
 }
 
@@ -444,27 +516,47 @@ pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
     if held_and_left() <= PROCESS_STOP_AT {
         return false;
     }
-    let Some((_, left)) = &left.0 else {
+    let Some(found) = &left.found else {
         // It has become too much since we looked who left what. Without that the wrong one could go.
         return true;
     };
-    stop_until_the_rest_fits(running, left);
+    let go = who_goes(running, &found.by_tenant);
+    // A new one is good enough, even if something has changed since: else a program could put it off for ever.
+    if !go.is_empty() && !found.is_new && found.is_so_no_more() {
+        left.is_wanted.set(true);
+        return true;
+    }
+    for (account, why) in go {
+        account.set_over(why);
+    }
     // What is left stays as long as the process. If it is that alone, there is no hurry: whoever takes much more is seen at the
     // next look, and there is one for the memory of the [process](crate::process) every quarter of a second.
     TOTAL.load(Ordering::Relaxed) > PROCESS_STOP_AT
         || running.iter().any(|account| account.is_over())
 }
 
+/// For tests.
+#[cfg(test)]
+fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
+    for (account, why) in who_goes(running, left) {
+        account.set_over(why);
+    }
+}
+
+/// Who has to stop until the rest fits, and why, see [`Account::over`].
+///
 /// `left` is what each tenant has from programs that are gone. Nobody can give that back, so a tenant that has no more
 /// than an equal part of the whole is left alone, even if it does not fit then: with more than its part
 /// goes who does it. Tenants that have next to nothing do not make that part smaller: nobody else could use it.
 /// Past [`PROCESS_LOSE_AT`] that does not help any more, and all that hold something count.
-fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
+fn who_goes<'a>(running: &[&'a Account], left: &HashMap<u32, usize>) -> Vec<(&'a Account, u8)> {
+    // One that is closed can still be in the list of the watchdog. What it holds is in `left`.
     let running: Vec<&Account> = running
         .iter()
         .copied()
-        .filter(|account| !account.is_over())
+        .filter(|account| !account.is_over() && !account.is_closed())
         .collect();
+    let mut go = Vec::new();
     let mut tenants = left.clone();
     let mut holds: Vec<Holds> = Vec::new();
     for account in &running {
@@ -488,17 +580,19 @@ fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
         let Holds { tenant, gains, .. } = holds[at];
         // The next ones are of tenants that have no more than this one.
         if all <= PROCESS_LOSE_AT && tenants[&tenant] <= part {
-            return;
+            break;
         }
         all -= gains;
         *tenants.entry(tenant).or_default() -= gains;
         // Its own thread may be between counting a block and saying so.
-        running[at].set_over(if holds[at].gains > STOP_AT {
+        let why = if gains > STOP_AT {
             OVER_ITS_OWN
         } else {
             OVER_TOGETHER
-        });
+        };
+        go.push((running[at], why));
     }
+    go
 }
 
 // The account of the program that runs on this thread, or null. The hooks can read it at any time.
@@ -620,9 +714,16 @@ impl Drop for Owner {
     }
 }
 
+/// The same as [`uncounted`] for all that comes on this thread until the next [`Owner`].
+pub(crate) fn from_here_uncounted() {
+    owner::set(ptr::null());
+}
+
 /// Runs `body` without counting what it allocates: memory that another limit counts, or that is
 /// ours. The program is not lost in it either, so whatever allocates under a lock of ours that others
 /// wait for belongs in here.
+///
+/// Any depth of the stack will do if `body` itself takes little of it: see [`reach_ahead`].
 pub(crate) fn uncounted<R>(body: impl FnOnce() -> R) -> R {
     struct Restore(*const Account);
     impl Drop for Restore {
@@ -630,6 +731,7 @@ pub(crate) fn uncounted<R>(body: impl FnOnce() -> R) -> R {
             owner::set(self.0);
         }
     }
+    reach_ahead();
     let _restore = Restore(owner::set(ptr::null()));
     body()
 }
@@ -856,6 +958,7 @@ pub(crate) fn code_taken(bytes: usize) {
     let Some(account) = (unsafe { owner::get().as_ref() }) else {
         return;
     };
+    reach_ahead();
     if !account.has_room(bytes) {
         isolate::lose_in_malloc();
     }
@@ -1020,9 +1123,9 @@ fn admit(size: usize) -> *const Account {
 const DEEPER: usize = 8 * 1024;
 
 /// Touches the stack below us. If it ends there, the thread is lost here, and not a moment later in
-/// `malloc` with its lock or one of ours, which the whole process needs. The hooks do it for a program, and whoever
-/// allocates [uncounted](uncounted) at any depth of the stack has to do it. The closed end of a stack is
-/// larger than this step, see `sys::guard_stack`.
+/// `malloc` with its lock or one of ours, which the whole process needs. The hooks do it for a program, and so does
+/// whatever is [`uncounted`] or takes a lock of ours that others wait for, such as those of `heap` and `pages`. The closed end
+/// of a stack is larger than this step, see `sys::guard_stack`.
 #[inline(never)]
 pub(crate) fn reach_ahead() {
     let mut below = MaybeUninit::<[u8; DEEPER]>::uninit();
@@ -1085,7 +1188,9 @@ pub(crate) fn empty_cache() {
 /// threads together.
 pub(crate) use source::{HELPERS_KEEP, KEPT_BY_A_THREAD};
 
-/// The most that one program can hold here, and all together with what ended ones have left.
+/// The most that one program can hold here, and all together with what ended ones have left. All together can pass theirs for a
+/// while, see [`PROCESS_LOSE_AT`] and [`Account::lets_begin`]. In the bound of the [process](crate::process) that is no more room: it ends
+/// them if it is too much.
 pub(crate) const MOST_WORKING_MEMORY: [usize; 2] = [LOSE_AT + SMALL_MORE, PROCESS_LOSE_AT];
 
 /// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too. And
@@ -1595,6 +1700,91 @@ mod tests {
         assert_eq!(own.limit(), Some(Limit::Memory));
     }
 
+    /// Asks as the watchdog does, until somebody has to stop.
+    #[cfg(feature = "ptrcomp")]
+    fn looks_until_somebody_stops(running: &[&Account], left: &mut LeftBy) {
+        for _ in 0..3 {
+            left.look();
+            assert!(stop_largest(running, left));
+            if running.iter().any(|account| account.is_over()) {
+                return;
+            }
+        }
+        panic!("nobody has to stop");
+    }
+
+    /// Who left what is not asked for at each look. What has come or gone since could make the wrong one stop.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn what_was_just_left_or_given_back_counts_before_anybody_stops() {
+        if !is_alone("malloc::tests::what_was_just_left_or_given_back_counts_before_anybody_stops")
+        {
+            return;
+        }
+        let programs = |tenant: u32, count: usize, mib: usize| -> Vec<Account> {
+            let programs: Vec<_> = (0..count).map(|_| Account::of(tenant)).collect();
+            programs.iter().for_each(|it| it.add(mib * MIB));
+            programs
+        };
+        let over = |programs: &[Account]| programs.iter().filter(|it| it.is_over()).count();
+        let end = |programs: Vec<Account>| programs.iter().for_each(|it| it.take_off(it.held()));
+        let block = |mib: usize| -> Vec<u8> { black_box(Vec::with_capacity(mib * MIB)) };
+
+        // The first has 870 MiB with what one of its programs leaves now, and 720 without.
+        let tenants = [(1, 4, 180), (2, 4, 185), (3, 3, 200)]
+            .map(|(tenant, count, mib)| programs(tenant, count, mib));
+        let owner = Owner::enter(Arc::new(Account::of(1)));
+        let stays = block(150);
+        let running: Vec<&Account> = tenants.iter().flatten().collect();
+        let mut left = LeftBy::default();
+        left.look();
+        drop(owner);
+        looks_until_somebody_stops(&running, &mut left);
+        assert_eq!(tenants.each_ref().map(|it| over(it)), [1, 0, 0]);
+        drop(stays);
+        tenants.into_iter().for_each(end);
+
+        // With nothing left there are two, and the first of them has no more than its half.
+        let tenants =
+            [(2, 4, 255), (3, 5, 206)].map(|(tenant, count, mib)| programs(tenant, count, mib));
+        let owner = Owner::enter(Arc::new(Account::of(1)));
+        let goes = block(250);
+        drop(owner);
+        let running: Vec<&Account> = tenants.iter().flatten().collect();
+        let mut left = LeftBy::default();
+        left.look();
+        drop(goes);
+        looks_until_somebody_stops(&running, &mut left);
+        assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 1]);
+        tenants.into_iter().for_each(end);
+
+        // The watchdog still has one in its list whose end it has not seen. What that has left counts once.
+        let tenants = [(1, 2, 250), (2, 4, 230), (3, 2, 210)]
+            .map(|(tenant, count, mib)| programs(tenant, count, mib));
+        let ended = Arc::new(Account::of(1));
+        let owner = Owner::enter(ended.clone());
+        let _stays = block(230);
+        drop(owner);
+        let running: Vec<&Account> = tenants.iter().flatten().chain([&*ended]).collect();
+        looks_until_somebody_stops(&running, &mut LeftBy::default());
+        assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 1, 0]);
+        tenants.into_iter().for_each(end);
+
+        // Whoever leaves something at each look does not put it off.
+        let tenants = [programs(2, 9, 240)];
+        let running: Vec<&Account> = tenants.iter().flatten().collect();
+        let mut left = LeftBy::default();
+        let mut rest = Vec::new();
+        for _ in 0..3 {
+            left.look();
+            let owner = Owner::enter(Arc::new(Account::of(1)));
+            rest.push(block(1));
+            drop(owner);
+            stop_largest(&running, &left);
+        }
+        assert!(over(&tenants[0]) > 0);
+    }
+
     /// The count of small blocks is right on average, and never by luck of their size.
     #[test]
     fn small_blocks_count_for_what_they_hold() {
@@ -2089,6 +2279,33 @@ mod tests {
         for (which, name) in NAMES.iter().enumerate().skip(1) {
             let more = written(ask, which).saturating_sub(nothing);
             // Without reaching ahead they take less than half: that is the test above.
+            assert!(more > DEEPER / 2, "{name}: {more}");
+        }
+    }
+
+    /// In what is uncounted `malloc` does not do it, and a lock of ours would stay taken as well.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whatever_is_uncounted_or_takes_a_lock_of_ours_reaches_ahead_first() {
+        const NAMES: [&str; 5] = ["nothing", "uncounted", "machine code", "heaps", "pages"];
+        static ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
+        extern "C" fn ask(which: *mut c_void) -> *mut c_void {
+            owner::set(Arc::as_ptr(ACCOUNT.get().unwrap()));
+            match NAMES[which.addr()] {
+                "uncounted" => uncounted(|| _ = black_box(1)),
+                "machine code" => code_taken(100),
+                "heaps" => drop(crate::heap::lock_for_tests()),
+                "pages" => drop(crate::pages::lock_for_tests()),
+                _ => (),
+            }
+            owner::set(ptr::null());
+            ptr::null_mut()
+        }
+        assert!(install());
+        ACCOUNT.get_or_init(Arc::default);
+        let nothing = written(ask, 0);
+        for (which, name) in NAMES.iter().enumerate().skip(1) {
+            let more = written(ask, which).saturating_sub(nothing);
             assert!(more > DEEPER / 2, "{name}: {more}");
         }
     }

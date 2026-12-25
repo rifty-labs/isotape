@@ -260,9 +260,15 @@ pub(crate) const FREED_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 
 
 /// Whoever holds this waits for nothing, so a lost thread may take it. Not for `malloc` either: in a
 /// build that does not count, a lost thread may keep its lock, and then nobody could say that the process
-/// is leaving.
+/// is leaving. And not for a thread whose stack ends while it has this.
 fn lock() -> MutexGuard<'static, Heap> {
+    malloc::reach_ahead();
     HEAP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn lock_for_tests() -> impl Sized {
+    lock()
 }
 
 /// The lock, with room for one more [`Hold`].

@@ -938,6 +938,10 @@ Whole numbers:
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
+  There is one exception: V8 cannot stop while it makes a WebAssembly module or instance. A program that had begun one before it was told
+  may finish that call, and hold up to 512 MiB for it (576 in small pieces). So with many such programs at once all together can have more than 3 GiB. That counts
+  toward [the bound of the whole process](#limits), which has no room of its own for it and ends them if it is too much. After it was told, a program can make no new
+  module, instance or tag: it gets a `RangeError`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
   (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.

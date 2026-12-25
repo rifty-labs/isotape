@@ -269,12 +269,16 @@ unsafe extern "C" fn count_instance(
     unsafe {
         refuse_or(isolate, |scope| {
             let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
+            gate.refuse_if_over()?;
             if gate.instances.get() == MAX_INSTANCES {
                 return Err(format!(
                     "too many WebAssembly instances: a program can make {MAX_INSTANCES}"
                 ));
             }
             gate.instances.set(gate.instances.get() + 1);
+            // What it needs depends on the functions it is given. It is less than from here to the bound of the program: see the
+            // test `the_most_expensive_instance_we_know_fits`.
+            gate.running.control.memory.lets_begin(None);
             Ok(())
         })
     }
@@ -327,6 +331,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     let mut hasher = hasher();
     let size = wasm_size::of(bytes, &mut hasher);
     let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
+    gate.refuse_if_over()?;
     if gate.modules.get() == MAX_MODULES {
         return Err(format!(
             "too many WebAssembly modules: a program can compile or validate {MAX_MODULES}"
@@ -349,6 +354,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     }
     let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
     gate.paid.set(true);
+    (gate.running.control.memory).lets_begin(Some(size.kept));
     Ok(())
 }
 
@@ -367,7 +373,7 @@ fn count_tag(
     _: v8::ReturnValue,
 ) {
     let counted = match scope.get_slot::<Gate>() {
-        Some(gate) => gate.count_types(TAG, None),
+        Some(gate) => (gate.refuse_if_over()).and_then(|()| gate.count_types(TAG, None)),
         None => Err("no program runs here".into()),
     };
     if let Err(message) = counted {
@@ -424,6 +430,15 @@ fn add_types(tenant: u32, weight: usize, seen_as: Option<u64>) -> Option<u32> {
 }
 
 impl Gate {
+    /// V8 cannot be stopped in what follows, and holds a lock of the whole process now and then. A program that has to stop
+    /// could be lost there with it. It is about to end, so nobody misses this.
+    fn refuse_if_over(&self) -> Result<(), String> {
+        if self.running.control.memory.is_over() {
+            return Err("the program has to stop, so it can use no more of WebAssembly".into());
+        }
+        Ok(())
+    }
+
     /// `seen_as`: what stands for the same types in `Added::sections`.
     fn count_types(&self, weight: usize, seen_as: Option<u64>) -> Result<(), String> {
         let types = self.types.get().saturating_add(weight);
