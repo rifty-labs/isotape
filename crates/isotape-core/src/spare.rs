@@ -439,9 +439,18 @@ impl Drop for Reserved {
         // First: whoever sees that the place is empty knows that nothing is left of the state here.
         self.snapshot = None;
         let mut state = lock();
+        let had_to_go = state.place == Place::Unwanted;
+        if had_to_go {
+            // Its isolate is gone, or was never made. Before anybody can see that the place is empty.
+            heap::is_given_up();
+        }
         state.place = Place::Empty;
         state.fits = None;
         CHANGED.notify_all();
+        drop(state);
+        if had_to_go {
+            heap::wake();
+        }
     }
 }
 
@@ -461,7 +470,7 @@ impl Spare {
                 Place::Unwanted => {
                     drop(state);
                     counts::spare_dropped();
-                    heap::give_up(self);
+                    // Runs that wait hear of it from `Reserved`.
                     return None;
                 }
                 _ => state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner),
@@ -914,6 +923,12 @@ pub(crate) mod tests {
     /// As if one waited.
     pub(crate) fn pretend_one() {
         lock().place = Place::Ready;
+    }
+
+    /// A thread is about to make one.
+    pub(crate) fn about_to_make_one() -> Reserved {
+        lock().place = Place::Making;
+        reserved(None)
     }
 
     pub(crate) fn has_to_go() -> bool {

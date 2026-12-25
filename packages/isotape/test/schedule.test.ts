@@ -44,8 +44,8 @@ class Process implements Place {
   /** Programs that have ended and whose threads go on: whose, when that is decided, and whether they only make forms. */
   staying: { readonly tenant: string; until: number; readonly makesForms: boolean }[] = [];
   taken = 0;
-  /** Those that were there before the last run that found no room. */
-  before: readonly Run[] = [];
+  /** Those that were there when a run last found no room. */
+  beside: readonly Run[] = [];
   idleSince: number;
   isReady = false;
   readyAt: number;
@@ -84,7 +84,7 @@ class Process implements Place {
   }
 
   get isFull(): boolean {
-    return this.runs.some((run) => this.before.includes(run));
+    return this.runs.some((run) => this.beside.includes(run));
   }
 
   get makesForms(): boolean {
@@ -659,9 +659,8 @@ class Round {
   }
 
   leavePlace(run: Run, process: Process, stays?: "does not stop" | "makes forms", isFull = false): void {
-    const at = process.runs.indexOf(run);
-    if (isFull) process.before = process.runs.slice(0, at);
-    process.runs.splice(at, 1);
+    process.runs.splice(process.runs.indexOf(run), 1);
+    if (isFull) process.beside = [...process.runs];
     this.turns.left(run, stays !== undefined);
     if (stays !== undefined) {
       const until = this.now + this.random.below(LOST);
@@ -1134,6 +1133,22 @@ test("a run that found no room goes on at once, and others go round that process
     ends("wastes");
     assert.equal(comes("e", 128), full);
   }
+});
+
+test("a run that found no room is not sent back there, whichever of them came first", () => {
+  const { round, comes, settle } = ofAll({ maxProcesses: 64 });
+  const full = comes("a", 500)!;
+  // It has begun before the first, and has more than counts.
+  assert.equal(comes("wastes", 900), full);
+  assert.equal(comes("c", 500), full);
+  const [a, wastes, c] = full.runs as [Run, Run, Run];
+  for (const run of [c, a]) {
+    round.sendAway(full, [run]);
+    settle();
+    assert.ok(full.isFull);
+  }
+  assert.deepEqual([full.runs, a.handed, c.handed], [[wastes], 2, 2]);
+  assert.notEqual(comes("d", 128), full);
 });
 
 test("while a tenant has more than counts, no run of others waits for its programs", () => {

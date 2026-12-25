@@ -298,8 +298,13 @@ pub(crate) fn wake() {
 /// emptied V8's store before that, or just now, could not see that it is worth doing again. Runs that wait hear of it here.
 pub(crate) fn give_up<T>(isolate: T) {
     drop(isolate);
-    GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+    is_given_up();
     wake();
+}
+
+/// The first half of that. It takes no lock. [`wake`] has to follow.
+pub(crate) fn is_given_up() {
+    GIVEN_UP.fetch_add(1, Ordering::Relaxed);
 }
 
 /// What an isolate holds that has started from a snapshot, before its program begins.
@@ -389,8 +394,8 @@ impl Claim {
     /// - for V8 to close pages that nobody needs, if no program goes on that could have them instead;
     /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most.
     ///
-    /// Beside others it also needs [a piece](Self::has_a_piece) for its largest object. It waits for that only while
-    /// an isolate is on its way out, of a run or of none.
+    /// Beside others it also needs [a piece](Self::has_a_piece) for its largest object. For that alone it waits only
+    /// for the isolates of runs that had ended before, and for the one that no run waits for.
     ///
     /// `is_cancelled` ends all that, see [`wake`]. `let_go` gives back what the thread of the run has and can do without. It
     /// comes before all else that makes room, and before the run waits or is sent away: others may need that room, and cannot ask
@@ -411,10 +416,11 @@ impl Claim {
         // after it, and the program is charged for the same as before. Or one gives back as much as another is found to have more,
         // before the run has looked. The run waits until one of them changes, or V8 closes the pages: see `kept_pages`.
         let mut tried = None;
-        // The last of these when it emptied the store last.
+        // Whether it has emptied the store when only the piece was missing, and if that was the last time. It does so at once, and
+        // once more when those that it waits for have gone. Not for others: beside many short runs that would have no end.
         let mut emptied = None;
-        // Whether the isolate that no run waits for was still to go after that. Then `GIVEN_UP` changes.
-        let mut spare_goes = false;
+        // `GIVEN_UP` while the isolate that no run waits for was still to go after that.
+        let mut spare_goes = None;
         let mut until = None;
         let mut heap = lock();
         loop {
@@ -435,13 +441,17 @@ impl Claim {
                 heap = lock();
                 continue;
             }
+            let one_goes = heap.has_ended(|turn| turn <= self.turn);
             let mut at_most = None;
-            if is_open && !heap.has_ended(|turn| turn <= self.turn) && heap.has_running() {
+            if is_open && !one_goes && heap.has_running() {
                 // What programs have beyond their shares they may keep, and so with the places they have. So nothing can come of a
                 // wait. V8 may be closing pages that it had taken out of its store before: that is rare, and not waited for.
-                let has_emptied = emptied == Some(GIVEN_UP.load(Ordering::Relaxed));
-                let in_vain = !has_share || !is_short && has_emptied && !spare_goes;
-                if in_vain && !heap.has_ended(|_| true) {
+                let in_vain = if has_share {
+                    !is_short && emptied == Some(true)
+                } else {
+                    !heap.has_ended(|_| true)
+                };
+                if in_vain {
                     self.is_no_longer_awaited(&mut heap);
                     return Err(Refused::NoRoom);
                 }
@@ -457,14 +467,23 @@ impl Claim {
             if may_begin {
                 let given_up = GIVEN_UP.load(Ordering::Relaxed);
                 let left = || (nobodys(), BEYOND.load(Ordering::Acquire));
-                // If only the piece is missing, once is enough, and again when an isolate has gone: programs that go on open and
-                // close pieces all the time.
-                if emptied != Some(given_up) || is_short && tried != Some((left(), given_up)) {
-                    emptied = Some(given_up);
+                let to_empty = if is_short {
+                    tried != Some((left(), given_up))
+                } else {
+                    emptied
+                        .is_none_or(|is_last| !is_last && !one_goes && spare_goes != Some(given_up))
+                };
+                if to_empty {
                     drop(heap);
                     let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
-                    spare_goes = spare::is_going();
+                    if !is_short {
+                        // In this order: whoever gives it up adds to it first.
+                        let now = GIVEN_UP.load(Ordering::Relaxed);
+                        spare_goes = spare::is_going().then_some(now);
+                        let all_had_gone = !one_goes && spare_goes.is_none() && now == given_up;
+                        emptied = Some(emptied.is_some() || all_had_gone);
+                    }
                     let left = left();
                     // Read last: `charge` adds to it before `nobodys` can show what it gave back.
                     let is_all = GIVEN_BACK.load(Ordering::Relaxed) == given_back;
@@ -1124,8 +1143,6 @@ impl Drop for Share {
             }
         }
         self.charge(0);
-        // For a run that misses only a piece.
-        GIVEN_UP.fetch_add(1, Ordering::Relaxed);
         let mut heap = lock();
         heap.tenants[self.slot] = None;
         for asked in &mut heap.asked {
@@ -1266,8 +1283,7 @@ static BEYOND: AtomicUsize = AtomicUsize::new(0);
 /// it by [`nobodys`] and [`BEYOND`].
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
-/// How often an isolate has gone, of a run or of none: V8 may keep pages of it. Not those of [`empty_the_store`]. [`nobodys`] need not
-/// show that.
+/// How often an isolate that is no run's has gone: see [`give_up`]. [`nobodys`] never shows that.
 static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 
 /// What is open, or promised to an isolate that is being made, and charged to no share. Mostly pages that V8 keeps when a program ends or has collected its
@@ -2320,12 +2336,11 @@ pub(crate) mod tests {
             counts::counts().waits_in_vain - before
         };
         assert_eq!(waits(limited_to(1024 * MIB)), 0);
-        // That run ends after this one was accepted, and its isolate does not go in time.
+        // That run ends after this one was accepted.
         let run = limited_to(1024 * MIB);
         ends.release();
-        assert_eq!(waits(run), 1);
+        assert_eq!(waits(run), 0);
         drop(isolate);
-        assert_eq!(waits(limited_to(1024 * MIB)), 0);
         spare::tests::pretend_one();
         assert_eq!(waits(limited_to(1024 * MIB)), 1);
     }
@@ -2362,15 +2377,14 @@ pub(crate) mod tests {
 
     /// Its isolate goes just when the run has emptied the store, so V8 keeps its pages after that.
     #[test]
-    fn a_run_empties_the_store_again_for_what_a_run_has_left() {
-        if !is_alone("heap::tests::a_run_empties_the_store_again_for_what_a_run_has_left") {
+    fn a_run_empties_the_store_again_for_what_a_run_before_it_has_left() {
+        if !is_alone("heap::tests::a_run_empties_the_store_again_for_what_a_run_before_it_has_left")
+        {
             return;
         }
-        let (stays, _isolate) = running(64 * MIB);
-        let (goes, isolate) = running(64 * MIB);
-        // Both had ended before, so the run waits for them without a bound.
-        stays.release();
-        goes.release();
+        let (_claim, _program) = running(64 * MIB);
+        let (ended, isolate) = running(64 * MIB);
+        ended.release();
         leave_pieces_of(1000 * MIB);
         THEN.set(Some(Box::new(move || {
             drop(isolate);
@@ -2378,7 +2392,54 @@ pub(crate) mod tests {
                 assert!(close(RANGE_BYTES + READ_ONLY + 1000 * MIB + PIECE, PIECE));
             })));
         })));
-        assert!(begins_without_sleep(&limited_to(1024 * MIB)));
+        assert_eq!(begins(&limited_to(1024 * MIB)), Ok(()));
+    }
+
+    /// Beside many short runs it would do so for as long as it may wait, and all others would pay for that.
+    #[test]
+    fn a_run_empties_the_store_for_a_place_twice_at_most() {
+        if !is_alone("heap::tests::a_run_empties_the_store_for_a_place_twice_at_most") {
+            return;
+        }
+        /// Each time the store is empty one more run comes and ends.
+        fn one_more_ends() {
+            let (claim, isolate) = running(Limits::MIN_HEAP_BYTES);
+            claim.release();
+            drop(isolate);
+            THEN.set(Some(Box::new(one_more_ends)));
+        }
+        let (_claim, _program) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let sent_away = || {
+            let before = counts::counts();
+            assert_eq!(begins(&limited_to(1024 * MIB)), Err(Refused::NoRoom));
+            let after = counts::counts();
+            let waits = after.waits_in_vain - before.waits_in_vain;
+            (after.isolates - before.isolates, waits)
+        };
+        one_more_ends();
+        assert_eq!(sent_away(), (1, 0));
+        // This one had ended before, so the run waits for it.
+        let (ended, isolate) = running(64 * MIB);
+        ended.release();
+        THEN.set(Some(Box::new(|| {
+            drop(isolate);
+            one_more_ends();
+        })));
+        assert_eq!(sent_away(), (2, 0));
+    }
+
+    /// Or a run would wait for it as long as it may.
+    #[test]
+    fn runs_hear_of_a_spare_isolate_that_was_never_made() {
+        if !is_alone("heap::tests::runs_hear_of_a_spare_isolate_that_was_never_made") {
+            return;
+        }
+        let spare = spare::tests::about_to_make_one();
+        spare::let_go();
+        assert!(spare.make().is_none());
+        assert!(!spare::is_going());
+        assert_eq!(GIVEN_UP.load(Ordering::Relaxed), 1);
     }
 
     /// V8 closes what was in the way, and nothing else happens.
@@ -2426,12 +2487,6 @@ pub(crate) mod tests {
             assert!(looked < 10, "{looked}");
             // It empties the store once: programs that go on close pieces all the time.
             assert_eq!(counts::counts().isolates - before, 1);
-            // V8 keeps some pages of an isolate that is no run's, and they can lie in the way.
-            give_up(());
-            while counts::counts().isolates - before < 2 {
-                assert!(!run.is_finished(), "it has begun");
-                thread::yield_now();
-            }
             assert!(close(RANGE_BYTES + READ_ONLY + 1000 * MIB + PIECE, PIECE));
             assert_eq!(run.join().unwrap(), Ok(()));
         });
