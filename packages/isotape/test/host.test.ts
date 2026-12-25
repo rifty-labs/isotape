@@ -362,10 +362,23 @@ test("a function that comes with the end may throw, cancel its run, start one or
     };
     const result = await run("a", { code: LOGS, input: 3, host: { log }, signal: controller.signal });
     assert.equal(value(result), "done", does);
-    assert.deepEqual([started, result.hostErrors], [[1, 2, 3], []], does);
+    const cancels = does.includes("cancel");
+    assert.deepEqual([started, result.callsNotSent, result.hostErrors], [cancels ? [1, 2] : [1, 2, 3], cancels ? 1 : 0, []], does);
     if (other !== undefined) assert.equal(value(await other), 7);
     await closed;
   }
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("a run that had ended before it was cancelled calls no function after that, and its end stands", time, async (t) => {
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  readLate(t, () => controller.abort());
+  const started: unknown[] = [];
+  const host = { log: (i: unknown) => void started.push(i) };
+  const result = await open(t).run("a", { code: LOGS, input: 3, host, signal: controller.signal });
+  assert.equal(value(result), "done");
+  assert.deepEqual([started, result.callsNotSent], [[], 3]);
   assert.deepEqual(seen.wrong, []);
 });
 

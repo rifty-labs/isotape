@@ -187,7 +187,7 @@ export class Session {
   }
 
   /**
-   * The answer to a host call. Undefined when the run has ended: it goes nowhere. Throws
+   * The answer to a host call. Undefined when the run has ended or was cancelled: it goes nowhere. Throws
    * `ValueError` if the value cannot cross; the call still waits for an answer then. `put` is asked if there are long
    * bytes in it.
    */
@@ -197,6 +197,8 @@ export class Session {
     const size = work.calls.get(call);
     if (size === undefined) throw new Error(`Host call ${call} of run ${run} is not waiting for an answer`);
     const loose = composeLoose((writer) => writeAnswer(writer, call, answer, this.#sharedBytesId));
+    // What the answer is made of can be code of the service, and that may have cancelled the run.
+    if (work.cancelled) return undefined;
     const places = loose.long.length === 0 ? undefined : put?.(loose.long);
     const frames = cutMessage(Kind.answer, run, places === undefined ? loose.whole() : loose.named(places));
     work.calls.delete(call);

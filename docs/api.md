@@ -811,7 +811,7 @@ const result = await isotape.run({
   learns.
 - **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
   not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
-  `hostErrors` either, and the calls after it are started all the same. A program gets at most `hostCalls`
+  `hostErrors` either. Those that are left when you have cancelled the run are not started. A program gets at most `hostCalls`
   functions started this way, one after the other on your event loop, as at any time before.
 - Calls start in the order the program made them. They may finish in any order, and the program gets the answers in the order
   in which your functions finished.
@@ -1544,9 +1544,9 @@ export interface CloseOptions {
   put a limit of your own around it if you cannot wait.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
   stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
-  free. If the run had already ended, its result stands, and calls that [came with its end](#host-functions) still
-  reach your functions. Else it calls none of your host functions from the abort on: [`callsNotSent`](#calls-that-were-never-sent) is how many calls
-  came too late. What functions that still go on return goes nowhere.
+  free. If the run had already ended, its result stands. In any case isotape calls none of your host functions from the abort on:
+  [`callsNotSent`](#calls-that-were-never-sent) is how many calls came too late, and can be above 0 with `'ok'` too. What functions that still go
+  on return goes nowhere.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process, and so do those of a [spare one](#isotape) that never was up. Nothing has to be reset.

@@ -367,7 +367,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   cancel(run: Run): void {
     if (run.cancelled) return;
-    run.cancelled = true;
+    run.cancelled = run.unwanted = true;
     run.heldAnswers = [];
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
@@ -602,7 +602,7 @@ export class WorkerProcess implements ChildOwner, Place {
     for (const call of run.unstarted) {
       if (run.settled) break;
       // One before it may have done that.
-      if (run.cancelled) run.tooLate(call);
+      if (run.unwanted) run.tooLate(call);
       else answerLater(run.link, call.call, call.fn, run.invoke(call));
     }
     run.unstarted.length = 0;
@@ -640,8 +640,7 @@ export class WorkerProcess implements ChildOwner, Place {
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
     run.answered(call);
-    // What the answer is made of can be code of the service, and that may have cancelled the run.
-    if (frames === undefined || run.cancelled || this.#child.isEnding) return this.#dropNamed(run);
+    if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
     const named = this.#named;
     this.#named = undefined;
     if (named === undefined) this.#sendAnswer(run, frames, []);

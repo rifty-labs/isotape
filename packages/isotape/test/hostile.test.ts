@@ -175,12 +175,9 @@ test("an answer to a cancelled program is not made: no room in the file, and no 
     const worker = [...pool.state.processes].find(({ domain }) => domain === cancelled)!;
     const { file, held, runs } = worker.state;
     assert.equal(controller.signal.aborted, isCancelled);
+    if (process.platform === "linux") assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1, cancelled);
     assert.equal(held.size, isCancelled ? 0 : 1, cancelled);
     assert.equal([...runs.values()][0]!.untaken > 0, !isCancelled, cancelled);
-    // It had its room before the last of it was read, or it is given back with the run.
-    if (process.platform === "linux" && cancelled !== "while it is read") {
-      assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1);
-    }
     worker.end();
     assert.equal((await result).status, "lost");
   }

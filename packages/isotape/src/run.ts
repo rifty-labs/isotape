@@ -73,7 +73,9 @@ export class Run {
   #reject!: (error: unknown) => void;
   /** Set when nothing more may come of it: no answer, no error, no second result. */
   settled = false;
-  /** Whether the caller has asked for its end. */
+  /** Whether the caller has asked for its end. No function is called from then on. */
+  unwanted = false;
+  /** Whether its process knows of that: later, if the pool was in the middle of a step. */
   cancelled = false;
   /** On the caller's signal. */
   listener: Disposable | undefined;
