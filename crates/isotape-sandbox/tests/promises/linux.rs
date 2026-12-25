@@ -911,21 +911,20 @@ fn waits_until_stdin_ends(_: &[String]) {
 
 /// What the kernel says of a process while it sleeps.
 fn status_asleep(process: u32) -> String {
-    let mut before = None;
+    let look = || std::fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+    let sleeps = |status: &str| {
+        let mut lines = status.lines();
+        let line = lines.find(|line| line.starts_with("voluntary_ctxt_switches"));
+        line.map(str::to_owned)
+    };
     loop {
-        let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+        // One right after the other: on a busy machine it wakes in between if this thread lets others go first.
+        let (before, status) = (look(), look());
         assert!(!status.contains("State:\tZ"), "it has ended");
         // The lines are written one after another. If it has slept as often as in the text before, it slept all along.
-        let sleeps = status
-            .lines()
-            .find(|line| line.starts_with("voluntary_ctxt_switches"));
-        let sleeps = sleeps
-            .filter(|_| status.contains("State:\tS"))
-            .map(str::to_owned);
-        if sleeps.is_some() && sleeps == before {
+        if status.contains("State:\tS") && sleeps(&status) == sleeps(&before) {
             return status;
         }
-        before = sleeps;
         thread::yield_now();
     }
 }
@@ -954,7 +953,7 @@ fn a_signal_during_an_answered_wait_ends_it_with_the_reason() {
 fn a_sent_signal_is_not_taken_for_a_call() {
     let mut child = command("waits_until_stdin_ends", &[]).spawn().unwrap();
     assert_eq!(first_line(&mut child), "ready");
-    // It comes right after a wait that was answered, so the thread still has the arguments of one.
+    // It nearly always comes right after a wait that was answered, so the thread still has the arguments of one.
     status_asleep(child.id());
     let this_processor = 0xc000_003e_u64; // AUDIT_ARCH_X86_64
     let value = libc::sigval {
