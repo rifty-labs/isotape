@@ -211,6 +211,12 @@ const IN_PIECES: &str = "const all = [];
 
 /// 2.6 GiB that belong to nobody.
 fn fill_with_pages_of_ended_programs() {
+    end_large_programs();
+    assert!(isotape_core::heap_range().1 > 2000 * MIB);
+}
+
+/// They leave their pages. With [`with_v8s_timer`] V8 may have closed some already, if this took long.
+fn end_large_programs() {
     let programs: Vec<_> = (0..3)
         .map(|_| Actor::start(THIRD, &format!("{IN_PAGES} return all.length")))
         .collect();
@@ -218,7 +224,6 @@ fn fill_with_pages_of_ended_programs() {
         assert_eq!(program.end(), ended("118"));
         program.gone();
     }
-    assert!(isotape_core::heap_range().1 > 2000 * MIB);
 }
 
 /// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
@@ -1004,7 +1009,7 @@ scenes! {
         let busy = "for (;;) { for (let i = 0; i < 5000; i++) new Array(1000).fill(1.5); await host.go(); }";
         let busy = Actor::of(program(64 * MIB, busy).tenant(2));
         let mut call = busy.waits().unwrap();
-        fill_with_pages_of_ended_programs();
+        end_large_programs();
         look_until_they_are_gone(|| {
             busy.go(call);
             call = busy.waits().unwrap();
