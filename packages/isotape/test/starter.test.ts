@@ -346,12 +346,12 @@ const onMac = { ...time, skip: !isMac && "Linux tells shared bytes from others: 
 /** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
 const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`), workerBinary());
 
-/** 800 MiB, within its limits if they say so. */
+/** 800 MiB, within its limits if they say so. It needs them after it has waited too, else isotape has them collected. */
 const takesMuch = `
   export default (_, host) => {
     const kept = [];
     for (let i = 0; i < 80; i++) kept.push(new Uint8Array(10 << 20).fill(1));
-    return host.wait(kept.length);
+    return host.wait(kept.length).then(() => kept.length);
   };
 `;
 

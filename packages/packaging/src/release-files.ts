@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { rustNotices, thirdPartyNotices } from "./licences.ts";
+import { DOCUMENTS, withLinksOutside } from "./links.ts";
 import { sbom } from "./sbom.ts";
 import { releaseVersion, REPOSITORY } from "./version.ts";
 
@@ -34,7 +35,13 @@ export function faultsOfPackage(
   if (JSON.stringify(manifest.optionalDependencies) !== JSON.stringify(expected)) {
     wrong.push(`the optionalDependencies of ${name} are not ${main ? "each worker in its own version" : "empty"}`);
   }
-  if (!main) {
+  if (main) {
+    for (const file of DOCUMENTS) {
+      const text = read(file);
+      if (text === undefined) wrong.push(`${name} has no ${file}`);
+      else if (withLinksOutside(text, file, DOCUMENTS) !== text) wrong.push(`${file} of ${name} has a link to a file that is not in the package`);
+    }
+  } else {
     for (const [file, text] of Object.entries(notices)) if (read(file) !== text) wrong.push(`${name} has no ${file}, or an old one`);
   }
   return wrong;
