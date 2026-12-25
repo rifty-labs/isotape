@@ -259,8 +259,9 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
-    /// For its share, or for its isolate if that is an empty one. Nothing of it has begun then, whatever happens to its thread.
-    is_waiting: AtomicBool,
+    /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
+    /// lost then, another process can take the run.
+    is_at_work: AtomicBool,
 }
 
 impl Running {
@@ -281,7 +282,7 @@ impl Running {
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
-            is_waiting: AtomicBool::new(false),
+            is_at_work: AtomicBool::new(false),
         }))
     }
 
@@ -294,20 +295,25 @@ impl Running {
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
     fn share_or(self: &Arc<Self>, let_go: impl FnMut()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
+        // It may make an isolate, so that V8 gives back memory.
         let take = || self.claim.take(&self.control.memory, is_cancelled, let_go);
-        let share = isolate::guarded(self, || self.waits(take));
+        let share = isolate::guarded(self, take);
         if share.is_none() {
             self.end_unstarted(Outcome::NotBegun);
         }
         share
     }
 
-    /// For what comes before the program and has nothing to do with it. If the thread is lost in `body`, another process can
-    /// take the run.
-    fn waits<R>(&self, body: impl FnOnce() -> R) -> R {
-        self.is_waiting.store(true, Ordering::Relaxed);
+    /// From here on no other process can take it.
+    pub(crate) fn begins(&self) {
+        self.is_at_work.store(true, Ordering::Relaxed);
+    }
+
+    /// `body` loads its state. If that finds no place here, it may find none in another process either.
+    fn loads_state<R>(&self, body: impl FnOnce() -> R) -> R {
+        self.is_at_work.store(true, Ordering::Relaxed);
         let result = body();
-        self.is_waiting.store(false, Ordering::Relaxed);
+        self.is_at_work.store(false, Ordering::Relaxed);
         result
     }
 
@@ -363,7 +369,7 @@ impl Running {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave(why);
-        if self.is_waiting.load(Ordering::Relaxed) {
+        if !self.is_at_work.load(Ordering::Relaxed) {
             return self.end_unstarted(Outcome::NotBegun);
         }
         if let GivenUp::Now(finish) = self.control.give_up() {
@@ -510,14 +516,13 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             }
             None => {
                 let is_cancelled = || running.control.is_stopped();
-                let Some(room) = running.waits(|| Room::make(&share, is_cancelled)) else {
+                let Some(room) = Room::make(&share, is_cancelled) else {
                     return running.end_unstarted(Outcome::NotBegun);
                 };
                 let make = || RunIsolate::new(&program, running.clone(), share.clone());
                 let isolate = match program.snapshot {
-                    None => running.waits(make),
-                    // It may find no place in another process either.
-                    Some(_) => make(),
+                    None => make(),
+                    Some(_) => running.loads_state(make),
                 };
                 (isolate, Start::Made(room))
             }
@@ -587,8 +592,9 @@ fn in_isolate(
     let is_open = matches!(start, Start::Open(_));
     let context = match (&start, &program.snapshot) {
         (Start::Open(context), _) => v8::Local::new(scope, context),
-        (Start::Made(_), Some(_)) => malloc::uncounted(|| {
-            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
+        (Start::Made(_), Some(_)) => running.loads_state(|| {
+            malloc::uncounted(|| counts::context_from_a_state(scope))
+                .expect("a snapshot has a context at index 0")
         }),
         (Start::Made(_), None) => counts::context(scope),
     };
@@ -614,6 +620,7 @@ fn in_isolate(
     scope.set_slot(Modules::new(&program.modules, Some(base)));
     scope.set_slot(Rc::new(Shapes::default()));
     let mut body = Vec::with_capacity(SMALL);
+    running.begins();
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
     let input = match input {
@@ -1017,7 +1024,7 @@ pub(crate) mod tests {
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
-            is_waiting: AtomicBool::default(),
+            is_at_work: AtomicBool::new(true),
         });
         (running, hears)
     }
@@ -1220,10 +1227,8 @@ pub(crate) mod tests {
 
     /// A setup has no input, and the service takes no such answer for one.
     #[test]
-    fn what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup() {
-        if !is_alone(
-            "run::tests::what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup",
-        ) {
+    fn what_is_lost_before_its_program_begins_says_how_far_it_was() {
+        if !is_alone("run::tests::what_is_lost_before_its_program_begins_says_how_far_it_was") {
             return;
         }
         struct End(mpsc::Sender<Vec<u8>>);
@@ -1238,11 +1243,15 @@ pub(crate) mod tests {
                 unreachable!()
             }
         }
-        // As on the wire: the limit `memory`, and an input that is too large.
-        for (is_setup, outcome) in [(true, &[2, 0][..]), (false, &[4])] {
+        // As on the wire: the limit `memory`, an input that is too large, and not begun.
+        for (is_setup, is_at_work, outcome) in [
+            (true, true, &[2, 0][..]),
+            (false, true, &[4]),
+            (false, false, &[8]),
+        ] {
             let (says_end, end) = mpsc::channel();
             let limits = Limits::default();
-            Running::accept(
+            let running = Running::accept(
                 &limits,
                 Held::default(),
                 Account::default(),
@@ -1250,9 +1259,12 @@ pub(crate) mod tests {
                 End(says_end),
                 Grace::USUAL,
             )
-            .unwrap()
-            .lose(Lost::OutOfMemory);
-            assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
+            .unwrap();
+            if is_at_work {
+                running.begins();
+            }
+            running.lose(Lost::OutOfMemory);
+            assert!(end.recv().unwrap().starts_with(outcome), "{outcome:?}");
         }
     }
 
