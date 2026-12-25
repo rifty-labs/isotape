@@ -94,6 +94,7 @@ pub fn main() -> ExitCode {
             a_trial_that_is_ended_before_it_is_locked_is_named_with_its_number,
             a_checker_does_not_wait_for_ever,
             only_a_trial_tells_another_process_of_its_end,
+            macos_writes_a_report_about_a_worker_and_none_about_trials,
             a_fault_ends_it_even_if_signals_were_blocked,
             a_fault_ends_it_even_if_signals_were_ignored,
             a_fault_is_not_told_to_another_process,
@@ -1762,7 +1763,7 @@ fn checks(args: &[String]) {
         panic!("which trials?")
     };
     let verdict = check(|act| command("trial", &[how, list, act.name()]));
-    say(&verdict.err().unwrap_or("all is well".into()));
+    say(&verdict.map_or_else(|why| why.to_string(), |()| "all is well".into()));
 }
 
 fn this_macos_ends_a_process_for_what_is_forbidden() {
@@ -1890,4 +1891,44 @@ fn hears_of_ends(args: &[String]) {
 fn only_a_trial_tells_another_process_of_its_end() {
     run("hears_of_ends", &["trial"]).assert_ok("told\n");
     run("hears_of_ends", &["worker"]).assert_ok("not told\n");
+}
+
+/// A report has the name of the program, so each of the two gets one of its own. The one that comes shows that this macOS
+/// writes any, and where.
+fn macos_writes_a_report_about_a_worker_and_none_about_trials() {
+    let run_as = |name: &str, inside, args: &[&str]| {
+        let program = std::env::temp_dir().join(name);
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let end = end(command_of(&program, inside, args).spawn().unwrap());
+        std::fs::remove_file(&program).unwrap();
+        end
+    };
+    let reports = |name: &str| {
+        let own = std::env::var("HOME").unwrap() + "/Library/Logs/DiagnosticReports";
+        let files = ["/Library/Logs/DiagnosticReports", &own]
+            .into_iter()
+            .filter_map(|folder| std::fs::read_dir(folder).ok())
+            .flatten();
+        files
+            .filter(|file| {
+                let file = file.as_ref().unwrap().file_name();
+                file.to_string_lossy().starts_with(&format!("{name}-"))
+            })
+            .count()
+    };
+    let [trials, worker] =
+        ["trials", "worker"].map(|name| format!("isotape-{name}-{}", std::process::id()));
+    // They come first, so a report about them would, too.
+    run_as(&trials, "checks", &["real", ""]).assert_ok("all is well\n");
+    let end = run_as(&worker, "forbidden", &[]);
+    assert_eq!(end.signal, Some(libc::SIGKILL), "{end:?}");
+    // It took 1 to 3 seconds.
+    let mut waits = 0;
+    while reports(&worker) == 0 {
+        waits += 1;
+        assert!(waits < 600, "macOS has written no report about a worker");
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+    thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(reports(&trials), 0);
 }
