@@ -92,16 +92,22 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
     };
     if refused.is_a_call() {
         let arguments = arch::arguments(context);
-        if let Some(result) = answer(c_long::from(refused.call), arguments) {
+        // SAFETY: both are from the call that this thread has made and that was refused.
+        if let Some(result) = unsafe { answer(c_long::from(refused.call), arguments) } {
             return arch::answer(context, result);
         }
     }
-    name_and_die(refused, context)
+    // SAFETY: both are what the kernel has passed to this handler.
+    unsafe { name_and_die(refused, context) }
 }
 
 /// For the calls that honest libraries make and that need not end the process. None for all others.
-fn answer(call: c_long, arguments: [u64; 6]) -> Option<c_int> {
-    // SAFETY: `on_refused` has both from the refused call.
+///
+/// # Safety
+///
+/// As for [`path_of`].
+unsafe fn answer(call: c_long, arguments: [u64; 6]) -> Option<c_int> {
+    // SAFETY: the caller promises the same.
     let path = unsafe { path_of(call, &arguments) };
     if path.is_some_and(is_dispensable) {
         return Some(-libc::EACCES);
@@ -131,9 +137,9 @@ fn answer(call: c_long, arguments: [u64; 6]) -> Option<c_int> {
 ///
 /// # Safety
 ///
-/// `arguments` are those of `call`, which this thread has made and which was refused. The path may be used until the
-/// thread goes on after it.
-unsafe fn path_of<'a>(call: c_long, arguments: &[u64; 6]) -> Option<&'a [u8]> {
+/// `arguments` are those of `call`, which this thread has made and which was refused, and it has not
+/// gone on since.
+unsafe fn path_of(call: c_long, arguments: &[u64; 6]) -> Option<&[u8]> {
     let path = arguments[arch::path_argument(call)?] as *const c_char;
     // SAFETY: the call that was refused would have read a path from there. If the pointer
     // is wrong, the process ends by SIGSEGV instead of SIGSYS.
@@ -141,9 +147,13 @@ unsafe fn path_of<'a>(call: c_long, arguments: &[u64; 6]) -> Option<&'a [u8]> {
 }
 
 /// Apart from `on_refused`, so that a call that is answered needs no room for the line, nor time to make it.
+///
+/// # Safety
+///
+/// Both are what the kernel has passed to the handler that runs on this thread.
 #[cold]
 #[inline(never)]
-fn name_and_die(refused: &Refused, context: &libc::ucontext_t) -> ! {
+unsafe fn name_and_die(refused: &Refused, context: &libc::ucontext_t) -> ! {
     let mut line = Line::default();
     if refused.code != SYS_SECCOMP {
         line.text(b"another process sent it SIGSYS");
@@ -163,7 +173,7 @@ fn name_and_die(refused: &Refused, context: &libc::ucontext_t) -> ! {
         line.text(b" (number ");
         line.number(refused.call as u64, 10);
         line.text(b"), which the sandbox forbids; ");
-        // SAFETY: both are from the refused call.
+        // SAFETY: both are from the refused call, as the caller promises.
         if let Some(path) = unsafe { path_of(call, &arguments) } {
             line.text(b"path ");
             line.text(path);

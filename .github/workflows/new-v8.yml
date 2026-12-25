@@ -1,10 +1,11 @@
-# Opens an issue when there is a newer `v8` crate, and when none has brought a new V8 for 30 days: V8's fixes of holes come
-# first (GOAL.md, I7).
+# Opens an issue when there is a newer `v8` crate, when none has brought a new V8 for 30 days, and when the branch we build our
+# V8 from has gone on: V8's fixes of holes come first (GOAL.md, I7). Changes nothing by itself.
 name: New V8
 
 on:
   schedule:
-    - cron: "17 5 * * *" # Every day.
+    - cron: "17 5 * * 0,2-6" # Every day,
+    - cron: "17 5 * * 1" # and on Monday the branch, too.
   workflow_dispatch:
 
 permissions:
@@ -31,6 +32,7 @@ jobs:
           package-manager-cache: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           # Closed ones count too: somebody has decided about this version.
           # Only those of this workflow: anybody can open an issue with such a title.
@@ -53,9 +55,23 @@ jobs:
           found=$(node packages/packaging/src/new-v8.ts standstill)
           if [ -n "$found" ]; then
             read -r v8 since <<< "$found"
-            open_once "No newer V8 than $v8 on crates.io for 30 days" "The newest \`v8\` crate has V8 $v8, and crates.io has had no newer one since $since. What Chrome has mended in V8 since then is not in isotape.
+            open_once "No newer V8 than $v8 on crates.io for 30 days" "The newest \`v8\` crate has V8 $v8, and crates.io has had no newer one since $since. What Chrome has mended since then only in newer lines of V8 is not in isotape: our own build has what came into the line of that crate.
 
           What one can do: \"No new crate for a long time\" in docs/v8-bump.md."
           else
             echo "The V8 on crates.io is not older than 30 days."
+          fi
+
+          # A branch in use goes on almost every day, so once a week is enough, and one open issue.
+          if [ "$SCHEDULE" = "17 5 * * 0,2-6" ]; then exit; fi
+          found=$(node packages/packaging/src/new-v8.ts branch)
+          if [ -z "$found" ]; then
+            echo "The branch has the V8 we have."
+          elif [ -n "$(gh issue list --author 'github-actions[bot]' --state open --limit 1000 --json title --jq '.[].title | select(startswith("Our V8 is behind its branch"))')" ]; then
+            echo "There is an open issue already: $found"
+          else
+            read -r branch there ours <<< "$found"
+            open_once "Our V8 is behind its branch: $ours, and there is $there" "The branch \`$branch\` that our V8 is built from has V8 $there. Ours is $ours. What changed: https://chromium.googlesource.com/v8/v8/+log/refs/tags/$ours..refs/tags/$there
+
+          Look whether a fix of a hole is among it. If so, a new build goes before other work: \"The next V8\" in docs/v8-bump.md."
           fi

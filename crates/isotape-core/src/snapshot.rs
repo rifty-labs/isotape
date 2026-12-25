@@ -1,5 +1,6 @@
 //! A stored state: what a setup left, in V8's own format, and what a program needs to start from it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use crate::malloc::Account;
 use crate::ops;
 use crate::program::Program;
 use crate::run::{self, Outlet};
-use crate::{Error, Lost, V8_FLAGS, counts, engine, pages, views, wasm};
+use crate::{Error, Lost, V8_FLAGS, counts, engine, pages, spare, views, wasm};
 
 const MIB: usize = 1024 * 1024;
 
@@ -27,6 +28,25 @@ const MIB: usize = 1024 * 1024;
 pub struct Snapshot {
     /// [`HEAD`] bytes of ours, then V8's.
     state: Arc<Vec<u8>>,
+    /// `None` if no isolate may be made ahead from it: it is still being proved, or this clone is such an isolate's.
+    named: Option<Arc<Named>>,
+}
+
+/// Another number for each state that programs start from, never used again. It goes with the last clone that a program could
+/// start from, and takes along what was made ahead from the state.
+struct Named(u64);
+
+impl Named {
+    fn new() -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self(NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        spare::state_is_gone(self.0);
+    }
 }
 
 /// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as four numbers
@@ -46,9 +66,11 @@ struct Needs {
 
 impl Needs {
     fn least_limits(&self) -> LeastLimits {
+        // What a state says need not be true. No heap limit is as high as the most that fits here.
+        let mib = |bytes: usize| u32::try_from(bytes.div_ceil(MIB)).unwrap_or(u32::MAX);
         LeastLimits {
-            heap_mib: Limits::heap_bytes_for_old(self.heap_bytes).div_ceil(MIB) as u32,
-            buffers_mib: self.array_buffer_bytes.div_ceil(MIB) as u32,
+            heap_mib: mib(Limits::heap_bytes_for_old(self.heap_bytes)),
+            buffers_mib: mib(self.array_buffer_bytes),
         }
     }
 }
@@ -73,6 +95,30 @@ impl Snapshot {
         Arc::downgrade(&self.state)
     }
 
+    /// Which state it is, if an isolate may be made ahead from it. Two that a setup has stored with the same content are two.
+    pub(crate) fn number(&self) -> Option<u64> {
+        self.named.as_ref().map(|named| named.0)
+    }
+
+    /// The same bytes for an isolate that no run waits for. It does not count as one that programs could start from.
+    pub(crate) fn for_a_spare(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            named: None,
+        }
+    }
+
+    /// What an isolate has open for it, in bytes, without the working memory of V8.
+    pub(crate) fn takes(&self) -> usize {
+        let needs = self.needs();
+        (needs.held.addresses).saturating_add(needs.array_buffer_bytes)
+    }
+
+    /// What is stored, in bytes.
+    pub(crate) fn len(&self) -> usize {
+        self.state.len()
+    }
+
     /// Takes the state out of the message `ended` of a setup.
     ///
     /// # Errors
@@ -88,7 +134,10 @@ impl Snapshot {
         if state.len() <= HEAD || state[..16] != build(&ops::names(), V8_FLAGS) {
             return Err(Error::ForeignState);
         }
-        let snapshot = Self { state };
+        let snapshot = Self {
+            state,
+            named: Some(Named::new()),
+        };
         if !snapshot.held().can_be() {
             // A run would wait for that much for ever.
             return Err(Error::ForeignState);
@@ -115,6 +164,7 @@ impl Snapshot {
         state.extend(blob);
         let mut snapshot = Self {
             state: Arc::new(state),
+            named: None,
         };
         snapshot.set_needs(snapshot.load()?);
         snapshot.prove_needs()?;
@@ -290,8 +340,8 @@ const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not s
 /// telling the two apart would take V8's own reader, and a mistake there would end the processes of programs.
 fn has_lost_contents(blob: &[u8]) -> bool {
     const _: () = assert!(
-        engine::is_v8([15, 8, 62, 23]),
-        "another V8: look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
+        engine::is_v8([15, 8, 62, 113]),
+        "another V8. If you did not want one, docs/v8-bump.md says under `A build has another V8` where it can come from. Else look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
     );
     const SHELL: [u8; 9] = [0x01, 0x07, 0x39, 0x10, 0x60, 0, 0, 0, 0];
     // SAFETY: both ranges are what the slices say, and nothing is written.
@@ -391,7 +441,7 @@ impl Outlet for Proof {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A state calls the functions by their place, so in another order it would call the wrong ones. And V8 stores and
@@ -415,7 +465,7 @@ mod tests {
     }
 
     /// Large enough that V8 stops a run that has too little heap for it, as in earnest, and not the process.
-    fn large() -> Snapshot {
+    pub(crate) fn large() -> Snapshot {
         let (says, said) = mpsc::channel();
         let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
         let limits = Limits {
@@ -440,6 +490,30 @@ mod tests {
         unsafe { Snapshot::from_state(state) }.unwrap()
     }
 
+    /// They need not be true, so no sum of them may wrap around to a small one.
+    #[test]
+    fn a_state_that_says_it_needs_more_than_there_can_be_fits_nowhere() {
+        let mut snapshot = large();
+        let honest = snapshot.needs();
+        let limits = Limits {
+            heap_bytes: Limits::MAX_HEAP_BYTES,
+            array_buffer_bytes: Limits::MAX_HEAP_BYTES,
+            ..Limits::default()
+        };
+        assert!(snapshot.least_limits().fit(&limits));
+        for says in [usize::MAX, 1 << 52] {
+            let mut needs = honest;
+            needs.heap_bytes = says;
+            snapshot.set_needs(needs);
+            assert!(!snapshot.least_limits().fit(&limits));
+            let mut needs = honest;
+            needs.array_buffer_bytes = says;
+            snapshot.set_needs(needs);
+            assert!(!snapshot.least_limits().fit(&limits));
+            assert!(snapshot.takes() >= says);
+        }
+    }
+
     /// The first guess is enough for every state tried, so this test makes it smaller.
     #[test]
     fn a_first_guess_that_is_too_small_is_raised_until_programs_start() {
@@ -449,6 +523,58 @@ mod tests {
         snapshot.set_needs(needs);
         snapshot.prove_needs().unwrap();
         assert!(snapshot.needs().heap_bytes > needs.heap_bytes);
+    }
+
+    /// What a state needs is measured with an empty program. Should V8 ever want more for an isolate that no run waits for, the
+    /// thread is not lost for that: the run makes its own.
+    #[test]
+    fn a_state_that_does_not_fit_ahead_costs_only_that_isolate() {
+        if !run::tests::is_alone(
+            "snapshot::tests::a_state_that_does_not_fit_ahead_costs_only_that_isolate",
+        ) {
+            return;
+        }
+        struct Calls(mpsc::Sender<u32>);
+        impl Outlet for Calls {
+            fn call(&self, call: u32, _: &mut Vec<u8>) {
+                self.0.send(call).unwrap();
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                unreachable!("our own input: {violation}")
+            }
+        }
+        let mut snapshot = large();
+        let mut needs = snapshot.needs();
+        needs.heap_bytes -= 2 * START_ROOM;
+        snapshot.set_needs(needs);
+        let limits = Limits {
+            heap_bytes: needs.least_limits().heap_mib as usize * MIB,
+            ..Limits::default()
+        };
+        crate::keep_a_spare(|_| std::process::abort());
+        // One goes on while two with too little come.
+        let (calls, called) = mpsc::channel();
+        let waits = Program::new("export default (_, { go }) => go().catch(() => 0)");
+        let waits = waits.host_function("go").snapshot(&snapshot);
+        let waits = run::start(waits, Calls(calls)).unwrap();
+        let call = called.recv().unwrap();
+        for _ in 0..2 {
+            let ended = snapshot.run_empty(limits.clone()).unwrap();
+            assert!(matches!(ended[..], [2, 0, ..] | [4, ..]), "{ended:?}");
+        }
+        assert_eq!(counts::counts().isolates_ahead, 0);
+        waits.answer(call, crate::Answer::Failed);
+        drop(waits);
+        assert!(called.recv().is_err());
+        assert!(!spare::has_spare());
+        let counts = counts::counts();
+        assert_eq!((counts.isolates_ahead, counts.spares_dropped), (1, 1));
+        assert_eq!(snapshot.run_empty(Limits::default()).unwrap()[0], 0);
     }
 
     /// The needs are written into the state when a run has shown what they are. Runs that a limit ended came before
@@ -496,7 +622,7 @@ mod tests {
     fn why_no_program_runs_from_a_state_is_said_in_words() {
         assert_eq!(
             lost(Lost::OutOfMemory),
-            "An empty program does not run from what the setup left: V8 had no memory left to go on with a program."
+            "An empty program does not run from what the setup left: V8 had no memory left to go on."
         );
     }
 }
