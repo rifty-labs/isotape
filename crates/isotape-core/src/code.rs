@@ -883,6 +883,11 @@ pub(crate) mod tests {
         whose(TAKES.load(Ordering::Relaxed))
     }
 
+    /// As if the program that has the turn had just got it, however slowly this test goes on.
+    fn it_has_just_begun() {
+        TAKES.fetch_or(1 << 63, Ordering::Relaxed);
+    }
+
     fn at(step: usize) -> usize {
         (1 << 40) + step * PIECE
     }
@@ -1494,12 +1499,15 @@ pub(crate) mod tests {
         code_of(&other).set(MARK - PIECE);
         assert!(first.join().unwrap());
         assert_eq!(takes(), Some(1));
-        // V8 collects several times before it tries again. It stays the turn of this one.
+        // V8 collects several times before it tries again. It stays the turn of this one, and no new one begins.
+        let since = TAKES.load(Ordering::Relaxed);
         Code::default().count(1, PIECE, 0);
         has_taken(2);
         assert_eq!(takes(), Some(1));
+        thread::sleep(Duration::from_millis(1));
         assert!(waits(1));
-        assert_eq!(WAITS.get(), 1);
+        assert_eq!((TAKES.load(Ordering::Relaxed), WAITS.get()), (since, 1));
+        it_has_just_begun();
         // The next one goes on when that has its piece.
         ONCE_IT_WAITS.set(Some(Box::new(|| has_taken(1))));
         let left = Cell::new(Duration::from_secs(10));
@@ -1595,7 +1603,10 @@ pub(crate) mod tests {
         }
         nearly_full();
         let waits = |slot| wait_for_room(slot, &Cell::new(LONGEST_WAIT));
+        let began = Instant::now();
         assert!(waits(1) && waits(2));
+        // And not before that. A turn is counted in whole microseconds.
+        assert!(began.elapsed() + Duration::from_micros(1) >= LONGEST_WAIT);
         assert_eq!(WAITS.get(), 1);
         has_taken(2);
         assert!(waits(3));
@@ -1610,6 +1621,7 @@ pub(crate) mod tests {
         }
         nearly_full();
         assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        it_has_just_begun();
         // A program that was told to stop, and has waited before.
         assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
         has_taken(2);
@@ -1621,6 +1633,7 @@ pub(crate) mod tests {
         ONCE_IT_WAITS.set(Some(Box::new(|| {
             has_taken(1);
             assert!(wait_for_room(3, &Cell::new(LONGEST_WAIT)));
+            it_has_just_begun();
         })));
         assert!(!wait_for_room(2, &Cell::new(Duration::from_millis(1))));
         assert_eq!(takes(), Some(3));
@@ -1659,6 +1672,7 @@ pub(crate) mod tests {
         assert_ne!(HURRY.load(Ordering::Relaxed), 0);
         code_of(&other).set(MARK);
         assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        it_has_just_begun();
         assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
         assert_eq!((takes(), HURRY.load(Ordering::Relaxed)), (Some(1), 0));
     }
