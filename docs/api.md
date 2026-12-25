@@ -151,7 +151,7 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, also while it is idle ([how much that is](#is-maxprocesses-too-small) for all), and for a moment as
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, also while it is idle, and in the heap of your service [up to twice that](#is-maxprocesses-too-small); and for a moment as
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
@@ -255,21 +255,19 @@ export interface Counts {
 
 - **Compare how much `processesEndedForOthers` and `runs` grew in the same time,** say in a minute: the numbers go on from the start of the
   `Isotape` and are never set back, so keep the last ones and subtract. If `processesEndedForOthers` hardly grew, `maxProcesses` is large
-  enough. At one for each ten runs or more, raise it if you have the memory. That line is our advice, not a limit of anything.
-- **Below that line runs can still wait for starts,** because `runs` counts those of all tenants. One tenant with very many runs makes the share
-  small while nearly each run of the others waits. And runs of a tenant that come together, up to `maxRunsPerTenant`, wait for the same start. So
-  look also at the `usage.waitedMs` of tenants with few runs.
-- **Raising it helps only with tenants that come back.** If most of yours send one run and never another, each needs a start anyway. The same
-  goes for a customer who comes under ever new names: that raises the number too, and no `maxProcesses` is large enough for it.
-  A single tenant can raise it as well, if its programs [do not stop](#limits) or leave [no room](#placement) for its other runs: it then has several
-  processes, and those need places of others.
-- **`processesStarted` less `processesEndedForOthers`** is how many are still there or ended for another reason: they were idle for
-  `idleProcessMs`, worn out or lost, never came up, or were there for a single run that [had no room](#placement) in another process. If that goes on growing with the
-  runs, a larger `maxProcesses` does not help. A longer `idleProcessMs` does if your tenants pause for longer than that, and not if programs that do not
-  stop or that wear out their process are the reason.
+  enough. At more than one for each ten runs, raise it if you have the memory. That line is our advice, not a limit of anything.
+- **Below that line some can still wait.** `runs` counts those of all tenants, so one with very many runs makes the share small while nearly each run of the
+  others waits for a start. And up to `maxRunsPerTenant` runs of a tenant that come together wait for the same one. So look also at the
+  `usage.waitedMs` of tenants with few runs.
+- **Raising it helps only with tenants that come back within `idleProcessMs`.** If most of yours send one run and never another, each needs a start
+  anyway. The same goes for a customer who comes under ever new names: that raises the number too, and no `maxProcesses` is large enough for it. So can a
+  single tenant, if its programs [do not stop](#limits), [wear out](#placement) their process or leave [no room](#placement) in it while other runs of it go on: it
+  then has several processes.
+- **`processesStarted` less `processesEndedForOthers`** is how many are still there or ended for any other reason: idle for `idleProcessMs`, crashed, worn
+  out, ended because of a program that did not stop, or there for a single run that had no room elsewhere. If that goes on growing with the runs, a larger
+  `maxProcesses` does not help, and a longer `idleProcessMs` only if your tenants pause for longer than that.
 - **With `'shared-process'`** the tenants share processes, so `processesEndedForOthers` stays near 0. `processesStarted` grows there for the reasons of the
-  point before, and the numbers do not tell which it is. Only if runs come close together and have no room beside each other, a smaller `heapMiB` or
-  `maxRuns` helps. Then keep `maxRunsPerTenant` well below `maxRuns`, or one tenant can make all others wait.
+  point before, and the numbers do not tell which it is.
 
 ```ts
 import { Isotape } from 'isotape';
@@ -285,7 +283,7 @@ for (let turn = 0; turn < 4; turn++) {
 
 // In a service: how much they grew in the last minute.
 const { runs, processesEndedForOthers } = isotape.counts(); // 12 and 10
-if (processesEndedForOthers >= runs / 10) {
+if (processesEndedForOthers > runs / 10) {
   console.warn('Many runs wait for a new process: raise maxProcesses');
 }
 ```
@@ -298,18 +296,17 @@ one of a group around that: then set `maxProcesses` yourself. Do that also if th
 `node:cluster`: each takes all of the memory for its own. So **the default differs from machine to machine.** Set a number if you want the
 same everywhere.
 
-- An idle process takes a few MiB, its own copy of the [shared bytes](#shared-bytes) and
-  [prepared states](#prepared-environment) it has used, and what programs left behind. Take as many places as you have tenants that are active within `idleProcessMs`, if
-  that fits into your memory.
-- More places do not let more programs run at once: that is `maxRuns`. But **hostile programs that do not stop can take more memory** with more
-  places, on a large machine up to four times as much as with 64: see the table in [memory to plan for](#isotape).
-- **Programs that have ended well leave memory in each process too,** and with 256 places that can be four times as much as with 64. Their heaps stay for
-  [about half a minute](#placement): up to about 1 GiB for each process with the default limits, if 8 programs of a tenant ran at once and each filled its heap. So
-  many tenants that do this within half a minute can use up the memory of a machine, although no more than `maxRuns` programs ever run at once.
-- **Your service pays for each place as well.** It keeps the source texts of a process, up to 8 MiB for one tenant, in its own JavaScript heap
-  until that process ends: with the default placement up to 512 MiB with 64 places, and 2 GiB with 256. If that heap is full, Node ends your service. So limit how large `code` and
-  `modules` may be, or set a lower `maxProcesses`. On Linux each process also takes 4 open files of your service, about 1,030 with 256 places. If `ulimit -n` allows
-  fewer, runs that need a new process reject `ISOTAPE_WORKER_START_FAILED`, and the message names that limit.
+- **An idle process** takes a few MiB, its own copy of the [shared bytes](#shared-bytes) and [prepared states](#prepared-environment) it has used, and for
+  [about half a minute](#placement) the heaps of programs that have ended there: up to about 1 GiB with the default limits, if 8 programs of a tenant ran at once
+  and each filled its heap, and up to 4 GiB with `'shared-process'`. Take as many places as you have tenants that are active within `idleProcessMs`, if that fits into your memory.
+- **More places do not let more programs run at once:** that is `maxRuns`. But hostile tenants can take up to four times as much memory with 256 places as with
+  64: with programs that do not stop, see the table in [memory to plan for](#isotape), and with the heaps that many of them leave within the same half minute.
+- **Your service pays for each place as well.** It keeps the source texts of a process in its own JavaScript heap until that process ends. They count for up to
+  8 MiB for a tenant, and can take twice that there, because V8 may keep two bytes for a character that is sent as one. With the default placement that is up to 1 GiB
+  with 64 places, and 4 GiB with 256. If that heap is full, Node ends your service. So limit how large `code` and `modules` may be, or set a lower `maxProcesses`.
+- **On Linux each process also takes 4 open files of your service:** about 1,030 with 256 places, and up to 1,024 more while you call `prepare`. If `ulimit -n`
+  allows fewer, runs that need a new process fail, mostly with `ISOTAPE_WORKER_START_FAILED`, even while others are idle
+  ([#341](https://github.com/rifty-labs/isotape/issues/341)).
 
 ## run
 
