@@ -1,5 +1,5 @@
 """Downloads the tools that V8 is built with, and stops at one that has not the hash we expect. rusty_v8 has scripts for the
-same, which do not look at the hashes. build.sh puts these where they are looked for, and builds without a network.
+same, which do not look at the hashes. Stops as well if V8 wants other libraries than rusty_v8 has. build.sh puts these where they are looked for, and builds without a network.
 
     python3 -I fetch-tools.py <folder of rusty_v8> <folder for the tools>
 """
@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import platform
+import subprocess
 import sys
 import tarfile
 import urllib.parse
@@ -19,12 +20,14 @@ processor = {"x86_64": "x64", "arm64": "arm64"}[platform.machine()]
 
 
 def download(url: str, sha256: str) -> str:
+    # What follows is a signature, which lets whoever has it download.
+    address = url.partition("?")[0]
     with urllib.request.urlopen(url) as answer:
         data = answer.read()
     found = hashlib.sha256(data).hexdigest()
     if found != sha256:
-        sys.exit(f"{url} has the hash {found}, and {sha256} was expected")
-    print(found, url.partition("?")[0], flush=True)
+        sys.exit(f"{address} has the hash {found}, and {sha256} was expected")
+    print(found, address, flush=True)
     path = os.path.join(tools, "download")
     with open(path, "wb") as file:
         file.write(data)
@@ -47,6 +50,17 @@ def read_deps() -> dict:
 
 deps = read_deps()
 os.makedirs(tools)
+
+# V8 is built with the libraries of rusty_v8. They have to be those that this V8 names itself. `build` is one of Deno's own.
+submodules = subprocess.run(["git", "ls-tree", "-r", "HEAD"], cwd=rusty_v8, check=True, capture_output=True, text=True).stdout
+for line in submodules.splitlines():
+    mode, _, commit, path = line.split(maxsplit=3)
+    if mode != "160000" or path in ("v8", "build"):
+        continue
+    named = deps["deps"].get(path)
+    url = named["url"] if isinstance(named, dict) else named
+    if url is None or url.rpartition("@")[2] != commit:
+        sys.exit(f"rusty_v8 has {path} at {commit}, and V8's DEPS names {url}. Wait for a rusty_v8 that has the libraries of this V8.")
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools.json")) as file:
     pinned = json.load(file)
