@@ -224,6 +224,9 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
     let Some(steps) = steps(start, len) else {
         return false;
     };
+    if crate::without::is_off(crate::without::Part::Code) {
+        return true;
+    }
     let bytes = steps.len() * PIECE;
     let mark = program.map_or(0, |(_, slot)| slot as u8 + 1);
     let (taken, behind) = OWNERS[steps.start..].split_at(steps.len());
@@ -430,7 +433,8 @@ impl Code {
     /// V8 says that the program has `small` bytes in pages for many functions, and `large` in functions with steps of
     /// their own. On the thread of the program, not while V8 opens pages for it.
     pub(crate) fn count(&self, slot: usize, small: usize, large: usize) {
-        if !cfg!(feature = "ptrcomp") {
+        use crate::without::{Part, is_off};
+        if !cfg!(feature = "ptrcomp") || is_off(Part::Code) || is_off(Part::Pages) {
             // Each isolate has a range of its own.
             return;
         }

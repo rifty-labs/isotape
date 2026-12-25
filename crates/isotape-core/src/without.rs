@@ -16,6 +16,7 @@ parts! {
     Malloc = "malloc",
     Heap = "heap",
     Pages = "pages",
+    Code = "code",
     Wrappers = "wrappers",
     Watchdog = "watchdog",
     Looks = "looks",

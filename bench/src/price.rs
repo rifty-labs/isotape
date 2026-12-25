@@ -72,12 +72,13 @@ fn sides() -> Vec<Side> {
         ("without malloc's count", "malloc"),
         ("without heap shares", "heap"),
         ("without the count of pages", "pages"),
-        ("without all three counts of memory", "malloc,heap,pages"),
+        ("without the count of machine code", "code"),
+        ("without all counts of memory", "malloc,heap,pages,code"),
         ("without JSON/WebAssembly wrappers", "wrappers"),
         ("without the watchdog", "watchdog"),
         (
             "without all of these",
-            "malloc,heap,pages,wrappers,watchdog",
+            "malloc,heap,pages,code,wrappers,watchdog",
         ),
     ] {
         add(name, "isotape-core", &[(WITHOUT, parts)], core, false);
@@ -133,12 +134,13 @@ fn sides_base(
         ("without malloc's count", "malloc"),
         ("without heap shares", "heap"),
         ("without the count of pages", "pages"),
+        ("without the count of machine code", "code"),
         ("without JSON/WebAssembly wrappers", "wrappers"),
         ("without the watchdog", "watchdog"),
         ("without looks at the processes", "looks"),
         (
             "without all of these",
-            "lock,malloc,heap,pages,wrappers,watchdog,looks",
+            "lock,malloc,heap,pages,code,wrappers,watchdog,looks",
         ),
     ] {
         add(name, CLIENT, &[(WITHOUT, parts)], node, true);
