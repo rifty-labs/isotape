@@ -151,8 +151,9 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, also while it is idle, and in the heap of your service [up to twice that](#is-maxprocesses-too-small); and for a moment as
-  much again, of texts that had to leave while the process was still reading them; and the answers of
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, also while it is idle, and
+  [an eighth of the heap of your service](#placement) for all processes; for a moment, outside of that heap, once more the source texts that a process
+  is just being sent, also of texts that had to leave meanwhile; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
   [large bytes](#large-bytes) for each run lie in a file instead, and do not wait for the program. An answer is
@@ -304,11 +305,10 @@ same everywhere.
   and each filled its heap, and up to 4 GiB with `'shared-process'`. Take as many places as you have tenants that are active within `idleProcessMs`, if that fits into your memory.
 - **More places than `maxRuns` do not let more programs run at once.** But hostile tenants can take up to four times as much memory with 256 places as with
   64: with programs that do not stop, see the table in [memory to plan for](#isotape), and with the heaps that many of them leave within the same half minute.
-- **Your service pays for each place as well.** It keeps the source texts of a process in its own JavaScript heap until that process ends. They count for up to
-  8 MiB for a tenant, and can take twice that there, because V8 may keep two bytes for a character that is sent as one. With the default placement that is up to 1 GiB
-  with 64 places, and 4 GiB with 256. If that heap is full, Node ends your service. A limit on the size of `code` does not prevent that: many
-  small programs of a tenant add up as well. Set a lower `maxProcesses`, or give Node a larger heap with `--max-old-space-size`
-  ([#345](https://github.com/rifty-labs/isotape/issues/345)).
+- **Your service pays for each place as well.** It keeps the source texts of a process in its own JavaScript heap until that process ends. For all processes
+  together they take at most [an eighth of that heap](#placement), 512 MiB of 4 GiB. If that is too little for the programs of all places, texts leave, and
+  are sent and compiled again when they come back. That costs time, and no run is lost. With large programs and many places give Node a larger heap with
+  `--max-old-space-size`.
 - **On Linux each process also takes 4 open files of your service:** about 1,030 with 256 places, and up to 1,024 more while you call `prepare`. If `ulimit -n`
   allows fewer, runs that need a new process fail, mostly with `ISOTAPE_WORKER_START_FAILED`, even while others are idle
   ([#341](https://github.com/rifty-labs/isotape/issues/341)).
@@ -1277,6 +1277,7 @@ gets it once and keeps the compiled form for that tenant. There is no separate "
 nothing to free: the store has a fixed size, 8 MiB of source texts for each tenant in each process, and texts not used
 for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
 size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
+There is also [one bound for all processes together](#placement), because your service keeps a copy of each text.
 
 The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
 functions that run had called; V8 compiles others when they are first called, in each run. For a program that runs once
@@ -1520,8 +1521,27 @@ next `input`.
 - Texts do not count there while a run that names them is on its way to the process. They come on top, at most those of
   `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
   how large `code` and `modules` are, so check that before you call `run`.
+- **All processes together, with either placement:** your service keeps a copy of each text that a process has, to recognize it when it comes
+  again. These copies have room for an eighth of the heap that Node allows your service, in all `Isotape` objects of a
+  thread together. With 4 GiB of heap that is 512 MiB; `v8.getHeapStatistics().heap_size_limit` says how much heap there is, and
+  `node --max-old-space-size` changes it. A character takes one byte, or two if the text has one beyond U+00FF, and each text counts 4 KiB
+  more, or twice the length of the tenant's name. When the room is full and tenants have more than an eighth of it in all processes together, the
+  one with the most gives way first, with its texts not used for the longest time. So a tenant with ever new texts takes at most an eighth
+  from the others, and then pushes out its own. If nobody has more than an eighth, the texts not used for the longest time leave, whoever they belong to.
+  No run is lost by it: a text that has left is sent and compiled again. Texts of runs on their way to a process come on top here too.
+- **One customer with many tenant names** can push out more than an eighth, since isotape does not know that they belong together. The text of an active
+  tenant with at most an eighth leaves only if others use as much text as the whole room holds between two of its runs. That is less work than it
+  sounds: the texts need not be new, and runs of programs that are kept already count as use, so a few names with much text are enough: about eight
+  in one shared process, and about 64 with a process for each tenant and 4 GiB of heap, since a tenant keeps at most 8 MiB in a process.
+  And each module counts 4 KiB, however small it is. A customer that goes on like that makes the other tenant's program be sent
+  and compiled again at each run. That takes some milliseconds for 50 KB and more for a larger one, and counts toward `cpuMs` and `wallMs`, so set these for a first run. The same goes
+  for the 64 MiB of one shared process. With a process for each tenant, a customer who keeps as many names busy as there are places can also take the
+  [place of an idle process](#is-maxprocesses-too-small), and the next run of that tenant waits for a new one.
+  **What helps:** bound how many names one customer has, and for each program the size of `code` and `modules` and the number of modules. A larger heap for Node makes the room
+  larger. With a process for each tenant, idle ones end after `idleProcessMs`, and their texts leave the room with them.
 - What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
-  but not what. To somebody who knows how large a program is, the size can be a hint.
+  but not what. To somebody who knows how large a program is, the size can be a hint. With the default placement it can
+  notice this only of the room for all processes, when that is full.
 - A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
   Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
   tenant a handle of its own.
