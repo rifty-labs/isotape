@@ -735,8 +735,8 @@ pub(crate) struct Share {
     /// The addresses it had when V8 first collected garbage after the stop, or later in
     /// [`collected_now`](Self::collected_now).
     had_after_stop: Cell<Option<usize>>,
-    /// All garbage was collected inside a call of the program, and that has told it to stop, or was done before its thread would
-    /// be lost. After that its thread is lost without another one.
+    /// We had V8 collect all garbage inside a call of the program, and that has told it to stop, or was done in place of losing its
+    /// thread. After that its thread is lost without another one. What V8 collects of its own accord does not count.
     is_collected_now: Cell<bool>,
     /// The addresses it had when it last had the others [looked at](Question::Look).
     looked_at: Cell<usize>,
