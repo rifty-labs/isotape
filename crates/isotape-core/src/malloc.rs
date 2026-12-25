@@ -370,6 +370,21 @@ pub(crate) fn pretend_left(bytes: usize) {
     LEFT.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
 }
 
+/// For tests: does `body` while programs that are not there hold `bytes`.
+#[cfg(test)]
+pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R {
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    let result = body();
+    TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+    result
+}
+
+/// For tests: the program of `account` holds `bytes` more from now on.
+#[cfg(test)]
+pub(crate) fn hold(account: &Account, bytes: usize) {
+    account.add(bytes);
+}
+
 /// Who left what, for [`stop_largest`]. To know it takes a look at the whole table, two million places, so it is
 /// apart: no start, end or cancel of a run may wait for that.
 #[derive(Default)]
@@ -822,6 +837,12 @@ pub(crate) fn would_fit(bytes: usize) -> bool {
     account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
 }
 
+/// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
+/// is held in all, or left by programs that are gone. Nobody can stop such a program any more.
+pub(crate) fn would_fit_after_the_end(bytes: usize) -> bool {
+    would_fit(bytes) && held_and_left().saturating_add(bytes) <= PROCESS_STOP_AT
+}
+
 /// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
 /// the allocator for each block costs more than all the rest here. `GRAIN`: ask it all the same.
 struct Sizes([AtomicU16; GRAIN / 4]);
@@ -1228,6 +1249,17 @@ mod tests {
         .unwrap();
         rest.into_iter().for_each(give);
         assert_eq!([most, after], [source::MOST_CACHED, 0]);
+    }
+
+    /// A thread can be lost for that too, and then the process with it.
+    #[test]
+    fn what_ended_programs_have_left_is_no_room_for_a_form() {
+        if !is_alone("malloc::tests::what_ended_programs_have_left_is_no_room_for_a_form") {
+            return;
+        }
+        assert!(would_fit_after_the_end(100 * MIB));
+        pretend_left(PROCESS_STOP_AT - 50 * MIB);
+        assert!(!would_fit_after_the_end(100 * MIB));
     }
 
     /// The figures are those in docs/api.md, under "Memory to plan for" and "Placement".
