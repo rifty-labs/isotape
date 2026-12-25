@@ -113,6 +113,9 @@ struct Heap {
     slots: u64,
     /// By slot, the programs that run.
     programs: [Option<v8::IsolateHandle>; SLOTS],
+    /// For each [`Question`] one bit for each slot whose program was asked and has not answered yet. One that is inside a long
+    /// call would have a list of them.
+    asked: [u64; 2],
     leaving: Leaving,
     /// In no order; each has its turn. Grows in [`with_a_place`] only.
     queue: Vec<Place>,
@@ -163,6 +166,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     taken: 0,
     slots: 0,
     programs: [const { None }; SLOTS],
+    asked: [0; 2],
     leaving: Leaving::No,
     queue: Vec::new(),
     next_turn: 0,
@@ -431,6 +435,7 @@ impl Claim {
             pages_after_stop: Cell::new(0),
             had_after_stop: Cell::new(None),
             is_stopped_now: Cell::new(false),
+            looked_at: Cell::new(0),
             lifted: Cell::new(0),
             is_last_lift: Cell::new(false),
             refused: Cell::new(0),
@@ -505,6 +510,8 @@ pub(crate) struct Share {
     had_after_stop: Cell<Option<usize>>,
     /// [`collected_now`](Self::collected_now) has said that the program has to stop.
     is_stopped_now: Cell<bool>,
+    /// The addresses it had when it last had the others [looked at](Question::Look).
+    looked_at: Cell<usize>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
     lifted: Cell<usize>,
     /// The program is stopped, and V8 gets no other limit.
@@ -915,13 +922,18 @@ impl Share {
     /// [`SPARE`]. [`HEAP_CUSHION`] is for what the others that do the same open until their next count.
     fn takes_from_others(&self) -> bool {
         let is_short = || lock().is_short(HEAP_CUSHION);
-        if self.known_addresses.get() <= self.addresses + self.more.get() {
+        let has = self.known_addresses.get();
+        if has <= self.addresses + self.more.get() {
             return false;
         }
         if !is_short() {
-            if lock().is_short(SPARE) {
-                // Others may have pages that V8 had kept, and we do not see those. Once it is short it can be too late to ask.
-                ask_all(look);
+            // Others may have pages that V8 had kept, and we do not see those. Once it is short it can be too late to ask. All
+            // others pay for that, so this one has to have grown by a step since the last time, or to have become much smaller:
+            // if it takes and gives back the same step all the time nobody hears of it.
+            let last = self.looked_at.get();
+            if (has > last || has + AFTER_STOP <= last) && lock().is_short(SPARE) {
+                self.looked_at.set(has);
+                ask_all(Question::Look);
             }
             return false;
         }
@@ -977,7 +989,7 @@ impl Share {
             is_held = self.hold(next);
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.
             if is_held && lock().is_short(0) {
-                ask_all(count_now);
+                ask_all(Question::Count);
             }
         }
         if is_awaited {
@@ -1001,6 +1013,9 @@ impl Drop for Share {
         self.charge(0);
         let mut heap = lock();
         heap.programs[self.slot] = None;
+        for asked in &mut heap.asked {
+            *asked &= !(1 << self.slot);
+        }
         heap.taken -= self.addresses + self.more.get();
         heap.slots &= !(1 << self.slot);
         drop(heap);
@@ -1364,18 +1379,50 @@ impl Drop for Room {
 fn make_room(more: usize) {
     empty_the_store();
     if lock().is_short(more) {
-        ask_all(count_now);
+        ask_all(Question::Count);
     }
 }
 
 /// Finds out about what is nobody's although a program has it: V8 gave it pages that it had kept, or it came with more
 /// than its state says.
-fn ask_all(count: unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void)) {
+fn ask_all(question: Question) {
     for slot in 0..SLOTS {
-        // Not under the lock: V8 allocates for that.
-        let program = lock().programs[slot].clone();
-        if let Some(program) = program {
-            program.request_interrupt(count, ptr::null_mut());
+        let mut heap = lock();
+        let program = heap.programs[slot].clone();
+        let is_asked = heap.asked[question as usize] >> slot & 1 == 1;
+        if program.is_some() {
+            heap.asked[question as usize] |= 1 << slot;
+        }
+        // V8 allocates for the rest.
+        drop(heap);
+        if let Some(program) = program.filter(|_| !is_asked) {
+            program.request_interrupt(question.callback(), ptr::null_mut());
+        }
+    }
+}
+
+/// What V8 has a program do for [`ask_all`].
+#[derive(Clone, Copy)]
+enum Question {
+    /// [`count_now`]
+    Count,
+    /// [`look`]
+    Look,
+}
+
+impl Question {
+    fn callback(self) -> unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void) {
+        match self {
+            Self::Count => count_now,
+            Self::Look => look,
+        }
+    }
+
+    /// The program on this thread is about to. Whoever asks from now on may mean something newer.
+    fn is_answered(self) {
+        // SAFETY: as in `may_open`.
+        if let Some(share) = unsafe { INSIDE.get().as_ref() } {
+            lock().asked[self as usize] &= !(1 << share.slot);
         }
     }
 }
@@ -1385,6 +1432,7 @@ fn ask_all(count: unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void)) {
 unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
     // SAFETY: V8 passes the isolate that calls, on its own thread, and lets it be asked for its figures here.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    Question::Count.is_answered();
     count(&mut isolate, false);
 }
 
@@ -1392,6 +1440,7 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
 unsafe extern "C" fn look(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
     // SAFETY: as in `count_now`.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    Question::Look.is_answered();
     count(&mut isolate, true);
 }
 
@@ -2415,14 +2464,33 @@ mod tests {
             takes.charge(takes.addresses + beyond);
             assert!(!takes.takes_from_others());
         };
+        let steps = |scope: &mut v8::PinScope<'_, '_>| {
+            let before = crate::counts().heaps_counted;
+            run(scope, "for (let i = 0; i < 100_000; i++);");
+            crate::counts().heaps_counted - before
+        };
         // Not as long as there is much.
         takes_beside(SPARE);
-        run(scope, "for (let i = 0; i < 100_000; i++);");
-        assert_eq!(has.known_addresses.get(), known);
+        assert_eq!((steps(scope), has.known_addresses.get()), (0, known));
         takes_beside(SPARE - PIECE);
-        run(scope, "for (let i = 0; i < 100_000; i++);");
+        assert_eq!(steps(scope), 1);
         assert!(has.known_addresses.get() > known + 100 * MIB);
         assert_eq!(lock().taken, taken, "it was only counted");
+        // V8 may collect garbage of the other one all the time. It has to grow to ask again.
+        for _ in 0..3 {
+            takes_beside(SPARE);
+            takes_beside(SPARE - PIECE);
+        }
+        assert_eq!(steps(scope), 0);
+        // Whoever is inside a long call is asked once, and hears it after that.
+        for more in 2..10 {
+            takes_beside(SPARE - more * PIECE);
+        }
+        assert_eq!(steps(scope), 1);
+        // It has given back much, so more may be gone again when it comes back.
+        let has = takes.looked_at.replace(takes.looked_at.get() + AFTER_STOP);
+        takes_beside(SPARE - 9 * PIECE);
+        assert_eq!((steps(scope), takes.looked_at.get()), (1, has));
     }
 
     /// What it has past its share is known, and stays nobody's. If that is too much for the others, it is stopped.

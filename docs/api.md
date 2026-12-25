@@ -1304,6 +1304,9 @@ next `input`.
   A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further. Behind
   so many it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
   customer come under many names.
+- **In `'shared-process'` a program that takes more than its part of the heaps interrupts the others for a moment,** once less than
+  128 MiB is left beside the parts of all: isotape asks V8 what each of them has. That is at most one question to each of them
+  for every 256 KiB that the one takes, and in our worst case each of seven others was asked 31 times before the one was ended.
 - `tenant` is required in both, so the change is one word. In `'shared-process'` it still separates
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
