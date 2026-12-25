@@ -4,7 +4,7 @@ import { cannotCross, type RunRequest } from "./options.ts";
 import type { Place } from "./bytes-file.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
-import type { Answer, Call, Ended, Frame } from "./protocol/index.ts";
+import type { Answer, Call, Ended, Frame, KeepReady } from "./protocol/index.ts";
 import type { Shared } from "./shared-bytes.ts";
 import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 
@@ -82,6 +82,8 @@ export class Run {
 
   /** The process it has a place in. */
   process: WorkerProcess | undefined;
+  /** What its process may make ahead for the next one like it. The pool sets it. */
+  keepReady: KeepReady = "auto";
   /** What that process keeps about it. */
   id = 0;
   start: Outgoing | undefined;

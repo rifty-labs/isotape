@@ -15,6 +15,10 @@ interface Entry extends Outgoing {
   /** Messages that have to be sent before this one. */
   waitsFor: number;
   followers: Entry[] | undefined;
+  /** Whether it may go now. Then these are its neighbours in the queue. */
+  isInTurn: boolean;
+  before: Entry | undefined;
+  after: Entry | undefined;
 }
 
 const SHARED_BYTES = 64 * 1024;
@@ -31,8 +35,12 @@ const MOST_KEPT = 16 * SHARED_BYTES;
  */
 export class Outbox {
   #pipe: Writable | undefined;
-  /** Messages that may go now, each with a frame to write. */
-  readonly #turns: Entry[] = [];
+  /**
+   * The queue of messages that may go now, each with a frame to write. Linked, so that to take the first or any other one
+   * costs the same however many wait: one run can bring tens of thousands. An array or a `Set` is searched or moved for each.
+   */
+  #first: Entry | undefined;
+  #last: Entry | undefined;
   #scheduled = false;
   #closed = false;
   #writing = false;
@@ -60,14 +68,14 @@ export class Outbox {
    * it, before the worker can have read that.
    */
   send(frames: readonly Frame[], after: readonly (Outgoing | undefined)[], onSent?: () => void): Outgoing {
-    const entry: Entry = { frames, onSent, sent: false, next: 0, waitsFor: 0, followers: undefined };
+    const entry: Entry = { frames, onSent, sent: false, next: 0, waitsFor: 0, followers: undefined, isInTurn: false, before: undefined, after: undefined };
     if (this.#closed) return entry;
     for (const other of after as readonly (Entry | undefined)[]) {
       if (other === undefined || other.sent) continue;
       entry.waitsFor++;
       (other.followers ??= []).push(entry);
     }
-    if (entry.waitsFor === 0) this.#turns.push(entry);
+    if (entry.waitsFor === 0) this.#toTheBack(entry);
     this.#writeSoon();
     return entry;
   }
@@ -84,8 +92,7 @@ export class Outbox {
   withdraw(message: Outgoing): boolean {
     const entry = message as Entry;
     if (entry.sent || entry.next > 0) return false;
-    const place = this.#turns.indexOf(entry);
-    if (place >= 0) this.#turns.splice(place, 1);
+    this.#leave(entry);
     entry.frames = [];
     entry.onSent = undefined;
     return true;
@@ -93,7 +100,8 @@ export class Outbox {
 
   /** For the tests: each message the pipe has not been given whole. */
   get waiting(): { readonly frames: readonly Frame[]; readonly next: number }[] {
-    const all = new Set(this.#turns);
+    const all = new Set<Entry>();
+    for (let entry = this.#first; entry !== undefined; entry = entry.after) all.add(entry);
     // A set goes on to what is added on the way.
     for (const { followers = [] } of all) for (const follower of followers) all.add(follower);
     return [...all].filter(({ frames }) => frames.length > 0);
@@ -109,7 +117,29 @@ export class Outbox {
   /** Nothing is written any more. */
   close(): void {
     this.#closed = true;
-    this.#turns.length = 0;
+    // One by one: a text keeps its entry, and that would keep all that waited beside it.
+    while (this.#first !== undefined) this.#leave(this.#first);
+  }
+
+  #toTheBack(entry: Entry): void {
+    // `onSent`, or a hook of the service, can close it in the middle of a write.
+    if (this.#closed) return;
+    entry.isInTurn = true;
+    entry.before = this.#last;
+    if (this.#last === undefined) this.#first = entry;
+    else this.#last.after = entry;
+    this.#last = entry;
+  }
+
+  #leave(entry: Entry): void {
+    if (!entry.isInTurn) return;
+    const { before, after } = entry;
+    if (before === undefined) this.#first = after;
+    else before.after = after;
+    if (after === undefined) this.#last = before;
+    else after.before = before;
+    entry.isInTurn = false;
+    entry.before = entry.after = undefined;
   }
 
   readonly #write = (): void => {
@@ -122,8 +152,9 @@ export class Outbox {
     let last: ArrayBufferLike | undefined;
     let before: ArrayBufferLike | undefined;
     pipe.cork();
-    while (this.#turns.length > 0 && !pipe.writableNeedDrain && this.#kept < MOST_KEPT) {
-      const entry = this.#turns.shift()!;
+    while (this.#first !== undefined && !pipe.writableNeedDrain && this.#kept < MOST_KEPT) {
+      const entry = this.#first;
+      this.#leave(entry);
       const frame = entry.frames[entry.next++]!;
       for (let i = 0; i < frame.length; i++) {
         const piece = frame[i]!;
@@ -138,7 +169,7 @@ export class Outbox {
         if (this.#kept >= MOST_KEPT && i === frame.length - 1) pipe.write(piece, this.#hasTaken);
         else pipe.write(piece);
       }
-      if (entry.next < entry.frames.length) this.#turns.push(entry);
+      if (entry.next < entry.frames.length) this.#toTheBack(entry);
       else this.#done(entry);
     }
     pipe.uncork();
@@ -155,7 +186,7 @@ export class Outbox {
     onSent?.();
     for (const follower of followers) {
       // One without frames was taken back.
-      if (--follower.waitsFor === 0 && follower.frames.length > 0) this.#turns.push(follower);
+      if (--follower.waitsFor === 0 && follower.frames.length > 0) this.#toTheBack(follower);
     }
   }
 }

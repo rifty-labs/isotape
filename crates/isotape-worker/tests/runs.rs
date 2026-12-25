@@ -1062,6 +1062,39 @@ fn a_blocked_signal_does_not_hide_a_forbidden_call() {
 #[test]
 fn a_worker_keeps_an_isolate_ready() {
     let mut service = Service::new();
+    let job = Job::new("export default 1");
+    assert_keeps_an_isolate(&mut service, &job);
+    service.close().assert_quiet();
+}
+
+/// 80 MiB once it is loaded: too much, unless the service asks for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_keeps_a_large_state_ready_for_a_service_that_wants_everything() {
+    let mut setup = Service::new();
+    let code = "globalThis.all = Array.from({ length: 5 }, () => new Array(4 << 20).fill(null))";
+    let state = setup.prepare(&Job {
+        heap_mib: 256,
+        ..Job::new(code)
+    });
+    let Outcome::Environment(state) = setup.end_of(state).outcome else {
+        panic!("no state");
+    };
+    let mut service = Service::new();
+    let environment = service.environment(&state);
+    let job = Job {
+        environment,
+        keep_ready: 2,
+        heap_mib: 256,
+        ..Job::new("export default all.length - 4")
+    };
+    assert_keeps_an_isolate(&mut service, &job);
+    service.close().assert_quiet();
+}
+
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn assert_keeps_an_isolate(service: &mut Service, job: &Job) {
     let threads = format!("/proc/{}/task", service.id());
     // Of those for runs, once all of them sleep.
     let count = || {
@@ -1078,7 +1111,7 @@ fn a_worker_keeps_an_isolate_ready() {
         }
     };
     for _ in 0..2 {
-        service.run(&Job::new("export default 1")).assert_value("1");
+        service.run(job).assert_value("1");
         // The next run gets the thread of this one if nothing keeps it. A thread can sleep for a moment before it is
         // free, so once in a while this would not see that no isolate is kept. It is never red without a reason.
         count();
@@ -1089,7 +1122,6 @@ fn a_worker_keeps_an_isolate_ready() {
     };
     service.run(&other).assert_value("1");
     assert!(count() >= 2, "the thread of the last run was free");
-    service.close().assert_quiet();
 }
 
 /// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a

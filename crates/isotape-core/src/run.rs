@@ -554,7 +554,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 // A thread can be lost while it waits, and mostly that isolate goes for just that reason: see `heap::For`.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
-                    && (!spare::wait_until_it_is_gone() || heap::is_leaving())
+                    && (!heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
+                        || heap::is_leaving())
                 {
                     heap::wait_until_it_is_said(is_cancelled);
                     running.end_unstarted(Outcome::NotBegun);

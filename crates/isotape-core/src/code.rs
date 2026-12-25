@@ -1126,6 +1126,29 @@ pub(crate) mod tests {
         assert!(is_stopped_at(after + PATIENCE_WITHOUT_ROOM));
     }
 
+    /// Its own times stand meanwhile, up to five seconds. But the range is as full as before.
+    #[test]
+    fn whoever_stands_still_after_its_stop_is_not_waited_for_any_longer() {
+        if !is_alone(
+            "code::tests::whoever_stands_still_after_its_stop_is_not_waited_for_any_longer",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 4),
+            with_code(2, 1, half + 4, half),
+        ];
+        have_collected(&runs);
+        let stopped = &runs[0].control;
+        stopped.stop(Stop::Cancelled);
+        stopped.stand_still(|| {
+            look(&runs, Instant::now() + PATIENCE);
+        });
+        assert!(are_over(&runs)[1]);
+    }
+
     /// How long an isolate takes to go is up to the guest: it can leave a million small buffers. Its run has ended, so it is not among
     /// those that the watchdog looks at.
     #[test]
