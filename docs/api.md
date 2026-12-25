@@ -259,9 +259,10 @@ export interface Counts {
 - **Raising it helps only with tenants that come back.** If most of yours send one run and never another, each needs a start anyway. The same
   goes for a customer who comes under ever new names: that raises the number too, and no `maxProcesses` is large enough for it.
 - **`processesStarted` less `processesEndedForOthers`** is what started for other reasons: first runs, processes that had ended after
-  `idleProcessMs`, and those that were worn out or lost. If that is most of them, a longer `idleProcessMs` may help, and a larger
-  `maxProcesses` does not.
-- With `'shared-process'` the tenants share processes, so `processesEndedForOthers` stays near 0.
+  `idleProcessMs`, those that were worn out or lost, and those for a single run that [had no room](#placement) in another process. If that is
+  most of them, a longer `idleProcessMs` may help, and a larger `maxProcesses` does not.
+- With `'shared-process'` the tenants share processes, so `processesEndedForOthers` stays near 0. If `processesStarted` grows there with the runs, many
+  of them have no room beside the others: a smaller `heapMiB` or `maxRuns` helps then. The `usage.waitedMs` of a run says what it cost that one.
 
 ```ts
 import { Isotape } from 'isotape';
