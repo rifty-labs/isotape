@@ -124,7 +124,7 @@ export interface IsotapeOptions {
   together come the 256 MiB for [large bytes](#large-bytes). Honest
   programs take far less: the last four lines are mostly there for hostile ones. The process can pass the sum by
   what programs take between two [looks](#limits) at it, a few times a second and more often near the sum, and until they have stopped. A hostile tenant can keep it
-  above for [some seconds](#placement), by some 512 MiB, in `'shared-process'` by 256.
+  above for [some seconds](#placement), by some 512 MiB, in `'shared-process'` by 256, with one exception that is told there.
 
   **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB` +
   79 MiB, 335 MiB with the defaults, and below six runs up to 576 MiB more:
@@ -963,7 +963,7 @@ Whole numbers:
     itself, like all runs of a tenant in the default placement, never ends for what another tenant does. Use the default placement where that matters.
   - While a program is on its way out, for whatever reason, and still has its memory, isotape waits before it ends others or replaces the process, but no longer than 12 seconds, and not if the process
     gets 256 MiB more meanwhile. The same goes for the heap of a program that has just ended, until V8 has given it back. After that two looks have to find
-    too much, up to 50 ms apart, and no program knows when they come, except that one can come when a program begins in a process that had none. The 12 seconds are for all such programs together, and come back only while the process is within its bound, four times as slowly as they went. In `'shared-process'` the
+    too much, up to 50 ms apart, and no program knows when they come, except that one can come when a program begins in a process that had none. The 12 seconds are for all such programs together, and come back only while the process is within its bound when isotape looks, or has had no program for some 0.3 seconds or longer, four times as slowly as they went. In `'shared-process'` the
     seconds near the bound count too, until the process says that it takes no more runs: then they come back at once, and only those past the bound are gone. In the default placement each
     program that had to end for the bound adds 1.5 seconds and may bring another 256 MiB, because it is on its way out then too. But once 512 MiB have come on top in all, all end. If a program does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement), but not past those 12.
   - **An honest program can end for this too, if its neighbours leave very many tiny buffers behind.** The bound falls with each run that ends. But blocks of all programs lie
@@ -1574,14 +1574,14 @@ next `input`.
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, takes no more runs either, but names nobody.
-- **A tenant can keep a process above [its bound](#limits) for some seconds, by 512 MiB, in `'shared-process'` by 256, and what its programs take in less than half a second.** That is on top of the bound for the most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer. More than the sum under [Memory to plan for](#isotape) and this it is never.
+- **A tenant can keep a process above [its bound](#limits) for some seconds, by 512 MiB, in `'shared-process'` by 256, and what its programs take in less than half a second.** That is on top of the bound for the most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer. More than the sum under [Memory to plan for](#isotape) and this it is never, except in the case at the end of this point: for what ended programs can leave there we know no bound.
   What programs take in that half second can be more than the 512 MiB. In our test on Linux one program alone, with the default `heapMiB` and `buffersMiB` but 30 seconds of `cpuMs`,
   first left gaps between small buffers until its process had 1.9 GiB, and then copied large arrays in a single call. The process reached 2.8 GiB, and was above its 2.0 for a tenth of a second.
   While one of its programs is on its way out, isotape
   waits before it ends others for the memory of the process. If that one does not hear that it has to stop, it lasts until the process ends, about 10
   seconds, and with programs that end one after the other 12 seconds. The 12 hold also if the one that should stop stands still for an isolate made ahead meanwhile, which can take 5. Then others go too: in `'shared-process'` all, and in the default placement one, and one more every
-  1.5 seconds for as long as that goes on, and after eight all. So there it is 24 seconds at most without a break. In a break within the bound the seconds come back
-  four times as slowly as they went. So with breaks it can be more, and whoever stays within the bound for four fifths of the time can be past it for the rest, for as long as it likes. It can be more only if the process has no program at all again and again, and passes its bound within a few hundredths of a second after each new one begins. It can do so again with new programs, in its own process.
+  1.5 seconds for as long as that goes on, and after eight all. So there it is 24 seconds at most without a break. In a break within the bound, or without a program for some 0.3 seconds or longer, the seconds come back
+  four times as slowly as they went. So with breaks it can be more, and whoever stays within the bound for four fifths of the time can be past it for the rest, for as long as it likes. It can be more only if the process has no program at all again and again. isotape does not look at such times. A short one counts as what the next look finds, and after some 0.3 seconds what it found before does not count for the next program: that one is not to pay for others. So if each program ends within a few hundredths of a second, before a second look, and the next one comes only after such a longer break, nobody has to stop, and the process is not replaced for its memory as a whole, also if it is past its bound all the time because of what stays there when they are gone. It can do so again with new programs, in its own process.
 - **In `'shared-process'` one tenant can have the process of all replaced.** For that it has to fill it to less than 256 MiB below [its bound](#limits): with 20 runs in it to
   10.4 GiB, and when it is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that
   each compiles its program anew there. It can do that again for each time it fills so much. Those inside go on.
