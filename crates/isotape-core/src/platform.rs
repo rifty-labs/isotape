@@ -9,8 +9,15 @@ use crate::{heap, pages};
 struct Platform;
 
 pub(crate) fn new() -> v8::SharedRef<v8::Platform> {
-    // 0 threads means V8 picks a number that suits the machine.
-    v8::new_custom_platform(0, false, false, Platform).make_shared()
+    v8::new_custom_platform(threads(), false, false, Platform).make_shared()
+}
+
+/// How many threads V8 gets for itself: one for each processor, and 16 at most. Said here because V8 picks another number
+/// for the baseline of `bench` than for us if it is asked to. <https://github.com/rifty-labs/isotape/issues/243>
+pub(crate) fn threads() -> u32 {
+    // SAFETY: takes a number and gives one. It touches no memory of ours.
+    let processors = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    processors.clamp(1, 16) as u32
 }
 
 impl v8::PlatformImpl for Platform {

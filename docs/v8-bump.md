@@ -102,6 +102,7 @@ Nothing to do if they are green. If one is red, begin here.
 | For a buffer it is asked for, V8 collects young ones at 64 MiB, and all garbage before it refuses (`Heap::AllocateExternalBackingStore`) | `Place::array` in `in_place.rs` | `isotape-core/tests/counts.rs`, `isotape-core/tests/in_place.rs` |
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
+| `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
@@ -110,6 +111,14 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
+- [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
+      `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance` of the crate allocates
+      twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
+      `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
+      granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
+      and from how many on its objects are of another kind (128). `Local` is still a
+      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number. Then change
+      the number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced

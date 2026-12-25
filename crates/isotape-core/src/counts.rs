@@ -39,6 +39,8 @@ pub struct Counts {
     /// How often a program began to collect its garbage because isotape asked it to, since those of its tenant held much together.
     /// V8 goes through the heap at least twice for that.
     pub collected_when_asked: u32,
+    /// Objects of a message made in one call into V8. Any other takes one call, and two for each property.
+    pub objects_at_once: u32,
 }
 
 static ISOLATES: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +57,7 @@ static FORMS_MADE: AtomicU32 = AtomicU32::new(0);
 static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 static COLLECTED_WHEN_ASKED: AtomicU32 = AtomicU32::new(0);
+static OBJECTS_AT_ONCE: AtomicU32 = AtomicU32::new(0);
 
 /// For tests.
 pub fn counts() -> Counts {
@@ -73,6 +76,7 @@ pub fn counts() -> Counts {
         answers_handed: ANSWERS_HANDED.load(Relaxed),
         long_copies: LONG_COPIES.load(Relaxed),
         collected_when_asked: COLLECTED_WHEN_ASKED.load(Relaxed),
+        objects_at_once: OBJECTS_AT_ONCE.load(Relaxed),
     }
 }
 
@@ -82,6 +86,10 @@ pub(crate) fn collects_when_asked() {
 
 pub(crate) fn long_copy() {
     LONG_COPIES.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn objects_at_once(count: u32) {
+    OBJECTS_AT_ONCE.fetch_add(count, Relaxed);
 }
 
 pub(crate) fn spare_dropped() {

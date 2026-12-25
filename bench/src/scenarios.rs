@@ -53,14 +53,21 @@ pub enum Measure {
     /// One run in an engine that has run before: from handing over the program to holding its
     /// result, with the isolate made, and gone again.
     Run,
-    /// The same, but each run begins [`PAUSE`] after the last one has given its result. The harness waits, so an engine does
-    /// what it does for `Run`.
+    /// The same after a [`PAUSE`], in which an engine may make the isolate for it. The harness waits, not the engine.
     RunAfterPause,
     /// The time of one operation among `count` in a run: a run of the program less a run of
-    /// `without`, the same program that does none, divided by `count`.
+    /// `without`, the same program that does none, divided by `count`. Each of the two comes after a [`PAUSE`], so that
+    /// both or none find an isolate ready.
     PerOperation { count: u32, without: Program },
     /// From starting the engine's process to holding the result of its first run.
     NewProcess,
+}
+
+impl Measure {
+    /// Whether there is a [`PAUSE`] before each run that counts.
+    pub fn has_pauses(&self) -> bool {
+        matches!(self, Self::RunAfterPause | Self::PerOperation { .. })
+    }
 }
 
 /// Long enough for what an engine still does when a run has ended: taking its isolate down, and making the next one.
@@ -224,15 +231,14 @@ fn after_pause(run: Scenario) -> Scenario {
 /// Who has an isolate ready when a run comes. isotape's worker makes one ahead, and the table is read without the README.
 fn who_is_ready(scenario: &Scenario) -> String {
     match scenario.measure {
-        Measure::RunAfterPause => format!(
-            ", {} ms after the last run; \"to its result\" and \"from Node\" have made their isolate before",
+        Measure::RunAfterPause | Measure::PerOperation { .. } => format!(
+            "; before each run a pause of {} ms, in which \"to its result\" and \"from Node\" make their isolate",
             PAUSE.as_millis()
         ),
         // It makes none for a snapshot, nor before the first run.
         Measure::NewProcess => String::new(),
         _ if scenario.snapshot.is_some() => String::new(),
         Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
-        Measure::PerOperation { .. } => "; \"from Node\" can come out too small or too large (#242)".into(),
     }
 }
 
