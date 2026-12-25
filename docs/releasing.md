@@ -5,7 +5,7 @@ For people who build them. What a user has to know is in the [README](../README.
 | Package | What is in it | Packed | Installed |
 |---|---|---|---|
 | `isotape` | the client, JavaScript and types; no dependencies but the two below | 0.2 MB | 0.6 MB |
-| `@isotape/linux-x64-gnu` | the worker for Linux | 19 MB | 54 MB |
+| `@isotape/linux-x64-gnu` | the worker for Linux | 19 MB | 55 MB |
 | `@isotape/darwin-arm64` | the worker for macOS | 17 MB | 48 MB |
 
 The two are optional dependencies of the first, in exactly its version. A package manager installs the one whose `os`,
@@ -114,7 +114,7 @@ in, then start again: `npm stage list` shows the ids, and `npm stage reject <id>
 
 ### Switching on the last step
 
-**Each step here is for the owner of the project to do, by hand,** but for step 4, which is a pull request. Step 1 and the
+**Each step here is for the owner of the project to do, by hand,** but for the pull requests in steps 4 and 9. Step 1 and the
 protection of `main` in step 3 are done, nothing else, and no name is reserved. The order matters.
 
 1. The repository is public. **Done.** For a private one npm writes
@@ -123,16 +123,15 @@ protection of `main` in step 3 are done, nothing else, and no name is reserved. 
 2. An account on npm with a second factor, and the organisation `isotape` there for the names `@isotape/…`. Do this early: if
    somebody else has that name, the two platform packages need another one, and that changes code.
 3. In the settings of the repository:
-   - `main` is protected. **Today:** changes only by a pull request, and only if the four jobs of `ci.yml` are green, for
-     administrators too. Nobody else has to approve: GitHub lets nobody approve their own, and there is one maintainer. With two or
+   - `main` is protected. **Today:** changes only by a pull request, and only if four of the five jobs of `ci.yml` are
+     green (`new-c-library` need not be), for administrators too. Nobody else has to approve: GitHub lets nobody approve their own, and there is one maintainer. With two or
      more, ask for that as well.
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
-4. What says that there is no package goes out. The package contains the first two of these files: in `README.md` "There is no package to
+4. What says that there is no package goes out, because both files are in it: in `README.md` "There is no package to
    install", "The examples below run from this repository" and, under "Install", "Not yet: nothing is published"; in
-   `docs/api.md` "All methods work from this repository; there is no package to install"; in
-   `SECURITY.md` the first paragraph, "There is no release of isotape yet". What they say does not work yet
+   `docs/api.md` "All methods work from this repository; there is no package to install". What the two say does not work yet
    stays as long as it is true. The version becomes the first one, as in step 1 of "A release".
 5. The three names on npm. The workflow cannot do this: it needs a trusted publisher, and
    [the package has to exist](https://docs.npmjs.com/cli/v11/commands/npm-trust) before it can have one. So start `Release`
@@ -148,7 +147,9 @@ protection of `main` in step 3 are done, nothing else, and no name is reserved. 
 8. On npm, for each of the three packages, under "Publishing access": "Require two-factor authentication and disallow
    tokens". At first npm also takes a token that needs no second factor. The trusted publisher goes on working.
 9. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
-   first version to npm, with provenance, and you approve it.
+   first version to npm, with provenance, and you approve it. Then a last pull request: the first paragraph of `SECURITY.md`
+   says which version gets the fixes, in place of "There is no release of isotape yet", and here and in `release.yml` it no longer says
+   that nothing is published and that `hand-in` is off.
 
 ### Who could publish without that
 
