@@ -705,7 +705,7 @@ mod without_room {
 
     use super::*;
     use crate::heap::tests::{NO_END, STEPS_LEFT, pretend_charged, pretend_open};
-    use crate::run::tests::{is_alone, is_alone_and_dies_by, on_a_thread};
+    use crate::run::tests::{is_alone, is_alone_and_dies_by};
     use crate::{Outlet, counts, kept_pages, threads};
 
     #[derive(Debug, PartialEq)]
@@ -714,7 +714,10 @@ mod without_room {
         Leaving(Lost),
         /// The number of its outcome in docs/protocol.md.
         Ended(u8),
+        /// The number of the limit that ended it, from there too.
+        Limit(u8),
     }
+    const MEMORY: Said = Said::Limit(0);
     const CANCELLED: Said = Said::Ended(3);
     const NOT_BEGUN: Said = Said::Ended(8);
 
@@ -731,7 +734,12 @@ mod without_room {
             unreachable!("nothing is left behind");
         }
         fn ended(&self, body: Vec<u8>) {
-            self.0.send(Said::Ended(body[0])).unwrap();
+            let said = match body[..] {
+                [2, limit, ..] => Said::Limit(limit),
+                [outcome, ..] => Said::Ended(outcome),
+                [] => unreachable!("it has an outcome"),
+            };
+            self.0.send(said).unwrap();
         }
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")
@@ -860,20 +868,34 @@ mod without_room {
         assert_eq!(said.recv(), Ok(NOT_BEGUN));
     }
 
-    /// The thread of the run cannot go on.
+    /// The program has collected garbage, and what others keep leaves too little. It ends as if its own heap were full.
     #[test]
     fn that_makes_room_for_a_program_that_runs() {
         if !is_alone("isolate::without_room::that_makes_room_for_a_program_that_runs") {
             return;
         }
-        a_neighbour_goes_on(|| {
-            let hears = on_a_thread(|_| heap::empty_the_store());
-            let (says, said) = mpsc::channel();
-            assert_eq!(hears.recv(), Ok("leaving"));
-            assert_eq!(hears.recv(), Ok("ended"));
-            says.send(Said::Leaving(Lost::OutOfMemory)).unwrap();
+        let mut isolates = 0;
+        let said = a_neighbour_goes_on(|| {
+            STEPS_LEFT.store(NO_END, Ordering::Relaxed);
+            // V8 has all the pages for that before the call, and asks for none after it.
+            let (program, said) = start(
+                "const drop_much = () => { for (let i = 0; i < 1e6; i++) globalThis.last = [i]; };
+                 export default async (_, { go }) => {
+                     drop_much();
+                     await go().catch(() => {});
+                     for (;;) drop_much();
+                 }",
+            );
+            assert_eq!(said.recv(), Ok(Said::Called));
+            isolates = counts::counts().isolates;
+            pretend_open(3900 << 20);
+            STEPS_LEFT.store(0, Ordering::Relaxed);
+            program.answer(1, crate::Answer::Failed);
             Some(said)
         });
+        assert_eq!(said.recv(), Ok(MEMORY));
+        // Not for a page of its own. The run that did not begin made none.
+        assert_eq!(counts::counts().isolates, isolates + 1);
     }
 
     /// Wherever the room ends while V8 makes the isolate.
