@@ -129,7 +129,10 @@ impl Report {
                             && side.base.is_none_or(|base| base < sides.len())
                     });
                 if !whole {
-                    return Err(format!("\"{}\" is not complete", scenario.title));
+                    return Err(format!(
+                        "{} is not complete: {}",
+                        scenario.id, scenario.title
+                    ));
                 }
             }
         }

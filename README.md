@@ -335,7 +335,7 @@ Chrome.
 
 ## More
 
-Every option, default, error and edge: [`docs/api.md`](docs/api.md). How to report a hole in private:
+Every option, default, error and edge: [`docs/api.md`](docs/api.md). How to report a hole:
 [`SECURITY.md`](SECURITY.md).
 
 The goal of the project is in [`GOAL.md`](GOAL.md), the state of the work in
