@@ -229,14 +229,14 @@ hostile ones. More: [What is in the sum for one process?](memory.md#what-is-in-t
 An example, a server with 8 GB, which can be as little as 7.4 GiB. 6 GiB are for the service and its workers, the rest
 is for the system. With `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 335 MiB +
 4 × 576 MiB + 1.1 GiB = 4.7 GiB, which leaves 1.3 GiB for the service and all that comes on top. In the default
-placement the tenants then take turns with the one process, and a turn can last up to the `wallMs` of its runs. So keep
-`wallMs` and what runs are given small: [how long others can wait](neighbours.md#for-a-process). In `'shared-process'`
-this is not enough once a process of all has come past its bound: then there can be [up to `maxRuns + 1`
-processes](neighbours.md#by-the-memory-of-the-process). Honest programs need much less, so more processes are fine for
-them. With hostile ones each process more makes it likelier that memory runs out, and a second one can be there for a
-while even so. So put a [limit](#a-limit-around-your-service) of 6 GiB around the service and its workers, in any case:
-when it is reached, the system ends a worker, and its runs are `'lost'`. It can also end your service, so see to it that
-something [starts it again](#when-memory-runs-out).
+placement the tenants then take turns with the one process, and a turn can last up to the `wallMs` of its runs, and
+longer if the process has to start or to read much. So keep `wallMs` and what runs are given small: [how long others can
+wait](neighbours.md#for-a-process). In `'shared-process'` this is not enough once a process of all has come past its
+bound: then there can be [up to `maxRuns + 1` processes](neighbours.md#by-the-memory-of-the-process). Honest programs
+need much less, so more processes are fine for them. With hostile ones each process more makes it likelier that memory
+runs out, and a second one can be there for a while even so. So put a [limit](#a-limit-around-your-service) of 6 GiB
+around the service and its workers, in any case: when it is reached, the system ends a worker, and its runs are
+`'lost'`. It can also end your service, so see to it that something [starts it again](#when-memory-runs-out).
 
 **All processes together:**
 
@@ -245,14 +245,21 @@ something [starts it again](#when-memory-runs-out).
   programs that do not stop.
 - **A small `maxProcesses` does not bound what hostile programs can take.** A process that takes no more programs stays
   until its last run has ended, and a new one starts beside it. In the default placement, if many hostile tenants
-  attack, the heaps and buffers of all programs can come to 66 GiB with `maxProcesses: 1` and the other options at their
-  defaults, and to 128 GiB with 64: [the
+  attack, the heaps and buffers of all programs alone, without what comes on top, can come to 66 GiB with
+  `maxProcesses: 1` and the other options at their defaults, and to 128 GiB with 64: [the
   table](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
-- The worst case in `'shared-process'` is `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default `maxRuns`
-  of 32 that is 66 GiB, with 4 it is 10 GiB. That takes a hostile program in each of them. For an honest one count
-  `heapMiB` + `buffersMiB`, the process itself, and the working memory it needs, as a rule far below 100 MiB.
-- **To choose `maxRuns` for your machine by that worst case,** divide the memory you have for workers by what one such
-  process may take, `heapMiB + buffersMiB + 1.8 GiB`, and take one off.
+- In `'shared-process'`, once a process of all has come past its bound and the tenants have [processes of their
+  own](neighbours.md#by-the-memory-of-the-process), all together can take
+  `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default `maxRuns` of 32 that is 66 GiB, with 4 it is 10
+  GiB. That takes a hostile program in each process. For an honest one count `heapMiB` + `buffersMiB`, the process
+  itself, and the working memory it needs, as a rule far below 100 MiB. If many hostile tenants attack with programs
+  that do not stop, it can be [more](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks): 113
+  GiB with the defaults, for the heaps and buffers alone.
+- **To choose `maxRuns` for your machine by that sum in `'shared-process'`,** divide the memory you have for workers by
+  what one such process may take, `heapMiB + buffersMiB + 1.8 GiB`, and take one off. If less than 1 is left, the
+  machine cannot hold this sum: only the [limit around the service](#a-limit-around-your-service) holds then. It is also
+  what holds programs that do not stop, which the sum leaves out. In the default placement the sum is not enough: each
+  process can have up to `maxRunsPerTenant` programs, so count [the sum](#memory-to-plan-for) for as many.
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
   not toward `maxRuns`, or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant`
   programs in memory, and all together can have more than `maxRuns`: [how
@@ -650,9 +657,11 @@ comes under a new name each time: if many tenants get `alone: false`, one of the
 ### A run that ended with `'memory'`
 
 `'limit'` with `'memory'` is nearly always the program's own doing: [what fills its memory](#memory-of-a-program), and
-[more on that](memory.md#the-programs-own-doing). In rare cases other programs of the process have a part in it, also
-ones that have ended, and a repeat may succeed: [which cases](memory.md#others-had-a-part-in-it). If the process ends
-too, its other runs have 10 seconds to finish, and those that do not are `'lost'`.
+[more on that](memory.md#the-programs-own-doing). An answer of yours that does not fit `heapMiB` does it too. If the
+program needs more, raise its `heapMiB`. The 256 MiB of [working memory](memory.md#what-is-working-memory) are fixed: a
+program that passes them has to work in smaller parts. In rare cases other programs of the process have a part in it,
+also ones that have ended, and a repeat may succeed: [which cases](memory.md#others-had-a-part-in-it). If the process
+ends too, its other runs have 10 seconds to finish, and those that do not are `'lost'`.
 
 ### A run that was lost
 
@@ -781,9 +790,9 @@ Whole numbers:
 
 **What to set:**
 
-- **`cpuMs` and `wallMs`:** what your programs need, with room for a first run. The first run in a process, and
-  sometimes a later one, compiles its program, and that counts. Set `wallMs` above the time your own functions may take:
-  whatever the program waits for itself is included.
+- **`cpuMs` and `wallMs`:** what your programs need, with room for a first run. The first two runs of a program in a
+  process compile it, and sometimes a later one, and that counts. Set `wallMs` above the time your own functions may
+  take: whatever the program waits for itself is included.
 - **`heapMiB` and `buffersMiB`:** no higher than you need. V8 often frees what a program has dropped only when one of
   them is nearly full. And [the memory to plan for](#memory-to-plan-for) grows with both.
 - **`hostCalls`:** lower, if your functions return [large values](#host-functions).
@@ -818,9 +827,9 @@ Whole numbers:
   - 2 GiB of [working memory](memory.md#what-is-working-memory). Past it, programs of the tenant who has the most at
     that moment end with `'process-memory'` until the others fit.
   - The room for [machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB on x64 and 256 MiB on arm64. Each
-    program has a part of it that nobody can take from it, 22 MiB with the default `heapMiB`, or 11 on arm64. When only
-    an eighth of the room is free, programs with more than their part can end with `'process-memory'`. Few programs come
-    near.
+    program has a part of it that nobody can take from it, 22 MiB with the default `heapMiB`, or 11 on arm64, though in
+    rare cases one within its part [ends with `'memory'`](memory.md#others-had-a-part-in-it). When only an eighth of the
+    room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
@@ -840,7 +849,7 @@ loop inside WebAssembly whose instructions take long: `memory.fill` of many mega
 after it was refused. After one second the run reports its limit all the same. Until its thread is back, the program may
 go on, but only inside its isolate, and a run that comes to its process after that waits.
 
-What becomes of the others:
+What happens then:
 
 - **In the default placement,** if the thread of the program is not back 5 seconds after the stop, or is known to be
   stuck before that, the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds
@@ -871,8 +880,8 @@ Which programs do that:
   that does not stop when told, or that was told to stop and asks for more while all in the process hold [more than 3
   GiB of it](memory.md#why-did-a-run-end-with-lost).
 - **One with a large full heap, or with a small part of a processor.** The end needs time: V8 may collect all garbage of
-  the full heap twice before the program sees that it is stopped, and if that takes more than 5 seconds, the process
-  ends. With `cpu: 200m` in Kubernetes that takes five times as long: [what we
+  the full heap twice before the program sees that it is stopped, and if that takes more than 5 seconds, or one in
+  `'shared-process'`, the process ends. With `cpu: 200m` in Kubernetes that takes five times as long: [what we
   measured](memory.md#the-programs-own-doing). A smaller `heapMiB` helps, and a larger part of a processor.
 
 **Your service does not rely on the worker process to end a run.** One that does not end a run within about 10 seconds
@@ -895,8 +904,9 @@ programs end with `'process-memory'`.
   than 256 MiB are free up to the bound, the process takes no more runs. Those inside go on with all their limits, and
   the next run gets a new process.
 - **So a hostile tenant can end the runs of all others in its process once,** and under new names again and again. A run
-  that has its process to itself, like all runs of a tenant in the default placement, never ends for what another tenant
-  does. Use the default placement where that matters.
+  that has its process to itself, like all runs of a tenant in the default placement, never ends for this because of
+  another tenant. Use the default placement where that matters. It can still be `'lost'` by [the memory of the
+  machine](neighbours.md#by-the-memory-of-the-machine) or [by threads](neighbours.md#by-threads).
 - **An honest program can end for this too,** if its neighbours leave very many tiny buffers behind, or much in V8:
   [what we measured](memory.md#can-an-honest-program-end-for-what-others-left). What helps: `'process-per-tenant'`,
   where a tenant can bring that only upon itself, fewer runs in a process (`maxRuns` or `maxRunsPerTenant`), or in the
@@ -1146,15 +1156,15 @@ otherwise what V8 told, which is little.
 
 **Memory and time.**
 
-- While your code runs, the setup has the fixed bound of 256 MiB that [programs](memory.md#what-is-working-memory) have,
-  and reaches the limit `'memory'` past it.
+- While your code runs, the setup has the same fixed bound of 256 MiB of [working
+  memory](memory.md#what-is-working-memory) as programs, and reaches the limit `'memory'` past it.
 - **Storing the state** counts toward no limit of the setup. If V8 hangs there, isotape ends the process, and `prepare`
   rejects, about 2 minutes and 40 seconds after `wallMs`.
 - Your service holds the state, and so does each process that has used it, until you `release` it; each run then takes
   its own copy inside its `heapMiB` and `buffersMiB`. Limits too small for that reject `ISOTAPE_BAD_OPTION` with the
-  least that works. Loading the copy happens before the program starts: it counts toward no time limit, and `usage` does
-  not show it. V8 needs [working memory](memory.md#what-does-a-prepared-environment-take) for it, on top of those limits
-  and for each run that starts.
+  least that works. Loading the copy happens before the program starts: it counts toward no time limit, and is in
+  `usage.waitedMs`. V8 needs [working memory](memory.md#what-does-a-prepared-environment-take) for it, on top of those
+  limits and for each run that starts.
 
 ### An environment that stays loaded
 
@@ -1263,7 +1273,8 @@ const result = await isotape.run({
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the
   setup runs, and its file takes the place of the old one.
 - **The files take up to 4 GiB together.** Those not used for the longest time go first. You may delete files at any
-  time. Several services of the same user can share a directory.
+  time. Several services of the same user can share a directory. While they write at the same time, the files can be
+  over the 4 GiB by one file for each service, until one of them writes again.
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
@@ -1420,8 +1431,8 @@ goes on without one.
 - In both, processes that take no more runs, and those for a single run, come on top: [how many there can be in
   all](#processes-and-keepready).
 - In `'shared-process'` one tenant can hold more memory at a time than in the default placement, where its runs share
-  one process: with `heapMiB: 2048` all 8 of its runs are at work, and not one. If that is too much, a smaller
-  `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
+  one process: with `heapMiB: 2048` all 8 of its runs are at work, and not, as a rule, one. If that is too much, a
+  smaller `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
 
 ### Known limits
 
@@ -1445,8 +1456,9 @@ points an honest one can cause the same without meaning to.
   on [a Mac](memory.md#on-a-mac), if its own may hold more than half of all there is. With the defaults their heaps and
   buffers alone are that much with 4 GiB or less. What no limit counts and the working memory of V8 come on top, so it
   can happen with more too;
-- [slow others down](neighbours.md#can-a-tenant-slow-others-down): their programs are compiled anew, their runs wait
-  some milliseconds for memory, and they find no [isolate made
+- [slow others down](neighbours.md#can-a-tenant-slow-others-down): their programs are compiled anew, their runs wait for
+  memory, mostly some milliseconds, but up to half a second each time for [machine
+  code](memory.md#who-gets-the-room-for-machine-code), and they find no [isolate made
   ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);
 - keep runs of others [waiting for room](neighbours.md#for-room-in-the-heaps-with-few-processes), if `maxProcesses` is
   below `maxRuns`, and with `maxProcesses: 1` for most of the time;
@@ -1799,7 +1811,7 @@ raises one has to say why. The [full table](memory.md#what-does-a-run-cost-in-de
 - **A run without host calls** is one message to the worker process and one back. `input` and result are each written
   once into the message, and read once into the other side's objects.
 - **Each host call** is one message to the service, and one with the answer. They do not wait for each other:
-  `Promise.all` overlaps them.
+  `Promise.all` overlaps them, but for [answers of 4 MiB and more](#host-functions) that go through the pipe.
 - **In V8,** each run takes one isolate and one context in it, and nothing of them is used again. It compiles the
   program and each module it imports, unless their [compiled form](#calling-the-same-function-many-times) is there. A
   new isolate loads the prepared state once.

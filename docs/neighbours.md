@@ -26,9 +26,9 @@ tenants,** and gets around most of what is said here. So bound how many names on
 ## How long can others make a run wait?
 
 **Short:** with a `maxProcesses` of at least `maxRuns`, as by default, a run never waits for programs of others to end,
-but for its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs`.
-Waiting is in `usage.waitedMs` and counts against no limit. A `signal` ends it, with [one
-exception](#for-an-isolate-made-ahead).
+but for its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs` and
+[some time more](#for-a-process). Waiting is in `usage.waitedMs` and counts against no limit. A `signal` ends it, with
+[one exception](#for-an-isolate-made-ahead).
 
 ### In the line for a place
 
@@ -52,10 +52,6 @@ A run that is [handed back](#for-a-process) by its process waits for another tur
 
 Turns count runs, not time: a tenant with long runs keeps its places as long as its limits allow, so keep
 `maxRunsPerTenant` below `maxRuns`. A customer with many names gets many turns.
-
-A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further, or at
-the one whose turn it is if that is behind. Behind so many it waits until enough of these have had their turn, each for
-up to its `wallMs` if they need a process one after another. So do not let one customer come under many names.
 
 **Setups of `prepare`** do not wait for runs, nor runs for setups: there are up to `maxProcesses` more processes while
 setups run. Further setups wait, and start in the order of the calls. With `cacheDirectory` it is the order in which
@@ -133,7 +129,8 @@ exception](api.md#macos).
 
 ### For the spare process
 
-**Short:** no tenant has a right to it, and nobody waits longer for want of it than with `keepReady: 'nothing'`.
+**Short:** no tenant has a right to it, and as a rule nobody waits longer than with `keepReady: 'nothing'`: only a
+tenant whose spare process does not start waits some seconds more.
 
 - **Who gets it.** No program has run in it. The tenant that gets it keeps it like any other, and it never becomes the
   spare one again. If several new tenants come at once, one gets it and the others wait for a start. If all of
@@ -204,9 +201,14 @@ it ends. So with `maxProcesses: 1`, a tenant that always has one large run waiti
 waiting for most of the time. Where that matters, let `maxProcesses` be as high as `maxRuns`, or keep `heapMiB` of all
 runs small ([#234](https://github.com/rifty-labs/isotape/issues/234)).
 
+A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further, or at
+the one whose turn it is if that is behind. Behind so many it waits until enough of these have had their turn, each for
+up to its `wallMs` if they need a process one after another. So do not let one customer come under many names.
+
 ### For room in the heaps, because of a program that goes on
 
-**Short:** it does not wait. It goes to another process, or gets one of its own.
+**Short:** it waits up to a quarter of a second, for memory that V8 may be about to free or for an isolate made ahead
+that has to go. Then it goes to another process, or gets one of its own.
 
 Programs can hold more of the heap than isotape plans with, and stay within their `heapMiB`: with [large strings and
 arrays](memory.md#how-are-heaps-counted) they take twice that, and many times that with arrays that they have made
@@ -267,11 +269,11 @@ ended too.
 still for longer: 5 seconds of that count for no limit, the rest for its `wallMs`. With `keepReady: 'everything'` a run
 that starts from an environment can have to wait until a load is over.
 
-Runs do not wait while an environment is loaded ahead for another tenant: that has a thread of its own, and begins only
-if every run that isotape can still accept there has its room beside it. There is one exception. If the heaps run short
-of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it
-is gone. If other programs go on there, it waits a quarter of a second at most and then [goes to another
-process](#for-room-in-the-heaps-because-of-a-program-that-goes-on).
+In `'shared-process'` runs do not wait while an environment is loaded ahead for another tenant: that has a thread of its
+own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
+the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just
+then waits until it is gone. If other programs go on there, it waits a quarter of a second at most and then [goes to
+another process](#for-room-in-the-heaps-because-of-a-program-that-goes-on).
 
 A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its
 environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any
@@ -323,12 +325,13 @@ When a process has more memory than [its bound](api.md#a-whole-process-has-a-bou
 `'shared-process'` nobody is chosen: all runs of the process end,** and for a while each tenant that ever had a run in
 it has processes of its own. **So a hostile tenant can end the runs of all others in its process once,** and under new
 names again and again. A run that has its process to itself, like all runs of a tenant in the default placement, never
-ends for what another tenant does. Use the default placement where that matters.
+ends for this because of another tenant. Use the default placement where that matters. It can still be `'lost'` by [the
+memory of the machine](#by-the-memory-of-the-machine) or [by threads](#by-threads).
 
-**Before the bound,** one tenant can have the process of all replaced. For that it has to fill it to less than 256 MiB
-below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.4 GiB, and when it is alone there to
-1.8. What it costs the others is the start of a process, for one of them, and that each compiles its program anew there.
-It can do that again for each time it fills so much. Those inside go on.
+**Before the bound,** one tenant in `'shared-process'` can have the process of all replaced. For that it has to fill it
+to less than 256 MiB below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.4 GiB, and when it
+is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that each compiles its
+program anew there. It can do that again for each time it fills so much. Those inside go on.
 
 **Past it, tenants are separated.** Nobody can say whose doing it was. So each tenant that ever had a run in it, also if
 that is over, or was sent one that had not begun, gets processes of its own, one for each run, which takes no other and

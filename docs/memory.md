@@ -70,10 +70,10 @@ cases others in its process had a part in it, and a repeat may succeed.
 They can be programs that have ended, too.
 
 - **Kinds of functions in WebAssembly.** What V8 keeps of ended programs for `Intl` and for WebAssembly is charged to no
-  other run, with one exception. V8 has one list of the kinds of functions that WebAssembly modules import, for the
-  whole process, and when it is full it makes a longer one. The run that adds the next kind is charged for all of that
-  until it ends, 100 MiB or more once programs have imported millions of kinds. If it needs much working memory itself,
-  it can end with `'memory'` for what other programs did, and passes if you repeat it.
+  other run, with two exceptions: this one and the next. V8 has one list of the kinds of functions that WebAssembly
+  modules import, for the whole process, and when it is full it makes a longer one. The run that adds the next kind is
+  charged for all of that until it ends, 100 MiB or more once programs have imported millions of kinds. If it needs much
+  working memory itself, it can end with `'memory'` for what other programs did, and passes if you repeat it.
 - **Types that programs left** can take [about 1 MiB](api.md#webassembly) from the heap of a program that uses
   WebAssembly and has hardly any left.
 - **Machine code.** Others hold so much of [the room for it](#who-gets-the-room-for-machine-code) that a regular
@@ -103,8 +103,8 @@ use the default placement where that must not be.
 [reference](api.md#a-run-that-was-stopped-for-its-process) says what to do for each value of `alone`.
 
 - **[Working memory of V8](#what-is-working-memory):** 2 GiB.
-- **[Machine code](#who-gets-the-room-for-machine-code):** 512 MiB on x64, 256 MiB on arm64, and an eighth of it was
-  still free.
+- **[Machine code](#who-gets-the-room-for-machine-code):** 512 MiB on x64, 256 MiB on arm64, and only an eighth of it
+  was still free.
 - **[All memory of the process](#how-does-isotape-hold-the-bound-of-a-process):** the sum for the runs that it had at
   that moment.
 
@@ -172,11 +172,11 @@ to.
 
 A run counts from when the process gets it until its end is said, and longer if it [does not
 stop](api.md#programs-that-do-not-stop) or its [compiled form](api.md#calling-the-same-function-many-times) is being
-made. Only the sum counts, not each line: while other programs leave room, the heaps can take more than theirs, up to 4
-GiB for all in the process: by a very long string or array, or by [many large ones](#how-are-heaps-counted). Two lines
-have a bound of their own besides. Of working memory programs are stopped at 2 GiB, and past 3 the process
-[ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more. For machine code they are stopped when
-[little of its room](#who-gets-the-room-for-machine-code) is free.
+made. Only the sum counts, not each line of the table: while other programs leave room, the heaps can take more than
+theirs, up to 4 GiB for all in the process: by a very long string or array, or by [many large
+ones](#how-are-heaps-counted). Two lines of the table have a bound of their own besides. Of working memory programs are
+stopped at 2 GiB, and past 3 the process [ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more. For
+machine code they are stopped when [little of its room](#who-gets-the-room-for-machine-code) is free.
 
 To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared
 bytes, in full for each run that gets them, and the environment that it keeps [loaded for the next
@@ -185,23 +185,23 @@ run](api.md#what-a-run-costs), with its `ArrayBuffer`s: none with
 360 MiB and the `ArrayBuffer`s. The bound grows by as much, so no run ends for these. What V8 needs beside a loaded
 environment is in the line for working memory.
 
-What has no line of its own takes room from the others: what ended programs have [left in
+What has no line of its own in the table takes room from the others: what ended programs have [left in
 V8](#what-stays-when-a-program-has-ended), messages, and small blocks that threads keep after their run, which are few
 unless a program sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8
 keeps the heaps of programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the
 process comes near its bound, isotape has V8 give them back at once. Once for all processes together come the 256 MiB
 for [large bytes](api.md#large-bytes).
 
-Honest programs take far less: the last four lines are mostly there for hostile ones. The process can pass the sum by
-what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a second and
-more often near the sum, and until they have stopped. A hostile tenant can keep it above for [some
+Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
+the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a
+second and more often near the sum, and until they have stopped. A hostile tenant can keep it above for [some
 seconds](#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256.
 
 ## What can all processes together take?
 
-**Short:** `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)` in the worst case of `'shared-process'`, which takes a
-hostile program in each process: 66 GiB with the defaults, 10 GiB with a `maxRuns` of 4. Honest programs take far less.
-In the default placement many hostile tenants [can take
+**Short:** in `'shared-process'`, once the tenants have processes of their own, up to
+`(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`, which takes a hostile program in each process: 66 GiB with the
+defaults, 10 GiB with a `maxRuns` of 4. Honest programs take far less. In both placements many hostile tenants [can take
 more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks), with programs that do not stop. A small
 `maxProcesses` alone bounds none of this.
 
@@ -248,9 +248,11 @@ own](neighbours.md#by-the-memory-of-the-process) for a while, one for each run. 
 names can bring that about for all tenants. Then there are up to `maxRuns + 1` processes, whatever `maxProcesses` says.
 Each has a single run, and so, but for [moments](#how-far-can-a-process-be-above-it), at most what the
 [table](api.md#memory-to-plan-for) has for one: `heapMiB` + `buffersMiB` + 1.8 GiB, 2.0 GiB with the defaults, and its
-copy of the shared bytes. So the worst case for all is `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the
+copy of the shared bytes. So all together take up to `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the
 default `maxRuns` of 32 that is 66 GiB, with 4 it is 10 GiB. That takes a hostile program in each of them. For an honest
 one count `heapMiB` + `buffersMiB`, the process itself, and the working memory it needs, as a rule far below 100 MiB.
+Programs that do not stop are not in this sum: [with them it can be
+more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 
 **A program that [does not stop](api.md#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,**
 but not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for a run that has ended and after
@@ -280,8 +282,8 @@ customer come under many names, and give the service a memory limit of its own, 
 
 ## How do I choose `maxProcesses`?
 
-**Short:** as many as you have tenants that are active within `idleProcessMs`, if that fits into your memory, and at
-least `maxRuns`. [Is it too small?](api.md#is-maxprocesses-too-small) says how to see that from `counts()`.
+**Short:** as many as you have tenants that are active within `idleProcessMs`, and at least `maxRuns`, if that fits into
+your memory. [Is it too small?](api.md#is-maxprocesses-too-small) says how to see that from `counts()`.
 
 - **What follows is for a `maxProcesses` of at least `maxRuns`, as by default.** With fewer, programs of different
   tenants also wait for each other to end, and with `'shared-process'` for room in the heap, which `counts()` does not
@@ -465,7 +467,8 @@ The runs in a process take at most 3584 MiB of its heap together. Each counts wi
 the default `heapMiB`.
 
 In `'shared-process'` all programs together hold no more memory than [can be in the default
-placement](#what-can-all-processes-together-take); each further process adds itself, and its own copy of texts, prepared
+placement](#how-many-processes-and-programs-can-there-be-when-somebody-attacks), with the default options. With
+`maxProcesses: 1` they can hold more than there. Each further process adds itself, and its own copy of texts, prepared
 states and shared bytes. But one tenant can hold more at a time. In the default placement its runs share one process and
 its 3584 MiB, so of 8 with `heapMiB: 2048` one is at work, unless a further program of that tenant takes more than
 counts: then those that [find no room](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on) get a
@@ -474,9 +477,9 @@ process each. In `'shared-process'` each gets one anyway, and all 8 are. If that
 
 The 4 GiB are given out in steps of 256 KiB, and a string or an array of more than 128 KiB has steps to itself: 130 KiB
 take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one number each take
-1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape which of its pages hold
-large objects. So a program with hundreds of them beside many small objects may count with up to twice what it takes,
-and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+about 1.2 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape which of its pages
+hold large objects. So a program with hundreds of them beside many small objects may count with up to twice what it
+takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 
 Its `heapMiB` and 48 MiB more of these addresses are its part: it is not stopped because others need them, but in [rare
 cases](#others-had-a-part-in-it) it finds no place for them.
@@ -489,9 +492,9 @@ process may have to end with it: see [A full heap beside others](#why-did-a-run-
 **Short:** V8 looks through the whole heap only when it is nearly full. Above 64 MiB for one tenant in a process isotape
 asks for it earlier.
 
-So isotape asks for that when the programs of one tenant hold more than 64 MiB together in a process, heaps and buffers:
-first the program that can have the most garbage. The program stands still meanwhile, and that counts for its `cpuMs`
-and `wallMs`.
+isotape asks V8 to look through the whole heap when the programs of one tenant hold more than 64 MiB together in a
+process, heaps and buffers: first the program that can have the most garbage. The program stands still meanwhile, and
+that counts for its `cpuMs` and `wallMs`.
 
 It is asked only if it holds at least 16 MiB more than was left the last time, and at least twice what was left then; if
 isotape has seen it hold less since, that counts as what was left. Before the first time, what the program began with
@@ -566,8 +569,9 @@ process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512
 
 ## Who gets the room for machine code?
 
-**Short:** each program has a part that nobody can take from it. One with more than its part can be ended when the room
-gets short, in `'shared-process'` also because of another tenant's.
+**Short:** each program has a part that nobody can take from it, though in rare cases one within its part [ends
+too](#others-had-a-part-in-it). One with more than its part can be ended when the room gets short, in `'shared-process'`
+also because of another tenant's.
 
 **The programs in one process also share the room for machine code**, that of functions which run often and of regular
 expressions: 512 MiB on x64, 256 MiB on arm64. It counts toward `heapMiB` too, but V8 gives each piece of more than 128
@@ -690,8 +694,9 @@ know.
   than 256 MiB are free up to the bound, the process takes no more runs. Those inside go on with all their limits, and
   the next run gets a new process.
 - **So a hostile tenant can end the runs of all others in its process once,** and under new names again and again. A run
-  that has its process to itself, like all runs of a tenant in the default placement, never ends for what another tenant
-  does. Use the default placement where that matters.
+  that has its process to itself, like all runs of a tenant in the default placement, never ends for this because of
+  another tenant. Use the default placement where that matters. It can still be `'lost'` by [the memory of the
+  machine](neighbours.md#by-the-memory-of-the-machine) or [by threads](neighbours.md#by-threads).
 
 ### How long does it wait for programs that are ending?
 
@@ -864,7 +869,8 @@ keeps it until the process ends or its room is needed.
 
 ## What does `cacheDirectory` cost?
 
-**Short:** up to 4 GiB of files, some hashing at the start of your service, and a slower first start.
+**Short:** up to 4 GiB of files, for moments more if services share the directory, some hashing at the start of your
+service, and a slower first start.
 
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the
   setup runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets
