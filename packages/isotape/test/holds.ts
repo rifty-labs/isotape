@@ -11,6 +11,7 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { numberOf } from "../src/tenant-number.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -255,8 +256,12 @@ export function broken(pool: Pool): string[] {
     let kept = 0;
     const ids = new Set<number>();
     must(process.state.numbers.size === tenants.size, "a process has other numbers than tenants");
+    const { everSent, mostTenants } = process.state;
+    must(everSent.size < mostTenants || process.isLeaving, "a process has had as many tenants as it may and takes runs");
+    must(everSent.size <= mostTenants, "a process has had more tenants than it may");
     for (const [name, tenant] of tenants) {
       must(process.state.numbers.get(tenant.number) === name, "a tenant is called what another one is");
+      must(everSent.get(tenant.number) === numberOf(name), "a process does not know whom it was sent");
       must(tenant.name === name, "a tenant is known by another name");
       const running = own.filter(({ request }) => request.tenant === name).length;
       must(tenant.runs === running, "a tenant has other runs than are counted");

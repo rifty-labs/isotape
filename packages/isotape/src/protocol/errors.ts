@@ -17,6 +17,7 @@ const reasons = {
     "the worker and this package come from different releases of isotape; install both from the same one",
   "unknown-kind": "no message of this kind goes in this direction",
   "unknown-run": "no run or preparation has this id",
+  "unknown-tenant": "the process names a tenant of which it was sent no run",
   "unknown-call": "the call names a function the run was not given",
   "call-in-use": "a host call with this id is still waiting for its answer",
   "too-many-calls": "more host calls are waiting for an answer than the limit allows",

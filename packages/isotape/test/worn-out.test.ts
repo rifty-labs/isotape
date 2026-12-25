@@ -26,8 +26,9 @@ const types = (seed: number) => `
   export default WebAssembly.validate(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, ...leb(section.length), ...section]))`;
 
 /** One process for all, and a new one only for those that may not go there. */
-function shared(t: TestContext) {
-  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses: 1, maxRuns: 8, maxRunsPerTenant: 3 }), new Starter(workerBinary()));
+function shared(t: TestContext, more: { readonly mostTenants?: number } = {}) {
+  const options = readPoolOptions({ placement: "shared-process", maxProcesses: 1, maxRuns: 8, maxRunsPerTenant: 3 });
+  const pool = new Pool({ ...options, ...more }, new Starter(workerBinary()));
   const seen = watchSteps(t);
   t.after(async () => {
     await pool.close(true);
@@ -67,7 +68,7 @@ function shared(t: TestContext) {
     };
     return { process, result, end: ends };
   };
-  return { all, held, leave };
+  return { all, held, leave, pool };
 }
 
 test("one that wears out the process of all is alone after that, and its neighbours lose nothing", time, async (t) => {
@@ -155,4 +156,29 @@ test("a tenant is found by its name though it had another number in the process"
   const own = await held(other);
   assert.ok(own.process.isLeaving);
   for (const { end } of [own, neighbour]) await end();
+});
+
+test("a process that has had as many tenants as it may takes no more runs, and nobody is to blame", time, async (t) => {
+  const { all, held, pool } = shared(t, { mostTenants: 3 });
+  const first = await held("a");
+  // One counts once, also if nothing of it was left meanwhile: this is more than a process keeps of its texts.
+  for (let i = 0; i < 4; i++) {
+    const result = await pool.run(readRunOptions({ tenant: "b", code: `export default 1;${" ".repeat(9 << 20)}` }));
+    assert.equal(result.status, "ok");
+    assert.ok(!first.process.state.tenants.has("b"));
+  }
+  assert.ok(!first.process.isLeaving);
+  const last = await held("c");
+  assert.equal(last.process, first.process);
+  assert.ok(first.process.isLeaving && !first.process.isEnding);
+  // Its runs have all their time, and those who had runs there share the next one.
+  assert.deepEqual([first.process.wornBy, first.process.state.leavingSince, pool.state.turns.marked.size], [undefined, Infinity, 0]);
+  const next = [await held("a"), await held("c")];
+  assert.ok(next[0]!.process !== first.process && next[0]!.process === next[1]!.process);
+  assert.ok(!next[0]!.process.isLeaving && !next[0]!.process.isForOne);
+  await first.end();
+  assert.ok(all().includes(first.process));
+  await last.end();
+  await until(() => !all().includes(first.process));
+  for (const { end } of next) await end();
 });

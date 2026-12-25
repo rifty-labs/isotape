@@ -174,11 +174,14 @@ later, `leaving` still comes, and the 10 seconds begin then.
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
+A worker may only name a tenant that it was sent, in any `start` since it began. Any other number is `unknown-tenant`.
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a
 process at a time have different ones. The worker adds up by it what a tenant's programs hold and what they have left. The
-service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of all
-that ever came, and a name says nothing about the number. Two names can give the same
+service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of the
+names of all that ever came, and a name says nothing about the number. For each process it keeps the numbers it gave there, for as long as
+the process lives, to check `worn-out`. After 10,000 of them the process gets no more runs. It goes on with those it has, without a
+deadline, and ends when they are over. Two names can give the same
 number, though hardly ever. If both tenants are in a process at a time, the second one gets the next free number there. So,
 just as rarely, a tenant has another number in another process, or when it has been away.
 
@@ -245,6 +248,7 @@ What each side holds the other to, before it acts on a message:
 |---|---|
 | `unknown-run` | the id is of no run that has not ended, or its `start` has not gone out whole; for `back`, of none whose thread went on |
 | `unknown-call` | the run was not given that function |
+| `unknown-tenant` | `worn-out` names a tenant of which the process was sent no run (`WorkerProcess` in `process.ts` checks this) |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; `leaving` or `back` has a body; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
 | `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |

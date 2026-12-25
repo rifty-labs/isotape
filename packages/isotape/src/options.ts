@@ -43,7 +43,8 @@ const prepareNames = ["trustedCode", "modules", "limits"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
-export type PoolOptions = { readonly shared: boolean; readonly cacheDirectory: string | undefined } & { readonly [name in keyof typeof poolRanges]: number };
+/** `mostTenants` is for tests: see process.ts. */
+export type PoolOptions = { readonly shared: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
