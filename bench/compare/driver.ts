@@ -12,7 +12,7 @@ import { end, filtered, memory, Peak, secluded, tree } from "./processes.ts";
 import type { Answer, AttackResult, Command, CrowdTimes, GreedyTimes, Held, Times } from "./service.ts";
 import { CACHE, HERE, ROOT, serviceEnvironment, type Tools } from "./setup.ts";
 import type { Side } from "./sides.ts";
-import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, SMALL, type Speed, WAITING } from "./work.ts";
+import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, runsBare, SMALL, type Speed, WAITING } from "./work.ts";
 
 /** Figures by name, or why there are none. */
 export type Cell = { readonly [figure: string]: number } | { readonly none: string };
@@ -137,13 +137,12 @@ export const speedMeasure = (speed: Speed): Measure => ({
 });
 
 /** Asks the baseline of `bench/`; `bench/src/engine/mod.rs` says how. The input is a part of the program's text. */
-async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: number, samples: number): Promise<Cell> {
-  if (work.host.length > 0 || work.id.startsWith("bytes")) return NO_SERVICE;
+async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs }: Speed, warmUp: number, samples: number): Promise<Cell> {
+  if (!runsBare(work)) return NO_SERVICE;
   const scenario = JSON.stringify({
     id: work.id,
     title: work.id,
-    // isotape makes the next isolate in the pause, so the baseline does, too. Neither does so for a prepared environment.
-    measure: newTenant ? "new_process" : work.prepared === undefined ? "run_after_pause" : "run",
+    measure: newTenant ? "new_process" : bareIsReady ? "run_after_pause" : "run",
     snapshot: work.prepared ?? null,
     has_clock: false,
     shared_bytes: null,

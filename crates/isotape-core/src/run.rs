@@ -22,6 +22,7 @@ use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
+use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
@@ -568,6 +569,7 @@ fn in_isolate(
     }
     let base = Base::of(program.tenant, program.snapshot.as_ref());
     scope.set_slot(Modules::new(&program.modules, Some(base)));
+    scope.set_slot(Rc::new(Shapes::default()));
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
@@ -1145,14 +1147,14 @@ pub(crate) mod tests {
     }
 
     /// Runs `body` in an isolate whose account has 6 MiB left.
-    fn with_6_mib_left<R: Send + 'static>(
+    pub(crate) fn with_6_mib_left<R: Send + 'static>(
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
         in_a_run(|| take(250 << 20), body)
     }
 
     /// In the context of a run that has no program yet. `before` comes when it has its isolate.
-    fn in_a_run<R: Send + 'static>(
+    pub(crate) fn in_a_run<R: Send + 'static>(
         before: impl FnOnce() + Send + 'static,
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
@@ -1260,6 +1262,8 @@ pub(crate) mod tests {
                     shared_bytes,
                     in_place: None,
                     file: None,
+                    shapes: None,
+                    in_long_list: false,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
@@ -1269,6 +1273,32 @@ pub(crate) mod tests {
             scope.set_slot(Modules::new(&modules, None));
             !control.memory.is_over()
         }));
+    }
+
+    /// Templates for objects are V8's and lie on the program's heap. The names of their properties we keep ourselves.
+    #[test]
+    fn the_names_kept_for_templates_count_for_the_program() {
+        if !is_alone("run::tests::the_names_kept_for_templates_count_for_the_program") {
+            return;
+        }
+        let is_over = |sets: usize| {
+            with_6_mib_left(move |scope, control| {
+                let context = scope.get_current_context();
+                let sets: Vec<Shapes> = (0..sets).map(|_| Shapes::default()).collect();
+                for shapes in &sets {
+                    // More than often enough, for fewer names than there are places.
+                    for call in 0..40 * 40 {
+                        let name = format!("n{:01023}", call % 40);
+                        let names = [isotape_protocol::Str::OneByte(name.as_bytes())];
+                        v8::scope!(let scope, scope);
+                        let mut values = [Some(v8::null(scope).into())];
+                        shapes.object(scope, context, &names, &mut values);
+                    }
+                }
+                control.memory.is_over()
+            })
+        };
+        assert_eq!([is_over(1), is_over(250)], [false, true]);
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
