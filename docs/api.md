@@ -870,9 +870,8 @@ Whole numbers:
   Nobody waits the 5 seconds for a program that goes on taking memory after it was stopped, for whatever reason, if it has
   more than its part and the others in the process could soon find less than their `heapMiB`: then the process takes no new
   runs from that moment, and the others in it have 10 seconds to finish. The same happens to a program that was stopped
-  and goes on making large strings or arrays, once they come to 1 GiB over its limit, whoever needs the room. How
-  far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
-  release.
+  and goes on making large strings or arrays, once they come to 1 GiB over its limit, whoever needs the room. Whatever
+  that adds up to, the whole process has [a bound](#limits) too: see "A whole process has a bound" below.
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
   WebAssembly memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until
   the program lets go of it.
@@ -1555,7 +1554,7 @@ next `input`.
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, takes no more runs either, but names nobody.
-- **A tenant can keep a process above [its bound](#limits) for some seconds, by 512 MiB, in `'shared-process'` by 256, and what its programs take in less than half a second.** That is on top of the bound for the most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer. More than the sum under [Memory to plan for](#isotape) and this it is never. While one of its programs is on its way out, isotape
+- **A tenant can keep a process above [its bound](#limits) for some seconds, by 512 MiB, in `'shared-process'` by 256, and what its programs take in less than half a second.** That can be more than the 512 MiB: in our test one program alone, with the default `heapMiB` and `buffersMiB`, copied large arrays in a single call, and its process had 2.8 GiB in place of 2.0 for a tenth of a second. All this is on top of the bound for the most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer. More than the sum under [Memory to plan for](#isotape) and this it is never. While one of its programs is on its way out, isotape
   waits before it ends others for the memory of the process. If that one does not hear that it has to stop, it lasts until the process ends, about 10
   seconds, and with programs that end one after the other 12 seconds. The 12 hold also if the one that should stop stands still for an isolate made ahead meanwhile, which can take 5. Then others go too: in `'shared-process'` all, and in the default placement one, and one more every
   1.5 seconds for as long as that goes on, and after eight all. So there it is 24 seconds at most without a break. In a break within the bound the seconds come back

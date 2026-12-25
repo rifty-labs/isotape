@@ -280,9 +280,11 @@ On a Mac the system does not help like this, see [there](docs/api.md#macos). Mor
 In both placements a program cannot:
 
 - run in your service's process;
-- run forever, or pass its memory limits by more than a stated margin (the figure comes with the first
-  release) and the shared bytes you give it. The process around it can take more memory, and
-  [that has a bound too](docs/api.md#limits);
+- crash your service's process directly. If the worker processes use up the memory of the machine, the system can still
+  end your service: see [Before you go live](#before-you-go-live);
+- run forever, or take memory without end. Its limits end that, and its whole worker process is held to
+  [a sum that you can plan for](docs/api.md#isotape): with the defaults 2.0 GiB for a program that is alone there, and on top
+  what you share with it. The process can be [above that](docs/api.md#placement) for some seconds;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
