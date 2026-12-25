@@ -125,14 +125,14 @@ export interface IsotapeOptions {
   and give the service a memory limit of its own, such as that of a container.
 - **Processes and threads.** The system allows a user, or a container, only so many together (`ulimit -u`, `TasksMax=` of systemd,
   `pids.max` of a container, `--pids-limit` of Docker). When they are used up, no new worker process starts, and no other
-  program of that user either. An honest worker process has up to 23 threads and two for each run that it may have at a time.
-  A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks four times a second and ends a worker process with more than
-  48 threads and 4 for each run: more than 80 with the defaults, or 176 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
+  program of that user either. An honest worker process has up to 23 threads, one for each run that it may have at a time, and for a moment up to 64 more for
+  programs that have just ended. As a rule it is far fewer. A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks four times a second and ends a worker process with more than
+  128 threads and 4 for each run: more than 160 with the defaults, or 256 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
   **What stays open:** between two looks such a program can start as many as the system allows. A start of a process that is refused then is
-  tried again for about a second, so as a rule it only takes longer. But if another worker process needs a new thread in that
+  tried again for about two seconds, so as a rule it only takes longer. But if another worker process needs a new thread in that
   quarter of a second, that process ends and its runs are `'lost'`. And a program can do this again with each run you give it
   ([#183](https://github.com/rifty-labs/isotape/issues/183)). Let the system allow more than isotape can need, and that is the bound above times the
-  number of processes there may be: with the defaults 80 × 64, so 5,120, beside what your service needs itself.
+  number of processes there may be: with the defaults 160 × 64, so 10,240, beside what your service needs itself.
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -486,7 +486,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
   ended it because [memory was short](#when-memory-runs-out): then `reason` says that too, something else may have filled the
-  machine, and a repeat may succeed. Or because the process had [more threads](#isotape) than isotape ever starts there: then a program
+  machine, and a repeat may succeed. Or because the process had [more threads](#isotape) than isotape ever starts there, or had ended its first one and went on: then a program
   has probably broken out of V8, and you should not repeat the run. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
   `alone: true` says that it was no other program in that process.

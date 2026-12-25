@@ -33,16 +33,17 @@ const KILL: u32 = 0;
 /// The other orders start a worker, with these options.
 const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
 
-/// The threads of a worker beside those of its runs, twice of what we count: 16 of V8 at most, the first one, and those by
-/// the names `isotape-lost`, `-leave`, `-write`, `-late`, `-watch` and `-pages`.
-const THREADS: u64 = 48;
-/// For each run there may be at a time, also twice of what we count: its own, and one that still takes down the
-/// isolate of the run before.
+/// The threads of a worker beside those of its runs. We count 87 at most: 16 of V8, the first one, those by the names
+/// `isotape-lost`, `-leave`, `-write`, `-late`, `-watch` and `-pages`, and 64 on which the isolate of a run that is over
+/// is still taken down: there is a place for so many in the heap of a process. Those for runs never end, they wait for the
+/// next one, so what counts is the most there ever was.
+const THREADS: u64 = 128;
+/// For each run there may be at a time. One is what it needs.
 const THREADS_OF_A_RUN: u64 = 4;
 
 /// So many looks a start waits that the system had no room for: a worker that has taken all the threads there may be is
 /// found by the first, and gone before the next.
-const LOOKS_FOR_ROOM: u32 = 4;
+const LOOKS_FOR_ROOM: u32 = 8;
 
 /// The files a worker may have open: its pipes, and one for each handle to shared bytes. An honest one with more would meet
 /// the bound for mappings soon, by default 65530. Each file costs the kernel about 2 KiB, which count for no process.
@@ -330,6 +331,11 @@ impl Starter {
             None => system::most_memory(),
         };
         self.most_memory = most_memory.as_ref().ok().copied();
+        // The first one comes when all are looked at: what fails for one may go well for the others.
+        let mut failed = most_memory
+            .as_ref()
+            .err()
+            .map(|error| io::Error::other(error.to_string()));
         for (&number, worker) in &mut self.workers {
             if self.out_of_control.contains_key(&number) {
                 continue;
@@ -339,9 +345,9 @@ impl Starter {
                 // It is about to end.
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
                 Err(error) => {
-                    return Err(io::Error::other(format!(
-                        "how much memory a worker has: {error}"
-                    )));
+                    failed
+                        .get_or_insert(io::Error::other(format!("how much a worker has: {error}")));
+                    continue;
                 }
             };
             if threads > self.most_threads {
@@ -350,20 +356,35 @@ impl Starter {
                 self.out_of_control.insert(number, ("threads", threads));
                 continue;
             }
-            // The error comes once all are looked at.
+            // An honest one ends with its first thread, which reads the orders of the service to the end and leaves by `_exit`.
+            // In one that a program has taken over the others may go on, and then nothing says here what memory they have.
+            let Some(bytes) = bytes else {
+                // Else the last ones are about to end too.
+                if !system::is_ending(worker.id()) {
+                    self.killed_here.insert(number);
+                    self.out_of_control.insert(number, ("headless", threads));
+                }
+                kill(worker);
+                continue;
+            };
             if most_memory.as_ref().map_or(true, |most| bytes <= *most) {
                 continue;
             }
-            let is_short = system::is_short_of_memory(self.level.as_deref()).map_err(|error| {
-                io::Error::other(format!("whether it is short of memory: {error}"))
-            })?;
-            if is_short {
-                kill(worker);
-                self.killed_here.insert(number);
-                self.out_of_control.insert(number, ("memory", bytes));
+            match system::is_short_of_memory(self.level.as_deref()) {
+                Ok(true) => {
+                    kill(worker);
+                    self.killed_here.insert(number);
+                    self.out_of_control.insert(number, ("memory", bytes));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failed.get_or_insert(io::Error::other(format!(
+                        "whether it is short of memory: {error}"
+                    )));
+                }
             }
         }
-        most_memory.map(drop)
+        failed.map_or(Ok(()), Err)
     }
 
     fn obey(&mut self, what: u32, number: u32, file: u32) -> Result<(), String> {

@@ -311,15 +311,15 @@ tries whether it could open 8 more. It closes one when a pipe has come, and the 
 
 **A start that the system has no room for** (`EAGAIN`: this user or container may have no more processes and threads) is not
 refused at once. A worker that a program has taken over may have used up all there may be, and the next look at the workers
-(see "Threads" below) finds it. So the starter tries again after each look, and says `refused` when 4 looks have not helped,
-which is after about a second. Orders to start that come meanwhile wait behind it, and each has 4 looks of its own. An order to kill one that waits is answered
+(see "Threads" below) finds it. So the starter tries again after each look, and says `refused` when 8 looks have not helped,
+which is after about two seconds. Orders to start that come meanwhile wait behind it, and each has 8 looks of its own. An order to kill one that waits is answered
 at once, with `refused` and `killed`. If there is no worker at all nobody can be found, and the start is refused at once.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
-`"memory":bytes` too if the starter killed the worker for having that much, or `"threads":n` if it was for these, and on Linux `"unasked":true` if the worker was
+`"memory":bytes` too if the starter killed the worker for having that much, `"threads":n` if it was for these, or `"headless":n` if its first thread had ended and others went on, and on Linux `"unasked":true` if the worker was
 killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
 order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
-whether the worker is ending already, and does not take that for its own doing: each of its threads has ended or is about to (`PF_EXITING` in `/proc/<pid>/task/<tid>/stat`). The
+whether the worker is ending already, and does not take that for its own doing: each of its threads has ended or is about to (`PF_EXITING` or a SIGKILL that waits, in `/proc/<pid>/task/<tid>/stat`). The
 first thread alone says nothing. A program that has taken over the worker can end that one and go on.
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
@@ -347,7 +347,8 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
   the one that is ending. Only a group of their own for the workers would rule that out (#183).
 - *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. If the first thread
-  of a worker has ended, that file says nothing of memory, and the starter takes the one of another thread. It adds `RssAnon`,
+  of a worker has ended, that file says nothing of memory, and the starter ends the worker. An honest one ends with its first thread,
+  so a program has taken this one over. Else it adds `RssAnon`,
   `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
   is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
   it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a
@@ -372,10 +373,11 @@ All of them come back whole, so code that has broken out of V8 can hide memory i
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
 
-**Threads.** At the same look the starter kills a worker with more threads than `48 + 4 × <runs>`. A worker cannot be kept from starting
+**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`. A worker cannot be kept from starting
 threads, and all processes and threads of the user, or of the container, count toward one number. When that is reached
-no worker of anybody starts. We count at most 23 in an honest worker beside its runs: 16 of V8, the first one and 6 of isotape. Each run has one,
-and there may be another that still takes down the isolate of the run before. The bound is twice that. The service says
+no worker of anybody starts. We count at most 87 in an honest worker beside its runs: 16 of V8, the first one, 6 of isotape, and 64 on which the isolate of a run
+that is over is still taken down, because the heap of a process has a place for so many. Each run needs one more. Threads for runs
+wait for the next one and do not end. The rest is there so that no honest worker comes near the bound. The service says
 `maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less. On Linux the number stands in the file
 that is read for the memory. On macOS it takes one more call for each worker (`proc_pidinfo`). What stays open: between two looks a
 worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is

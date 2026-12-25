@@ -67,7 +67,7 @@ type Message =
   | { readonly killed: number }
   | { readonly total: number }
   | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly unasked?: true }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true }
   | { readonly unavailable: string };
 
 /**
@@ -236,10 +236,9 @@ class StarterProcess {
       closeAll(entry.places.splice(0, 1));
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
-      const { ended, code, signal, memory, threads, unasked } = message;
+      const { ended, code, signal, unasked } = message;
       const { asker, pipes } = this.#take(ended);
-      const why = memory !== undefined ? shortOfMemory(memory) : threads !== undefined ? tooManyThreads(threads) : undefined;
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), why, unasked);
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message), unasked);
       asker.failed(NO_ROOM, undefined);
     } else if ("total" in message) {
       goByMemory(message.total);
@@ -337,7 +336,7 @@ const gaps = {
     "isotape could not tell Linux to end worker processes first when no memory is left, so it may end your service, or all worker processes at once. " +
     "Let the service write to its own files in /proc, and let something start it again when it ends",
   look:
-    "isotape cannot see how much memory its worker processes take or how much is left, so it may end none that takes too much. " +
+    "isotape cannot see how much memory and how many threads its worker processes take, or how much is left, so it may end none that takes too much. " +
     "Let the service read /proc, also what is there of its worker processes (in a systemd unit no `ProtectProc=`), and /sys/fs/cgroup, and give it a memory limit of its own",
   limit:
     "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
@@ -364,9 +363,13 @@ function shortOfMemory(bytes: number): string {
   );
 }
 
-/** Only a program that has broken out of V8 can start any. */
-function tooManyThreads(threads: number): string {
-  return `It had ${threads} threads, more than isotape ever starts there. So a program in it has probably broken out of V8.`;
+/** If the starter has ended it by itself. */
+function whyEnded({ memory, threads, headless }: Extract<Message, { readonly ended: number }>): string | undefined {
+  if (memory !== undefined) return shortOfMemory(memory);
+  const isStrange = "So a program in it has probably broken out of V8.";
+  if (threads !== undefined) return `It had ${threads} threads, more than isotape ever starts there. ${isStrange}`;
+  if (headless !== undefined) return `Its first thread had ended and others went on, which isotape never does. ${isStrange}`;
+  return undefined;
 }
 
 function nameOf(signal: number | null): NodeJS.Signals | null {

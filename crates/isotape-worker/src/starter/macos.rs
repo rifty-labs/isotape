@@ -71,13 +71,14 @@ fn number<T: Integer>(name: &CStr) -> io::Result<T> {
 
 /// What a process has.
 pub struct Held {
-    pub bytes: u64,
+    /// Never None. See `linux.rs`: here a process whose first thread has ended shows what it has all the same.
+    pub bytes: Option<u64>,
     pub threads: u64,
 }
 
 pub fn held_by(process: u32) -> io::Result<Held> {
     Ok(Held {
-        bytes: memory_of(process)?,
+        bytes: Some(memory_of(process)?),
         threads: match threads_of(process) {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => 0,
             threads => threads?,

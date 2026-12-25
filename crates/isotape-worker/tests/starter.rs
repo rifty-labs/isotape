@@ -1005,24 +1005,7 @@ for piece in range(at, at + (100 << 30), 2 << 20):
     ctypes.c_char.from_address(piece).value
 os.read(0, 1)
 '"#;
-    // It takes the memory when its first thread has ended, and the kernel tells of a process what it knows of that thread.
-    #[cfg(target_os = "linux")]
-    let headless = r#"exec /usr/bin/python3 -I -c '
-import ctypes, os, threading, time
-def hold():
-    while ") Z " not in open("/proc/self/stat").read(): time.sleep(0.001)
-    held = bytearray(b"1") * (200 << 20)
-    os.read(0, 1)
-threading.Thread(target=hold).start()
-ctypes.CDLL(None).syscall(SYS_exit, 0)
-'"#
-    .replace("SYS_exit", &libc::SYS_exit.to_string());
-    let cases = [
-        ("takes-memory", plain),
-        ("hides-memory", hides),
-        #[cfg(target_os = "linux")]
-        ("headless", headless.as_str()),
-    ];
+    let cases = [("takes-memory", plain), ("hides-memory", hides)];
     for (name, takes) in cases {
         let script = script(name, &format!("read line || exit\n{takes}"));
         let mut starter = Starter::with(&script, &["180", level.file()]);
@@ -1068,15 +1051,15 @@ os.read(0, 1)
 ' "$count""#;
     let script = script("makes-threads", makes_threads);
     let mut starter = Starter::new(&script);
-    // 48, and 4 for its one run.
+    // 128, and 4 for its one run.
     let mut stays = starter.start(1);
-    stays.waiting("stdin").write_all(b"52\n").unwrap();
+    stays.waiting("stdin").write_all(b"132\n").unwrap();
     stays.waiting("stdout").read_exact(&mut [0; 3]).unwrap();
     let mut ends = starter.start(2);
-    ends.waiting("stdin").write_all(b"53\n").unwrap();
+    ends.waiting("stdin").write_all(b"133\n").unwrap();
     assert_eq!(
         starter.line(),
-        r#"{"ended":2,"code":null,"signal":9,"threads":53}"#
+        r#"{"ended":2,"code":null,"signal":9,"threads":133}"#
     );
     // One look finds both.
     assert!(!matches!(stays.state(), None | Some('Z')));
@@ -1163,10 +1146,11 @@ fn a_worker_may_have_few_files_open_and_never_more_than_the_service() {
     }
 }
 
-/// Its first thread is all that the system shows of a process in one place.
+/// The system shows of a process in one place what its first thread has. So whoever ends that one could hide the memory of
+/// the others.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_worker_that_goes_on_without_its_first_thread_was_killed_by_the_starter() {
+fn a_worker_that_goes_on_without_its_first_thread_is_ended() {
     let headless = r#"exec /usr/bin/python3 -I -c '
 import ctypes, os, threading
 threading.Thread(target=lambda: os.read(0, 1)).start()
@@ -1175,14 +1159,10 @@ ctypes.CDLL(None).syscall(SYS_exit, 0)
     .replace("SYS_exit", &libc::SYS_exit.to_string());
     let script = script("no-first-thread", &headless);
     let mut starter = Starter::new(&script);
-    let worker = starter.start(1);
-    worker.wait_for_end();
-    starter.order(KILL, 1);
-    let mut said = [starter.line(), starter.line()];
-    said.sort();
+    let _worker = starter.start(1);
     assert_eq!(
-        said,
-        [r#"{"ended":1,"code":null,"signal":9}"#, r#"{"killed":1}"#]
+        starter.line(),
+        r#"{"ended":1,"code":null,"signal":9,"headless":2}"#
     );
     fs::remove_file(script).unwrap();
 }

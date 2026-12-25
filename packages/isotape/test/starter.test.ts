@@ -439,17 +439,23 @@ async function manyAtOnce(pool: Pool, runs: number) {
 }
 
 test("a worker with more threads than its runs can need is ended, and the reason says so", time, async (t) => {
-  // The starter is told of no run at all, so these honest ones are too many for it.
-  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxRuns: 48 }), new Starter(workerBinary(), workerBinary(), 0));
+  // 128, and 4 for each of the 8 runs that a tenant may have, are allowed.
+  const makesThreads = `exec /usr/bin/python3 -I -c '
+import sys, threading
+threading.stack_size(1 << 16)
+for _ in range(160):
+    threading.Thread(target=threading.Event().wait, daemon=True).start()
+sys.stdin.read()
+'`;
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-threads", makesThreads), 8));
   t.after(() => pool.close(true));
-  const { results } = await manyAtOnce(pool, 48);
-  for (const result of await results) {
-    assert.ok(result.status === "lost", JSON.stringify(result));
-    assert.match(result.reason, /^isotape ended the worker process\. It had \d+ threads, more than isotape ever starts there\. /);
-  }
+  await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "export default 1" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /isotape ended the worker process\. It had 161 threads, more than isotape ever starts there\. /,
+  });
 });
 
-test("a worker with all the runs there may be has at most half of the threads for which one is ended", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {
+test("a worker with all the runs there may be has no more threads than we count", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {
   const pool = new Pool(readPoolOptions({ placement: "shared-process" }), new Starter(workerBinary()));
   t.after(() => pool.close(true));
   let most = 0;
@@ -465,7 +471,8 @@ test("a worker with all the runs there may be has at most half of the threads fo
     for (const { status } of await results) assert.equal(status, "ok");
     count();
   }
-  assert.ok(most >= 32 && most <= (48 + 4 * 32) / 2, `${most}`);
+  // 23 of its own, one for each run, and one for each of 64 isolates that are taken down.
+  assert.ok(most >= 32 && most <= 23 + 32 + 64, `${most}`);
 });
 
 test("workers run on if the kernel cannot be told to end them first, and a warning says so once", { ...time, skip: isMac && "macOS has no such order" }, async (t) => {

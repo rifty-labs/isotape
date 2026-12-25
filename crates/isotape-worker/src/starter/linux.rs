@@ -119,7 +119,8 @@ fn is_short_in(groups: &Groups<'_>) -> io::Result<bool> {
 
 /// What a process has.
 pub struct Held {
-    pub bytes: u64,
+    /// None if its first thread has ended, and others go on.
+    pub bytes: Option<u64>,
     pub threads: u64,
 }
 
@@ -130,23 +131,10 @@ pub struct Held {
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
 /// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
 pub fn held_by(process: u32) -> io::Result<Held> {
-    let folder = PathBuf::from(format!("/proc/{process}"));
-    match held_in_status(&folder) {
-        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-        result => return result,
-    }
-    // Its first thread has ended, and only that one is shown there. An honest worker ends with it, but others may go on
-    // in one that a program has taken over, with all the memory. Each of them shows it. One can end while we look.
-    fs::read_dir(folder.join("task"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find_map(|thread| held_in_status(&thread.path()).ok())
-        .ok_or(io::Error::from_raw_os_error(libc::ESRCH))
+    held_in(&PathBuf::from(format!("/proc/{process}")))
 }
 
-/// ESRCH if the thread has ended.
-fn held_in_status(folder: &Path) -> io::Result<Held> {
+fn held_in(folder: &Path) -> io::Result<Held> {
     let status = File::open(folder.join("status"))?;
     let mut room = vec![0; 4096];
     // The kernel gives as much as there is room for. The groups of the user stand before what is asked for here, and there
@@ -159,16 +147,13 @@ fn held_in_status(folder: &Path) -> io::Result<Held> {
         room.resize(room.len() * 2, 0);
     };
     let about = &room[..length];
-    let ended = || io::Error::from_raw_os_error(libc::ESRCH);
-    let mut bytes = 0;
-    for name in ["RssAnon", "VmSwap", "VmPTE"] {
-        bytes += number(about, name).ok_or_else(ended)?;
+    let bytes: [Option<u64>; 3] = ["RssAnon", "VmSwap", "VmPTE"].map(|name| number(about, name));
+    let threads = line(about, "Threads").and_then(|threads| threads.parse::<u64>().ok());
+    match (bytes.into_iter().sum(), threads) {
+        // The kernel shows there what it knows of the first thread.
+        (None, None | Some(..=1)) | (_, None) => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        (bytes, Some(threads)) => Ok(Held { bytes, threads }),
     }
-    let threads = line(about, "Threads").and_then(|threads| threads.parse().ok());
-    Ok(Held {
-        bytes,
-        threads: threads.ok_or_else(ended)?,
-    })
 }
 
 /// Whether it is on its way out or has ended: for whatever reason, not one that comes now. A process closes its pipes
@@ -185,17 +170,18 @@ pub fn is_ending(process: u32) -> bool {
             .all(|thread| is_thread_ending(&thread.path()) != Some(false))
 }
 
-/// None if it is gone.
+/// None if it is gone. When a whole process is to end, each of its threads is sent a SIGKILL, and it can take a while before
+/// the last one has seen that.
 fn is_thread_ending(folder: &Path) -> Option<bool> {
-    const PF_EXITING: u32 = 4;
-    let flags = || {
-        let stat = fs::read(folder.join("stat")).ok()?;
-        // "number (name) state ...", and the name may hold anything. The flags are field 9, the state is field 3.
-        let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
-        let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
-        rest.split_whitespace().nth(9 - 3)?.parse::<u32>().ok()
-    };
-    flags().map(|flags| flags & PF_EXITING != 0)
+    const PF_EXITING: u64 = 4;
+    const SIGKILL: u64 = 1 << (libc::SIGKILL - 1);
+    let stat = fs::read(folder.join("stat")).ok()?;
+    // "number (name) state ...", and the name may hold anything. The state is field 3, the flags are field 9, and the signals
+    // that wait for this thread field 31.
+    let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
+    let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
+    let number = |field: usize| rest.split_whitespace().nth(field - 3)?.parse::<u64>().ok();
+    Some(number(9)? & PF_EXITING != 0 || number(31)? & SIGKILL != 0)
 }
 
 /// The memory of the machine, or what a group may have of it.
@@ -580,12 +566,12 @@ mod tests {
         };
         // Other tests of this process take a little too.
         let half = SIZE as u64 / 2;
-        let before = held_by(own).unwrap().bytes;
+        let before = held_by(own).unwrap().bytes.unwrap();
         map(libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1);
-        let shared = held_by(own).unwrap().bytes;
+        let shared = held_by(own).unwrap().bytes.unwrap();
         assert!(shared < before + half, "{before} {shared}");
         map(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1);
-        let written = held_by(own).unwrap().bytes;
+        let written = held_by(own).unwrap().bytes.unwrap();
         assert!(written > before + half, "{before} {written}");
     }
 
@@ -597,8 +583,8 @@ mod tests {
             "Name:\tx\nGroups:\t{groups}\nVmPTE:\t 1 kB\nVmSwap:\t 2 kB\nRssAnon:\t 4 kB\nThreads:\t9\n"
         );
         fs::write(folder.join("status"), status).unwrap();
-        let held = held_in_status(&folder).unwrap();
-        assert_eq!((held.bytes, held.threads), (7 << 10, 9));
+        let held = held_in(&folder).unwrap();
+        assert_eq!((held.bytes, held.threads), (Some(7 << 10), 9));
         fs::remove_dir_all(folder).unwrap();
     }
 
