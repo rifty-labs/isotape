@@ -46,8 +46,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop. Others wait. At least 1.
-   * Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
+   * form is being made. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
@@ -1116,7 +1116,8 @@ functions that run had called; V8 compiles others when they are first called, in
 none is made. A run that begins before the form is ready compiles too.
 
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
-  small objects. The prepared environment, the input and the program's own data count too. A program that always has
+  small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more than
+  160 MiB of [working memory](#limits) then: V8 needs some for the form, and could not go on without it. A program that always has
   more is compiled in each run, as if it were new. A form that is there is used, whatever a run has on its heap.
 - **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the same
   text from others compile it each time, until you release that environment. If a text takes turns between two from the
@@ -1244,7 +1245,10 @@ next `input`.
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
-- **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. It may
+- **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. If
+  there are as many processes as there may be, it can wait for a [compiled form](#calling-the-same-function-many-times) that is being
+  made for a tenant ahead of it in line: that tenant's next run gets the process then. This is usually far below a second, and about a
+  minute at most if a program has broken out of V8 and owns the process. It may also
   wait for its own process to start, and before that for the system to end the one whose place it gets, mostly a moment. isotape sets no
   limit to that: if the system never ends that process, the run waits until you abort its `signal`.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of it in line.
@@ -1384,7 +1388,10 @@ next `input`.
   a second, but it is a bound of the work and not of the time. A tenant can cause it again with each new source it sends
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more
   threads at work than that. And while more than half is taken, no tenant gets a new form; with the default
-  `heapMiB` that is from 11 runs at once on. Forms that are there stay in use.
+  `heapMiB` that is from 11 runs at once on. The same goes while the programs there have more than some 1.9 GiB of
+  [working memory](#limits) together. One tenant can bring that about within its limits, with 8 programs at once, for as long as
+  they run. Forms that are there stay in use. A text of another tenant that has none is compiled in each run until then, which
+  counts toward its `cpuMs` and `wallMs`.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:
   - *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all memory. Other
@@ -1513,13 +1520,14 @@ macOS 15.8 is the oldest version isotape accepts. When the code changes, the tes
 worker process run on macOS 15, 26 and 27, as GitHub offers them. All tests run on 27 once a week, because a
 system can change while isotape does not.
 
-A newer version is not refused. At each start of a worker process isotape tries out that files and sockets are
-refused, that the process is told of a forbidden call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
-`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call that
-a new version of the system makes only later, for example for a large piece of memory, still ends the worker
-process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks the same.
-`reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and a command such
-as this one:
+A newer version is not refused. At each start of a worker process isotape tries out that files, sockets, one
+call to the Mach part of the kernel and one message to it are refused, that the process is told of a forbidden
+call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
+`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call
+that a new version of the system makes only later, for example for a large piece of memory, still ends the
+worker process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks
+the same. `reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and
+a command such as this one:
 
 ```sh
 sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'

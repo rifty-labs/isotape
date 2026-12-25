@@ -388,6 +388,12 @@ thread_local! {
     static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
 }
 
+/// For tests: the run on this thread.
+#[cfg(test)]
+pub(crate) fn running_here() -> Option<Arc<Running>> {
+    RUNNING.with_borrow(Clone::clone)
+}
+
 /// If V8 cannot go on in `body`, the end of `running` is reported.
 pub(crate) fn guarded<R>(running: &Arc<Running>, body: impl FnOnce() -> R) -> R {
     RUNNING.set(Some(running.clone()));

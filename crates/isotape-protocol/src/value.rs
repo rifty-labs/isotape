@@ -98,6 +98,22 @@ pub trait Source {
     fn property(&mut self, object: &Self::Value, key: &Self::Value)
     -> Result<Self::Value, Problem>;
 
+    /// The key at `index`, if the source has it ready: its units, all of them Latin-1, and how it stands in a message, made
+    /// with [`put_text_head`]. Then nobody asks for [`Self::key`] and [`Self::property`], but for
+    /// [`Self::known_property`].
+    fn known_key<'k>(&self, _keys: &'k Self::Keys, _index: u32) -> Option<(usize, &'k [u8])> {
+        None
+    }
+    /// The value under the key at `index` that [`Self::known_key`] gave.
+    fn known_property(
+        &mut self,
+        _object: &Self::Value,
+        _keys: &Self::Keys,
+        _index: u32,
+    ) -> Result<Self::Value, Problem> {
+        unreachable!("only a source that knows keys is asked")
+    }
+
     /// Makes room for `bytes` more in a message that has become large. For a source that has to
     /// know where such memory goes.
     fn make_room(&mut self, message: &mut Vec<u8>, bytes: usize) {
@@ -389,17 +405,23 @@ impl<S: Source> Encoder<'_, S> {
             Shape::Object { count, keys } => {
                 self.container(tag::OBJECT, count, depth)?;
                 for index in 0..count {
-                    let key = self.source.key(&keys, index);
                     let at = self.message.len();
-                    let Shape::String { units, two_byte } = self.source.shape(&key) else {
-                        return Err(Problem::SymbolKey.into());
+                    let property = if let Some((units, key)) = self.source.known_key(&keys, index) {
+                        let fixed = name_charge(units).ok_or(Problem::LongKey)?;
+                        self.charge_text(fixed, units, false)?;
+                        self.message.extend_from_slice(key);
+                        self.source.known_property(value, &keys, index)
+                    } else {
+                        let key = self.source.key(&keys, index);
+                        let Shape::String { units, two_byte } = self.source.shape(&key) else {
+                            return Err(Problem::SymbolKey.into());
+                        };
+                        let fixed = name_charge(units).ok_or(Problem::LongKey)?;
+                        self.charge_text(fixed, units, two_byte)?;
+                        self.text(&key, units, two_byte);
+                        self.source.property(value, &key)
                     };
-                    let fixed = name_charge(units).ok_or(Problem::LongKey)?;
-                    self.charge_text(fixed, units, two_byte)?;
-                    self.text(&key, units, two_byte);
-                    let written = self
-                        .source
-                        .property(value, &key)
+                    let written = property
                         .map_err(EncodeError::from)
                         .and_then(|property| self.value(&property, depth + 1));
                     if let Err(error) = written {
@@ -517,6 +539,11 @@ impl<S: Source> Encoder<'_, S> {
 /// What [`Ended::finish`](crate::Ended::finish) adds for a program that printed nothing and left no call
 /// unsent: two lengths, a flag and three times.
 const ENDED_TAIL: usize = 1 + 1 + 1 + 24;
+
+/// What stands in front of a text of so many units that are all Latin-1.
+pub fn put_text_head(message: &mut Vec<u8>, units: usize) {
+    put_varint(message, units as u32 * 2);
+}
 
 /// The key written at `at`, for the text of a refusal, which cuts it once more.
 fn key_at(message: &[u8], at: usize) -> Vec<u16> {
