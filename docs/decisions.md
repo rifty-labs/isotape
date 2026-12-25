@@ -143,3 +143,14 @@ had no room is only a hint for the service: nobody tells it when the program nee
 nowhere else asks there again and never waits. Cost: for a run that meets such neighbours up to two vain ways and the start of
 up to two processes, and one more outcome in the protocol. For pages that V8 frees late a run still waits a quarter of a second, a
 guess: our tests count how often that was not enough (`waits_in_vain`), and a service does not see it.
+
+## 2026-12-24 Of the idle processes the one unused for longest is ended, and the spare one stands beside `maxProcesses`
+
+Manager and author (#140). With more active tenants than `maxProcesses`, a tenant's run often finds that its process was ended for
+another. A model with the pool's own code, 64 places and 16 callers, counted the starts for 1,000 runs. Tenants in a strict turn are
+the worst case for "unused for longest": 452 with 65 tenants, 1,000 with 80. A random idle one would make that 36 and 433. But where tenants
+come at random both cost the same (192 and 197 with 80), and where 64 at a time come for some 20 runs and go, random costs 184 and not 102.
+"Used last" is best in a strict turn, and lets a tenant choose whom it drives out: it asks for a process right after that one's
+run. So the rule stays, and more places are what helps. The spare process had one of the places, so there was none when all were
+taken, which is when it is needed. Now it stands beside them. Cost: one more idle process, also with `maxProcesses: 1`, unless
+`keepReady` is `'nothing'`; and it hides the wait for a start and saves none.

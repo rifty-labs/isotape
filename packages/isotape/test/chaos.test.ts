@@ -50,7 +50,8 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
           if (signal === "SIGSTOP") setTimeout(() => workers().includes(worker) && signalIfThere(worker, "SIGCONT"), 20);
         }
       }
-      assert.ok(workers().length <= 3);
+      // With a process per tenant, the spare one is beside the three.
+      assert.ok(workers().length <= (placement === "shared-process" ? 3 : 4));
       if (random.below(4) === 0) await sleep(random.below(8));
     }
     await isotape.close({ cancelRuns: random.below(2) === 0 });

@@ -462,7 +462,7 @@ test("where the starter cannot have the file, all bytes go by the pipe", { ...ti
 
 test("a worker that did not get the file it was sent places in is ended, and the error says it", { ...time, ...needsFile }, async (t) => {
   // Without a spare process, which would have its file before the tenant comes.
-  const { isotape, run } = open(t, { maxProcesses: 1 });
+  const { isotape, run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   giveInstead(t, () => 1 << 20);
   await assert.rejects(run("b", { code: CHECK, input: pattern(100_000) }), {
