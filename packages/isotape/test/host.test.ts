@@ -375,6 +375,37 @@ test("a function that comes with the end may throw, cancel its run, start one or
   assert.deepEqual(seen.wrong, []);
 });
 
+test("what goes wrong in a function after its run was cancelled is not in `hostErrors`", time, async (t) => {
+  const { run } = open(t);
+  const ways: Record<string, (controller: AbortController) => unknown> = {
+    "rejects as soon as it hears of it": ({ signal }) =>
+      new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("its own work is cancelled")))),
+    "cancels its run and throws": (controller) => {
+      controller.abort();
+      throw new Error("at once");
+    },
+    "returns what cannot cross, and cancels its run on the way": (controller) =>
+      Object.defineProperty([0], 0, { get: () => (controller.abort(), () => {}) }),
+  };
+  for (const [way, answer] of Object.entries(ways)) {
+    const controller = new AbortController();
+    const called = Promise.withResolvers<void>();
+    const result = run("a", {
+      code: "export default async (_, host) => { await host.fails().catch(() => {}); await host.answers(); }",
+      host: {
+        fails: () => Promise.reject(new Error("before that")),
+        answers: () => (called.resolve(), answer(controller)),
+      },
+      signal: controller.signal,
+    });
+    await called.promise;
+    controller.abort();
+    const { status, hostErrors } = await result;
+    assert.equal(status, "cancelled", way);
+    assert.deepEqual(hostErrors.map(({ name }) => name), ["fails"], way);
+  }
+});
+
 test("a run that had ended before it was cancelled calls no function after that, and its end stands", time, async (t) => {
   const seen = watchSteps(t);
   const controller = new AbortController();

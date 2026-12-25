@@ -758,8 +758,10 @@ export class WorkerProcess implements ChildOwner, Place {
     this.#answering = run;
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
+    // Making the answer has cancelled the run.
+    if (frames === undefined) return this.#dropNamed(run);
     run.answered(call);
-    if (frames === undefined || this.#child.isEnding) return this.#dropNamed(run);
+    if (this.#child.isEnding) return this.#dropNamed(run);
     const named = this.#named;
     this.#named = undefined;
     if (named === undefined) this.#sendAnswer(run, frames, []);

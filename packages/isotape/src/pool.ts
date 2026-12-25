@@ -567,6 +567,7 @@ export class Pool implements Owner, HeldOwner {
     if (now - this.#lastStart >= this.#options.idleProcessMs) this.#spare?.retire();
     this.#spare?.check(now);
     this.#starter.check(now);
+    this.#turns.separated.forget(now);
     this.#makeSpare();
     if (this.#processes.size + this.#setups.size > 0 || this.#spare !== undefined) return;
     clearInterval(this.#timer);
