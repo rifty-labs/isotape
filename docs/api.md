@@ -867,9 +867,9 @@ Whole numbers:
   reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
   until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.
-  It need not come to the 5 seconds if a program goes on taking memory after it was stopped, for whatever reason, has more than its part, and
-  the others in the process could soon find less than their `heapMiB`. V8 first collects all of its garbage, once and if there is still room to do it, and that can be enough. If the
-  program takes too much all the same, or does so again, the process takes no new
+  The process can also be given up before the 5 seconds are over: if a stopped program goes on taking memory, has more than its part, and
+  the others in the process could soon find less than their `heapMiB`. If there is still room for that, V8 first collects all of its garbage, once, and that can be enough. If
+  the program takes too much all the same, or does so again, the process takes no new
   runs from that moment, and the others in it have 10 seconds to finish. The same happens to a program that was stopped
   and goes on making large strings or arrays, once they come to 1 GiB over its limit, whoever needs the room. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first

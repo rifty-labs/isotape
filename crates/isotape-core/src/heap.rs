@@ -70,8 +70,9 @@ pub(crate) const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
     usize::MAX
 };
 
-/// So much more V8 can open for a moment while it collects all garbage. It moves objects out of pages with holes, up to 12 MiB of them at
-/// a time (`compaction_max_evacuated_bytes_mb_for_reduce_memory`), and closes the old pages only after that.
+/// What is to be free before V8 collects all garbage of a program in place of its thread. V8 moves objects out of pages with holes, and closes
+/// those pages only after that. It moves up to 12 MiB at a time (`compaction_max_evacuated_bytes_mb_for_reduce_memory`), but that is for each of two spaces, and new
+/// objects come on top. So this is no bound: the most that we have measured for one program is 9.5 MiB.
 const MOVES: usize = 16 * MIB;
 
 /// The end of the range that programs cannot take. It is for collecting garbage, and for the parts of a new
@@ -368,6 +369,7 @@ pub(crate) fn get_ready() {
     drop(lock());
     CHANGED.notify_all();
     EMPTIED.notify_all();
+    COLLECTED.notify_all();
     spare::get_ready();
 }
 
@@ -2197,6 +2199,8 @@ impl Drop for Emptying {
 /// and what V8 opens for [all of them](MOVES) together would leave the programs beside them too little.
 ///
 /// Once a thread is lost the process ends anyway, so nobody gets a turn any more. One that is lost here may keep it.
+///
+/// Whoever waits has no more time to stop for that. If it is over, the watchdog says so for the program, and the thread still takes its turn later.
 pub(crate) struct InPlace(());
 
 impl InPlace {
@@ -4818,8 +4822,10 @@ pub(crate) mod tests {
                 (after, program.is_collected_now.get())
             })
         };
-        let wait_for = |waits: &thread::JoinHandle<_>, times| {
-            while WAIT_TO_COLLECT.load(Ordering::Relaxed) < times {
+        // A thread can wake for no reason, and then it goes to sleep once more.
+        let sleeps = || WAIT_TO_COLLECT.load(Ordering::Relaxed);
+        let wait_for = |waits: &thread::JoinHandle<_>, before| {
+            while sleeps() == before {
                 assert!(!waits.is_finished(), "it has not waited");
                 thread::yield_now();
             }
@@ -4827,24 +4833,27 @@ pub(crate) mod tests {
         let gone = || STEPS.fetch_sub((OTHERS / PIECE) as u64, Ordering::Relaxed);
 
         let turn = InPlace::begin().unwrap();
+        let before = sleeps();
         let program = waits();
-        wait_for(&program, 1);
+        wait_for(&program, before);
         drop(turn);
         assert_eq!(program.join().unwrap(), (Ok(true), true));
         gone();
 
         // The one before it has given back enough. Then nothing is collected, and it still can be later.
         let turn = InPlace::begin().unwrap();
+        let before = sleeps();
         let program = waits();
-        wait_for(&program, 2);
+        wait_for(&program, before);
         gone();
         drop(turn);
         assert_eq!(program.join().unwrap(), (Err(After::Enough), false));
 
         // The one before it is lost, and may have the turn for ever.
         let _turn = InPlace::begin().unwrap();
+        let before = sleeps();
         let program = waits();
-        wait_for(&program, 3);
+        wait_for(&program, before);
         leave_with_a_lost_thread(|| ());
         assert_eq!(program.join().unwrap().0, Err(After::Lose));
     }
