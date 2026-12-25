@@ -152,8 +152,8 @@ export interface IsotapeOptions {
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
   work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, also while it is idle, and
-  [an eighth of the heap of your service](#placement) for all processes; for a moment, outside of that heap, up to 8 MiB more for each process, or 64 MiB
-  with `'shared-process'`, of texts that had to leave while the process was still reading them; and the answers of
+  [an eighth of the heap of your service](#placement) for all processes; for a moment, outside of that heap, once more the source texts that a process
+  is just being sent, also of texts that had to leave meanwhile; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
   [large bytes](#large-bytes) for each run lie in a file instead, and do not wait for the program. An answer is
@@ -1528,12 +1528,13 @@ next `input`.
   more, or twice the length of the tenant's name. When the room is full and tenants have more than an eighth of it in all processes together, the
   one with the most gives way first, with its texts not used for the longest time. So a tenant with ever new texts takes at most an eighth
   from the others, and then pushes out its own. If nobody has more than an eighth, the texts not used for the longest time leave, whoever they belong to.
-  No run fails for it: a text that has left is sent and compiled again. Texts of runs on their way to a process come on top here too.
+  No run is lost by it: a text that has left is sent and compiled again. Texts of runs on their way to a process come on top here too.
 - **One customer with many tenant names** can push out more than an eighth, since isotape does not know that they belong together. The text of an active
   tenant with at most an eighth leaves only if others use as much text as the whole room holds between two of its runs. That is less work than it
-  sounds: the texts need not be new, and runs of programs that are kept already count as use, so about eight names with an eighth each are enough.
+  sounds: the texts need not be new, and runs of programs that are kept already count as use, so a few names with much text are enough: about eight
+  in one shared process, and about 64 with a process for each tenant and 4 GiB of heap, since a tenant keeps at most 8 MiB in a process.
   And each module counts 4 KiB, however small it is. A customer that goes on like that makes the other tenant's program be sent
-  and compiled again at each run. That takes some milliseconds for 50 KB and more for a larger one, and counts toward `cpuMs` and `wallMs`. The same goes
+  and compiled again at each run. That takes some milliseconds for 50 KB and more for a larger one, and counts toward `cpuMs` and `wallMs`, so set these for a first run. The same goes
   for the 64 MiB of one shared process. With a process for each tenant, a customer who keeps as many names busy as there are places can also take the
   [place of an idle process](#is-maxprocesses-too-small), and the next run of that tenant waits for a new one.
   **What helps:** bound how many names one customer has, and for each program the size of `code` and `modules` and the number of modules. A larger heap for Node makes the room

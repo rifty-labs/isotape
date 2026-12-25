@@ -1,8 +1,8 @@
 import * as v8 from "node:v8";
 import type { Text } from "./process.ts";
 
-/** The process that keeps a text. */
-interface Keeper {
+/** The process that has a text. */
+export interface Keeper {
   /** It forgets the text, and calls `take`. */
   drop(text: Text): void;
 }
@@ -10,8 +10,8 @@ interface Keeper {
 /** What all processes together keep of one tenant. */
 export interface Share {
   readonly tenant: string;
-  /** The longest unused first. */
-  readonly texts: Map<Text, Keeper>;
+  /** By their turns, the longest unused first. */
+  readonly texts: Map<number, Text>;
   bytes: number;
   /** Processes that know the tenant. */
   processes: number;
@@ -30,8 +30,13 @@ export class TextRoom {
   readonly #shares = new Map<string, Share>();
   /** Those with more than `part`: only a few have room. */
   readonly #large = new Set<Share>();
-  /** Of all tenants, the longest unused first. */
-  readonly #texts = new Map<Text, Keeper>();
+  /** Of all tenants, by their turns, the longest unused first. */
+  readonly #texts = new Map<number, Text>();
+  /**
+   * New each time a text is kept. A map of V8 has a deleted key in the way until it is made anew: with the text for a key, one that
+   * is used again and again would search among all of its own old places, and the more there are the more texts others have.
+   */
+  #turn = 0;
   /** Starts of runs that are in the middle, of all pools. */
   #starting = 0;
 
@@ -61,15 +66,16 @@ export class TextRoom {
     if (--share.processes === 0) this.#shares.delete(share.tenant);
   }
 
-  keep(share: Share, text: Text, keeper: Keeper): void {
-    share.texts.set(text, keeper);
-    this.#texts.set(text, keeper);
+  keep(share: Share, text: Text): void {
+    text.turn = ++this.#turn;
+    share.texts.set(text.turn, text);
+    this.#texts.set(text.turn, text);
     this.#count(share, text.size);
   }
 
   take(share: Share, text: Text): void {
-    if (!share.texts.delete(text)) return;
-    this.#texts.delete(text);
+    if (!share.texts.delete(text.turn)) return;
+    this.#texts.delete(text.turn);
     this.#count(share, -text.size);
   }
 
@@ -89,8 +95,8 @@ export class TextRoom {
     while (this.#starting === 0 && this.#bytes > this.most) {
       const from = this.#giving;
       // In one pass: each new one would go again over the gaps that the texts before have left in the map.
-      for (const [text, keeper] of from) {
-        keeper.drop(text);
+      for (const text of from.values()) {
+        text.keeper.drop(text);
         if (this.#bytes <= this.most || this.#giving !== from) break;
       }
     }
@@ -111,7 +117,7 @@ export class TextRoom {
   }
 
   /** Those of whom has to give way. */
-  get #giving(): Map<Text, Keeper> {
+  get #giving(): Map<number, Text> {
     let largest: Share | undefined;
     for (const share of this.#large) if (largest === undefined || share.bytes > largest.bytes) largest = share;
     return largest?.texts ?? this.#texts;

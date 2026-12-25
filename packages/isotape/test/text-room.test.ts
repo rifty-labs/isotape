@@ -100,7 +100,7 @@ test("a text cut out of one with wider characters is kept with one byte a charac
   // A long name counts too, and must not hide what the text takes.
   for (const tenant of ["a", "b".repeat(200 * KIB)]) {
     assert.equal(await run(tenant, code), 1);
-    const [text] = room.state.shares.get(tenant)!.texts.keys();
+    const [text] = room.state.shares.get(tenant)!.texts.values();
     assert.equal(text!.source, code);
     assert.equal(v8.isStringOneByteRepresentation(text!.source), true);
     assert.equal(await run(tenant, code), 0);
@@ -119,11 +119,14 @@ for (const [what, over] of [
     const waits = new AbortController();
     const cancelled = other.run(readRunOptions({ tenant: "b", code: program("other", 400 * KIB), signal: waits.signal }));
     let isInside = false;
+    let nested: Promise<unknown> | undefined;
     // Node calls this in the middle of a write.
     const hook = createHook({
       init(_, type) {
-        if (type !== "TickObject" || waits.signal.aborted) return;
+        if (type !== "TickObject" || isInside) return;
         isInside = true;
+        // This start is over before the one around it.
+        nested = other.run(readRunOptions({ tenant: "c", code: "export default 1" }));
         waits.abort();
       },
     }).enable();
@@ -132,10 +135,24 @@ for (const [what, over] of [
     assert.ok(isInside, "nothing was written in the middle of the start");
     assert.equal((await result).status, "ok");
     assert.equal((await cancelled).status, "cancelled");
+    assert.equal(((await nested) as { status: string }).status, "ok");
     assert.ok(room.state.bytes <= room.most);
     assert.equal(await run("a", program("third", 100)), 1);
   });
 }
+
+test("the room is kept to also after a start that failed", time, async (t) => {
+  const { room, pools, run } = withRoom(t, 1000 * KIB, {});
+  assert.equal(await run("a", program("first", 100)), 1);
+  const { start } = Session.prototype;
+  const failing = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  await assert.rejects(pools[0]!.run(readRunOptions({ tenant: "a", code: program("refused", 100) })), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  failing.mock.mockImplementation(start as never);
+  for (let i = 0; i < 5; i++) assert.equal(await run("b", program(i, 300 * KIB)), 1);
+  assert.ok(room.state.bytes <= room.most, `${room.state.bytes}`);
+});
 
 test("a text that is larger than the room is sent for each run, and pushes out nobody's", time, async (t) => {
   const { run } = withRoom(t, 1000 * KIB, {});
@@ -188,8 +205,6 @@ test("the largest with more than an eighth gives way first, else the text unused
   for (let i = 0; i < 20_000; i++) {
     // For a while a few bring the most, and then all the same.
     const at = upTo(i % 4000 < 2000 ? 4 : 50);
-    const text = { size: 1 + upTo(2000) } as Text;
-    all.push({ text, share: at });
     const drop = (text: Text) => {
       const sizes = shares.map(({ bytes }) => bytes);
       const largest = Math.max(...sizes);
@@ -200,7 +215,14 @@ test("the largest with more than an eighth gives way first, else the text unused
       assert.equal(all.find((other) => !isLarge || other.share === share)!.text, text);
       take(text, share);
     };
-    room.keep(shares[at]!, text, { drop });
+    const text = { size: 1 + upTo(2000), keeper: { drop } } as Text;
+    all.push({ text, share: at });
+    // Used again before it stays: under a new key each time, or the map would be slower with each use.
+    room.keep(shares[at]!, text);
+    const { turn } = text;
+    room.take(shares[at]!, text);
+    room.keep(shares[at]!, text);
+    assert.ok(text.turn > turn);
     room.makeRoom();
     assert.ok(room.state.bytes <= 100_000);
     assert.equal(room.state.texts.size, all.length);

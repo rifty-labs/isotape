@@ -339,11 +339,11 @@ function isInOrder({ most, part, state: { bytes, shares, large, texts } }: TextR
   let [sum, count] = [0, 0];
   for (const share of shares.values()) {
     let own = 0;
-    for (const [text, process] of share.texts) {
-      if (texts.get(text) !== process) return false;
+    for (const [turn, text] of share.texts) {
+      if (text.turn !== turn || texts.get(turn) !== text) return false;
       own += text.size;
       count++;
-      keptIn.set(process, (keptIn.get(process) ?? 0) + 1);
+      keptIn.set(text.keeper, (keptIn.get(text.keeper) ?? 0) + 1);
     }
     if (own !== share.bytes || large.has(share) !== own > part) return false;
     sum += own;

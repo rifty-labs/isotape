@@ -16,7 +16,7 @@ import { type Shared, sharedOf } from "./shared-bytes.ts";
 import type { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
 import { numberOf } from "./tenant-number.ts";
-import { type Share, textRoom, type TextRoom } from "./text-room.ts";
+import { type Keeper, type Share, textRoom, type TextRoom } from "./text-room.ts";
 
 /** Source texts a process keeps: this much for each tenant and in all, each counted with at least so much on top. */
 const TENANT_TEXT_BYTES = 8 * 1024 * 1024;
@@ -95,6 +95,9 @@ export interface Text {
   readonly source: string;
   readonly size: number;
   readonly message: Outgoing;
+  readonly keeper: Keeper;
+  /** Its key in the room of the service while it is there. */
+  turn: number;
   /** Runs that name it, whose `start` has not gone out. */
   unsent: number;
 }
@@ -538,7 +541,7 @@ export class WorkerProcess implements ChildOwner, Place {
       let own = copyOf(source);
       // Cut out of a string with wider characters it still takes two bytes for each. It was sent with one, and `size` has that.
       if (sent < 2 * own.length && !v8.isStringOneByteRepresentation(own)) own = Buffer.from(own, "latin1").toString("latin1");
-      text = { tenant, key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
+      text = { tenant, key: typeof key === "string" ? own : key, id, source: own, size, message, keeper: this, turn: 0, unsent: 0 };
       tenant.textBytes += size;
       this.#keep(text);
     } else {
@@ -553,7 +556,7 @@ export class WorkerProcess implements ChildOwner, Place {
   #keep(text: Text): void {
     this.#texts.add(text);
     this.#textBytes += text.size;
-    this.#room.keep(text.tenant.share, text, this);
+    this.#room.keep(text.tenant.share, text);
   }
 
   /** A run names it now, or it is to be forgotten. */
