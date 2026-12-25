@@ -311,9 +311,10 @@ pub(crate) fn is_half_free() -> bool {
     heap.taken + heap.awaited <= SHARED_HEAP_BYTES / 2
 }
 
-/// Whether the next run finds a place for its largest object, whatever its limit is.
-pub(crate) fn has_a_piece_for_any() -> bool {
-    has_a_piece(LARGEST_OBJECT + PIECE)
+/// Whether a run waits that may find no place for its largest object. If none waits, the next one waits for one compiled form at
+/// most. Else one program that leaves no such place would keep all others from having any.
+pub(crate) fn may_wait_for_a_piece() -> bool {
+    lock().awaited > 0 && !has_a_piece(LARGEST_OBJECT + PIECE)
 }
 
 /// Runs that have their share: those whose isolate is being made or taken down too.
@@ -2164,17 +2165,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// As if one step were open at each GiB of the range, until the returned function is called. V8 may run beside it: what it
-    /// opens for small programs is not there.
-    pub(crate) fn leave_no_large_piece() -> impl FnOnce() {
-        let marks = || (1..4).map(|gib| &OPEN[(gib << 30) / BLOCK]);
-        for block in marks() {
+    /// As if one step were open at each GiB of the range. V8 may run beside it: what it opens for small programs is not there.
+    pub(crate) fn leave_no_large_piece() {
+        for gib in 1..4 {
+            let block = &OPEN[(gib << 30) / BLOCK];
             assert_eq!(block.fetch_or(1, Ordering::SeqCst) & 1, 0);
-        }
-        move || {
-            for block in marks() {
-                block.fetch_and(!1, Ordering::SeqCst);
-            }
         }
     }
 
@@ -2603,22 +2598,25 @@ pub(crate) mod tests {
             one_more_ends();
         })));
         assert_eq!(sent_away(), (2, 0));
+        /// As the thread does that has V8 close its pages.
+        fn one_more_is_given_up() {
+            give_up(());
+            THEN.set(Some(Box::new(one_more_is_given_up)));
+        }
+        // Its time begins only when this one has gone, so it is not over before the store was emptied again.
+        let (ended, isolate) = running(64 * MIB);
+        ended.release();
+        THEN.set(Some(Box::new(|| {
+            drop(isolate);
+            one_more_is_given_up();
+        })));
+        assert_eq!(sent_away(), (2, 0));
     }
 
-    /// The thread that has V8 close its pages gives up an isolate of its own, and the run still waits for the one made ahead.
-    #[test]
-    fn a_run_empties_the_store_again_only_when_the_spare_isolate_has_gone() {
-        if !is_alone(
-            "heap::tests::a_run_empties_the_store_again_only_when_the_spare_isolate_has_gone",
-        ) {
-            return;
-        }
-        // Nothing goes on, so the run waits without a bound. Its isolate is there, so the run needs a piece.
-        let (ends, _isolate) = running(64 * MIB);
-        leave_pieces_of(1000 * MIB);
-        let run = limited_to(1024 * MIB);
-        ends.release();
-        let spare = spare::tests::about_to_make_one();
+    /// `run` waits, whatever `others` do, and empties the store once more only when what it waits for `goes`. Nothing may go on, so
+    /// that it waits without a bound, but an isolate has to stay, so that it needs a piece.
+    fn empties_the_store_again_only_after(run: Claim, others: impl FnOnce(), goes: impl FnOnce()) {
+        assert!(!lock().has_running());
         let before = counts::counts().isolates;
         let looks = Arc::new(AtomicUsize::new(0));
         let look = {
@@ -2648,12 +2646,44 @@ pub(crate) mod tests {
             thread::yield_now();
         }
         looks_again();
-        give_up(());
+        others();
         looks_again();
         assert_eq!(counts::counts().isolates - before, 1);
-        drop(spare);
+        goes();
         assert_eq!(run.join().unwrap(), Ok(()));
         assert_eq!(counts::counts().isolates - before, 2);
+    }
+
+    /// The thread that has V8 close its pages gives up an isolate of its own, and the run still waits for the one made ahead.
+    #[test]
+    fn a_run_empties_the_store_again_only_when_the_spare_isolate_has_gone() {
+        if !is_alone(
+            "heap::tests::a_run_empties_the_store_again_only_when_the_spare_isolate_has_gone",
+        ) {
+            return;
+        }
+        let (stays, _isolate) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let run = limited_to(1024 * MIB);
+        stays.release();
+        let spare = spare::tests::about_to_make_one();
+        empties_the_store_again_only_after(run, || give_up(()), || drop(spare));
+    }
+
+    #[test]
+    fn a_run_empties_the_store_again_only_when_those_before_it_have_gone() {
+        if !is_alone(
+            "heap::tests::a_run_empties_the_store_again_only_when_those_before_it_have_gone",
+        ) {
+            return;
+        }
+        let (stays, _isolate) = running(64 * MIB);
+        let (ended, isolate) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        ended.release();
+        let run = limited_to(1024 * MIB);
+        stays.release();
+        empties_the_store_again_only_after(run, || give_up(()), || drop(isolate));
     }
 
     /// Or a run would wait for it as long as it may.
