@@ -4,7 +4,9 @@
 //! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
 //! before anything is asked of it; the whole walk happens where V8 throws instead of entering
 //! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
-//! at [`Walking`] and do nothing.
+//! at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
+//! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
+//! [`Values::nobody`], and in an array that may have one each element is looked at before it is read.
 
 use std::cell::Cell;
 use std::io;
@@ -59,6 +61,7 @@ pub(crate) fn walk<R>(
             scope,
             control,
             prototypes: [None; 4],
+            nobody: None,
             arrays_inherit: None,
             classes: Classes::default(),
         };
@@ -109,6 +112,8 @@ pub(crate) struct Values<'a, 's, 'i> {
     control: &'a Control,
     /// See [`Self::is_direct`]. Looked up when first needed.
     prototypes: [Option<v8::Local<'s, v8::Value>>; 4],
+    /// See [`Self::nobody`]. Made when first needed.
+    nobody: Option<v8::Local<'s, v8::Object>>,
     /// See [`Self::arrays_inherit`]. Looked up when first needed.
     arrays_inherit: Option<bool>,
     pub(crate) classes: Classes<'s>,
@@ -291,6 +296,14 @@ impl<'s> Values<'_, 's, '_> {
         }
     }
 
+    /// An empty object, the `this` of whatever is read from an object. For a value that changes nothing, and V8's
+    /// own getters find nothing there: that of `stack` gives `undefined`, which is then looked at as any other, and those of
+    /// WebAssembly throw.
+    fn nobody(&mut self) -> v8::Local<'s, v8::Object> {
+        let scope = &*self.scope;
+        *self.nobody.get_or_insert_with(|| v8::Object::new(scope))
+    }
+
     /// Whether a hole in an array may read as something else than `undefined`, because the program
     /// put an element on a prototype of arrays.
     fn arrays_inherit(&mut self) -> bool {
@@ -469,11 +482,20 @@ impl<'s> Source for Values<'_, 's, '_> {
 
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
         let array = array.cast::<v8::Object>();
-        let element = self.read(array.get_index(self.scope, index))?;
-        if element.is_undefined() || self.arrays_inherit() {
-            self.has_value(array, |scope| {
+        let has_value = |it: &mut Self| {
+            it.has_value(array, |scope| {
                 v8::Integer::new_from_unsigned(scope, index).into()
-            })?;
+            })
+        };
+        // Before it is read: a getter of V8's own would run, with the array as its `this`.
+        let is_looked_at =
+            self.classes.may_have_getters(self.scope, array) || self.arrays_inherit();
+        if is_looked_at {
+            has_value(self)?;
+        }
+        let element = self.read(array.get_index(self.scope, index))?;
+        if element.is_undefined() && !is_looked_at {
+            has_value(self)?;
         }
         Ok(element)
     }
@@ -518,14 +540,18 @@ impl<'s> Source for Values<'_, 's, '_> {
         key: &Self::Value,
     ) -> Result<Self::Value, Problem> {
         let object = object.cast::<v8::Object>();
-        let value = self.read(object.get(self.scope, *key))?;
+        let attributes = object.get_property_attributes(self.scope, *key);
+        if attributes.is_none_or(|attributes| attributes.is_dont_enum()) {
+            // Not read. If it is a getter too, that is the better word for it.
+            self.has_value(object, |scope| v8::Local::new(scope, *key))?;
+            return Err(Problem::NotEnumerable);
+        }
+        let nobody = self.nobody();
+        let value = self.read(object.get_with_receiver(self.scope, *key, nobody))?;
         if value.is_undefined() {
             self.has_value(object, |scope| v8::Local::new(scope, *key))?;
         }
-        match object.get_property_attributes(self.scope, *key) {
-            Some(attributes) if !attributes.is_dont_enum() => Ok(value),
-            _ => Err(Problem::NotEnumerable),
-        }
+        Ok(value)
     }
 
     /// Values have a limit of their own, up to 1 GiB, so a message does not count as what V8 holds
