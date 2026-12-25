@@ -1545,13 +1545,14 @@ macOS 15.8 is the oldest version isotape accepts. When the code changes, the tes
 worker process run on macOS 15, 26 and 27, as GitHub offers them. All tests run on 27 once a week, because a
 system can change while isotape does not.
 
-A newer version is not refused. At each start of a worker process isotape tries out that files and sockets are
-refused, that the process is told of a forbidden call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
-`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call that
-a new version of the system makes only later, for example for a large piece of memory, still ends the worker
-process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks the same.
-`reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and a command such
-as this one:
+A newer version is not refused. At each start of a worker process isotape tries out that files, sockets, one
+call to the Mach part of the kernel and one message to it are refused, that the process is told of a forbidden
+call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
+`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call
+that a new version of the system makes only later, for example for a large piece of memory, still ends the
+worker process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks
+the same. `reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and
+a command such as this one:
 
 ```sh
 sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
