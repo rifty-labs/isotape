@@ -24,6 +24,7 @@ import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 import { numbersAre, sameNumber } from "./tenants.ts";
+import { watchTurns } from "./turns.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -98,6 +99,16 @@ test("pieces of a word about a run that was not sent yet are not kept when that 
   assert.deepEqual(seen.wrong, []);
   assert.ok(result.status === "lost");
   assert.match(result.reason, /\(unknown-run\)/);
+});
+
+test("values of many runs that end in one piece are read one a turn, also if the process ends itself with that", time, async (t) => {
+  const run = open(t, "ends with many values");
+  const turns = watchTurns(t, 0, 5);
+  const host = { ask: () => new Promise(() => {}) };
+  const results = await Promise.all(Array.from({ length: 8 }, () => run({ host, limits: { heapMiB: 16 } })));
+  assert.ok(results.every(({ status }) => status === "lost"));
+  assert.equal(turns.calls, 8);
+  assert.equal(turns.longest, 5);
 });
 
 test("calls whose answers nobody reads do not pile up", time, async (t) => {

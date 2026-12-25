@@ -58,9 +58,10 @@ function watch(t: TestContext) {
     return _writev.call(this, chunks as never, ...rest);
   });
   const { receive } = Session.prototype;
-  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, deliver: never) {
     toService.receive(chunk, () => Infinity, (kind) => void seen.received.push(names.get(kind)!));
-    return receive.call(this, chunk, ...rest);
+    // Without a word on when the turn is over, so that no piece comes here twice.
+    return receive.call(this, chunk, deliver);
   });
   const spares: Spare[] = [];
   const { launch } = Spare.prototype;

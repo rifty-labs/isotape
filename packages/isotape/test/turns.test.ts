@@ -3,50 +3,25 @@
  * time: the clock is set forward instead, as if what is read took long.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { Socket } from "node:net";
 import { test, type TestContext } from "node:test";
 import { workerBinary } from "../src/binary.ts";
 import { Child, type ChildOwner } from "../src/child.ts";
-import { Session } from "../src/protocol/index.ts";
+import { cutMessage } from "../src/protocol/frame.ts";
+import { Kind, writeHello } from "../src/protocol/messages.ts";
+import { Writer } from "../src/protocol/wire.ts";
 import { Starter } from "../src/starter.ts";
 import { InTurn } from "../src/turn.ts";
 import { open } from "./open.ts";
+import { watchTurns } from "./turns.ts";
 
 const time = { timeout: 60_000 };
-
-/**
- * Each piece seems to take `pieceMs`, and each host call in it `callMs`. `longest` is how much of that others had to wait at a
- * time: whoever asked for a turn while a piece was read, as a request that came in then would.
- */
-function watch(t: TestContext, pieceMs: number, callMs = 0) {
-  const seen = { bytes: 0, longest: 0, pauses: 0 };
-  const now = performance.now.bind(performance);
-  let ahead = 0;
-  // Whole numbers, so that nothing is lost by rounding.
-  t.mock.method(performance, "now", () => Math.floor(now()) + ahead);
-  let begun: number | undefined;
-  const pass = (ms: number) => {
-    if (begun === undefined) {
-      begun = ahead;
-      setImmediate(() => (begun = undefined));
-    }
-    ahead += ms;
-    seen.longest = Math.max(seen.longest, ahead - begun);
-  };
-  const { receive } = Session.prototype;
-  t.mock.method(Session.prototype, "receive", function (this: Session, ...[chunk, deliver, ...rest]: Parameters<typeof receive>) {
-    seen.bytes += chunk.length;
-    pass(pieceMs);
-    return receive.call(this, chunk, (message) => (message.type === "call" && pass(callMs), deliver(message)), ...rest);
-  });
-  const { pause } = Socket.prototype;
-  t.mock.method(Socket.prototype, "pause", function (this: Socket) {
-    seen.pauses++;
-    return pause.call(this);
-  });
-  return seen;
-}
+const FULL = 64 * 1024;
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+/** Until nothing is left that the test before has read: it did so by another clock. */
+const settle = async () => {
+  for (let i = 0; i < 3; i++) await turn();
+};
 
 /** Keeps four calls open, each with a text of `length`. */
 const FLOOD = `export default async ({ calls, length }, { take }) => {
@@ -66,7 +41,7 @@ const flood = (calls: number, length: number) => ({
 for (const placement of ["process-per-tenant", "shared-process"] as const) {
   test(`a program that sends without end lets others have their turn: ${placement}`, time, async (t) => {
     const { run } = open(t, { placement });
-    const seen = watch(t, 5);
+    const seen = watchTurns(t, 5);
     const result = await run("a", flood(5, 500_000));
     assert.equal(result.status === "ok" && result.value, 10_000_000);
     assert.ok(seen.bytes > 10_000_000);
@@ -76,7 +51,7 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
 
 test("programs in several processes have one turn together", time, async (t) => {
   const { run } = open(t);
-  const seen = watch(t, 1);
+  const seen = watchTurns(t, 1);
   const results = await Promise.all(["a", "b", "c", "d"].map((tenant) => run(tenant, flood(5, 500_000))));
   for (const result of results) assert.equal(result.status === "ok" && result.value, 10_000_000);
   assert.equal(seen.longest, 4);
@@ -84,7 +59,7 @@ test("programs in several processes have one turn together", time, async (t) => 
 
 test("large values of several runs that end in one piece do not follow each other in one turn", time, async (t) => {
   const { run } = open(t);
-  const seen = watch(t, 0, 5);
+  const seen = watchTurns(t, 0, 5);
   // Each is a full frame and a few bytes, and those of all runs come together.
   const results = await Promise.all(Array.from({ length: 12 }, (_, i) => run(`${i % 2}`, flood(25, 65_600))));
   for (const result of results) assert.equal(result.status === "ok" && result.value, 6_560_000);
@@ -93,44 +68,98 @@ test("large values of several runs that end in one piece do not follow each othe
 
 test("messages that Node reads in one piece stop no pipe", time, async (t) => {
   const { run } = open(t);
-  const seen = watch(t, 0);
+  const seen = watchTurns(t, 0);
   const host = { add: (n: unknown) => (n as number) + 1 };
   const result = await run("a", { code: "export default async (n, { add }) => { while (n < 50) n = await add(n); return n; }", input: 0, host });
   assert.equal(result.status === "ok" && result.value, 50);
   assert.equal(seen.pauses, 0);
 });
 
-test("what a worker had said when it ended is read at once, also if its pipe waits", time, async (t) => {
-  t.mock.method(Session.prototype, "receive", () => {});
-  const seen = watch(t, 5);
+/** A worker without a process: its pipe is given what the test says. */
+function child(t: TestContext) {
+  const order: string[] = [];
   const gone = Promise.withResolvers<string>();
-  const owner: ChildOwner = { ready() {}, message() {}, sharedBytesId: () => undefined, ending() {}, gone: gone.resolve };
-  const child = new Child(new Starter(workerBinary()), "one", owner);
-  const paused = Promise.withResolvers<void>();
-  const { pause } = Socket.prototype;
-  t.mock.method(Socket.prototype, "pause", function (this: Socket) {
-    paused.resolve();
-    return pause.call(this);
+  const owner: ChildOwner = {
+    ready: () => order.push("ready"),
+    message: () => order.push("message"),
+    sharedBytesId: () => undefined,
+    ending: () => order.push("ending"),
+    gone: (reason) => (order.push("gone"), gone.resolve(reason)),
+  };
+  const pipe = new Socket();
+  t.after(() => pipe.destroy());
+  const worker = new Child(new Starter(workerBinary()), "one", owner);
+  worker.piped("stdout", pipe);
+  return { worker, pipe, order, gone: gone.promise };
+}
+
+for (const how of ["ended", "failed"] as const) {
+  test(`what a worker had said is read in turns also when it has ${how}, and before its end is told`, time, async (t) => {
+    await settle();
+    const seen = watchTurns(t, 5, 0, false);
+    const { worker, pipe, order, gone } = child(t);
+    for (let i = 0; i < 4; i++) pipe.push(Buffer.alloc(FULL));
+    pipe.push(null);
+    await new Promise((resolve) => process.nextTick(resolve));
+    assert.equal(pipe.isPaused(), true);
+    if (how === "ended") worker.ended(null, "SIGKILL");
+    else worker.failed("The starter is gone.", undefined);
+    assert.deepEqual(new Set(order), new Set(["ending"]));
+    await gone;
+    assert.equal(seen.bytes, 4 * FULL);
+    assert.equal(seen.longest, 5);
   });
-  const { stdout } = spawn("head", ["-c", "20000000", "/dev/zero"], { stdio: ["ignore", "pipe", "ignore"] });
-  child.piped("stdout", stdout as Socket);
-  await paused.promise;
-  assert.equal(stdout.isPaused(), true);
-  child.ended(null, "SIGKILL");
-  assert.equal(stdout.isPaused(), false);
-  const { pauses } = seen;
-  await gone.promise;
-  assert.equal(seen.bytes, 20_000_000);
-  assert.equal(seen.pauses, pauses);
+}
+
+test("a pipe that nobody closes is closed a second after the starter has died, and what it holds is read before", time, async (t) => {
+  await settle();
+  const seen = watchTurns(t, 5, 0, false);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { worker, pipe, gone } = child(t);
+  for (let i = 0; i < 4; i++) pipe.push(Buffer.alloc(FULL));
+  await new Promise((resolve) => process.nextTick(resolve));
+  worker.failed("The starter is gone.", undefined);
+  // As if the service had stood still for that long.
+  t.mock.timers.tick(1000);
+  assert.equal(await gone, "The starter is gone.");
+  assert.equal(seen.bytes, 4 * FULL);
 });
 
-const FULL = 64 * 1024;
-const turn = () => new Promise((resolve) => setImmediate(resolve));
+test("a program that lives on and always says more does not put off that end", time, async (t) => {
+  await settle();
+  const seen = watchTurns(t, 5, 0, false);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { worker, pipe, order } = child(t);
+  worker.failed("The starter is gone.", undefined);
+  t.mock.timers.tick(1000);
+  while (!order.includes("gone")) {
+    assert.ok(seen.bytes < 1000 * FULL, "it is still read");
+    for (let i = 0; i < 3; i++) if (!pipe.destroyed && pipe.readableLength < 4 * FULL) pipe.push(Buffer.alloc(FULL));
+    await turn();
+  }
+  // Until then it was read, a turn each time.
+  assert.ok(seen.bytes > 50 * FULL);
+});
+
+test("a worker that ended while its last words wait is not taken for one that lives", time, async (t) => {
+  const { pipe: other } = await pipes(t);
+  const { worker, pipe, order, gone } = child(t);
+  other("other", 4).take();
+  const hello = new Writer();
+  hello.begin();
+  writeHello(hello);
+  pipe.push(Buffer.concat(cutMessage(Kind.hello, 0, hello.finish()).flat()));
+  pipe.push(null);
+  worker.ended(null, "SIGKILL");
+  assert.deepEqual(new Set(order), new Set(["ending"]));
+  await gone;
+  assert.deepEqual([...new Set(order)], ["ending", "ready", "gone"]);
+});
+
 
 /** Pipes whose pieces come when the test says so. Time passes only while they are read. */
 async function pipes(t: TestContext) {
-  // What the test before has read is of another clock.
-  for (let i = 0; i < 3; i++) await turn();
+  await settle();
   let ahead = 0;
   t.mock.method(performance, "now", () => ahead);
   const read: string[] = [];
@@ -187,22 +216,6 @@ test("small pieces that take no time ask for no turn", time, async (t) => {
   for (let i = 0; i < 1000; i++) take(100);
   assert.equal(read.length, 1000);
   assert.equal(asked.mock.callCount(), 0);
-});
-
-test("once a worker has ended, nothing of it waits", time, async (t) => {
-  const { read, pipe } = await pipes(t);
-  const [a, b] = [pipe("a", 4), pipe("b", 4)];
-  a.take();
-  b.take();
-  b.output.finish();
-  assert.deepEqual(read, ["a", "b"]);
-  assert.equal(b.state.flows, true);
-  b.take();
-  b.take();
-  assert.deepEqual(read, ["a", "b", "b", "b"]);
-  await turn();
-  await turn();
-  assert.equal(read.length, 4);
 });
 
 test("a pipe whose pieces take no time does not wait each time for all whose pieces take long", time, async (t) => {

@@ -13,7 +13,7 @@ let since: number | undefined;
 /** When the piece began that is read now, or was read last. */
 let begun = 0;
 /** Those that have a piece to read, in this order. */
-let waiting: InTurn[] = [];
+const waiting: InTurn[] = [];
 let isAsked = false;
 
 /** Whether everything else is to have its turn. */
@@ -59,7 +59,6 @@ export class InTurn {
   #piece: Buffer | undefined;
   /** How long its pieces took since it last went behind the others. */
   #spent = 0;
-  #isLast = false;
 
   constructor(pipe: Pipe, read: Read) {
     this.#pipe = pipe;
@@ -67,8 +66,7 @@ export class InTurn {
   }
 
   take(piece: Buffer): void {
-    if (this.#isLast) this.#read(piece, () => false);
-    else if (waiting.length > 0 || (since !== undefined && isOver())) this.#wait(piece);
+    if (waiting.length > 0 || (since !== undefined && isOver())) this.#wait(piece);
     else this.#take(piece);
   }
 
@@ -79,15 +77,9 @@ export class InTurn {
     if (this.#piece === undefined) this.#pipe.resume();
   }
 
-  /** Its worker has ended. The pipe holds little more, and there may be no time to wait for: so all of it is read at once. */
-  finish(): void {
-    this.#isLast = true;
-    const piece = this.#piece;
-    if (piece === undefined) return;
-    this.#piece = undefined;
-    waiting = waiting.filter((other) => other !== this);
-    this.#read(piece, () => false);
-    this.#pipe.resume();
+  /** Whether it has a piece to read. The pipe may be closed by then. */
+  get waits(): boolean {
+    return this.#piece !== undefined;
   }
 
   #take(piece: Buffer): void {
@@ -99,9 +91,7 @@ export class InTurn {
       since = begun;
       askForTurn();
     }
-    if (rest === undefined) return;
-    if (this.#isLast) this.#read(rest, () => false);
-    else this.#wait(rest);
+    if (rest !== undefined) this.#wait(rest);
   }
 
   #wait(piece: Buffer): void {

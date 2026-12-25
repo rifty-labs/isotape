@@ -159,8 +159,6 @@ export class Child implements Asker {
   }
 
   ended(code: number | null, signal: NodeJS.Signals | null, why?: string, isUnasked = false): void {
-    // Before all else: what it had said came before its end.
-    this.#output?.finish();
     this.#why ??= why;
     this.#isUnasked = isUnasked;
     this.#exit = { code, signal };
@@ -182,8 +180,17 @@ export class Child implements Asker {
     if (this.#gone) return;
     // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
     // has taken it over. What it had said still counts, and what it says after a moment does not. If the service stood
-    // still meanwhile, what had come is read first.
-    const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
+    // still meanwhile, what had come is read first, also if other workers have their turns in between. That is not
+    // waited for without end, because a program that lives on could always say more.
+    let latest = Infinity;
+    let quiet = 0;
+    const close = () => {
+      latest = Math.min(latest, performance.now() + LEFT_MS);
+      quiet = this.#output?.waits ? 0 : quiet + 1;
+      // The first time may come right after a pause, before the pipe has given what it holds.
+      if (quiet < 2 && performance.now() < latest) setImmediate(close);
+      else Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
+    };
     setTimeout(() => setImmediate(close), LEFT_MS).unref();
   }
 
@@ -200,7 +207,10 @@ export class Child implements Asker {
   }
 
   #finishIfOver(): void {
-    if (this.#open === 0 && this.#exit !== undefined) this.#finish(this.#exit.code, this.#exit.signal);
+    if (this.#open > 0 || this.#exit === undefined) return;
+    // Its pipe can close while a piece of it waits for its turn.
+    if (this.#output?.waits) setImmediate(() => this.#finishIfOver());
+    else this.#finish(this.#exit.code, this.#exit.signal);
   }
 
   /** The service stays alive for one that something runs in, or whose end somebody waits for. */
