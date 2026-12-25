@@ -116,8 +116,9 @@ use the default placement where that must not be.
 reference](api.md#a-run-that-was-lost) has both. This is what can stand behind it.
 
 - **A program did not stop when told,** or took too much in one step, so that V8 could only be stopped with the whole
-  process. The program's own run reports its limit, and the others had 10 seconds to finish. Which programs do that:
-  [Programs that do not stop](api.md#programs-that-do-not-stop), and the next points.
+  process. The program's own run reports its limit, and the others had 10 seconds to finish, but for [some
+  cases](neighbours.md#by-programs-that-work-together). Which programs do that: [Programs that do not
+  stop](api.md#programs-that-do-not-stop), and the next points.
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as `JSON.parse` of
   a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it passes the limit and
   does not come to its end soon after, V8 has no way to stop the program alone. The run still reports `'memory'`, and
@@ -134,10 +135,20 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
 - **Past 3 GiB of [working memory](#what-is-working-memory) in all, a program that was told to stop cannot go on** if it
   asks for more, and the process ends the same way (64 MiB later if it asks for small pieces). Here everything counts
   that is still held. It does not matter why the program was told: for memory, for its time or by your cancel. That
-  stays the reason its run reports.
+  stays the reason its run reports. There is one exception: V8 cannot stop while it collects garbage, or makes a
+  WebAssembly module or instance. A program that was in the middle of that when it was told may finish it (a collection
+  also if it begins later), up to a bound for all that it holds then: 576 MiB, for a module only what it had before,
+  what isotape has foreseen for the module and 64 MiB, if that is less, and 896 for an instance, or for a collection
+  once the program has begun to make an instance. So with many such programs at once all together can have more than 3
+  GiB. That counts toward [the bound of the whole process](api.md#a-whole-process-has-a-bound), which has no room of its
+  own for it and ends them if it is too much. After it was told, a program can make no new module, instance or tag: it
+  gets a `RangeError`. Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds
+  to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory (576 if it does
-  so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had been stopped for
-  another reason before, and its process ends the same way in any case.
+  so in small pieces or for a collection, and 896 in an instance, or in a collection once it has begun one) inside one
+  of them cannot go on. Nor can one that has more than 576 when an instance is made, if it asks for more before it has
+  stopped. Neither needs 3 GiB in all. Its run reports `'memory'`, unless it had been stopped for another reason before,
+  and its process ends the same way in any case.
 - **A full heap beside others.** When a program is stopped, V8 often needs a few pieces more until the program sees
   that. If all its garbage is collected and that is not enough, it gets a tenth of its part of the heaps (`heapMiB` and
   48 MiB) on top, once and at most 16 MiB, **but only if that much is free**, with 128 MiB to spare: isotape keeps
@@ -177,8 +188,11 @@ stop](api.md#programs-that-do-not-stop) or its [compiled form](api.md#calling-th
 made. Only the sum counts, not each line of the table: while other programs leave room, the heaps can take more than
 theirs, up to 4 GiB for all in the process: by a very long string or array, or by [many large
 ones](#how-are-heaps-counted). Two lines of the table have a bound of their own besides. Of working memory programs are
-stopped at 2 GiB, and past 3 the process [ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more. For
-machine code they are stopped when [little of its room](#who-gets-the-room-for-machine-code) is free.
+stopped at 2 GiB, and past 3 the process [ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more,
+unless V8 is at something that it [cannot stop](#why-did-a-run-end-with-lost). While V8 makes a WebAssembly instance,
+and in collections after that, a hostile program can have 320 MiB more than its 576. It is told to stop then, but what
+it holds is there until it has. The bound of the process does not grow with that. For machine code they are stopped when
+[little of its room](#who-gets-the-room-for-machine-code) is free.
 
 To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared
 bytes, in full for each run that gets them, and the environment that it keeps [loaded for the next
@@ -224,7 +238,8 @@ On top come:
 - all shared bytes that a process has used, until you have released them and the last run that needs them has ended, so
   for a while the old and the new table if you replace one;
 - the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole memory pages;
-- the working memory of V8, up to 576 MiB for a program and rarely more than a few;
+- the working memory of V8, up to 576 MiB for a program, in one case [896](#why-did-a-run-end-with-lost), and rarely
+  more than a few;
 - small blocks that were [freed and are kept](#what-are-the-small-blocks-that-threads-keep), usually well below 1 MiB
   for a program;
 - the margin by which a program can pass its [limits](api.md#limits);

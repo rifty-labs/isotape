@@ -1099,6 +1099,7 @@ pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::hash::DefaultHasher;
     use std::hint::black_box;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
@@ -1112,7 +1113,7 @@ pub(crate) mod tests {
     use crate::control::tests::BEFORE_IT_FORGETS;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
-    use crate::{Limits, code, process, sys};
+    use crate::{Limits, code, process, sys, wasm_size};
 
     struct Line(mpsc::Sender<&'static str>);
 
@@ -1265,6 +1266,26 @@ pub(crate) mod tests {
                     RunIsolate::new(&Program::new(""), running.clone(), share)
                 });
             drop(isolate);
+            running.outlet.worn_out(0);
+        });
+        assert_eq!(hears.recv(), Ok("worn out"));
+    }
+
+    /// Its end has been said by then, and V8 also allocates while it takes an isolate down.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_is_not_lost_while_its_isolate_goes() {
+        if !is_alone("run::tests::a_program_is_not_lost_while_its_isolate_goes") {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            let share = running.share().unwrap();
+            let isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+            running.control.stop(Stop::Cancelled);
+            // For its own bound and for that of all.
+            malloc::while_others_hold(malloc::MOST_WORKING_MEMORY[1] + (65 << 20), || {
+                malloc::holding(&running.control.memory, 577 << 20, || drop(isolate));
+            });
             running.outlet.worn_out(0);
         });
         assert_eq!(hears.recv(), Ok("worn out"));
@@ -2684,6 +2705,716 @@ pub(crate) mod tests {
         wasm::guard(scope, running.clone());
         running.control.attach(scope.thread_safe_handle()).unwrap();
         body(scope);
+    }
+
+    #[cfg(feature = "ptrcomp")]
+    thread_local! {
+        static OF_THIS_THREAD: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
+    }
+
+    /// As [`in_an_isolate`], with WebAssembly and what the tests about it use. `stop()`: all together have too much, and this
+    /// program has to go. `mark()`: it has to go, and there is room. `hasRoom()`: whether it could still have a large block then.
+    /// `V8sModule`: the constructor without ours in front of it.
+    #[cfg(feature = "ptrcomp")]
+    fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
+        let (running, _hears) = running(1);
+        with_webassembly_in(&running, body);
+    }
+
+    #[cfg(feature = "ptrcomp")]
+    fn with_webassembly_in(
+        running: &Arc<Running>,
+        body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account),
+    ) {
+        fn mark(
+            _: &mut v8::PinScope<'_, '_>,
+            _: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| running.as_ref().unwrap().control.memory.mark());
+        }
+        fn stop(
+            _: &mut v8::PinScope<'_, '_>,
+            _: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                running.as_ref().unwrap().control.memory.stop_for_all();
+                malloc::pretend_left(malloc::MOST_WORKING_MEMORY[1]);
+            });
+        }
+        fn has_room(
+            _: &mut v8::PinScope<'_, '_>,
+            _: v8::FunctionCallbackArguments,
+            mut result: v8::ReturnValue,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                result.set_bool(memory.has_room(1 << 20));
+            });
+        }
+        OF_THIS_THREAD.set(Some(running.clone()));
+        in_an_isolate(running, |scope| {
+            evaluate(scope, "const V8sModule = WebAssembly.Module; 0");
+            open(scope).unwrap();
+            let global = scope.get_current_context().global(scope);
+            let functions = [
+                ("mark", v8::Function::new(scope, mark).unwrap()),
+                ("stop", v8::Function::new(scope, stop).unwrap()),
+                ("hasRoom", v8::Function::new(scope, has_room).unwrap()),
+            ];
+            for (name, function) in functions {
+                let name = v8::String::new(scope, name).unwrap();
+                global.set(scope, name.into(), function.into()).unwrap();
+            }
+            evaluate(scope, MODULES);
+            body(scope, &running.control.memory);
+        });
+        // Whoever listens hears that the run is gone only when nobody has it any more.
+        OF_THIS_THREAD.set(None);
+    }
+
+    /// `withImports(types, count, parameters)`: the bytes of a module that imports `count` functions of so many different
+    /// types, the last of its parameters references to functions. The first has the name 0, and all others none.
+    #[cfg(feature = "ptrcomp")]
+    const MODULES: &str = "
+        const number = n => {
+            const bytes = [];
+            do { const low = n % 128; n = Math.floor(n / 128); bytes.push(n ? low | 128 : low); } while (n);
+            return bytes;
+        };
+        const withImports = (types, count, parameters) => {
+            const all = number(types), imports = number(count);
+            for (let i = 0; i < types; i++) {
+                all.push(0x60, ...number(parameters));
+                for (let k = 0; k < parameters; k++) all.push(k < 8 ? 0x7f - (i >> 2 * k & 3) : 0x70);
+                all.push(0);
+            }
+            for (let i = 0; i < count; i++) imports.push(0, ...i ? [0] : [1, 0x30], 0, ...number(i % types));
+            return Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, ...number(all.length), ...all,
+                2, ...number(imports.length), ...imports]);
+        };
+        const isRefused = make => {
+            try { make(); } catch (error) { return error instanceof RangeError; }
+            return false;
+        };
+        const check = (what, is) => { if (!is) throw new Error(what); };
+        0";
+
+    /// V8 cannot stop such a call, and may hold a lock of the whole process in it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_that_has_to_stop_begins_no_more_webassembly() {
+        if !is_alone("run::tests::a_program_that_has_to_stop_begins_no_more_webassembly") {
+            return;
+        }
+        with_webassembly(|scope, _| {
+            evaluate(
+                scope,
+                "const bytes = withImports(1, 1, 8), module = new WebAssembly.Module(bytes);
+                 const all = [
+                     () => new WebAssembly.Module(bytes),
+                     () => new WebAssembly.Instance(module, { '': [() => {}] }),
+                     () => new WebAssembly.Tag({ parameters: [] }),
+                 ];
+                 all.forEach(make => make()); 0",
+            );
+            evaluate(
+                scope,
+                "// V8 asks for what a tag is before it adds the type.
+                 const parameters = ['i32', { toString() { mark(); return 'i32'; } }];
+                 check('a tag', isRefused(() => new WebAssembly.Tag({ parameters })));
+                 all.forEach((make, i) => check(i, isRefused(make)));
+                 // What the program does for its options comes before V8 begins, so that it cannot begin another meanwhile.
+                 let isAsked = false;
+                 const options = { get builtins() { isAsked = true; } };
+                 check('with options', isRefused(() => new WebAssembly.Module(bytes, options)));
+                 check('asked first', isAsked); 0",
+            );
+        });
+    }
+
+    /// While V8 makes a module, that is what the module needs and 64 MiB more, and no more than the program can have elsewhere. For an instance
+    /// nobody can say it, so it is as much more as the most expensive one we know needs.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_call_into_webassembly_gets_no_more_than_it_needs() {
+        if !is_alone("run::tests::a_call_into_webassembly_gets_no_more_than_it_needs") {
+            return;
+        }
+        /// With `new`, as those of V8: of other calls V8 does not say what is called.
+        fn begins(
+            _: &mut v8::PinScope<'_, '_>,
+            _: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                let has_room = |mib: usize| memory.has_room(mib << 20);
+                if !memory.is_over() {
+                    // V8 makes something for the first call that the program could not have later.
+                    return;
+                }
+                assert!(!has_room(1));
+                memory.lets_begin_a_module(100 << 20);
+                assert!(has_room(164) && !has_room(165));
+                memory.lets_begin_a_module(700 << 20);
+                assert!(has_room(560) && !has_room(577));
+                memory.lets_begin_an_instance();
+                // It has little itself.
+                assert!(has_room(880) && !has_room(897));
+            });
+        }
+        with_webassembly(|scope, _| {
+            let begins = v8::Function::new(scope, begins).unwrap();
+            let global = scope.get_current_context().global(scope);
+            let name = v8::String::new(scope, "begins").unwrap();
+            global.set(scope, name.into(), begins.into()).unwrap();
+            evaluate(
+                scope,
+                "new begins(); check('at first', hasRoom()); stop(); new begins(); check('after', !hasRoom()); 0",
+            );
+        });
+    }
+
+    /// The bytes of a module that imports `count` functions of as many different types. Each takes `parameters` and gives `results`, which
+    /// are so many values and their bytes, and what makes it different are eight numbers in front of one of them.
+    #[cfg(feature = "ptrcomp")]
+    fn with_types(count: usize, parameters: (usize, &[u8]), results: (usize, &[u8])) -> Vec<u8> {
+        fn number(into: &mut Vec<u8>, mut n: usize) {
+            while n > 127 {
+                into.push(n as u8 | 128);
+                n >>= 7;
+            }
+            into.push(n as u8);
+        }
+        let (mut types, mut imports) = (Vec::new(), Vec::new());
+        number(&mut types, count);
+        number(&mut imports, count);
+        for i in 0..count {
+            types.push(0x60);
+            for ((values, bytes), is_different) in
+                [(parameters, parameters.0 > 0), (results, parameters.0 == 0)]
+            {
+                let different = if is_different { 8 } else { 0 };
+                number(&mut types, different + values);
+                types.extend((0..different).map(|k| 0x7f - (i >> (2 * k) & 3) as u8));
+                types.extend(bytes);
+            }
+            imports.extend([0, 0, 0]);
+            number(&mut imports, i);
+        }
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        for (section, bytes) in [(1, types), (2, imports)] {
+            module.push(section);
+            number(&mut module, bytes.len());
+            module.extend(bytes);
+        }
+        module
+    }
+
+    /// V8 asks the program for the imports in the middle of an instance. In its own code, and in all else that it calls from there, the
+    /// program has no more room than elsewhere.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn only_v8_gets_the_room_for_an_instance() {
+        if !is_alone("run::tests::only_v8_gets_the_room_for_an_instance") {
+            return;
+        }
+        /// Whether a program that holds so many MiB can have a small block here.
+        fn room_at(
+            scope: &mut v8::PinScope<'_, '_>,
+            arguments: v8::FunctionCallbackArguments,
+            mut result: v8::ReturnValue,
+        ) {
+            let mib = arguments.get(0).uint32_value(scope).unwrap() as usize;
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                let has_room = malloc::holding(memory, mib << 20, || memory.has_room(1));
+                // What `new` gives back is an object, so the answer is in the argument too.
+                if let Ok(answers) = arguments.get(1).try_cast::<v8::Array>() {
+                    let answer = v8::Boolean::new(scope, has_room).into();
+                    answers.set_index(scope, 0, answer);
+                }
+                result.set_bool(has_room);
+            });
+        }
+        with_webassembly(|scope, memory| {
+            let room_at = v8::Function::new(scope, room_at).unwrap();
+            let global = scope.get_current_context().global(scope);
+            let name = v8::String::new(scope, "roomAt").unwrap();
+            global.set(scope, name.into(), room_at.into()).unwrap();
+            evaluate(
+                scope,
+                "const module = new WebAssembly.Module(withImports(1, 1, 8));
+                 const none = () => {}, answers = [];
+                 let isAsked = false;
+                 const ask = where => {
+                     isAsked = true;
+                     check(where, roomAt(500) && !roomAt(577));
+                     for (const [mib, is] of [[500, true], [577, false]]) {
+                         new roomAt(mib, answers);
+                         check(where + ', another function', answers[0] === is);
+                         [mib].forEach(mib => check(where + ', from V8', roomAt(mib) === is));
+                     }
+                 };
+                 ask('before');
+                 new WebAssembly.Instance(module, { '': { get 0() { ask('for an import'); return none; } } });
+                 check('it was asked', isAsked);
+                 new WebAssembly.Instance(module, { '': { get 0() {
+                     new WebAssembly.Instance(module, { '': { 0: none } });
+                     ask('after one inside');
+                     return none;
+                 } } });
+                 ask('after'); 0",
+            );
+            assert!(!memory.is_over());
+        });
+    }
+
+    /// Such a call can go on to its own bound, whatever all have together. If this fails after an update of V8, a program can be lost in such
+    /// a call after all.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn the_most_expensive_instance_we_know_fits() {
+        /// What the gate gives a module, and what it counts at least for one import: 64, and 80 for each of its bytes, which are 4 or
+        /// more. See `wasm_size`.
+        const GATE_AND_IMPORT: (usize, usize) = (256 << 20, 64 + 4 * 80);
+        /// How many values a function has, and how many different types are measured at once. Of small ones it takes more to see what one
+        /// needs. All together have to fit into what one program can define.
+        const LENGTHS: [(usize, usize); 4] = [(1, 40), (10, 40), (100, 8), (992, 1)];
+        /// i32, i64, f32, f64, v128, and references: to functions, to anything of JavaScript, to anything of WebAssembly, to small numbers, and
+        /// to the first type of the module.
+        const KINDS: [&[u8]; 14] = [
+            &[0x7f],
+            &[0x7e],
+            &[0x7d],
+            &[0x7c],
+            &[0x7b],
+            &[0x70],
+            &[0x6f],
+            &[0x6e],
+            &[0x6c],
+            &[0x63, 0],
+            &[0x6d],
+            &[0x6b],
+            &[0x64, 0x70],
+            &[0x64, 0x6d],
+        ];
+        /// The last four are to what can be compared, to structures, and two that are never null. With more of them V8 takes so much for a moment, while
+        /// it compiles one, that the program would have to stop.
+        const MOST_OF_THE_LAST: usize = 400;
+        /// What can come on top: 107 MiB if a table of the whole process has to grow just then, and 6 for V8's copy of the imports. The 107 are what
+        /// we count on, not a bound.
+        const ON_TOP: usize = 113 << 20;
+        /// With these in it V8 makes only something small, whatever else is there.
+        const VECTOR: &[u8] = &[0x7b];
+        if !is_alone("run::tests::the_most_expensive_instance_we_know_fits") {
+            return;
+        }
+        with_webassembly(|scope, _| {
+            evaluate(
+                scope,
+                "class None {}
+                 const small = new WebAssembly.Module(withImports(2000, 60000, 8));
+                 const names = Array.from({ length: 30 }, (_, i) => 'a' + i);
+                 const all = names.map((_, i) => new Function(...names.slice(i), ''));
+                 let count = 0;
+                 const next = () => all[Math.floor(count++ / 2000)];
+                 for (let i = 0; i < 60000; i++) next();
+                 count = 0;
+                 const one = { '': { get 0() { return next(); }, get ''() { return next(); } } };
+                 let large = new WebAssembly.Module(withImports(1, 1, 9));
+                 const make = () => new WebAssembly.Instance(large, { '': { 0: None, '': None } });
+                 make(); 0",
+            );
+            let takes = |scope: &mut v8::PinScope<'_, '_>, code: &str| {
+                // Else what is left of the shape before can go while this one is measured, and hides what it takes.
+                scope.low_memory_notification();
+                let before = malloc::held_by_all();
+                evaluate(scope, code);
+                malloc::held_by_all().saturating_sub(before)
+            };
+            let (gate, import) = GATE_AND_IMPORT;
+            // V8 keeps an entry for each type and number of parameters that an import really has.
+            let entry = takes(scope, "new WebAssembly.Instance(small, one); 0") / 60_000;
+            // For a function that is not a usual one it also compiles a piece of machine code for each type.
+            let mut most = (0, String::new());
+            for (length, types) in LENGTHS {
+                let less = length.min(MOST_OF_THE_LAST);
+                let of_all = |first: usize| {
+                    let of_all = KINDS.into_iter().filter(|kind| *kind != VECTOR).cycle();
+                    let values = of_all.skip(first).take(less).collect::<Vec<_>>();
+                    (less, values.concat())
+                };
+                let (none, compared) = ((0, Vec::new()), (less, [0x6d].repeat(less)));
+                let mut shapes = vec![
+                    (of_all(0), none.clone()),
+                    (none.clone(), of_all(0)),
+                    (of_all(0), of_all(1)),
+                    ((length, [0x70].repeat(length)), compared.clone()),
+                    ((length, [0x7d].repeat(length)), compared),
+                ];
+                for (i, kind) in KINDS.into_iter().enumerate() {
+                    let length = if i < KINDS.len() - 4 { length } else { less };
+                    shapes.push(((length, kind.repeat(length)), none.clone()));
+                    shapes.push((none.clone(), (length, kind.repeat(length))));
+                }
+                for (parameters, results) in shapes {
+                    let module = with_types(
+                        types,
+                        (parameters.0, &parameters.1),
+                        (results.0, &results.1),
+                    );
+                    let size = wasm_size::of(&module, &mut DefaultHasher::new());
+                    let bytes = v8::ArrayBuffer::new_backing_store_from_vec(module).make_shared();
+                    let bytes = v8::ArrayBuffer::with_backing_store(scope, &bytes);
+                    let global = scope.get_current_context().global(scope);
+                    let name = v8::String::new(scope, "bytes").unwrap();
+                    global.set(scope, name.into(), bytes.into()).unwrap();
+                    evaluate(scope, "large = new WebAssembly.Module(bytes); 0");
+                    let all_types = takes(scope, "make(); 0");
+                    // As many types as the program may have, and as many imports as the gate lets it have beside them.
+                    let times = wasm::MAX_TYPES / (size.types / types);
+                    let of_types = all_types / types * times;
+                    let imports = gate.saturating_sub(size.kept / types * times) / import;
+                    let of_a_program = of_types + imports * entry;
+                    if of_a_program > most.0 {
+                        most = (of_a_program, format!("{parameters:x?} -> {results:x?}"));
+                    }
+                }
+            }
+            let (most, shape) = most;
+            // Else V8 does something else here, and this says nothing.
+            assert!(entry > 50 && most > 120 << 20, "{entry}, {most}");
+            assert!(
+                most + ON_TOP < malloc::MOST_OF_AN_INSTANCE,
+                "{} MiB, {entry} for an import, {shape}",
+                most >> 20
+            );
+        });
+    }
+
+    /// To see whether a module fits, garbage is collected first. The program can be told to stop meanwhile.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_module_does_not_begin_after_a_collection_in_which_the_program_was_told_to_stop() {
+        if !is_alone(
+            "run::tests::a_module_does_not_begin_after_a_collection_in_which_the_program_was_told_to_stop",
+        ) {
+            return;
+        }
+        const HELD: usize = 252 << 20;
+        unsafe extern "C" fn stops(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                // Only once: V8 collects more than once here.
+                if !memory.is_over() {
+                    malloc::let_go(memory, HELD);
+                    memory.mark();
+                }
+            });
+        }
+        with_webassembly(|scope, memory| {
+            evaluate(scope, "const large = withImports(9000, 9000, 8); 0");
+            malloc::hold(memory, HELD);
+            assert!(!memory.is_over());
+            let all = v8::GCType::kGCTypeMarkSweepCompact;
+            scope.add_gc_epilogue_callback(stops, std::ptr::null_mut(), all);
+            evaluate(
+                scope,
+                "let why; try { new WebAssembly.Module(large) } catch (error) { why = String(error) }
+                 check(why, /has to stop/.test(why)); 0",
+            );
+        });
+    }
+
+    /// V8 can hold a lock of the whole process while it opens room for machine code, also outside of the constructors.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_is_lost_while_v8_opens_room_for_code() {
+        if !is_alone("run::tests::nobody_is_lost_while_v8_opens_room_for_code") {
+            return;
+        }
+        with_webassembly(|_, memory| {
+            let before = malloc::held_by_all();
+            memory.stop_for_all();
+            malloc::pretend_left(malloc::MOST_WORKING_MEMORY[1]);
+            assert!(!memory.has_room(1 << 20));
+            malloc::code_taken(1 << 20);
+            // It counts all the same.
+            assert!(malloc::held_by_all() >= before + (1 << 20));
+        });
+    }
+
+    /// Inside of it V8 may hold a lock that all programs need, so there it is not lost for what all have together.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_call_into_webassembly_that_has_begun_comes_to_its_end() {
+        if !is_alone("run::tests::a_call_into_webassembly_that_has_begun_comes_to_its_end") {
+            return;
+        }
+        for code in [
+            // V8 asks the program for each import.
+            "new WebAssembly.Instance(module, { '': { get 0() { stopOnce(); return none; }, '': none } })",
+            // For that it can make others, whole or not.
+            "new WebAssembly.Instance(module, { '': { get 0() {
+                 if (isStopped) return none;
+                 new WebAssembly.Module(withImports(1, 1, 8));
+                 new WebAssembly.Instance(module, { '': { 0: none, '': none } });
+                 try { WebAssembly.Instance(module, {}); } catch {}
+                 stopOnce();
+                 return none;
+             }, '': none } })",
+            // Ours asks for the options of a module before V8 begins, so there nobody could stop it just in the middle.
+            "new V8sModule(large, { get builtins() { stopOnce(); } })",
+        ] {
+            std::thread::spawn(move || {
+                with_webassembly(|scope, memory| {
+                    // One script: to compile the next one the program needs large blocks too, which it cannot have then.
+                    let code = format!(
+                        "const module = new WebAssembly.Module(withImports(1000, 1000, 8));
+                         const large = withImports(9000, 1, 7);
+                         const none = () => {{}};
+                         let isStopped = false, hadRoom = false;
+                         const stopOnce = () => {{
+                             if (isStopped) return;
+                             isStopped = true;
+                             stop();
+                             hadRoom = hasRoom();
+                         }};
+                         check('at first', hasRoom());
+                         // Two that fail first: nothing of them may stay.
+                         try {{ WebAssembly.Module(large); }} catch {{}}
+                         try {{
+                             new WebAssembly.Instance(module, {{ '': {{ get 0() {{ throw 0; }} }} }});
+                         }} catch {{}}
+                         {code};
+                         const hasRoomAfter = hasRoom();
+                         check('it was stopped', isStopped);
+                         check('in a function of its own', !hadRoom);
+                         check('after', !hasRoomAfter);
+                         0"
+                    );
+                    evaluate(scope, &code);
+                    assert!(memory.is_over());
+                });
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    /// One that began inside of another can leave the program with more than it may have elsewhere. The one around it goes on with that only if the
+    /// program need not stop, on each way that leads back into it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_instance_goes_on_with_what_one_inside_has_left() {
+        if !is_alone("run::tests::no_instance_goes_on_with_what_one_inside_has_left") {
+            return;
+        }
+        for (way, code) in [
+            // Where V8 comes to code of the program.
+            (
+                "a function",
+                "outer({ '': { get 0() { inner(); return none; }, '': none } })",
+            ),
+            (
+                "a namespace",
+                "outer({ get ''() { inner(); return { 0: none, '': none }; } })",
+            ),
+            (
+                "a Proxy",
+                "outer({ '': new Proxy({}, { get() { inner(); return none; } }) })",
+            ),
+            (
+                "a Proxy around all",
+                "outer(new Proxy({}, { get() { inner(); return all; } }))",
+            ),
+            (
+                "the start",
+                "new WebAssembly.Instance(starts, { '': { 0: inner } })",
+            ),
+            (
+                "a prototype",
+                "Reflect.construct(WebAssembly.Instance, [two, { '': all }], withPrototype(inner))",
+            ),
+            // What it can call there.
+            (
+                "one that throws",
+                "from(() => { throws(() => inner((() => { throw 0; }))); })",
+            ),
+            (
+                "one that is refused",
+                "from(() => { stop(); throws(inner); })",
+            ),
+            (
+                "one refused later",
+                "from(() => throws(() => Reflect.construct(WebAssembly.Instance, [one, { '': all }], withPrototype(stop))))",
+            ),
+            (
+                "a class",
+                "from(() => new (class extends WebAssembly.Instance {})(one, stops()))",
+            ),
+            (
+                "the function",
+                "from(() => { WebAssembly.instantiate(one, stops()); })",
+            ),
+            (
+                "a module",
+                "from(() => throws(() => Reflect.construct(WebAssembly.Module, [bytes], withPrototype(stop))))",
+            ),
+            (
+                "one more inside",
+                "from(() => outer({ '': { get 0() { inner(); return none; }, '': none } }))",
+            ),
+        ] {
+            std::thread::spawn(move || {
+                with_webassembly(|scope, memory| {
+                    // One script: see `a_call_into_webassembly_that_has_begun_comes_to_its_end`. For the same reason there are brackets around
+                    // functions: V8 compiles those at once.
+                    let code = format!(
+                        "const none = (() => {{}}), all = {{ 0: none, '': none }};
+                         const bytes = withImports(1, 1, 8);
+                         const one = new WebAssembly.Module(bytes);
+                         const two = new WebAssembly.Module(withImports(2, 2, 8));
+                         const starts = new WebAssembly.Module(Uint8Array.from([...withImports(1, 1, 0), 8, 1, 0]));
+                         const stops = ((then = none) => ({{ '': {{ get 0() {{ stop(); then(); return none; }} }} }}));
+                         const inner = (then => {{ new WebAssembly.Instance(one, stops(then)); }});
+                         const outer = imports => new WebAssembly.Instance(two, imports);
+                         const from = make => outer({{ '': {{ get 0() {{ make(); return none; }}, '': none }} }});
+                         const withPrototype = get =>
+                             Object.defineProperty(function () {{}}.bind(), 'prototype', {{ get() {{ get(); return {{}}; }} }});
+                         const throws = (make => {{ try {{ make(); }} catch {{ return; }} throw new Error('no error'); }});
+                         new WebAssembly.Instance(starts, {{ '': all }});
+                         outer({{ '': all }});
+                         {code}; 0"
+                    );
+                    assert!(!comes_to_its_end(scope, &code), "{way}");
+                    assert!(memory.is_over(), "{way}");
+                    assert!(wasm::tests::STAYS.get() >= 3, "{way}");
+                });
+            })
+            .join()
+            .unwrap();
+        }
+        // There is no other: V8 takes no value that it would have to ask for a number.
+        with_webassembly(|scope, _| {
+            evaluate(
+                scope,
+                "let isAsked = false;
+                 const value = { valueOf() { isAsked = true; return 1; }, [Symbol.toPrimitive]() { isAsked = true; return 1; } };
+                 for (const kind of [0x7f, 0x7e, 0x7d, 0x7c]) {
+                     const module = new WebAssembly.Module(
+                         Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 2, 6, 1, 0, 0, 3, kind, 0]));
+                     let error;
+                     try { new WebAssembly.Instance(module, { '': { '': value } }); } catch (e) { error = e; }
+                     check(kind, error instanceof WebAssembly.LinkError && !isAsked);
+                 } 0",
+            );
+        });
+    }
+
+    /// Nor does V8 stop a collection, and it holds such a lock there too. It can begin in the middle of an instance, so it has as much room, but
+    /// only in a program that has made one.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_collection_that_has_begun_comes_to_its_end() {
+        if !is_alone("run::tests::a_collection_that_has_begun_comes_to_its_end") {
+            return;
+        }
+        unsafe extern "C" fn stops(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                memory.stop_for_all();
+                malloc::pretend_left(malloc::MOST_WORKING_MEMORY[1]);
+                assert!(!memory.has_room(1 << 20));
+            });
+        }
+        with_webassembly(|scope, memory| {
+            // V8 needs large blocks to keep the pages of so much garbage.
+            evaluate(
+                scope,
+                "let all = Array.from({ length: 1e6 }, () => Array(20).fill(0)); all = null; 0",
+            );
+            let all = v8::GCType::kGCTypeMarkSweepCompact;
+            scope.add_gc_prologue_callback(stops, std::ptr::null_mut(), all);
+            scope.low_memory_notification();
+            assert!(memory.is_over() && !memory.has_room(1 << 20));
+        });
+    }
+
+    /// Only there it can begin with more than a program has elsewhere.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_collection_has_the_room_of_an_instance_only_if_there_was_one() {
+        if !is_alone("run::tests::a_collection_has_the_room_of_an_instance_only_if_there_was_one") {
+            return;
+        }
+        const MORE_THAN_ELSEWHERE: usize = 600 << 20;
+        unsafe extern "C" fn grows(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                malloc::hold(
+                    &running.as_ref().unwrap().control.memory,
+                    MORE_THAN_ELSEWHERE,
+                );
+            });
+        }
+        unsafe extern "C" fn shrinks(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                malloc::let_go(
+                    &running.as_ref().unwrap().control.memory,
+                    MORE_THAN_ELSEWHERE,
+                );
+            });
+        }
+        let is_lost = |makes_one: bool| {
+            let hears = on_a_thread(move |running| {
+                with_webassembly_in(running, |scope, _| {
+                    // V8 needs large blocks to keep the pages of so much garbage.
+                    evaluate(
+                        scope,
+                        "const module = new WebAssembly.Module(withImports(1, 1, 8));
+                         let all = Array.from({ length: 1e6 }, () => Array(20).fill(0)); all = null; 0",
+                    );
+                    if makes_one {
+                        evaluate(
+                            scope,
+                            "new WebAssembly.Instance(module, { '': { 0() {} } }); 0",
+                        );
+                    }
+                    let all = v8::GCType::kGCTypeMarkSweepCompact;
+                    scope.add_gc_prologue_callback(grows, std::ptr::null_mut(), all);
+                    scope.add_gc_epilogue_callback(shrinks, std::ptr::null_mut(), all);
+                    scope.low_memory_notification();
+                });
+            });
+            (hears.recv() == Ok("leaving"), hears)
+        };
+        // Of a lost one more is said later, so somebody has to listen until then.
+        let (with_one, _hears) = is_lost(true);
+        let (without, _hears) = is_lost(false);
+        assert!(!with_one && without);
     }
 
     /// With 3550 it takes V8 more than 20 MiB in one piece. V8 drops the code of an expression that is not used, and equal ones have

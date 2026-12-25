@@ -12,9 +12,10 @@ tenants,** and gets around most of what is said here. So bound how many names on
   heaps](#for-room-in-the-heaps-with-few-processes), for a [program that does not
   stop](#for-a-program-that-does-not-stop), for an [isolate made ahead](#for-an-isolate-made-ahead)
 - [Can a tenant end the runs of others?](#can-a-tenant-end-the-runs-of-others) By [not
-  stopping](#by-a-program-that-does-not-stop), by the [memory of the process](#by-the-memory-of-the-process), by
-  [working memory, machine code or heaps](#by-working-memory-machine-code-or-heaps), by the [memory of the
-  machine](#by-the-memory-of-the-machine), by [threads](#by-threads), by [the starter](#by-the-starter)
+  stopping](#by-a-program-that-does-not-stop), by programs that [work together](#by-programs-that-work-together), by the
+  [memory of the process](#by-the-memory-of-the-process), by [working memory, machine code or
+  heaps](#by-working-memory-machine-code-or-heaps), by the [memory of the machine](#by-the-memory-of-the-machine), by
+  [threads](#by-threads), by [the starter](#by-the-starter)
 - [Can a tenant wear out processes?](#can-a-tenant-wear-out-processes)
 - [Can a tenant slow others down?](#can-a-tenant-slow-others-down) By [texts](#by-pushing-out-their-source-texts), by
   [compiled forms](#by-compiled-forms), by [small blocks](#by-small-blocks-in-shared-process), by [large
@@ -319,6 +320,17 @@ the start of a process, and a run that was handed back another turn.
 
 Which programs do that is under [Programs that do not stop](api.md#programs-that-do-not-stop).
 
+### By programs that work together
+
+**In `'shared-process'` programs that work together can take the 10 seconds to finish from their neighbours too.** Many
+programs that use WebAssembly with very many imports can bring about that one of them cannot go on, and its process has
+to end, just while it holds something in V8 that all programs in the process share. A neighbour that needs it, for
+example to make an instance of WebAssembly, then stands still until the process ends, and its run is `'lost'`, however
+little it had left to do. One that does not need it has its 10 seconds as always. One tenant with several runs at once
+is enough, and isotape has no limit against it yet ([#396](https://github.com/rifty-labs/isotape/issues/396)). It can
+happen too when all in the process hold [more than 3 GiB of working memory](memory.md#why-did-a-run-end-with-lost). In
+the default placement only runs of the same tenant are in that process.
+
 ### By the memory of the process
 
 When a process has more memory than [its bound](api.md#a-whole-process-has-a-bound), programs in it end. **In
@@ -433,9 +445,9 @@ So a tenant that does its worst can hold this much in its own name, with the def
 | `'process-per-tenant'` | at most 8, each with a run of its own that goes on | up to about 2 GiB each, together about 11 GiB, because it has only 8 runs for all of them | nothing more: its 8 runs are in them |
 
 How that adds up: a process is worn out when programs have left more than 256 MiB. Those at work in it then go on,
-whoever's they are, and each can leave up to 256 MiB more, or [576](api.md#programs-that-do-not-stop) in rare cases. We
-measured 600 to 800 MiB where a tenant had one program at a time, and almost 2 GiB where it had 8 at once, each with
-some seconds of `cpuMs`. The other figures are calculated.
+whoever's they are, and each can leave up to 256 MiB more, or [896](memory.md#why-did-a-run-end-with-lost) in rare
+cases. We measured 600 to 800 MiB where a tenant had one program at a time, and almost 2 GiB where it had 8 at once,
+each with some seconds of `cpuMs`. The other figures are calculated.
 
 Each lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and
 what [a late process](#for-a-process) adds to that. A lower `maxRunsPerTenant` or `cpuMs` makes it less, a shorter

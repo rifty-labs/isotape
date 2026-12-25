@@ -108,6 +108,7 @@ impl Table {
     }
 
     fn lock(&self) -> MutexGuard<'_, Entries> {
+        malloc::reach_ahead();
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -116,6 +117,11 @@ impl Table {
     fn lock_unless_empty(&self) -> Option<MutexGuard<'_, Entries>> {
         (self.len.load(Ordering::Relaxed) > 0).then(|| self.lock())
     }
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn lock_for_tests() -> impl Sized {
+    BUFFERS.lock()
 }
 
 fn bucket(start: usize) -> usize {

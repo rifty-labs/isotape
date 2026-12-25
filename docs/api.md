@@ -190,7 +190,7 @@ For one worker process, with programs that use all they may, and the defaults:
 |---|---|---|---|---|
 | Heaps | `heapMiB` + 48 MiB for each run at once | 0.2 GiB | 1.4 GiB | 3.4 GiB |
 | Buffers | `buffersMiB` for each run at once | 0.1 GiB | 1 GiB | 2.5 GiB |
-| [Working memory of V8](memory.md#what-is-working-memory) | 576 MiB for each run at once, and 3 GiB at most | 0.6 GiB | 3 GiB | 3 GiB |
+| [Working memory of V8](memory.md#what-is-working-memory) | 576 MiB for each run at once, and 3 GiB at most, with [one exception](memory.md#why-did-a-run-end-with-lost) | 0.6 GiB | 3 GiB | 3 GiB |
 | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB | 0.5 GiB |
 | [Small blocks that threads keep](memory.md#what-are-the-small-blocks-that-threads-keep), with the memory around them | 31 MiB for each run at once, and 109 MiB for V8's own threads, on a Mac with an Apple chip 116 | 0.1 GiB | 0.3 GiB | 0.7 GiB |
 | All else: gaps that freed buffers leave, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB | 0.5 GiB |
@@ -856,7 +856,8 @@ What happens then:
 - **In the default placement,** if the thread of the program is not back 5 seconds after the stop, or is known to be
   stuck before that, the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds
   to finish; those that do not are `'lost'`. In `'shared-process'` it is one second instead of 5, and the others can be
-  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop).
+  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). There are
+  [cases](neighbours.md#by-programs-that-work-together) in which they do not get their 10 seconds.
 - So a stopped program can keep a processor and all its memory, with the [shared bytes](#shared-bytes) it was given, for
   15 seconds at most. If it stood still for an isolate made ahead after the stop, but before its run has ended for you,
   up to 5 seconds of [that wait](neighbours.md#for-an-isolate-made-ahead) come on top.
@@ -878,9 +879,10 @@ Which programs do that:
   `WebAssembly.Table` of ten million functions, or modules that export names from one another in a chain of ten thousand
   and more. If it passes the limit and does not come to its end soon after, its run reports `'memory'`, and its process
   ends as above.
-- **One that takes more than 512 MiB of working memory** (576 if it does so in small pieces) inside a function of V8's
-  that does not stop when told, or that was told to stop and asks for more while all in the process hold [more than 3
-  GiB of it](memory.md#why-did-a-run-end-with-lost).
+- **One that takes more than 512 MiB of working memory** (576 if it does so in small pieces or for a collection, and 896
+  in an instance of WebAssembly, or in a collection once it has begun one) inside a function of V8's that does not stop
+  when told, or that was told to stop and asks for more while all in the process hold [more than 3 GiB of
+  it](memory.md#why-did-a-run-end-with-lost).
 - **One with a large full heap, or with a small part of a processor.** The end needs time: V8 may collect all garbage of
   the full heap twice before the program sees that it is stopped, and if that takes more than 5 seconds, or one in
   `'shared-process'`, the process ends. With `cpu: 200m` in Kubernetes that takes five times as long: [what we
@@ -1446,7 +1448,8 @@ points an honest one can cause the same without meaning to.
 - read the data of all others, call your functions and forge results in their name, if it knows [a hole in
   V8](../README.md#when-v8-has-a-hole) that is still open;
 - [end the process for all](neighbours.md#by-a-program-that-does-not-stop), again and again, with a program that does
-  not stop or fills its memory in one step: runs that need more than 10 seconds then are `'lost'`;
+  not stop or fills its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its
+  programs [work together](neighbours.md#by-programs-that-work-together), also some that need less;
 - [end all runs of the process](neighbours.md#by-the-memory-of-the-process) by its memory, once in its own name, and
   under new names again and again. All tenants that were there then have processes of their own for a while;
 - make a run of another that keeps its own limits end with
@@ -1707,10 +1710,11 @@ It works as in a browser, with these differences:
   passes the bound, the run ends with `limit: 'memory'`, also during `WebAssembly.validate`. **Machine code counts until
   the program ends, also of modules that are gone:** compile a module once and make instances of it, not the same module
   again and again.
-- **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types. One more is a `RangeError`
-  that says which. Attempts count: `WebAssembly.validate` as compiling, a module or an instance that failed, and those
-  that are gone. The types of a module count each time it is compiled. A `WebAssembly.Tag` counts as 25 types, so a
-  program that defines nothing else can make 1,008.
+- **A program can compile 256 modules, make 16,384 instances** and define about 26,000 types, or about 350 types of
+  functions with a thousand parameters each, or 130 with a thousand results. One more is a `RangeError` that says which.
+  Attempts count: `WebAssembly.validate` as compiling, a module or an instance that failed, and those that are gone. The
+  types of a module count each time it is compiled. A `WebAssembly.Tag` counts as 25 types, so a program that defines
+  nothing else can make 1,008.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
@@ -1722,6 +1726,9 @@ It works as in a browser, with these differences:
   function given for it. When there is too much of any, isotape replaces the process; for the runs in it see
   [there](neighbours.md#can-a-tenant-wear-out-processes). Until then the types of earlier programs can take about 1 MiB
   from the heap of a run that uses WebAssembly.
+- **`WebAssembly.Module`, `Instance` and `Tag` have a function of isotape's in front.** In `error.stack` a call of one
+  has two lines more, `at … (isotape/WebAssembly:…)`, of which your service sees none in `result.error.stack`. The
+  options of a module are read before its bytes.
 - An object of WebAssembly's own, a struct or an array of its garbage collector, is not a value that can leave the
   program: a result or an argument with one in it is a `TypeError`.
 

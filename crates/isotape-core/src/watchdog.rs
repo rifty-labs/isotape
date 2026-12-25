@@ -30,7 +30,14 @@ static WATCHED: Mutex<Watched> = Mutex::new(Watched {
 static THREAD: OnceLock<Thread> = OnceLock::new();
 
 fn lock() -> MutexGuard<'static, Watched> {
+    // Also from the thread of a program, at any depth of its stack.
+    malloc::reach_ahead();
     WATCHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn lock_for_tests() -> impl Sized {
+    lock()
 }
 
 /// Starts the thread, if there is none yet.
