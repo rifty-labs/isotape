@@ -286,7 +286,7 @@ fn nobody_goes_for_what_programs_have_left_that_are_gone() {
     let mut service = with_little_room(1);
     // They leave up to 450 MiB, and with what this one may have there is room for that.
     let neighbour = service.start(&Job {
-        buffers_mib: 320,
+        buffers_mib: 224,
         ..job(2, WAITS)
     });
     let call = service.call_of(neighbour);

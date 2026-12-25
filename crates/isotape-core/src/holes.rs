@@ -227,7 +227,7 @@ impl Picture {
                 }
             }
         }
-        let unseen = small.count();
+        let unseen = small.count(&used);
 
         let mut numbers = HashMap::new();
         let tenants_of: Vec<usize> = programs
@@ -334,7 +334,8 @@ impl Picture {
         self.tenants.get(&tenant).copied().unwrap_or_default()
     }
 
-    /// What only blocks keep whose programs are gone, and the tenant with the most of it. Nobody frees them.
+    /// What only blocks keep whose programs are gone, and the tenant with the most of it. Nobody frees them. It is less if
+    /// many of them lie together, see [`Unseen::times`].
     pub(crate) fn left(&self) -> Option<Left> {
         let bytes = self.left.values().sum();
         let most = self.left.iter().map(|(tenant, bytes)| (*bytes, *tenant));
@@ -364,11 +365,10 @@ impl There {
 /// Blocks that stand for others of their size: only by chance does `malloc` look at a small one.
 ///
 /// Of 41 blocks of 100 bytes one is looked at. If each keeps a run of its own, there are 40 more such runs; if they lie
-/// together, there is one. How often two are found in one run tells which. With `n` blocks in each, the runs with one that is
-/// looked at are `n / 40` times those with none, and those with two are `(n - 1) / 80` times those with one.
+/// together, there is one. How often two and three are found in one run tells which, see [`Runs::part`].
 ///
-/// So a run with just one of them stands for others like it: 40 divided by `n`. If we know of nothing else in its place, that is
-/// so for the places of those as well, and nothing has counted them yet.
+/// So a run with just one of them stands for others like it. If we know of nothing else in its place, that is so for the places of
+/// those as well, and nothing has counted them yet.
 struct Small {
     places: Vec<Seen>,
     /// By the place where a run begins, in shortest runs. Nearly: a longer one can begin elsewhere.
@@ -400,6 +400,11 @@ impl Seen {
         };
     }
 
+    /// Whether there is one, and nothing else that we know of among the `used` bytes in its place.
+    fn is_alone(&self, used: u32) -> bool {
+        self.count == 1 && used == self.bytes
+    }
+
     /// How many are not looked at for each one that is.
     fn others(&self) -> f64 {
         f64::from(self.bytes) / self.of.2.size as f64 - 1.0
@@ -423,13 +428,17 @@ impl Small {
         self.runs[begins % count].add(of, block.bytes);
     }
 
-    fn count(self) -> Unseen {
-        let mut found: HashMap<Kind, (f64, f64)> = HashMap::new();
+    /// `used`: the bytes in use that we know of, by place.
+    fn count(self, used: &[u32]) -> Unseen {
+        let mut found: HashMap<Kind, Runs> = HashMap::new();
         for run in self.runs.iter().filter(|run| !run.is_mixed) {
-            match run.count {
-                1 => found.entry(run.of).or_default().0 += 1.0,
-                2 => found.entry(run.of).or_default().1 += 1.0,
-                _ => {}
+            if let 1..=3 = run.count {
+                found.entry(run.of).or_default().by_count[run.count as usize - 1] += 1.0;
+            }
+        }
+        for (seen, used) in self.places.iter().zip(used) {
+            if seen.is_alone(*used) {
+                found.entry(seen.of).or_default().alone += 1.0;
             }
         }
         Unseen {
@@ -439,22 +448,60 @@ impl Small {
     }
 }
 
+/// What was found of one kind.
+#[derive(Clone, Copy, Default)]
+struct Runs {
+    /// How many runs there are in which one block is looked at, and two, and three.
+    by_count: [f64; 3],
+    /// Those with one that have a place of their own.
+    alone: f64,
+}
+
+impl Runs {
+    /// A block that is alone in its place stands for `others`. Which part of these keeps a run of its own?
+    ///
+    /// If all runs have about as many blocks, `n`, then those with two are `(n - 1) / 2 / others` times those with one, and one
+    /// in `n` is the part. But some can be dense beside many with a single block. Three in one run are only found
+    /// in dense ones; and where blocks are found by chance, the runs with one are two thirds of the square of those with two by
+    /// those with three. If there are more, the rest have one block each, and those are the ones that are alone.
+    ///
+    /// Three are found seldom, and one more or less changes much. A program can be stopped for this, so it must not be too much:
+    /// not all of them count.
+    fn part(self, others: f64) -> f64 {
+        let [ones, twos, threes] = self.by_count;
+        let threes = threes - 2.0 * threes.sqrt();
+        let dense = if threes > 0.0 {
+            ones.min(twos * twos / threes * 2.0 / 3.0)
+        } else {
+            ones
+        };
+        let in_each = 1.0 + 2.0 * twos * others / dense.max(1.0);
+        let single = (ones - dense).min(self.alone);
+        (single + (self.alone - single) / in_each) / self.alone
+    }
+}
+
 struct Unseen {
     places: Vec<Seen>,
-    /// The runs in which one is looked at, and two.
-    found: HashMap<Kind, (f64, f64)>,
+    found: HashMap<Kind, Runs>,
 }
 
 impl Unseen {
     /// For how many places this one counts, in which `used` bytes are in use that we know of.
     fn times(&self, place: usize, used: u32) -> f64 {
         let seen = &self.places[place];
-        if seen.count != 1 || used != seen.bytes {
+        if !seen.is_alone(used) {
             return 1.0;
         }
-        let (ones, twos) = self.found.get(&seen.of).copied().unwrap_or_default();
-        let in_each = 1.0 + 2.0 * twos * seen.others() / ones.max(1.0);
-        1.0 + seen.others() / in_each * (seen.of.2.bytes as f64 / RUN as f64)
+        let (_, is_closed, run) = seen.of;
+        // What is left stops nobody, but if it is more than we know, all have to go in the end. So here it is the most that
+        // it can be: each of them keeps a run.
+        let part = if is_closed {
+            1.0
+        } else {
+            self.found[&seen.of].part(seen.others())
+        };
+        1.0 + seen.others() * part * (run.bytes as f64 / RUN as f64)
     }
 }
 
@@ -691,16 +738,10 @@ mod tests {
         const SIZE: usize = 128;
         // How many MiB are left if there are so many blocks in each place of 512 MiB, spread over its runs.
         let left = |in_each: usize| {
-            let mut random = 1_u64;
-            let mut is_seen = || {
-                random = random
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                (random >> 33) % 4096 < SIZE as u64
-            };
+            let mut random = Random(1);
             let picture = Picture::draw(Vec::new(), &PastOf::new(), |show| {
                 for place in 0..512 * MIB / RUN {
-                    for n in (0..in_each).filter(|_| is_seen()) {
+                    for n in (0..in_each).filter(|_| random.is_seen(SIZE)) {
                         show(Block {
                             bytes: 4096,
                             ..closed(1, place * RUN + n % 4 * SHORTEST + n / 4 * SIZE, SIZE)
@@ -710,10 +751,12 @@ mod tests {
             });
             mib(picture.left().unwrap().bytes)
         };
-        for (in_each, expected) in [(1, 128), (2, 256), (4, 512), (10, 512), (32, 512)] {
+        for (in_each, expected) in [(1, 128), (2, 256), (4, 512)] {
             let part = left(in_each) as f64 / f64::from(expected);
             assert!((0.8..=1.2).contains(&part), "{in_each}: {part}");
         }
+        // Several in each run: it may count as more, and not as less.
+        assert!(left(16) >= 512);
         // They fill the place, so there is next to no gap.
         assert!(left(RUN / SIZE) < 80);
     }
@@ -729,13 +772,113 @@ mod tests {
                     ..closed(1, place * RUN + n * size, size)
                 });
             };
-            // One in 32 places: 400 MiB with a quarter of each kept. And 25 MiB in which there are two in most places.
+            // One in 32 places: 400 MiB with a quarter of each kept. And 25 MiB with one beside the other.
             (0..200).for_each(|place| small(place * 32, 0, 128));
+            let mut random = Random(1);
             for place in 6400..6800 {
-                (0..=place % 3).for_each(|n| small(place, n, 64));
+                (0..RUN / 64)
+                    .filter(|_| random.is_seen(64))
+                    .for_each(|n| small(place, n, 64));
             }
         });
         let left = mib(picture.left().unwrap().bytes);
-        assert!((110..=140).contains(&left), "{left}");
+        assert!((90..=130).contains(&left), "{left}");
+    }
+
+    /// Who keeps one block in each run could take some runs with many beside them, which cost little, to look like one with
+    /// few runs. It is the same for what is left and for a program that is there.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn dense_runs_do_not_hide_those_with_one_block_of_the_same_size() {
+        const SIZE: usize = 128;
+        // 256 MiB with one in each run, and 32 MiB with a quarter of all places in use.
+        let (lonely, dense) = (256 * MIB / SHORTEST, 32 * MIB / SHORTEST);
+        let runs = (0..lonely)
+            .map(|run| (run, 1))
+            .chain((0..dense).map(|run| (lonely + run, 32)));
+        for seed in 1..=20 {
+            let mut random = Random(seed);
+            let seen: Vec<usize> = runs
+                .clone()
+                .flat_map(|(run, blocks)| (0..blocks).map(move |n| run * SHORTEST + n * SIZE))
+                .filter(|_| random.is_seen(SIZE))
+                .collect();
+            let show = |is_closed| {
+                let seen = &seen;
+                move |show: &mut dyn FnMut(Block)| {
+                    for address in seen {
+                        show(Block {
+                            bytes: 4096,
+                            is_closed,
+                            ..closed(1, *address, SIZE)
+                        });
+                    }
+                }
+            };
+            let left = Picture::draw(Vec::new(), &PastOf::new(), show(true))
+                .left()
+                .unwrap();
+            assert!(
+                (230..=350).contains(&mib(left.bytes)),
+                "{seed}: {}",
+                mib(left.bytes)
+            );
+
+            let keeps = program(1);
+            let all = blocks(0, 1024, 288 * MIB);
+            take(&keeps, all.clone());
+            seen.iter()
+                .for_each(|address| keeps.holes.add(*address, SIZE, 4096));
+            free(&keeps, all);
+            let picture = Picture::draw(vec![keeps.clone()], &PastOf::new(), show(false));
+            let (keeps, _) = of(&picture, &keeps);
+            assert!((80..=400).contains(&keeps), "{seed}: {keeps}");
+        }
+    }
+
+    /// An honest program with some blocks in each run has no more for it than there is.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn a_few_blocks_in_each_run_do_not_count_as_one_in_many() {
+        const SIZE: usize = 128;
+        for seed in 1..=20 {
+            let mut random = Random(seed);
+            let keeps = program(1);
+            let all = blocks(0, 1024, 64 * MIB);
+            take(&keeps, all.clone());
+            let in_each = (0..64 * MIB / SHORTEST).flat_map(|run| (0..10).map(move |n| (run, n)));
+            let seen: Vec<usize> = in_each
+                .filter(|_| random.is_seen(SIZE))
+                .map(|(run, n)| run * SHORTEST + n * SIZE)
+                .collect();
+            seen.iter()
+                .for_each(|address| keeps.holes.add(*address, SIZE, 4096));
+            free(&keeps, all);
+            let picture = Picture::draw(vec![keeps.clone()], &PastOf::new(), |show| {
+                for address in &seen {
+                    show(Block {
+                        bytes: 4096,
+                        is_closed: false,
+                        ..closed(1, *address, SIZE)
+                    });
+                }
+            });
+            let (keeps, _) = of(&picture, &keeps);
+            assert!((45..=95).contains(&keeps), "{seed}: {keeps}");
+        }
+    }
+
+    /// The same numbers each time.
+    struct Random(u64);
+
+    impl Random {
+        /// Whether `malloc` would look at a block of `size`.
+        fn is_seen(&mut self, size: usize) -> bool {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % 4096 < size as u64
+        }
     }
 }

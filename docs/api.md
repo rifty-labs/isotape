@@ -743,7 +743,7 @@ Whole numbers:
     whose cache grows at the right moment. The process stays within its bound, but this can happen again in the next one, for
     as long as you let the hostile tenant run. Use the default placement where that matters.
   - Blocks that V8 keeps of programs that have [ended](#placement) can lie between gaps too, and nobody can be stopped for those. If
-    there are more than about 256 MiB of such gaps, and less than 256 MiB are free up to the bound, the process takes no more runs and those in it go on.
+    there can be more than 256 MiB of such gaps, and less than 256 MiB are free up to the bound, the process takes no more runs and those in it go on.
     Only what these take after that can still bring it to the bound.
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
