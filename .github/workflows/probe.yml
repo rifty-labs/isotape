@@ -34,7 +34,7 @@ jobs:
         env:
           RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
         run: |
-          git worktree add -q --detach "$RUNNER_TEMP/plain" d399dd8b76b9ac2981483364d9f54fc28d6db50f
+          git worktree add -q --detach "$RUNNER_TEMP/plain" 21c54a8624aeef1a3faeccf282eccef3c6df85bd
           cd "$RUNNER_TEMP/plain" && cargo build --locked --release -p isotape-bench -p isotape-worker
       - name: Measure
         env:

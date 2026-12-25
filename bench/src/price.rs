@@ -21,7 +21,7 @@ use crate::{BUILDS, build, sys};
 const LAUNCHES: usize = 12;
 const WARM_UP: usize = 30;
 /// Each is all sides forwards and then all backwards, and begins with another side.
-const ROUNDS: usize = 3;
+const ROUNDS: usize = 6;
 const PER_TURN: usize = 10;
 /// Programs that wait at the same time in one process.
 const WAITING: usize = 32;
