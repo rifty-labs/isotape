@@ -498,6 +498,19 @@ scenes! {
         }
     }
 
+    /// V8 keeps what it had open, and may not look for that again by itself.
+    #[cfg(feature = "ptrcomp")]
+    fn what_a_state_leaves_that_no_run_came_for_is_looked_after() {
+        let state = state_from_elsewhere("globalThis.all = Array.from({ length: 300_000 }, (_, i) => ({ i, all: [i] }))");
+        load_ahead(&state, &large()).unwrap();
+        assert!(has_spare());
+        assert!(!is_looking_after_kept_pages());
+        drop(state);
+        assert!(!has_spare());
+        assert_eq!(counts().spares_dropped, 1);
+        assert!(is_looking_after_kept_pages());
+    }
+
     /// It was a guess. No other run need come for it, so its memory goes at once.
     fn a_first_run_of_another_kind_makes_a_state_go_that_was_loaded() {
         let state = state_from_elsewhere("globalThis.one = 1");

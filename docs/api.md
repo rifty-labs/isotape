@@ -902,7 +902,9 @@ Whole numbers:
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
-  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+  to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest. Before that V8 collects all of its garbage. That is done
+  for one program of the process after another, so one that has more than its part can wait here for others that have too, each time for as long as V8 needs for
+  the heap of one of them. That counts for its `wallMs`, and it can be stopped meanwhile. A program within its part never waits for this.
   Its `heapMiB` and 48 MiB more of these addresses are its part: it is not stopped because others need them, but in [rare cases](#placement) it finds no place for them. When it is stopped, V8 often needs
   a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
   only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. In [the bound of the whole process](#limits) it is part of the 512 MiB for all else. If it is not free, or the program needs

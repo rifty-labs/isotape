@@ -747,6 +747,7 @@ pub(crate) fn lose_this_thread(why: Lost) -> ! {
     if !is_a_runs.unwrap_or(false) && !IS_FOR_NO_RUN.get() {
         die_outside(why);
     }
+    heap::this_thread_is_lost();
     hand_over(why);
     loop {
         thread::park();

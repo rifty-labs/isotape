@@ -330,6 +330,12 @@ pub(crate) fn let_go() {
     lock().drop_spare();
 }
 
+/// An isolate that was made ahead is about to go, and no run had it. V8 keeps its pages, and may just have looked for some to close.
+pub(crate) fn goes_unused() {
+    counts::spare_dropped();
+    kept_pages::pages_were_left();
+}
+
 /// Whether it has to go and is not gone yet.
 pub(crate) fn is_going() -> bool {
     lock().place == Place::Unwanted
@@ -618,7 +624,7 @@ impl Spare {
                 }
                 Place::Unwanted => {
                     drop(state);
-                    counts::spare_dropped();
+                    goes_unused();
                     // Runs that wait hear of it from `Reserved`.
                     return None;
                 }
@@ -700,7 +706,7 @@ impl Spare {
         };
         if is_full.get() {
             // The run makes its own, and is stopped there if its limit is too small.
-            counts::spare_dropped();
+            goes_unused();
             heap::give_up(spare);
             return None;
         }
@@ -1238,6 +1244,26 @@ pub(crate) mod tests {
         assert!(Spare::make(reserved(Some(&state))).is_none());
         heap::tests::leave_one_place(LARGEST_STATE);
         assert!(Spare::make(reserved(Some(&state))).is_some());
+    }
+
+    /// The largest object has a place, but not beside the state of the run. So the isolate that is there for others goes first.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn one_goes_before_a_run_loads_a_state_that_has_no_place() {
+        if !is_alone("spare::tests::one_goes_before_a_run_loads_a_state_that_has_no_place") {
+            return;
+        }
+        let state = crate::snapshot::tests::large();
+        lock().is_wanted = true;
+        let spare = std::thread::spawn(|| about_to_make_one().make().is_none());
+        while !has_spare() {}
+        heap::tests::leave_one_place(0);
+        let (says, ended) = mpsc::channel();
+        let program = Program::new("export default m.size").snapshot(&state);
+        let _run = crate::start(program, OnCall(says, || ())).unwrap();
+        ended.recv().unwrap();
+        assert_eq!(counts::counts().spares_dropped, 1);
+        assert!(spare.join().unwrap(), "it was not for this run");
     }
 
     /// The pages that V8 keeps can be in the only place there is. While it gives them back somebody may come who needs the room.

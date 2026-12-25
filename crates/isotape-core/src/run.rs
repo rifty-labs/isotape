@@ -555,13 +555,13 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     // If it has to wait, or the range is short, the isolate that is here goes first, unless the process is leaving. The run makes one when there is room.
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
-            counts::spare_dropped();
+            spare::goes_unused();
             heap::give_up(spare);
         }
     });
     let Some(share) = share else {
         if spare.is_some() {
-            counts::spare_dropped();
+            spare::goes_unused();
         }
         // The isolate goes after the outlet, for which others may wait.
         drop(program);
@@ -586,12 +586,18 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 // A thread can be lost while it waits, and mostly that isolate goes for just that reason: see `heap::For`.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
-                    && (!heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
-                        || heap::is_leaving())
                 {
-                    heap::wait_until_it_is_said(is_cancelled);
-                    running.end_unstarted(Outcome::NotBegun);
-                    return false;
+                    // Nobody has told it to go if the largest object still has a place.
+                    if heap::can_have_a_place(state.held().addresses) {
+                        spare::let_go();
+                    }
+                    if !heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
+                        || heap::is_leaving()
+                    {
+                        heap::wait_until_it_is_said(is_cancelled);
+                        running.end_unstarted(Outcome::NotBegun);
+                        return false;
+                    }
                 }
                 let Some(room) = Room::make(&share, is_cancelled) else {
                     running.end_unstarted(Outcome::NotBegun);
