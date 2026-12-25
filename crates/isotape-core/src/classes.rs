@@ -398,6 +398,11 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
     // A program may have run in here before. V8 notes at the class of `{}` which others came from it, up to a bound, and
     // behind that each object gets a class of its own. So nothing here counts on one class for two objects with names.
     let expected = [
+        // The build compares the version of the crate's bindings. The archive that is linked can be of another.
+        (
+            "another version",
+            v8::V8::get_version() == v8::VERSION_STRING,
+        ),
         ("the class", have_one_class(none, also_none)),
         ("the class with a name", !have_one_class(one, none)),
         ("the class of other names", !have_one_class(one, other)),
