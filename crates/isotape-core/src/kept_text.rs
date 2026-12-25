@@ -11,6 +11,9 @@ use crate::text::Text;
 /// said already. So none is made for a program that runs once, and none waits for it. Once it is there, V8
 /// compiles only functions that were never called before.
 ///
+/// The message `ended` of a run after which one is made says so, and [`Outlet::back`](crate::Outlet::back) comes when it is done.
+/// Whoever counts what a tenant has at work counts the run until then.
+///
 /// V8 cannot be stopped while it makes a form. So one is made only if there are at most 16 MiB on the heap of the
 /// program then, and at most 4 times the bytes of the text and 4 KiB are kept.
 ///
@@ -52,6 +55,17 @@ struct Form {
     is_being_made: bool,
     /// It was too large, or V8 refused it. Another try would cost the same for nothing.
     is_given_up: bool,
+}
+
+impl Form {
+    /// Whether to make one after a run from `base`.
+    fn wants(&self, base: &Base) -> bool {
+        // Also one from another state, as long as that is there. Or runs from two states could have forms made for
+        // ever, each in place of the other.
+        let has_one = (self.kept.as_ref()).is_some_and(|(from, _)| from == base || from.is_there());
+        let came_before = self.last.as_ref() == Some(base);
+        came_before && !has_one && !self.is_being_made && !self.is_given_up
+    }
 }
 
 /// Whom a form is for: programs of one tenant, in isolates that started from one state.
@@ -113,15 +127,21 @@ impl KeptText {
         (made_from == base).then(|| bytes.clone())
     }
 
+    /// Whether [`wants_form`](Self::wants_form) would say so now.
+    pub(crate) fn may_want_form(&self, base: &Base) -> bool {
+        self.lock().wants(base)
+    }
+
+    /// A run came to a result without a form, and none is made now.
+    pub(crate) fn came(&self, base: &Base) {
+        self.lock().last = Some(base.clone());
+    }
+
     /// A run came to a result without a form. Whether to make one now: then [`keep`](Self::keep) has to follow.
     pub(crate) fn wants_form(&self, base: &Base) -> bool {
         let mut form = self.lock();
-        // Also one from another state, as long as that is there. Or runs from two states could have forms made for
-        // ever, each in place of the other.
-        let has_one = (form.kept.as_ref()).is_some_and(|(from, _)| from == base || from.is_there());
-        let came_before = form.last.as_ref() == Some(base);
+        let wants = form.wants(base);
         form.last = Some(base.clone());
-        let wants = came_before && !has_one && !form.is_being_made && !form.is_given_up;
         form.is_being_made |= wants;
         wants
     }
