@@ -226,9 +226,9 @@ async function playNewTenants(seed: number, seen: ReturnType<typeof watchSteps>)
     else if (what === 1) cancel();
     else if (what < 6) run();
     else {
-      // The next tenant finds one that is up, with what it was sent.
+      // The next tenant finds one that is up, with what it was sent. There is none once all processes are gone, also those that end just now.
       await Promise.all(results);
-      if (pool.state.processes.size > 0) await until(() => pool.state.spare?.isReady === true);
+      await until(() => pool.state.processes.size === 0 || pool.state.spare?.isReady === true);
       run();
     }
     seen.look();
