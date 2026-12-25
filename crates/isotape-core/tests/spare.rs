@@ -508,6 +508,15 @@ scenes! {
         assert_eq!((cost, has_one), ([1, 1, 1], false));
     }
 
+    /// Also if it is from the same state, and wants the same kept.
+    fn a_first_run_with_another_heap_makes_a_state_go_that_was_loaded() {
+        first_run_with_other_limits(Limits { heap_bytes: 17 * MIB, ..small() });
+    }
+
+    fn a_first_run_with_other_buffers_makes_a_state_go_that_was_loaded() {
+        first_run_with_other_limits(Limits { array_buffer_bytes: 127 * MIB, ..small() });
+    }
+
     /// Nor does what the service wants for this run have to be the same.
     fn a_first_run_that_nothing_is_kept_for_makes_a_state_go_that_was_loaded() {
         let state = state_from_elsewhere("globalThis.one = 1");
@@ -999,6 +1008,18 @@ fn waits(program: Program) -> (Run, mpsc::Receiver<u32>) {
 }
 
 /// For states of some MiB.
+fn first_run_with_other_limits(limits: Limits) {
+    let state = state_from_elsewhere("globalThis.one = 1");
+    load_ahead(&state, &small()).unwrap();
+    assert!(has_spare());
+    let run = program("export default one")
+        .snapshot(&state)
+        .limits(limits);
+    let (ended, cost, has_one) = cost(run.keep_ready(KeepReady::Everything));
+    ended.assert_value("1");
+    assert_eq!((cost, has_one), ([1, 1, 1], false));
+}
+
 fn large() -> Limits {
     Limits {
         heap_bytes: 128 * MIB,
