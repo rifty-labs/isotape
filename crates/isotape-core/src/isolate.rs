@@ -338,7 +338,7 @@ unsafe extern "C" fn collected(
     let is_full = kind == FULL_COLLECTION;
     let mut after = watched.share.collected(&mut isolate, is_full);
     if after == After::CollectAllNow {
-        // V8 lets a callback collect garbage, and calls none of ours for that.
+        // V8 lets a callback collect garbage, and calls neither this one nor `collecting` for that.
         watched.collecting(true);
         isolate.low_memory_notification();
         after = watched.share.collected_now(&mut isolate);

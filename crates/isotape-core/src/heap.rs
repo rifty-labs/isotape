@@ -125,13 +125,12 @@ impl Heap {
         cfg!(feature = "ptrcomp") && self.taken + more + nobodys() > ROOM
     }
 
-    /// The same, if each program has no more than it is sure to have. [`UNSURE`] comes off what the shares are charged
-    /// for, and does not go on top of what is nobody's: if the shares are charged for more than is open, some of it is not there.
+    /// The same, if what programs have on top of their shares is as much as it can be. That is no more than what they
+    /// seem to have there, [`BEYOND`]. Nor is it more than what is open and not [`SURE`] to be within a share. One of the two
+    /// alone is too much by all that we do not know of programs that keep to their shares, or of one that does not.
     fn may_be_short(&self, more: usize) -> bool {
-        let sure = CHARGED
-            .load(Ordering::Acquire)
-            .saturating_sub(UNSURE.load(Ordering::Relaxed));
-        cfg!(feature = "ptrcomp") && self.taken + more + open_beyond(sure) > ROOM
+        let beyond = open_beyond(SURE.load(Ordering::Acquire)).min(BEYOND.load(Ordering::Relaxed));
+        self.is_short(more) || cfg!(feature = "ptrcomp") && self.taken + more + beyond > ROOM
     }
 
     /// Whether the spare isolate has to go. Call [`spare::let_go`] without the lock then.
@@ -400,6 +399,8 @@ impl Claim {
             since: Cell::new(0),
             marked: Cell::default(),
             charged: Cell::new(0),
+            sure: Cell::new(0),
+            beyond: Cell::new(0),
             unsure: Cell::new(0),
             has_begun: Cell::new(false),
             is_collecting: Cell::new(false),
@@ -407,6 +408,7 @@ impl Claim {
             is_past_limit: Cell::new(false),
             pages_after_stop: Cell::new(0),
             had_after_stop: Cell::new(None),
+            is_stopped_now: Cell::new(false),
             lifted: Cell::new(0),
             is_last_lift: Cell::new(false),
             refused: Cell::new(0),
@@ -465,7 +467,11 @@ pub(crate) struct Share {
     marked: Cell<Range<usize>>,
     /// Its part of [`CHARGED`]. Never more than `addresses` and `more` together.
     charged: Cell<usize>,
-    /// Its part of [`UNSURE`].
+    /// Its part of [`SURE`].
+    sure: Cell<usize>,
+    /// Its part of [`BEYOND`].
+    beyond: Cell<usize>,
+    /// How much of `known_addresses` it may not have.
     unsure: Cell<usize>,
     /// Everything the program starts from is there.
     has_begun: Cell<bool>,
@@ -479,6 +485,8 @@ pub(crate) struct Share {
     /// The addresses it had when V8 first collected garbage after the stop, or later in
     /// [`collected_now`](Self::collected_now).
     had_after_stop: Cell<Option<usize>>,
+    /// [`collected_now`](Self::collected_now) has said that the program has to stop.
+    is_stopped_now: Cell<bool>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
     lifted: Cell<usize>,
     /// The program is stopped, and V8 gets no other limit.
@@ -509,21 +517,20 @@ pub(crate) enum After {
 impl Share {
     /// `addresses` are open for this program. What is beyond its share stays nobody's.
     fn charge(&self, addresses: usize) {
-        let charged = addresses.min(self.addresses + self.more.get());
-        let before = self.charged.replace(charged);
-        // After what V8 has opened was counted, and `nobodys` reads in the other order. So a piece is nobody's for a
-        // moment rather than missing.
-        if charged >= before {
-            CHARGED.fetch_add(charged - before, Ordering::Release);
-        } else {
-            CHARGED.fetch_sub(before - charged, Ordering::Release);
+        let most = self.addresses + self.more.get();
+        let sure = addresses.saturating_sub(self.unsure.get());
+        for (all, own, now) in [
+            (&CHARGED, &self.charged, addresses.min(most)),
+            (&SURE, &self.sure, sure.min(most)),
+            (&BEYOND, &self.beyond, addresses.saturating_sub(most)),
+        ] {
+            let before = own.replace(now);
+            // After what V8 has opened was counted, and `nobodys` reads in the other order. So a piece is nobody's for a
+            // moment rather than missing. It wraps if this is less, and so does the sum.
+            if now != before {
+                all.fetch_add(now.wrapping_sub(before), Ordering::Release);
+            }
         }
-    }
-
-    fn set_unsure(&self, unsure: usize) {
-        let before = self.unsure.replace(unsure);
-        // Wraps if it is less, and so does the sum.
-        UNSURE.fetch_add(unsure.wrapping_sub(before), Ordering::Relaxed);
     }
 
     /// From now on what is opened on this thread counts for this program, until the result is dropped.
@@ -604,8 +611,9 @@ impl Share {
             }
             (false, true) => After::Stop,
             (false, false) if self.is_asked.replace(true) => {
-                // V8 was asked to collect all, and does not come to that: the program is inside one long call.
-                if self.takes_from_others() {
+                // V8 was asked to collect all, and does not come to that: the program is inside one long call. Once is
+                // enough if that stops it: after that it may take no more.
+                if !self.is_stopped_now.get() && self.takes_from_others() {
                     After::CollectAllNow
                 } else {
                     After::Enough
@@ -623,6 +631,7 @@ impl Share {
             // one that was stopped before and had more then: it could take that much again. The space for new objects is
             // at its smallest here, and to grow back to its size counts as taking more.
             self.had_after_stop.set(Some(self.known_addresses.get()));
+            self.is_stopped_now.set(true);
         }
         after
     }
@@ -844,8 +853,8 @@ impl Share {
         self.known_code.set(code);
         self.known_addresses.set(held.addresses);
         self.since.set(0);
+        self.unsure.set(held.addresses - at_least);
         self.charge(held.addresses);
-        self.set_unsure(self.charged.get().saturating_sub(at_least));
         held
     }
 
@@ -934,7 +943,6 @@ impl Drop for Share {
             }
         }
         self.charge(0);
-        self.set_unsure(0);
         let mut heap = lock();
         heap.programs[self.slot] = None;
         heap.taken -= self.addresses + self.more.get();
@@ -971,13 +979,14 @@ impl Drop for Hold {
 /// `marked`: see [`OWNERS`].
 ///
 /// Those in one step each look like any page when V8 opens them. There are no more of them than steps that look so,
-/// and each has at least [`LARGE_OBJECT`] of the bytes that are not in steps we know, and at most a whole step.
+/// and each has at least [`LARGE_OBJECT`] of the bytes that are not in steps we know, and at most a whole step. How much is
+/// in a step we know we cannot always tell: the last one of a large object may be full or have next to nothing.
 fn addresses_of(bytes: usize, marked: &AtomicU64) -> Range<usize> {
     let marked = marked.load(Ordering::Relaxed);
     let count = |unit: u64| (marked / unit % (1 << 20)) as usize;
-    let rest = bytes.saturating_sub(count(1) * PAGE);
-    let most = (rest / LARGE_OBJECT).min(count(SINGLE));
-    let least = rest.div_ceil(PIECE).min(most);
+    let beside = |known: usize| bytes.saturating_sub(known);
+    let most = (beside(count(1) * PAGE) / LARGE_OBJECT).min(count(SINGLE));
+    let least = beside(count(LARGE) * PIECE).div_ceil(PIECE).min(most);
     (count(LARGE) + least) * PIECE..(count(LARGE) + most) * PIECE
 }
 
@@ -1014,9 +1023,12 @@ static STEPS: AtomicU64 = AtomicU64::new(0);
 /// What the shares are charged of the steps that are open, in bytes. All together, and never more than the shares have.
 static CHARGED: AtomicUsize = AtomicUsize::new(0);
 
-/// How much of that the programs may not have. We cannot tell a page from a large object that has a step to itself, so a
-/// share is charged for the most that its large objects can take: see [`addresses_of`].
-static UNSURE: AtomicUsize = AtomicUsize::new(0);
+/// The same, if each program has the least that it can have. We cannot tell a page from a large object that has a step to
+/// itself, and a share is charged for the most that its large objects can take: see [`addresses_of`].
+static SURE: AtomicUsize = AtomicUsize::new(0);
+
+/// What programs have at most and are not charged for, because it is more than their shares.
+static BEYOND: AtomicUsize = AtomicUsize::new(0);
 
 /// What is open, or promised to an isolate that is being made, and charged to no share. Mostly pages that V8 keeps when a program ends or has collected its
 /// garbage, for whoever needs one next. For how long: [`kept_pages`]. If a share is charged for more than is still open, this is
@@ -1559,6 +1571,13 @@ mod tests {
         assert_eq!(addresses(LARGE_OBJECT, singles), PIECE);
         assert_eq!(addresses(3 * PIECE, singles), 3 * PIECE);
         assert_eq!(addresses(3 * PIECE, long + singles), 5 * PIECE);
+        // The last step of a long one can be full, and then the others are pages.
+        let at_least = |bytes, marked| addresses_of(bytes, &AtomicU64::new(marked)).start;
+        assert_eq!(at_least(2 * PIECE, long + singles), 2 * PIECE);
+        assert_eq!(
+            at_least(2 * PIECE + LARGE_OBJECT, long + singles),
+            3 * PIECE
+        );
         // One object as large as the range.
         let steps = (RANGE_BYTES / PIECE) as u64;
         let all = (steps - 1) * weight(mark(0, PIECE)) + weight(mark(0, 0));
@@ -1921,6 +1940,7 @@ mod tests {
             After::Stop,
             "it takes no more"
         );
+        assert_eq!(program.collected(scope, false), After::Enough, "once");
         fill(scope);
         assert_eq!(program.collected(scope, false), After::Lose);
 
@@ -1962,11 +1982,11 @@ mod tests {
         let open = heap_range().1;
         let charged = CHARGED.load(Ordering::Relaxed);
         assert!(charged > open + 20 * MIB, "{charged} for {open}");
-        assert!(charged - UNSURE.load(Ordering::Relaxed) <= open);
+        assert!(SURE.load(Ordering::Relaxed) <= open);
 
-        takes.known_addresses.set(takes.addresses + PIECE);
-        takes.charge(takes.addresses + PIECE);
         let nobodys = ROOM - lock().taken - HEAP_CUSHION + 10 * MIB;
+        takes.known_addresses.set(takes.addresses + nobodys);
+        takes.charge(takes.addresses + nobodys);
         STEPS.fetch_add(
             ((takes.addresses + nobodys) / PIECE) as u64,
             Ordering::Relaxed,
@@ -1977,6 +1997,23 @@ mod tests {
         drop(takes);
     }
 
+    /// What it gets on top may be for objects that it does not have.
+    #[test]
+    fn what_a_program_gets_on_top_is_no_surer_than_the_rest() {
+        if !is_alone("heap::tests::what_a_program_gets_on_top_is_no_surer_than_the_rest") {
+            return;
+        }
+        let program = program();
+        let has = program.addresses + 40 * MIB;
+        program.known_addresses.set(has);
+        program.unsure.set(60 * MIB);
+        program.charge(has);
+        let sums = || [&CHARGED, &SURE, &BEYOND].map(|it| it.load(Ordering::Relaxed));
+        assert_eq!(sums(), [program.addresses, has - 60 * MIB, 40 * MIB]);
+        assert!(program.hold(0));
+        assert_eq!(sums(), [has, has - 60 * MIB, 0]);
+    }
+
     /// What we are not sure of is only in the way as far as something can be hidden behind it.
     #[test]
     fn nobody_is_lost_for_what_no_program_has() {
@@ -1984,12 +2021,14 @@ mod tests {
             return;
         }
         let takes = program();
-        takes.known_addresses.set(takes.addresses + PIECE);
-        takes.charge(takes.addresses + PIECE);
+        let has = |beyond: usize| {
+            takes.known_addresses.set(takes.addresses + beyond);
+            takes.charge(takes.addresses + beyond);
+        };
         let waiting = [(); 2].map(|()| share(1600 * MIB, Held::default()));
         for program in &waiting {
+            program.unsure.set(400 * MIB);
             program.charge(program.addresses);
-            program.set_unsure(400 * MIB);
         }
         let shares = lock().taken;
         let takes_beside = |open: usize| {
@@ -1997,10 +2036,14 @@ mod tests {
             takes.takes_from_others()
         };
         // The programs have 800 MiB less than they are charged for, or as much of this as is open belongs to nobody.
-        assert!(!takes_beside(shares - 800 * MIB));
         let room = ROOM - HEAP_CUSHION - shares;
+        has(room + PIECE);
+        assert!(!takes_beside(shares - 800 * MIB));
         assert!(!takes_beside(shares - 800 * MIB + room));
         assert!(takes_beside(shares - 800 * MIB + room + PIECE));
+        // They have all of it, as far as we can see, and it is theirs.
+        has(room);
+        assert!(!takes_beside(shares));
     }
 
     #[test]

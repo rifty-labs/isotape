@@ -787,6 +787,63 @@ scenes! {
         }
     }
 
+    /// The same with one large program. Its arrays have two steps each, and pages beside them. V8 counts all that once the
+    /// space for new objects is full.
+    fn arrays_of_two_steps_do_not_hide_what_others_take() {
+        let waits = Actor::start(1000 * MIB, "let large = Array.from({ length: 1020 }, () => new Array(63_500).fill(1.5));
+            let small = Array.from({ length: 31_500 }, () => new Array(1000).fill(1.5));
+            for (let i = 0; i < 1_500_000; i++) small[0] = { i };
+            await host.go(); large = small = null; const all = [];
+            for (let i = 0; i < 110; i++) all.push(new Array(1 << 20).fill(1.5));
+            for (let i = 0; i < 450; i++) {
+                all.push(new Array(16_800).fill(1.5));
+                all.at(-1).length = 1;
+            }
+            await host.go(); return all.length");
+        let first = waits.waits().unwrap();
+        let neighbour = Actor::start(184 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 19; i++) all.push(new Array(1 << 20).fill(1.5));
+            return all.length");
+        let call = neighbour.waits().unwrap();
+        lose_in_a_long_call([1104; 2]);
+        waits.go(first);
+        waits.waits().unwrap();
+        neighbour.go(call);
+        assert_eq!(neighbour.end(), ended("19"));
+    }
+
+    /// We cannot tell their arrays of 132 KiB, which take 256 each, from half as many full ones. They keep to their shares,
+    /// and nobody may pay for what we do not know. The last one needs more than its share for a moment.
+    fn a_program_beside_arrays_of_132_kib_keeps_its_thread() {
+        let waiting = [(); 4].map(|()| Actor::start(686 * MIB, "
+            const large = Array.from({ length: 1300 }, () => new Array(16_800).fill(1.5));
+            const small = Array.from({ length: 27_000 }, () => new Array(1000).fill(1.5));
+            for (let i = 0; i < 1_500_000; i++) small[0] = { i };
+            await host.go(); return large.length + small.length"));
+        let calls = waiting.each_ref().map(|it| it.waits().unwrap());
+        let grows = Actor::start(600 * MIB, "const table = {}; let i = 0;
+            for (; i < 1_300_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+            const large = Array.from({ length: 1000 }, () => new Array(16_800).fill(1.5));
+            const small = Array.from({ length: 6800 }, () => {
+                const some = new Array(1000);
+                for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                return some;
+            });
+            for (; i < 1_600_000; i++) table[i * 1_000_003 % 4_294_967_291] = i;
+            const text = 'a'.repeat(4000); text.indexOf('b');
+            const texts = new Array(32_000).fill(text);
+            await host.go();
+            const capitals = texts.map(Function.prototype.call, String.prototype.toUpperCase);
+            return capitals.length + large.length + small.length + table[0]");
+        let call = grows.waits().unwrap();
+        grows.go(call);
+        assert_eq!(grows.end(), ended("39800"));
+        for (program, call) in waiting.iter().zip(calls) {
+            program.go(call);
+            assert_eq!(program.end(), ended("28300"));
+        }
+    }
+
     /// One text takes 430 MiB, and as much again in capitals. V8 makes both while the program is being stopped, but not
     /// one after the other for as long as there is room.
     fn a_stopped_program_gets_large_objects_up_to_1_gib() {
