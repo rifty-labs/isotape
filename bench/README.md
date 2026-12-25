@@ -51,6 +51,16 @@ how many isolates were made for nothing. It works on any machine, so the times a
 `isotape-core` in the table of scenarios is without it, so that both sides do the same work. `isotape from Node` has it, as
 a service does: of runs that come right after each other some find one, and after a pause each does.
 
+### The first run of a new tenant
+
+```sh
+cargo build --release -p isotape-worker
+node bench/new-tenant.ts target/release/isotape-worker
+```
+
+A tenant that is new gets the process that stands ready. This says how long its first run takes from four prepared environments, with
+`keepReady: 'everything'`, which has them loaded there already, and with `'auto'`. It works on any machine, so the times are never valid.
+
 ## Read a line
 
 The numbers here are invented:
