@@ -109,9 +109,13 @@ pub(super) fn give_back(crashes: Crashes) -> Result<(), Unavailable> {
         )
     };
     check("to keep faults from other processes", code)?;
-    // SAFETY: with 0 ports the list is not read. Without this the process that started this one could leave up to three.
+    // The kernel keeps up to three more ports for a process, the registered ones, and gives copies to all that it starts.
+    // SAFETY: with 0 ports the list is not read.
     let code = unsafe { mach_ports_register(mach_task_self(), std::ptr::null_mut(), 0) };
-    check("to give up the ports its parent registered", code)?;
+    check(
+        "to give up the ports that the process which started this one has registered",
+        code,
+    )?;
     // SAFETY: takes no pointers, and gives a right more to the thread, which goes back at once.
     let thread = unsafe {
         let thread = mach_thread_self();
