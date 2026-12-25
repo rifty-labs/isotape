@@ -235,6 +235,7 @@ fn evaluate(
     let left = match run_code(scope, setup, control) {
         Ok(()) => what_it_left(scope, added_late),
         Err(End::Error(error)) => Left::Failed(error),
+        Err(End::Stopped) if !control.is_stopped() => Left::Failed(run::nobody_stopped_it()),
         // `finish` says why.
         Err(End::Stopped | End::TooLarge) => nothing,
     };

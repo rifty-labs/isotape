@@ -1,7 +1,7 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
-use std::io;
+use std::io::{self, Write as _};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -686,7 +686,8 @@ fn in_isolate(
             running.complete_without_value(&mut body, outcome, &finish);
         }
         Err(End::Stopped) => {
-            unreachable!("whoever stops a program says why first")
+            let error = nobody_stopped_it();
+            running.complete_without_value(&mut body, Outcome::Error(error.as_text()), &finish);
         }
     }
     Some(body)
@@ -705,8 +706,22 @@ pub(crate) enum End {
     Error(GuestError),
     /// The result takes more than the limit for values.
     TooLarge,
-    /// The program was told to stop; `Control` knows why.
+    /// The program was told to stop; `Control` knows why, or has the exception that left a job.
+    ///
+    /// V8 says it only then. It stops a program by itself only for its debugger, and we start none. When it gives nothing
+    /// back and there is no exception, it was stopping before. If that is ever wrong: [`nobody_stopped_it`].
     Stopped,
+}
+
+/// The error of a run that V8 ended as if it had been told to. That is a fault of ours, or a new one of V8. It costs this
+/// run and no other, and the log has it too.
+pub(crate) fn nobody_stopped_it() -> GuestError {
+    let what = "V8 stopped the program, but nobody had asked for it. This is a bug in isotape, please report it.";
+    malloc::uncounted(|| {
+        // Nobody may listen any more.
+        _ = writeln!(io::stderr(), "isotape: {what}");
+        GuestError::ours("Error", what.into())
+    })
 }
 
 impl End {
@@ -934,16 +949,12 @@ pub(crate) fn why(caught: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>)
     if caught.has_terminated() {
         return End::Stopped;
     }
-    match (caught.exception(), caught.message()) {
-        (Some(thrown), Some(message)) => {
-            // V8 caught it at the last `throw`. An error itself knows where it was made.
-            let message = match thrown.is_native_error() {
-                true => v8::Exception::create_message(caught, thrown),
-                false => message,
-            };
+    match caught.exception() {
+        Some(thrown) => {
+            let message = guest_error::message_of(caught, thrown, caught.message());
             End::Error(guest_error::read(caught, thrown, message))
         }
-        _ => End::Stopped,
+        None => End::Stopped,
     }
 }
 
@@ -1538,6 +1549,49 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok("leaving"));
         wait_for_the_report(&ours);
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// We know of no way for that to happen, so the test does it. The process lives, and a setup is not taken for done.
+    #[test]
+    fn a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours() {
+        struct Ends(mpsc::Sender<Vec<u8>>);
+        impl Outlet for Ends {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("no host functions");
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {
+                panic!("nothing was left behind");
+            }
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours") {
+            return;
+        }
+        const ENDLESS: &str = "while (true) {}";
+        let (says, hears) = mpsc::channel();
+        let outlet = || Ends(says.clone());
+        let program = || start(Program::new(ENDLESS), outlet()).unwrap();
+        let setup = || crate::prepare(crate::Setup::new(ENDLESS), outlet()).unwrap();
+        for run in [program(), setup()] {
+            let body = loop {
+                match hears.try_recv() {
+                    Ok(body) => break body,
+                    Err(_) => run.0.control.terminate_unseen(),
+                }
+            };
+            // The number of an error in docs/protocol.md.
+            assert_eq!(body[0], 1, "{body:?}");
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("nobody had asked for it"), "{text}");
+        }
     }
 
     /// So long that no test gets there.

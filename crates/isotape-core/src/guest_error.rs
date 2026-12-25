@@ -47,7 +47,7 @@ pub(crate) fn read(
             code,
         };
     }
-    let text = cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT);
+    let text = text(scope, message);
     let text = match text.strip_prefix(PREFIX).unwrap_or(&text) {
         "" if thrown.is_object() => UNREADABLE,
         text => text,
@@ -58,6 +58,26 @@ pub(crate) fn read(
         stack,
         code: Code::None,
     }
+}
+
+/// The message to [`read`] `thrown` with. `last` is the one that V8 has when it gives us an exception.
+///
+/// V8 made it at the last `throw`, so it knows the place, which only an error knows itself. But V8 has one message for all
+/// exceptions. WebAssembly can catch one, run code that catches another, and throw the first again. Then `last` is that of
+/// the other, or there is none.
+pub(crate) fn message_of<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    thrown: v8::Local<'s, v8::Value>,
+    last: Option<v8::Local<'s, v8::Message>>,
+) -> v8::Local<'s, v8::Message> {
+    let own = v8::Exception::create_message(scope, thrown);
+    let text = |message: v8::Local<v8::Message>| text(scope, message);
+    last.filter(|&last| !thrown.is_native_error() && text(last) == text(own))
+        .unwrap_or(own)
+}
+
+fn text(scope: &v8::PinScope<'_, '_>, message: v8::Local<v8::Message>) -> String {
+    cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT)
 }
 
 /// The value of a data property of `object` or of what it inherits from. `None` if there is
