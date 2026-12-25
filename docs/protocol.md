@@ -158,7 +158,7 @@ moment, for either.
 
 | Name | What the program did |
 |---|---|
-| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it needed more working memory there than a program may hold, or was told to stop and needed more than all of the process may hold, see `docs/api.md` |
+| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it needed more working memory there than a program may hold, or was told to stop and needed more than all of the process may hold, see `docs/api.md`. Or it was told to stop and went on filling its heap with what the other programs may need |
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
@@ -292,11 +292,11 @@ Why like this:
 
 ## The starter
 
-The service does not start workers itself. `isotape-worker start <program>` does: one for each `Isotape`,
+The service does not start workers itself. `isotape-worker start <program> <runs>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one. They alone also say `start <program> <MiB> <file>`, which stands in for half of the machine's memory
-and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB that are no number end the starter with a
+give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. Tests alone also say `start <program> <runs> <MiB> <file>`, which stands in for half of the machine's memory
+and for the system's level, see "Memory on Linux" and "on macOS" below; the file may be left out. MiB or runs that are no number end the starter with a
 line that says so.
 
 **Orders** come on descriptor 0, each of 12 bytes, three `u32`: what to do, the number of the worker, and the number that
@@ -325,11 +325,20 @@ user have too many on the way. The service sees that a pipe is missing. On macOS
 with all workers. So the service opens a file there for each of the three pipes before a start, to keep their place, and
 tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
+**A start that the system has no room for** (`EAGAIN`: this user or container may have no more processes and threads) is not
+refused at once. A worker that a program has taken over may have used up all there may be. So the starter looks at the workers (see
+"Threads" below) in that moment, while it has them. It tries again after each look that follows, and says `refused` when 8 of these have
+not helped, which is after one to two seconds. Orders to start that come meanwhile wait behind it, and each has 8 looks of its own. An order to kill one that waits is answered
+at once, with `refused` and `killed`. If there is no worker at all nobody can be found, and the start is refused at once.
+
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
-`"memory":bytes` too if the starter killed the worker for having that much, and on Linux `"unasked":true` if the worker was
+`"memory":bytes` too if the starter killed the worker for having that much, `"threads":n` if it was for these, or `"headless":n` if its first thread had ended and others went on, and on Linux `"unasked":true` if the worker was
 killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
 order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
-whether the worker is ending already (`PF_EXITING` in `/proc/<pid>/stat`), and does not take that for its own doing.
+whether the worker was killed already, and does not take that for its own doing: `ShdPnd` in `/proc/<pid>/status` has the bit of
+SIGKILL from the moment on in which it is sent to the process until that is waited for. It has not if the signal went to one thread
+alone, as by `tgkill` or for broken memory, which ends the process too: then the reason may be wrong. That the first thread has ended
+says nothing of this. A program that has taken over the worker can end that one and go on.
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
@@ -355,8 +364,10 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
   It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
   the one that is ending. Only a group of their own for the workers would rule that out (#183).
-- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. If the first thread
-  of a worker has ended, that file says nothing of memory, and the starter takes the one of another thread. It adds `RssAnon`,
+- *The starter looks* while there are workers, each time 125 to 250 ms after the last one. How long is left to chance, or a worker
+  that a program has taken over could have little whenever it looks. It reads `/proc/<pid>/status`, one file for each. If the first thread
+  of a worker has ended, that file says nothing of memory, and the starter ends the worker. An honest one ends with its first thread,
+  so a program has taken this one over. Else it adds `RssAnon`,
   `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
   is in (cgroups v2, read once at its beginning). Only while memory is short: `MemAvailable`, or what a group has left without the files
   it keeps at hand, is less than an eighth. It asks for that only if it has found one with so much. This helps where the kernel ends a
@@ -367,7 +378,7 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
 A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
 nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.
 
-**Memory on macOS.** The starter asks the system every 250 ms while there are workers what each one holds
+**Memory on macOS.** The starter asks the system as often as on Linux what each one holds
 (`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
 system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
 one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
@@ -380,6 +391,20 @@ the moment: one it made inaccessible (`mprotect`), mapped again and did not touc
 All of them come back whole, so code that has broken out of V8 can hide memory in this way (#101). While the service
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
+
+**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`. A worker cannot be kept from starting
+threads, and all processes and threads of the user, or of the container, count toward one number. When that is reached
+no worker of anybody starts. We count at most 87 in an honest worker beside its runs: 16 of V8, the first one, 6 of isotape, and 64 on which the isolate of a run
+that is over is still taken down, because the heap of a process has a place for so many. Each run needs one more. Threads for runs
+wait for the next one and do not end. The rest is there so that no honest worker comes near the bound. The service says
+`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less. On Linux the number stands in the file
+that is read for the memory. On macOS it takes one more call for each worker (`proc_pidinfo`). What stays open: between two looks a
+worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is
+refused, which ends that worker. Only a group of its own for each worker would rule that out (#183).
+
+**Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before
+the worker is a program, so it cannot raise it). It would inherit the number of the service otherwise, which can be a million, and the kernel has
+about 2 KiB for each that count for no process. An honest worker has its three pipes and one file for each handle to shared bytes. macOS keeps the inherited number.
 
 **Killing** cannot hit a stranger. The starter is the parent, and the system gives the id of a child to nobody else before the
 parent has asked how it ended. After that the starter forgets the number, and an order for it does nothing.

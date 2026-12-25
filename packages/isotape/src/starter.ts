@@ -26,6 +26,9 @@ const NAME = "process that starts the workers";
 export type PipeName = "stdin" | "stdout" | "stderr";
 const PIPES = 3;
 const NO_ROOM = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
+const NO_TASKS =
+  "The system lets this user or container have no more processes and threads (`ulimit -u`, or `pids.max` of a container). " +
+  'How many isotape can need: docs/api.md, "Isotape".';
 /** What the rest of the service may open between the order for a worker and its pipes. */
 const ROOM_FOR_OTHERS = 8;
 
@@ -64,7 +67,7 @@ type Message =
   | { readonly killed: number }
   | { readonly total: number }
   | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly unasked?: true }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true }
   | { readonly unavailable: string };
 
 /**
@@ -75,12 +78,17 @@ type Message =
 export class Starter {
   readonly #binary: string;
   readonly #program: string;
+  readonly #runs: number;
   #process: StarterProcess | undefined;
 
-  /** `binary` is the program of isotape, and `program` what it starts: the same but in tests. */
-  constructor(binary: string, program = binary) {
+  /**
+   * `binary` is the program of isotape, and `program` what it starts: the same but in tests. `runs` is how many one worker
+   * may have at a time. The starter ends one that has more threads than these can need.
+   */
+  constructor(binary: string, program = binary, runs = 32) {
     this.#binary = binary;
     this.#program = program;
+    this.#runs = runs;
   }
 
   /**
@@ -90,7 +98,7 @@ export class Starter {
    */
   start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
-    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program));
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs));
     return this.#process.start(whom, asker, file);
   }
 
@@ -144,9 +152,9 @@ class StarterProcess {
   isGone = false;
   givesFiles = false;
 
-  constructor(binary: string, program: string) {
+  constructor(binary: string, program: string, runs: number) {
     this.#program = program;
-    const child = (this.#process = launch(binary, ["start", program], ["pipe", "ignore", "pipe", "ipc"]));
+    const child = (this.#process = launch(binary, ["start", program, String(runs)], ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -228,9 +236,9 @@ class StarterProcess {
       closeAll(entry.places.splice(0, 1));
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
-      const { ended, code, signal, memory, unasked } = message;
+      const { ended, code, signal, unasked } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), memory === undefined ? undefined : shortOfMemory(memory), unasked);
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message), unasked);
       asker.failed(NO_ROOM, undefined);
     } else if ("total" in message) {
       goByMemory(message.total);
@@ -250,7 +258,9 @@ class StarterProcess {
       entry.asker.started(message.file);
     } else {
       this.#unanswered.delete(message.refused);
-      this.#take(message.refused).asker.failed(`spawn ${this.#program} ${getSystemErrorName(-message.error)}`, undefined);
+      const error = getSystemErrorName(-message.error);
+      const reason = `spawn ${this.#program} ${error}`;
+      this.#take(message.refused).asker.failed(error === "EAGAIN" ? `${reason}. ${NO_TASKS}` : reason, undefined);
     }
   }
 
@@ -326,7 +336,7 @@ const gaps = {
     "isotape could not tell Linux to end worker processes first when no memory is left, so it may end your service, or all worker processes at once. " +
     "Let the service write to its own files in /proc, and let something start it again when it ends",
   look:
-    "isotape cannot see how much memory its worker processes take or how much is left, so it may end none that takes too much. " +
+    "isotape cannot see how much memory and how many threads its worker processes take, or how much is left, so it may end none that takes too much. " +
     "Let the service read /proc, also what is there of its worker processes (in a systemd unit no `ProtectProc=`), and /sys/fs/cgroup, and give it a memory limit of its own",
   limit:
     "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
@@ -351,6 +361,15 @@ function shortOfMemory(bytes: number): string {
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"Placement\"."
   );
+}
+
+/** If the starter has ended it by itself. */
+function whyEnded({ memory, threads, headless }: Extract<Message, { readonly ended: number }>): string | undefined {
+  if (memory !== undefined) return shortOfMemory(memory);
+  const isStrange = "So a program in it has probably broken out of V8.";
+  if (threads !== undefined) return `It had ${threads} threads, more than isotape ever starts there. ${isStrange}`;
+  if (headless !== undefined) return `Its first thread had ended and others went on, which isotape never does. ${isStrange}`;
+  return undefined;
 }
 
 function nameOf(signal: number | null): NodeJS.Signals | null {

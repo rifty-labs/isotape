@@ -293,7 +293,7 @@ What a serious bug in V8 could still do depends on the placement. [Such bugs are
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and so can [many small buffers](docs/api.md#limits) if a program of somebody else keeps a few of its own between them, maybe without knowing |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/api.md#isotape) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and so can [many small buffers](docs/api.md#limits) if a program of somebody else keeps a few of its own between them, maybe without knowing |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
