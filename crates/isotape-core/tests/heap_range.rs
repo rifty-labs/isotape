@@ -1263,6 +1263,36 @@ scenes! {
         check_the_count(0);
     }
 
+    /// One call of V8's own code makes all these texts of 10 MiB, and does not look for a stop between them. The arrays count for
+    /// 144 of the 176 MiB that the program may take, and hold next to nothing. With the 115 that they no longer have it pays for the
+    /// texts that its share has no room for, one after the other. Once that is used up its thread is lost.
+    fn what_was_cut_short_pays_for_what_one_call_makes() {
+        let others = [2048, 1264].map(|heap| Actor::start(heap * MIB, "await host.go(); return 1"));
+        let calls = others.each_ref().map(|other| other.waits().unwrap());
+        let makes = |texts: usize| Actor::start(128 * MIB, &format!("const all = [];
+            for (let i = 0; i < 115; i++) {{
+                const it = new Array(1 << 17).fill(1.5);
+                it.length = 1;
+                all.push(it);
+            }}
+            const text = 'a'.repeat(10 << 20);
+            text.indexOf('b');
+            const texts = new Array({texts}).fill(text);
+            return texts.map(Function.prototype.call, String.prototype.toUpperCase).length + all.length"));
+        for texts in [6, 10] {
+            let run = makes(texts);
+            assert_eq!(run.end(), ended("memory"), "{texts}");
+            run.gone();
+            assert_eq!(Actor::start(16 * MIB, "return 1").end_for_good(), ended("1"));
+        }
+        let end = makes(40).end_for_good();
+        assert_eq!((&*end.outcome, end.lost), ("memory", Some(Lost::OutOfMemory)));
+        for (other, call) in others.iter().zip(calls) {
+            other.go(call);
+            assert_eq!(other.end(), ended("1"));
+        }
+    }
+
     /// What is on the heap may be garbage. V8 collects it before a program is stopped for a large object.
     fn garbage_does_not_count_against_a_large_object() {
         let program = Actor::start(

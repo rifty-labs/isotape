@@ -622,7 +622,7 @@ impl Claim {
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
             since: Cell::new(0),
             ends: Cell::new(0),
-            has_paid: Cell::new(false),
+            left_to_pay: Cell::new(None),
             marked: Cell::default(),
             charged: Cell::new(0),
             beyond: Cell::new(0),
@@ -709,8 +709,8 @@ pub(crate) struct Share {
     since: Cell<usize>,
     /// Steps of its large objects that V8 has closed and that still count for it: see [`LENGTHS`].
     ends: Cell<usize>,
-    /// See [`pays_with_ends`](Self::pays_with_ends).
-    has_paid: Cell<bool>,
+    /// So many of them it can still pay with, once it has begun to: see [`pays_with_ends`](Self::pays_with_ends).
+    left_to_pay: Cell<Option<usize>>,
     /// All its marks in [`OWNERS`] are within these steps.
     marked: Cell<Range<usize>>,
     /// Its part of [`CHARGED`]. Never more than `addresses` and `more` together.
@@ -1052,7 +1052,9 @@ impl Share {
     }
 
     /// V8 gives up if it does not get this, and then the process has to end. But a program that counts for what it no longer has,
-    /// see [`LENGTHS`], can pay with that: once, for the one object it is stopped at. Whether it does; then `len` is open.
+    /// see [`LENGTHS`], can pay with that for the object it is stopped at, and for more that the same call makes before the program sees
+    /// the stop. With each of these steps once, and only with those it had at the first payment: else a call that cuts more as it
+    /// goes could pay without end. Whether it pays; then `len` is open.
     ///
     /// Only when V8 asks for the last time. Before that it collects all garbage if it is refused, and much of what the program
     /// counts for can be just that. Also for one that was stopped before: a payment must not take the place of that collection.
@@ -1062,9 +1064,12 @@ impl Share {
     /// [`STEPS`] nor what the program is charged for changes, so nobody else has less, and nobody has to be asked.
     fn pays_with_ends(&self, len: usize) -> bool {
         let count = len / PIECE;
-        if !self.refusal.is_last() || count > self.ends.get() || self.has_paid.replace(true) {
+        let left = self.left_to_pay.get().unwrap_or(self.ends.get());
+        // Garbage can have been collected since, and its ends with it.
+        if !self.refusal.is_last() || count > left.min(self.ends.get()) {
             return false;
         }
+        self.left_to_pay.set(Some(left - count));
         self.account.stop();
         self.forget_ends(count);
         // V8 has collected garbage since it closed them, so they are in here. `may_open` adds the object.
@@ -2816,9 +2821,12 @@ pub(crate) mod tests {
         assert_eq!(sums(), before.0);
         assert_eq!(program.ends.get(), before.1 - 8);
         assert_eq!(heap_range().1, before.2 + 8 * PIECE);
+        // One call of V8's own code can make several before the program sees the stop.
         program.refusal.last_try();
-        assert_eq!(may_open(at(16), PIECE), Some(false), "once");
+        assert_eq!(may_open(at(16), 2 * PIECE), Some(true));
+        assert_eq!((sums(), program.ends.get()), (before.0, before.1 - 10));
         // All of it comes off again.
+        assert!(close(at(16), 2 * PIECE));
         assert!(close(at(8), 8 * PIECE));
         assert!(close(at(4), 4 * PIECE));
         assert!(close(at(0), 4 * PIECE));
@@ -2859,7 +2867,9 @@ pub(crate) mod tests {
         assert!(!asks(program, TO_STOP + PIECE), "more than any of them");
         assert_eq!((left(), has(), open()), (all, had, was_open));
 
-        assert!(asks(program, ENDS_OF_IT * PIECE));
+        for part in [15, 5] {
+            assert!(asks(program, part * PIECE));
+        }
         let paid = (0, TO_STOP, STEPS_TO_STOP);
         assert_eq!((left(), has(), open()), (paid, had, was_open));
 
@@ -2869,7 +2879,7 @@ pub(crate) mod tests {
         let most = TO_STOP + STEPS_TO_STOP * PIECE;
         assert_eq!((has(), open()), (had + most, was_open + most));
 
-        // Once: V8 has closed more ends since.
+        // Each once, and only those it had when it first paid. V8 has closed more since.
         program.keep_end(ENDS_OF_IT);
         assert!(!asks(program, 2 * PIECE));
         assert_eq!((has(), open()), (had + most, was_open + most));

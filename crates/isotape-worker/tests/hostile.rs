@@ -235,6 +235,87 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     lost_beside(&[2048, 1024, 128], &job, OUT_OF_MEMORY).assert_limit("memory");
 }
 
+/// A program that is stopped inside one call pays for what the call still makes with what its arrays no longer have, and V8
+/// collects all garbage before each piece. Another tenant's program goes on beside that. If it is not enough, or takes longer than
+/// a stopped program has, the thread is lost, and the others in the process still finish.
+#[cfg(feature = "ptrcomp")]
+#[test]
+fn who_pays_to_stop_keeps_no_other_tenant_waiting() {
+    for (texts, is_enough) in [(6, true), (40, false)] {
+        let mut shared = service::command();
+        shared.arg("--shared-process");
+        let mut service = Service::with(shared);
+        assert!(matches!(service.next(), Message::Hello));
+        // With the 176 MiB of the one that is stopped these have all there is.
+        let others = [2048, 1152, 64].map(|heap_mib| {
+            let run = service.start(&Job {
+                tenant: 2,
+                heap_mib,
+                host: &["wait"],
+                ..Job::new(
+                    "export default async (_, { wait }) => {
+                       let sum = 0;
+                       while (await wait()) sum += new Array(1 << 17).fill(1.5).length;
+                       return sum;
+                     }",
+                )
+            });
+            (run, service.call_of(run))
+        });
+        let stopped = service.start(&Job {
+            heap_mib: 128,
+            host: &["wait"],
+            ..Job::new(&format!(
+                "export default async (_, {{ wait }}) => {{
+                   const all = [];
+                   for (let i = 0; i < 115; i++) {{
+                     const it = new Array(1 << 17).fill(1.5);
+                     it.length = 1;
+                     all.push(it);
+                   }}
+                   const text = 'a'.repeat(10 << 20);
+                   text.indexOf('b');
+                   const texts = new Array({texts}).fill(text);
+                   await wait();
+                   return texts.map(Function.prototype.call, String.prototype.toUpperCase).length + all.length;
+                 }}"
+            ))
+        });
+        let call = service.call_of(stopped);
+        service.answer(&call, &Model::Bool(true));
+        let [first, second, (goes_on, mut call)] = others;
+        let rounds = |service: &mut Service, call: &mut service::Call| {
+            for _ in 0..20 {
+                service.answer(call, &Model::Bool(true));
+                *call = service.call_of(goes_on);
+            }
+        };
+        rounds(&mut service, &mut call);
+        service.end_of(stopped).assert_limit("memory");
+        if is_enough {
+            let next = Job {
+                heap_mib: 16,
+                ..Job::script("6 * 7")
+            };
+            service.run(&next).assert_value("42");
+        } else {
+            service.leaving();
+        }
+        rounds(&mut service, &mut call);
+        for (run, call) in [first, second, (goes_on, call)] {
+            service.answer(&call, &Model::Bool(false));
+            let sum = if run == goes_on { 40 << 17 } else { 0 };
+            service.end_of(run).assert_value(&sum.to_string());
+        }
+        let end = service.close();
+        if is_enough {
+            end.assert_quiet();
+        } else {
+            assert_lost(&end, 0, FULL_OR_LATE);
+        }
+    }
+}
+
 #[test]
 fn a_leaked_program_keeps_what_it_wrote() {
     let report = lost(
