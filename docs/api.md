@@ -121,6 +121,9 @@ export interface IsotapeOptions {
   | one tenant | up to 9; with `'shared-process'` up to 33, because runs of the others get their own while its programs take their room, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
+  Not in this table: programs that have ended, and whose compiled form is being made. That is usually far below a second for each. In `'shared-process'` these can
+  be up to 10 more in a process, each of another tenant, so for moments there can be more than 450.
+
   The programs that do not stop are gone [about 15 seconds](#limits) later, but a tenant can bring new ones. These are the highest
   counts the rules allow; the last ones take 33 hostile tenants or more. If you run hostile code, lower `maxRuns`,
   `maxRunsPerTenant` and the limits of the runs to what your machine has, do not let one customer come under many names,
@@ -1214,8 +1217,8 @@ next `input`.
   wastes, mostly next to nothing: so there is room for 20 runs with the default `heapMiB`. A run goes to the oldest process that has room for it. If none has, a further one starts, up to
   `maxProcesses`. One that was not needed for `idleProcessMs` ends. All programs together hold no more memory than in the default placement can be, see
   [there](#isotape); each further process adds itself, and its own copy of texts, prepared states and shared bytes. But one tenant can
-  hold more at a time: by default its runs share one process and its 3584 MiB, but for those that [find no room](#placement) there, so of 8 with `heapMiB: 2048` one is at work. Here each gets a
-  process, and all 8 are. If that is too much, a smaller `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
+  hold more at a time: by default its runs share one process and its 3584 MiB, so of 8 with `heapMiB: 2048` one is at work, unless a further program of that tenant takes more than counts: then those that
+  [find no room](#placement) get a process each. Here each gets one anyway, and all 8 are. If that is too much, a smaller `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
   With `maxProcesses: 1` there is one for all, but for those that take no more runs and those for one run alone. Then runs
   can wait for heap, see below.
 - **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** Holes are
@@ -1318,6 +1321,9 @@ next `input`.
     | `heapMiB` | up to 176 | 256 | 448 | 900 and more |
     |---|---|---|---|---|
     | Runs at a time | 8 | 5 | 3 | 1 |
+
+    A tenant can get around this, but takes no room from others with that: if one of its programs takes more than counts, its next runs [find no room](#placement) and get
+    processes of their own, which do not count here. Then all 8 can be at work, also with a `heapMiB` of 1500 for seven of them.
 
   - *A large run gets its turn.* It comes when `maxRuns` others have started while none of its tenant's was at work, and
     those ahead of it in line that have room still go first. Then one process takes no new runs until this one has room there, and that is when enough runs in it are over, each ended in
