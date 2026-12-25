@@ -150,6 +150,12 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(3));
     });
   },
+  /** Calls, and reaches a limit just when it is cancelled. */
+  "calls until its time is up": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => call(run, 1));
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(2, 2)));
+  },
   /** Calls twice in one piece, and ends its run when it is cancelled. */
   "calls twice": () => {
     send(Kind.hello, 0, writeHello);
@@ -357,6 +363,11 @@ const attacks: Record<string, () => void> = {
       wearOut(0);
       ended(run, Uint8Array.of(2, 5));
     });
+  },
+  /** Ends each run as if all had to go for the memory of the process, and never says that nobody is to come any more. */
+  "full without a word": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, Uint8Array.of(2, 5)));
   },
   /** Stops any run for working memory or machine code, and is far from its bound on memory in all. */
   "too much of one kind for one": () => {

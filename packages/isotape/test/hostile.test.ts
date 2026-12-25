@@ -55,6 +55,16 @@ function open(t: TestContext, name: string) {
   return (over?: Partial<RunOptions>) => pool.run(request(over));
 }
 
+test("a call whose answer cancels its run was not answered", time, async (t) => {
+  const run = open(t, "calls until its time is up");
+  const controller = new AbortController();
+  // The program gets nothing of it, so it has waited for this until the end.
+  const answer = () => Object.defineProperty([0], 0, { get: () => controller.abort() });
+  const result = await run({ host: { answer }, signal: controller.signal });
+  assert.ok(result.status === "limit" && result.limit === "wall");
+  assert.deepEqual(result.waitingFor, ["answer"]);
+});
+
 test("a run that ends before its `start` was written", time, async (t) => {
   const run = open(t, "early");
   // Larger than a pipe holds, so that it cannot all be under way.
