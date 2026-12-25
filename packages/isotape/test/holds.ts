@@ -39,7 +39,7 @@ export function broken(pool: Pool): string[] {
   const spares = spare === undefined ? 0 : 1;
   const taking = processes.filter(({ isLeaving }) => !isLeaving).length;
   must(taking <= maxProcesses, `${taking} processes take runs, of ${maxProcesses}`);
-  // docs/api.md, "Processes": also with all that take no more runs.
+  // docs/api.md, "Processes and `keepReady`": also with all that take no more runs.
   const most = mostWithSpare(state.options, Math.max(maxProcesses, maxRuns + 1));
   must(first.length + spares <= most, `${first.length + spares} places are taken, of ${most}`);
   const live = processes.filter(({ isLaunched }) => isLaunched).length;
@@ -80,7 +80,7 @@ export function broken(pool: Pool): string[] {
     must(isLeaving !== isOpen, "a process takes runs and is not found for them, or the reverse");
   }
 
-  // docs/api.md, "Placement": who has worn out a process of all has no part in the next one until that is gone.
+  // docs/neighbours.md, "Can a tenant wear out processes?": who has worn out a process of all has no part in the next one until that is gone.
   const marked = state.options.shared ? processes.flatMap(({ wornBy }) => wornBy ?? []) : [];
   must([...turns.marked].sort().join() === [...new Set(marked)].sort().join(), "others are marked than those that have worn out a process");
   for (const process of processes) must(process.wornBy === undefined || process.isLeaving, "a process is worn out and takes runs");

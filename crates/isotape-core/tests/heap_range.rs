@@ -483,7 +483,7 @@ fn after_the_limit(body: &str) -> End {
     Actor::start(64 * MIB, &code).end()
 }
 
-/// What a program with the usual limits is guaranteed of the range for machine code: see docs/api.md, Placement.
+/// What a program with the usual limits is guaranteed of the range for machine code: see docs/memory.md, "Who gets the room for machine code?"
 const GUARANTEED: usize = if cfg!(target_arch = "aarch64") {
     11 * MIB
 } else {

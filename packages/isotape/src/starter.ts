@@ -28,7 +28,7 @@ const PIPES = 3;
 const NO_ROOM = "The service could not open its pipes. It, or all processes of this user together, may have too many files open (`ulimit -n`).";
 const NO_TASKS =
   "The system lets this user or container have no more processes and threads (`ulimit -u`, or `pids.max` of a container). " +
-  'How many isotape can need: docs/api.md, "Isotape".';
+  'How many isotape can need: docs/memory.md, "How many processes and threads can there be?"';
 /** What the rest of the service may open between the order for a worker and its pipes. */
 const ROOM_FOR_OTHERS = 8;
 
@@ -359,7 +359,7 @@ function shortOfMemory(bytes: number): string {
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
     `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
-    "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"Placement\"."
+    "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );
 }
 

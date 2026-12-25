@@ -138,7 +138,7 @@ export interface HostError {
 export interface Usage {
   /**
    * From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. Rarely also up to 5
-   * seconds in which the program stood still for the memory of an isolate made ahead: docs/api.md, "Placement".
+   * seconds in which the program stood still for the memory of an isolate made ahead: docs/neighbours.md, "For an isolate made ahead".
    */
   readonly waitedMs: number;
   /** From the start of the program to its end, without what `waitedMs` has of that. Compiling its code is part of it. */

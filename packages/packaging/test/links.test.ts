@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { withLinksOutside } from "../src/links.ts";
+import { DOCUMENTS as PACKED, withLinksOutside } from "../src/links.ts";
 import { REPOSITORY } from "../src/version.ts";
 
-const PACKED = ["README.md", "LICENSE", "docs/api.md"];
 const GITHUB = "https://github.com/rifty-labs/isotape/blob/main";
 
 test("a link to a file that is not in the package leads to GitHub, and every other one stays", () => {

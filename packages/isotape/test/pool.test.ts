@@ -205,7 +205,7 @@ function starts(t: TestContext) {
   return { tenants, all, processes };
 }
 
-// docs/api.md, "Placement".
+// docs/neighbours.md, "For room in the heaps, because of a program that goes on".
 test("in `shared-process` no run waits for the heap that another tenant holds", time, async (t) => {
   const { run, held } = open(t, { placement: "shared-process" });
   const started = starts(t);

@@ -15,7 +15,9 @@ on:
       - "pnpm-workspace.yaml"
       - "README.md" # The first example is taken from it.
       - "LICENSE"
-      - "docs/api.md" # In the package.
+      - "docs/api.md" # In the package, as the next two.
+      - "docs/memory.md"
+      - "docs/neighbours.md"
       - ".github/workflows/packaging.yml"
   push:
     branches: [main]

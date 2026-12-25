@@ -1,4 +1,4 @@
-/** Who pays when a process that all tenants share is worn out: docs/api.md, "Placement". Real workers. */
+/** Who pays when a process that all tenants share is worn out: docs/neighbours.md, "Can a tenant wear out processes?" Real workers. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
