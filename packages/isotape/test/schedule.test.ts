@@ -40,6 +40,7 @@ class Process implements Place {
   runs: Run[] = [];
   /** Programs that have ended and whose threads go on: whose, and when that is decided. */
   staying: { readonly tenant: string; until: number }[] = [];
+  readonly makesForms = false;
   taken = 0;
   idleSince: number;
   isReady = false;

@@ -125,8 +125,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// these three. Its share of the heap may be given to the next run.
     fn ended(&self, body: Vec<u8>);
 
-    /// The program had not stopped when its end was said, and has now: its thread is back, and holds nothing more. Never
-    /// for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
+    /// The thread is back after the end was said. Either the program had not stopped then and has now, and holds nothing more. Or
+    /// it had come to its result, and its thread has made the compiled forms for the next runs, see [`KeptText`](crate::KeptText).
+    /// Never for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
     /// [`ended`](Self::ended) has not returned yet.
     fn back(&self) {}
 
@@ -653,9 +654,19 @@ fn in_isolate(
             running.complete_without_value(&mut body, running.no_result(&finish), &finish);
         }
         Ok(ended) => {
+            let forms = modules::forms_to_make(scope, program.tenant);
+            let ended = match &forms {
+                Some(_) => ended.making_forms(),
+                None => ended,
+            };
             running.complete(ended, &finish);
             running.say_end(body);
-            modules::make_forms(scope, program.tenant);
+            if let Some(forms) = forms {
+                forms.make(scope);
+                malloc::uncounted(|| running.outlet.back());
+            } else {
+                modules::texts_came(scope);
+            }
             return None;
         }
         Err(End::Error(error)) => {
