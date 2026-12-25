@@ -949,7 +949,7 @@ Whole numbers:
   can make no new module, instance or tag: it gets a `RangeError`.
   Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  (576 if it does so in small pieces, or for a collection or a module of WebAssembly, and 896 in an instance, or in a collection once it has begun one) inside one of them cannot go on. Nor can
+  (576 if it does so in small pieces or for a collection, and 896 in an instance, or in a collection once it has begun one) inside one of them cannot go on. Nor can
   one that has more than 576 when an instance is made, if it asks for more before it has stopped. Neither needs 3 GiB in all. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
@@ -1567,6 +1567,11 @@ next `input`.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **In `'shared-process'` programs that work together can take those 10 seconds from their neighbours too.** Many programs that use WebAssembly
+  with very many imports can bring about that one of them cannot go on, and its process has to end, just while it holds something in V8 that all
+  programs in the process share. A neighbour that needs it, for example to make an instance of WebAssembly, then stands still until the process ends, and its
+  run is `'lost'`, however little it had left to do. One that does not need it has its 10 seconds as always. One tenant with several runs at once is enough,
+  and isotape has no limit against it yet. In the default placement only runs of the same tenant are in that process.
 - **The heaps of programs that have ended stay in their process for about half a minute.** The next programs there begin
   sooner with that memory, whoever's they are. It is at most 4 GiB for a process, together with the heaps of programs
   that still run. In `'shared-process'` one tenant can leave that much beside the runs of all others.

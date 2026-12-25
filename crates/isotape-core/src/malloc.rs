@@ -25,8 +25,7 @@
 //! **What stays when a program is gone** are tables of V8 for the whole process. They are on nobody's account then,
 //! so they add up, and when it is too much the process is replaced: see [`too_much_left`]. But a table that grows
 //! is copied into a new block, and all of that is charged to the program that adds the one entry too many, until it is
-//! gone. The largest is V8's list of the functions that WebAssembly imports: about 100 MiB at 6.6 million
-//! entries, which it takes many programs to make. The next one that needs much itself can be stopped for it.
+//! gone. That can be 100 MiB and more, and nothing of ours bounds it. The next one that needs much itself can be stopped for it.
 //!
 //! What V8 allocates on its own threads belongs to nobody and is not counted. Nor is what it takes to
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
@@ -93,9 +92,13 @@ const LARGE: usize = 8 * 1024;
 const SMALL_MORE: usize = 64 * MIB;
 
 /// The most that V8 needs to make one WebAssembly instance, whatever is in it. The program can hold all that it can have elsewhere when V8
-/// comes to it, so inside of that call its bound is as much higher. We know no way to more than about 155 MiB on x64, and 113 can come on top
-/// for tables of the whole process: see the test `the_most_expensive_instance_we_know_fits`, which holds both on ARM too. While V8 compiles a
-/// piece of code for a type it takes much more for a moment, 324 MiB for the worst we know. A program can be lost there, but V8 holds no lock then.
+/// comes to it, so inside of that call its bound is as much higher. We know no way to more than about 155 MiB on x64. On top we count on
+/// 107 for a table of the whole process that has to grow just then, and 6 for V8's copy of the imports: see the test
+/// `the_most_expensive_instance_we_know_fits`, which holds all of it on ARM too. A limit that stays: the 107 are no bound, nothing of ours
+/// sets one. So a program can still be lost in there, and others of the process may then not get the time to finish.
+///
+/// While V8 compiles a piece of code for a type it takes much more for a moment, 324 MiB for the worst we know. A program can be lost there, but V8
+/// holds no lock then.
 pub(crate) const MOST_OF_AN_INSTANCE: usize = 320 * MIB;
 
 /// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a

@@ -3004,8 +3004,8 @@ pub(crate) mod tests {
         /// The last four are to what can be compared, to structures, and two that are never null. With more of them V8 takes so much for a moment, while
         /// it compiles one, that the program would have to stop.
         const MOST_OF_THE_LAST: usize = 400;
-        /// What can come on top: V8's list of what the whole process imports may need a new table just then, of 107 MiB at 6.6 million entries, which it takes
-        /// many programs to make. And V8 has a copy of the imports, of 8 bytes for each.
+        /// What can come on top: 107 MiB if a table of the whole process has to grow just then, and 6 for V8's copy of the imports. The 107 are what
+        /// we count on, not a bound.
         const ON_TOP: usize = 113 << 20;
         /// With these in it V8 makes only something small, whatever else is there.
         const VECTOR: &[u8] = &[0x7b];
@@ -3029,9 +3029,11 @@ pub(crate) mod tests {
                  make(); 0",
             );
             let takes = |scope: &mut v8::PinScope<'_, '_>, code: &str| {
+                // Else what is left of the shape before can go while this one is measured, and hides what it takes.
+                scope.low_memory_notification();
                 let before = malloc::held_by_all();
                 evaluate(scope, code);
-                malloc::held_by_all() - before
+                malloc::held_by_all().saturating_sub(before)
             };
             let (gate, import) = GATE_AND_IMPORT;
             // V8 keeps an entry for each type and number of parameters that an import really has.
