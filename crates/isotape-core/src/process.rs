@@ -27,6 +27,7 @@
 //! The watchdog looks, so the process can pass the bound by what programs take between two looks and until they have
 //! stopped.
 
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -78,9 +79,9 @@ impl Table {
     }
 }
 
-/// How often we look while programs run.
+/// How often we look while programs run, at least. Nobody knows when: see [`Bound::within`].
 const EVERY: Duration = Duration::from_millis(250);
-/// If it is not far to the bound any more.
+/// If it is not far to the bound any more, or was not a while ago.
 const SOON: Duration = Duration::from_millis(50);
 const NOT_FAR: isize = 256 * MIB.cast_signed();
 /// Past the bound: memory comes and goes between one count and the next, so nothing happens for one look.
@@ -114,12 +115,13 @@ struct Bound {
     least: Option<[Found; 2]>,
     /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, as slowly as it went.
     waited: Duration,
-    /// When the last look was.
-    last: Option<Instant>,
+    /// When the last look was, and what it has found.
+    last: Option<(Instant, Where)>,
     /// When a program last came to a process that had none.
     began: Option<Instant>,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
+    dice: RandomState,
 }
 
 /// How far the process is from its bound.
@@ -339,19 +341,33 @@ impl Drop for Known {
 
 /// The state that is loaded in the isolate made ahead: the service wants it there, see [`KeepReady`](isotape_protocol::KeepReady).
 /// Drop it after that isolate.
-pub(crate) struct Ahead(#[expect(dead_code, reason = "it counts until it goes")] Known);
+pub(crate) struct Ahead {
+    _known: Known,
+    /// The isolate is a run's now.
+    is_given: bool,
+}
 
 impl Ahead {
     /// `takes`: [`Snapshot::takes`](crate::Snapshot::takes).
     pub(crate) fn new(takes: usize) -> Self {
-        Self(Known::new(takes))
+        Self {
+            _known: Known::new(takes),
+            is_given: false,
+        }
+    }
+
+    /// A run has the isolate, and its own part of the bound.
+    pub(crate) fn give(mut self) {
+        self.is_given = true;
     }
 }
 
 impl Drop for Ahead {
     fn drop(&mut self) {
         // Before the bound falls: V8 may keep its pages for a while.
-        one_is_gone(false);
+        if !self.is_given {
+            one_is_gone(false);
+        }
     }
 }
 
@@ -380,6 +396,7 @@ impl Bound {
             last: None,
             began: None,
             is_worn_out: false,
+            dice: RandomState::new(),
         }
     }
 
@@ -430,12 +447,14 @@ impl Bound {
             self.least = None;
         }
         let is_far = is == Where::Far;
-        let passed = now.saturating_duration_since(self.last.replace(now).unwrap_or(now));
+        let (last, was_there) = self.last.replace((now, is)).unwrap_or((now, is));
+        let passed = now.saturating_duration_since(last);
         let delays_no_more = !is_far && are_strangers && !self.is_worn_out;
-        if !is_new && (is == Where::Past || delays_no_more) {
+        let is_past = [is, was_there].contains(&Where::Past);
+        if !is_new && (is_past || delays_no_more) {
             self.waited += passed;
         } else {
-            // Only what has passed: the bound is high for a moment if many programs come at once.
+            // Only what has passed between two looks that found it so: the bound is high for a moment if many programs come at once.
             self.waited = self.waited.saturating_sub(passed);
         }
         // The next run would only take the place of one that has just ended.
@@ -468,12 +487,19 @@ impl Bound {
         };
         let next = now
             + match is {
-                Where::Far => EVERY,
-                Where::Near => SOON,
+                Where::Far if self.waited.is_zero() => self.within(EVERY, now),
+                Where::Far | Where::Near => self.within(SOON, now),
                 Where::Past => AGAIN,
             };
         self.next = Some(next);
         (step, next)
+    }
+
+    /// Between half of it and all. If a tenant knew when we look, it could have many short programs there just then, and the bound would
+    /// be high each time.
+    fn within(&self, most: Duration, now: Instant) -> Duration {
+        let part = self.dice.hash_one(now) as u32;
+        (most / 2).mul_f64(1.0 + f64::from(part) / f64::from(u32::MAX))
     }
 
     /// The process is past its bound: whether that has been so for two looks, and nobody is about to give back memory.
@@ -640,8 +666,11 @@ mod tests {
     fn nobody_goes_for_one_look() {
         let (mut bound, now) = (bound(), Instant::now());
         let mut step = |excess| bound.step(at(excess), Nobody, false, now);
-        assert_eq!(step(-NOT_FAR), (Step::Nothing, now + EVERY));
-        assert_eq!(step(0), (Step::Nothing, now + SOON));
+        for (excess, most) in [(-NOT_FAR, EVERY), (0, SOON)] {
+            let (step, next) = step(excess);
+            assert_eq!(step, Step::Nothing);
+            assert!((most / 2..=most).contains(&(next - now)));
+        }
         assert_eq!(step(1), (Step::Nothing, now + AGAIN));
         assert_eq!(step(0).0, Step::Nothing);
         assert_eq!(step(1).0, Step::Nothing);
@@ -742,6 +771,33 @@ mod tests {
             (excess, Ended)
         });
         assert!(excess < 2 * MEANWHILE + 32 * EACH, "{}", excess / EACH);
+    }
+
+    /// A tenant can start many short programs at once, so that the bound is high for a moment, and do so as often as we look: whoever
+    /// knows when that is, is far from the bound each time.
+    #[test]
+    fn nobody_is_far_from_the_bound_only_when_somebody_looks() {
+        for are_strangers in [false, true] {
+            for (every, lasts) in [(250, 45), (250, 80), (125, 20), (50, 10), (50, 20), (20, 5)] {
+                let (mut bound, start) = (bound(), Instant::now());
+                let (mut now, mut far) = (start, 0);
+                let goes = loop {
+                    let is_far = (now - start).as_millis() % every < lasts;
+                    far += u32::from(is_far);
+                    let excess = if is_far { -NOT_FAR } else { 1 };
+                    let (step, next) = bound.step(at(excess), Ended, are_strangers, now);
+                    if step != Step::Nothing {
+                        break now - start;
+                    }
+                    assert!(
+                        now < start + 10 * PATIENCE,
+                        "{every} {lasts}: {far} times far"
+                    );
+                    now = next;
+                };
+                assert!(goes < 5 * PATIENCE, "{every} {lasts}: {goes:?}");
+            }
+        }
     }
 
     /// Two had to stop, each for a little less than what may come on top, and the second does not go.
@@ -1133,6 +1189,9 @@ mod tests {
         assert_eq!((all_known(), GONE.load(Ordering::Relaxed)), (300 * MIB, 0));
         drop(ahead);
         assert_eq!((all_known(), GONE.load(Ordering::Relaxed)), (0, 1));
+        // Nothing of it goes if a run gets it.
+        Ahead::new(300 * MIB).give();
+        assert_eq!((all_known(), GONE.load(Ordering::Relaxed)), (0, 1));
     }
 
     /// What the system says is from before then, and its memory may be in it. So may the pages that V8 keeps of it.
@@ -1172,7 +1231,12 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(looks(None), None);
         }
-        assert!(kept_pages::give_back_what_is_asked_for(|| ()));
+        // There may be no room for that.
+        assert!(kept_pages::give_back_what_is_asked_for(|| false));
+        for _ in 0..5 {
+            assert_eq!(looks(None), None);
+        }
+        assert!(kept_pages::give_back_what_is_asked_for(|| true));
         assert_eq!(looks(None), None);
         assert_eq!(looks(None), Some(WornOut { all_go: true }));
     }

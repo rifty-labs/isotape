@@ -950,7 +950,7 @@ Whole numbers:
     gets 256 MiB more meanwhile. The same goes for the heap of a program that has just ended, until V8 has given it back. After that two looks have to find
     too much, 20 ms apart. The 12 seconds are for all such programs together, and come back only while the process is within its bound, as slowly as they went. In `'shared-process'` those
     before it takes no more runs are apart. In the default placement each
-    program that had to end for the bound adds 1.5 seconds and may bring another 256 MiB, because it is on its way out then too. But once 512 MiB have come on top in all, all end. If a program does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement).
+    program that had to end for the bound adds 1.5 seconds and may bring another 256 MiB, because it is on its way out then too. But once 512 MiB have come on top in all, all end. If a program does not hear that it was told to stop, the others go on for the seconds that [the process has left](#placement), but not past those 12.
   - **An honest program can end for this too, if its neighbours leave very many tiny buffers behind.** The bound falls with each run that ends. But blocks of all programs lie
     in the same pages of memory, so the last one keeps the pages of the others if it has a block in each. We measured it with 125 MiB for each program: with buffers of
     1000 bytes, or in a cache that kept one entry in ten, the last of 20 runs held less than its 2.0 GiB. With buffers of 250 bytes it held 4.4 GiB, and the last of 8 runs 1.9.

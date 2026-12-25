@@ -95,12 +95,12 @@ pub(crate) fn is_given_back(gone: usize) -> bool {
     GIVEN_BACK.load(Ordering::Acquire) == gone
 }
 
-/// `empty`: has V8 give back what it keeps. Whether somebody has asked for that.
-pub(crate) fn give_back_what_is_asked_for(empty: impl FnOnce()) -> bool {
+/// `empty`: has V8 give back what it keeps, or says that there was no room for it: then it is still asked for. Whether somebody has
+/// asked for that.
+pub(crate) fn give_back_what_is_asked_for(empty: impl FnOnce() -> bool) -> bool {
     let asked_for = ASKED_FOR.load(Ordering::Acquire);
     let is_asked = !is_given_back(asked_for);
-    if is_asked {
-        empty();
+    if is_asked && empty() {
         GIVEN_BACK.store(asked_for, Ordering::Release);
     }
     is_asked

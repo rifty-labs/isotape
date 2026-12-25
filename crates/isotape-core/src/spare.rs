@@ -57,7 +57,7 @@ pub(crate) struct Spare {
     /// What V8 has opened for its state.
     pieces: Option<heap::Pieces>,
     /// The part of the bound of the process that is for its state. A run has its own.
-    _ahead: Option<process::Ahead>,
+    ahead: Option<process::Ahead>,
     /// The next one is not made before this one is gone, or a run's.
     _reserved: Reserved,
 }
@@ -68,6 +68,9 @@ impl Spare {
         share.has_isolate();
         if let Some(pieces) = self.pieces {
             pieces.give_to(share);
+        }
+        if let Some(ahead) = self.ahead {
+            ahead.give();
         }
         (self.context, self.blank)
     }
@@ -625,7 +628,7 @@ impl Spare {
             context,
             blank,
             pieces,
-            _ahead: ahead,
+            ahead,
             _reserved: reserved,
         };
         if is_full.get() {
