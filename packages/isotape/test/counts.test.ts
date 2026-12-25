@@ -86,7 +86,8 @@ async function spareGreets(take: ReturnType<typeof watch>): Promise<void> {
   await until(() => {
     const { sent, received, writes } = take();
     all.sent.push(...sent);
-    all.received.push(...received);
+    // Of two runs side by side the later one may find that its text came before, and make the form. Or it may not.
+    all.received.push(...received.filter((kind) => kind !== "back"));
     all.writes += writes;
     return all.received.length > 0;
   });
