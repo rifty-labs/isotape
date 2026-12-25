@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
+use std::thread::{self, ThreadId};
 
 use common::{Ended, program, small, try_run};
 use isotape_core::Setup;
@@ -31,13 +33,20 @@ const AGAIN: &str = "
 fn run_with(modules: &[(&str, &str)], code: &str) -> Ended {
     // What the worker does. Without it a test would wait for ever for the end of a run whose thread is gone.
     static HOOK: Once = Once::new();
+    /// What each test runs now.
+    static CODE: Mutex<Option<HashMap<ThreadId, String>>> = Mutex::new(None);
     HOOK.call_once(|| {
         std::panic::set_hook(Box::new(|panic| {
             // Not `eprintln`: the test harness keeps that, and it goes with the process.
-            _ = writeln!(std::io::stderr(), "{panic}");
+            let code = CODE.lock();
+            _ = writeln!(std::io::stderr(), "{panic}\nOne of these: {code:#?}");
             std::process::abort();
         }));
     });
+    let here = thread::current().id();
+    let mut now = CODE.lock().unwrap();
+    now.get_or_insert_default().insert(here, code.to_owned());
+    drop(now);
     let mut program = program(&format!("{AGAIN} {code}"));
     for (name, code) in modules {
         program = program.module(*name, format!("{AGAIN} {code}").as_str());
@@ -72,7 +81,6 @@ fn what_is_thrown_again_ends_the_run_with_its_own_text() {
                 ] {
                     let throw = format!("again({thrown}, {between}, {how})");
                     let code = place.replace("THROW", &throw);
-                    println!("{code}");
                     run_with(&[], &code).assert_error(expected);
                 }
             }
@@ -169,7 +177,7 @@ fn a_program_is_asked_nothing_about_what_it_throws() {
     }
 }
 
-/// V8 copies a text to put a word before it. The heap has 16 MiB: there is room for one copy of these and not for two.
+/// V8 copies a text to put a word before it. There is room for one copy of the last of these and not for two.
 #[test]
 fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
     for (thrown, begins) in [
@@ -179,8 +187,8 @@ fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
             "(() => { const text = 'ab'.repeat(13 << 18); text.indexOf('c'); return text })()",
             "abab",
         ),
-        // As long as V8 can make them.
-        ("'a'.repeat(2 ** 29 - 24)", ""),
+        // As long as V8 can make them. It has no room for its word there, and would say `<error>`.
+        ("'a'.repeat(2 ** 29 - 24)", "aaaa"),
         // Deep on one side, and on the other.
         (
             "(() => { let text = 'begin'.repeat(4); for (let i = 0; i < 100_000; i++) text += 'x'; return text })()",
@@ -192,12 +200,11 @@ fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
         ),
         // No error, but V8 takes the whole of its message. Of most other objects it says little.
         (
-            "Object.assign(Object.create(Error.prototype), { message: 'ab'.repeat(4 << 20) })",
+            "Object.assign(Object.create(Error.prototype), { message: 'ab'.repeat(8 << 20) })",
             "Error: abab",
         ),
     ] {
         for throws in THROWS {
-            println!("{thrown}, {throws}");
             let ended = run_with(
                 &[],
                 &format!("export default () => {{ const thrown = {thrown}; {throws} }}"),

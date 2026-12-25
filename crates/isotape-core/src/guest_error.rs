@@ -65,7 +65,8 @@ pub(crate) fn read(
 /// exceptions. WebAssembly can catch one, run code that catches another, and throw the first again. Then `last` is that of
 /// the other, or there is none.
 ///
-/// The text tells whose it is. If the other has the same one, the place is that of the other: V8 does not say more.
+/// The text tells whose it is. If the other has the same one, the place is that of the other: V8 does not say more. And if
+/// V8 has no room to put its word before a string, which is then nearly as long as a string can be, the place is lost.
 pub(crate) fn message_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     thrown: v8::Local<'s, v8::Value>,
