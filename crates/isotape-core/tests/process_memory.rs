@@ -85,6 +85,7 @@ impl Outlet for Line {
 }
 
 /// Lets `program`, which has no end, run until enough looks have found the process large to stop it.
+#[track_caller]
 fn goes_on(program: Program) {
     let (said, hears) = mpsc::channel();
     let before = LOOKS.load(Ordering::Relaxed);
@@ -146,8 +147,13 @@ impl Drop for Unknown {
 #[test]
 fn nobody_stops_for_what_the_service_keeps_in_the_process() {
     // 100 MiB: far less than each of the things below, and enough for a debug build of the tests. The machine code of
-    // JavaScript counts with the 512 MiB it can have, and there is next to none here.
-    isotape_core::bound_process_at((100 - 512) * MIB.cast_signed(), held);
+    // JavaScript counts with all that it can have, and there is next to none here.
+    let code = if cfg!(target_arch = "aarch64") {
+        256
+    } else {
+        512
+    };
+    isotape_core::bound_process_at((100 - code) * MIB.cast_signed(), held);
     let limits = || Limits {
         array_buffer_bytes: 8 * MIB,
         // Each ends by the test.

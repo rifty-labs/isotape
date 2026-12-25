@@ -587,9 +587,14 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - `'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share a [bound](#limits) on their working memory, and one on
   [all the memory of the process](#limits). They had passed one of these together, and this one had to stop for no limit of its own. `reason` says in
   plain words which it was. In `'shared-process'` it can be another tenant's doing: past the bound on all memory every run of the process ends, and nobody can say
-  whose doing it was. In the default placement they were all this tenant's. A repeat may well succeed, if your
-  functions can bear a second call. If it happens often, let fewer programs run at once: `maxRunsPerTenant`, in
-  `'shared-process'` also `maxRuns`. Where another tenant must not be able to do that, use the default placement.
+  whose doing it was. In the default placement they were all this tenant's. What to do:
+  - `alone: true`: it was this program. Another try ends the same way, unless it does less. Tell its author, as for `'memory'`.
+  - `alone: false` in `'shared-process'`: it may have been a neighbour. Run it again, if your functions can bear a second call. If all runs of the
+    process had to end, it gets one of its own now, where no neighbour can end it. If it happens often, let fewer programs run at once: `maxRuns`.
+    Where another tenant must not be able to do that, use the default placement.
+  - `alone: false` in the default placement: it was this tenant's programs together. Run it again, on the same condition. If it happens often, let fewer
+    of them run at once: `maxRunsPerTenant`.
+
   **To notice a tenant that does this again and again,** count its results with `'process-memory'` and `alone: true`. After the first time in
   `'shared-process'` its runs have [processes of their own](#placement) for a while, so whoever goes on shows itself. That catches nobody who comes under a new name each time: if
   many tenants get `alone: false`, one of them may do that.
