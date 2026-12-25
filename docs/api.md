@@ -699,9 +699,9 @@ call open and wait for the time to run out. Do not bill anybody on them.
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
   a program that uses it and has hardly any left. Or they hold so much of the room for [machine code](#placement) that a
   regular expression, or a function that a WebAssembly module exports, finds none for its own. Or its large strings and arrays took more than its part of the heaps, and
-  the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
-  small pieces, and none is large enough for one array or string. The program that needs it then ends with
-  `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
+  the others needed [the rest](#limits). Or the program is within its own part, but the others have left it
+  [no place](#placement) in the 4 GiB that all heaps of a process share. Then the process ends too: its other runs have 10 seconds to finish, and those
+  that do not are `'lost'`.
 - `'lost'` in the default placement: only this tenant's programs were in the process, so one of them
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
@@ -903,7 +903,7 @@ Whole numbers:
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
-  Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need. When it is stopped, V8 often needs
+  Its `heapMiB` and 48 MiB more of these addresses are its part: it is not stopped because others need them, but in [rare cases](#placement) it finds no place for them. When it is stopped, V8 often needs
   a few pieces more until the program sees that. If all its garbage is collected and that is not enough, it gets a tenth of that on top, once and at most 16 MiB, **but
   only if that much is free**, with 128 MiB to spare: isotape keeps nothing back for it. In [the bound of the whole process](#limits) it is part of the 512 MiB for all else. If it is not free, or the program needs
   more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.
@@ -929,10 +929,7 @@ Whole numbers:
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
   bound, and one of the eight ends.
-  It can also happen through the [heaps](#placement) of a process, though rarely: when several programs with a large
-  `heapMiB` fill it and one of them is already past its own, another that keeps to its `heapMiB` can end with `'memory'`,
-  and the process ends as above. In the default placement these are all one tenant's. Otherwise fewer runs in a process
-  (`maxRuns`) or a smaller `heapMiB` make it less likely.
+  In rare cases it can also happen through the [heaps](#placement) of a process, with `'memory'`.
 - **The programs in one process also share the room for machine code**, that of functions which run often and of regular
   expressions: 512 MiB on x64, 256 MiB on arm64. It counts toward `heapMiB` too, but V8 gives each piece of more than 128 KiB
   whole steps of 256 KiB, so this room can be used up sooner. When only an eighth of it is free, a program that has more than its
@@ -1865,7 +1862,7 @@ next `input`.
   with a million small buffers on it that can take a second. What such programs keep counts for their tenant: its others go first. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
-  The same can happen to a program that finds no room while it is within 16 MiB of its own `heapMiB`: it is told to stop and does not wait. And
+  The same can happen to a program that finds no room when its own heap is full or nearly full: it is told to stop and does not wait. Full means all but [the part for new objects](#limits), and large strings and arrays count with the whole of their memory pages. And
   it can happen if a program compiles a regular expression with many MiB of machine code, or several do at the same moment: one can need more than 80 MiB in one piece, and V8 does not
   hear while it compiles one. Each time that a program finds no room, now and then also for something else on its heap, it waits up to half a second for those that were told to stop, or for one that
   takes its room first, also for another tenant's. Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster
@@ -1895,13 +1892,16 @@ next `input`.
 
   Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
   [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.
-- isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
-  in many small pieces. No run begins beside them unless one piece is large enough for it, see the point before. But that can change
-  while it goes on. If it then needs a larger piece than there is, it ends with `'memory'` within its own limits, and its
-  process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
-  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. If the last large piece goes just while a run
-  begins whose `environment` holds such an array or text, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
-  its process ends in the same way. Where another tenant must not be able to do that, use the default placement.
+- **In rare cases a program ends with `'memory'` within its part of the 4 GiB, because of the others in its process.** isotape counts these parts, but
+  does not set the place aside. The more is in use, the likelier this is:
+  - *What is free is in small pieces*, too small for the next string or array of the program. One of 100 MiB meets that sooner than one of 8, but we have
+    seen it with 8 too, with 2.5 of the 4 GiB in use. A run begins beside others only if there is a piece large enough for it, see the point before, but that can change later.
+  - *Others take more than their parts* where isotape cannot refuse it: many that are stopped at the same moment and need
+    [a little more](#limits) for that, or one with a very large heap.
+
+  The program then ends at once, and its process takes no new runs. The others there have 10 seconds to finish, and those that do not are `'lost'`.
+  Fewer programs at once (`maxRuns` or `maxRunsPerTenant`) or a smaller `heapMiB` make it rarer, and so does `slice` instead of making a large
+  array shorter. In `'shared-process'` one tenant can do this to the others: use the default placement where that must not be.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
   half, or while one waits and no piece of 1 GiB is free, so others wait only if the rest has no room for them, or no piece that is large enough: many runs that begin meanwhile, or one with a very large
