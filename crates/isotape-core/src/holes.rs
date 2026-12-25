@@ -509,7 +509,10 @@ impl Unseen {
 mod tests {
     use super::*;
 
-    const MIB: usize = 1024 * 1024;
+    /// Everything here is as large as the places are, so that the numbers are the same where those have 256 KiB.
+    const TIMES: usize = RUN / (64 * 1024);
+    const MIB: usize = 1024 * 1024 * TIMES;
+    const KB: usize = 1000 * TIMES;
 
     impl Holes {
         /// Bytes in all places together.
@@ -589,7 +592,7 @@ mod tests {
     #[test]
     fn whoever_keeps_a_block_in_each_place_keeps_what_lies_between() {
         let [hostile, works] = [1, 2].map(program);
-        for size in [1000, 2000, 3000] {
+        for size in [KB, 2 * KB, 3 * KB] {
             // Each time at the same place: the pages have gone back in between.
             let all = blocks(0, size, 100 * MIB);
             take(&works, all.clone());
@@ -619,9 +622,9 @@ mod tests {
     #[test]
     fn a_tenant_cannot_share_the_work_among_its_programs() {
         let [fills, keeps, idles] = [1, 1, 1].map(program);
-        let all = blocks(0, 1000, 64 * MIB);
+        let all = blocks(0, KB, 64 * MIB);
         take(&fills, all.clone());
-        take(&keeps, one_in_each(0, 1000, 64 * MIB));
+        take(&keeps, one_in_each(0, KB, 64 * MIB));
         free(&fills, all.clone());
         let programs = [&fills, &keeps, &idles];
         let picture = draw(&programs, &PastOf::new());
@@ -640,13 +643,13 @@ mod tests {
         let other = program(2);
         take(&other, all.clone());
         free(&other, all);
-        take(&other, one_in_each(2000, 1000, 64 * MIB));
+        take(&other, one_in_each(2 * KB, KB, 64 * MIB));
         let picture = draw(&[&keeps, &other], &past);
         let [ours, others] = [1, 2].map(|tenant| picture.of_tenant(tenant).keeps);
         assert!((ours / others - 1.0).abs() < 0.05, "{ours} {others}");
 
         // And no more when that one has let go too.
-        free(&keeps, one_in_each(0, 1000, 64 * MIB));
+        free(&keeps, one_in_each(0, KB, 64 * MIB));
         assert_eq!(of_tenant(&draw(&[&keeps, &idles], &past), 1), (0, 0));
     }
 
@@ -655,24 +658,24 @@ mod tests {
     #[test]
     fn a_neighbour_does_not_keep_what_others_have_let_go() {
         let [fills, neighbour] = [1, 2].map(program);
-        let all = blocks(0, 1000, 64 * MIB);
+        let all = blocks(0, KB, 64 * MIB);
         take(&fills, all.clone());
-        take(&neighbour, one_in_each(0, 1000, 64 * MIB));
+        take(&neighbour, one_in_each(0, KB, 64 * MIB));
         free(&fills, all);
         let picture = draw(&[&fills, &neighbour], &PastOf::new());
         assert_eq!(of(&picture, &fills), (0, 63));
         assert_eq!(of(&picture, &neighbour), (0, 0));
 
         // It has let go a little there itself, and pays for no more than that.
-        let its = blocks(1000, 1000, 64 * MIB).step_by(RUN / 1000 + 1);
+        let its = blocks(KB, KB, 64 * MIB).step_by(RUN / KB + 1);
         take(
             &neighbour,
             its.clone()
-                .map(|(at, size)| (at / RUN * RUN + 1000, 8 * size)),
+                .map(|(at, size)| (at / RUN * RUN + KB, 8 * size)),
         );
         free(
             &neighbour,
-            its.map(|(at, size)| (at / RUN * RUN + 1000, 8 * size)),
+            its.map(|(at, size)| (at / RUN * RUN + KB, 8 * size)),
         );
         let picture = draw(&[&fills, &neighbour], &PastOf::new());
         assert_eq!(of(&picture, &neighbour), (8, 8));
@@ -683,16 +686,16 @@ mod tests {
     #[test]
     fn a_gap_is_shared_by_what_each_has_let_go() {
         let [much, less] = [1, 2].map(program);
-        for (of, size) in [(&much, 60_000), (&less, 20_000)] {
-            let its = (0..160).map(|n| (n * RUN + 1000, size / 4));
+        for (of, size) in [(&much, 60 * KB), (&less, 20 * KB)] {
+            let its = (0..160).map(|n| (n * RUN + KB, size / 4));
             (0..4).for_each(|_| take(of, its.clone()));
             (0..4).for_each(|_| free(of, its.clone()));
-            take(of, one_in_each(0, 500, 10 * MIB));
+            take(of, one_in_each(0, KB / 2, 10 * MIB));
         }
         let picture = draw(&[&much, &less], &PastOf::new());
         let [much, less] = [&much, &less].map(|it| picture.of(it).keeps);
         assert!((2.9..3.1).contains(&(much / less)), "{much} {less}");
-        let gap = (RUN - 1000) as f64 * 160.0;
+        let gap = (RUN - KB) as f64 * 160.0;
         assert!((much + less - gap).abs() < 1.0);
     }
 
@@ -710,18 +713,18 @@ mod tests {
     #[test]
     fn what_only_ended_programs_have_blocks_in_is_left() {
         let runs = program(1);
-        let all = blocks(0, 1000, 192 * MIB);
+        let all = blocks(0, KB, 192 * MIB);
         take(&runs, all.clone());
         free(&runs, all);
         // One that runs has a block in the last third.
-        take(&runs, one_in_each(128 * MIB, 5000, 64 * MIB));
+        take(&runs, one_in_each(128 * MIB, 5 * KB, 64 * MIB));
         let picture = Picture::draw(vec![runs.clone()], &PastOf::new(), |show| {
-            for (at, _) in one_in_each(0, 5000, 192 * MIB) {
-                show(closed(1, at, 5000));
+            for (at, _) in one_in_each(0, 5 * KB, 192 * MIB) {
+                show(closed(1, at, 5 * KB));
                 show(closed(1, at, LARGEST + 1));
             }
-            for (at, _) in one_in_each(64 * MIB, 5000, 64 * MIB) {
-                show(closed(2, at, 15_000));
+            for (at, _) in one_in_each(64 * MIB, 5 * KB, 64 * MIB) {
+                show(closed(2, at, 15 * KB));
             }
         });
         let left = picture.left().unwrap();
