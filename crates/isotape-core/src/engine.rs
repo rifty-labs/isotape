@@ -133,7 +133,8 @@ fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
 /// writes the line to stderr and aborts.
 ///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
-/// nowhere. Rust's `eprintln` is not affected.
+/// nowhere. Rust's `eprintln` is not affected. Other threads must not print through C during this
+/// call: C has no safe way to give a process another `stderr` meanwhile.
 pub fn start(die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
@@ -145,6 +146,10 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
+        // Before V8 has threads, and so that `die` hears why V8 cannot start.
+        // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
+        // process with more C code than that answers for it, see above; the worker has one thread here.
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
         configure(V8_FLAGS, platform::new());
         if !heap::is_known() {
             die(
@@ -158,8 +163,6 @@ pub fn start(die: fn(&str) -> !) {
                 "the system refused what catches a full stack: {error}"
             ));
         }
-        // SAFETY: V8's threads have only just started and print nothing.
-        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
 }
 
@@ -352,6 +355,41 @@ mod tests {
         });
         assert!(baseline > 0);
         assert_eq!(baseline, isotape);
+    }
+
+    /// V8 only prints it then, and ends the process without a word to any handler.
+    #[cfg(all(target_os = "linux", feature = "ptrcomp"))]
+    #[test]
+    fn why_v8_cannot_start_is_heard() {
+        const CHILD: &str = "ISOTAPE_TEST_NO_ROOM";
+        const HEARD: i32 = 7;
+        if std::env::var_os(CHILD).is_some() {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+            // SAFETY: plain questions and a local of ours. V8 wants 4 GiB of addresses and more, and this leaves it 1.
+            unsafe {
+                let mut limit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
+                limit.rlim_cur = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + (1 << 30);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
+            }
+            start(|why| {
+                eprintln!("heard: {why}");
+                // SAFETY: ends the process, and nothing of V8 runs any more.
+                unsafe { libc::_exit(HEARD) }
+            });
+            return;
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("engine::tests::why_v8_cannot_start_is_heard")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert!(said.starts_with("heard: V8 says: "), "{said}");
+        assert!(said.contains("Fatal process out of memory"), "{said}");
     }
 
     #[test]
