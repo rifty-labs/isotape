@@ -766,7 +766,7 @@ impl Share {
         ENDS.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// So many of these steps no longer count for it. They still have to come off [`STEPS`].
+    /// So many of these steps no longer count for it. They are still in [`STEPS`].
     fn forget_ends(&self, count: usize) {
         if count > 0 {
             self.ends.set(self.ends.get() - count);
@@ -973,7 +973,11 @@ impl Share {
 
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
     fn may_open(&self, len: usize) -> bool {
-        let is_granted = self.may_hold(len) && open_for_program(len);
+        // If the first says yes and the piece is refused all the same, it is the addresses that run out, and not the heap.
+        let is_granted = self.is_within_limit(len)
+            && ((self.hold(len) && open_for_program(len))
+                || self.pays_with_ends(len)
+                || (len <= PIECE && self.may_go_on_to_stop() && open_for_program(len)));
         if is_granted {
             self.refusal.granted();
             self.since.set(self.since.get() + len);
@@ -985,7 +989,7 @@ impl Share {
         is_granted
     }
 
-    fn may_hold(&self, len: usize) -> bool {
+    fn is_within_limit(&self, len: usize) -> bool {
         let more = self.since.get() + len;
         // V8 keeps its own limit for pages, but not for the request it has come to that for, and never for a large object.
         if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION {
@@ -1005,32 +1009,29 @@ impl Share {
                 return false;
             }
         }
-        // Here it is the addresses that run out, and not the heap.
-        self.hold(len)
-            || (len <= PIECE && self.may_go_on_to_stop())
-            || ((self.refusal.is_last() || self.account.is_over()) && self.pays_with_ends(len))
+        true
     }
 
     /// V8 gives up if it does not get this, and then the process has to end. But a program that counts for what it no longer has,
-    /// see [`LENGTHS`], can pay with that: once, for the one object it is stopped at.
+    /// see [`LENGTHS`], can pay with that: once, for the one object it is stopped at. Whether it does; then `len` is open.
     ///
     /// These steps are closed. Whoever has opened one of them since, this program or another, is charged for that beside them. So
-    /// without them the count is still no less than what is open. The object is counted before V8 gets it, with as many steps
-    /// as go here. So the sum is what it was, and no neighbour has less than before.
+    /// without them the count is still no less than what is open. And as many steps as go here come with the object: neither
+    /// [`STEPS`] nor what the program is charged for changes, so nobody else has less, and nobody has to be asked.
     fn pays_with_ends(&self, len: usize) -> bool {
         let count = len / PIECE;
-        if count > self.ends.get() || self.has_paid.replace(true) {
+        if !(self.refusal.is_last() || self.account.is_over())
+            || count > self.ends.get()
+            || self.has_paid.replace(true)
+        {
             return false;
         }
         self.account.stop();
         self.forget_ends(count);
-        // V8 has collected garbage since it closed them, so they are in here.
+        // V8 has collected garbage since it closed them, so they are in here. `may_open` adds the object.
         let known = self.known_addresses.get();
         self.known_addresses.set(known.saturating_sub(len));
-        // First, or it would look for a moment as if less were nobody's.
-        self.charge(self.known_addresses.get() + self.since.get());
-        less_is_open(count as u64);
-        self.hold(len)
+        true
     }
 
     /// A program that is stopped soon sees that, but it may need a few small objects until then. Without them its
@@ -2564,6 +2565,57 @@ pub(crate) mod tests {
         assert_eq!((STEPS.load(Ordering::Relaxed), is_open()), (1, 1));
         closes(0, 1);
         assert_eq!((STEPS.load(Ordering::Relaxed), is_open()), (0, 0));
+    }
+
+    /// It is past its share by the few steps it got to stop in, and the other shares take the rest. What it pays with is its own,
+    /// so nobody else has a say.
+    #[test]
+    fn who_pays_with_ends_takes_nothing_from_others() {
+        if !is_alone("heap::tests::who_pays_with_ends_takes_nothing_from_others") {
+            return;
+        }
+        let program = program();
+        let _inside = program.enter();
+        program.has_begun.set(true);
+        let _rest = share(
+            SHARED_HEAP_BYTES - program.addresses - HEAP_CUSHION,
+            Held::default(),
+        );
+        let at = |step: usize| RANGE_BYTES + step * PIECE;
+        let full = program.addresses / PIECE;
+        assert_eq!(may_open(at(0), full * PIECE), Some(true));
+        assert!(close(at(4), (full - 4) * PIECE));
+        // As a count finds it.
+        program.known_bytes.set(0);
+        program.known_addresses.set(full * PIECE);
+        program.since.set(0);
+        assert_eq!(may_open(at(4), PIECE), Some(false));
+        program.account.stop();
+        for step in 4..8 {
+            program.has_paid.set(true);
+            assert_eq!(may_open(at(step), PIECE), Some(true));
+        }
+        program.has_paid.set(false);
+        let sums = || {
+            let charged = CHARGED.load(Ordering::Relaxed) + BEYOND.load(Ordering::Relaxed);
+            (STEPS.load(Ordering::Relaxed), charged, lock().taken)
+        };
+        let before = (sums(), program.ends.get(), heap_range().1);
+        assert_eq!(
+            may_open(at(8), full * PIECE),
+            Some(false),
+            "more than it has"
+        );
+        assert_eq!(may_open(at(8), 8 * PIECE), Some(true));
+        assert_eq!(sums(), before.0);
+        assert_eq!(program.ends.get(), before.1 - 8);
+        assert_eq!(heap_range().1, before.2 + 8 * PIECE);
+        assert_eq!(may_open(at(16), PIECE), Some(false), "once");
+        // All of it comes off again.
+        assert!(close(at(8), 8 * PIECE));
+        assert!(close(at(4), 4 * PIECE));
+        assert!(close(at(0), 4 * PIECE));
+        assert_eq!((STEPS.load(Ordering::Relaxed), program.ends.get()), (0, 0));
     }
 
     /// Another piece began there before.
