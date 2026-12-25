@@ -597,8 +597,9 @@ impl Spare {
         let pieces = is_from_a_state.then(heap::Pieces::note);
         let fills = snapshot.as_ref().map(Snapshot::fills);
         let ahead = fills.map(process::Ahead::new);
-        let mut blank = Blank::ahead(heap_bytes, array_buffer_bytes, snapshot);
+        // Before the isolate: if something here panics, that goes first, and V8 still has the address of this until then.
         let is_full = Cell::new(false);
+        let mut blank = Blank::ahead(heap_bytes, array_buffer_bytes, snapshot);
         let data = std::ptr::from_ref(&is_full).cast_mut().cast();
         blank.isolate.add_near_heap_limit_callback(is_near, data);
         let context = {
@@ -645,8 +646,8 @@ impl Spare {
 /// V8 calls this when the heap is about to go over its limit while the isolate is made. Without more room it would lose the
 /// thread.
 unsafe extern "C" fn is_near(is_full: *mut c_void, _: usize, initial: usize) -> usize {
-    // SAFETY: it is the `Cell` of `Spare::make`, which takes this callback away before that goes. V8 calls this on the
-    // isolate's own thread.
+    // SAFETY: it is the `Cell` of `Spare::make`. That takes this callback away before the `Cell` goes, and if it panics before, the
+    // isolate goes first, since it was declared later. V8 calls this on the isolate's own thread.
     unsafe { &*is_full.cast::<Cell<bool>>() }.set(true);
     initial + HEAP_CUSHION
 }
