@@ -117,7 +117,7 @@ export interface IsotapeOptions {
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
-  | nobody | 1, and those that are [worn out](#placement) until their runs have ended; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | nobody | 1, and those that are [worn out](#placement) or have had 50,000 tenants, until their runs have ended; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
   | one tenant | up to 9; with `'shared-process'` up to 33, all but 10 of them for about 10 seconds unless other tenants leave more than it, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
 
@@ -153,7 +153,7 @@ export interface IsotapeOptions {
   that is to be idle first, of those whose own tenant is not ahead, gets no new runs until then, so runs of its tenant
   wait too; only one that has just been started still takes runs until it is ready.
   **`maxProcesses` counts the processes that take runs.** One that takes no more, because of a
-  [program that does not stop](#limits) or because it is [worn out](#placement), goes on with the runs it has, and
+  [program that does not stop](#limits), because it is [worn out](#placement) or because it has had 50,000 tenants, goes on with the runs it has, and
   the next run gets a new process at once: nobody waits for the old one, whoever's it is. If it has no run left, its place
   is free as soon as the system has ended it. A run that
   [was handed back twice](#placement) gets a process that takes no other run, and so does each run of a tenant that has
@@ -1232,17 +1232,23 @@ next `input`.
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue.
+- **In `'shared-process'` a process gets no more runs once it has had runs of 50,000 tenants.** It goes on with those it has, like one
+  that is worn out, but nobody is to blame, so nobody gets processes of its own for it. No run is lost. The next one gets a new
+  process at once, and takes longer by its start. Whoever comes under many names can bring that about, once for every 50,000 of them.
+  A tenant whose run still goes on in the old process can have runs in the new one too, and wear out both.
 - **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there are several
   at that time, and one more for each other tenant that has left more there. A worn-out process says whose programs have left the most in it, whoever's was the
   last. For as long as such a process is there, no run of this tenant goes to a process that others use: each gets one of its
   own, which takes no other run and ends with it. So it can wear out only processes to which it had come before that. When none is left,
-  because the runs in them have ended or because they crashed, the tenant's next run goes to the processes of all again. In the
+  because the runs in them have ended or because they crashed, the tenant's next run goes to the processes of all again. A program
+  that has broken out of V8 could make its process name another tenant instead, but only one that has had runs in it: if it names
+  any other, isotape ends the process. In the
   default placement a tenant wears out only its own processes, and nothing changes for its next runs. So a tenant that does its worst
   can hold this much in its own name, with the default `maxRunsPerTenant` of 8:
 
   | | Worn-out processes | What they keep of programs that are gone | Beside them |
   |---|---|---|---|
-  | `'shared-process'`, all runs have room in one process | 1, until the runs in it have ended | about 2 GiB | a process for each of its runs, at most 8, with what that run may take and nothing of those before it |
+  | `'shared-process'`, all runs have room in one process | 1, until the runs in it have ended; one more for each that has had its 50,000 tenants and in which a run of this one still goes on | about 2 GiB | a process for each of its runs, at most 8, with what that run may take and nothing of those before it |
   | `'shared-process'`, they need several | those it had runs in, each until the runs in it have ended | about 600 MiB each, up to 2 GiB for one | the same |
   | `'process-per-tenant'` | at most 8, each with a run of its own that goes on | up to about 2 GiB each, together about 11 GiB, because it has only 8 runs for all of them | nothing more: its 8 runs are in them |
 
