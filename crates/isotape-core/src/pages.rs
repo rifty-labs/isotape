@@ -324,22 +324,6 @@ static CODE_LEFT: AtomicUsize = AtomicUsize::new(0);
 /// JavaScript from WebAssembly often leaves less than 1 KiB.
 pub(crate) const MOST_CODE_LEFT: usize = 64 << 20;
 
-/// How much machine code of JavaScript the process can have.
-pub(crate) fn code_range() -> usize {
-    let end = JAVASCRIPT.1.load(Ordering::Acquire);
-    end - JAVASCRIPT.0.load(Ordering::Relaxed).min(end)
-}
-
-#[cfg(test)]
-pub(crate) fn pretend_code_left(bytes: usize) {
-    CODE_LEFT.fetch_add(bytes, Ordering::Relaxed);
-}
-
-/// Machine code of WebAssembly whose programs are gone.
-pub(crate) fn code_left() -> usize {
-    CODE_LEFT.load(Ordering::Relaxed)
-}
-
 /// Whether the process has to be replaced for it. Says so once.
 pub(crate) fn too_much_code_left() -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);

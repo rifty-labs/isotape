@@ -139,8 +139,8 @@ pub enum For {
 #[derive(Clone, Copy)]
 pub struct Task {
     whom: For,
-    /// For tests, in MiB.
-    mark: Option<isize>,
+    /// For tests, in MiB: what the process may have, and what comes on top for each run beside its limits.
+    bound: Option<(isize, isize)>,
     /// There is a file at [`FILE`].
     has_file: bool,
 }
@@ -154,8 +154,11 @@ impl Task {
             [options @ .., "--file"] => (options, true),
             _ => (options, false),
         };
-        let (options, mark) = match options {
-            [options @ .., "--mark", mark] => (options, Some(mark.parse().ok()?)),
+        let (options, bound) = match options {
+            [options @ .., "--bound", for_all, for_each] => (
+                options,
+                Some((for_all.parse().ok()?, for_each.parse().ok()?)),
+            ),
             _ => (options, None),
         };
         let whom = match options {
@@ -166,7 +169,7 @@ impl Task {
         };
         Some(Self {
             whom,
-            mark,
+            bound,
             has_file,
         })
     }
@@ -175,7 +178,7 @@ impl Task {
 pub fn serve(
     Task {
         whom,
-        mark,
+        bound,
         has_file,
     }: Task,
 ) -> ! {
@@ -244,9 +247,12 @@ pub fn serve(
     match locked {
         Ok(mut memory) => {
             let held = move || memory.held();
-            match mark {
+            let bytes = |mib: isize| mib.saturating_mul(1 << 20);
+            match bound {
                 None => isotape_core::bound_process(held),
-                Some(mib) => isotape_core::bound_process_at(mib.saturating_mul(1 << 20), held),
+                Some((for_all, for_each)) => {
+                    isotape_core::bound_process_at(bytes(for_all), bytes(for_each), held);
+                }
             }
         }
         Err(unavailable) => {

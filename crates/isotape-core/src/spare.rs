@@ -544,7 +544,6 @@ impl Spare {
         // 0: the limit stays as it is.
         (blank.isolate).remove_near_heap_limit_callback(is_near, 0);
         drop(room);
-        blank.knows_its_buffers();
         let spare = Self {
             context,
             blank,
@@ -591,14 +590,12 @@ pub fn is_making_a_spare() -> bool {
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use isotape_protocol::Violation;
 
     use super::*;
     use crate::run::tests::is_alone;
-    use crate::snapshot::tests::left_by;
-    use crate::{Input, Limits, Lost, Outlet, Run, process};
+    use crate::{Limits, Lost, Outlet};
 
     /// It goes with all that is left of its run.
     struct Silent(#[expect(dead_code, reason = "it only has to go")] mpsc::Sender<()>);
@@ -951,147 +948,6 @@ pub(crate) mod tests {
         neighbour.cancel();
         const CANCELLED: u8 = 3;
         assert_eq!(ends.recv(), Ok(CANCELLED));
-    }
-
-    #[derive(Debug, PartialEq)]
-    enum Said {
-        Call,
-        /// The number of its outcome in the protocol.
-        Ended(u8),
-    }
-
-    const CANCELLED: Said = Said::Ended(3);
-    const INPUT_TOO_LARGE: Said = Said::Ended(4);
-
-    /// It goes with all that is left of its run.
-    struct Tells(mpsc::Sender<Said>);
-
-    impl Outlet for Tells {
-        fn call(&self, _: u32, _: &mut Vec<u8>) {
-            self.0.send(Said::Call).unwrap();
-        }
-        fn leaving(&self, _: Lost) {
-            unreachable!("every program stops");
-        }
-        fn worn_out(&self, _: u32) {
-            unreachable!("nothing is left behind");
-        }
-        fn ended(&self, body: Vec<u8>) {
-            self.0.send(Said::Ended(body[0])).unwrap();
-        }
-        fn broken(&self, violation: Violation) -> ! {
-            panic!("{violation}")
-        }
-    }
-
-    /// The bound of the process has to know whose memory it is. That of a spare isolate is nobody's.
-    #[test]
-    fn a_run_that_takes_one_counts_for_its_tenant_from_then_until_it_is_gone() {
-        const MIB: usize = 1 << 20;
-        if !is_alone(
-            "spare::tests::a_run_that_takes_one_counts_for_its_tenant_from_then_until_it_is_gone",
-        ) {
-            return;
-        }
-        keep_a_spare_beside(64);
-        let start = |code: &str, input: Option<Input>| {
-            let (says, hears) = mpsc::channel();
-            let mut program = Program::new(code)
-                .tenant(7)
-                .host_function("call")
-                .limits(Limits {
-                    array_buffer_bytes: MIB,
-                    wall_time: Duration::from_secs(600),
-                    cpu_time: Duration::from_secs(600),
-                    ..Limits::default()
-                });
-            program.input = input;
-            (crate::start(program, Tells(says)).unwrap(), hears)
-        };
-        // What it says until nothing of it is left. The run keeps the outlet too.
-        let until_gone = |run: Run, hears: &mpsc::Receiver<Said>| {
-            drop(run);
-            hears.iter().collect::<Vec<_>>()
-        };
-        let is_nobody_here = || {
-            let (allowed, accounts) = process::who_is_here();
-            allowed == 0 && accounts.is_empty()
-        };
-        // Isolates that runs have made for themselves.
-        let made = || {
-            let counts = counts::counts();
-            counts.isolates - counts.isolates_ahead
-        };
-        let one_waits = || {
-            while !has_spare() {
-                let (run, hears) = start("export default 1", None);
-                until_gone(run, &hears);
-            }
-            assert!(is_nobody_here());
-            made()
-        };
-
-        let before = one_waits();
-        let (run, hears) = start(
-            "export default (_, host) => {
-                const kept = Array.from({ length: 1000 }, () => new ArrayBuffer(1000));
-                host.call();
-                while (kept);
-            }",
-            None,
-        );
-        assert_eq!(hears.recv(), Ok(Said::Call));
-        let (allowed, accounts) = process::who_is_here();
-        let [account] = &accounts[..] else {
-            panic!("{} accounts", accounts.len());
-        };
-        assert_eq!((allowed, account.tenant()), (MIB, 7));
-        run.cancel();
-        assert_eq!(until_gone(run, &hears), [CANCELLED]);
-        assert!(is_nobody_here());
-        assert_eq!(made(), before);
-
-        // One that fails before its code begins: there is no room for its input, 2 MiB of bytes.
-        let before = one_waits();
-        // Their length after the 9, and long ones begin at a multiple of 8.
-        let mut bytes = vec![9, 0x80, 0x80, 0x80, 0x01, 0, 0, 0];
-        bytes.resize(bytes.len() + 2 * MIB, 1);
-        let input = Input::in_message(&Arc::new(bytes), 0);
-        let (run, hears) = start("export default 1", Some(input));
-        assert_eq!(until_gone(run, &hears), [INPUT_TOO_LARGE]);
-        assert!(is_nobody_here());
-        assert_eq!(made(), before);
-
-        // One that is cancelled when it has been given to the thread of the isolate and has not begun.
-        let before = one_waits();
-        let _hold = heap::Hold::new();
-        let (run, hears) = start("export default 1", None);
-        assert!(is_nobody_here());
-        run.cancel();
-        assert_eq!(until_gone(run, &hears), [CANCELLED]);
-        assert!(is_nobody_here());
-        assert!(!has_spare());
-        assert_eq!(made(), before);
-    }
-
-    /// Nobody pays for them until a run comes for the isolate, so the bound of the process has to know of them.
-    #[test]
-    fn the_buffers_of_its_state_are_known_as_long_as_it_is_no_runs() {
-        if !is_alone("spare::tests::the_buffers_of_its_state_are_known_as_long_as_it_is_no_runs") {
-            return;
-        }
-        keep_a_spare(|_| std::process::abort());
-        let state = left_by("globalThis.kept = new ArrayBuffer(3 << 20)");
-        while !has_spare() {
-            let (alive, gone) = mpsc::channel();
-            let program = Program::new("export default 1").snapshot(&state);
-            drop(crate::start(program, Silent(alive)).unwrap());
-            assert!(gone.recv().is_err());
-        }
-        let with_it = process::all_known();
-        lock().drop_spare();
-        assert!(!has_spare());
-        assert_eq!(with_it - process::all_known(), 3 << 20);
     }
 
     /// Lost while it holds the lock, a program would keep it. This can fail on macOS only.

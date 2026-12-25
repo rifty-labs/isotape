@@ -11,15 +11,10 @@ use std::process::ExitCode;
 
 use serve::Task;
 
-/// What the bound on the whole process needs: messages, texts and states are not a program's doing.
-#[cfg(not(test))]
-#[global_allocator]
-static ALLOCATOR: isotape_core::CountsLarge = isotape_core::CountsLarge;
-
 const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
-usage: isotape-worker serve [--ahead | --shared-process] [--mark <MiB>] [--file]
+usage: isotape-worker serve [--ahead | --shared-process] [--file]
        isotape-worker start <program> <runs> [<MiB> [<file>]]
        isotape-worker --version
        isotape-worker --v8
@@ -29,8 +24,7 @@ descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahea
 started before anybody needs it, and does at once what else the first program would wait for.
 With --shared-process it runs programs of several tenants: their clocks go in steps of 0.1 ms, and
 none waits for one that does not stop. With --file descriptor 3 is a file in memory, open for
-reading only, by which long bytes come: see docs/protocol.md, \"The file\". Tests give --mark: how
-much memory of the process nothing has to explain, instead of 512 MiB.
+reading only, by which long bytes come: see docs/protocol.md, \"The file\".
 `start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
 one ends. See docs/protocol.md, \"The starter\". It ends a worker that has more threads than one with
 so many <runs> at a time can need, or more than half of the machine's memory while the system is short of it. Tests

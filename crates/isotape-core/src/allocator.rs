@@ -138,10 +138,6 @@ impl Budget {
         self.used.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn limit(&self) -> usize {
-        self.limit
-    }
-
     /// How many bytes of buffers the program has given back since it began.
     pub(crate) fn let_go(&self) -> usize {
         self.let_go.load(Ordering::Relaxed)

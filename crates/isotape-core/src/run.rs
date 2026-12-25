@@ -22,14 +22,14 @@ use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
+use crate::process::Place;
 use crate::program::{Answer, Answered, Program};
 use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
 use crate::{
-    Error, counts, engine, guest_error, host, json, kept_pages, pages, process, threads, wasm,
-    watchdog,
+    Error, counts, engine, guest_error, host, json, kept_pages, pages, threads, wasm, watchdog,
 };
 
 /// What the native operations work on. Lives in a slot of the isolate.
@@ -280,6 +280,7 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
+    place: Place,
     /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
     /// lost then, another process can take the run.
     is_at_work: AtomicBool,
@@ -303,6 +304,7 @@ impl Running {
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
+            place: Place::take(limits),
             is_at_work: AtomicBool::new(false),
         }))
     }
@@ -365,7 +367,7 @@ impl Running {
         let finish = self.control.finish();
         watchdog::forget(self);
         if matches!(finish, Err(Late::Back)) {
-            malloc::uncounted(|| self.outlet.back());
+            self.say_back();
         }
         finish.ok()
     }
@@ -424,7 +426,7 @@ impl Running {
             let ended = Ended::other(&mut body, self.no_result(finish)).staying();
             self.write_end(ended, finish);
         });
-        self.say_end(body);
+        self.say_end_and_stay(body);
     }
 
     pub(crate) fn complete(&self, ended: Ended<'_>, finish: &Finish) {
@@ -454,13 +456,25 @@ impl Running {
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
+        // Before the outlet, as below.
+        self.place.is_free();
+        self.say_end_and_stay(body);
+    }
+
+    /// The end says that something of the run is still at work here. If that is ever over, [`say_back`](Self::say_back) has to
+    /// follow.
+    fn say_end_and_stay(&self, body: Vec<u8>) {
         // The outlet has a lock that all runs share.
         malloc::uncounted(|| {
-            process::has_ended(&self.control.memory);
             // Before the outlet: whoever hears of the end may start the next run at once.
             self.claim.release();
             self.outlet.ended(body);
         });
+    }
+
+    fn say_back(&self) {
+        self.place.is_free();
+        malloc::uncounted(|| self.outlet.back());
     }
 
     /// The outcome of a run that did not come to its end, or never got as far as its code.
@@ -543,8 +557,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         }
         return None;
     };
-    // Not for one that still waits: there can be many of them, and none has done anything.
-    malloc::may_fill_its_cache();
     let has_isolate = isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
             Some(spare) => {
@@ -751,11 +763,12 @@ fn in_isolate(
                 None => ended,
             };
             running.complete(ended, &finish);
-            running.say_end(body);
             if let Some(forms) = forms {
+                running.say_end_and_stay(body);
                 forms.make(scope);
-                malloc::uncounted(|| running.outlet.back());
+                running.say_back();
             } else {
+                running.say_end(body);
                 modules::texts_came(scope);
             }
             return None;
@@ -1067,7 +1080,7 @@ pub(crate) mod tests {
     use crate::codec::Maker;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
-    use crate::{Limits, sys};
+    use crate::{Limits, process, sys};
 
     struct Line(mpsc::Sender<&'static str>);
 
@@ -1116,6 +1129,7 @@ pub(crate) mod tests {
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
+            place: Place::take(limits),
             is_at_work: AtomicBool::new(true),
         });
         (running, hears)
@@ -1877,35 +1891,118 @@ pub(crate) mod tests {
         process.says(Said::Ended("takes", OK));
     }
 
-    /// Its isolate is still there. But the next one may begin, and the process is not allowed the limits of both.
-    #[test]
-    fn a_program_has_no_part_in_the_bound_when_its_end_is_said() {
-        struct Looks(mpsc::Sender<usize>);
-        impl Outlet for Looks {
-            fn call(&self, _: u32, _: &mut Vec<u8>) {
-                self.0.send(process::allowed_now()).unwrap();
-            }
-            fn leaving(&self, _: Lost) {}
-            fn worn_out(&self, _: u32) {}
-            fn ended(&self, _: Vec<u8>) {
-                self.0.send(process::allowed_now()).unwrap();
-            }
-            fn broken(&self, violation: Violation) -> ! {
-                panic!("{violation}")
-            }
+    /// The runs that have a part in the bound of the process are those that the service counts: it sends another one when it
+    /// hears the end, or, if the end says that something stays, when it hears that the thread is back.
+    struct CountsPlaces(mpsc::Sender<(&'static str, usize)>);
+
+    impl CountsPlaces {
+        fn say(&self, what: &'static str) {
+            self.0.send((what, process::places().0)).unwrap();
         }
-        if !is_alone("run::tests::a_program_has_no_part_in_the_bound_when_its_end_is_said") {
+    }
+
+    impl Outlet for CountsPlaces {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            self.say("call");
+        }
+        fn leaving(&self, _: Lost) {
+            self.say("leaving");
+        }
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, _: Vec<u8>) {
+            self.say("ended");
+        }
+        fn back(&self) {
+            self.say("back");
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    #[test]
+    fn a_run_that_has_ended_has_no_part_in_the_bound() {
+        if !is_alone("run::tests::a_run_that_has_ended_has_no_part_in_the_bound") {
             return;
         }
         let (says, hears) = mpsc::channel();
-        let program = Program::new("export default (_, host) => void host.call()")
-            .host_function("call")
-            .limits(Limits {
-                array_buffer_bytes: 5 << 20,
-                ..Limits::default()
-            });
-        let _run = crate::start(program, Looks(says)).unwrap();
-        assert_eq!(hears.iter().take(2).collect::<Vec<_>>(), [5 << 20, 0]);
+        let program =
+            Program::new("export default (_, host) => void host.call()").host_function("call");
+        let _run = start(program, CountsPlaces(says)).unwrap();
+        assert_eq!(
+            hears.iter().take(2).collect::<Vec<_>>(),
+            [("call", 1), ("ended", 0)]
+        );
+        // One that is refused never had one.
+        let (says, _hears) = mpsc::channel();
+        let program = Program::new("").limits(Limits {
+            heap_bytes: 1,
+            ..Limits::default()
+        });
+        assert!(start(program, CountsPlaces(says)).is_err());
+        assert_eq!(process::places(), (0, 0));
+    }
+
+    #[test]
+    fn a_run_that_does_not_stop_keeps_its_part_of_the_bound() {
+        if !is_alone("run::tests::a_run_that_does_not_stop_keeps_its_part_of_the_bound") {
+            return;
+        }
+        let accept = || {
+            let (says, hears) = mpsc::channel();
+            let (outlet, held) = (CountsPlaces(says), Held::default());
+            let (limits, account) = (Limits::default(), Account::of(1));
+            let running = Running::accept(&limits, held, account, false, outlet, Grace::USUAL);
+            (running.unwrap(), hears)
+        };
+        let (late, hears) = accept();
+        late.control.stop(Stop::Cancelled);
+        late.say_overdue();
+        assert_eq!(hears.recv(), Ok(("ended", 1)));
+        assert!(late.finish().is_none());
+        assert_eq!(hears.recv(), Ok(("back", 0)));
+        // This one never comes back.
+        let (lost, hears) = accept();
+        lost.control.stop(Stop::Cancelled);
+        lost.give_up();
+        assert_eq!(hears.recv(), Ok(("leaving", 1)));
+        assert_eq!(hears.recv(), Ok(("ended", 1)));
+        assert!(lost.finish().is_none());
+        assert_eq!(process::places().0, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_run_whose_form_is_being_made_keeps_its_part_of_the_bound() {
+        if !is_alone("run::tests::a_run_whose_form_is_being_made_keeps_its_part_of_the_bound") {
+            return;
+        }
+        let code = KeptText::from("export default () => 1");
+        let run = || {
+            let (says, hears) = mpsc::channel();
+            drop(start(Program::new(code.clone()), CountsPlaces(says)).unwrap());
+            hears.iter().collect::<Vec<_>>()
+        };
+        assert_eq!(run(), [("ended", 0)]);
+        assert_eq!(run(), [("ended", 1), ("back", 0)]);
+        assert_eq!(run(), [("ended", 0)]);
+    }
+
+    /// Also while the state is loaded once to prove it: that is a run beside it.
+    #[test]
+    fn a_setup_has_its_part_of_the_bound() {
+        if !is_alone("run::tests::a_setup_has_its_part_of_the_bound") {
+            return;
+        }
+        let (says, hears) = mpsc::channel();
+        let setup = crate::Setup::new("globalThis.x = 1");
+        let limits = Limits::default();
+        let _run = crate::prepare(setup, CountsPlaces(says)).unwrap();
+        assert_eq!(
+            process::places(),
+            (1, limits.heap_bytes + limits.array_buffer_bytes)
+        );
+        assert_eq!(hears.recv(), Ok(("ended", 0)));
     }
 
     /// A thread that is lost while it makes a form costs the process, and its neighbours with it.

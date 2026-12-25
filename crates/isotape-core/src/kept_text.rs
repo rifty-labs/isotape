@@ -42,7 +42,7 @@ impl<T: Into<Text>> From<T> for KeptText {
     fn from(text: T) -> Self {
         let text = text.into();
         let form = Form {
-            _known_text: Known::in_block(text.held(), text.of_block()),
+            _text: Known::new(text.bytes().len()),
             ..Form::default()
         };
         Self {
@@ -58,9 +58,10 @@ impl<T: Into<Text>> From<T> for KeptText {
 struct Form {
     /// Where the last run that came to a result without a form had started from.
     last: Option<Base>,
-    kept: Option<(Base, Arc<[u8]>, Known)>,
-    /// For the text.
-    _known_text: Known,
+    kept: Option<(Base, Arc<[u8]>)>,
+    /// The service keeps the text, and the form with it.
+    _text: Known,
+    _form: Known,
     is_being_made: bool,
     /// It was too large, or V8 refused it. Another try would cost the same for nothing.
     is_given_up: bool,
@@ -71,8 +72,7 @@ impl Form {
     fn wants(&self, base: &Base) -> bool {
         // Also one from another state, as long as that is there. Or runs from two states could have forms made for
         // ever, each in place of the other.
-        let has_one =
-            (self.kept.as_ref()).is_some_and(|(from, ..)| from == base || from.is_there());
+        let has_one = (self.kept.as_ref()).is_some_and(|(from, _)| from == base || from.is_there());
         let came_before = self.last.as_ref() == Some(base);
         came_before && !has_one && !self.is_being_made && !self.is_given_up
     }
@@ -133,7 +133,7 @@ impl KeptText {
 
     pub(crate) fn form(&self, base: &Base) -> Option<Arc<[u8]>> {
         let form = self.lock();
-        let (made_from, bytes, _) = form.kept.as_ref()?;
+        let (made_from, bytes) = form.kept.as_ref()?;
         (made_from == base).then(|| bytes.clone())
     }
 
@@ -161,22 +161,20 @@ impl KeptText {
         let most = self.text.bytes().len() * MOST_TIMES + SMALL_FORM;
         let bytes = bytes.filter(|bytes| bytes.len() <= most);
         // It stays longer than the program does.
-        let bytes = malloc::uncounted(|| bytes.map(Arc::<[u8]>::from));
+        let bytes: Option<Arc<[u8]>> = malloc::uncounted(|| bytes.map(Arc::from));
         let mut form = self.lock();
         form.is_being_made = false;
         form.is_given_up = bytes.is_none();
         // If there was another, its state is gone.
-        form.kept = bytes.map(|bytes| {
-            // An `Arc` has its two counts in the same block.
-            let known = Known::in_block(bytes.len(), bytes.len() + 2 * size_of::<usize>());
-            (base.clone(), bytes, known)
-        });
+        form._form = Known::new(bytes.as_ref().map_or(0, |bytes| bytes.len()));
+        form.kept = bytes.map(|bytes| (base.clone(), bytes));
     }
 
     /// V8 did not take the form, and compiled the text as if there were none.
     pub(crate) fn was_refused(&self) {
         let mut form = self.lock();
         form.kept = None;
+        form._form = Known::default();
         form.is_given_up = true;
     }
 }
@@ -184,6 +182,8 @@ impl KeptText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::all_known;
+    use crate::run::tests::is_alone;
 
     const OWN: Base = Base {
         tenant: 1,
@@ -213,31 +213,23 @@ mod tests {
         assert_eq!(KeptText::from("1").form(&OWN), None);
     }
 
-    /// The process has many of them, and nobody else counts what is small.
+    /// Both are the service's, and each counts once however many programs have it.
     #[test]
-    fn small_texts_and_forms_are_known() {
-        const LARGE: usize = 64 * 1024;
-        // The block of a form is larger by the counts of its `Arc`, and the allocator may know it for that alone.
-        for (size, known_form) in [
-            (1000, 1000),
-            (LARGE - 17, LARGE - 17),
-            (LARGE - 16, 0),
-            (LARGE, 0),
-        ] {
-            let text = KeptText::from("a".repeat(size));
-            text.keep(&OWN, Some(&vec![0; size]));
-            // Of a text whose length is just below that it depends on how much room it was written into.
-            let is_large = text.text.of_block() >= LARGE;
-            assert!(if size == 1000 {
-                !is_large
-            } else {
-                is_large || size < LARGE
-            });
-            let known = if is_large { 0 } else { size };
-            let form = text.lock();
-            let of_form = form.kept.as_ref().unwrap().2.bytes();
-            assert_eq!([form._known_text.bytes(), of_form], [known, known_form]);
+    fn a_text_and_its_form_are_known() {
+        if !is_alone("kept_text::tests::a_text_and_its_form_are_known") {
+            return;
         }
+        let text = KeptText::from("12345");
+        let clone = text.clone();
+        assert_eq!(all_known(), 5);
+        text.keep(&OWN, Some(b"form"));
+        assert_eq!(all_known(), 9);
+        text.was_refused();
+        assert_eq!(all_known(), 5);
+        drop(text);
+        assert_eq!(all_known(), 5);
+        drop(clone);
+        assert_eq!(all_known(), 0);
     }
 
     #[test]

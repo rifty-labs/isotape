@@ -159,9 +159,9 @@ pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
 pub use outcome::GuestError;
+pub use process::bound_process;
 #[doc(hidden)]
 pub use process::bound_process_at;
-pub use process::{CountsLarge, bound_process};
 pub use program::{Answer, Answered, Input, Program};
 #[doc(hidden)]
 pub use run::has_its_threads;

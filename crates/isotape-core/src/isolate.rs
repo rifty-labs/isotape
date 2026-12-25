@@ -18,12 +18,11 @@ use crate::engine;
 use crate::heap::{self, After, Share};
 use crate::limits::Limits;
 use crate::lost::Lost;
-use crate::malloc;
+use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
 use crate::pages;
-use crate::process::{Allowed, Known};
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
@@ -101,8 +100,6 @@ pub(crate) struct Blank {
     array_buffers: Arc<Budget>,
     snapshot: Option<Snapshot>,
     pages: pages::Owner,
-    /// See [`knows_its_buffers`](Self::knows_its_buffers).
-    known: Known,
 }
 
 impl Blank {
@@ -121,22 +118,15 @@ impl Blank {
             Some(_) => counts::isolate_ahead_from_a_state,
             None => counts::isolate_ahead,
         };
-        let array_buffers = Budget::new(limits.array_buffer_bytes);
-        Self::make(&limits, snapshot, array_buffers, make)
-    }
-
-    /// For the bound of the process: no program pays for the buffers of its state until it is a run's. V8 makes them
-    /// with the context, and not with the isolate.
-    pub(crate) fn knows_its_buffers(&mut self) {
-        self.known = Known::new(self.array_buffers.used());
+        Self::make(&limits, snapshot, make)
     }
 
     fn make(
         limits: &Limits,
         snapshot: Option<Snapshot>,
-        array_buffers: Arc<Budget>,
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
+        let array_buffers = Budget::new(limits.array_buffer_bytes);
         let mut params = v8::CreateParams::default()
             .external_references(ops::external_references())
             .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
@@ -159,7 +149,6 @@ impl Blank {
             array_buffers,
             snapshot,
             pages,
-            known: Known::default(),
         }
     }
 }
@@ -173,7 +162,23 @@ pub(crate) struct RunIsolate {
     pages: pages::Owner,
     heap: heap::Inside,
     memory: malloc::Owner,
-    allowed: Allowed,
+    is_here: IsHere,
+}
+
+/// The isolate of a program is there, and with it what the program holds. Goes after all of that.
+struct IsHere(Arc<Account>);
+
+impl IsHere {
+    fn new(account: &Arc<Account>, buffers: &Arc<Budget>) -> Self {
+        account.isolate_comes(buffers);
+        Self(account.clone())
+    }
+}
+
+impl Drop for IsHere {
+    fn drop(&mut self) {
+        self.0.isolate_goes();
+    }
 }
 
 impl RunIsolate {
@@ -201,15 +206,11 @@ impl RunIsolate {
         snapshot: Option<Snapshot>,
         make: impl FnOnce(v8::CreateParams) -> v8::OwnedIsolate,
     ) -> Self {
-        let account = &running.control.memory;
-        let memory = malloc::Owner::enter(account.clone());
-        // First: its state can have buffers.
-        let array_buffers = Budget::new(limits.array_buffer_bytes);
-        let allowed = Allowed::new(account, &array_buffers);
+        let memory = malloc::Owner::enter(running.control.memory.clone());
         // Making an isolate and loading its state is no act of the program: see `Limits::heap_bytes`.
         let heap = share.enter();
-        let blank = Blank::make(limits, snapshot, array_buffers, make);
-        Self::bind(blank, running, share, heap, memory, allowed)
+        let blank = Blank::make(limits, snapshot, make);
+        Self::bind(blank, running, share, memory, heap)
     }
 
     /// `blank` was made for the limits of the run, and nothing of any program has been in it.
@@ -219,11 +220,9 @@ impl RunIsolate {
         running: Arc<Running>,
         share: Rc<Share>,
     ) -> Self {
-        let account = &running.control.memory;
-        let memory = malloc::Owner::enter(account.clone());
-        let allowed = Allowed::new(account, &blank.array_buffers);
+        let memory = malloc::Owner::enter(running.control.memory.clone());
         let heap = share.enter();
-        Self::bind(blank, running, share, heap, memory, allowed).of(program)
+        Self::bind(blank, running, share, memory, heap).of(program)
     }
 
     /// From here on what the isolate does is the run's.
@@ -231,17 +230,16 @@ impl RunIsolate {
         blank: Blank,
         running: Arc<Running>,
         share: Rc<Share>,
-        heap: heap::Inside,
         memory: malloc::Owner,
-        allowed: Allowed,
+        heap: heap::Inside,
     ) -> Self {
         let Blank {
             mut isolate,
             array_buffers,
             snapshot,
             pages,
-            known: _known,
         } = blank;
+        let is_here = IsHere::new(&running.control.memory, &array_buffers);
         let watched = Rc::new(Watched {
             running,
             array_buffers,
@@ -269,7 +267,7 @@ impl RunIsolate {
             pages,
             heap,
             memory,
-            allowed,
+            is_here,
         }
     }
 
@@ -313,7 +311,7 @@ impl RunIsolate {
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
         drop((self.pages, self.heap, self.memory));
-        std::mem::forget((self.isolate, self.watched, self._snapshot, self.allowed));
+        std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
     }
 }
 

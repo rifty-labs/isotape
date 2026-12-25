@@ -53,8 +53,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::allocator::Budget;
 use crate::outcome::Limit;
-use crate::{counts, engine, isolate, watchdog};
+use crate::{counts, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -184,11 +185,18 @@ pub(crate) struct Account {
     code: AtomicUsize,
     /// Why its program has to stop, one of these. The first reason stays.
     over: AtomicU8,
-    /// Its program has come to its end, or its thread is lost.
-    has_ended: AtomicBool,
+    /// [`IS_HERE`] and [`HAS_ENDED`].
+    stage: AtomicU8,
+    /// Its buffers, once it has an isolate.
+    buffers: OnceLock<Arc<Budget>>,
     /// The programs of the process may be of several tenants.
     is_among_strangers: bool,
 }
+
+/// Its isolate is there.
+const IS_HERE: u8 = 1;
+/// Its program has come to its end, or its thread is lost.
+const HAS_ENDED: u8 = 2;
 
 /// It need not.
 const NOT_OVER: u8 = 0;
@@ -224,13 +232,35 @@ impl Account {
         self.over.load(Ordering::Relaxed) != NOT_OVER
     }
 
+    /// The program has come to its end, or never will.
     pub(crate) fn ends(&self) {
-        self.has_ended.store(true, Ordering::Relaxed);
+        if self.stage.fetch_or(HAS_ENDED, Ordering::Relaxed) == IS_HERE {
+            process::one_leaves();
+        }
+    }
+
+    /// The isolate of the program is there from now on.
+    pub(crate) fn isolate_comes(&self, buffers: &Arc<Budget>) {
+        _ = self.buffers.set(buffers.clone());
+        if self.stage.fetch_or(IS_HERE, Ordering::Relaxed) == HAS_ENDED {
+            process::one_leaves();
+        }
+    }
+
+    /// It is gone, with all that it had.
+    pub(crate) fn isolate_goes(&self) {
+        let before = self.stage.fetch_and(!IS_HERE, Ordering::Relaxed);
+        process::one_is_gone(before & HAS_ENDED != 0);
+    }
+
+    /// How many bytes of buffers the program has given back so far.
+    pub(crate) fn let_go(&self) -> usize {
+        self.buffers.get().map_or(0, |buffers| buffers.let_go())
     }
 
     /// Whether its program has ended or has to: what it has is about to come back.
     pub(crate) fn is_leaving(&self) -> bool {
-        self.is_over() || self.has_ended.load(Ordering::Relaxed)
+        self.is_over() || self.stage.load(Ordering::Relaxed) & HAS_ENDED != 0
     }
 
     /// Why its program has to stop, unless it was told to: then that is the reason.
@@ -335,11 +365,6 @@ pub(crate) fn left() -> usize {
 /// What running programs hold, and what those have left that are gone.
 pub(crate) fn held_and_left() -> usize {
     TOTAL.load(Ordering::Relaxed) + left()
-}
-
-/// Whether the block at `address` is on the account of a program, also of one that is gone.
-pub(crate) fn is_charged(address: usize) -> bool {
-    TABLE.may_have(address) && TABLE.has(address)
 }
 
 /// For tests.
@@ -741,12 +766,6 @@ impl Table {
         self.filter(scatter(address)).load(Ordering::Relaxed) != 0
     }
 
-    fn has(&self, address: usize) -> bool {
-        let scattered = scatter(address);
-        self.shards[shard(scattered)]
-            .with(|entries| entries.find(home(scattered), address).is_some())
-    }
-
     /// Takes a block out. `None` if it is not in.
     fn leave(&self, address: usize) -> Option<*const Account> {
         let scattered = scatter(address);
@@ -792,7 +811,7 @@ impl Entries {
         true
     }
 
-    fn find(&self, home: usize, address: usize) -> Option<usize> {
+    fn remove(&mut self, home: usize, address: usize) -> Option<*const Account> {
         let mut at = home;
         while self.slots[at].address != address {
             if self.slots[at].address == 0 {
@@ -800,11 +819,6 @@ impl Entries {
             }
             at = (at + 1) % SLOTS;
         }
-        Some(at)
-    }
-
-    fn remove(&mut self, home: usize, address: usize) -> Option<*const Account> {
-        let mut at = self.find(home, address)?;
         let owner = self.slots[at].owner;
         self.used -= 1;
         // Close the gap: move up every entry behind it whose search would stop there.
@@ -951,7 +965,7 @@ fn freed(block: *mut c_void) {
         reach_ahead();
     } else {
         match owner::count() {
-            NEVER.. => {}
+            NEVER => {}
             EMPTY_AFTER.. => {
                 empty_cache();
                 owner::set_count(1);
@@ -1045,12 +1059,7 @@ pub(crate) fn cache_per_thread() -> bool {
 /// nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it took and did not need,
 /// on macOS 52: about 7 MiB at most. The price is one lock for each size that it keeps then.
 const EMPTY_AFTER: usize = 64;
-/// Of a thread that [`empties_by_itself`]. And while its cache may be full, see [`may_fill_its_cache`].
-const NEVER: usize = usize::MAX - 1;
-const NEVER_AND_MAY_BE_FULL: usize = usize::MAX;
-
-/// Threads whose cache a program may have filled since they emptied it.
-static MAY_BE_FULL: AtomicUsize = AtomicUsize::new(0);
+const NEVER: usize = usize::MAX;
 
 /// From now on this thread keeps what it frees until it calls [`empty_cache`]. For threads of runs: V8
 /// frees some blocks for no program there, and the cache would go in the middle of each run. Has no effect before [`install`].
@@ -1058,32 +1067,17 @@ pub(crate) fn empties_by_itself() {
     owner::set_count(NEVER);
 }
 
-/// A program begins on this thread, which is one [for runs](empties_by_itself): its cache counts as full until
-/// [`empty_cache`].
-pub(crate) fn may_fill_its_cache() {
-    // It stays as it is before `install` on macOS, and then nothing is counted.
-    if owner::count() == NEVER {
-        owner::set_count(NEVER_AND_MAY_BE_FULL);
-        if owner::count() == NEVER_AND_MAY_BE_FULL {
-            MAY_BE_FULL.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
 /// Gives back the blocks that this thread has freed and keeps. Without [`cache_per_thread`] there are none.
 pub(crate) fn empty_cache() {
     source::empty_cache();
-    if owner::count() == NEVER_AND_MAY_BE_FULL {
-        owner::set_count(NEVER);
-        MAY_BE_FULL.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
-/// The most that the caches of all threads can keep now, with the pages around each block. It is on nobody's account, and only a
-/// hostile program comes near it: so nobody has to go for it, see [`crate::process`].
-pub(crate) fn caches() -> usize {
-    source::HELPERS_KEEP + MAY_BE_FULL.load(Ordering::Relaxed) * source::KEPT_BY_A_THREAD
-}
+/// The most that the cache of a thread for runs keeps, with the pages around each block, and the same for all of V8's own
+/// threads together.
+pub(crate) use source::{HELPERS_KEEP, KEPT_BY_A_THREAD};
+
+/// The most that one program can hold here, and all together with what ended ones have left.
+pub(crate) const MOST_WORKING_MEMORY: [usize; 2] = [LOSE_AT + SMALL_MORE, PROCESS_LOSE_AT];
 
 /// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too. And
 /// something has to bound how many wait at once, such as [the room for heaps](crate::heap::Share): each keeps a full cache, and
@@ -1270,42 +1264,6 @@ mod tests {
         assert!(would_fit_after_the_end(100 * MIB));
         pretend_left(PROCESS_STOP_AT - 50 * MIB);
         assert!(!would_fit_after_the_end(100 * MIB));
-    }
-
-    /// The figures are those in docs/api.md, under "Memory to plan for" and "Placement".
-    #[test]
-    #[cfg(feature = "ptrcomp")]
-    fn a_cache_counts_as_full_from_the_first_program_until_it_is_emptied() {
-        if !is_alone(
-            "malloc::tests::a_cache_counts_as_full_from_the_first_program_until_it_is_emptied",
-        ) {
-            return;
-        }
-        assert!(install() && cache_per_thread());
-        let figures = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            [116, 31]
-        } else {
-            [109, 31]
-        };
-        let mib = |bytes: usize| (bytes + (1 << 19)) >> 20;
-        assert_eq!([caches(), source::KEPT_BY_A_THREAD].map(mib), figures);
-        let threads = || (caches() - source::HELPERS_KEEP) / source::KEPT_BY_A_THREAD;
-        thread::spawn(move || {
-            // Not one for runs.
-            may_fill_its_cache();
-            assert_eq!(threads(), 0);
-            empties_by_itself();
-            for _ in 0..2 {
-                may_fill_its_cache();
-                may_fill_its_cache();
-                assert_eq!(threads(), 1);
-                empty_cache();
-                empty_cache();
-                assert_eq!(threads(), 0);
-            }
-        })
-        .join()
-        .unwrap();
     }
 
     #[test]

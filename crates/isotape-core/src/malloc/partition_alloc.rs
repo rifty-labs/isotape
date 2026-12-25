@@ -504,12 +504,12 @@ const fn runs_around(part: usize) -> (usize, usize) {
 
 /// The most that the cache of one thread keeps from going back to the system: 31 MiB, also on a Mac with
 /// its larger pages and fewer blocks.
-pub(super) const KEPT_BY_A_THREAD: usize = runs_around(1).0;
+pub(crate) const KEPT_BY_A_THREAD: usize = runs_around(1).0;
 
 /// The same for V8's own threads together, 16 at most, which empty theirs [often](super::EMPTY_AFTER): what each has freed since,
 /// and an eighth of its cache, which it takes at once when it needs one block. 109 MiB, or 116 on
 /// a Mac with an Apple chip.
-pub(super) const HELPERS_KEEP: usize = {
+pub(crate) const HELPERS_KEEP: usize = {
     let (taken, longest) = runs_around(8);
     16 * (taken + super::EMPTY_AFTER * longest)
 };

@@ -53,7 +53,7 @@ use crate::allocator::Refusal;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits, counts, kept_pages, process, spare};
+use crate::{Error, Limits, counts, kept_pages, spare};
 
 const MIB: usize = 1024 * 1024;
 
@@ -321,7 +321,6 @@ pub(crate) fn get_ready() {
     CHANGED.notify_all();
     EMPTIED.notify_all();
     spare::get_ready();
-    process::get_ready();
 }
 
 /// Those that wait look again: a run was cancelled, or there may be more room.
@@ -1390,18 +1389,6 @@ fn single(slot: usize) -> u16 {
 /// In place of the pages. A step has 64 at most.
 const IS_SINGLE: u16 = 0xff;
 
-/// How much of the step is known to be closed.
-fn closed_in(mark: u16) -> usize {
-    match usize::from(mark >> 8) {
-        // Not known.
-        0 => 0,
-        pages => PIECE.saturating_sub(pages * PAGE),
-    }
-}
-
-/// What is closed within the steps that count as open: V8 has given back the end of objects that were cut short.
-static CLOSED_INSIDE: AtomicUsize = AtomicUsize::new(0);
-
 fn slot_of(mark: u16) -> Option<usize> {
     usize::from(mark & 0xff).checked_sub(1)
 }
@@ -1424,9 +1411,6 @@ fn own(owner: &AtomicU16, mark: u16) {
     disown(owner, owner.load(Ordering::Relaxed));
     if let Some(slot) = slot_of(mark) {
         MARKED[slot].fetch_add(weight(mark), Ordering::Relaxed);
-        if closed_in(mark) > 0 {
-            CLOSED_INSIDE.fetch_add(closed_in(mark), Ordering::Relaxed);
-        }
     }
     owner.store(mark, Ordering::Relaxed);
 }
@@ -1440,9 +1424,6 @@ fn disown(owner: &AtomicU16, mark: u16) {
     let taken = owner.compare_exchange(mark, 0, Ordering::Relaxed, Ordering::Relaxed);
     if taken.is_ok() {
         MARKED[slot].fetch_sub(weight(mark), Ordering::Relaxed);
-        if closed_in(mark) > 0 {
-            CLOSED_INSIDE.fetch_sub(closed_in(mark), Ordering::Relaxed);
-        }
     }
 }
 
@@ -1471,12 +1452,6 @@ pub fn heap_sums() -> (usize, usize) {
 pub fn heap_range() -> (usize, usize) {
     let open = STEPS.load(Ordering::Relaxed) & 0xffff_ffff;
     (START.load(Ordering::Relaxed), open as usize * PIECE)
-}
-
-/// How much of the range can have memory behind it: its open steps, less what is known to be closed in them.
-pub(crate) fn open_bytes() -> usize {
-    let closed = CLOSED_INSIDE.load(Ordering::Relaxed);
-    heap_range().1.saturating_sub(closed)
 }
 
 /// The steps of the range that these addresses begin in.
@@ -1516,10 +1491,6 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         // More than what is taken off is there: this thread has promised it.
         STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
-    let inside = start % PIECE;
-    if inside != 0 {
-        opened_again(start - inside, inside + len);
-    }
     mark_open(steps.clone());
     let slot = if let Some(share) = program {
         share.marks_steps(steps);
@@ -1546,20 +1517,6 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         _ => {}
     }
     Some(true)
-}
-
-/// An object that was cut short in the step at `start` is to have `bytes` from there on. What was not known stays so.
-fn opened_again(start: usize, bytes: usize) {
-    let Some(step) = steps(start, PIECE) else {
-        return;
-    };
-    let owner = &OWNERS[step.start];
-    let before = owner.load(Ordering::Relaxed);
-    if closed_in(before) > 0
-        && let Some(slot) = slot_of(before)
-    {
-        own(owner, mark(slot, bytes.min(PIECE)));
-    }
 }
 
 /// V8 is about to close them, on any thread. Whether they are in the range.
@@ -1989,41 +1946,6 @@ pub(crate) mod tests {
         assert!(close(RANGE_BYTES, 4 * PIECE));
         assert_eq!(MARKED[slot].load(Ordering::Relaxed), 0);
         assert_eq!(STEPS.load(Ordering::Relaxed), 0);
-    }
-
-    /// Its step stays open. Else a program could have room for gigabytes that nobody asks about, with arrays that it makes
-    /// shorter: each keeps a page.
-    #[test]
-    fn what_v8_has_given_back_of_an_object_is_not_open() {
-        if !is_alone("heap::tests::what_v8_has_given_back_of_an_object_is_not_open") {
-            return;
-        }
-        let program = program();
-        let inside = program.enter();
-        for at in 0..3 {
-            assert_eq!(
-                may_open(RANGE_BYTES + 2 * at * PIECE, 2 * PIECE),
-                Some(true)
-            );
-        }
-        assert_eq!(open_bytes(), 6 * PIECE);
-        assert!(close(RANGE_BYTES + PAGE, 2 * PIECE - PAGE));
-        assert_eq!(open_bytes(), PAGE + 4 * PIECE);
-        // Shorter still, and longer again.
-        let second = RANGE_BYTES + 2 * PIECE;
-        assert!(close(second + PIECE + 3 * PAGE, PIECE - 3 * PAGE));
-        assert!(close(second + PIECE + PAGE, 2 * PAGE));
-        assert_eq!(open_bytes(), 3 * PIECE + 2 * PAGE);
-        assert_eq!(may_open(second + PIECE + PAGE, PAGE), Some(true));
-        assert_eq!(open_bytes(), 3 * PIECE + 3 * PAGE);
-        // What is there goes with the object, and what stays when the program is gone counts as open.
-        assert!(close(second, 2 * PIECE));
-        assert_eq!(open_bytes(), 2 * PIECE + PAGE);
-        drop((inside, program));
-        assert_eq!(open_bytes(), heap_range().1);
-        assert!(close(RANGE_BYTES, PIECE));
-        assert!(close(RANGE_BYTES + 4 * PIECE, 2 * PIECE));
-        assert_eq!(open_bytes(), 0);
     }
 
     #[test]
