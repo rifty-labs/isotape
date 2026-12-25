@@ -46,8 +46,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop. Others wait. At least 1.
-   * Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
+   * form is being made. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
@@ -1222,7 +1222,10 @@ next `input`.
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
-- **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. It may
+- **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. If
+  there are as many processes as there may be, it can wait for a [compiled form](#calling-the-same-function-many-times) that is being
+  made for a tenant ahead of it in line: that tenant's next run gets the process then. This is usually far below a second, and about a
+  minute at most if a program has broken out of V8 and owns the process. It may also
   wait for its own process to start, and before that for the system to end the one whose place it gets, mostly a moment. isotape sets no
   limit to that: if the system never ends that process, the run waits until you abort its `signal`.
   Otherwise every process may be busy with runs of others. Then it waits until one is idle, and so does each tenant ahead of it in line.
