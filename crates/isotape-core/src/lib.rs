@@ -126,6 +126,7 @@ mod modules;
 mod ops;
 mod outcome;
 mod output;
+mod own_script;
 mod pages;
 mod platform;
 mod program;

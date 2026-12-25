@@ -227,7 +227,7 @@ fn held_by(program: &Program) -> Held {
 
 /// Does now what is done once in a process, so that the first run need not: starts V8, the
 /// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. There V8 also
-/// compiles the functions around `JSON.parse` and `JSON.stringify`, for all runs. Returns at once.
+/// compiles our own scripts, for all runs: those around `JSON.parse`, `JSON.stringify` and `WebAssembly`. Returns at once.
 ///
 /// For a process that is started before anybody needs it. No code but ours runs in that isolate, and the next
 /// run gets one of its own as always. It is small and has no share of the heap, so runs that start
@@ -248,6 +248,7 @@ pub fn warm_up() -> Result<(), Error> {
             let scope = &mut v8::ContextScope::new(scope, context);
             // Without it each run compiles what it needs.
             let _ = json::make_form(scope);
+            let _ = wasm::make_form(scope);
         }
         heap::give_up(isolate);
     };

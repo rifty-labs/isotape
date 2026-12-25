@@ -12,12 +12,9 @@
 //!
 //! Each is made when a program first asks for it, as the other globals are, or ahead by [`make`].
 
-use std::sync::OnceLock;
-
 use v8::MapFnTo;
-use v8::script_compiler::Source;
 
-use crate::counts;
+use crate::own_script::OwnScript;
 
 macro_rules! ten {
     ($($text:tt)*) => {
@@ -62,59 +59,20 @@ const SOURCE: &str = concat!(
 /// What a stack trace calls it. [`guest_error`](crate::guest_error) leaves such lines out.
 pub(crate) const SCRIPT: &str = "isotape/JSON";
 
-/// What V8 has compiled of [`SOURCE`], once for the process: in [`warm_up`](crate::warm_up), or else with the first isolate
-/// that is made ahead without a state. Until it is there, or if V8 does not take it, each isolate compiles the text, and
-/// nothing else is different.
-///
-/// **V8 trusts what is in it.** It compares its own version and flags, the length of the text and the like, and then takes
-/// the bytes for code. Whoever could choose them would own the process. So:
-///
-/// - [`make_form`] is the only one who writes it: from our text, in an isolate in which no program has run. A program
-///   in another isolate beside it could change the bytes only after it has broken out of its isolate, and then it has the
-///   process anyway.
-/// - It is written once and never again. It does not come out of a file or a message, and does not leave the process.
-/// - The programs of all tenants read the same bytes. They are ordinary memory of the process, held here until it ends and
-///   not on the heap of any isolate. V8 gets them for reading and copies what it needs to the heap of the isolate that asks.
-///   No value of a program refers to them.
-static FORM: OnceLock<Vec<u8>> = OnceLock::new();
+static OURS: OwnScript = OwnScript::new(SCRIPT, SOURCE);
 
-/// Makes [`FORM`], if there is none. Only for an isolate in which no program has run, and no setup: a state brings what its
-/// setup has left.
+/// See [`OwnScript::make_form`].
 pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
-    if FORM.get().is_some() {
-        return Some(());
-    }
-    let script = compile(scope)?;
-    let wrap = script.bind_to_current_context(scope).run(scope)?;
-    // Only what was called has been compiled.
-    let original = json(scope)?.get(scope, v8::String::new(scope, NAMES[0])?.into())?;
-    let wrap = wrap.try_cast::<v8::Function>().ok()?;
-    let undefined = v8::undefined(scope).into();
-    let ours = wrap.call(scope, undefined, &[original])?.cast();
-    for name in NAMES {
-        let ours = function(scope, ours, name)?;
-        call(scope, ours)?;
-    }
-    let form = counts::script_form(&script)?;
-    // Another isolate may have been faster.
-    let _ = FORM.set(form.to_vec());
-    counts::own_form_made();
-    Some(())
-}
-
-fn compile<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::UnboundScript>> {
-    let text = v8::String::new(scope, SOURCE)?;
-    let name = v8::String::new(scope, SCRIPT)?.into();
-    let origin =
-        v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, false, None);
-    match FORM.get() {
-        Some(form) => {
-            let form = v8::CachedData::new(form);
-            let mut source = Source::new_with_cached_data(text, Some(&origin), form);
-            counts::script_from_a_form(scope, &mut source)
+    OURS.make_form(scope, |scope, wrap| {
+        let original = json(scope)?.get(scope, v8::String::new(scope, NAMES[0])?.into())?;
+        let undefined = v8::undefined(scope).into();
+        let ours = wrap.call(scope, undefined, &[original])?.cast();
+        for name in NAMES {
+            let ours = function(scope, ours, name)?;
+            call(scope, ours)?;
         }
-        None => counts::unbound_script(scope, &mut Source::new(text, Some(&origin))),
-    }
+        Some(())
+    })
 }
 
 fn function<'s>(
@@ -187,8 +145,7 @@ fn wrap<'s>(
     name: v8::Local<v8::Name>,
     original: v8::Local<v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let script = compile(scope)?.bind_to_current_context(scope);
-    let wrap = script.run(scope)?.try_cast::<v8::Function>().ok()?;
+    let wrap = OURS.function(scope)?;
     let undefined = v8::undefined(scope).into();
     let ours = wrap.call(scope, undefined, &[original])?;
     ours.cast::<v8::Object>().get(scope, name.into())
@@ -208,6 +165,7 @@ mod tests {
     use std::ffi::c_void;
 
     use super::*;
+    use crate::counts;
     use crate::run::tests::{is_alone, is_alone_with_flag};
 
     thread_local! {
@@ -390,34 +348,6 @@ mod tests {
         assert_eq!(in_context(ahead, compiled_at_the_first_call), 0);
         in_context(|_| Some(()), make_form).unwrap();
         assert_eq!(in_context(install, compiled_at_the_first_call), 0);
-    }
-
-    #[test]
-    fn a_form_that_v8_refuses_costs_a_compile_and_no_run() {
-        if !is_alone("json::tests::a_form_that_v8_refuses_costs_a_compile_and_no_run") {
-            return;
-        }
-        let mut form = in_context(
-            |_| Some(()),
-            |scope| {
-                let script = compile(scope).unwrap();
-                counts::script_form(&script).unwrap().to_vec()
-            },
-        );
-        // The version of V8 that made it is in the second word. The rest is right, so that no harm is done if it is taken.
-        form[4] ^= 1;
-        FORM.set(form.clone()).unwrap();
-        let before = counts::counts();
-        let source = "JSON.parse('[1, 2]').length";
-        assert_eq!(in_context(install, |scope| evaluate(scope, source)), "2");
-        let after = counts::counts();
-        assert_eq!(after.own_forms_refused - before.own_forms_refused, 1);
-        assert_eq!(after.own_forms_used, before.own_forms_used);
-        // The program, and ours.
-        assert_eq!(after.compiles - before.compiles, 2);
-        // Nothing takes the place of a form that is there.
-        in_context(|_| Some(()), make_form).unwrap();
-        assert_eq!(FORM.get(), Some(&form));
     }
 
     /// Whether ours or V8's own, a program gets the same from them.
