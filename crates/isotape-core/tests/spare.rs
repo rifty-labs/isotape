@@ -1007,7 +1007,6 @@ fn waits(program: Program) -> (Run, mpsc::Receiver<u32>) {
     (run, called)
 }
 
-/// For states of some MiB.
 fn first_run_with_other_limits(limits: Limits) {
     let state = state_from_elsewhere("globalThis.one = 1");
     load_ahead(&state, &small()).unwrap();
@@ -1020,6 +1019,7 @@ fn first_run_with_other_limits(limits: Limits) {
     assert_eq!((cost, has_one), ([1, 1, 1], false));
 }
 
+/// For states of some MiB.
 fn large() -> Limits {
     Limits {
         heap_bytes: 128 * MIB,
