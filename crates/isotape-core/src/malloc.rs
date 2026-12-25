@@ -829,6 +829,8 @@ fn freed(block: *mut c_void) {
     if block.is_null() {
         return;
     }
+    #[cfg(all(test, feature = "ptrcomp"))]
+    crate::heap::tests::is_freed();
     if !owner::get().is_null() {
         reach_ahead();
     } else {
