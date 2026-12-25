@@ -20,6 +20,7 @@
 //! **Each tenant by itself:** with one [`MARK`] for the process, a tenant that holds much and only waits would make every
 //! neighbour collect for as long as that works.
 
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -172,7 +173,7 @@ pub(crate) fn ask(mut runs: Vec<Arc<Running>>, now: Instant) -> Option<Instant> 
 
 /// Until when nobody else of the tenant is asked. `None` if what the programs hold is not worth a collection.
 fn ask_one(runs: &[Arc<Running>], now: Instant) -> Option<Instant> {
-    let mut most = None;
+    let mut can_be_asked = Vec::new();
     for run in runs {
         if run.control.is_stopped() {
             continue;
@@ -184,13 +185,14 @@ fn ask_one(runs: &[Arc<Running>], now: Instant) -> Option<Instant> {
             continue;
         }
         let worth = run.control.garbage.worth();
-        if worth > 0 && most.is_none_or(|(before, _)| worth > before) {
-            most = Some((worth, run));
+        if worth > 0 {
+            can_be_asked.push((worth, run));
         }
     }
-    let (_, run) = most?;
-    run.control.ask_to_collect(now);
-    Some(now + PATIENCE)
+    can_be_asked.sort_by_key(|&(worth, _)| Reverse(worth));
+    // Not one that has ended meanwhile.
+    let is_asked = (can_be_asked.iter()).any(|(_, run)| run.control.ask_to_collect(now));
+    is_asked.then(|| now + PATIENCE)
 }
 
 #[cfg(test)]
@@ -290,6 +292,19 @@ mod tests {
         // Nor does one that was asked before it had to.
         runs[1].control.stop(Stop::Cancelled);
         assert_eq!(asked(), [true, false, false]);
+    }
+
+    /// The watchdog asks without its lock, so a program can end after it has looked for whom to ask.
+    #[test]
+    fn whoever_has_ended_does_not_keep_the_others_waiting() {
+        let runs = [100, 50, 20].map(|mib| holding(1, mib));
+        assert!(runs[0].control.finish().is_ok());
+        let now = Instant::now();
+        assert_eq!(ask_one(&runs, now), Some(now + PATIENCE));
+        let asked = runs.each_ref().map(|run| run.control.asked_at().is_some());
+        assert_eq!(asked, [false, true, false]);
+        assert!(runs[1..].iter().all(|run| run.control.finish().is_ok()));
+        assert_eq!(ask_one(&runs, now), None);
     }
 
     /// Neither what a tenant holds nor how long it does not hear is a matter of its neighbours.

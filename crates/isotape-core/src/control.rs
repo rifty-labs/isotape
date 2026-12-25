@@ -349,12 +349,12 @@ impl Control {
     }
 
     /// Asks the program to collect its garbage, between two of its steps or while it waits, see
-    /// [`isolate::collect_if_asked`]. From another thread, with no lock of V8 held.
-    pub(crate) fn ask_to_collect(&self, now: Instant) {
+    /// [`isolate::collect_if_asked`]. From another thread, with no lock of V8 held. False if the program has ended.
+    pub(crate) fn ask_to_collect(&self, now: Instant) -> bool {
         let isolate = {
             let mut state = self.lock();
             if !matches!(state.phase, Phase::Running) {
-                return;
+                return false;
             }
             state.asked = Some(now);
             self.news.notify_all();
@@ -364,6 +364,7 @@ impl Control {
         if let Some(isolate) = isolate {
             isolate.request_interrupt(isolate::collect_between_steps, ptr::null_mut());
         }
+        true
     }
 
     /// When it was asked, if it has not collected since and still runs.
