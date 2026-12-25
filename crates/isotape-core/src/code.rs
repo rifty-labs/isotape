@@ -114,7 +114,7 @@ pub(crate) struct Code {
     open: AtomicUsize,
     guaranteed: AtomicUsize,
     asked: AtomicU8,
-    /// Its part of [`LOST`].
+    /// Its part of [`LOST`], or [`GONE`].
     lost: AtomicUsize,
 }
 
@@ -131,6 +131,9 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// What programs have of that whose threads are lost. The watchdog no longer knows them, and nothing can be done about it
 /// before the process ends.
 static LOST: AtomicUsize = AtomicUsize::new(0);
+
+/// The isolate is gone, so the thread came back. It is not lost any more, whoever is about to say so.
+const GONE: usize = usize::MAX;
 
 /// Where the range starts. 0 until V8 has reserved it.
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -228,16 +231,19 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         return true;
     }
     let mine = slot as u8 + 1;
+    // In this order: whoever had the turn before has opened its piece in between.
     let is_my_turn = || {
-        open() <= MARK
-            && TAKES
-                .compare_exchange(0, mine, Ordering::Relaxed, Ordering::Relaxed)
-                .map_or_else(|takes| takes == mine, |_| true)
+        #[cfg(all(test, feature = "ptrcomp"))]
+        tests::takes_its_turn();
+        TAKES
+            .compare_exchange(0, mine, Ordering::Acquire, Ordering::Relaxed)
+            .map_or_else(|takes| takes == mine, |_| true)
+            && open() <= MARK
     };
     if is_my_turn() {
         return true;
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ptrcomp"))]
     tests::waits();
     let until = Instant::now() + left.get();
     loop {
@@ -265,7 +271,7 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
 pub(crate) fn has_taken(slot: usize) {
     let mine = slot as u8 + 1;
     if TAKES.load(Ordering::Relaxed) == mine {
-        let _ = TAKES.compare_exchange(mine, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = TAKES.compare_exchange(mine, 0, Ordering::Release, Ordering::Relaxed);
     }
 }
 
@@ -325,6 +331,10 @@ impl Code {
     /// V8 says that the program has `small` bytes in pages for many functions, and `large` in functions with steps of
     /// their own. On the thread of the program, not while V8 opens pages for it.
     pub(crate) fn count(&self, slot: usize, small: usize, large: usize) {
+        if !cfg!(feature = "ptrcomp") {
+            // Each isolate has a range of its own.
+            return;
+        }
         let mut steps = small.div_ceil(PIECE);
         if large > 0 {
             // No more of them than their bytes allow, nor than we have seen.
@@ -387,7 +397,10 @@ impl Code {
 
     /// Its thread is lost, and most likely never gives back what it has. Can be called more than once.
     pub(crate) fn lose(&self) {
-        let open = self.open.load(Ordering::Relaxed);
+        self.lose_with(self.open.load(Ordering::Relaxed));
+    }
+
+    fn lose_with(&self, open: usize) {
         // In this order: `end` takes off only what is there.
         LOST.fetch_add(open, Ordering::Relaxed);
         let is_first = self
@@ -402,7 +415,10 @@ impl Code {
     pub(crate) fn end(&self, slot: usize) {
         self.set(0);
         has_taken(slot);
-        LOST.fetch_sub(self.lost.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        let lost = self.lost.swap(GONE, Ordering::Relaxed);
+        if lost != GONE {
+            LOST.fetch_sub(lost, Ordering::Relaxed);
+        }
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -412,12 +428,6 @@ impl Code {
                 take_off(owner, mark);
             }
         }
-    }
-
-    fn beyond(&self) -> usize {
-        self.open
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.guaranteed.load(Ordering::Relaxed))
     }
 }
 
@@ -504,30 +514,37 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         codes.map(|(run, asked)| (run, &run.control.memory.javascript, *asked))
     };
     loop {
+        // Once for all that follows. Else who had the most could have given it back in between, and another one would go for that.
+        let has: Vec<usize> = codes()
+            .map(|(_, code, _)| code.open.load(Ordering::Acquire))
+            .collect();
         let run_on: usize = codes()
-            .filter(|(run, ..)| !run.control.leaves_soon(now, patience))
-            .map(|(_, code, _)| code.open.load(Ordering::Relaxed))
+            .zip(&has)
+            .filter(|((run, ..), _)| !run.control.leaves_soon(now, patience))
+            .map(|(_, has)| has)
             .sum();
         let stays = run_on + LOST.load(Ordering::Relaxed);
         if stays <= MARK {
             return again;
         }
         // Nor one that an exception has ended: it hears no order any more.
-        let running: Vec<_> = codes()
-            .filter(|(run, ..)| !run.control.memory.is_over() && !run.control.is_stopped())
-            .collect();
-        let holds: Vec<Holds> = running
-            .iter()
-            .map(|(run, code, _)| Holds {
-                tenant: run.control.memory.tenant(),
-                counts: code.beyond(),
-                gains: code.open.load(Ordering::Acquire),
+        let (running, holds): (Vec<_>, Vec<_>) = codes()
+            .zip(&has)
+            .filter(|((run, ..), _)| !run.control.memory.is_over() && !run.control.is_stopped())
+            .map(|((run, code, asked), &has)| {
+                let holds = Holds {
+                    tenant: run.control.memory.tenant(),
+                    counts: has.saturating_sub(code.guaranteed.load(Ordering::Relaxed)),
+                    gains: has,
+                };
+                ((run, code, asked), holds)
             })
-            .collect();
-        #[cfg(test)]
+            .unzip();
+        #[cfg(all(test, feature = "ptrcomp"))]
         tests::has_measured();
-        // Then who has been asked is asked again, before anybody is stopped.
-        if rooms() != had_room {
+        // Some may have given back enough meanwhile. And if there was much room, who has been asked is asked again before anybody
+        // is stopped.
+        if self::open() <= MARK || rooms() != had_room {
             return again;
         }
         // All that have more than their part.
@@ -584,6 +601,8 @@ pub(crate) mod tests {
         static ONCE_MEASURED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
         /// How often this thread has waited for room.
         pub(crate) static WAITS: Cell<u32> = const { Cell::new(0) };
+        /// What happens the next time that this thread is about to look whether it has its turn.
+        static ONCE_IT_TAKES_ITS_TURN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
         /// What happens the next time that this thread begins to wait for room.
         pub(crate) static ONCE_IT_WAITS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     }
@@ -591,6 +610,12 @@ pub(crate) mod tests {
     pub(super) fn waits() {
         WAITS.set(WAITS.get() + 1);
         if let Some(happens) = ONCE_IT_WAITS.take() {
+            happens();
+        }
+    }
+
+    pub(super) fn takes_its_turn() {
+        if let Some(happens) = ONCE_IT_TAKES_ITS_TURN.take() {
             happens();
         }
     }
@@ -960,6 +985,22 @@ pub(crate) mod tests {
         assert_eq!(takes(), None);
     }
 
+    /// What the one before has opened is known to the next.
+    #[test]
+    fn nobody_goes_on_with_the_room_of_the_one_before() {
+        if !is_alone("code::tests::nobody_goes_on_with_the_room_of_the_one_before") {
+            return;
+        }
+        nearly_full();
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(|| {
+            Code::default().set(9 * PIECE);
+            has_taken(1);
+        })));
+        assert!(!wait_for_room(2, &Cell::new(Duration::ZERO)));
+        assert!(ONCE_IT_TAKES_ITS_TURN.take().is_none());
+    }
+
     /// It can be lost, or go on without a piece in one long call. Each of the others would wait for it as long as it can.
     #[test]
     fn whoever_never_ends_its_turn_is_waited_for_once() {
@@ -1016,6 +1057,31 @@ pub(crate) mod tests {
         assert_eq!(LOST.load(Ordering::Relaxed), 3 * PIECE);
         code.end(1);
         assert_eq!((LOST.load(Ordering::Relaxed), open()), (0, 0));
+        // It came back while the watchdog gave it up, and that had read what it had.
+        code.lose_with(3 * PIECE);
+        assert_eq!(LOST.load(Ordering::Relaxed), 0);
+    }
+
+    /// Not much has to be free for that.
+    #[test]
+    fn nobody_is_stopped_if_there_is_enough_by_then() {
+        if !is_alone("code::tests::nobody_is_stopped_if_there_is_enough_by_then") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [with_code(1, 1, 0, half), with_code(2, 1, half, half + 1)];
+        for run in &runs {
+            code_of(run).ask();
+            code_of(run).has_collected();
+        }
+        let gives_back = runs[1].clone();
+        let gives_back = move || code_of(&gives_back).set((half - 1) * MIB);
+        ONCE_MEASURED.set(Some(Box::new(gives_back)));
+        look(&runs, Instant::now());
+        assert!(ONCE_MEASURED.take().is_none());
+        assert_eq!(are_over(&runs), [false, false]);
+        assert!(open() > ASK_AGAIN_BELOW);
     }
 
     /// What it had before it collected is no reason to stop it.

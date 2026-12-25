@@ -1002,6 +1002,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::allocator::Budget;
     #[cfg(feature = "ptrcomp")]
+    #[cfg(feature = "ptrcomp")]
     use crate::code::tests::{ONCE_IT_WAITS, WAITS};
     use crate::codec::Maker;
     #[cfg(feature = "ptrcomp")]
@@ -2374,6 +2375,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(code::reserved_bytes() - code::open() <= 36 << 20);
+        let (says, waited) = mpsc::channel();
         let hears = on_a_thread(move |running| {
             in_an_isolate(running, |scope| {
                 evaluate(scope, MAKE);
@@ -2381,10 +2383,11 @@ pub(crate) mod tests {
                     leave.wait();
                 })));
                 evaluate(scope, "make(3550); make(3550)");
-                // V8 has collected at least twice for that.
-                assert_eq!(WAITS.get(), 1);
+                says.send(WAITS.get()).unwrap();
             });
         });
+        // V8 has collected at least twice for that.
+        assert_eq!(waited.recv(), Ok(1));
         // It would say that its thread is lost.
         assert_eq!(hears.recv().ok(), None);
         for other in others {
