@@ -9,7 +9,7 @@ import type { Held } from "../src/held.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM } from "../src/protocol/messages.ts";
+import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 
 const HEAP_MIB = 3584;
@@ -227,8 +227,9 @@ export function broken(pool: Pool): string[] {
     }
     for (const { kind, id, bytes } of session.partial) {
       if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
-        // `hello`, `unavailable` and `leaving` are about no run.
-        must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+        // Once it is ready only `worn-out` can come in pieces of those that are about no run.
+        const room = isReady ? (kind === Kind.wornOut && !process.isLeaving ? WORN_OUT_ROOM : 0) : ENDED_ROOM;
+        must(id === 0 && bytes <= room, "a message about no run has too much room");
         continue;
       }
       must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
