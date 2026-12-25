@@ -22,6 +22,9 @@ pub struct Counts {
     pub contexts_ahead: u32,
     /// Isolates made ahead that went without a run: work for nothing.
     pub spares_dropped: u32,
+    /// How often the thread of a run gave back what `malloc` had kept for it, before another run could come. Not those that
+    /// had nothing to do for a while.
+    pub caches_emptied: u32,
     /// Source texts of ours and of programs. What a program compiles by itself, as with `eval`, is not in it.
     pub compiles: u32,
     /// Texts taken from what an earlier run compiled, instead of compiling them.
@@ -47,6 +50,7 @@ static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_FROM_A_STATE: AtomicU32 = AtomicU32::new(0);
 static CONTEXTS_AHEAD: AtomicU32 = AtomicU32::new(0);
 static SPARES_DROPPED: AtomicU32 = AtomicU32::new(0);
+static CACHES_EMPTIED: AtomicU32 = AtomicU32::new(0);
 static COMPILES: AtomicU32 = AtomicU32::new(0);
 static FORMS_USED: AtomicU32 = AtomicU32::new(0);
 static FORMS_REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -65,6 +69,7 @@ pub fn counts() -> Counts {
         contexts_from_a_state: CONTEXTS_FROM_A_STATE.load(Relaxed),
         contexts_ahead: CONTEXTS_AHEAD.load(Relaxed),
         spares_dropped: SPARES_DROPPED.load(Relaxed),
+        caches_emptied: CACHES_EMPTIED.load(Relaxed),
         compiles: COMPILES.load(Relaxed),
         forms_used: FORMS_USED.load(Relaxed),
         forms_refused: FORMS_REFUSED.load(Relaxed),
@@ -85,6 +90,10 @@ pub(crate) fn objects_at_once(count: u32) {
 
 pub(crate) fn spare_dropped() {
     SPARES_DROPPED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn cache_emptied() {
+    CACHES_EMPTIED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn answers_are_handed() {
