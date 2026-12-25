@@ -33,8 +33,8 @@
 //!
 //! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
 //! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
-//! limit `memory`. An isolate that no run waits for is never in the only place for a large object: see [`has_a_place`]. But what was
-//! made while it was there lies elsewhere than it would without it, as beside any run. So when it is gone it can leave a hole of
+//! limit `memory`. An isolate that no run waits for has to go as soon as it is in the only place for a large object: see
+//! [`has_a_place`]. But what was made while it was there lies elsewhere than it would without it, as beside any run. So when it is gone it can leave a hole of
 //! its own size instead of a longer place.
 //!
 //! The functions V8 calls here run under its locks. They allocate nothing, do not call V8, and hold our
@@ -1194,8 +1194,8 @@ const LARGEST_OBJECT: usize = (1 << 30) + BLOCK;
 
 /// Whether the range has a place for the largest object there can be, and for `more` beside it.
 ///
-/// Only then is there an isolate that no run waits for. So it is never in the only place for the next object of a run, and nobody
-/// has to find out that it is: V8 does not always ask us before it gives up. Small objects of a program do not matter here. V8
+/// Only then is there an isolate that no run waits for. So it has to go before a run needs the place it is in, and nobody
+/// has to find out that one does: V8 does not always ask us before it gives up. Small objects of a program do not matter here. V8
 /// takes the smallest place that is large enough, so they fill up the holes.
 ///
 /// It says nothing of the object after that. While that isolate is there others are made beside it, and it leaves a hole when it
@@ -1214,14 +1214,6 @@ pub(crate) fn has_a_place(more: usize) -> bool {
         };
         free == needed
     })
-}
-
-/// Before V8 looks for a place for the largest object there can be, or for `more` beside it: it gives up at once if there is
-/// none. The isolate that no run waits for can still be on its way out of the only one. Where there is another, nobody waits.
-pub(crate) fn wait_for_a_place(more: usize) {
-    if !has_a_place(more) {
-        spare::wait_until_it_is_gone();
-    }
 }
 
 /// The bits of these steps, block by block. None if an object only grew inside of its last step.
@@ -1834,16 +1826,11 @@ pub(crate) mod tests {
         STEPS.fetch_add((ROOM / PIECE) as u64, Ordering::Relaxed);
     }
 
-    /// As if all of the range were open.
-    pub(crate) fn leave_no_place() {
+    /// As if all of the range were open but its end, which has room for the largest object and `more`.
+    pub(crate) fn leave_one_place(more: usize) {
         for block in &OPEN {
             block.store(u64::MAX, Ordering::SeqCst);
         }
-    }
-
-    /// As if all of the range were open but its end, which has room for the largest object and `more`.
-    pub(crate) fn leave_one_place(more: usize) {
-        leave_no_place();
         let free = (LARGEST_OBJECT + more).div_ceil(BLOCK);
         for block in &OPEN[OPEN.len() - free..] {
             block.store(0, Ordering::SeqCst);
@@ -1858,6 +1845,8 @@ pub(crate) mod tests {
         START.store(RANGE_BYTES, Ordering::Relaxed);
         let open = |at, steps| mark_open(at..at + steps);
         let shut = |at: usize, steps| assert!(close(RANGE_BYTES + at * PIECE, steps * PIECE));
+        // What a state says need not be true.
+        assert!(!has_a_place(usize::MAX));
         // Four pieces are left in the end, and none of them has more than 1 GiB.
         for gib in 1..4 {
             assert!(has_a_place(0));

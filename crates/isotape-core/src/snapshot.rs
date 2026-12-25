@@ -66,9 +66,11 @@ struct Needs {
 
 impl Needs {
     fn least_limits(&self) -> LeastLimits {
+        // What a state says need not be true. No limit is as high as the most that fits here.
+        let mib = |bytes: usize| u32::try_from(bytes.div_ceil(MIB)).unwrap_or(u32::MAX);
         LeastLimits {
-            heap_mib: Limits::heap_bytes_for_old(self.heap_bytes).div_ceil(MIB) as u32,
-            buffers_mib: self.array_buffer_bytes.div_ceil(MIB) as u32,
+            heap_mib: mib(Limits::heap_bytes_for_old(self.heap_bytes)),
+            buffers_mib: mib(self.array_buffer_bytes),
         }
     }
 }
@@ -485,6 +487,30 @@ pub(crate) mod tests {
         let state = Arc::new(ended[at..at + length].to_vec());
         // SAFETY: this process has just stored it.
         unsafe { Snapshot::from_state(state) }.unwrap()
+    }
+
+    /// They need not be true, so no sum of them may wrap around to a small one.
+    #[test]
+    fn a_state_that_says_it_needs_more_than_there_can_be_fits_nowhere() {
+        let mut snapshot = large();
+        let honest = snapshot.needs();
+        let limits = Limits {
+            heap_bytes: Limits::MAX_HEAP_BYTES,
+            array_buffer_bytes: Limits::MAX_HEAP_BYTES,
+            ..Limits::default()
+        };
+        assert!(snapshot.least_limits().fit(&limits));
+        for says in [usize::MAX, 1 << 52] {
+            let mut needs = honest;
+            needs.heap_bytes = says;
+            snapshot.set_needs(needs);
+            assert!(!snapshot.least_limits().fit(&limits));
+            let mut needs = honest;
+            needs.array_buffer_bytes = says;
+            snapshot.set_needs(needs);
+            assert!(!snapshot.least_limits().fit(&limits));
+            assert!(snapshot.takes() >= says);
+        }
     }
 
     /// The first guess is enough for every state tried, so this test makes it smaller.

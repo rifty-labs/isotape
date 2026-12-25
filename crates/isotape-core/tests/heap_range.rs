@@ -1240,7 +1240,7 @@ scenes! {
         assert!(matches!(with_held(&state, 0, 3000 * MIB), Err(Error::ForeignState)));
     }
 
-    /// Nor is it loaded ahead, whatever comes out if its numbers are added up.
+    /// Nor is it loaded ahead.
     fn a_state_that_says_too_much_is_not_loaded_ahead() {
         let state = bytes_of("globalThis.buffer = new ArrayBuffer(1 << 20)");
         let state = with_held(&state, usize::MAX, usize::MAX).unwrap();

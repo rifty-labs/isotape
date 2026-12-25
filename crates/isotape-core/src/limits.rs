@@ -181,8 +181,9 @@ impl Limits {
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
     pub(crate) fn heap_bytes_for_old(old: usize) -> usize {
-        (old + old.saturating_sub(1) / 7)
-            .min(old + 16 * MIB)
+        // A state says how many, and that need not be true.
+        old.saturating_add(old.saturating_sub(1) / 7)
+            .min(old.saturating_add(16 * MIB))
             .max(Self::MIN_HEAP_BYTES)
     }
 }

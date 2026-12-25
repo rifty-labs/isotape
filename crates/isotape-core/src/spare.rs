@@ -105,7 +105,7 @@ enum Place {
     Making,
     /// It waits for a run.
     Ready,
-    /// `State::job` is for it, or that run has it but no share yet.
+    /// `State::job` is for it, or that run has it, but it does not count as that run's yet.
     Taken,
     /// Its thread has yet to see that it has to go.
     Unwanted,
@@ -368,7 +368,7 @@ pub(crate) fn give(job: Job) -> Option<Job> {
         // The end of this run makes the place free for one that fits. If runs of both kinds take turns, that would be
         // work for nothing: each would drop what is there for the other.
         let is_same_kind = state.state().is_some() == is_from_a_state;
-        if state.last.came_again || is_same_kind && came_again {
+        if came_again && (state.last.came_again || is_same_kind) {
             state.drop_spare();
         }
         Some(job)
@@ -726,23 +726,34 @@ pub(crate) mod tests {
         pretend_one_that_goes();
         let (says, ended) = mpsc::channel();
         let _run = crate::start(program(), OnCall(says, || ())).unwrap();
-        assert_eq!(ended.recv(), Ok(OK));
-        assert_eq!(WAITS.load(Ordering::Relaxed), 0);
+        let outcome = loop {
+            assert_eq!(WAITS.load(Ordering::Relaxed), 0);
+            if let Ok(outcome) = ended.try_recv() {
+                break outcome;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(outcome, OK);
 
         heap::tests::leave_one_place(0);
         assert_eq!(waits_until_it_is_gone(program(), || ()), OK);
     }
 
-    /// V8 can come to the limit of a program because it finds no place, and loses the thread if there is none after that.
+    /// V8 can come to the limit of a program because it finds no place, and loses the thread if there is none after that. It does
+    /// not matter that a place seems to be free: it can be the one that the isolate is just giving back.
     #[test]
     fn a_program_at_its_limit_waits_until_it_is_gone() {
         if !is_alone("spare::tests::a_program_at_its_limit_waits_until_it_is_gone") {
             return;
         }
         let program = Program::new("const all = []; while (true) all.push({ all: [1, 2, 3] })");
+        let limits = Limits {
+            wall_time: std::time::Duration::MAX,
+            cpu_time: std::time::Duration::MAX,
+            ..Limits::default()
+        };
         pretend_one_that_goes();
-        heap::tests::leave_no_place();
-        assert_ne!(waits_until_it_is_gone(program, || ()), OK);
+        assert_ne!(waits_until_it_is_gone(program.limits(limits), || ()), OK);
     }
 
     #[test]

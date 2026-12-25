@@ -1354,10 +1354,10 @@ next `input`.
   themselves, as without it. They do not wait while an environment is loaded ahead for another tenant: that has a
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
-  gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`.
+  gone, and so does a program that comes to its `heapMiB` while that isolate goes, for whatever reason. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. If the program is at work already, it stands still meanwhile, and that counts for its `wallMs`.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes that a large object finds
   no place. If that happens to a run from an environment, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and its process takes no more runs. The other runs there have
-  10 seconds to finish. An isolate made ahead is never in the last place of 1 GiB: it goes before. But like
+  10 seconds to finish. An isolate made ahead has to go as soon as it is in the last place of 1 GiB. But like
   any run it can leave a hole where it was, so in heaps already full of holes a large object of a later run may find no place because of it. If programs fill the heaps just while an
   environment is loaded ahead, that can end the process in the same way. No run fails by it at once, and those
   in the process have the same 10 seconds.

@@ -501,8 +501,12 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
-                if let Some(state) = &program.snapshot {
-                    heap::wait_for_a_place(state.held().addresses);
+                if let Some(state) = &program.snapshot
+                    && !heap::has_a_place(state.held().addresses)
+                {
+                    // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
+                    // be about to close what that isolate had in it. That is little, and leaves enough on one side of it.
+                    spare::wait_until_it_is_gone();
                 }
                 let room = Room::make(&share);
                 let isolate = RunIsolate::new(&program, running.clone(), share.clone());
