@@ -297,8 +297,8 @@ pub(crate) fn keep_none() {
     state.drop_spare();
 }
 
-/// Others need the room. Returns before it is there. V8 keeps next to nothing of an isolate without a program, so its
-/// thread need not empty V8's store. A run that waits for just that hears when the isolate is gone, and does so.
+/// Others need the room. Returns before it is there. V8 can keep the pages of its state, and its thread does not empty V8's store:
+/// whoever waits for the room hears when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
 }
@@ -308,9 +308,21 @@ pub(crate) fn let_go() {
 ///
 /// If a run was just handed it: returns when it is that run's, or gone. Until then it counts as nobody's, beside the share of the
 /// run. That takes next to no time: a run that has to wait for others gives it up before.
-pub(crate) fn wait_until_it_is_gone() {
+///
+/// Whether it had to wait. That is not on the time of the program on this thread.
+pub(crate) fn wait_until_it_is_gone() -> bool {
+    let is_going =
+        |state: &State| matches!(state.place, Place::Unwanted | Place::Taken) && !state.is_lost;
+    if !is_going(&lock()) {
+        return false;
+    }
+    isolate::stand_still(|| sleep_while(is_going));
+    true
+}
+
+fn sleep_while(is_going: impl Fn(&State) -> bool) {
     let mut state = lock();
-    while matches!(state.place, Place::Unwanted | Place::Taken) && !state.is_lost {
+    while is_going(&state) {
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -597,6 +609,7 @@ pub(crate) mod tests {
     use isotape_protocol::Violation;
 
     use super::*;
+    use crate::control::Look;
     use crate::run::tests::is_alone;
     use crate::{Limits, Lost, Outlet};
 
@@ -744,8 +757,10 @@ pub(crate) mod tests {
     /// The program needs room while the isolate is still on its way out. It gets it only after that.
     fn waits_until_it_is_gone(program: Program, on_call: fn()) -> u8 {
         let (says, ended) = mpsc::channel();
-        let _run = crate::start(program, OnCall(says, on_call)).unwrap();
+        let run = crate::start(program, OnCall(says, on_call)).unwrap();
         somebody_waits(&ended);
+        // Or it would pay for the isolate of others with its own time.
+        assert!(run.0.control.stands_still());
         drop(reserved(None));
         ended.recv().unwrap()
     }
@@ -794,6 +809,50 @@ pub(crate) mod tests {
         };
         pretend_one_that_goes();
         assert_ne!(waits_until_it_is_gone(program.limits(limits), || ()), OK);
+    }
+
+    /// Among tenants that share a process a program that does not come back within a second costs them all the process. This one
+    /// cannot: a large environment of another tenant is loading, for as long as it takes.
+    #[test]
+    fn a_program_that_waits_for_an_isolate_of_others_costs_nobody_the_process() {
+        if !is_alone(
+            "spare::tests::a_program_that_waits_for_an_isolate_of_others_costs_nobody_the_process",
+        ) {
+            return;
+        }
+        const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+        const LIMIT: u8 = 2;
+        let program = |code| {
+            let limits = Limits {
+                wall_time: HOUR,
+                cpu_time: HOUR,
+                ..Limits::default()
+            };
+            Program::new(code).limits(limits).among_strangers()
+        };
+        let start = |program| {
+            let (says, ended) = mpsc::channel();
+            (crate::start(program, OnCall(says, || ())).unwrap(), ended)
+        };
+        pretend_one_that_goes();
+        let full = program("const all = []; while (true) all.push({ all: [1, 2, 3] })");
+        let (run, ended) = start(full.tenant(1));
+        somebody_waits(&ended);
+        // As the watchdog does later. Its limit is over, and it does not come back.
+        let now = std::time::Instant::now();
+        for hours in [2, 3, 4] {
+            assert!(matches!(
+                run.0.control.look(now + hours * HOUR),
+                Look::Later(_)
+            ));
+        }
+        assert!(run.0.control.is_stopped());
+        let (_run, neighbour) = start(program("export default 1").tenant(2));
+        assert_eq!(neighbour.recv(), Ok(OK));
+        drop(reserved(None));
+        assert_eq!(ended.recv(), Ok(LIMIT));
+        let (_run, neighbour) = start(program("export default 1").tenant(2));
+        assert_eq!(neighbour.recv(), Ok(OK), "the process is leaving");
     }
 
     #[test]
@@ -947,6 +1006,7 @@ pub(crate) mod tests {
         let state = crate::snapshot::tests::large();
         let make = |stays, then: fn()| {
             heap::tests::leave_one_place(0);
+            let _pages = heap::tests::keep_pages();
             heap::tests::when_the_store_is_empty(move || {
                 heap::tests::leave_one_place(LARGEST_STATE);
                 then();

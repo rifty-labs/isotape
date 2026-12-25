@@ -321,7 +321,7 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // Maybe V8 is here because it finds no place in the range, also for a program at its own limit. The isolate that no run
     // waits for can still be on its way out of the only one. A look at the range would not do: a piece counts as closed a
     // moment before V8 can use its place.
-    spare::wait_until_it_is_gone();
+    heap::wait_until_the_spare_is_gone();
     if watched.share.is_full(current) {
         watched.stop();
     }
@@ -466,6 +466,15 @@ pub(crate) fn ahead<R>(body: impl FnOnce() -> R) -> R {
     let result = body();
     IS_AHEAD.set(false);
     result
+}
+
+/// `wait` is not the program's fault, if there is one on this thread: see [`Control::stand_still`](crate::control::Control::stand_still).
+/// Called inside of V8 too.
+pub(crate) fn stand_still<R>(wait: impl FnOnce() -> R) -> R {
+    match RUNNING.with_borrow(Clone::clone) {
+        Some(running) => running.control.stand_still(wait),
+        None => wait(),
+    }
 }
 
 /// For tests: the run on this thread.

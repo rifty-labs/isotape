@@ -1727,12 +1727,16 @@ pub(crate) fn empty_the_store() {
 
 /// For an isolate with this state that no run waits for, on the thread that makes it. The run that has just ended had the same
 /// state, and V8 keeps its pages for a while: two that are large do not fit there. Whether it was done: not if programs have the
-/// room, for then nothing comes of it.
+/// room, or too much [`BEYOND`] their shares, and not if V8 keeps next to nothing, for then nothing comes of it.
 pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
-    let needs = steps_for_isolate(state.addresses) as usize * PIECE + ENOUGH_FOR_A_SPARE;
+    let isolate = steps_for_isolate(state.addresses) as usize * PIECE;
     let could_fit = {
         let heap = lock();
-        heap.leaving == Leaving::No && heap.taken + heap.awaited + needs <= ROOM
+        let shares = heap.taken + heap.awaited;
+        heap.leaving == Leaving::No
+            && shares + isolate + ENOUGH_FOR_A_SPARE <= ROOM
+            && fits_beside_all_runs(BEYOND.load(Ordering::Acquire) + isolate)
+            && nobodys() > READ_ONLY
     };
     if could_fit {
         empty_the_store_beside_the_spare();
@@ -1756,6 +1760,14 @@ fn empty_the_store_beside_the_spare() {
     INSIDE.set(program);
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::the_store_is_empty();
+}
+
+/// Returns when the isolate that no run waits for is gone, if it has to go, and what V8 kept of it too: with a state that can be
+/// some hundred MiB, all in the way of a large object.
+pub(crate) fn wait_until_the_spare_is_gone() {
+    if spare::wait_until_it_is_gone() {
+        empty_the_store_beside_the_spare();
+    }
 }
 
 /// The same for a program that is refused or stopped if this is not enough. That must not be for what the isolate that no run
@@ -1783,6 +1795,19 @@ pub(crate) mod tests {
         if let Some(then) = THEN.take() {
             then();
         }
+    }
+
+    /// As if V8 kept some of a program that has ended, until this goes.
+    pub(crate) fn keep_pages() -> impl Drop {
+        struct Kept;
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                STEPS.fetch_sub(KEPT, Ordering::Relaxed);
+            }
+        }
+        const KEPT: u64 = (2 * READ_ONLY / PIECE) as u64;
+        STEPS.fetch_add(KEPT, Ordering::Relaxed);
+        Kept
     }
 
     pub(crate) fn when_the_store_is_empty(then: impl FnOnce() + 'static) {
@@ -1847,11 +1872,21 @@ pub(crate) mod tests {
             let says = empty_the_store_ahead_for(state);
             (says, counts::counts().isolates - before)
         };
+        let keeps = |bytes: usize| STEPS.store((bytes / PIECE) as u64, Ordering::Relaxed);
+        keeps(READ_ONLY);
+        assert_eq!(empties(), (false, 0));
+        keeps(READ_ONLY + PIECE);
         assert_eq!(empties(), (true, 1));
+        keeps(100 * MIB);
         let left = steps_for_isolate(MOST_AHEAD) as usize * PIECE + ENOUGH_FOR_A_SPARE;
         lock().taken = ROOM - left;
         assert_eq!(empties(), (true, 1));
         lock().taken += PIECE;
+        assert_eq!(empties(), (false, 0));
+        lock().taken = 0;
+        BEYOND.store(READ_ONLY, Ordering::Relaxed);
+        assert_eq!(empties(), (true, 1));
+        BEYOND.store(READ_ONLY + PIECE, Ordering::Relaxed);
         assert_eq!(empties(), (false, 0));
     }
 

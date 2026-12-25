@@ -70,6 +70,11 @@ impl Grace {
     }
 }
 
+/// So much of [`Still`] is taken off the wall time of a run, and no more. Else a tenant could have others wait for a run of its own
+/// for ever: it brings such waits about with other runs. The service ends a process in which a run is this and a few seconds
+/// more past its limit: `LATE_MS` in packages/isotape/src/process.ts.
+const MOST_STILL: Duration = Duration::from_secs(5);
+
 /// A program whose processor time is nearly over, but which waits, would be looked at again and
 /// again.
 const OFTEN: Duration = Duration::from_millis(5);
@@ -114,12 +119,32 @@ struct State {
     answers: VecDeque<Answered>,
     /// When the program was asked to collect its garbage, until it has.
     asked: Option<Instant>,
+    still: Still,
+}
+
+/// How long the thread stood still for what is not the program's, see [`Control::stand_still`].
+#[derive(Default)]
+struct Still {
+    before: Duration,
+    since: Option<Instant>,
+}
+
+impl Still {
+    fn until(&self, now: Instant) -> Duration {
+        let since = self.since.map(|since| now.saturating_duration_since(since));
+        self.before + since.unwrap_or_default()
+    }
+
+    /// What does not count for the wall time.
+    fn free_until(&self, now: Instant) -> Duration {
+        self.until(now).min(MOST_STILL)
+    }
 }
 
 /// `wall` and `cpu` are 0 if no guest code has run.
 #[derive(Default)]
 struct Times {
-    /// From when the run was accepted to when guest code began to run, if it did.
+    /// From when the run was accepted to when guest code began to run, if it did. And what of [`Still`] is not in `wall`.
     waited: Duration,
     wall: Duration,
     cpu: Duration,
@@ -134,10 +159,6 @@ struct Started {
 }
 
 impl Started {
-    fn wall(&self) -> Duration {
-        self.at.elapsed()
-    }
-
     fn cpu(&self) -> Duration {
         self.clock.now().saturating_sub(self.cpu)
     }
@@ -172,6 +193,8 @@ enum Phase {
 #[derive(Clone, Copy)]
 struct Told {
     at: Instant,
+    /// How long it had stood still by then.
+    still: Duration,
     /// See [`Control::worked`].
     worked: Duration,
 }
@@ -287,6 +310,8 @@ impl Control {
             return None;
         }
         state.isolate = Some(isolate);
+        // Before that it was a part of the wait.
+        state.still = Still::default();
         let started = state.started.insert(Started {
             at: Instant::now(),
             clock,
@@ -316,7 +341,8 @@ impl Control {
         // Before the start nobody watches it.
         let worked = state.started.map(|started| self.worked(started.clock));
         let worked = worked.unwrap_or_default();
-        let told = Told { at, worked };
+        let still = state.still.until(at);
+        let told = Told { at, still, worked };
         state.phase = Phase::Stopped { why, told };
         self.memory.mark();
         self.is_stopped.store(true, Ordering::Relaxed);
@@ -392,6 +418,29 @@ impl Control {
         self.lock().asked = None;
     }
 
+    /// `wait` is on the run's own thread, for something that is not the program's: an isolate that others left there. Its wall time
+    /// stands for [`MOST_STILL`] in all, and the time it has to stop for as long as that takes: it cannot come back before, and
+    /// all others would lose the process.
+    pub(crate) fn stand_still<R>(&self, wait: impl FnOnce() -> R) -> R {
+        self.lock().still.since = Some(Instant::now());
+        let result = wait();
+        self.goes_on(Instant::now());
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stands_still(&self) -> bool {
+        self.lock().still.since.is_some()
+    }
+
+    fn goes_on(&self, now: Instant) {
+        let still = &mut self.lock().still;
+        *still = Still {
+            before: still.until(now),
+            since: None,
+        };
+    }
+
     /// A full collection begins, on the run's own thread.
     pub(crate) fn collection_begins(&self) {
         let worked = self.worked(ThreadClock::of_this_thread());
@@ -433,26 +482,33 @@ impl Control {
         let Some(started) = state.started else {
             return Look::Finished;
         };
+        let still = state.still.until(now);
+        // Its times stand too, so there is nothing to find, and the end of that wakes nobody.
+        let soon = |at: Instant| {
+            let is_still = state.still.since.is_some();
+            Look::Later(if is_still { at.max(now + OFTEN) } else { at })
+        };
+        let told_at = |told: Told| told.at + still.saturating_sub(told.still);
         match state.phase {
             Phase::Finished => return Look::Finished,
-            Phase::Stopped { told, .. } if now < told.at + self.grace.end => {
-                return Look::Later(told.at + self.grace.end);
+            Phase::Stopped { told, .. } if now < told_at(told) + self.grace.end => {
+                return soon(told_at(told) + self.grace.end);
             }
             Phase::Stopped { told, .. } => {
-                return match self.lost_by(now, told, started.clock) {
+                return match self.lost_by(now, told_at(told), told.worked, started.clock) {
                     Some(at) => Look::Overdue(at),
                     None => Look::Stuck,
                 };
             }
             Phase::Overdue(told, _) => {
-                return match self.lost_by(now, told, started.clock) {
+                return match self.lost_by(now, told_at(told), told.worked, started.clock) {
                     Some(at) => Look::Later(at),
                     None => Look::Stuck,
                 };
             }
             Phase::Running => {}
         }
-        let over = started.at + self.wall_time;
+        let over = started.at + state.still.free_until(now) + self.wall_time;
         // One thread cannot use more processor time than time passes.
         let cpu_left = self.cpu_time.saturating_sub(started.cpu());
         let limit = if let Some(limit) = self.memory.limit() {
@@ -462,16 +518,22 @@ impl Control {
         } else if cpu_left.is_zero() {
             Limit::Cpu
         } else {
-            return Look::Later(over.min(now + cpu_left.max(OFTEN)));
+            return soon(over.min(now + cpu_left.max(OFTEN)));
         };
         self.stop_in(&mut state, Stop::Limit(limit), now);
         Look::Later(now + self.grace.end)
     }
 
-    /// When to look again whether the thread is lost. `None`: it is.
-    fn lost_by(&self, now: Instant, told: Told, clock: ThreadClock) -> Option<Instant> {
-        let last = told.at + self.grace.wall;
-        let worked = self.worked(clock).saturating_sub(told.worked);
+    /// When to look again whether the thread is lost, which was told to stop `at` a time when it had `worked` so much. `None`: it is.
+    fn lost_by(
+        &self,
+        now: Instant,
+        at: Instant,
+        worked: Duration,
+        clock: ThreadClock,
+    ) -> Option<Instant> {
+        let last = at + self.grace.wall;
+        let worked = self.worked(clock).saturating_sub(worked);
         let left = self.grace.work.saturating_sub(worked);
         (now < last && !left.is_zero()).then(|| last.min(now + left.max(OFTEN)))
     }
@@ -483,9 +545,11 @@ impl Control {
                 ..Times::default()
             };
         };
+        let now = Instant::now();
+        let still = state.still.free_until(now);
         Times {
-            waited: started.at - self.accepted,
-            wall: started.wall(),
+            waited: started.at - self.accepted + still,
+            wall: (now - started.at).saturating_sub(still),
             cpu: started.cpu(),
         }
     }
@@ -819,6 +883,52 @@ mod tests {
         assert!(!is_lost());
         work(WORK);
         assert!(is_lost());
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// Another tenant's environment may be loading.
+    #[test]
+    fn a_thread_that_stands_still_for_others_keeps_its_times() {
+        crate::engine::start(crate::engine::abort);
+        let control = Control::new(100 * SECOND, Duration::MAX, Account::default())
+            .with_grace(Grace::AMONG_STRANGERS);
+        let isolate = crate::counts::isolate(Default::default());
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        let begin = |at| control.lock().still.since = Some(at);
+        let is_later = |now, then| matches!(control.look(now), Look::Later(at) if at == then);
+
+        let over = start + 100 * SECOND + MOST_STILL;
+        begin(start);
+        assert!(is_later(start + MOST_STILL, over));
+        control.goes_on(start + MOST_STILL);
+        assert!(is_later(over - SECOND, over));
+        assert!(is_later(over, over + STOP_GRACE));
+        // However long that is, it is not lost. Nor is it looked at in a loop, however near the end is.
+        let nearly = over + STOP_GRACE - Duration::from_nanos(1);
+        begin(nearly);
+        assert!(is_later(nearly + HOURS, nearly + HOURS + OFTEN));
+        control.goes_on(nearly + HOURS);
+        assert!(matches!(control.look(nearly + HOURS + SECOND), Look::Stuck));
+    }
+
+    /// It can bring them about with other runs of its tenant.
+    #[test]
+    fn no_program_goes_on_for_ever_with_such_waits() {
+        crate::engine::start(crate::engine::abort);
+        let control = Control::new(100 * SECOND, Duration::MAX, Account::default());
+        let isolate = crate::counts::isolate(Default::default());
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        let mut now = start;
+        for _ in 0..2 * 105 {
+            assert!(!control.is_stopped());
+            control.lock().still.since = Some(now);
+            now += SECOND / 2;
+            control.goes_on(now);
+            control.look(now);
+        }
+        assert_eq!(now - start, 100 * SECOND + MOST_STILL);
+        assert!(control.is_stopped());
     }
 
     #[test]
