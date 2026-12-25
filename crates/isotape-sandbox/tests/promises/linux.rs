@@ -784,10 +784,8 @@ static NOBODY_WAITS: AtomicU32 = AtomicU32::new(0);
 
 fn wait_a_moment() {
     let place = NOBODY_WAITS.as_ptr() as u64;
-    let _ = call(
-        libc::SYS_futex,
-        [place, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
-    );
+    let wait = libc::FUTEX_WAIT as u64;
+    assert_eq!(call(libc::SYS_futex, [place, wait, 0, 0, 0, 0]).unwrap(), 0);
 }
 
 /// Makes a call that has to be answered.
@@ -846,10 +844,38 @@ fn endless_waits(_: &[String]) {
     }
 }
 
-/// The stack for signals has room for one handler, not for one inside another.
+/// What the kernel says of a process while it sleeps.
+fn status_asleep(process: u32) -> String {
+    let mut before = None;
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+        assert!(!status.contains("State:\tZ"), "it has ended");
+        // The lines are written one after another. If it has slept as often as in the text before, it slept all along.
+        let sleeps = status
+            .lines()
+            .find(|line| line.starts_with("voluntary_ctxt_switches"));
+        let sleeps = sleeps
+            .filter(|_| status.contains("State:\tS"))
+            .map(str::to_owned);
+        if sleeps.is_some() && sleeps == before {
+            return status;
+        }
+        before = sleeps;
+        thread::yield_now();
+    }
+}
+
+/// The stack for signals has room for one handler, and on some processors not for one inside another.
 fn a_signal_during_an_answered_wait_ends_it_with_the_reason() {
     let mut child = command("endless_waits", &[]).spawn().unwrap();
     assert_eq!(first_line(&mut child), "ready");
+    // From here on it sleeps only in the handler.
+    let status = status_asleep(child.id());
+    let blocked = status.lines().find_map(|line| line.strip_prefix("SigBlk:"));
+    let blocked = u64::from_str_radix(blocked.unwrap().trim(), 16).unwrap();
+    for signal in [libc::SIGSYS, libc::SIGALRM, libc::SIGTERM, libc::SIGSEGV] {
+        assert_ne!(blocked & (1 << (signal - 1)), 0, "{signal} in {status}");
+    }
     // SAFETY: no pointers. Nobody has waited for the child, so the number is still its own.
     let sent = unsafe { libc::kill(child.id() as c_int, libc::SIGSYS) };
     assert_eq!(sent, 0);
