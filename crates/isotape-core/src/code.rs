@@ -49,7 +49,7 @@ use crate::garbage::Garbage;
 use crate::heap::{PIECE, SHARED_HEAP_BYTES, SLOTS};
 use crate::limits::HEAP_CUSHION;
 use crate::run::Running;
-use crate::{Limits, engine, watchdog};
+use crate::{Limits, counts, engine, watchdog};
 
 const MIB: usize = 1024 * 1024;
 
@@ -284,6 +284,7 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
         is_not_in_a_hurry(slot);
         return true;
     }
+    counts::waits_for_code();
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::waits();
     let until = Instant::now() + left.get();
