@@ -69,6 +69,10 @@ export interface RunLimits extends SetupLimits {
   readonly hostCalls: number;
 }
 
+/** What is kept ready before there is a run for it. The place of each is its number in the protocol. */
+export const keepReadyNames = ["nothing", "auto", "everything"] as const;
+export type KeepReady = (typeof keepReadyNames)[number];
+
 /** Numbers here are in the ranges of docs/api.md: the caller has checked them. */
 export interface Start {
   /** The same for all runs of one tenant, and different for two tenants with runs at a time. */
@@ -78,6 +82,8 @@ export interface Start {
   /** Modules it may import: exact name, and the id of the text. */
   readonly modules: readonly (readonly [name: string, text: number])[];
   readonly environment?: number | undefined;
+  /** What the worker may make ahead for the next run like this one. */
+  readonly keepReady: KeepReady;
   /** The body of what `encodeInput` gave. */
   readonly input: Uint8Array;
   /** Names of the host functions. A call refers to one by its place here. */
@@ -173,6 +179,7 @@ export function writeStart(writer: Writer, start: Start): void {
   const { limits } = start;
   writer.varint(start.tenant);
   writer.varint(start.environment ?? 0);
+  writer.u8(keepReadyNames.indexOf(start.keepReady));
   writeSetupLimits(writer, limits);
   writer.varint(limits.outputBytes);
   writer.varint(limits.valueBytes);

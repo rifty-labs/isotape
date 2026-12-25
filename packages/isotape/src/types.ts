@@ -19,10 +19,12 @@ export interface IsotapeOptions {
   readonly maxProcesses?: number;
   /**
    * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
-   * worker process for the next tenant that has none, beside `maxProcesses`. 'nothing' takes the least memory. Fixed for as
-   * long as the instance lives. Default 'auto'.
+   * worker process for the next tenant that has none, beside `maxProcesses`. And in each process an isolate for the next run, with
+   * its prepared environment loaded if that is not large, for as long as such runs come. 'everything': also with a large
+   * environment, and for as long as the process is there. 'nothing': none of it, which takes the least memory. Fixed for as long as
+   * the instance lives. Default 'auto'.
    */
-  readonly keepReady?: 'nothing' | 'auto';
+  readonly keepReady?: 'nothing' | 'auto' | 'everything';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
@@ -130,9 +132,12 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
+  /**
+   * From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. Rarely also up to 5
+   * seconds in which the program stood still for the memory of an isolate made ahead: docs/api.md, "Placement".
+   */
   readonly waitedMs: number;
-  /** From the start of the program to its end. Compiling its code is part of it. */
+  /** From the start of the program to its end, without what `waitedMs` has of that. Compiling its code is part of it. */
   readonly wallMs: number;
   /** Processor time of the program's thread. */
   readonly cpuMs: number;
@@ -145,7 +150,7 @@ export interface Limits {
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;
-  /** Time from the start of the program, whatever it waits for included. Default 10 000. */
+  /** Time from the start of the program, as `wallMs` of `Usage` counts it: whatever it waits for itself is included. Default 10 000. */
   readonly wallMs?: number;
   /** Output kept, `stdout` and `stderr` together. Default 1 048 576. */
   readonly outputBytes?: number;
@@ -171,6 +176,11 @@ export interface PrepareOptions {
   readonly modules?: Readonly<Record<string, string>>;
   /** Limits of the setup itself. The same defaults as `run`. */
   readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;
+  /**
+   * Whether an isolate with this environment loaded is kept ready for the next run from it: see `keepReady` of `IsotapeOptions`.
+   * If that is 'nothing' for the `Isotape`, it is 'nothing' here too. Default: what the `Isotape` has.
+   */
+  readonly keepReady?: 'nothing' | 'auto' | 'everything';
 }
 
 /** Plain numbers since the `Isotape` was made. They only go up. */

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { types } from "node:util";
 import { type State, stateOf } from "./environment.ts";
 import { badOption, IsotapeError } from "./errors.ts";
-import { encodeInput, type Loose, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
+import { encodeInput, type KeepReady, keepReadyNames, type Loose, type Prepare, type RunLimits, type SetupLimits, ValueError } from "./protocol/index.ts";
 import { MAX_VALUE_BYTES } from "./protocol/names.ts";
 import { isGone, isPlain } from "./protocol/value.ts";
 import { byteLength, MAX_BODY, MAX_BODY_MIB, MAX_STRING_UNITS } from "./protocol/wire.ts";
@@ -62,12 +62,12 @@ const limitRanges = {
 
 const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory"];
 const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
-const prepareNames = ["trustedCode", "modules", "limits"];
+const prepareNames = ["trustedCode", "modules", "limits", "keepReady"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
 /** `mostTenants` and `textRoom` are for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly keepsReady: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
+export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -91,13 +91,13 @@ export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   if (placement !== "process-per-tenant" && placement !== "shared-process") {
     throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
   }
-  if (keepReady !== "nothing" && keepReady !== "auto") throw wrong("keepReady", keepReady, "'nothing' or 'auto'");
+  checkKeepReady(keepReady);
   if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
     throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
   }
   return {
     shared: placement === "shared-process",
-    keepsReady: keepReady === "auto",
+    keepReady,
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
     ...readNumbers(options, "", { ...poolRanges, maxProcesses: [placesFor(totalmem(), process.constrainedMemory()), 1, MAX_MS] }),
@@ -148,12 +148,22 @@ function isSignal(value: unknown): boolean {
   }
 }
 
-export function readPrepareOptions(options: PrepareOptions): Prepare {
+function checkKeepReady(value: unknown): asserts value is KeepReady {
+  if (!keepReadyNames.includes(value as KeepReady)) throw wrong("keepReady", value, "'nothing', 'auto' or 'everything'");
+}
+
+/** With what `keepReady` says for this environment, if it does. That changes nothing in what is prepared. */
+export interface PrepareRequest extends Prepare {
+  readonly keepReady: KeepReady | undefined;
+}
+
+export function readPrepareOptions(options: PrepareOptions): PrepareRequest {
   checkNames(options, "The options of `prepare`", "", prepareNames);
-  const { trustedCode, modules, limits = {} } = options;
+  const { trustedCode, modules, limits = {}, keepReady } = options;
   if (typeof trustedCode !== "string") {
     throw wrong("trustedCode", trustedCode, "a string, the source text of an ES module");
   }
+  if (keepReady !== undefined) checkKeepReady(keepReady);
   checkNames(limits, "`limits`", "limits.", setupLimitNames);
   const numbers = readNumbers(limits, "limits.", setupLimitRanges);
   const { heapMiB, buffersMiB } = numbers;
@@ -164,7 +174,7 @@ export function readPrepareOptions(options: PrepareOptions): Prepare {
         `Allowed for a setup: at most ${MAX_BODY_MIB} together.`,
     );
   }
-  return { trustedCode, modules: readModules(modules), limits: numbers };
+  return { trustedCode, modules: readModules(modules), limits: numbers, keepReady };
 }
 
 function readModules(modules: RunOptions["modules"]): (readonly [name: string, source: string])[] {

@@ -54,7 +54,7 @@ export function broken(pool: Pool): string[] {
     must(child.session.state.runs.length === 0, "the spare process has a run");
     // The greeting may still wait for the pipe.
     must(child.outbox.waiting.length <= 1, "the spare process is sent something");
-    must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepsReady, "there is a spare process where there may be none");
+    must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepReady !== "nothing", "there is a spare process where there may be none");
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
   }
   const keptIn = new Map<unknown, number>();
@@ -355,8 +355,8 @@ function isInOrder({ most, part, state: { bytes, shares, large, texts } }: TextR
 }
 
 /** So many processes, and one more where one may stand ready: that one, or the one that ends because it was given away. */
-export function mostWithSpare({ shared, keepsReady, idleProcessMs }: PoolOptions, processes: number): number {
-  return processes + (keepsReady && !shared && idleProcessMs > 0 ? 1 : 0);
+export function mostWithSpare({ shared, keepReady, idleProcessMs }: PoolOptions, processes: number): number {
+  return processes + (keepReady !== "nothing" && !shared && idleProcessMs > 0 ? 1 : 0);
 }
 
 /** docs/protocol.md, "Heap". */

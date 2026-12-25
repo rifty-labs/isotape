@@ -54,7 +54,8 @@ use crate::allocator::Refusal;
 use crate::limits::HEAP_CUSHION;
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
-use crate::{Error, Limits, counts, kept_pages, spare};
+use crate::spare::{self, Wait};
+use crate::{Error, Limits, counts, kept_pages};
 
 const MIB: usize = 1024 * 1024;
 
@@ -1414,14 +1415,15 @@ fn bits(Range { start, end }: Range<usize>) -> impl Iterator<Item = (&'static At
     })
 }
 
-/// These steps are open now. If that takes a place away, the isolate that no run waits for has to go.
+/// These steps are open now. If that takes a place away, the isolate that no run waits for has to go. But not for what is
+/// opened to make a place for it: whether there is one is seen after that.
 fn mark_open(steps: Range<usize>) {
     let mut is_new = false;
     for (block, bits) in bits(steps) {
         // Of two threads that do this at the same time, the later one sees both.
         is_new |= block.fetch_or(bits, Ordering::SeqCst) == 0;
     }
-    if is_new && !has_a_place(0) {
+    if is_new && !EMPTIES_AHEAD.get() && !has_a_place(0) {
         spare::let_go();
     }
 }
@@ -1672,11 +1674,33 @@ thread_local! {
     // As `INSIDE`.
     /// The steps that the isolate which is being made on this thread may still open.
     static PROMISED: Cell<u64> = const { Cell::new(0) };
+    /// This thread is in [`empty_the_store_ahead_for`].
+    static EMPTIES_AHEAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// For an isolate whose state takes so many addresses.
 fn steps_for_isolate(state: usize) -> u64 {
     (NEW_ISOLATE + state).div_ceil(PIECE) as u64
+}
+
+/// Whether every run that can be accepted has room beside so much that is nobody's.
+fn fits_beside_all_runs(nobodys: usize) -> bool {
+    !cfg!(feature = "ptrcomp") || nobodys <= ROOM - SHARED_HEAP_BYTES
+}
+
+/// The most addresses of a state that an isolate is made ahead for: with them [`Room::ahead_for_a_state`] finds room in a
+/// process that has nothing else. [`READ_ONLY`] is more than what V8 has open there for itself, which is nobody's too.
+///
+/// The service has the same bound, for its warning: `MOST_KEPT_READY_MIB` in packages/isotape/src/environment.ts.
+const MOST_AHEAD: usize = 360 * MIB;
+
+const _: () = assert!(
+    !cfg!(feature = "ptrcomp") || MOST_AHEAD + NEW_ISOLATE + READ_ONLY == ROOM - SHARED_HEAP_BYTES
+);
+
+/// Whether an isolate with this state can ever be made ahead.
+pub(crate) fn can_be_ahead(state: Held) -> bool {
+    !cfg!(feature = "ptrcomp") || state.addresses <= MOST_AHEAD
 }
 
 /// One run after another makes room for its isolate, so that none begins while another still has V8 close pages. A thread that
@@ -1748,9 +1772,7 @@ impl Room {
     /// be accepted fits beside it: those have [`SHARED_HEAP_BYTES`] together.
     pub(crate) fn ahead_for_a_state(state: Held) -> Option<Self> {
         let steps = steps_for_isolate(state.addresses);
-        Self::ahead_if(steps, ENOUGH_FOR_A_SPARE, |nobodys| {
-            !cfg!(feature = "ptrcomp") || nobodys <= ROOM - SHARED_HEAP_BYTES
-        })
+        Self::ahead_if(steps, ENOUGH_FOR_A_SPARE, fits_beside_all_runs)
     }
 
     /// `may_be`: whether so much may be nobody's with it.
@@ -1790,12 +1812,14 @@ fn make_room(more: usize, whom: For) {
 
 /// Who needs the room.
 #[derive(Clone, Copy, PartialEq)]
-enum For {
+pub(crate) enum For {
     /// It may go on until the process ends.
     AProgram,
     /// It cannot begin any more once the process is leaving, and another process can take it. So it must not go into V8 then:
     /// it could wait there for a lock of a lost thread, or be lost too.
     ARunToBegin,
+    /// An isolate made ahead. The same goes for it: no run would get it any more.
+    NoRun,
 }
 
 impl For {
@@ -1935,6 +1959,31 @@ pub(crate) fn empty_the_store() {
 fn empty_the_store_for(whom: For) {
     // The first to go. That needs no room.
     spare::let_go();
+    empty_the_store_beside_the_spare(whom);
+}
+
+/// For an isolate with this state that no run waits for, on the thread that makes it. The run that has just ended had the same
+/// state, and V8 keeps its pages for a while: two that are large do not fit there. Whether it was done: not if programs have the
+/// room, or too much [`BEYOND`] their shares, and not if V8 keeps next to nothing, for then nothing comes of it.
+pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
+    let isolate = steps_for_isolate(state.addresses) as usize * PIECE;
+    let could_fit = {
+        let heap = lock();
+        let shares = heap.taken + heap.awaited;
+        heap.leaving == Leaving::No
+            && shares + isolate + ENOUGH_FOR_A_SPARE <= ROOM
+            && fits_beside_all_runs(BEYOND.load(Ordering::Acquire) + isolate)
+            && nobodys() > READ_ONLY
+    };
+    if could_fit {
+        EMPTIES_AHEAD.set(true);
+        empty_the_store_beside_the_spare(For::NoRun);
+        EMPTIES_AHEAD.set(false);
+    }
+    could_fit
+}
+
+fn empty_the_store_beside_the_spare(whom: For) {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
@@ -1954,9 +2003,19 @@ fn empty_the_store_for(whom: For) {
     tests::the_store_is_empty();
 }
 
+/// Returns when the isolate that no run waits for is gone, if it has to go, and what V8 kept of it too: with a state that can be
+/// some hundred MiB, all in the way of a large object. `false` if it may never go, see [`Wait::InVain`].
+pub(crate) fn wait_until_the_spare_is_gone(whom: For) -> bool {
+    let wait = spare::wait_until_it_is_gone();
+    if wait == Wait::Over {
+        empty_the_store_beside_the_spare(whom);
+    }
+    wait != Wait::InVain
+}
+
 /// The same for a program that is refused or stopped if this is not enough. That must not be for what the isolate that no run
 /// waits for still holds, so that one is gone before. What it leaves goes with the rest. For the exception see
-/// [`spare::wait_until_it_is_gone`].
+/// [`Wait::InVain`].
 fn empty_the_store_and_wait() {
     spare::let_go();
     spare::wait_until_it_is_gone();
@@ -2005,6 +2064,27 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn given_up() -> u64 {
+        GIVEN_UP.load(Ordering::Relaxed)
+    }
+
+    /// As if V8 kept some of a program that has ended, until this goes.
+    pub(crate) fn keep_pages() -> impl Drop {
+        struct Kept;
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                STEPS.fetch_sub(KEPT, Ordering::Relaxed);
+            }
+        }
+        const KEPT: u64 = (2 * READ_ONLY / PIECE) as u64;
+        STEPS.fetch_add(KEPT, Ordering::Relaxed);
+        Kept
+    }
+
+    pub(crate) fn when_the_store_is_empty(then: impl FnOnce() + 'static) {
+        THEN.set(Some(Box::new(then)));
+    }
+
     /// The share of a run that does not count as accepted any more.
     fn share(heap_bytes: usize, held: Held) -> Rc<Share> {
         let claim = Claim::new(heap_bytes, held).unwrap();
@@ -2046,6 +2126,61 @@ pub(crate) mod tests {
             empty_the_store();
             assert_eq!(counts::counts().isolates - before, isolates, "{left}");
         }
+    }
+
+    /// Or each run from a large state would cost an isolate for nothing, for as long as programs have the room.
+    #[test]
+    fn the_store_is_emptied_ahead_only_if_the_state_could_fit_then() {
+        if !is_alone("heap::tests::the_store_is_emptied_ahead_only_if_the_state_could_fit_then") {
+            return;
+        }
+        let state = Held {
+            bytes: 0,
+            addresses: MOST_AHEAD,
+        };
+        let empties = || {
+            let before = counts::counts().isolates;
+            let says = empty_the_store_ahead_for(state);
+            (says, counts::counts().isolates - before)
+        };
+        let keeps = |bytes: usize| STEPS.store((bytes / PIECE) as u64, Ordering::Relaxed);
+        keeps(READ_ONLY);
+        assert_eq!(empties(), (false, 0));
+        keeps(READ_ONLY + PIECE);
+        assert_eq!(empties(), (true, 1));
+        keeps(100 * MIB);
+        let left = steps_for_isolate(MOST_AHEAD) as usize * PIECE + ENOUGH_FOR_A_SPARE;
+        lock().taken = ROOM - left;
+        assert_eq!(empties(), (true, 1));
+        lock().taken += PIECE;
+        assert_eq!(empties(), (false, 0));
+        lock().taken = 0;
+        BEYOND.store(READ_ONLY, Ordering::Relaxed);
+        assert_eq!(empties(), (true, 1));
+        BEYOND.store(READ_ONLY + PIECE, Ordering::Relaxed);
+        assert_eq!(empties(), (false, 0));
+    }
+
+    /// It could wait there for a lock of that thread, and nobody will need its isolate.
+    #[test]
+    fn who_makes_an_isolate_ahead_stays_out_of_v8_once_a_thread_is_lost() {
+        if !is_alone(
+            "heap::tests::who_makes_an_isolate_ahead_stays_out_of_v8_once_a_thread_is_lost",
+        ) {
+            return;
+        }
+        pretend_open(100 * MIB);
+        // A lost thread keeps it.
+        std::mem::forget(Emptying::begin());
+        let before = counts::counts().isolates;
+        let makes = thread::spawn(|| empty_the_store_ahead_for(Held::default()));
+        while WAIT_TO_EMPTY.load(Ordering::Relaxed) == 0 {
+            assert!(!makes.is_finished(), "it did not need that");
+            thread::yield_now();
+        }
+        leave_with_a_lost_thread(|| ());
+        makes.join().unwrap();
+        assert_eq!(counts::counts().isolates, before);
     }
 
     /// The room for that isolate is what it is emptied for.

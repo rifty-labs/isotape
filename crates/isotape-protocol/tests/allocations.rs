@@ -217,7 +217,7 @@ fn the_hot_path_allocates_only_the_message() {
 
     // One module and one host function; the lists are all that reading makes.
     let mut start = vec![
-        1, 0, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f',
+        1, 0, 1, 8, 0, 1, 1, 0, 0x80, 8, 1, 1, 1, 2, b'm', 5, 1, 2, b'f',
     ];
     start.resize(start.len().next_multiple_of(8), 0);
     // The input: `undefined`.
