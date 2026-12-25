@@ -889,14 +889,14 @@ impl Share {
 
     /// Counts the program between two of its steps. `false` if it has more than it may: some of it may be garbage.
     ///
-    /// One that `sleeps` needs nothing on top of its share now. So it takes nothing that others may wait for, and it has too
-    /// much only if that leaves the others too little of theirs.
-    fn recount(&self, isolate: &mut v8::Isolate, sleeps: bool) -> bool {
+    /// If somebody `only_looks`, or it is about to sleep, it needs nothing on top of its share now. So it takes nothing that others
+    /// may wait for, and it has too much only if that leaves the others too little of theirs.
+    fn recount(&self, isolate: &mut v8::Isolate, only_looks: bool) -> bool {
         self.refusal.last_try_is_over();
         let counted = || (self.charged.get(), self.beyond.get());
         let before = counted();
         self.measure(isolate);
-        let is_held = if sleeps && self.beyond.get() > 0 {
+        let is_held = if only_looks && self.beyond.get() > 0 {
             !lock().is_short(0)
         } else {
             self.hold(0)
@@ -915,7 +915,14 @@ impl Share {
     /// [`SPARE`]. [`HEAP_CUSHION`] is for what the others that do the same open until their next count.
     fn takes_from_others(&self) -> bool {
         let is_short = || lock().is_short(HEAP_CUSHION);
-        if self.known_addresses.get() <= self.addresses + self.more.get() || !is_short() {
+        if self.known_addresses.get() <= self.addresses + self.more.get() {
+            return false;
+        }
+        if !is_short() {
+            if lock().is_short(SPARE) {
+                // Others may have pages that V8 had kept, and we do not see those. Once it is short it can be too late to ask.
+                ask_all(look);
+            }
             return false;
         }
         // That can be pages of programs that have ended, and nobody pays for those.
@@ -970,7 +977,7 @@ impl Share {
             is_held = self.hold(next);
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.
             if is_held && lock().is_short(0) {
-                count_all();
+                ask_all(count_now);
             }
         }
         if is_awaited {
@@ -1357,18 +1364,18 @@ impl Drop for Room {
 fn make_room(more: usize) {
     empty_the_store();
     if lock().is_short(more) {
-        count_all();
+        ask_all(count_now);
     }
 }
 
 /// Finds out about what is nobody's although a program has it: V8 gave it pages that it had kept, or it came with more
 /// than its state says.
-fn count_all() {
+fn ask_all(count: unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut c_void)) {
     for slot in 0..SLOTS {
         // Not under the lock: V8 allocates for that.
         let program = lock().programs[slot].clone();
         if let Some(program) = program {
-            program.request_interrupt(count_now, ptr::null_mut());
+            program.request_interrupt(count, ptr::null_mut());
         }
     }
 }
@@ -1381,6 +1388,13 @@ unsafe extern "C" fn count_now(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void)
     count(&mut isolate, false);
 }
 
+/// The same, but it may have more than its share as long as that leaves the others enough.
+unsafe extern "C" fn look(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
+    // SAFETY: as in `count_now`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    count(&mut isolate, true);
+}
+
 /// The program on this thread is about to sleep. Nobody can ask it then what it has, and V8 may have given it pages that
 /// it had kept: we do not see that.
 pub(crate) fn sleeps(isolate: &mut v8::Isolate) {
@@ -1390,10 +1404,10 @@ pub(crate) fn sleeps(isolate: &mut v8::Isolate) {
 }
 
 /// Between two steps of the program on this thread.
-pub(crate) fn count(isolate: &mut v8::Isolate, sleeps: bool) {
+pub(crate) fn count(isolate: &mut v8::Isolate, only_looks: bool) {
     // SAFETY: as in `may_open`.
     let share = unsafe { INSIDE.get().as_ref() };
-    if share.is_some_and(|share| !share.recount(isolate, sleeps)) {
+    if share.is_some_and(|share| !share.recount(isolate, only_looks)) {
         // Some of it may be garbage. If not, the program is stopped after that.
         isolate.low_memory_notification();
     }
@@ -2371,6 +2385,44 @@ mod tests {
         assert_eq!(BEYOND.load(Ordering::Relaxed), 100 * MIB);
         assert!(takes.hold(0));
         assert_eq!(BEYOND.load(Ordering::Relaxed), 0);
+    }
+
+    /// V8 gave it pages that it had kept, and we do not see that. When it is short, another may have taken that room already.
+    #[test]
+    fn programs_are_counted_before_it_is_short() {
+        if !is_alone("heap::tests::programs_are_counted_before_it_is_short") {
+            return;
+        }
+        let (has, takes) = (program(), program());
+        let _inside = has.enter();
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        has.run(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        // As if V8 had these pages from others.
+        INSIDE.set(ptr::null());
+        run(
+            scope,
+            "globalThis.all = Array.from({ length: 16_000 }, () => new Array(1000).fill(1.5));",
+        );
+        INSIDE.set(Rc::as_ptr(&has));
+        let known = has.known_addresses.get();
+        let taken = lock().taken;
+        let takes_beside = |left: usize| {
+            let beyond = ROOM - taken - left;
+            takes.known_addresses.set(takes.addresses + beyond);
+            takes.charge(takes.addresses + beyond);
+            assert!(!takes.takes_from_others());
+        };
+        // Not as long as there is much.
+        takes_beside(SPARE);
+        run(scope, "for (let i = 0; i < 100_000; i++);");
+        assert_eq!(has.known_addresses.get(), known);
+        takes_beside(SPARE - PIECE);
+        run(scope, "for (let i = 0; i < 100_000; i++);");
+        assert!(has.known_addresses.get() > known + 100 * MIB);
+        assert_eq!(lock().taken, taken, "it was only counted");
     }
 
     /// What it has past its share is known, and stays nobody's. If that is too much for the others, it is stopped.
