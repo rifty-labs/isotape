@@ -552,8 +552,10 @@ mod tests {
                 let mut all = Vec::new();
                 for kind in 0..kinds.length() {
                     let objects = kinds.get_index(scope, kind).unwrap().cast::<v8::Array>();
-                    let mut classes = Classes::default();
-                    classes.no_look = 0;
+                    let mut classes = Classes {
+                        no_look: 0,
+                        ..Classes::default()
+                    };
                     let [.., last] = [0, 1, 2, 3, 4, 5].map(|at| {
                         let object = objects.get_index(scope, at).unwrap().cast();
                         match classes.look(scope, object) {
