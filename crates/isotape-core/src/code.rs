@@ -106,7 +106,7 @@ const PATIENCE: Duration = Duration::from_millis(50);
 /// more than there is left.
 const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
 
-/// How long a program waits for room, for one piece. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
+/// How long a program waits for room, for one piece, or for all together once it was told to stop. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
 pub(crate) const LONGEST_WAIT: Duration = STOP_GRACE.checked_div(2).unwrap();
 
 /// Up to here nobody waits for others. There is room for what all want at the same moment, and most that collect garbage a last time need
@@ -346,7 +346,8 @@ fn ends_its_turn(slot: usize) {
 }
 
 fn add(bytes: usize) {
-    let before = OPEN.fetch_add(bytes, Ordering::Relaxed) % ROOM;
+    // After the program's own: whoever finds this here finds that too, see `look`.
+    let before = OPEN.fetch_add(bytes, Ordering::Release) % ROOM;
     if is_news(before, before + bytes) {
         watchdog::wake();
     }
@@ -381,7 +382,7 @@ pub(crate) fn is_enough_for_all() -> bool {
 
 /// Bytes of addresses that programs have in the range.
 pub(crate) fn open() -> usize {
-    OPEN.load(Ordering::Relaxed) % ROOM
+    OPEN.load(Ordering::Acquire) % ROOM
 }
 
 fn rooms() -> usize {

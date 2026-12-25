@@ -2502,13 +2502,15 @@ pub(crate) mod tests {
             assert_eq!(flags, v8::GCCallbackFlags::kNoGCCallbackFlags);
             // SAFETY: V8 passes the isolate that calls, on its own thread.
             let isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+            let share = &isolate::watched(&isolate).share;
             // V8 has its limit back at once: a call of its own code may go on for long.
-            assert!(!isolate::watched(&isolate).share.is_lifted());
+            assert!(!share.is_lifted());
+            // Also while there is room: others can take that before the second one.
+            assert!(share.has_just_collected());
             ALL.set(ALL.get() + 1);
         }
         let (other, _hears) = running(1);
         collects_in(|scope, _| {
-            other.control.memory.javascript.fill_for_tests();
             let all = v8::GCType::kGCTypeMarkSweepCompact;
             scope.add_gc_epilogue_callback(collected, std::ptr::null_mut(), all);
             // V8 has machine code among the old objects from the beginning. So it seldom collects the new ones in between, which would
@@ -2516,6 +2518,9 @@ pub(crate) mod tests {
             evaluate(scope, A_MODULE);
             let share = isolate::watched(scope).share.clone();
             for i in 0..200 {
+                if ALL.get() == 1 {
+                    other.control.memory.javascript.fill_for_tests();
+                }
                 if ALL.get() < 5 {
                     share.lift(112 << 20, 112 << 20);
                     evaluate(
@@ -2789,6 +2794,25 @@ pub(crate) mod tests {
             isolate::collect_if_asked(scope);
         });
         assert_eq!(collects, 0);
+    }
+
+    /// Else a program is not asked to collect its garbage any more, and is stopped instead, because others took long to go.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn what_a_program_waits_for_others_is_no_time_of_its_collection() {
+        if !is_alone("run::tests::what_a_program_waits_for_others_is_no_time_of_its_collection") {
+            return;
+        }
+        collects_in(|scope, running| {
+            let garbage = &running.control.garbage;
+            garbage.take_longest();
+            let mut took = Duration::ZERO;
+            heap::tests::short_until_the_spare_is_gone(
+                || took = garbage.take_longest(),
+                || scope.low_memory_notification(),
+            );
+            assert!(took > Duration::ZERO, "its time went on while it waited");
+        });
     }
 
     #[test]

@@ -94,11 +94,14 @@ impl Garbage {
         self.buffers.get().map_or(0, |buffers| buffers.used())
     }
 
-    /// V8 has collected garbage, and `heap` bytes are on the heap now. `full` is how long it took, if it was a full
-    /// collection. On the thread of the program.
-    pub(crate) fn collected(&self, heap: usize, full: Option<Duration>) {
-        if let Some(took) = full {
-            self.longest.fetch_max(nanos(took), Ordering::Relaxed);
+    /// So long V8 took for a full collection. On the thread of the program.
+    pub(crate) fn took(&self, time: Duration) {
+        self.longest.fetch_max(nanos(time), Ordering::Relaxed);
+    }
+
+    /// V8 has collected garbage, all of it if `is_full`, and `heap` bytes are on the heap now. On the thread of the program.
+    pub(crate) fn collected(&self, heap: usize, is_full: bool) {
+        if is_full {
             self.is_left(heap);
             // Others may have some too.
             watchdog::news();
@@ -209,8 +212,6 @@ mod tests {
     use crate::outcome::GuestError;
     use crate::run::tests::running;
 
-    const QUICK: Option<Duration> = Some(SLOW);
-
     fn begun(heap: usize) -> (Garbage, Arc<Budget>) {
         let (garbage, buffers) = (Garbage::default(), Budget::new(usize::MAX));
         garbage.begin(heap, &buffers);
@@ -221,23 +222,24 @@ mod tests {
         let (run, _) = running(tenant);
         let garbage = &run.control.garbage;
         garbage.begin(0, &Budget::new(usize::MAX));
-        garbage.collected(mib * MIB, None);
+        garbage.collected(mib * MIB, false);
         run
     }
 
     #[test]
     fn a_program_is_asked_again_only_after_it_has_taken_as_much_as_was_left() {
         let (garbage, _) = begun(3 * MIB);
-        garbage.collected(3 * MIB + WORTH - 1, None);
+        garbage.collected(3 * MIB + WORTH - 1, false);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(3 * MIB + WORTH, None);
+        garbage.collected(3 * MIB + WORTH, false);
         assert_eq!(garbage.worth(), WORTH);
         // It needed all of it.
-        garbage.collected(60 * MIB, QUICK);
+        garbage.took(SLOW);
+        garbage.collected(60 * MIB, true);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(119 * MIB, None);
+        garbage.collected(119 * MIB, false);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(120 * MIB, None);
+        garbage.collected(120 * MIB, false);
         assert_eq!(garbage.worth(), 60 * MIB);
     }
 
@@ -246,23 +248,25 @@ mod tests {
     fn a_program_with_a_large_heap_is_not_asked() {
         let (garbage, buffers) = begun(MIB);
         assert!(buffers.charge(1000 * MIB));
-        garbage.collected(LARGEST, None);
+        garbage.collected(LARGEST, false);
         assert_eq!(garbage.worth(), 1127 * MIB);
-        garbage.collected(LARGEST + 1, None);
+        garbage.collected(LARGEST + 1, false);
         assert_eq!(garbage.worth(), 0);
     }
 
     #[test]
     fn whoever_was_slow_is_not_asked_again() {
         let (garbage, buffers) = begun(MIB);
-        garbage.collected(MIB, Some(SLOW + Duration::from_nanos(1)));
+        garbage.took(SLOW + Duration::from_nanos(1));
+        garbage.collected(MIB, true);
         assert!(buffers.charge(1000 * MIB));
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(2 * MIB, None);
+        garbage.collected(2 * MIB, false);
         assert_eq!(garbage.worth(), 0);
         // Nor if V8 has collected of its own accord since, and quickly.
         buffers.release(1000 * MIB);
-        garbage.collected(MIB, QUICK);
+        garbage.took(SLOW);
+        garbage.collected(MIB, true);
         assert!(buffers.charge(1000 * MIB));
         assert_eq!(garbage.worth(), 0);
     }
@@ -271,7 +275,7 @@ mod tests {
     #[test]
     fn what_a_program_begins_with_is_no_garbage_and_is_news() {
         let (garbage, buffers) = (Garbage::default(), Budget::new(usize::MAX));
-        garbage.collected(70 * MIB, None);
+        garbage.collected(70 * MIB, false);
         garbage.begin(70 * MIB, &buffers);
         assert_eq!(garbage.worth(), 0);
         // Another one of its tenant may have some.
@@ -348,7 +352,7 @@ mod tests {
         let (garbage, buffers) = begun(2 * MIB);
         assert!(buffers.charge(60 * MIB));
         assert_eq!(garbage.worth(), 60 * MIB);
-        garbage.collected(2 * MIB, QUICK);
+        garbage.collected(2 * MIB, true);
         assert_eq!(garbage.worth(), 0);
         // V8 frees them after the collection, on its own thread.
         buffers.release(50 * MIB);
@@ -356,7 +360,7 @@ mod tests {
         assert!(buffers.charge(16 * MIB));
         assert_eq!(garbage.worth(), 16 * MIB);
         // What the program gives back itself counts too, also if nobody asks for it at that time.
-        garbage.collected(2 * MIB, QUICK);
+        garbage.collected(2 * MIB, true);
         buffers.release(20 * MIB);
         garbage.tell();
         assert!(buffers.charge(20 * MIB));

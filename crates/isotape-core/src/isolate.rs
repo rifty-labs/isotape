@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::allocator::{self, Budget, Held};
-use crate::code;
 use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
@@ -397,12 +396,19 @@ unsafe extern "C" fn collected(
     // SAFETY: V8 passes the isolate that calls, and lets it be asked for its figures here.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     let is_full = kind == FULL_COLLECTION;
+    let garbage = &watched.running.control.garbage;
+    let took = || garbage.took(watched.collects_since.get().elapsed());
+    if is_full {
+        // First of all: the program can have to wait for an isolate of others now, and that says nothing of its garbage.
+        took();
+    }
     let mut was_full = is_full;
     let mut after = watched.share.collected(&mut isolate, is_full);
     if after == After::CollectAllNow {
         // V8 lets a callback collect garbage, and calls neither this one nor `collecting` for that.
         watched.collecting(true);
         isolate.low_memory_notification();
+        took();
         after = watched.share.collected_now(&mut isolate);
         was_full = true;
         watched.running.control.collection_ends();
@@ -422,19 +428,17 @@ unsafe extern "C" fn collected(
     // A call of its own code may go on for long after that, and no interrupt comes before its end.
     let last_resort = v8::GCCallbackFlags::kGCCallbackFlagLastResort;
     let is_of_its_own_accord = is_full && flags == v8::GCCallbackFlags::kNoGCCallbackFlags;
-    // While there is enough for all nobody would wait, so that costs no interrupt then.
-    if is_of_its_own_accord && watched.share.may_have_exports() && !code::is_enough_for_all() {
+    // Also if there is room now: others can take it before V8 collects a second time.
+    if is_of_its_own_accord && watched.share.may_have_exports() {
         let is_over = || watched.lower_limit(&mut isolate);
         watched.share.collected_once_more(is_over);
         watched.share.interrupt(lower_limit, data);
     } else if flags & last_resort != last_resort {
         watched.lower_limit(&mut isolate);
     }
-    let control = &watched.running.control;
-    let full = was_full.then(|| watched.collects_since.get().elapsed());
-    control.garbage.collected(watched.share.known(), full);
+    garbage.collected(watched.share.known(), was_full);
     if is_full {
-        control.collection_ends();
+        watched.running.control.collection_ends();
     }
     // Only after the last ones, or a second one: else `lower_limit` has just said that nothing is needed.
     watched.share.wait_for_room_for_code();

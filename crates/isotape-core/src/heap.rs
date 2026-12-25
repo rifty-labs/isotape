@@ -638,6 +638,7 @@ impl Claim {
             left_to_stop: Cell::new(TO_STOP.min(addresses / 10)),
             refusal: Refusal::default(),
             waits_for_code: Cell::new(None),
+            time_to_wait: Cell::new(code::LONGEST_WAIT),
             has_just_collected: Cell::new(false),
             may_have_exports: Cell::new(false),
             account: account.clone(),
@@ -744,6 +745,8 @@ pub(crate) struct Share {
     refusal: Refusal,
     /// V8 has collected garbage twice or a last time, and that can be for machine code: how long the program can still wait for room.
     waits_for_code: Cell<Option<Duration>>,
+    /// How long it can wait for the next piece. A stopped program has no new time for each: it has to come back soon.
+    time_to_wait: Cell<Duration>,
     /// V8 has collected all garbage of its own accord, and the program has done no step since. See
     /// [`collected_once_more`](Self::collected_once_more).
     has_just_collected: Cell<bool>,
@@ -922,6 +925,11 @@ impl Share {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_just_collected(&self) -> bool {
+        self.has_just_collected.get()
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_new_objects(&self) -> bool {
         self.known_new.get() > 0
     }
@@ -962,14 +970,14 @@ impl Share {
         let old = self.counted() - self.known_new.get();
         if is_second && old + PIECE < old_heap_of(self.heap_bytes) {
             self.waits_for_code
-                .set(Some(left.unwrap_or(code::LONGEST_WAIT)));
+                .set(Some(left.unwrap_or(self.time_to_wait.get())));
         }
     }
 
     /// V8 announces its last collections of garbage, and that can be for machine code.
     pub(crate) fn may_need_room_for_code(&self) {
         if self.waits_for_code.get().is_none() {
-            self.waits_for_code.set(Some(code::LONGEST_WAIT));
+            self.waits_for_code.set(Some(self.time_to_wait.get()));
         }
     }
 
@@ -979,6 +987,9 @@ impl Share {
             let left = Cell::new(left);
             code::wait_for_room(self.slot, &left);
             self.waits_for_code.set(Some(left.get()));
+            if self.account.is_over() {
+                self.time_to_wait.set(left.get());
+            }
         }
     }
 
@@ -1503,7 +1514,7 @@ pub(crate) fn code_opened(start: usize, len: usize) -> bool {
     let is_in_the_range = code::opened(program, start, len);
     // While V8 collects garbage it opens pages to move small functions there. That is not what it had no room for.
     if let Some(share) = share.filter(|share| is_in_the_range && !share.is_collecting.get()) {
-        // The next piece has a time of its own, also in the same call of V8.
+        // The next piece has a time of its own, also in the same call of V8. See `time_to_wait` for a stopped program.
         share.needs_no_room_for_code();
     }
     is_in_the_range
@@ -4596,6 +4607,24 @@ pub(crate) mod tests {
         STEPS.store(open, Ordering::Relaxed);
     }
 
+    /// What `judge` says while there is too little for all until an isolate that no run waits for is gone. `gone` happens right before that.
+    pub(crate) fn short_until_the_spare_is_gone<R>(
+        gone: impl FnOnce() + Send,
+        judge: impl FnOnce() -> R,
+    ) -> R {
+        let open = STEPS.load(Ordering::Relaxed);
+        let most = CHARGED.load(Ordering::Relaxed) + ROOM - lock().taken;
+        let of_the_spare = ((most + 64 * MIB) / PIECE) as u64 - open;
+        STEPS.fetch_add(of_the_spare, Ordering::Relaxed);
+        spare::tests::with_one_that_goes(
+            || {
+                gone();
+                STEPS.fetch_sub(of_the_spare, Ordering::Relaxed);
+            },
+            judge,
+        )
+    }
+
     /// It is asked to go when it is short, and until it is gone what it holds is nobody's.
     #[test]
     fn no_program_is_stopped_for_what_a_spare_isolate_holds() {
@@ -4851,6 +4880,41 @@ pub(crate) mod tests {
         assert_eq!(program.waits_for_code.get(), Some(Duration::ZERO));
         program.lowered();
         assert_eq!(program.waits_for_code.get(), None);
+    }
+
+    /// It can need several pieces in one call of V8, and is lost if it does not come back from that in time.
+    #[test]
+    fn a_stopped_program_has_one_time_to_wait_for_all_its_machine_code() {
+        if !is_alone("heap::tests::a_stopped_program_has_one_time_to_wait_for_all_its_machine_code")
+        {
+            return;
+        }
+        let start = code::tests::nearly_full();
+        let (program, other) = (program(), program());
+        other.account.javascript.fill_for_tests();
+        let _inside = program.enter();
+        let waits_in_vain = |step| {
+            program.waits_for_code.set(Some(Duration::from_millis(1)));
+            program.wait_for_room_for_code();
+            // There is a piece all the same.
+            assert!(code_opened(start + step * PIECE, PIECE));
+            assert_eq!(program.waits_for_code.get(), None);
+        };
+        let time_for_the_next = || {
+            program.may_need_room_for_code();
+            let last = program.waits_for_code.take();
+            program.collected_once_more(|| ());
+            program.collected_once_more(|| ());
+            assert_eq!(program.waits_for_code.get(), last);
+            last
+        };
+        waits_in_vain(0);
+        assert_eq!(time_for_the_next(), Some(code::LONGEST_WAIT));
+        program.account.stop();
+        // It has waited for nothing since.
+        assert_eq!(time_for_the_next(), Some(code::LONGEST_WAIT));
+        waits_in_vain(1);
+        assert_eq!(time_for_the_next(), Some(Duration::ZERO));
     }
 
     /// V8 collects all garbage twice in a row for a program that has filled its heap too. What it lets the old objects have is less
