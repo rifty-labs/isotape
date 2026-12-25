@@ -22,8 +22,8 @@ use mach2::port::{
     MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, MACH_PORT_RIGHT_SEND, MACH_PORT_RIGHT_SEND_ONCE,
     mach_port_name_t,
 };
-use mach2::task::{task_set_exception_ports, task_set_special_port};
-use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
+use mach2::task::{mach_ports_register, task_set_exception_ports, task_set_special_port};
+use mach2::task_special_ports::{TASK_BOOTSTRAP_PORT, TASK_DEBUG_CONTROL_PORT};
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 
@@ -85,11 +85,21 @@ struct ToOther {
 /// Gives up every right to send to another process. Whatever wants a service of the system later gets
 /// an error. There must be no other thread.
 pub(super) fn give_back() -> Result<(), Unavailable> {
-    // SAFETY: takes no pointers. The C library reads this place when it wants a service.
-    let code =
-        unsafe { task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, MACH_PORT_NULL) };
-    check("to give up launchd", code)?;
-    // These rights have no name in this process, so the list below does not show them.
+    // The rights up to the list below have no name in this process, so the list does not show them.
+    for (which, what) in [
+        // The C library reads this place when it wants a service.
+        (TASK_BOOTSTRAP_PORT, "to give up launchd"),
+        // The kernel gives a new process none. The system's libraries put a port of the process itself there, which leads to
+        // nobody else, but whoever starts a process can put one there, too.
+        (TASK_DEBUG_CONTROL_PORT, "to give up a port for debugging"),
+    ] {
+        // SAFETY: takes no pointers.
+        let code = unsafe { task_set_special_port(mach_task_self(), which, MACH_PORT_NULL) };
+        check(what, code)?;
+    }
+    // One stays, TASK_ACCESS_PORT: the kernel asks there who may control this process, and lets nobody put anything else in its
+    // place. What keeps a program from it are the rules: it would have to ask for a name by `task_get_special_port`, and
+    // they forbid that for all special ports.
     // SAFETY: takes no pointers. Without a place a fault becomes a signal.
     let code = unsafe {
         task_set_exception_ports(
@@ -101,6 +111,9 @@ pub(super) fn give_back() -> Result<(), Unavailable> {
         )
     };
     check("to keep faults from other processes", code)?;
+    // SAFETY: with 0 ports the list is not read. Without this the process that started this one could leave up to three.
+    let code = unsafe { mach_ports_register(mach_task_self(), std::ptr::null_mut(), 0) };
+    check("to give up the ports its parent registered", code)?;
     // SAFETY: takes no pointers, and gives a right more to the thread, which goes back at once.
     let thread = unsafe {
         let thread = mach_thread_self();
