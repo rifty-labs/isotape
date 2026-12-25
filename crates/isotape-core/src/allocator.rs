@@ -330,7 +330,7 @@ mod tests {
                 let share = running.share().unwrap();
                 let mut isolate = if is_ahead {
                     let limits = &program.limits;
-                    let blank = Blank::ahead(limits.heap_bytes, limits.array_buffer_bytes);
+                    let blank = Blank::ahead(limits.heap_bytes, limits.array_buffer_bytes, None);
                     RunIsolate::from_blank(blank, &program, running.clone(), share)
                 } else {
                     RunIsolate::new(&program, running.clone(), share)

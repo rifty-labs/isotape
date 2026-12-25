@@ -14,10 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Cargo.lock does not cover the prebuilt V8, so its hash is pinned here. The `v8` crate's
-  # build script downloads the archive that fits the enabled features and checks it. A
-  # `v8` bump or a feature change fails the build and prints the new hash.
-  RUSTY_V8_ARCHIVE_SHA256: 9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375
+  # Cargo.lock does not cover the prebuilt V8, so its hash is pinned here. The `v8` crate's build script downloads the
+  # archive that fits the enabled features from where .cargo/config.toml says, and checks it. Another V8 fails the build.
+  RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
 
 jobs:
   rust:
@@ -47,7 +46,7 @@ jobs:
       # The bench measures this build too, and no other test makes it. It has a V8 of its own.
       - name: And without pointer compression
         env:
-          RUSTY_V8_ARCHIVE_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+          RUSTY_V8_ARCHIVE_SHA256: 8fb77c44345dd96f0b1cc7dcd9e10e48db9732709e0949996637e0c05909278a
         run: cargo run --locked --no-default-features -p isotape-bench -- check
 
   # Apart from the job above, because the two together take longer than one may: most of this is the build.

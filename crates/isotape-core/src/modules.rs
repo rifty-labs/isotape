@@ -700,6 +700,18 @@ mod tests {
         assert!(text.form(&own(1)).is_none());
     }
 
+    /// Why a form has to stay with its text. And if V8 did hash the text at each start from a form, it would give 8 here.
+    #[test]
+    fn v8_compares_only_the_length_of_a_text_with_its_form() {
+        let text = KeptText::from("export default 7");
+        run(&text, 2);
+        run(&text, 2);
+        let form = text.form(&own(2)).unwrap();
+        let other = KeptText::from("export default 8");
+        other.keep(&own(2), Some(&form));
+        run(&other, 2);
+    }
+
     #[test]
     fn a_tenant_has_one_form_made_at_a_time_and_holds_up_no_other() {
         let [one, other] = ["export default 7", "export default 7"].map(KeptText::from);

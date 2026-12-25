@@ -5,10 +5,11 @@
 // the sources of one version of the crate. Another version, or a library nobody has looked at, is an error.
 //
 // V8 and its libraries also have notices in the middle of their files, for code of others or for one file. Those are taken
-// from the sources in the crate. Where such a notice only links to its licence, the text is `by-hand/…`: docs/v8-bump.md.
+// from the sources: of V8 from those we build it from, of the libraries from those in the crate, which are the same. Where such a notice only links to its licence, the text is `by-hand/…`: docs/v8-bump.md.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { sourcesOfV8 } from "./own-v8.ts";
 import { REPOSITORY } from "./version.ts";
 
 const NOTICES = join(REPOSITORY, "packages/packaging/notices");
@@ -82,10 +83,15 @@ export function cratesInside(system: string): Package[] {
   return [...inside].filter(({ source }) => source !== null).sort((a, b) => (a.name < b.name ? -1 : 1));
 }
 
-/** The libraries that the `v8` crate brings: the folders `third_party/*` and `v8/third_party/*`. */
+/** Where a folder of the `v8` crate really is: ours is not the V8 that the crate has in `v8/`. */
+function place(crate: string, folder: string): string {
+  return folder.startsWith("v8/") ? join(sourcesOfV8(), folder.slice("v8/".length)) : join(crate, folder);
+}
+
+/** The libraries that V8 is built with: the folders `third_party/*` and `v8/third_party/*`. */
 export function librariesOfV8(crate: string): string[] {
   return ["third_party", "v8/third_party"].flatMap((parent) =>
-    readdirSync(join(crate, parent), { withFileTypes: true })
+    readdirSync(place(crate, parent), { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map(({ name }) => `${parent}/${name}`),
   );
@@ -110,12 +116,12 @@ export function noticesInFiles(files: Iterable<string>): string[] {
   return [...found.values()];
 }
 
-/** The sources in these folders of a crate, without what only their tests use. */
-function* sources(crate: string, folders: readonly string[]): Generator<string> {
+/** The sources in these folders, without what only their tests use. */
+function* sources(folders: readonly string[]): Generator<string> {
   for (const folder of folders) {
-    for (const file of readdirSync(join(crate, folder), { recursive: true, encoding: "utf8" }).sort()) {
+    for (const file of readdirSync(folder, { recursive: true, encoding: "utf8" }).sort()) {
       if (!/\.(c|cc|cpp|h|hh|hpp|inc|rs|S|tq)$/.test(file) || /(^|\/)tests?\/|_(unit)?test\./.test(file)) continue;
-      yield readFileSync(join(crate, folder, file), "utf8");
+      yield readFileSync(join(folder, file), "utf8");
     }
   }
 }
@@ -125,8 +131,8 @@ export function faults(notices: V8Notices, version: string, libraries: readonly 
   const wrong: string[] = [];
   if (notices.version !== version) wrong.push(`notices/v8.json is about v8 ${notices.version}, and the worker has ${version}`);
   const known = new Set([...notices.inside.flatMap(({ folders }) => folders), ...Object.keys(notices.outside)]);
-  for (const folder of libraries) if (!known.has(folder)) wrong.push(`notices/v8.json does not know ${folder} of the v8 crate`);
-  for (const folder of known) if (!libraries.includes(folder) && folder !== "v8") wrong.push(`the v8 crate has no ${folder} any more`);
+  for (const folder of libraries) if (!known.has(folder)) wrong.push(`notices/v8.json does not know ${folder} of V8`);
+  for (const folder of known) if (!libraries.includes(folder) && folder !== "v8") wrong.push(`V8 has no ${folder} any more`);
   return wrong;
 }
 
@@ -150,14 +156,15 @@ export function thirdPartyNotices(system: string): string {
     part(name, licence, texts.map((text) => readFileSync(join(NOTICES, noticeFile(text)), "utf8").trimEnd()));
   }
   const libraries = notices.inside.flatMap(({ folders }) => folders).filter((folder) => folder !== "v8");
-  const inFiles = noticesInFiles(sources(dirname(v8.manifest_path), ["src", "v8/src", "v8/include", ...libraries]));
+  const folders = ["src", "v8/src", "v8/include", ...libraries].map((folder) => place(dirname(v8.manifest_path), folder));
+  const inFiles = noticesInFiles(sources(folders));
   part("Notices in single files of V8 and of its libraries", "as each says", inFiles);
   for (const { name, version, license, repository, manifest_path } of crates) {
     if (name === "v8") continue; // Above.
     const folder = dirname(manifest_path);
     const files = readdirSync(folder).filter((file) => /^(licen[cs]e|copying|copyright|notice|unlicense)/i.test(file));
     const texts = files.sort().map((file) => readFileSync(join(folder, file), "utf8").trimEnd());
-    if (texts.length > 0) texts.push(...noticesInFiles(sources(folder, ["src"])));
+    if (texts.length > 0) texts.push(...noticesInFiles(sources([join(folder, "src")])));
     part(`${name} ${version}${repository === null ? "" : `, ${repository}`}`, license ?? "see below", texts);
   }
   return parts.join("\n");
