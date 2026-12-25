@@ -104,7 +104,7 @@ static OPENER: OwnScript = OwnScript::new(
   const promising = missing("promising");
   const Suspending = missing("Suspending");
 
-  return (function (countTag) {
+  return ((countTag) => {
     const { WebAssembly } = global;
     ({ Module, Instance, CompileError: { prototype: compileError } } = WebAssembly);
     ({ customSections } = Module);

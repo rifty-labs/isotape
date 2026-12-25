@@ -215,6 +215,8 @@ scenes! {
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
         assert_eq!(after.compiles - before.compiles, 3);
+        // Never where a setup has run: V8 takes for code what is in a form, and all tenants get it.
+        assert_eq!(after.own_forms_made, 0);
     }
 
     /// The bytes of the last two are the same, and still the second one's program must not start from the first one: whoever

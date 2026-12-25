@@ -607,7 +607,7 @@ impl Spare {
                 wasm::open_in_snapshot(scope)
             } else {
                 // Where nobody warms the process up, this is the first isolate in which no program and no setup has run. Without
-                // the forms each compiles what it needs. Before `open`, which needs them.
+                // the forms each compiles what it needs. Before `open` and `make`, which take them.
                 let _ = json::make_form(scope);
                 let _ = wasm::make_form(scope);
                 run::open(scope).and_then(|()| json::make(scope))

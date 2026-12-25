@@ -1,4 +1,4 @@
-//! Scripts of ours that many isolates need: V8 compiles each once for the process.
+//! Scripts of ours. One that many isolates need V8 compiles once for the process, see [`OwnScript::make_form`].
 
 use std::sync::OnceLock;
 

@@ -2072,12 +2072,13 @@ raises one has to say why.
 
 In V8, each run takes one isolate and one context in it, made from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports, unless their
-[compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
-short script of isotape's. The functions around [`JSON.parse` and `JSON.stringify`](#what-a-program-finds) are made when a
-run first uses them, or ahead: with the prepared environment, and with an isolate made ahead, see below. V8
-compiles them once for the process: in a [spare process](#isotape) at its start, in any other with the first isolate it makes
-ahead for runs without a prepared environment. Until then a run that uses them compiles them itself, which took about 40 µs
-on one busy machine: a hint, no figure. Each call takes a few nanoseconds more than V8's own, however large the value is. A run
+[compiled form](#calling-the-same-function-many-times) is there. Before that, two short scripts of
+isotape's run in it. One is around `WebAssembly`, for each run. The other is around
+[`JSON.parse` and `JSON.stringify`](#what-a-program-finds): these are made when a
+run first uses them, or ahead, with the prepared environment and with an isolate made ahead, see below. V8
+compiles both scripts once for the process: in a [spare process](#isotape) at its start, in any other with the first isolate it makes
+ahead for runs without a prepared environment. Until then a run without a prepared environment compiles them itself. On one busy machine
+that took about 70 µs for `WebAssembly`, and about 40 µs for `JSON` if the run uses it: a hint, no figure. Each call of the two functions takes a few nanoseconds more than V8's own, however large the value is. A run
 that makes a thousand calls or more waits 0.3 to 1 ms once, while V8 optimizes the function.
 
 | | Messages between service and worker process | Copies of the data |
