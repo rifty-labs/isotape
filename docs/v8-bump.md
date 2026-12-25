@@ -73,9 +73,9 @@ packing of the crate, are
    tools without a look at their hashes, which are in V8's `DEPS`. For Linux it builds on Ubuntu 22.04, and so should we:
    the archive may ask for the glibc of the machine it was built on.
 3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
-   folder with both, in each workflow. Three places hand on only the variables they name, and have to learn this one:
-   `packages/packaging/linux/build.sh`, the job `old-c-library` in `ci.yml`, and `build` in `bench/src/main.rs`. The first
-   two run in a container, which has to see the folder too. CI and `bench/` also build with a V8 without pointer
+   folder with both, in each workflow. Four places hand on only the variables they name, and have to learn this one:
+   `packages/packaging/linux/build.sh`, the jobs `old-c-library` and `new-c-library` in `ci.yml`, and `build` in
+   `bench/src/main.rs`. The first three run in a container, which has to see the folder too. CI and `bench/` also build with a V8 without pointer
    compression, which is an archive of its own. **Without the variable the build takes the old V8 from GitHub.** The new
    hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
 4. All steps above, from the notices on. `take-notices.ts` takes them from rusty_v8 itself and has to learn about the fork.
