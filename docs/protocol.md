@@ -171,7 +171,10 @@ text for each. A process says it once: for the first thread that is lost, and of
 moment, for either.
 
 The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
-[ahead of the next run](api.md#what-a-run-costs). Then the name is `out-of-memory`, and no `ended` belongs to it. All else is the same.
+in which no program is yet. That is one [ahead of the next run](api.md#what-a-run-costs), the one that `--ahead` asks for, an empty one that
+makes V8 give back memory, or that of a run without a state. Then the name is `out-of-memory`, and no `ended` belongs to it, unless it was made
+for a run: one that was about to begin ends as "not begun", and one whose program needed the memory with the limit `memory`. All else is the
+same. If the system itself refuses V8 the memory, or no other isolate is in the process, the worker can end without `leaving`.
 
 | Name | What the program did |
 |---|---|
