@@ -4,9 +4,10 @@
 //! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
 //! before anything is asked of it; the whole walk happens where V8 throws instead of entering
 //! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
-//! at [`Walking`] and do nothing.
+//! at [`Walking`] and do nothing. V8 has one of its own that a program can put under any name: the getter of
+//! `stack`. It finds nothing where [`Values::nobody`] is its `this`, and [`Values::has_stack`] tells of arrays.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::io;
 use std::rc::Rc;
 
@@ -33,6 +34,8 @@ const LONGEST_NAME: usize = 100;
 pub(crate) struct Walking {
     now: Cell<bool>,
     called: Cell<bool>,
+    /// An error of ours, for its getter of `stack`, and that name. Made when the first array is read.
+    error: OnceCell<(v8::Global<v8::Object>, v8::Global<v8::String>)>,
 }
 
 impl Walking {
@@ -60,7 +63,8 @@ pub(crate) fn walk<R>(
             scope,
             control,
             prototypes: [None; 4],
-            arrays_inherit: None,
+            nobody: None,
+            ask_elements: None,
             classes: Classes::default(),
         };
         let result = read(&mut values);
@@ -110,8 +114,11 @@ pub(crate) struct Values<'a, 's, 'i> {
     control: &'a Control,
     /// See [`Self::is_direct`]. Looked up when first needed.
     prototypes: [Option<v8::Local<'s, v8::Value>>; 4],
-    /// See [`Self::arrays_inherit`]. Looked up when first needed.
-    arrays_inherit: Option<bool>,
+    /// See [`Self::nobody`]. Made when first needed.
+    nobody: Option<v8::Local<'s, v8::Object>>,
+    /// Whether to ask of each element if it is a value of the array's own: the program put an element on
+    /// a prototype of arrays, or an array of this message [`has_stack`](Self::has_stack). Looked up when first needed.
+    ask_elements: Option<bool>,
     pub(crate) classes: Classes<'s>,
 }
 
@@ -177,9 +184,11 @@ impl<'s> Values<'_, 's, '_> {
         if let Ok(array) = value.try_cast::<v8::Array>()
             && self.is_direct(prototype, Class::Array)
         {
-            return Shape::Array {
-                length: array.length(),
-            };
+            let length = array.length();
+            if length > 0 && self.ask_elements != Some(true) && self.has_stack(object) {
+                self.ask_elements = Some(true);
+            }
+            return Shape::Array { length };
         }
         if let Ok(bytes) = value.try_cast::<v8::Uint8Array>()
             && self.is_direct(prototype, Class::Uint8Array)
@@ -292,11 +301,39 @@ impl<'s> Values<'_, 's, '_> {
         }
     }
 
-    /// Whether a hole in an array may read as something else than `undefined`, because the program
-    /// put an element on a prototype of arrays.
-    fn arrays_inherit(&mut self) -> bool {
+    /// An empty object, the `this` of whatever is read from an object. For a value that changes nothing, and V8's
+    /// getter of `stack` finds none there and gives `undefined`, which is then looked at as any other.
+    fn nobody(&mut self) -> v8::Local<'s, v8::Object> {
         let scope = &*self.scope;
-        *self.arrays_inherit.get_or_insert_with(|| {
+        *self.nobody.get_or_insert_with(|| v8::Object::new(scope))
+    }
+
+    /// Whether V8's getter of `stack` finds one in `array`, so that it could be the getter of an element. V8 reads
+    /// an element with the array as `this` and no other.
+    fn has_stack(&mut self, array: v8::Local<'s, v8::Object>) -> bool {
+        // Of its own, so that the many arrays of a message do not keep all of this on the program's account.
+        v8::scope!(let scope, &mut *self.scope);
+        let walking = scope.get_slot::<Walking>().expect("set with the isolate");
+        let (error, stack) = walking.error.get_or_init(|| {
+            let error = v8::Exception::error(scope, v8::String::empty(scope));
+            let stack = v8::String::new(scope, "stack").expect("it is short");
+            (
+                v8::Global::new(scope, error.cast::<v8::Object>()),
+                v8::Global::new(scope, stack),
+            )
+        });
+        let error = v8::Local::new(scope, error);
+        let stack = v8::Local::new(scope, stack);
+        let found = error.get_with_receiver(scope, stack.into(), array);
+        // Nothing: it threw, for it wanted to run code of the program that shows stacks.
+        !found.is_some_and(|found| found.is_undefined())
+    }
+
+    /// Whether an element that was read may be no value of the array's own: a hole may read as something else than
+    /// `undefined` because the program put an element on a prototype of arrays, or an array has a stack.
+    fn must_ask_elements(&mut self) -> bool {
+        let scope = &*self.scope;
+        *self.ask_elements.get_or_insert_with(|| {
             let mut object: v8::Local<v8::Object> = v8::Array::new(scope, 0).into();
             // Arrays, objects, null. Anything longer is the program's work.
             for _ in 0..2 {
@@ -471,7 +508,7 @@ impl<'s> Source for Values<'_, 's, '_> {
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
         let array = array.cast::<v8::Object>();
         let element = self.read(array.get_index(self.scope, index))?;
-        if element.is_undefined() || self.arrays_inherit() {
+        if element.is_undefined() || self.must_ask_elements() {
             self.has_value(array, |scope| {
                 v8::Integer::new_from_unsigned(scope, index).into()
             })?;
@@ -519,14 +556,18 @@ impl<'s> Source for Values<'_, 's, '_> {
         key: &Self::Value,
     ) -> Result<Self::Value, Problem> {
         let object = object.cast::<v8::Object>();
-        let value = self.read(object.get(self.scope, *key))?;
+        let attributes = object.get_property_attributes(self.scope, *key);
+        if attributes.is_none_or(|attributes| attributes.is_dont_enum()) {
+            // Not read. If it is a getter too, that is the better word for it.
+            self.has_value(object, |scope| v8::Local::new(scope, *key))?;
+            return Err(Problem::NotEnumerable);
+        }
+        let nobody = self.nobody();
+        let value = self.read(object.get_with_receiver(self.scope, *key, nobody))?;
         if value.is_undefined() {
             self.has_value(object, |scope| v8::Local::new(scope, *key))?;
         }
-        match object.get_property_attributes(self.scope, *key) {
-            Some(attributes) if !attributes.is_dont_enum() => Ok(value),
-            _ => Err(Problem::NotEnumerable),
-        }
+        Ok(value)
     }
 
     /// Values have a limit of their own, up to 1 GiB, so a message does not count as what V8 holds

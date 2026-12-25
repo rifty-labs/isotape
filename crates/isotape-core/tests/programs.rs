@@ -531,6 +531,85 @@ fn what_cannot_cross_is_refused_with_its_place() {
         .assert_value(r#"[[1,undefined,3],{"a":undefined}]"#);
 }
 
+/// V8 has getters of its own, which are no JavaScript: that of `stack` runs also where no code of the program may. A program
+/// can put it under any name. So it takes every function it can reach, also those behind getters and setters.
+#[test]
+fn no_function_a_program_can_reach_crosses_as_a_getter() {
+    let code = r#"
+        const found = new Map(), seen = new Set();
+        const look = (it, path) => {
+            if (Object(it) !== it || seen.has(it)) return;
+            seen.add(it);
+            if (typeof it === "function") found.set(it, path);
+            look(Reflect.getPrototypeOf(it), `${path}.__proto__`);
+            for (const key of Reflect.ownKeys(it)) {
+                const { value, get, set } = Reflect.getOwnPropertyDescriptor(it, key);
+                for (const more of [value, get, set]) look(more, `${path}.${String(key)}`);
+            }
+        };
+        export default async (_, host) => {
+            const captured = (it, stack) => {
+                Error.captureStackTrace(it);
+                if (stack !== undefined) it.stack = stack;
+                delete it.stack;
+                return it;
+            };
+            look(globalThis, "globalThis");
+            look(new Error("e"), "error");
+            look(host, "host");
+            look([][Symbol.iterator](), "iterator");
+            look((async function* () {})(), "generator");
+            const crossed = [];
+            const send = async (it, path) => {
+                try {
+                    await host.get(it);
+                    crossed.push(path);
+                } catch (error) {
+                    if (!error.message.includes("is a getter or setter")) crossed.push(`${path}: ${error.message}`);
+                }
+            };
+            for (const [get, path] of found) {
+                for (const stack of [undefined, 1]) {
+                    const as = (it, key) => Object.defineProperty(captured(it, stack), key, { get, enumerable: true });
+                    await send(as({ a: 1 }, "a"), path);
+                    await send(as([1, 2], 1), `[${path}]`);
+                    // An array without a stack comes first, and more elements than are looked at one by one.
+                    await send([[1], as([1, 2], 0)], `[[${path}]]`);
+                    await send({ a: Array.from({ length: 30 }, () => as({ b: 1 }, "b")) }, `30 of ${path}`);
+                }
+            }
+            return [found.size > 500, crossed];
+        };"#;
+    let program = program(code).host_function("get").limits(Limits {
+        wall_time: Duration::from_secs(60),
+        cpu_time: Duration::from_secs(60),
+        ..small()
+    });
+    let ended = common::answered(program, &Model::Null, false).0;
+    ended.assert_value("[true,[]]");
+}
+
+/// It is a getter of V8's own.
+#[test]
+fn the_stack_that_a_program_asked_for_is_a_getter() {
+    let captured = |then: &str| {
+        run(&format!(
+            "const it = {{ a: 1 }}; Error.captureStackTrace(it); {then}; export default it"
+        ))
+    };
+    let visible = "Object.defineProperty(it, 'stack', { enumerable: true })";
+    let refused = "TypeError: `stack` is a getter or setter.";
+    captured(visible).assert_error(refused);
+    captured("").assert_error(refused);
+    captured(&format!("it.stack = 1; {visible}")).assert_error(refused);
+    // Whoever wants the text of it, asks for that.
+    captured("Object.defineProperty(it, 'stack', { value: 'here', enumerable: true })")
+        .assert_value(r#"{"a":1,"stack":"here"}"#);
+    // An array crosses with its elements only.
+    run("const it = [1, , 2]; it[1] = 3; Error.captureStackTrace(it); export default [it, it]")
+        .assert_value("[[1,3,2],[1,3,2]]");
+}
+
 #[test]
 fn timers_run_in_the_order_they_are_due() {
     run("const seen = [];
