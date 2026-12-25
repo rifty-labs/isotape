@@ -357,10 +357,20 @@ fn fill_with_pages_of_ended_programs() {
 /// They leave their pages. With [`with_v8s_timer`] V8 may have closed some already, if this took long.
 fn end_large_programs() {
     let programs: Vec<_> = (0..3)
-        .map(|_| Actor::start(THIRD, &format!("{IN_PAGES} return all.length")))
+        .map(|_| {
+            Actor::start(
+                THIRD,
+                &format!("{IN_PAGES} await host.go(); return all.length"),
+            )
+        })
         .collect();
-    for program in programs {
+    // None ends before all have theirs. One that begins later would get the pages that another has left.
+    let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
+    for (program, call) in programs.iter().zip(calls) {
+        program.go(call);
         assert_eq!(program.end(), ended("118"));
+    }
+    for program in programs {
         program.gone();
     }
 }

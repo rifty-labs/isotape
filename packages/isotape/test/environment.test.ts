@@ -266,7 +266,7 @@ test("close waits for a setup, or ends it", time, async () => {
 });
 
 test("setups do not wait for runs, and at most `maxProcesses` of them have a process", time, async (t) => {
-  const { isotape, held } = open(t, { maxProcesses: 2 });
+  const { isotape, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   let most = 0;
   const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
   const programs = await Promise.all([held("a"), held("b")]);

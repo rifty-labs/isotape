@@ -109,6 +109,7 @@ mod host;
 mod in_place;
 mod inspect;
 mod isolate;
+mod json;
 mod kept_pages;
 mod kept_text;
 mod late_names;

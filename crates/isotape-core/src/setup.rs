@@ -16,7 +16,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
+use crate::{Error, counts, engine, json, late_names, ops, threads, wasm, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -105,8 +105,9 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     let Some(share) = running.share() else {
         return;
     };
+    running.begins();
     let ended = isolate::guarded(running, || {
-        let room = Room::make(&share);
+        let room = Room::make(&share, || false).expect("nobody else is here");
         let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
         let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
             drop(room);
@@ -218,6 +219,8 @@ fn evaluate(
     is_made(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     let added_late = wasm::prepare_snapshot(scope)
+        .and_then(|()| json::install(scope))
+        .and_then(|()| json::make(scope))
         .and_then(|()| ops::install(scope))
         .and_then(|()| late_names::watch(scope))
         .expect("no code has run in this context yet that could make this fail");

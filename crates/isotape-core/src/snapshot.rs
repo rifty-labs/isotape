@@ -53,8 +53,8 @@ impl Drop for Named {
 /// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
 const HEAD: usize = 48;
 
-/// Another number for each change of what stands there. A service can be updated while it runs.
-const FORMAT: &str = "2";
+/// Another number for each change of what stands there, and of what a state brings with it. A service can be updated while it runs.
+const FORMAT: &str = "3";
 
 /// What a state takes in every run before the program starts.
 #[derive(Clone, Copy)]

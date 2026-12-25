@@ -85,6 +85,25 @@ fn warm() {
 }
 
 scenes! {
+    /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
+    fn a_run_that_works_with_json_finds_the_functions_made() {
+        warm();
+        // The text was compiled once, for the form. Both functions of the isolate that waits are out of it.
+        let Counts { own_forms_made, own_forms_used, .. } = counts();
+        assert_eq!((own_forms_made, own_forms_used), (1, 2));
+        // What a run and the isolate that is made after it take: the same whether the program uses the two or not. They are made
+        // for the next run each time, and not once more in this one.
+        for code in ["export default '[1]'", "export default JSON.stringify(JSON.parse('[1]'))"] {
+            let before = counts();
+            let (ended, cost, has_one) = cost(program(code));
+            ended.assert_value(r#""[1]""#);
+            assert_eq!((cost, has_one), (FOUND_ONE, true));
+            let after = counts();
+            assert_eq!(after.compiles - before.compiles, 2, "{code}");
+            assert_eq!(after.own_forms_used - before.own_forms_used, 2, "{code}");
+        }
+    }
+
     fn a_run_makes_no_isolate_if_two_before_it_had_the_same_limits() {
         warm();
         let before = counts();
@@ -99,6 +118,9 @@ scenes! {
         assert_eq!(after.contexts - before.contexts, 3);
         // Our script too, and each program.
         assert_eq!(after.compiles - before.compiles, 6);
+        // The functions around `JSON.parse` and `JSON.stringify` were compiled once, for the first that was made ahead.
+        assert_eq!(after.own_forms_made, 1);
+        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 2);
     }
 
     /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.
