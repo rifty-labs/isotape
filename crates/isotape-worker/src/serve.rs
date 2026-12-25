@@ -209,9 +209,10 @@ pub fn serve(
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
-    // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
-    // only others, and they do not either. Nothing here uses a socket but the kept descriptors, which stay
-    // open. Nothing made an io_uring, a thread with descriptors of its own or a shared
+    // SAFETY: the process uses no environment from here on. The only other threads are V8's and one of the core, and all of
+    // them wait: there has been no isolate yet, so nobody gave them work. V8 looks at variables only for what a program
+    // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
+    // descriptors, which stay open. Nothing made an io_uring, a thread with descriptors of its own or a shared
     // mapping of a file that was opened for writing: `BytesFile::map` refuses such a one.
     let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
@@ -544,8 +545,9 @@ impl Objects {
         let value = Input::in_message(body, at).shared_bytes(&self.shared_bytes);
         match &self.file {
             // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
-            // again after it has read the end of the run, and `back` too if that says that the thread goes on. The worker
-            // says these after `Outlet::ended` and `Outlet::back` were called. All this is in docs/protocol.md, "The
+            // again after it has read the end of the run, and `back` too if that says that the program did not stop. The worker
+            // says these after `Outlet::ended` and `Outlet::back` were called. A program that came to its result reads no value
+            // any more, also while its thread makes forms. All this is in docs/protocol.md, "The
             // file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
             // other processes of the service's user are trusted not to.
             Some(file) => unsafe { value.file(file) },

@@ -148,8 +148,8 @@
 //! macOS has no filter that a process writes for itself, but a sandbox with rules by name,
 //! `sandbox_init`. Browsers stand on it. Apple calls it deprecated, does not document its language and does
 //! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
-//! lock out before it returns: a file and a socket have to be refused; a new thread has to be able to
-//! sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
+//! lock out before it returns: a file and a socket have to be refused, for the file SIGSYS has to come as well; a new thread has
+//! to be able to sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
 //! to wait for its word with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
 //!
 //! The lock consists of

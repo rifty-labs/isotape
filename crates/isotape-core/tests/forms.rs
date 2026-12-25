@@ -128,6 +128,58 @@ fn nobody_waits_for_a_form_who_waits_for_the_result() {
     }
 }
 
+/// A thread at work counts for its tenant, so whoever hears of the end has to know whether it goes on.
+#[test]
+fn a_run_after_which_forms_are_made_says_so_and_when_that_is_done() {
+    #[derive(Debug, PartialEq)]
+    enum Said {
+        Ended { makes_forms: bool, made: u32 },
+        Back { made: u32 },
+    }
+    struct Says(mpsc::Sender<Said>);
+    impl Outlet for Says {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            unreachable!("the program has no host functions");
+        }
+        fn leaving(&self, _: Lost) {
+            panic!("the program stops");
+        }
+        fn worn_out(&self, _: u32) {
+            panic!("the program leaves next to nothing");
+        }
+        fn ended(&self, body: Vec<u8>) {
+            let makes_forms = Ended::read(&body).makes_forms;
+            let made = counts().forms_made;
+            self.0.send(Said::Ended { makes_forms, made }).unwrap();
+        }
+        fn back(&self) {
+            let made = counts().forms_made;
+            self.0.send(Said::Back { made }).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("the program has no input: {violation}");
+        }
+    }
+    let _alone = alone();
+    let texts = [
+        "import one from 'one'; export default one",
+        "export default 1",
+    ];
+    let [code, module] = texts.map(KeptText::from);
+    let run = || {
+        let (says, said) = mpsc::channel();
+        let program = Program::new(code.clone()).module("one", module.clone());
+        drop(isotape_core::start(program.limits(small()), Says(says)).unwrap());
+        said.iter().collect::<Vec<_>>()
+    };
+    let made = counts().forms_made;
+    let end = |makes_forms, made| Said::Ended { makes_forms, made };
+    assert_eq!(run(), [end(false, made)]);
+    let back = Said::Back { made: made + 2 };
+    assert_eq!(run(), [end(true, made), back]);
+    assert_eq!(run(), [end(false, made + 2)]);
+}
+
 /// It costs V8 most: 20 bytes and more for each byte of the text.
 #[test]
 fn a_text_of_tiny_functions_is_tried_once() {
