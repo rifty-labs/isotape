@@ -265,14 +265,15 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
 #[test]
 fn nobody_goes_for_what_programs_have_left_that_are_gone() {
     let leaves = "export default ([size, seed]) => {
-        // 'en', parts of 5 to 8 letters, and one that is new each time: together about as long as a buffer.
+        // One name in each run of pages, which are 16 KiB for these sizes: 'en', parts of 5 to 8 letters, and one that is new
+        // each time, together about as long as a buffer.
         const parts = ['en'];
         let left = size - 13;
         for (let letter = 97; left > 0; letter++) {
           const length = Math.max(6, left <= 9 ? left : left < 15 ? 6 : 9);
           parts.push(String.fromCharCode(letter).repeat(length - 1)); left -= length;
         }
-        const all = [], each = Math.floor(48 * 1024 / size);
+        const all = [], each = Math.floor(16 * 1024 / size);
         for (let i = 0; i < 90 * 2 ** 20 / size; i++) {
           all.push(new ArrayBuffer(size));
           if (i % each === 0) {
@@ -283,10 +284,14 @@ fn nobody_goes_for_what_programs_have_left_that_are_gone() {
         return 'done';
       }";
     let mut service = with_little_room(1);
-    let neighbour = service.start(&job(2, WAITS));
+    // They leave up to 450 MiB, and with what this one may have there is room for that.
+    let neighbour = service.start(&Job {
+        buffers_mib: 320,
+        ..job(2, WAITS)
+    });
     let call = service.call_of(neighbour);
     let mut runs: Vec<u32> = (1_u8..)
-        .zip([104.0, 120.0, 136.0, 152.0])
+        .zip([104.0, 120.0, 136.0, 152.0, 168.0])
         .map(|(seed, size)| {
             service.start(&Job {
                 heap_mib: 256,
@@ -488,6 +493,93 @@ fn a_tenant_does_not_pay_for_what_its_ended_programs_have_given_back() {
     for run in stay {
         service.end_of(run).assert_value("\"done\"");
     }
+    goes_on(service);
+}
+
+/// More than the scenes with fewer sizes need: a count of what it has let go, of whatever size, would be far above its part.
+const MANY_SIZES: [f64; 12] = [
+    400.0, 500.0, 600.0, 700.0, 850.0, 1000.0, 1200.0, 1500.0, 1750.0, 2000.0, 2500.0, 3000.0,
+];
+
+/// Works on records of one size after the other, lets all go, and keeps a few new ones of each. Those lie one beside the other:
+/// all pages of the others have gone back. A hostile one goes that comes later, and not this one.
+#[test]
+fn whoever_has_given_its_pages_back_does_not_pay_for_a_few_new_blocks() {
+    const WORKS: &str = "export default async (sizes, host) => {
+        const kept = [];
+        for (const size of sizes) {
+          const all = [];
+          for (let n = 0; n < 100 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
+          for (const one of all) one.transfer(0);
+          for (let n = 0; n < 1.8 * 2 ** 20; n += size) kept.push(new ArrayBuffer(size));
+        }
+        await host.meet();
+        return 'done';
+      }";
+    let mut service = with_little_room(4);
+    let honest = service.start(&Job {
+        input: sizes(&MANY_SIZES),
+        ..job(2, WORKS)
+    });
+    let call = service.call_of(honest);
+    whoever_leaves_holes_goes(&mut service);
+    service.answer(&call, &Model::Undefined);
+    service.end_of(honest).assert_value("\"done\"");
+    goes_on(service);
+}
+
+/// The same for a small cache that takes new blocks while others of its tenant fill pages of that size and end.
+#[test]
+fn a_cache_that_is_renewed_does_not_pay_for_the_programs_beside_it() {
+    const RENEWS: &str = "export default async (sizes, host) => {
+        const caches = [];
+        const renew = (size, cache) => {
+          for (let n = 0; n < 1.8 * 2 ** 20; n += size) cache.push(new ArrayBuffer(size));
+          for (const old of cache.splice(0, cache.length / 2)) old.transfer(0);
+        };
+        for (const size of sizes) {
+          const cache = Array.from({ length: 1.8 * 2 ** 20 / size }, () => new ArrayBuffer(size));
+          caches.push([size, cache]);
+          await host.meet();
+          renew(size, cache);
+          await host.meet();
+        }
+        for (let round = 0; round < 6; round++) for (const [size, cache] of caches) renew(size, cache);
+        await host.meet();
+        return 'done';
+      }";
+    const FILLS_HALF: &str = "export default async (size, host) => {
+        const kept = [];
+        for (let half = 0; half < 2; half++) {
+          for (let n = 0; n < 50 * 2 ** 20; n += size) kept.push(new ArrayBuffer(size));
+          await host.meet();
+        }
+        return 'done';
+      }";
+    let mut service = with_little_room(4);
+    let honest = service.start(&Job {
+        input: sizes(&MANY_SIZES),
+        ..job(2, RENEWS)
+    });
+    for size in MANY_SIZES {
+        let before = service.call_of(honest);
+        let beside = service.start(&Job {
+            input: Model::Number(size),
+            ..job(2, FILLS_HALF)
+        });
+        let half = service.call_of(beside);
+        service.answer(&before, &Model::Undefined);
+        let after = service.call_of(honest);
+        service.answer(&half, &Model::Undefined);
+        let all = service.call_of(beside);
+        service.answer(&all, &Model::Undefined);
+        service.end_of(beside).assert_value("\"done\"");
+        service.answer(&after, &Model::Undefined);
+    }
+    let last = service.call_of(honest);
+    whoever_leaves_holes_goes(&mut service);
+    service.answer(&last, &Model::Undefined);
+    service.end_of(honest).assert_value("\"done\"");
     goes_on(service);
 }
 

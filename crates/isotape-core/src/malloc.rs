@@ -135,9 +135,30 @@ pub(crate) fn who_left_the_most() -> Option<u32> {
 
 /// What the programs of each tenant have left that are gone.
 fn left_by_tenant() -> HashMap<u32, usize> {
+    let mut tenants = HashMap::new();
+    each_block(&mut |block| {
+        if block.is_closed {
+            *tenants.entry(block.tenant).or_default() += block.bytes;
+        }
+    });
+    tenants
+}
+
+/// A block that is on an account.
+pub(crate) struct Block {
+    pub(crate) address: usize,
+    pub(crate) size: usize,
+    /// What it counts for, see [`weight`].
+    pub(crate) bytes: usize,
+    pub(crate) tenant: u32,
+    /// Its program is gone.
+    pub(crate) is_closed: bool,
+}
+
+/// Shows all blocks that are on an account. Looks at the whole table.
+pub(crate) fn each_block(show: &mut dyn FnMut(Block)) {
     // The locks of the table may be waited for by others, and a program must not be lost with one.
     uncounted(|| {
-        let mut tenants = HashMap::new();
         // Has room for a whole shard: nothing may be allocated under its lock.
         let mut found = Vec::with_capacity(SLOTS);
         for shard in &TABLE.shards {
@@ -145,19 +166,20 @@ fn left_by_tenant() -> HashMap<u32, usize> {
                 for entry in entries.slots.iter().filter(|entry| entry.address != 0) {
                     // SAFETY: the entry holds a count of its account, and goes only under this lock.
                     let account = unsafe { &*entry.owner };
-                    if account.is_closed() {
-                        // Not freed yet: `freed` takes the entry out before that.
-                        let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
-                        found.push((account.tenant, weight(scatter(entry.address), size)));
-                    }
+                    // Not freed yet: `freed` takes the entry out before that.
+                    let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
+                    found.push(Block {
+                        address: entry.address,
+                        size,
+                        bytes: weight(scatter(entry.address), size),
+                        tenant: account.tenant,
+                        is_closed: account.is_closed(),
+                    });
                 }
             });
-            for (tenant, bytes) in found.drain(..) {
-                *tenants.entry(tenant).or_default() += bytes;
-            }
+            found.drain(..).for_each(&mut *show);
         }
-        tenants
-    })
+    });
 }
 
 /// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
@@ -187,7 +209,7 @@ pub(crate) struct Account {
     over: AtomicU8,
     /// Its program has come to its end, or its thread is lost.
     has_ended: AtomicBool,
-    /// Its blocks by their size, those of its buffers among them.
+    /// Where its blocks lie, those of its buffers among them.
     pub(crate) holes: Holes,
     /// Weak, because the budget has this account.
     buffers: OnceLock<Weak<Budget>>,
@@ -318,14 +340,20 @@ impl Account {
     }
 }
 
-fn left() -> usize {
+pub(crate) fn left() -> usize {
     LEFT.load(Ordering::Relaxed).max(0).cast_unsigned()
 }
 
-/// How much room `block` has, which `malloc` returned and nobody has freed: what was asked for, rounded up. 0 in a build
-/// that does not count.
-pub(crate) fn size(block: *mut c_void) -> usize {
-    source::size(block)
+/// The run of pages that a block keeps: how long it is, and the size of the blocks in it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Run {
+    pub(crate) bytes: usize,
+    pub(crate) size: usize,
+}
+
+/// Around a block with so much room, as [`Block::size`] says it.
+pub(crate) fn run_around(room: usize) -> Run {
+    source::run_around(room)
 }
 
 /// What running programs hold, and what those have left that are gone.
@@ -926,7 +954,7 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
         account.add(STOP_AT);
         account
     };
-    account.holes.add(size, weight);
+    account.holes.add(block.addr(), size, weight);
     account.add(weight);
 }
 
@@ -959,7 +987,7 @@ fn freed(block: *mut c_void) {
     if let Some(owner) = TABLE.leave(block.addr()) {
         // SAFETY: the count that `allocated` took for the entry, which has just been removed.
         let account = unsafe { Arc::from_raw(owner) };
-        account.holes.take_off(size, weight);
+        account.holes.take_off(block.addr(), size, weight);
         account.take_off(weight);
         // If it was the last count, this frees the account, and we come back here for its block.
     }

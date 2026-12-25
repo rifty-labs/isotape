@@ -6,7 +6,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::holes;
 use crate::malloc::{self, Account};
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
@@ -197,9 +196,9 @@ impl Budget {
         if data.is_null() {
             self.release(len);
         } else {
-            let room = room(data, len);
+            let size = len.max(SMALLEST);
             if let Some(account) = self.account.get() {
-                account.holes.add(room, room);
+                account.holes.add(data.addr(), size, size);
             }
         }
         data
@@ -209,25 +208,19 @@ impl Budget {
     ///
     /// `data` comes from [`allocate`](Self::allocate) with the same `len`, and nobody uses it any more.
     unsafe fn free(&self, data: *mut c_void, len: usize) {
-        let room = room(data, len);
+        // Before it is free: the next one at this place would look like one more.
+        if let Some(account) = self.account.get() {
+            let size = len.max(SMALLEST);
+            account.holes.take_off(data.addr(), size, size);
+        }
         // SAFETY: as the caller says; `allocate` had it from `malloc`.
         unsafe { libc::free(data) };
-        if let Some(account) = self.account.get() {
-            account.holes.take_off(room, room);
-        }
         self.release(len);
     }
 }
 
-/// What a buffer of `len` takes in fact. `malloc` adds some bytes to each block, not the same everywhere, and those decide
-/// with which others it lies together. Large ones lie alone.
-fn room(data: *mut c_void, len: usize) -> usize {
-    if len > holes::LARGEST {
-        len
-    } else {
-        malloc::size(data)
-    }
-}
+/// What `malloc` takes for an empty block: that keeps its pages too.
+const SMALLEST: usize = 16;
 
 /// Bytes of a [`Budget`] that a program has until this goes, on any thread.
 pub(crate) struct Held {
@@ -286,7 +279,10 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::holes::{self, Picture};
 
     #[test]
     fn a_request_over_the_limit_is_refused_and_not_counted() {
@@ -337,36 +333,43 @@ mod tests {
         assert!(!budget.reserve(usize::MAX));
     }
 
-    /// `malloc` puts a buffer of 512 bytes and one of 520 on the same page. So whoever fills pages with the first and keeps
-    /// one of the second in each has made what lies between.
+    /// However it was taken, and also if there is nothing in it.
     #[cfg(feature = "ptrcomp")]
     #[test]
-    fn a_buffer_counts_with_those_that_lie_on_its_page() {
+    fn a_buffer_counts_where_it_lies_until_it_is_freed() {
         assert!(malloc::install());
-        for keeps_uninitialized in [false, true] {
+        for len in [0, 512, 5000] {
             let account = Arc::new(Account::of(1));
-            let budget = Budget::new(1 << 20);
+            let budget = Budget::new(1 << 24);
             budget.belongs_to(&account);
             // SAFETY: takes any size.
             let zeroed = |size| unsafe { libc::calloc(size, 1) };
             // SAFETY: as above.
             let uninitialized = |size| unsafe { libc::malloc(size) };
-            let made = || holes::Gaps::default().made(&[(1, &account.holes)])[0].by_tenant;
-
-            let filled = [(); 100].map(|()| budget.allocate(512, zeroed));
-            let kept = if keeps_uninitialized {
-                budget.allocate(520, uninitialized)
-            } else {
-                budget.allocate(520, zeroed)
+            let keeps = || {
+                let programs = vec![account.clone()];
+                Picture::draw(programs, &HashMap::new(), |_| {})
+                    .of(&account)
+                    .keeps
             };
-            assert_eq!(made(), 0);
-            for block in filled {
-                // SAFETY: it came from there, and nothing uses it.
-                unsafe { budget.free(block, 512) };
-            }
-            assert!(made() >= 100 * 512, "{}", made());
-            // SAFETY: as above.
-            unsafe { budget.free(kept, 520) };
+            let size = len.max(SMALLEST);
+            let count = 4 * holes::RUN / size;
+            let mut all: Vec<_> = (0..count)
+                .map(|n| match n % 2 {
+                    0 => budget.allocate(len, zeroed),
+                    _ => budget.allocate(len, uninitialized),
+                })
+                .collect();
+            assert_eq!((account.holes.held(), keeps()), (count * size, 0.0));
+            all.sort_unstable();
+            // SAFETY: each came from there, and nothing uses it.
+            let free = |block| unsafe { budget.free(block, len) };
+            let each = holes::RUN / size / 2;
+            let (stay, go): (Vec<_>, Vec<_>) = (0..).zip(all).partition(|(n, _)| n % each == 0);
+            go.into_iter().for_each(|(_, block)| free(block));
+            // The ends of it may lie in places with other blocks of the tests beside this one, but not much of it.
+            assert!(keeps() > 2.0 * holes::RUN as f64, "{len}: {}", keeps());
+            stay.into_iter().for_each(|(_, block)| free(block));
             assert_eq!((account.holes.held(), budget.used()), (0, 0));
         }
     }
