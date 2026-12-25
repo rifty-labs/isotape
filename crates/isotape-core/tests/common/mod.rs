@@ -27,6 +27,7 @@ pub enum Outcome {
     Environment(Vec<u8>),
     CannotBeKept(String),
     NotBegun,
+    NoRoom,
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,6 +87,7 @@ impl Ended {
             }
             7 => Outcome::CannotBeKept(reader.text()),
             8 => Outcome::NotBegun,
+            9 => Outcome::NoRoom,
             other => panic!("no outcome is {other}"),
         };
         let mut output = || {

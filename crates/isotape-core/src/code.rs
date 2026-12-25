@@ -16,7 +16,7 @@
 //! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
 //!
-//! | V8 finds no room for a piece | It collects all garbage a last time and tries once more. Before that the program waits for those that were told to stop: see [`wait_for_room`]. |
+//! | V8 finds no room for a piece | It collects all garbage a last time, and gives the program up if it then finds none again. In between the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
 //! own functions, which it copies there once. Of the range V8 itself leaves up to 16 MiB empty if there is a multiple of 4 GiB
