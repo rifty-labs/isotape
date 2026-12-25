@@ -63,6 +63,7 @@ function watch(t: TestContext) {
   let makesForm = false;
   t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, accept: (message: FromWorker) => void) {
     toService.receive(chunk, () => Infinity, (kind) => void seen.received.push(names.get(kind)!));
+    // Without a word on when the turn is over, so that no piece comes here twice.
     return receive.call(this, chunk, (message) => {
       if (message.type === "ended") ({ makesForms: makesForm } = message);
       accept(message);

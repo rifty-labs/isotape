@@ -6,6 +6,7 @@ import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
+import { writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 
 const input = new Socket({ fd: 0, readable: true, writable: false });
@@ -389,6 +390,27 @@ const attacks: Record<string, () => void> = {
     on(Kind.cancel, (run) => {
       ended(1, ok);
       ended(run, Uint8Array.of(9));
+    });
+  },
+  /** Calls from each of eight runs with a text of 100 000 characters. All end in one piece, and with that it ends itself. */
+  "ends with many values": () => {
+    send(Kind.hello, 0, writeHello);
+    const ends: Buffer[] = [];
+    onStart((run) => {
+      const writer = new Writer();
+      writer.begin();
+      writer.varint(1);
+      writer.varint(0);
+      writeValue(writer, "x".repeat(100_000), () => undefined);
+      const [first, second] = cutBody(Kind.call, run, writer.finish().subarray(HEADER_BYTES));
+      const [header, payload] = second!.map((bytes) => Buffer.from(bytes)) as [Buffer, Buffer];
+      // All of the second frame but its last byte, which comes as a frame of its own.
+      const last = Buffer.from(header);
+      header.writeUInt16LE(payload.length - 1, 2);
+      last.writeUInt16LE(1, 2);
+      output.write(Buffer.concat([...first!, header, payload.subarray(0, -1)]));
+      ends.push(last, payload.subarray(-1));
+      if (ends.length === 16) output.write(Buffer.concat(ends), () => process.exit());
     });
   },
   /** Hands back every run. */

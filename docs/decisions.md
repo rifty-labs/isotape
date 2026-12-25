@@ -154,3 +154,12 @@ come at random both cost the same (192 and 197 with 80), and where 64 at a time 
 run. So the rule stays, and more places are what helps. The spare process had one of the places, so there was none when all were
 taken, which is when it is needed. Now it stands beside them. Cost: one more idle process, also with `maxProcesses: 1`, unless
 `keepReady` is `'nothing'`; and it hides the wait for a start and saves none.
+
+## 2026-12-24 The default of `maxProcesses` goes by memory
+
+User, 2026-12-24 (#140). One place for each 256 MiB of the machine, or of the container's limit if that is lower, at least 64 and at
+most 256. More places are what helps a service with more active tenants than places, and a fixed 64 left most of a large machine
+unused. If the memory cannot be read it is 64, as before. Price: the default differs between machines, so a service can start more processes in
+production than where it was tried, and hostile programs that do not stop can take up to four times as much on a large machine: 2,048 of them and
+not 512. What idle processes keep can be four times as much too: heaps of programs that have ended, and source texts in the heap of the
+service. `isotape.counts()` tells a service whether its number is too small.

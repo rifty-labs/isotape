@@ -32,6 +32,10 @@ export class Spare implements ChildOwner {
     return !this.#given && !this.#ending;
   }
 
+  get isLaunched(): boolean {
+    return this.#child.isLaunched;
+  }
+
   /** Whether it is up. */
   get isReady(): boolean {
     return this.#child.isReady;
