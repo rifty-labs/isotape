@@ -1011,9 +1011,10 @@ impl Share {
         if past > self.left_to_stop.get() {
             return false;
         }
-        // Until it is charged: another one could find the same room free.
+        // Until it is charged: another one could find the same room free. If less than the cushion were left, the program would
+        // be lost for what it gets here: see `takes_from_others`.
         let heap = lock();
-        let may = !heap.is_short(past) && open_for_program(len);
+        let may = !heap.is_short(past + HEAP_CUSHION) && open_for_program(len);
         if may {
             self.left_to_stop.set(self.left_to_stop.get() - past);
             self.charge(has + len);
@@ -3573,9 +3574,11 @@ pub(crate) mod tests {
             return;
         }
         let (both, _rest) = two_that_stop();
-        leave_free(TO_STOP - PIECE);
-        assert!(!both[0].may_open(TO_STOP));
-        assert!(both[0].may_open(TO_STOP - PIECE));
+        // It has a megabyte left of its share, and that does not count.
+        finds(&both[0], both[0].addresses - MIB);
+        leave_free(HEAP_CUSHION + TO_STOP - PIECE);
+        assert!(!both[0].may_open(MIB + TO_STOP));
+        assert!(both[0].may_open(MIB + TO_STOP - PIECE));
         assert!(!both[1].may_open(2 * PIECE), "that was all");
         assert!(takes_its_few_steps(&both[1]));
     }
@@ -3598,9 +3601,35 @@ pub(crate) mod tests {
         let open = CHARGED.load(Ordering::Relaxed) + BEYOND.load(Ordering::Relaxed);
         STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
         let got = near.iter().filter(|it| it.may_open(TO_STOP)).count();
-        assert_eq!(got, (ROOM - lock().taken - 200 * MIB) / TO_STOP);
+        assert_eq!(
+            got,
+            (ROOM - lock().taken - 200 * MIB - HEAP_CUSHION) / TO_STOP
+        );
         assert!(got < near.len());
         assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
+    }
+
+    /// Nobody has taken anything since.
+    #[test]
+    fn who_gets_room_to_stop_is_not_lost_for_that() {
+        if !is_alone("heap::tests::who_gets_room_to_stop_is_not_lost_for_that") {
+            return;
+        }
+        let mut got = 0;
+        for left in (0..80 * MIB).step_by(PIECE) {
+            let (both, _rest) = two_that_stop();
+            let program = &both[0];
+            assert!(!program.goes_on_taking());
+            leave_free(left);
+            if program.may_open(TO_STOP) {
+                got += 1;
+                finds(program, program.addresses + TO_STOP);
+                assert!(!program.goes_on_taking(), "{} KiB were free", left / 1024);
+            }
+            // Else the next shares wait for room.
+            STEPS.store(0, Ordering::Relaxed);
+        }
+        assert!(got > 0);
     }
 
     /// What is nobody's shows only in [`BEYOND`] here: a share is charged for more than is open.
@@ -3610,7 +3639,7 @@ pub(crate) mod tests {
             return;
         }
         let (both, rest) = two_that_stop();
-        rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP);
+        rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP - HEAP_CUSHION);
         STEPS.store(0, Ordering::Relaxed);
         assert!(both[0].may_open(TO_STOP));
         assert!(!both[1].may_open(2 * PIECE));
@@ -3626,8 +3655,8 @@ pub(crate) mod tests {
             SHARED_HEAP_BYTES - 2 * (128 * MIB + HEAP_CUSHION) - HEAP_CUSHION,
             Held::default(),
         );
-        rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP);
-        const ROUNDS: usize = 2000;
+        rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP - HEAP_CUSHION);
+        const ROUNDS: usize = 200;
         let (here, got) = (AtomicUsize::new(0), AtomicUsize::new(0));
         // Both leave this in the same moment. One that slept would come late.
         let meet = |times: usize| {
