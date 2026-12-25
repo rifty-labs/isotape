@@ -146,7 +146,8 @@ fn watch() {
         // the system.
         left.look();
         let has_runs = !lock().runs.is_empty();
-        let looked = has_runs.then(|| process::look(Instant::now())).flatten();
+        let looks = has_runs || process::looks_without_anybody();
+        let looked = looks.then(|| process::look(Instant::now())).flatten();
         let (found, runs) = {
             let mut watched = lock();
             let found = look_at_all(&mut watched, looked, &left);
@@ -248,11 +249,12 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
         }
         Look::Finished => false,
     });
-    // One may have come since we asked whether there are any.
-    let process = process.or(process::first_look(now));
-    if !watched.runs.is_empty() {
-        next = next.into_iter().chain(process).min();
-    }
+    let process = process.or_else(|| {
+        // One may have come since we asked whether there are any.
+        let has_runs = !watched.runs.is_empty();
+        has_runs.then(|| process::first_look(now)).flatten()
+    });
+    next = next.into_iter().chain(process).min();
     watched.wakes = next;
     Found {
         stuck,

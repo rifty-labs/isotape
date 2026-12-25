@@ -7,7 +7,7 @@ mod common;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Ended, Outcome, program, small};
 use isotape_core::{
@@ -202,6 +202,30 @@ fn nobody_stops_for_what_the_service_keeps_in_the_process() {
     goes_on(program(code).input(input).limits(limits()));
     drop(by_id);
 
+    // What stays is looked for once nobody is there any more.
+    let asked = Arc::new(AtomicU32::new(0));
+    let counts = asked.clone();
+    isotape_core::bound_process_at(150 * MIB.cast_signed(), 0, move || {
+        counts.fetch_add(1, Ordering::Relaxed);
+        Ok(0)
+    });
+    let (said, hears) = mpsc::channel();
+    let run = isotape_core::start(program("while (true);").limits(limits()), Line(said)).unwrap();
+    let began = Instant::now();
+    let looks_come_to = |count| {
+        while asked.load(Ordering::Relaxed) < count {
+            assert!(began.elapsed() < Duration::from_secs(60), "nobody looks");
+            std::thread::yield_now();
+        }
+    };
+    looks_come_to(2);
+    run.cancel();
+    assert_eq!(hears.recv().unwrap(), "cancelled");
+    // One can have begun before the end.
+    let before = asked.load(Ordering::Relaxed);
+    looks_come_to(before + 1);
+
+    isotape_core::bound_process_at(150 * MIB.cast_signed(), without_heap, held);
     // And the bound is there. Nobody can be chosen and nobody named: all go, and nothing begins here any more.
     let unknown = unknown_bytes(400 * MIB);
     ends(program("while (true);").limits(limits()));
