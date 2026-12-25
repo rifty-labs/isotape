@@ -698,6 +698,22 @@ Whole numbers:
   background threads, which do most of the work of collecting garbage, are not in it. Nor is the time in which the
   [compiled form](#calling-the-same-function-many-times) is made after a run: that is on nobody's `cpuMs`. In each process it is one
   thread for a tenant at a time, in one of its `maxRunsPerTenant` places, and [once for each text](#calling-the-same-function-many-times) as a rule.
+- **What a program has dropped does not go at once.** V8 looks through the whole heap only when it is nearly full. So isotape
+  asks for that when the programs of one tenant hold more than 64 MiB together in a process, heaps and buffers: first the program that can
+  have the most garbage. The program stands still meanwhile, and that counts for its `cpuMs` and `wallMs`. It is asked only if it holds at
+  least 16 MiB more than was left the last time, and at least twice what was left then; if isotape has seen it hold less since,
+  that counts as what was left. Before the first time, what the program began with counts so, its `input` too. So a program that
+  drops nothing is asked each time it has doubled, and one that no longer grows is not asked again. isotape looks each time
+  a program has grown by 8 MiB. It is reached between two steps, also in a loop without `await`, and
+  while it waits for your service. One long call of V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a
+  second the tenant's next program is asked. A program with more than 128 MiB on its heap is not asked, since that would take V8 longer. What it
+  has dropped stays until its heap or its `buffersMiB` is nearly full.
+  What other tenants hold does not matter, also in `'shared-process'`: many tenants
+  there with less than 64 MiB each are not asked, however much that is together, and only their own limits bound it.
+- **While V8 looks through the whole heap, a program does not hear that it has to stop.** Mostly that is a matter of milliseconds, but it goes by
+  what is on the heap, and not only by how much: in rare cases it takes a second and more, also with less than 128 MiB. Once that took longer
+  than 200 ms, isotape does not ask this program again. So for what isotape asks, a stop can come late like that once in a run, and else only when
+  V8 looks of its own accord because a limit is near. In `'shared-process'` a program that has not stopped after a second [costs all tenants in the process their process](#placement).
 - **`valueBytes` protects your service:** values are decoded there, in its memory and on its event
   loop. It counts the memory a value takes there, by a fixed rule that never counts too little. Every
   value costs 40 bytes, but a `Uint8Array` 256, and any other object, an array or a `Date` 160. Each
@@ -707,6 +723,13 @@ Whole numbers:
 - The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
+- **While your service reads what a program sent, every tenant waits, in both placements.** One value is read in one go,
+  so a high `valueBytes` lets one program hold your event loop for longer. And Node may read up to 2 MiB of messages from one
+  process before anything else gets its turn: a program with several host calls open can fill them with values that take few
+  bytes and much time. As a hint, on GitHub's runners the slowest kinds, objects whose names or numeric keys are all different,
+  took 3 to 5 ms for each MiB of `valueBytes`: about 40 ms for one value with the default, and by that seconds with 1 GiB. With
+  the default `valueBytes`, one program that kept four calls open held the event loop for up to 270 ms at a time, and a
+  short run of another tenant took up to 500 ms. The output of a program becomes text in one go too, up to `outputBytes`.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million

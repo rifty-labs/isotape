@@ -168,8 +168,9 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales, and `--no-large-page-pool` to one that makes and drops many objects of more than 128 KiB.
   For the first there is a hint from shared GitHub runners with 2 processors, not a figure of this harness (#54):
-  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also makes some programs take
-  more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also keeps what a
+  program has dropped for longer. So isotape asks a program to collect once those of a tenant hold more than
+  64 MiB together (#56); bare V8 is not asked. The flags about WebAssembly, and `--single-threaded`, which
   comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. What
   isotape does beyond that is overhead. For every program: it puts its globals in place, reads the input, makes
