@@ -31,7 +31,9 @@ use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
 use crate::program::Program;
 use crate::run::{self, Running};
-use crate::{Error, Limits, Lost, Snapshot, counts, json, kept_pages, process, wasm, watchdog};
+use crate::{
+    Error, Limits, Lost, Snapshot, counts, json, kept_pages, malloc, process, wasm, watchdog,
+};
 
 /// With [`KeepReady::Auto`] a state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
 /// V8 stores a row of the same value as one number, so 400 KB can be 400 MiB.
@@ -209,7 +211,13 @@ static CHANGED: Condvar = Condvar::new();
 static LEAVING: OnceLock<Box<dyn Fn(Lost) + Send + Sync>> = OnceLock::new();
 
 fn lock() -> MutexGuard<'static, State> {
+    malloc::reach_ahead();
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn lock_for_tests() -> impl Sized {
+    lock()
 }
 
 impl State {

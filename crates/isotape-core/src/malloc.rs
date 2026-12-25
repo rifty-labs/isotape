@@ -482,6 +482,12 @@ pub(crate) fn hold(account: &Account, bytes: usize) {
     account.add(bytes);
 }
 
+/// For tests: and no more.
+#[cfg(test)]
+pub(crate) fn let_go(account: &Account, bytes: usize) {
+    account.take_off(bytes);
+}
+
 /// Who left what, for [`stop_largest`]. To know it takes a look at the whole table, two million places, so it is
 /// apart: no start, end or cancel of a run may wait for that.
 #[derive(Default)]
@@ -543,8 +549,9 @@ pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
     };
     let go = who_goes(running, &found.by_tenant);
     // A new one is good enough, even if something has changed since: else a program could put it off for ever.
-    if !go.is_empty() && !found.is_new && found.is_so_no_more() {
-        left.is_wanted.set(true);
+    if !found.is_new && found.is_so_no_more() {
+        // If nobody would have to, that is looked at again after a while.
+        left.is_wanted.set(!go.is_empty());
         return true;
     }
     for (account, why) in go {
@@ -974,15 +981,15 @@ impl Entries {
 
 /// V8 takes `bytes` for the machine code of WebAssembly, in pages of its own. They stay counted: V8
 /// also has code there that programs share, so what it gives back may be another's.
+///
+/// Nobody is lost here: V8 may hold a lock of the whole process while it opens room for code. It has compiled the code before, or does
+/// so next, and for that it asks `malloc`.
 pub(crate) fn code_taken(bytes: usize) {
     // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
     let Some(account) = (unsafe { owner::get().as_ref() }) else {
         return;
     };
     reach_ahead();
-    if !account.has_room(bytes) {
-        isolate::lose_in_malloc();
-    }
     account.code.fetch_add(bytes, Ordering::Relaxed);
     account.add(bytes);
 }
@@ -1145,11 +1152,20 @@ const DEEPER: usize = 8 * 1024;
 
 /// Touches the stack below us. If it ends there, the thread is lost here, and not a moment later in
 /// `malloc` with its lock or one of ours, which the whole process needs. The hooks do it for a program, and so does
-/// whatever is [`uncounted`] or takes a lock of ours that others wait for, such as those of `heap` and `pages`. The closed end
+/// whatever is [`uncounted`] or takes a lock of ours that others wait for, such as those of `heap`, `pages`, `control` and `spare`. The closed end
 /// of a stack is larger than this step, see `sys::guard_stack`.
-#[inline(never)]
 pub(crate) fn reach_ahead() {
-    let mut below = MaybeUninit::<[u8; DEEPER]>::uninit();
+    reach::<DEEPER>();
+}
+
+/// The same for V8 when it makes an isolate and lets it go: measured are 10 KiB.
+pub(crate) fn reach_far_ahead() {
+    reach::<{ 8 * DEEPER }>();
+}
+
+#[inline(never)]
+fn reach<const BYTES: usize>() {
+    let mut below = MaybeUninit::<[u8; BYTES]>::uninit();
     // Otherwise the compiler makes it as small as what we use of it, which is one byte.
     let below = black_box(&mut below);
     // SAFETY: the first byte of a local of ours. `volatile`, so that the write is really there.
@@ -1301,6 +1317,8 @@ pub(crate) fn make_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Control;
+    use crate::output::SharedOutput;
     use crate::run::tests::is_alone;
 
     fn looks_and_stops(running: &[&Account]) -> bool {
@@ -1789,7 +1807,7 @@ mod tests {
         left.look();
         drop(owner);
         left.look();
-        stop_largest(&running, &left);
+        assert!(stop_largest(&running, &left), "looks again soon");
         assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 0]);
         left.found.as_mut().unwrap().at -= Duration::from_secs(1);
         left.look();
@@ -2327,15 +2345,36 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn whatever_is_uncounted_or_takes_a_lock_of_ours_reaches_ahead_first() {
-        const NAMES: [&str; 5] = ["nothing", "uncounted", "machine code", "heaps", "pages"];
+        if !is_alone(
+            "malloc::tests::whatever_is_uncounted_or_takes_a_lock_of_ours_reaches_ahead_first",
+        ) {
+            return;
+        }
+        const NAMES: [&str; 9] = [
+            "nothing",
+            "uncounted",
+            "machine code",
+            "heaps",
+            "pages",
+            "control",
+            "spare",
+            "output",
+            "an isolate",
+        ];
         static ACCOUNT: OnceLock<Arc<Account>> = OnceLock::new();
+        static RUNNING: OnceLock<(Control, SharedOutput)> = OnceLock::new();
         extern "C" fn ask(which: *mut c_void) -> *mut c_void {
+            let (control, output) = RUNNING.get().unwrap();
             owner::set(Arc::as_ptr(ACCOUNT.get().unwrap()));
             match NAMES[which.addr()] {
                 "uncounted" => uncounted(|| _ = black_box(1)),
                 "machine code" => code_taken(100),
                 "heaps" => drop(crate::heap::lock_for_tests()),
                 "pages" => drop(crate::pages::lock_for_tests()),
+                "control" => drop(crate::control::tests::lock(control)),
+                "spare" => drop(crate::spare::lock_for_tests()),
+                "output" => drop(output.take()),
+                "an isolate" => _ = crate::heap::empty_the_store_for_the_bound(),
                 _ => (),
             }
             owner::set(ptr::null());
@@ -2343,10 +2382,19 @@ mod tests {
         }
         assert!(install());
         ACCOUNT.get_or_init(Arc::default);
+        RUNNING.get_or_init(|| {
+            let time = Duration::from_secs(1);
+            (
+                Control::new(time, time, Account::default()),
+                SharedOutput::new(0),
+            )
+        });
         let nothing = written(ask, 0);
         for (which, name) in NAMES.iter().enumerate().skip(1) {
             let more = written(ask, which).saturating_sub(nothing);
-            assert!(more > DEEPER / 2, "{name}: {more}");
+            // V8 itself takes 10 KiB for that one.
+            let least = if name == &"an isolate" { 4 } else { 1 } * DEEPER;
+            assert!(more > least / 2, "{name}: {more}");
         }
     }
 }

@@ -2207,6 +2207,7 @@ fn empty_the_store_beside_the_spare(whom: For) -> bool {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     let mut has_room = false;
+    malloc::reach_far_ahead();
     malloc::uncounted(|| {
         let _turn = Emptying::begin();
         // Only now: a thread can be lost while this one waits for its turn.

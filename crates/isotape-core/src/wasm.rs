@@ -90,9 +90,9 @@ static OPENER: OwnScript = OwnScript::new(
   let begun = 0;
   // The end of one that began inside another: V8 goes on with that, unless the program has to stop. Then somebody is about to
   // end it, and it stays here until then.
-  const goOn = () => {
+  const goOn = (() => {
     while (countTagOrAsk(false));
-  };
+  });
   const makeModule = ((args, newTarget) => {
     if (args.length > 1) args[1] = readOptions(args[0], args[1]);
     try {
@@ -110,13 +110,34 @@ static OPENER: OwnScript = OwnScript::new(
       if (--begun > 0) goOn();
     }
   });
+  // V8 adds the type right after it has read the last one of its parameters. So that is when it counts: what the program does
+  // for the others can be long, and it may have to stop meanwhile.
+  const countsAtTheLast = (parameters) => {
+    if (Object(parameters) !== parameters) return parameters;
+    let last;
+    return new Proxy({}, {
+      __proto__: null,
+      get(_, key) {
+        const text = `${parameters[key]}`;
+        if (key === "length") last = `${text - 1}`;
+        if (key === last || last === "-1") countTagOrAsk(true);
+        return text;
+      },
+    });
+  };
+  const makeTag = (args, newTarget) => {
+    const type = args.length > 0 ? args[0] : undefined;
+    if (Object(type) === type) {
+      args[0] = { __proto__: null, get parameters() { return countsAtTheLast(type.parameters); } };
+    }
+    return construct(Tag, args, newTarget);
+  };
   const inFront = freeze({
     __proto__: null,
     construct: ((target, args, newTarget) => {
       if (target === Instance) return makeInstance(args, newTarget);
       if (target === Module) return makeModule(args, newTarget);
-      countTagOrAsk(true);
-      return construct(Tag, args, newTarget);
+      return makeTag(args, newTarget);
     }),
   });
 
@@ -402,6 +423,11 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
         // Modules that nobody holds may still be there. V8 lets go of them only when it is asked to
         // collect everything.
         scope.low_memory_notification();
+        // That can take long.
+        scope
+            .get_slot::<Gate>()
+            .ok_or("no program runs here")?
+            .refuse_if_over()?;
         if !malloc::would_fit(size.kept) {
             return Err(
                 "the WebAssembly module is too large: with it the program would hold more memory \

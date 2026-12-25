@@ -13,7 +13,7 @@ use crate::counts;
 use crate::garbage::Garbage;
 use crate::heap::Hold;
 use crate::isolate;
-use crate::malloc::Account;
+use crate::malloc::{self, Account};
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answered, Program};
 use crate::sys::ThreadClock;
@@ -299,6 +299,8 @@ impl Control {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
+        // Whoever says that a thread is lost needs it too.
+        malloc::reach_ahead();
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -715,6 +717,11 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::program::Answer;
+
+    #[cfg(feature = "ptrcomp")]
+    pub(crate) fn lock(control: &Control) -> impl Sized {
+        control.lock()
+    }
 
     thread_local! {
         /// What happens just before the program on this thread forgets the next time that it was asked to collect.

@@ -2642,10 +2642,17 @@ pub(crate) mod tests {
     }
 
     /// As [`in_an_isolate`], with WebAssembly and what the tests about it use. `stop()`: all together have too much, and this
-    /// program has to go. `hasRoom()`: whether it could still have a large block then. `V8sModule`: the constructor without ours in
-    /// front of it.
+    /// program has to go. `mark()`: it has to go, and there is room. `hasRoom()`: whether it could still have a large block then.
+    /// `V8sModule`: the constructor without ours in front of it.
     #[cfg(feature = "ptrcomp")]
     fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
+        fn mark(
+            _: &mut v8::PinScope<'_, '_>,
+            _: v8::FunctionCallbackArguments,
+            _: v8::ReturnValue,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| running.as_ref().unwrap().control.memory.mark());
+        }
         fn stop(
             _: &mut v8::PinScope<'_, '_>,
             _: v8::FunctionCallbackArguments,
@@ -2673,6 +2680,7 @@ pub(crate) mod tests {
             open(scope).unwrap();
             let global = scope.get_current_context().global(scope);
             let functions = [
+                ("mark", v8::Function::new(scope, mark).unwrap()),
                 ("stop", v8::Function::new(scope, stop).unwrap()),
                 ("hasRoom", v8::Function::new(scope, has_room).unwrap()),
             ];
@@ -2719,7 +2727,7 @@ pub(crate) mod tests {
         if !is_alone("run::tests::a_program_that_has_to_stop_begins_no_more_webassembly") {
             return;
         }
-        with_webassembly(|scope, memory| {
+        with_webassembly(|scope, _| {
             evaluate(
                 scope,
                 "const bytes = withImports(1, 1, 8), module = new WebAssembly.Module(bytes);
@@ -2730,10 +2738,12 @@ pub(crate) mod tests {
                  ];
                  all.forEach(make => make()); 0",
             );
-            memory.mark();
             evaluate(
                 scope,
-                "all.forEach((make, i) => check(i, isRefused(make)));
+                "// V8 asks for what a tag is before it adds the type.
+                 const parameters = ['i32', { toString() { mark(); return 'i32'; } }];
+                 check('a tag', isRefused(() => new WebAssembly.Tag({ parameters })));
+                 all.forEach((make, i) => check(i, isRefused(make)));
                  // What the program does for its options comes before V8 begins, so that it cannot begin another meanwhile.
                  let isAsked = false;
                  const options = { get builtins() { isAsked = true; } };
@@ -2831,6 +2841,63 @@ pub(crate) mod tests {
                 "{large}, {small}: {} MiB",
                 most >> 20
             );
+        });
+    }
+
+    /// To see whether a module fits, garbage is collected first. The program can be told to stop meanwhile.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_module_does_not_begin_after_a_collection_in_which_the_program_was_told_to_stop() {
+        if !is_alone(
+            "run::tests::a_module_does_not_begin_after_a_collection_in_which_the_program_was_told_to_stop",
+        ) {
+            return;
+        }
+        const HELD: usize = 252 << 20;
+        unsafe extern "C" fn stops(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                // Only once: V8 collects more than once here.
+                if !memory.is_over() {
+                    malloc::let_go(memory, HELD);
+                    memory.mark();
+                }
+            });
+        }
+        with_webassembly(|scope, memory| {
+            evaluate(scope, "const large = withImports(9000, 9000, 8); 0");
+            malloc::hold(memory, HELD);
+            assert!(!memory.is_over());
+            let all = v8::GCType::kGCTypeMarkSweepCompact;
+            scope.add_gc_epilogue_callback(stops, std::ptr::null_mut(), all);
+            evaluate(
+                scope,
+                "let why; try { new WebAssembly.Module(large) } catch (error) { why = String(error) }
+                 check(why, /has to stop/.test(why)); 0",
+            );
+        });
+    }
+
+    /// V8 can hold a lock of the whole process while it opens room for machine code, also outside of the constructors.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_is_lost_while_v8_opens_room_for_code() {
+        if !is_alone("run::tests::nobody_is_lost_while_v8_opens_room_for_code") {
+            return;
+        }
+        with_webassembly(|_, memory| {
+            let before = malloc::held_by_all();
+            memory.stop_for_all();
+            malloc::pretend_left(malloc::MOST_WORKING_MEMORY[1]);
+            assert!(!memory.has_room(1 << 20));
+            malloc::code_taken(1 << 20);
+            // It counts all the same.
+            assert!(malloc::held_by_all() >= before + (1 << 20));
         });
     }
 
