@@ -45,10 +45,11 @@ const STAYS_MS = 15_000;
 const FORMS_MS = 60_000;
 
 /**
- * How many tenants a process is sent runs of in its life. It keeps the number of each, some 40 bytes, to know whom the worker
- * may name. If it forgot some, an honest worker could name one of these.
+ * How many tenants a process is sent runs of in its life. It keeps the number of each, up to some 60 bytes, to know whom the
+ * worker may name. If it forgot some, an honest worker could name one of these. More than there can be texts in its store
+ * (`TEXT_BYTES / TEXT_OVERHEAD`), so that a process does not go before that is of full use.
  */
-const MOST_TENANTS = 10_000;
+const MOST_TENANTS = 50_000;
 
 /**
  * What a process knows of a tenant, for as long as it has a text or a run there. So the store and the places bound how

@@ -180,7 +180,7 @@ A worker may only name a tenant that it was sent, in any `start` since it began.
 process at a time have different ones. The worker adds up by it what a tenant's programs hold and what they have left. The
 service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of the
 names of all that ever came, and a name says nothing about the number. For each process it keeps the numbers it gave there, for as long as
-the process lives, to check `worn-out`. After 10,000 of them the process gets no more runs. It goes on with those it has, without a
+the process lives, to check `worn-out`. After 50,000 of them the process gets no more runs. It goes on with those it has, without a
 deadline, and ends when they are over. Two names can give the same
 number, though hardly ever. If both tenants are in a process at a time, the second one gets the next free number there. So,
 just as rarely, a tenant has another number in another process, or when it has been away.
