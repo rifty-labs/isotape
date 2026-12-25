@@ -190,6 +190,11 @@ impl State {
             .find(|fits| fits.state.is_none() || fits.state == state)
     }
 
+    /// To its end, or to the run that was handed it.
+    fn is_on_its_way(&self) -> bool {
+        matches!(self.place, Place::Unwanted | Place::Taken) && !self.is_lost
+    }
+
     fn drop_spare(&mut self) {
         if matches!(self.place, Place::Making | Place::Ready) {
             self.place = Place::Unwanted;
@@ -288,11 +293,16 @@ pub(crate) fn let_go() {
 /// run. That takes next to no time: a run that has to wait for others gives it up before.
 pub(crate) fn wait_until_it_is_gone() {
     let mut state = lock();
-    while matches!(state.place, Place::Unwanted | Place::Taken) && !state.is_lost {
+    while state.is_on_its_way() {
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
+}
+
+/// Whether [`wait_until_it_is_gone`] would wait.
+pub(crate) fn is_on_its_way() -> bool {
+    lock().is_on_its_way()
 }
 
 /// V8 could not go on with an isolate that no run waited for. Its thread never comes back, and may hold a lock of V8's.
@@ -905,6 +915,10 @@ pub(crate) mod tests {
     /// As if one waited.
     pub(crate) fn pretend_one() {
         lock().place = Place::Ready;
+    }
+
+    pub(crate) fn pretend_none() {
+        drop(reserved(None));
     }
 
     pub(crate) fn has_to_go() -> bool {

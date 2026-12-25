@@ -117,9 +117,12 @@ export interface IsotapeOptions {
 
   | Who attacks | Worker processes that exist with `maxProcesses: 1` | with the default of 64 | Hostile programs in memory at once |
   |---|---|---|---|
-  | nobody | 1, and those that are [worn out](#placement) or have had 50,000 tenants, until their runs have ended; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
-  | one tenant | up to 9; with `'shared-process'` up to 33, all but 10 of them for about 10 seconds unless other tenants leave more than it, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
+  | nobody | 1, those that are [worn out](#placement) or have had 50,000 tenants, until their runs have ended, and one for each run that found [no room](#placement) beside programs with large strings and arrays; with `'shared-process'` also one for each run of a tenant that has left the most in one of these | 64 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+  | one tenant | up to 9; with `'shared-process'` up to 33, because runs of the others get their own while its programs take their room, see [there](#placement) | 64 | up to 8: 2 GiB. The others may have 32 beside them |
   | many tenants | up to 33 | 64 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB, and 512 with the default, 128 GiB. With `'shared-process'` up to 450, 113 GiB |
+
+  Not in this table: programs that have ended, and whose compiled form is being made. That is usually far below a second for each. In `'shared-process'` these can
+  be up to 10 more in a process, each of another tenant, so for moments there can be more than 450.
 
   The programs that do not stop are gone [about 15 seconds](#limits) later, but a tenant can bring new ones. These are the highest
   counts the rules allow; the last ones take 33 hostile tenants or more. If you run hostile code, lower `maxRuns`,
@@ -156,8 +159,8 @@ export interface IsotapeOptions {
   [program that does not stop](#limits), because it is [worn out](#placement) or because it has had 50,000 tenants, goes on with the runs it has, and
   the next run gets a new process at once: nobody waits for the old one, whoever's it is. If it has no run left, its place
   is free as soon as the system has ended it. A run that
-  [was handed back twice](#placement) gets a process that takes no other run, and so does each run of a tenant that has
-  [worn out](#placement) one of all. Those do not count either. All
+  [was handed back twice](#placement) gets a process that takes no other run. So does one that found [no room](#placement) once, if all runs of its process are of its
+  own tenant or no other process can be had, and each run of a tenant that has [worn out](#placement) one of all. Those do not count either. All
   processes together are at most the larger of `maxProcesses` and `maxRuns + 1`. If that many exist, a run that needs a
   new one takes the place of an idle one too, however few of them still take runs. So a tenant with many old processes
   can take the places of idle processes of others, whose next run then pays for a start.
@@ -638,7 +641,7 @@ Whole numbers:
 - **Your service does not rely on the worker process for that.** One that does not end a run within about 10 seconds
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
-  the prepared state. A run that may wait there for the heap of earlier ones has its time from the end of those.
+  the prepared state.
   A process that has not made a [compiled form](#calling-the-same-function-many-times) within a minute is ended too.
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as
   `JSON.parse` of a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it
@@ -1214,8 +1217,8 @@ next `input`.
   wastes, mostly next to nothing: so there is room for 20 runs with the default `heapMiB`. A run goes to the oldest process that has room for it. If none has, a further one starts, up to
   `maxProcesses`. One that was not needed for `idleProcessMs` ends. All programs together hold no more memory than in the default placement can be, see
   [there](#isotape); each further process adds itself, and its own copy of texts, prepared states and shared bytes. But one tenant can
-  hold more at a time: by default all its runs share one process and its 3584 MiB, so of 8 with `heapMiB: 2048` one is at work. Here each gets a
-  process, and all 8 are. If that is too much, a smaller `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
+  hold more at a time: by default its runs share one process and its 3584 MiB, so of 8 with `heapMiB: 2048` one is at work, unless a further program of that tenant takes more than counts: then those that
+  [find no room](#placement) get a process each. Here each gets one anyway, and all 8 are. If that is too much, a smaller `maxRunsPerTenant`, `heapMiB` or `maxProcesses` makes it less.
   With `maxProcesses: 1` there is one for all, but for those that take no more runs and those for one run alone. Then runs
   can wait for heap, see below.
 - **In `'shared-process'` only V8 stands between tenants, so it is not for code you expect to attack you.** Holes are
@@ -1265,7 +1268,7 @@ next `input`.
   Each lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and what
   "How long a run waits for a process" below adds to that. A lower `maxRunsPerTenant` or `cpuMs` makes it less, a shorter `wallMs` makes it end sooner.
   How many there can be where the runs of all need several: there are never more than `maxProcesses` that take runs, and a
-  worn-out one stays only for a run of somebody else, so fewer than `maxRuns`. A lower `maxProcesses` lowers that number, and with 1 it is
+  worn-out one stays only while a run goes on in it, so no more than `maxRuns`. A lower `maxProcesses` lowers that number, and with 1 it is
   one for each such tenant. What is worn out already does not count in `maxProcesses`.
 
 - **Several hostile tenants wear out as much each.** So N of them can keep N worn-out processes and more, each with up to 2 GiB, for as long as
@@ -1290,7 +1293,7 @@ next `input`.
   new one waits until the system has ended that, and takes its place.
 - **Whatever one tenant does to the processes, the runs of others begin,** as long as the system has room for
   [processes and threads](#isotape). A process that takes no more runs may hand
-  back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
+  back those it has not begun, and one whose programs hold too much heap [sends back](#placement) what has no room; what no process had begun waits for another turn of its tenant, and what had no room goes on as told there. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
 - **How long a run waits for a process.** With `maxProcesses` above `maxRuns`, as by default, it never waits for programs of others. If
@@ -1307,9 +1310,8 @@ next `input`.
   its `wallMs`, or 40 if the process is slow to read what the run was given. A process that is stuck while something is sent to it has 30 seconds.
   A tenant can bring such a wait about at each of its turns, so where strangers share few processes, keep `wallMs` and what runs are given small.
 - **In `'shared-process'` a run waits for heap only if `maxProcesses` is below `maxRuns`.** Otherwise there is a further process for each
-  run that has room in none, and only programs that take more of the heap than their limits can make it wait, see "In
-  `'shared-process'` a run can wait for another tenant's" below. With fewer it waits when there may be no more, and later runs that have room go ahead of it. Two
-  rules see to it that nobody waits for ever or for one tenant alone:
+  run that has room in none. With fewer it waits when there may be no more, and later runs that have room go ahead of it. Two
+  rules see to it that nobody waits for ever, and that runs of up to 1440 `heapMiB` do not wait for one tenant alone:
   - *One tenant's runs take at most half of the heap of all processes together,* which is `maxProcesses` × 1792 MiB. One run is always
     allowed. Its next runs wait for its own, but not for those in processes that take no more runs. So what one tenant holds never keeps a run waiting whose `heapMiB` is at most
     1440, less what its environment wastes. With `maxProcesses: 1` that is less by what the environment of the other tenant's run
@@ -1320,20 +1322,24 @@ next `input`.
     |---|---|---|---|---|
     | Runs at a time | 8 | 5 | 3 | 1 |
 
-  - *A run that finds no room gets its turn.* It comes when `maxRuns` others have started while none of its tenant's was at work, and
+    A tenant can get around this, but takes no room from others with that: if one of its programs takes more than counts, its next runs [find no room](#placement) and get
+    processes of their own, which do not count here. Then all 8 can be at work, also with a `heapMiB` of 1500 for seven of them.
+
+  - *A large run gets its turn.* It comes when `maxRuns` others have started while none of its tenant's was at work, and
     those ahead of it in line that have room still go first. Then one process takes no new runs until this one has room there, and that is when enough runs in it are over, each ended in
     time as above. Meanwhile runs that have no room elsewhere wait too. That goes for one run at a time, and `maxRuns` others start before it is the
     turn of the next. If the process ends or takes no more runs before that, the same run gets another one kept. A run
     that is cancelled when one is kept for it had its turn, and the next run of its tenant goes behind all that wait. So with several tenants whose runs are large, the last one waits for all before it.
     These are starts and not time. If two tenants fill a process with runs that take all of their `wallMs`, `maxRuns` starts take about
     `maxRuns / 2` times that: with `maxProcesses: 1` and the other options as they are by default, 170 seconds for a run with
-    `heapMiB: 2048`, and as much again for each such run whose turn is before. More processes make it less. Where runs take milliseconds, `maxRuns` of them are soon over, and the process may then be kept until the
+    `heapMiB: 2048`, and as much again for each such run whose turn is before. One tenant with several smaller runs can bring about a part of
+    that, 60 seconds in a model. A run that is [handed back](#placement) just after its turn waits for another one. More processes make it less. Where runs take milliseconds, `maxRuns` of them are soon over, and the process may then be kept until the
     longest run in it ends. So with `maxProcesses: 1`, a tenant that always has one large run waiting can keep the short runs of all others
     waiting for most of the time. Where that matters, let `maxProcesses` be as high as `maxRuns`, or keep `heapMiB` of all runs small
     ([#234](https://github.com/rifty-labs/isotape/issues/234)).
 
-  A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further. Behind
-  so many it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
+  A run that has room goes past up to 99 tenants whose next runs have none: at the 100th isotape looks no further, or at the one whose turn it is if that
+  is behind. Behind so many it waits until enough of these have had their turn, each for up to its `wallMs` if they need a process one after another. So do not let one
   customer come under many names.
 - **In `'shared-process'` a program that takes more than its part of the heaps interrupts the others for a moment,** once less than
   128 MiB is left beside the parts of all: isotape asks V8 what each of them has. That is about one question to each of them
@@ -1437,14 +1443,26 @@ next `input`.
   tenant can do it for all. The few threads of isotape itself have the same bound, about 7 MiB each.
 - In one process all heaps together have 4 GiB on platforms where V8 packs its pointers (at first
   linux-x64 and macOS). 3.5 of them are for programs, as said above: 20 runs at once with the default `heapMiB` of 128. In the
-  default placement runs of a tenant that no longer fit into its process wait.
-- **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
-  `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
-  `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
-  those that wait may begin one after another. Reading the `input` of each comes on top, see [large bytes](#large-bytes). Once a run waits, those that are there get no more, and no later run gets
-  its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
-  The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
-  one tenant must not delay another, use `'process-per-tenant'`.
+  default placement runs of a tenant that no longer fit into its process wait. This does not bound what a tenant holds: beside a program that
+  takes more than counts, each next run can get a process of its own, see the next point. So plan with `maxRunsPerTenant` × `heapMiB` for each tenant.
+- **No run waits in a process for a program that goes on there.** Programs can hold more of the heap than isotape plans
+  with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
+  program with the default `heapMiB` can take nearly all there is in a process. If a run finds
+  no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
+  quarter of a second first. If the [isolate made ahead](#what-a-run-costs) has the room, that one goes, and the run waits until it is gone. What becomes of the run:
+  - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
+    no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
+    ways at most, each with up to a quarter of a second for what V8 may free, and the start of two processes.
+  - In the default placement it gets a process of its own at once.
+  - It waits behind nobody, whoever else needs a process or has no room. Only [`maxRuns` and `maxRunsPerTenant`](#isotape) still hold: if `maxRuns`
+    programs are always at work, those ahead of it in line start first each time it was sent back, one run of each tenant.
+
+  The next runs go to other processes first. Where there is no other and may be none, they are sent to that one all the same: only
+  there it is known whether they have room, and small ones often do. So a program with large strings and arrays keeps nobody waiting for
+  its end, but each run beside it may cost you one more process for as long as it goes on.
+
+  Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
+  [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
   in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
   process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
