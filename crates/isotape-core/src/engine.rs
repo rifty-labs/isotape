@@ -160,7 +160,7 @@ pub fn start(die: fn(&str) -> !) {
         // And before V8 has threads.
         // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
         // process with more C code than that answers for it, see above; the worker has one thread here.
-        unsafe { sys::take_c_output(printed) };
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
         configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
@@ -256,9 +256,6 @@ pub(crate) fn broken(_: &str, _: i32, message: &str) {
 /// and the process ends at once. So it does too if a new V8 says it differently; a test of
 /// `isotape-worker` fails then. A failed check of V8 gets to [`broken`] before it prints.
 ///
-/// The same goes for [`NO_ROOM`], but only on a thread that makes an isolate, see [`isolate::made`]. The isolate has no
-/// handler of ours yet, and no program runs in it.
-///
 /// The lost thread may hold a lock of V8 that others wait for. So whoever hears of
 /// [`Outlet::leaving`](crate::Outlet::leaving) has to end the process within a bounded time, whatever
 /// the other runs do.
@@ -267,10 +264,9 @@ pub(crate) fn printed(text: &[u8]) -> sys::Printer {
         static AFTER_HEADER: Cell<bool> = const { Cell::new(false) };
     }
     let after_header = AFTER_HEADER.replace(text == HEADER);
-    match meaning(text, after_header, sys::is_lost_at_zero()) {
+    match meaning(text, after_header) {
         Meaning::None => sys::Printer::GoesOn,
-        Meaning::TooLong => sys::Printer::IsLost(|| isolate::lose_this_thread(Lost::ArrayTooLong)),
-        Meaning::NoRoom => sys::Printer::IsLost(|| isolate::lose_this_thread(Lost::OutOfMemory)),
+        Meaning::TooLong => sys::Printer::IsLost,
         Meaning::Fatal => die(fmt::from_fn(|f| {
             write!(f, "V8 says: {}", String::from_utf8_lossy(text))
         })),
@@ -279,28 +275,20 @@ pub(crate) fn printed(text: &[u8]) -> sys::Printer {
 
 const HEADER: &[u8] = b"\n\n#\n# Fatal error with no security impact:\n# ";
 const TOO_LONG: &[u8] = b"Fatal JavaScript invalid size error ";
-const NO_ROOM: [&[u8]; 2] = [
-    b"Fatal JavaScript out of memory: ",
-    b"Fatal process out of memory: ",
-];
 
 #[derive(Debug, PartialEq)]
 enum Meaning {
     None,
     TooLong,
-    NoRoom,
     Fatal,
 }
 
-fn meaning(text: &[u8], after_header: bool, makes_an_isolate: bool) -> Meaning {
+fn meaning(text: &[u8], after_header: bool) -> Meaning {
     // V8 begins with it, after some of these.
     let words = text.iter().position(|byte| !b"\n# ".contains(byte));
-    let says = |what: &[u8]| words.is_some_and(|at| text[at..].starts_with(what));
-    let says_fatal = says(b"Fatal");
+    let says_fatal = words.is_some_and(|at| text[at..].starts_with(b"Fatal"));
     if after_header && text.starts_with(TOO_LONG) {
         Meaning::TooLong
-    } else if makes_an_isolate && NO_ROOM.iter().any(|what| says(what)) {
-        Meaning::NoRoom
     } else if after_header || says_fatal && text != HEADER {
         Meaning::Fatal
     } else {
@@ -439,9 +427,9 @@ mod tests {
     #[test]
     fn only_v8s_words_for_a_long_array_spare_the_process() {
         let long = b"Fatal JavaScript invalid size error 268435456 (see crbug.com/1201626)";
-        assert_eq!(meaning(HEADER, false, false), Meaning::None);
-        assert_eq!(meaning(long, true, false), Meaning::TooLong);
-        assert_eq!(meaning(long, false, false), Meaning::Fatal);
+        assert_eq!(meaning(HEADER, false), Meaning::None);
+        assert_eq!(meaning(long, true), Meaning::TooLong);
+        assert_eq!(meaning(long, false), Meaning::Fatal);
         for other in [
             &b"Aborting on stack overflow"[..],
             b"Invalid FixedArray size 5",
@@ -449,21 +437,15 @@ mod tests {
             HEADER,
             b"",
         ] {
-            assert_eq!(meaning(other, true, false), Meaning::Fatal);
+            assert_eq!(meaning(other, true), Meaning::Fatal);
         }
         let memory = b"\n\n#\n# Fatal process out of memory: Zone\n#";
-        assert_eq!(meaning(memory, false, false), Meaning::Fatal);
-        assert_eq!(meaning(memory, false, true), Meaning::NoRoom);
-        let heap = b"\n\n#\n# Fatal JavaScript out of memory: MemoryChunk\n#";
-        assert_eq!(meaning(heap, false, true), Meaning::NoRoom);
-        assert_eq!(meaning(heap, false, false), Meaning::Fatal);
+        assert_eq!(meaning(memory, false), Meaning::Fatal);
         let failed = b"\n#\n# Fatal error in v8::Context::New\n# no\n#\n\n";
-        for makes_an_isolate in [false, true] {
-            assert_eq!(meaning(failed, false, makes_an_isolate), Meaning::Fatal);
-        }
-        assert_eq!(meaning(b"\n#\n", false, false), Meaning::None);
+        assert_eq!(meaning(failed, false), Meaning::Fatal);
+        assert_eq!(meaning(b"\n#\n", false), Meaning::None);
         assert_eq!(
-            meaning(b"setup.js:0: Uncaught Error: Fatal\n", false, false),
+            meaning(b"setup.js:0: Uncaught Error: Fatal\n", false),
             Meaning::None
         );
     }

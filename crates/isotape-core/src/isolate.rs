@@ -885,6 +885,9 @@ mod without_room {
         if !is_alone_and_dies_by(name, say_so) {
             return;
         }
+        // Without an isolate in the process V8 itself says that it cannot go on.
+        let (_neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+        assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
         let (says, said) = mpsc::channel();
         *WHY.lock().unwrap() = Some(says);
         STEPS_LEFT.store(0, Ordering::Relaxed);

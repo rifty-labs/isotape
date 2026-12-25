@@ -115,11 +115,6 @@ pub(crate) fn lost_at_zero<R>(body: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Whether this thread is in a `body` of [`lost_at_zero`].
-pub(crate) fn is_lost_at_zero() -> bool {
-    IS_LOST_AT_ZERO.get()
-}
-
 /// Makes this thread one that [`catch_overflows`] covers.
 ///
 /// The thread must never end: the C library gives its stack to another one then, closed part and
