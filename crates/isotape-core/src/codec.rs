@@ -22,6 +22,7 @@ use crate::counts;
 use crate::file::{self, BytesFile};
 use crate::heap;
 use crate::in_place::Message;
+use crate::isolate;
 use crate::malloc;
 use crate::shapes::{self, Shapes};
 use crate::shared_bytes::{self, SharedBytesById};
@@ -782,14 +783,15 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         let len = len as usize;
         // V8 asks our allocator, which counts them, and collects garbage if there is no room, as for any array of the
         // program. Only the zeros are left out.
+        let watched = isolate::watched(self.scope);
         // SAFETY: nobody reads the memory before `copy` has written all of it. If that refuses, it goes back unread.
-        let store = unsafe {
+        let store = watched.array_buffers.without_zeros(|| unsafe {
             v8::ArrayBuffer::new_backing_store_uninitialized(
                 self.scope,
                 len,
                 v8::BackingStoreOnFailureMode::ReturnNull,
             )
-        };
+        });
         let store = store.ok_or(NoRoom::Buffers)?;
         let data = store.data().ok_or(NoRoom::Buffers)?.cast();
         // SAFETY: `store` has `len` bytes there, and nobody else knows them. Any byte is a `MaybeUninit`.

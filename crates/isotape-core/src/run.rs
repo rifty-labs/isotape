@@ -501,7 +501,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         let (mut isolate, start) = match spare {
             Some(Spare { context, blank }) => {
                 share.has_isolate();
-                let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
+                let isolate =
+                    RunIsolate::from_blank(blank, &program, running.clone(), share.clone());
                 (isolate, Start::Open(context))
             }
             None => {
