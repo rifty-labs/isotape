@@ -48,11 +48,12 @@ use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use crate::outcome::Limit;
-use crate::{engine, isolate, watchdog};
+use crate::{counts, engine, isolate, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -153,17 +154,17 @@ pub(crate) fn who_left_the_most() -> Option<u32> {
 }
 
 /// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
-pub(crate) fn most(tenants: impl IntoIterator<Item = (u32, usize)>) -> Option<u32> {
+pub(crate) fn most<T: Copy + Ord>(tenants: impl IntoIterator<Item = (T, usize)>) -> Option<T> {
     let most = tenants
         .into_iter()
         .max_by_key(|&(tenant, amount)| (amount, tenant));
     most.map(|(tenant, _)| tenant)
 }
 
-/// Whose program runs on this thread. 0 if none does.
-pub(crate) fn tenant() -> u32 {
+/// Whose program runs on this thread. `None` if none does, or if what it does now is [`uncounted`].
+pub(crate) fn tenant() -> Option<u32> {
     // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
-    unsafe { owner::get().as_ref() }.map_or(0, Account::tenant)
+    unsafe { owner::get().as_ref() }.map(Account::tenant)
 }
 
 /// What one program holds.
@@ -308,6 +309,21 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
     result
 }
 
+/// For tests: does `body` while programs that are not there hold `bytes`.
+#[cfg(test)]
+pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R {
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    let result = body();
+    TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+    result
+}
+
+/// For tests: the program of `account` holds `bytes` more from now on.
+#[cfg(test)]
+pub(crate) fn hold(account: &Account, bytes: usize) {
+    account.add(bytes);
+}
+
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
 /// others are within bounds. Returns whether they do.
 ///
@@ -360,6 +376,15 @@ mod owner {
     thread_local! {
         // Constant and without a destructor, so that to read it takes no memory.
         static OWNER: Cell<*const Account> = const { Cell::new(ptr::null()) };
+        static FREED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() -> usize {
+        FREED.get()
+    }
+
+    pub(super) fn set_count(count: usize) {
+        FREED.set(count);
     }
 
     pub(super) fn start() -> bool {
@@ -390,14 +415,34 @@ mod owner {
 
     /// 0 until `start`. The system keeps the lowest keys for itself.
     static KEY: AtomicU64 = AtomicU64::new(0);
+    static FREED: AtomicU64 = AtomicU64::new(0);
 
     /// Before the first hook.
     pub(super) fn start() -> bool {
-        let mut key = 0;
-        // SAFETY: writes the number of a new key into a local of ours.
-        let made = unsafe { libc::pthread_key_create(&mut key, None) } == 0;
-        KEY.store(key, Ordering::Relaxed);
-        made && key != 0
+        [&KEY, &FREED].into_iter().all(|place| {
+            let mut key = 0;
+            // SAFETY: writes the number of a new key into a local of ours.
+            let made = unsafe { libc::pthread_key_create(&mut key, None) } == 0;
+            place.store(key, Ordering::Relaxed);
+            made && key != 0
+        })
+    }
+
+    pub(super) fn count() -> usize {
+        match FREED.load(Ordering::Relaxed) {
+            // Another thread is about to put the hooks in front.
+            0 => NEVER,
+            // SAFETY: `start` made the key, and nobody deletes it. What it holds is a number and no address.
+            key => unsafe { libc::pthread_getspecific(key) }.addr(),
+        }
+    }
+
+    pub(super) fn set_count(count: usize) {
+        let key = FREED.load(Ordering::Relaxed);
+        if key != 0 {
+            // SAFETY: as above.
+            unsafe { libc::pthread_setspecific(key, ptr::without_provenance(count)) };
+        }
     }
 
     pub(super) fn get() -> *const Account {
@@ -463,8 +508,14 @@ fn scatter(address: usize) -> u64 {
 
 fn scatter_by(secret: u64, address: usize) -> u64 {
     // Blocks begin at multiples of 16.
-    (address as u64 >> 4).wrapping_mul(secret)
+    let scaled = (address as u64 >> 4).wrapping_mul(secret);
+    // Blocks of one size lie at equal distances, and so do their products. For some secrets those come back to nearly
+    // the same few numbers, and then nearly all of the blocks would count, or none. This breaks the equal distances up.
+    (scaled ^ scaled >> 32).wrapping_mul(STEP)
 }
+
+/// Odd, and with its bits well mixed.
+const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// What a block counts for: 0 if it is not looked at.
 fn weight(scattered: u64, size: usize) -> usize {
@@ -681,6 +732,12 @@ pub(crate) fn would_fit(bytes: usize) -> bool {
     account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
 }
 
+/// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
+/// is held in all. Nobody can stop such a program any more.
+pub(crate) fn would_fit_after_the_end(bytes: usize) -> bool {
+    would_fit(bytes) && TOTAL.load(Ordering::Relaxed).saturating_add(bytes) <= PROCESS_STOP_AT
+}
+
 /// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
 /// the allocator for each block costs more than all the rest here. `GRAIN`: ask it all the same.
 struct Sizes([AtomicU16; GRAIN / 4]);
@@ -774,6 +831,15 @@ fn freed(block: *mut c_void) {
     }
     if !owner::get().is_null() {
         reach_ahead();
+    } else {
+        match owner::count() {
+            NEVER => {}
+            EMPTY_AFTER.. => {
+                empty_cache();
+                owner::set_count(1);
+            }
+            count => owner::set_count(count + 1),
+        }
     }
     if !TABLE.may_have(block.addr()) {
         return;
@@ -809,7 +875,7 @@ fn admit(size: usize) -> *const Account {
     owner
 }
 
-/// More of the stack than `malloc` and `free` take on their longest way: 1.2 KiB. A test measures it.
+/// More of the stack than `malloc` and `free` take on their longest way: 1.8 KiB. A test measures it.
 const DEEPER: usize = 8 * 1024;
 
 /// Touches the stack below us. If it ends there, the thread is lost here, and not a moment later in
@@ -847,10 +913,273 @@ pub(crate) fn install() -> bool {
     })
 }
 
+/// Keeps threads that allocate at the same time out of each other's way, once per process. False if that does not work.
+/// It is how V8's `malloc` is set up and nothing of ours, so it does not need [`install`].
+pub(crate) fn cache_per_thread() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(source::cache_per_thread)
+}
+
+/// A thread empties its cache before it frees one block more than this many, if it is not one [for runs](empties_by_itself).
+///
+/// V8's threads free the buffers of programs, and what one of them keeps outlives the program. So a program could leave as
+/// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads, and
+/// nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it took and did not need,
+/// on macOS 52: about 7 MiB at most. The price is one lock for each size that it keeps then.
+const EMPTY_AFTER: usize = 64;
+const NEVER: usize = usize::MAX;
+
+/// From now on this thread keeps what it frees until it calls [`empty_cache`]. For threads of runs: V8
+/// frees some blocks for no program there, and the cache would go in the middle of each run. Has no effect before [`install`].
+pub(crate) fn empties_by_itself() {
+    owner::set_count(NEVER);
+}
+
+/// Gives back the blocks that this thread has freed and keeps. Without [`cache_per_thread`] there are none.
+pub(crate) fn empty_cache() {
+    source::empty_cache();
+}
+
+/// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too. And
+/// something has to bound how many wait at once, such as [the room for heaps](crate::heap::Share): each keeps a full cache, and
+/// new runs need new threads, which stay for good.
+///
+/// One thread after the other: `malloc` holds its lock for all blocks of one size, and when several threads want it for that,
+/// one that needs a single block meanwhile seldom gets it. With 8 full caches at once its longest wait was 10 to 30 ms, and 1.5
+/// to 8 in turn, while all 8 were empty equally soon.
+pub(crate) fn empty_cache_after_run() {
+    #[cfg(test)]
+    ASKED_FOR_A_TURN.fetch_add(1, Ordering::SeqCst);
+    TURNS.take(LONGEST_WAIT, empty_cache);
+    counts::cache_emptied();
+}
+
+static TURNS: Turns = Turns::new();
+
+#[cfg(test)]
+pub(crate) static ASKED_FOR_A_TURN: AtomicUsize = AtomicUsize::new(0);
+
+/// Longer than 8 full caches take. A thread that has waited so long goes on without its turn: no other can keep it for ever.
+/// Unit tests see who waits by that it does not go on.
+const LONGEST_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(3600)
+} else {
+    Duration::from_millis(100)
+};
+
+/// For tests: does `work` while each thread that wants to empty its cache in turn has to wait.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn keep_the_turn(work: impl FnOnce()) {
+    TURNS.take(LONGEST_WAIT, work);
+}
+
+struct Turns {
+    taken: Mutex<bool>,
+    ended: Condvar,
+}
+
+impl Turns {
+    const fn new() -> Self {
+        Self {
+            taken: Mutex::new(false),
+            ended: Condvar::new(),
+        }
+    }
+
+    /// Does `work` when no other thread does its own, or after `longest`.
+    fn take(&self, longest: Duration, work: impl FnOnce()) {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut taken, _) = (self.ended)
+            .wait_timeout_while(taken, longest, |taken| *taken)
+            .unwrap_or_else(PoisonError::into_inner);
+        let mine = !*taken;
+        *taken = true;
+        drop(taken);
+        work();
+        if mine {
+            *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            self.ended.notify_one();
+        }
+    }
+}
+
+/// For tests: bytes of freed blocks.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn kept_by_this_thread() -> usize {
+    source::stats().keeps as usize
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) use source::MOST_CACHED;
+
+/// For tests that count. While another thread makes its cache, `malloc` does without one on this thread.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn make_cache() {
+    let has_one = (0..100_000).any(|_| {
+        std::thread::yield_now();
+        // SAFETY: plain use of the C functions.
+        unsafe { libc::free(black_box(libc::malloc(100))) };
+        kept_by_this_thread() > 0
+    });
+    assert!(has_one, "this thread gets no cache");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::run::tests::is_alone;
+
+    /// Two programs that allocate much cost several times the processor time each if every block takes the lock of all.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn few_blocks_take_the_lock_that_all_threads_share() {
+        // It is what gives threads their caches in a real process.
+        crate::engine::start(crate::engine::abort);
+        let [before, after] = thread::spawn(|| {
+            make_cache();
+            let account = Arc::new(Account::default());
+            let _owner = Owner::enter(account);
+            let round = || {
+                // SAFETY: plain use of the C functions: every block is freed once.
+                let blocks = [(); 1000].map(|()| black_box(unsafe { libc::malloc(100) }));
+                // SAFETY: as above.
+                blocks
+                    .iter()
+                    .for_each(|&block| unsafe { libc::free(block) });
+            };
+            round();
+            let before = source::stats();
+            round();
+            [before, source::stats()]
+        })
+        .join()
+        .unwrap();
+        // It takes 16 at a time, and 4 on macOS. It takes fewer where a run of pages ends, and how often that is depends on the
+        // blocks of other tests.
+        let most = 1000 / if cfg!(target_os = "macos") { 3 } else { 10 };
+        let filled = after.filled - before.filled;
+        assert!(filled <= most, "{filled}");
+        assert_eq!(after.freed_to_cache - before.freed_to_cache, 1000);
+        let from_cache = after.allocated_from_cache - before.allocated_from_cache;
+        assert!(from_cache >= 1000 - most, "{from_cache}");
+    }
+
+    /// What a thread keeps is on nobody's account, so it has to be little.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_keeps_few_of_the_blocks_it_has_freed() {
+        assert!(install() && cache_per_thread());
+        let keeps = kept_by_this_thread;
+        // SAFETY: plain use of the C functions: every block is freed once.
+        let take = |size| black_box(unsafe { libc::malloc(size) }).expose_provenance();
+        // SAFETY: as above.
+        let give = |block| unsafe { libc::free(ptr::with_exposed_provenance_mut(block)) };
+        // Taken on another thread, or they would come out of the cache that is to be filled.
+        let blocks: Vec<_> = (1..=128)
+            .map(|step| [(); 300].map(|()| take(step * 8)))
+            .collect();
+        let (most, after, rest) = thread::spawn(move || {
+            make_cache();
+            let owner = Owner::enter(Arc::new(Account::default()));
+            let mut rest = Vec::with_capacity(128 * 300);
+            for blocks in blocks {
+                let mut blocks = blocks.into_iter();
+                // One more than there is place for, and half of that size goes back.
+                let mut most = keeps();
+                for block in blocks.by_ref() {
+                    give(block);
+                    if keeps() < most {
+                        break;
+                    }
+                    most = keeps();
+                }
+                while keeps() < most {
+                    give(blocks.next().expect("300 are enough"));
+                }
+                rest.extend(blocks);
+            }
+            let most = keeps();
+            empty_cache();
+            let after = keeps();
+            drop(owner);
+            (most, after, rest)
+        })
+        .join()
+        .unwrap();
+        rest.into_iter().for_each(give);
+        assert_eq!([most, after], [source::MOST_CACHED, 0]);
+    }
+
+    #[test]
+    fn threads_take_turns() {
+        let turns = Turns::new();
+        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || {
+            most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::yield_now();
+            inside.fetch_sub(1, Ordering::SeqCst);
+        };
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..200).for_each(|_| turns.take(Duration::from_secs(3600), work)));
+            }
+        });
+        assert_eq!(most.into_inner(), 1);
+    }
+
+    #[test]
+    fn one_that_keeps_its_turn_does_not_stop_the_others() {
+        let turns = Turns::new();
+        let is_taken = || *turns.taken.lock().unwrap();
+        turns.take(Duration::ZERO, || {
+            let mut came = false;
+            turns.take(Duration::ZERO, || came = true);
+            assert!(came);
+            assert!(is_taken(), "it ended the turn of another");
+        });
+        assert!(!is_taken());
+    }
+
+    /// Else a program could leave much with V8's threads, which free its buffers and are there for as long as the process.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_without_a_program_keeps_fewer() {
+        assert!(install() && cache_per_thread());
+        // SAFETY: plain use of the C functions: every block is freed once.
+        let take = |size| black_box(unsafe { libc::malloc(size) }).expose_provenance();
+        let blocks: Vec<_> = (1..=1000).map(|at| take(16 * (at % 30) + 1)).collect();
+        let most = thread::spawn(move || {
+            make_cache();
+            let free = |block| {
+                // SAFETY: as above.
+                unsafe { libc::free(ptr::with_exposed_provenance_mut(block)) };
+                kept_by_this_thread()
+            };
+            blocks.into_iter().map(free).max()
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        // What a new thread takes for itself is in it, too.
+        assert!((4096..=(EMPTY_AFTER + 16) * 512).contains(&most), "{most}");
+    }
+
+    /// C++ reads the last arguments of `configure` where we have written them. If not, it finds one of the ones that
+    /// `fill_the_stack` has left, and the block has some 640 bytes. That was so on macOS.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_block_that_begins_at_a_certain_place_has_the_room_it_always_had() {
+        assert!(install() && cache_per_thread());
+        let mut block = ptr::null_mut();
+        // SAFETY: plain use of the C functions: the block is freed once.
+        let room = unsafe {
+            assert_eq!(libc::posix_memalign(&mut block, 64, 520), 0);
+            let room = source::size(block);
+            libc::free(block);
+            room
+        };
+        assert!((900..=1024).contains(&room), "{room}");
+    }
 
     /// In a process of its own: with this much in `TOTAL`, a program of another test would have to stop, or be lost.
     #[test]
@@ -1061,6 +1390,73 @@ mod tests {
         assert_eq!(weight(scatter(16), 5 * MIB), 5 * MIB);
     }
 
+    /// Blocks of one size lie next to each other. Whatever secret a process has drawn, the right share of them counts.
+    /// Else what it says of a program's memory is wrong for as long as it lives.
+    #[test]
+    fn blocks_in_a_row_count_for_what_they_hold_whatever_the_secret_is() {
+        const BLOCKS: usize = 1 << 18;
+        // With the address times the secret alone, a process with one of these was up to 120 MB off, of 230 MB.
+        let found = [
+            0xa289_2493_fd4a_bf9d,
+            0xc924_9262_3da9_ad4d,
+            0x1d01_c54f_80da_7391,
+        ];
+        // For these, blocks three or four times 16 bytes apart have nearly the same number again after a few of them.
+        let repeat = [3, 4]
+            .into_iter()
+            .flat_map(|distance| (1..=12).map(move |after| (u64::MAX / (distance * after)) | 1));
+        // Always the same ones, so that this test always says the same.
+        let any = (1..=40u64).map(|i| i.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
+        for secret in found.into_iter().chain(repeat).chain(any) {
+            for size in [48, 64, 256] {
+                let blocks = (0..BLOCKS).map(|i| scatter_by(secret, 0x7000_0000_0000 + i * size));
+                let counted: usize = blocks.map(|scattered| weight(scattered, size)).sum();
+                let real = size * BLOCKS;
+                assert!(
+                    counted.abs_diff(real) < real / 10,
+                    "{secret:#x}, {size}: {counted} for {real}"
+                );
+            }
+        }
+    }
+
+    /// Whether a block counts says nothing about the one beside it. So the number of pieces of 16 KiB with one, two
+    /// or three such blocks is what chance makes it.
+    #[test]
+    fn blocks_beside_each_other_count_independently() {
+        const PIECES: usize = 1024;
+        const PIECE: usize = 16 * 1024;
+        // Always the same ones, so that this test always says the same.
+        for secret in (1..=20u64).map(|i| i.wrapping_mul(0xD134_2543_DE82_EF95) | 1) {
+            for size in [48, 64, 1024] {
+                let blocks = PIECE / size;
+                let mut seen = [0usize; 4];
+                for piece in 0..PIECES {
+                    let start = 0x7000_0000_0000 + piece * PIECE;
+                    let counted = (0..blocks)
+                        .filter(|i| weight(scatter_by(secret, start + i * size), size) != 0)
+                        .count();
+                    if let Some(pieces) = seen.get_mut(counted) {
+                        *pieces += 1;
+                    }
+                }
+                let share = size as f64 / GRAIN as f64;
+                // The share of pieces with none, then with one more each time.
+                let mut chance = (1.0 - share).powi(blocks as i32);
+                for (counted, &pieces) in seen.iter().enumerate().skip(1) {
+                    chance *= (blocks - counted + 1) as f64 / counted as f64;
+                    chance *= share / (1.0 - share);
+                    let expected = chance * PIECES as f64;
+                    let spread = (expected * (1.0 - chance)).sqrt();
+                    assert!(
+                        (pieces as f64 - expected).abs() < 5.0 * spread,
+                        "{secret:#x}, {size}: {pieces} pieces with {counted}, not {expected:.0}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn blocks_are_found_until_they_are_freed_however_crowded_the_table_is() {
         // Chooses `SECRET`, which must not change under a table that is in use.
@@ -1123,6 +1519,7 @@ mod tests {
         // More of them in two of the places than their number can tell.
         for (place, blocks) in [(0, 200), (1, 200), (2, 500), (3, 500)] {
             let addresses: Vec<usize> = addresses(place).take(blocks).collect();
+            assert_eq!(addresses.len(), blocks);
             let filter = &table.filter[3][place];
             let mut is_in = vec![false; addresses.len()];
             let mut was_full = false;
@@ -1151,7 +1548,7 @@ mod tests {
                     step(at, &mut is_in);
                 }
             }
-            assert_eq!(was_full, place >= 2, "{} blocks", addresses.len());
+            assert_eq!(was_full, place >= 2, "{blocks} blocks");
         }
     }
 
@@ -1162,6 +1559,7 @@ mod tests {
         // SAFETY: as above.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
         let addresses: Vec<usize> = addresses(5).take(4).collect();
+        assert_eq!(addresses.len(), 4);
         let together = std::sync::Barrier::new(addresses.len());
         let (table, together) = (&table, &together);
         thread::scope(|scope| {
@@ -1182,14 +1580,22 @@ mod tests {
 
     /// Addresses of blocks in this place of the filter for shard 3, whatever `SECRET` is.
     fn addresses(place: usize) -> impl Iterator<Item = usize> {
-        let secret = SECRET.load(Ordering::Relaxed);
         // What `scatter` multiplies by, undone. Each step doubles the bits that are right, from 3.
-        let undo = (0..5).fold(secret, |undo, _| {
-            undo.wrapping_mul(2u64.wrapping_sub(secret.wrapping_mul(undo)))
-        });
+        let undo = |factor: u64| {
+            (0..5).fold(factor, |undo, _| {
+                undo.wrapping_mul(2u64.wrapping_sub(factor.wrapping_mul(undo)))
+            })
+        };
+        let undo_secret = undo(SECRET.load(Ordering::Relaxed));
+        let undo_step = undo(STEP);
         let of_place = 3 << 40 | ((place * (SLOTS / PLACES)) as u64) << 20;
-        (0..1u64 << 16)
-            .map(move |other| (other << 48 | of_place).wrapping_mul(undo))
+        // The bits below those of the place, which nothing reads.
+        (0..1u64 << 20)
+            .map(move |other| {
+                let scaled = (of_place | other).wrapping_mul(undo_step);
+                // The upper half is as it was, so this undoes itself.
+                (scaled ^ scaled >> 32).wrapping_mul(undo_secret)
+            })
             // An address loses 4 bits in `scatter`.
             .filter(|scaled| scaled >> 60 == 0)
             .map(|scaled| (scaled << 4) as usize)
@@ -1216,7 +1622,8 @@ mod tests {
             #[link_name = "_ZdlPv"]
             fn delete(block: *mut c_void);
         }
-        assert!(install());
+        // The lists come from the memory before the caches, and blocks from the one with them.
+        assert!(install() && cache_per_thread());
         // For a program, so that `allocated` compares too: it knows from which list each function gets the size.
         let _owner = Owner::enter(Arc::default());
         for asked in 0..GRAIN + 1000 {
@@ -1371,7 +1778,7 @@ mod tests {
             }
             ptr::null_mut()
         }
-        assert!(install());
+        assert!(install() && cache_per_thread());
         let taken = written(allocate, 0) - written(nothing, 0);
         assert!((100..DEEPER / 2).contains(&taken), "{taken}");
     }

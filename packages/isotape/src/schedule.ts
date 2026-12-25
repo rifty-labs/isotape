@@ -44,13 +44,15 @@ export interface Place {
   readonly heapMiB: number;
   /**
    * Whether the last run that left it had found no room there. Its programs have more than they count with here: those with
-   * many arrays of some 100 KiB can take twice their limit. Only the worker sees that, and nobody hears when they have it no
+   * many arrays of some 130 KiB can take twice their limit, and many times that if they make these shorter. Only the worker sees that, and nobody hears when they have it no
    * more. So this says where to go last, and is never a reason to wait.
    */
   readonly isFull: boolean;
   /** How many it was ever given. */
   readonly taken: number;
   readonly idle: boolean;
+  /** Whether a run that has ended keeps its place among those of its tenant only until compiled forms are made here. */
+  readonly makesForms: boolean;
   readonly idleSince: number;
   /** Whether the system has started it, and it has said that it can run programs. */
   readonly isReady: boolean;
@@ -438,6 +440,8 @@ export function nextStep<R extends Work, P extends Place>(
     if (other.isIdle) return { ...step, instead: other.process };
     promised.add(other.process);
   }
+  // If there is no more room at all, one is idle, see `mostProcesses`. Its own tenant is ahead then and waits only until its
+  // forms are made there, which does not take long.
   if (room !== undefined && (room.mayGrow || room.ending !== undefined)) {
     for (const tenant of waiting.sentAway) {
       if (tenant.running >= rules.maxRunsPerTenant) continue;
@@ -484,12 +488,12 @@ function firstWithRoom<P extends Place>({ open }: { readonly open: Waiting<unkno
 
 /**
  * A promised process still takes runs of its tenant until it is ready for the first one, or those that wait when the tenant
- * gets one that is, if nobody else can use the place. They run side by side, so the one it is promised to waits for one of
- * them at most. Otherwise a service with more tenants than processes would start a process for each run. As many as may run
- * at once, also if some of them are cancelled: it may take long to be ready.
+ * gets one that is or come in that turn of the event loop, if nobody else can use the place. They run side by side, so the
+ * one it is promised to waits for one of them at most. Otherwise a service with more tenants than processes would start a
+ * process for each run. As many as may run at once, also if some of them are cancelled: it may take long to be ready.
  *
- * None of these is to have a process of its own: it would have that by now. All of the promised ones are at work, so none is
- * idle, and then there may be one more or one is about to be gone, see `mostProcesses`.
+ * One that is to have a process of its own does not go there. It waits until there may be one more: see where `sentAway` is
+ * looked at.
  */
 function besideFirst<R extends Work, P extends Place>(
   rules: Rules,
@@ -501,7 +505,7 @@ function besideFirst<R extends Work, P extends Place>(
     if (!isStarting(process) || process.taken >= rules.maxRunsPerTenant) continue;
     const tenant = tenants.get(process.domain);
     if (tenant?.next === undefined || tenant.running >= rules.maxRunsPerTenant) continue;
-    if (!hasRoom(process, heapOf(tenant.next))) continue;
+    if (needsOwn(tenant.next, rules) || !hasRoom(process, heapOf(tenant.next))) continue;
     if (first === undefined || tenant.turn < first.tenant.turn) first = { tenant, process, isAlone: false, instead: undefined };
   }
   return first;
@@ -575,10 +579,11 @@ function roomOf<R extends Work, P extends Place>(
 }
 
 function candidate<P extends Place>(rules: Rules, process: P, owner: Tenant<Work> | undefined): Candidate<P> {
-  const { idle, isReady } = process;
-  // It is idle and its tenant ahead only if that is at its maximum, with runs elsewhere or programs that did not stop. That
-  // may take long.
-  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next, rules) && !(idle && owner.running >= rules.maxRunsPerTenant);
+  const { idle, makesForms, isReady } = process;
+  // It is idle and its tenant ahead only if that is at its maximum: with runs elsewhere or programs that did not stop, which
+  // may take long, or until a form is made here, which does not.
+  const isElsewhere = idle && !makesForms && owner !== undefined && owner.running >= rules.maxRunsPerTenant;
+  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next, rules) && !isElsewhere;
   // Before it is ready it does not even give back a run that was cancelled.
   return { process, turn: isAwaited ? owner.turn : Infinity, isIdle: idle, isReady, busyUntil: busyUntil(process) };
 }

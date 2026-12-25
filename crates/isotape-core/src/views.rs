@@ -8,6 +8,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
+use crate::engine;
+
 /// Whether each view that can still be reached points where its buffer says. Collects all garbage first, and changes
 /// the heap, so it is for an isolate that nobody needs afterwards.
 pub(crate) fn all_point_into_their_buffers(
@@ -29,7 +31,7 @@ pub(crate) fn all_point_into_their_buffers(
     let isolate: &v8::Isolate = scope;
     // SAFETY: these are V8's own declarations in `include/v8-profiler.h` and `v8-isolate.h`. A `Local` is one
     // pointer. `Look` has the layout of a `QueryObjectPredicate`, and more after it that V8 does not touch. A
-    // `std::vector` is three pointers, all null while it is empty, and it stays empty: `look_at` returns false.
+    // `std::vector` is three words, all zero while it is empty, and it stays empty: `look_at` returns false.
     unsafe {
         let profiler = get_heap_profiler(isolate.as_raw_isolate_ptr());
         query_objects(profiler, context, &mut look, &mut found);
@@ -68,6 +70,11 @@ unsafe fn read(view: &v8::ArrayBufferView, place: usize) -> *mut c_void {
             .read_unaligned()
     }
 }
+
+const _: () = assert!(
+    engine::is_v8([15, 8, 62, 23]),
+    "another V8: compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
+);
 
 /// V8's class `QueryObjectPredicate`, as C++ lays it out: a pointer to its table of methods, then our own data.
 #[repr(C)]

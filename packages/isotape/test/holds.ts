@@ -10,8 +10,9 @@ import type { PoolOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
-import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM } from "../src/protocol/messages.ts";
+import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { numberOf } from "../src/tenant-number.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -230,8 +231,9 @@ export function broken(pool: Pool): string[] {
     }
     for (const { kind, id, bytes } of session.partial) {
       if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
-        // `hello`, `unavailable` and `leaving` are about no run.
-        must(id === 0 && bytes <= ENDED_ROOM, "a message about no run has too much room");
+        // Once it is ready only `worn-out` can come in pieces of those that are about no run.
+        const room = isReady ? (kind === Kind.wornOut && session.takesMore ? WORN_OUT_ROOM : 0) : ENDED_ROOM;
+        must(id === 0 && bytes <= room, "a message about no run has too much room");
         continue;
       }
       must(owed.includes(id), `pieces of kind ${kind} are kept of a run that has ended`);
@@ -257,8 +259,14 @@ export function broken(pool: Pool): string[] {
     let kept = 0;
     const ids = new Set<number>();
     must(process.state.numbers.size === tenants.size, "a process has other numbers than tenants");
+    const { everSent, mostTenants } = process.state;
+    must(everSent.size < mostTenants || process.isLeaving, "a process has had as many tenants as it may and takes runs");
+    // Those that had a run on its way when the bound was reached.
+    must(everSent.size < mostTenants + maxRuns, "a process has had more tenants than it may");
     for (const [name, tenant] of tenants) {
-      must(process.state.numbers.get(tenant.number) === name, "a tenant is called what another one is");
+      must(process.state.numbers.has(tenant.number), "a tenant has a number that is free, or that of another one");
+      const wasSent = own.some(({ request, start }) => request.tenant === name && start?.sent === true);
+      must(!wasSent || everSent.get(tenant.number) === numberOf(name), "a process does not know whom it was sent");
       must(tenant.name === name, "a tenant is known by another name");
       const running = own.filter(({ request }) => request.tenant === name).length;
       must(tenant.runs === running, "a tenant has other runs than are counted");
@@ -421,12 +429,14 @@ export function watchSteps(t: TestContext): Seen {
       textIds.set(process, { pool, ids });
     }
     for (const process of processes) {
-      const { runs, session, file } = process.state;
+      const { runs, staying, session, file } = process.state;
       const places = had.get(process) ?? new Map<number, readonly Place[]>();
       had.set(process, places);
       for (const [id, run] of runs) if (run.places.length > 0) places.set(id, [...run.places]);
       for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
       for (const id of session.staying) {
+        // The thread of such a one reads nothing there any more.
+        if (staying.get(id)?.makesForms) continue;
         const own = places.get(id) ?? [];
         if (own.length > 0 && !runs.has(id)) seen.kept++;
         if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");

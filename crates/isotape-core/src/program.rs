@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use isotape_protocol::{Code, DecodeError, EncodedValue};
@@ -8,6 +9,7 @@ use crate::file::BytesFile;
 use crate::in_place::Message;
 use crate::kept_text::KeptText;
 use crate::limits::Limits;
+use crate::shapes::Shapes;
 use crate::shared_bytes::SharedBytesById;
 use crate::snapshot::Snapshot;
 use crate::text::Text;
@@ -88,8 +90,9 @@ impl Input {
     /// ends a process that reads behind the end. So do not wait for the end of the run with that: its thread may be late.
     ///
     /// Nobody writes to such a place until [`Outlet::ended`](crate::Outlet::ended) was called for the run that has the
-    /// value. If that message says that the thread goes on, nobody does until [`Outlet::back`](crate::Outlet::back)
-    /// either: the thread may still read there. For a run that is lost that never comes.
+    /// value. If that message says that the program did not stop, nobody does until [`Outlet::back`](crate::Outlet::back)
+    /// either: the thread may still read there. For a run that is lost that never comes. A thread that only makes compiled forms
+    /// reads nothing there any more.
     pub unsafe fn file(mut self, file: &BytesFile) -> Self {
         self.file = Some(file.clone());
         self
@@ -108,13 +111,21 @@ impl Input {
         scope: &mut v8::PinScope<'s, '_>,
         control: &Control,
     ) -> Result<v8::Local<'s, v8::Value>, DecodeError<NoRoom>> {
-        EncodedValue::at(&self.message, self.at).read(&mut Maker {
+        let shapes = scope.get_slot::<Rc<Shapes>>().cloned();
+        let context = scope.get_current_context();
+        let value = EncodedValue::at(&self.message, self.at).read(&mut Maker {
             scope,
             control,
             shared_bytes: &self.shared_bytes,
             in_place: self.in_place.as_ref(),
             file: self.file.as_ref(),
-        })
+            shapes: shapes.as_deref().map(|shapes| (shapes, context)),
+            in_long_list: false,
+        });
+        if let Some(shapes) = shapes {
+            shapes.message_is_over();
+        }
+        value
     }
 }
 
@@ -207,6 +218,10 @@ impl Program {
     /// - Every clock the program can read goes in steps of 0.1 ms.
     /// - No run waits for its thread. One that is not back [`STOP_GRACE`](crate::STOP_GRACE) after the
     ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
+    /// - The thread of the program gives back the memory that it has kept before it takes another program. Else that
+    ///   stays for the next one, or for a second.
+    /// - V8 gets the memory for an `ArrayBuffer` filled with zeros, also where it is about to fill it itself. If it ever
+    ///   left a gap there, the program would read what another had in this memory.
     ///
     /// ```
     /// # use isotape_core::Program;

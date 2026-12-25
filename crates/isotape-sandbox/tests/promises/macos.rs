@@ -12,7 +12,9 @@ use std::{ptr, thread};
 
 use isotape_sandbox::{Closed, Unavailable};
 use mach2::exception_types::EXC_MASK_BREAKPOINT;
-use mach2::message::{MACH_MSG_TYPE_MAKE_SEND, MACH_RCV_MSG, mach_msg};
+use mach2::message::{
+    MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_RCV_MSG, mach_msg,
+};
 use mach2::port::MACH_PORT_RIGHT_RECEIVE;
 use mach2::{mach_port, task};
 
@@ -37,6 +39,9 @@ pub fn main() -> ExitCode {
             late_thread,
             late_close,
             names,
+            registers,
+            registered,
+            special_ports,
             aborts,
             every_call,
             every_mach_call,
@@ -59,6 +64,8 @@ pub fn main() -> ExitCode {
             it_cannot_share_memory_by_name,
             it_cannot_reach_services_of_the_system,
             the_name_of_a_right_that_was_given_back_stays_taken,
+            ports_that_its_parent_registered_are_given_back,
+            special_ports_are_given_back,
             a_question_about_its_rights_does_not_end_it,
             it_cannot_reach_inherited_descriptors,
             the_neighbours_of_a_kept_descriptor_are_closed,
@@ -141,6 +148,7 @@ unsafe extern "C" {
     fn notify_check(token: c_int, came: *mut c_int) -> u32;
     fn notify_is_valid_token(token: c_int) -> bool;
     fn tzset();
+    fn mach_port_kobject(task: u32, name: u32, kind: *mut u32, address: *mut u64) -> c_int;
     fn notify_get_state(token: c_int, state: *mut u64) -> u32;
     fn sandbox_check(process: c_int, act: *const c_char, about: c_int, ...) -> c_int;
     fn bootstrap_look_up(launchd: u32, name: *const c_char, port: *mut u32) -> c_int;
@@ -657,20 +665,118 @@ fn it_cannot_reach_services_of_the_system() {
     assert!(end.stdout.starts_with("Reaches(1)"), "{end:?}");
 }
 
-fn names(_: &[String]) {
-    // SAFETY: only reads a number that the C library has set before `main`.
-    let launchd = unsafe { bootstrap_port };
+fn names(args: &[String]) {
+    let (mut name, mut kind) = (0, 0);
+    if args[0] == "launchd" {
+        // SAFETY: only reads a number that the C library has set before `main`.
+        name = unsafe { bootstrap_port };
+    } else {
+        // A right to send once. That it leads back here cannot be seen from its name.
+        // SAFETY: all places are alive.
+        unsafe {
+            let mut port = 0;
+            let this = mach_task_self_;
+            let code = mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port);
+            assert_eq!(code, 0);
+            let once = MACH_MSG_TYPE_MAKE_SEND_ONCE;
+            let code = mach_port::mach_port_extract_right(this, port, once, &mut name, &mut kind);
+            assert_eq!(code, 0);
+        }
+    }
     close(&[]);
-    let mut kind = 0;
     // SAFETY: `kind` is alive.
-    let code = unsafe { mach_port_type(mach_task_self_, launchd, &mut kind) };
+    let code = unsafe { mach_port_type(mach_task_self_, name, &mut kind) };
     say(&format!("{code} {:#x}", kind & 0x1f_0000));
 }
 
 /// A library may give it back later. By then it could be the name of something of V8.
 fn the_name_of_a_right_that_was_given_back_stays_taken() {
     const DEAD_NAME: u32 = 1 << 20;
-    run("names", &[]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
+    for which in ["launchd", "once"] {
+        run("names", &[which]).assert_ok(&format!("0 {DEAD_NAME:#x}\n"));
+    }
+}
+
+/// How many ports the kernel keeps for this process and hands to every program it starts. They have no name before
+/// somebody asks.
+fn registered_ports() -> usize {
+    let (mut ports, mut len) = (ptr::null_mut(), 0);
+    // SAFETY: both places are alive, and the kernel gives a list of this length, which nobody frees.
+    unsafe {
+        assert_eq!(
+            task::mach_ports_lookup(mach_task_self_, &mut ports, &mut len),
+            0
+        );
+        let ports = std::slice::from_raw_parts(ports, len as usize);
+        ports.iter().filter(|port| **port != 0).count()
+    }
+}
+
+/// Starts `registered` with a port of its own registered.
+fn registers(_: &[String]) {
+    // SAFETY: `port` is alive, and the port is this process's own.
+    unsafe {
+        let mut port = 0;
+        let this = mach_task_self_;
+        for code in [
+            mach_port::mach_port_allocate(this, MACH_PORT_RIGHT_RECEIVE, &mut port),
+            mach_port::mach_port_insert_right(this, port, port, MACH_MSG_TYPE_MAKE_SEND),
+            task::mach_ports_register(this, &mut port, 1),
+        ] {
+            assert_eq!(code, 0);
+        }
+    }
+    end(command("registered", &[]).spawn().unwrap()).assert_ok("1 before, 0 after\n");
+    say("went on");
+}
+
+fn registered(_: &[String]) {
+    let before = registered_ports();
+    close(&[]);
+    say(&format!("{before} before, {} after", registered_ports()));
+}
+
+/// Under the lock nobody can ask for them: `forbidden_routines` tries it. They are gone before that.
+fn ports_that_its_parent_registered_are_given_back() {
+    run("registers", &[]).assert_ok("went on\n");
+}
+
+/// Which of the special ports of this process are not of the kernel: the numbers behind `TASK_..._PORT`, up to far more than
+/// there are. They have no name before somebody asks.
+fn special_ports_of_others() -> Vec<c_int> {
+    /// This process as a whole, to be named, looked at and read, and the machine. By the numbers in
+    /// `osfmk/mach_debug/ipc_info.h`.
+    const OF_THE_KERNEL: [u32; 5] = [2, 20, 44, 45, 3];
+    let is_of_another = |which: &c_int| {
+        let (mut port, mut kind, mut address) = (0, 0, 0);
+        // SAFETY: all places are alive.
+        unsafe {
+            if task::task_get_special_port(mach_task_self_, *which, &mut port) != 0 || port == 0 {
+                return false;
+            }
+            let code = mach_port_kobject(mach_task_self_, port, &mut kind, &mut address);
+            assert_eq!(code, 0);
+        }
+        !OF_THE_KERNEL.contains(&kind)
+    };
+    (1..=32).filter(is_of_another).collect()
+}
+
+fn special_ports(_: &[String]) {
+    const BOOTSTRAP: c_int = 4;
+    assert!(special_ports_of_others().contains(&BOOTSTRAP));
+    close(&[]);
+    say(&format!("{:?}", special_ports_of_others()));
+}
+
+/// Under the lock nobody can ask for them, as for those above. One cannot be given back: `ports.rs` says why.
+fn special_ports_are_given_back() {
+    const ACCESS: c_int = 9;
+    let left = run("special_ports", &[]);
+    assert!(
+        ["[]\n", &format!("[{ACCESS}]\n")].contains(&&left.stdout[..]),
+        "{left:?}"
+    );
 }
 
 fn post(name: &str) {
@@ -1145,7 +1251,8 @@ fn go_on_after_refusals() {
 fn lock_and_watch() {
     let closed = close(&[]);
     thread::spawn(|| {
-        // SAFETY: the set is filled before it is used. The signals of refused calls are for the main thread.
+        // SAFETY: the set is filled before it is used. This thread takes no signal,
+        // so that those of refused calls go to the one that makes the calls: macOS does not promise that by itself.
         unsafe {
             let mut all = std::mem::zeroed();
             libc::sigfillset(&mut all);
@@ -1557,7 +1664,7 @@ fn other_thread(_: &[String]) {
     // Harms nobody if it is allowed, and no library makes it.
     // SAFETY: has no requirement.
     let thread = thread::spawn(|| unsafe { libc::getppid() });
-    // So the main thread is in another call when it hears of it.
+    // So the main thread, which has got the signal each time so far, is in another call by then.
     thread.join().unwrap();
 }
 

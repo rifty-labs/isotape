@@ -4,21 +4,27 @@
 //! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
 //! before anything is asked of it; the whole walk happens where V8 throws instead of entering
 //! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
-//! at [`Walking`] and do nothing.
+//! at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
+//! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
+//! [`Values::nobody`], and in an array that may have one each element is looked at before it is read.
 
 use std::cell::Cell;
 use std::io;
+use std::rc::Rc;
 
 use isotape_protocol::{
     ALIGNED_FROM, DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str,
 };
 
+use crate::classes::{Classes, Look, Names};
 use crate::control::Control;
 use crate::counts;
 use crate::file::{self, BytesFile};
 use crate::heap;
 use crate::in_place::Message;
+use crate::isolate;
 use crate::malloc;
+use crate::shapes::{self, Shapes};
 use crate::shared_bytes::{self, SharedBytesById};
 
 /// Longer names of classes are cut in the text of a refusal.
@@ -52,12 +58,17 @@ pub(crate) fn walk<R>(
     read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
 ) -> R {
     without_code(scope, |scope| {
-        read(&mut Values {
+        let mut values = Values {
             scope,
             control,
             prototypes: [None; 4],
+            nobody: None,
             arrays_inherit: None,
-        })
+            classes: Classes::default(),
+        };
+        let result = read(&mut values);
+        counts::known_names(values.classes.known);
+        result
     })
 }
 
@@ -102,8 +113,11 @@ pub(crate) struct Values<'a, 's, 'i> {
     control: &'a Control,
     /// See [`Self::is_direct`]. Looked up when first needed.
     prototypes: [Option<v8::Local<'s, v8::Value>>; 4],
+    /// See [`Self::nobody`]. Made when first needed.
+    nobody: Option<v8::Local<'s, v8::Object>>,
     /// See [`Self::arrays_inherit`]. Looked up when first needed.
     arrays_inherit: Option<bool>,
+    pub(crate) classes: Classes<'s>,
 }
 
 impl<'s> Values<'_, 's, '_> {
@@ -112,7 +126,19 @@ impl<'s> Values<'_, 's, '_> {
         v8::Local::new(self.scope, value)
     }
 
-    fn object(&mut self, value: v8::Local<'s, v8::Value>) -> Shape<v8::Local<'s, v8::Array>> {
+    fn object(&mut self, value: v8::Local<'s, v8::Value>) -> Shape<Keys<'s>> {
+        #[cfg(all(test, feature = "ptrcomp"))]
+        self.classes.moves.pass(self.scope, value.cast());
+        let learns = match self.classes.look(self.scope, value.cast()) {
+            Look::Known(names) => {
+                return Shape::Object {
+                    count: names.count(),
+                    keys: Keys::Known(names),
+                };
+            }
+            Look::Usual => false,
+            Look::Learn => true,
+        };
         if value.is_proxy() {
             return refused("a Proxy");
         }
@@ -132,7 +158,26 @@ impl<'s> Values<'_, 's, '_> {
             return self.plain(object);
         }
         if self.is_direct(prototype, Class::Object) {
-            return self.plain(object);
+            let shape = self.plain(object);
+            let Shape::Object {
+                count,
+                keys: Keys::List(keys),
+            } = shape
+            else {
+                return shape;
+            };
+            if !learns {
+                self.classes.remember(object);
+                return shape;
+            }
+            let names = self.names(object, keys);
+            return match self.classes.learn(object, names) {
+                Some(names) => Shape::Object {
+                    count,
+                    keys: Keys::Known(names),
+                },
+                None => shape,
+            };
         }
         if let Ok(array) = value.try_cast::<v8::Array>()
             && self.is_direct(prototype, Class::Array)
@@ -154,6 +199,37 @@ impl<'s> Values<'_, 's, '_> {
         self.instance(object)
     }
 
+    /// The `keys` of `object`, for all of its hidden class. `None` if the usual way has to look at each.
+    fn names(
+        &mut self,
+        object: v8::Local<'s, v8::Object>,
+        keys: v8::Local<'s, v8::Array>,
+    ) -> Option<Names<'s>> {
+        if !Classes::may_have(keys.length()) {
+            return None;
+        }
+        let mut names = Names::default();
+        for index in 0..keys.length() {
+            #[cfg(all(test, feature = "ptrcomp"))]
+            self.classes.moves.pass(self.scope, object);
+            let key = keys.get_index(self.scope, index)?;
+            let text = key.try_cast::<v8::String>().ok()?;
+            let units = text.length();
+            if !names.has_room(units) || !text.contains_only_onebyte() {
+                return None;
+            }
+            let attributes = object.get_property_attributes(self.scope, key)?;
+            if attributes.is_dont_enum() {
+                return None;
+            }
+            self.has_value(object, |scope| v8::Local::new(scope, key))
+                .ok()?;
+            let into = names.add(key, units);
+            text.write_one_byte_v2(self.scope, 0, into, v8::WriteFlags::empty());
+        }
+        Some(names)
+    }
+
     /// Whether an object with this prototype is of the class itself, not of a subclass. Asks a new
     /// object: V8 takes its prototype from where the program cannot change it.
     fn is_direct(&mut self, prototype: v8::Local<'s, v8::Value>, class: Class) -> bool {
@@ -173,7 +249,7 @@ impl<'s> Values<'_, 's, '_> {
         *known == prototype
     }
 
-    fn plain(&mut self, object: v8::Local<'s, v8::Object>) -> Shape<v8::Local<'s, v8::Array>> {
+    fn plain(&mut self, object: v8::Local<'s, v8::Object>) -> Shape<Keys<'s>> {
         // Objects with content that is not in their properties, whose prototype was changed.
         if object.is_map()
             || object.is_set()
@@ -215,10 +291,18 @@ impl<'s> Values<'_, 's, '_> {
         match keys {
             Some(keys) => Shape::Object {
                 count: keys.length(),
-                keys,
+                keys: Keys::List(keys),
             },
             None => refused("not readable"),
         }
+    }
+
+    /// An empty object, the `this` of whatever is read from an object. For a value that changes nothing, and V8's
+    /// own getters find nothing there: that of `stack` gives `undefined`, which is then looked at as any other, and those of
+    /// WebAssembly throw.
+    fn nobody(&mut self) -> v8::Local<'s, v8::Object> {
+        let scope = &*self.scope;
+        *self.nobody.get_or_insert_with(|| v8::Object::new(scope))
     }
 
     /// Whether a hole in an array may read as something else than `undefined`, because the program
@@ -283,7 +367,7 @@ impl<'s> Values<'_, 's, '_> {
     }
 
     /// Names the class without running code: V8 looks at data properties only.
-    fn instance(&self, object: v8::Local<'s, v8::Object>) -> Shape<v8::Local<'s, v8::Array>> {
+    fn instance(&self, object: v8::Local<'s, v8::Object>) -> Shape<Keys<'s>> {
         if object.is_map() {
             return refused("a Map");
         }
@@ -314,13 +398,19 @@ impl<'s> Values<'_, 's, '_> {
     }
 }
 
+/// The names of an object.
+pub(crate) enum Keys<'s> {
+    List(v8::Local<'s, v8::Array>),
+    Known(Rc<Names<'s>>),
+}
+
 fn refused<Keys>(what: &'static str) -> Shape<Keys> {
     Shape::Refused(Problem::NotPlain(what.into()))
 }
 
 impl<'s> Source for Values<'_, 's, '_> {
     type Value = v8::Local<'s, v8::Value>;
-    type Keys = v8::Local<'s, v8::Array>;
+    type Keys = Keys<'s>;
 
     fn shape(&mut self, value: &Self::Value) -> Shape<Self::Keys> {
         let value = *value;
@@ -393,16 +483,48 @@ impl<'s> Source for Values<'_, 's, '_> {
 
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
         let array = array.cast::<v8::Object>();
-        let element = self.read(array.get_index(self.scope, index))?;
-        if element.is_undefined() || self.arrays_inherit() {
-            self.has_value(array, |scope| {
+        let has_value = |it: &mut Self| {
+            it.has_value(array, |scope| {
                 v8::Integer::new_from_unsigned(scope, index).into()
-            })?;
+            })
+        };
+        // Before it is read: a getter of V8's own would run, with the array as its `this`.
+        let is_looked_at =
+            self.classes.may_have_getters(self.scope, array) || self.arrays_inherit();
+        if is_looked_at {
+            has_value(self)?;
+        }
+        let element = self.read(array.get_index(self.scope, index))?;
+        if element.is_undefined() && !is_looked_at {
+            has_value(self)?;
         }
         Ok(element)
     }
 
+    fn known_key<'k>(&self, keys: &'k Self::Keys, index: u32) -> Option<(usize, &'k [u8])> {
+        match keys {
+            Keys::Known(names) => Some(names.written(index)),
+            Keys::List(_) => None,
+        }
+    }
+
+    fn known_property(
+        &mut self,
+        object: &Self::Value,
+        keys: &Self::Keys,
+        index: u32,
+    ) -> Result<Self::Value, Problem> {
+        let Keys::Known(names) = keys else {
+            unreachable!("only known keys have known properties");
+        };
+        let object = object.cast::<v8::Object>();
+        self.read(object.get(self.scope, names.key(index)))
+    }
+
     fn key(&mut self, keys: &Self::Keys, index: u32) -> Self::Value {
+        let Keys::List(keys) = keys else {
+            unreachable!("nobody asks for a known key");
+        };
         let key = keys
             .get_index(self.scope, index)
             .expect("an array V8 made has all its elements");
@@ -419,14 +541,18 @@ impl<'s> Source for Values<'_, 's, '_> {
         key: &Self::Value,
     ) -> Result<Self::Value, Problem> {
         let object = object.cast::<v8::Object>();
-        let value = self.read(object.get(self.scope, *key))?;
+        let attributes = object.get_property_attributes(self.scope, *key);
+        if attributes.is_none_or(|attributes| attributes.is_dont_enum()) {
+            // Not read. If it is a getter too, that is the better word for it.
+            self.has_value(object, |scope| v8::Local::new(scope, *key))?;
+            return Err(Problem::NotEnumerable);
+        }
+        let nobody = self.nobody();
+        let value = self.read(object.get_with_receiver(self.scope, *key, nobody))?;
         if value.is_undefined() {
             self.has_value(object, |scope| v8::Local::new(scope, *key))?;
         }
-        match object.get_property_attributes(self.scope, *key) {
-            Some(attributes) if !attributes.is_dont_enum() => Ok(value),
-            _ => Err(Problem::NotEnumerable),
-        }
+        Ok(value)
     }
 
     /// Values have a limit of their own, up to 1 GiB, so a message does not count as what V8 holds
@@ -471,9 +597,13 @@ pub(crate) struct Maker<'a, 's, 'i> {
     pub(crate) in_place: Option<&'a Message>,
     /// Where long bytes lie that are not in the message.
     pub(crate) file: Option<&'a BytesFile>,
+    /// For objects whose names came before, and the context to make them in.
+    pub(crate) shapes: Option<(&'a Shapes, v8::Local<'a, v8::Context>)>,
+    /// Inside a list of so many values that it pays to look for names that come again.
+    pub(crate) in_long_list: bool,
 }
 
-impl Maker<'_, '_, '_> {
+impl<'s> Maker<'_, 's, '_> {
     /// V8 goes a little over its limit while it stops, and must not be asked for more then. Before the
     /// program starts nobody stops it for what it holds outside the heap, so we look ourselves.
     fn go_on(&self) -> Result<(), NoRoom> {
@@ -482,6 +612,54 @@ impl Maker<'_, '_, '_> {
         } else {
             Ok(())
         }
+    }
+
+    /// Makes all values, and then the object: in one call if its names came before.
+    fn object_at_once(
+        &mut self,
+        members: &mut Members<'_, '_>,
+        (shapes, context): (&Shapes, v8::Local<'_, v8::Context>),
+    ) -> Result<v8::Local<'s, v8::Value>, DecodeError<NoRoom>> {
+        // On the stack for most objects. The message can have 100 of them one inside the other.
+        const FEW: usize = 8;
+        let count = members.left() as usize;
+        v8::escapable_handle_scope!(let scope, self.scope);
+        let object = {
+            let (mut few_names, mut many_names) = ([Str::OneByte(&[]); FEW], Vec::new());
+            let (mut few_values, mut many_values) = ([None; FEW], Vec::new());
+            let (names, values) = if count <= FEW {
+                (&mut few_names[..count], &mut few_values[..count])
+            } else {
+                many_names.resize(count, Str::OneByte(&[]));
+                many_values.resize(count, None);
+                (&mut many_names[..], &mut many_values[..])
+            };
+            let mut inner = Maker {
+                scope,
+                control: self.control,
+                shared_bytes: self.shared_bytes,
+                in_place: self.in_place,
+                file: self.file,
+                shapes: self.shapes,
+                in_long_list: self.in_long_list,
+            };
+            for (name, value) in names.iter_mut().zip(values.iter_mut()) {
+                let (its_name, its_value) = members.next(&mut inner)?.expect("we counted them");
+                (*name, *value) = (its_name, Some(its_value));
+                inner.go_on().map_err(DecodeError::Sink)?;
+            }
+            match shapes.object(inner.scope, context, names, values) {
+                Some(object) => object,
+                None => {
+                    let object = v8::Object::new(inner.scope);
+                    for (&name, value) in names.iter().zip(values.iter().flatten()) {
+                        inner.set(object, name, *value).map_err(DecodeError::Sink)?;
+                    }
+                    object
+                }
+            }
+        };
+        Ok(scope.escape(object).into())
     }
 
     /// Defines a property, whatever setters there are, and whatever its name is.
@@ -605,20 +783,21 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         let len = len as usize;
         // V8 asks our allocator, which counts them, and collects garbage if there is no room, as for any array of the
         // program. Only the zeros are left out.
+        let watched = isolate::watched(self.scope);
         // SAFETY: nobody reads the memory before `copy` has written all of it. If that refuses, it goes back unread.
-        let store = unsafe {
+        let store = watched.array_buffers.without_zeros(|| unsafe {
             v8::ArrayBuffer::new_backing_store_uninitialized(
                 self.scope,
                 len,
                 v8::BackingStoreOnFailureMode::ReturnNull,
             )
-        };
+        });
         let store = store.ok_or(NoRoom::Buffers)?;
         let data = store.data().ok_or(NoRoom::Buffers)?.cast();
         // SAFETY: `store` has `len` bytes there, and nobody else knows them. Any byte is a `MaybeUninit`.
         let room = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), len) };
         counts::long_copy();
-        // SAFETY: the caller of `Input::file` has promised both for each place in the value, until this thread is done.
+        // SAFETY: the caller of `Input::file` has promised both for each place in the value, for as long as the program is at work.
         unsafe { file.copy(at as usize, room)? };
         let buffer = v8::ArrayBuffer::with_backing_store(self.scope, &store.make_shared());
         let array = v8::Uint8Array::new(self.scope, buffer, 0, len);
@@ -648,6 +827,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
                 shared_bytes: self.shared_bytes,
                 in_place: self.in_place,
                 file: self.file,
+                shapes: self.shapes,
+                in_long_list: self.in_long_list || elements.left() >= shapes::LONG_LIST,
             };
             let mut array = Vec::with_capacity(elements.left() as usize);
             while let Some(value) = elements.next(&mut inner)? {
@@ -665,6 +846,12 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         members: &mut Members<'_, '_>,
     ) -> Result<Self::Value, DecodeError<NoRoom>> {
         self.go_on().map_err(DecodeError::Sink)?;
+        if self.in_long_list
+            && let Some(shapes) = self.shapes
+            && shapes.0.may_have(members.left() as usize)
+        {
+            return self.object_at_once(members, shapes);
+        }
         let object = v8::Object::new(self.scope);
         v8::scope!(let scope, self.scope);
         let mut inner = Maker {
@@ -673,6 +860,8 @@ impl<'s> Sink for Maker<'_, 's, '_> {
             shared_bytes: self.shared_bytes,
             in_place: self.in_place,
             file: self.file,
+            shapes: self.shapes,
+            in_long_list: self.in_long_list,
         };
         while let Some((key, value)) = members.next(&mut inner)? {
             inner.set(object, key, value).map_err(DecodeError::Sink)?;

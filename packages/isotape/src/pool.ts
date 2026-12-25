@@ -157,6 +157,7 @@ export class Pool implements Owner, HeldOwner {
     if (cancelRuns) {
       this.#isCancelled = true;
       this.#keeper?.cancel();
+      for (const run of this.#runs) run.unwanted = true;
       this.#ask(() => {
         for (const run of [...this.#runs]) this.#cancel(run);
         for (const setup of this.#setups) setup.cancel();
@@ -172,6 +173,7 @@ export class Pool implements Owner, HeldOwner {
       const { run } = link;
       // Settled, or not accepted yet: `aborted` in `run` tells.
       if (run === undefined || !this.#runs.has(run)) return;
+      run.unwanted = true;
       this.#ask(() => this.#cancel(run));
       // Many may be cancelled at once, and one look is enough for all.
       this.#updateSoon ??= setImmediate(() => this.update());
@@ -453,11 +455,11 @@ export class Pool implements Owner, HeldOwner {
     if (process === undefined) {
       const domain = domainOf(run.request.tenant, this.#options);
       const spare = this.#spareFor(isAlone);
-      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
+      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone, this.#options.mostTenants);
       if (spare !== undefined) this.#spare = undefined;
-      if (spare?.isReady) process.givenNow();
       if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);
+      if (spare?.isReady) process.givenNow();
       // The spare one is there already, and has nothing to wait for.
       if (instead !== undefined && spare === undefined) {
         instead.successor = process;

@@ -351,6 +351,8 @@ test("a run that is lost with its process says what the process was lost to", ti
   await Promise.all(
     Object.entries(ways).map(async ([name, way]) => {
       const beside = await held(name, { wallMs: 50_000 });
+      // V8 gets the one large piece, and the program is stopped, unless other runs need the room.
+      if (name === "out-of-memory") for (const heapMiB of [2048, 1024]) await held(name, { wallMs: 50_000, heapMiB });
       await run(name, way);
       const result = await beside.result;
       assert.ok(result.status === "lost", `${name}: ${result.status}`);

@@ -6,6 +6,7 @@ mod machine;
 mod programs;
 mod report;
 mod scenarios;
+mod spare;
 mod stats;
 mod sys;
 
@@ -25,8 +26,10 @@ Measures what isotape costs over bare V8. See bench/README.md.
 
 usage: cargo run -p isotape-bench                       measure everything and write a result
        cargo run -p isotape-bench -- try [scenario...]  a short run on any machine, never valid
+                                                        scenarios on request: host-call, host-call-full-heap
        cargo run -p isotape-bench -- show FILE          print a result again
-       cargo run -p isotape-bench -- check              build, then run every scenario once, no times";
+       cargo run -p isotape-bench -- check              build, then run every scenario once, no times
+       cargo run --release -p isotape-bench -- spare    isolates made ahead, any machine, never valid";
 
 /// The V8 a result is about. All of them are measured.
 struct V8 {
@@ -132,6 +135,8 @@ fn main() -> ExitCode {
         ["show", file] => show(file),
         ["check"] => check(),
         ["engine", side] => engine::serve(side),
+        ["spare"] => spare::report(),
+        ["spare-engine", id, on, callers, pauses] => spare::serve(id, on, callers, pauses),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -147,12 +152,15 @@ fn main() -> ExitCode {
 }
 
 fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
-    let mut all = scenarios::all();
+    if ids.is_empty() {
+        return Ok(scenarios::all());
+    }
+    let mut all = scenarios::every();
     if let Some(id) = ids.iter().find(|id| !all.iter().any(|one| one.id == **id)) {
         let known: Vec<&str> = all.iter().map(|one| one.id.as_str()).collect();
         return Err(format!("no scenario {id}; there are {}", known.join(", ")));
     }
-    all.retain(|one| ids.is_empty() || ids.contains(&one.id.as_str()));
+    all.retain(|one| ids.contains(&one.id.as_str()));
     Ok(all)
 }
 
@@ -493,11 +501,13 @@ fn check() -> Result<(), String> {
         println!("checking {}", program.display());
     }
     let mut identities = Vec::new();
-    for scenario in scenarios::all() {
+    for scenario in scenarios::every() {
         for side in SIDES {
             let mut engine = Engine::start(&programs, side.engine, &scenario)?;
             match scenario.measure {
                 Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
+                // Bare V8 to its result has made the isolate of the second run before.
+                Measure::RunAfterPause => engine.samples(2).map(drop)?,
                 // A known program starts from what V8 compiled in the third run at the latest.
                 _ if scenario.is_known => engine.samples(4).map(drop)?,
                 _ => engine.samples(1).map(drop)?,
@@ -510,6 +520,8 @@ fn check() -> Result<(), String> {
         println!("{}: ran", scenario.id);
     }
     driver::agree(&identities)?;
+    spare::check(programs.harness())?;
+    println!("isolates made ahead: ran");
     Ok(())
 }
 

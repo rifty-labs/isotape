@@ -43,7 +43,8 @@ pub const V8_FLAGS: &[&str] = &[
     // https://github.com/rifty-labs/isotape/issues/45
     // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
     // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
-    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // program that holds little can fill its heap. When the programs of a tenant hold much, isotape asks for one: see
+    // `garbage.rs`.
     // Some programs also take more processor time: `bench/README.md` has a hint of how much.
     "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
@@ -105,19 +106,27 @@ pub fn allow_uncounted_malloc() {
 /// [`start`]. The baseline of `bench` calls this too, so whatever is here drops out of the overhead.
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
-    // 0 threads means V8 picks a number that suits the machine.
-    configure(flags, v8::new_default_platform(0, false).make_shared());
+    configure(flags, || {
+        v8::new_default_platform(platform::threads(), false).make_shared()
+    });
 }
 
 /// The platform is apart because ours counts pages: that is isotape's own work.
-fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
+fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
+    // Before the platform, which starts V8's threads.
+    if !malloc::cache_per_thread() {
+        die(
+            "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
+             what others do; build isotape with the version of the crate `v8` that it asks for",
+        );
+    }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
-    v8::V8::initialize_platform(platform);
+    v8::V8::initialize_platform(platform());
     v8::V8::initialize();
     if flags.contains(&KEEP_FLAGS_OPEN) {
         set_late_flag();
@@ -133,11 +142,29 @@ fn configure(flags: &[&str], platform: v8::SharedRef<v8::Platform>) {
 /// writes the line to stderr and aborts.
 ///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
-/// nowhere. Rust's `eprintln` is not affected.
+/// nowhere. Rust's `eprintln` is not affected. Other threads must not print through C during this
+/// call: C has no safe way to give a process another `stderr` meanwhile.
+///
+/// If the V8 that is linked has another version than the bindings of the crate `v8`, the process ends here.
 pub fn start(die: fn(&str) -> !) {
+    start_linked_with(v8_version, die);
+}
+
+fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
+        // Before anything of V8 is used. The build compares the bindings with the V8 whose memory we know, see `is_v8`,
+        // but the archive with V8 itself comes as a file of its own.
+        let linked = linked();
+        if linked != v8::VERSION_STRING {
+            die(&format!(
+                "isotape is linked with V8 {linked}, but was built for V8 {}, and would look in the wrong places of its \
+                 memory; build isotape with the version of the crate `v8` that it asks for, and if `RUSTY_V8_ARCHIVE` or \
+                 `RUSTY_V8_SRC_BINDING_PATH` is set, let both name files of one build of V8",
+                v8::VERSION_STRING
+            ));
+        }
         // Before V8 allocates anything.
         if !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
             die(
@@ -145,21 +172,25 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
-        configure(V8_FLAGS, platform::new());
+        // Both before V8 starts, so that `die` hears why it cannot.
+        v8::V8::set_fatal_error_handler(broken);
+        // And before V8 has threads.
+        // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
+        // process with more C code than that answers for it, see above; the worker has one thread here.
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
+        heap::get_ready();
+        configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
                  version of the crate `v8` that it asks for",
             );
         }
-        v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(
                 "the system refused what catches a full stack: {error}"
             ));
         }
-        // SAFETY: V8's threads have only just started and print nothing.
-        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
 }
 
@@ -283,6 +314,16 @@ fn meaning(text: &[u8], after_header: bool) -> Meaning {
     }
 }
 
+/// Whether V8 is this one, down to the last of its four numbers. For what we took from the inside of V8, which any version
+/// may change without a word. A place that calls this does so while it compiles, with numbers of its own, so that somebody
+/// looks at each one when V8 is a new one. Not every place does: docs/v8-bump.md has them all.
+pub(crate) const fn is_v8(numbers: [u32; 4]) -> bool {
+    numbers[0] == v8::MAJOR_VERSION
+        && numbers[1] == v8::MINOR_VERSION
+        && numbers[2] == v8::BUILD_NUMBER
+        && numbers[3] == v8::PATCH_LEVEL
+}
+
 /// The version of the V8 this build is linked with.
 ///
 /// ```
@@ -318,6 +359,118 @@ pub fn v8_identity() -> Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Else one side of the bench would have more help than the other. <https://github.com/rifty-labs/isotape/issues/243>
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_baseline_has_as_many_threads_of_v8() {
+        const SIDE: &str = "ISOTAPE_TEST_SIDE";
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        if let Some(side) = std::env::var_os(SIDE) {
+            let before = threads();
+            if side == "baseline" {
+                set_up(V8_FLAGS);
+            } else {
+                // Without the thread of our own that `start` adds.
+                configure(V8_FLAGS, platform::new);
+            }
+            println!("threads: {}.", threads() - before);
+            return;
+        }
+        let [baseline, isotape] = ["baseline", "isotape"].map(|side| {
+            // V8 starts once in a process.
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("engine::tests::the_baseline_has_as_many_threads_of_v8")
+                .env(SIDE, side)
+                .output()
+                .unwrap();
+            assert!(ended.status.success(), "{ended:?}");
+            let said = String::from_utf8(ended.stdout).unwrap();
+            let (_, said) = said.split_once("threads: ").expect("the child says it");
+            let number = said.split_once('.').expect("with a dot behind").0;
+            number.parse::<usize>().unwrap()
+        });
+        assert!(baseline > 0);
+        assert_eq!(baseline, isotape);
+    }
+
+    #[test]
+    fn a_v8_of_another_version_is_not_started() {
+        const CHILD: &str = "ISOTAPE_TEST_LINKED";
+        const HEARD: i32 = 7;
+        if std::env::var_os(CHILD).is_some() {
+            // No V8 is called that.
+            start_linked_with(
+                || "15.8.62.1-other",
+                |why| {
+                    eprintln!("heard: {why}");
+                    std::process::exit(HEARD)
+                },
+            );
+            return;
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("engine::tests::a_v8_of_another_version_is_not_started")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        let begin = format!(
+            "heard: isotape is linked with V8 15.8.62.1-other, but was built for V8 {}, ",
+            v8_version()
+        );
+        assert!(said.starts_with(&begin), "{said}");
+    }
+
+    /// V8 says it in two ways: it calls a handler when one of its checks fails, and only prints when it is out of memory.
+    #[cfg(all(target_os = "linux", feature = "ptrcomp"))]
+    #[test]
+    fn why_v8_cannot_start_is_heard() {
+        const ROOM: &str = "ISOTAPE_TEST_ROOM";
+        const HEARD: i32 = 7;
+        if let Some(room) = std::env::var_os(ROOM) {
+            let room: u64 = room.to_str().unwrap().parse().unwrap();
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+            // SAFETY: plain questions, and a local of ours.
+            unsafe {
+                let mut limit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
+                limit.rlim_cur = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + room;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
+            }
+            start(|why| {
+                eprintln!("heard: {why}");
+                // SAFETY: ends the process, and nothing of V8 runs any more.
+                unsafe { libc::_exit(HEARD) }
+            });
+            return;
+        }
+        for (room, begin, reason) in [
+            // Less than the stack of a thread.
+            (
+                1_u64 << 20,
+                "heard: V8 failed a check of its own: ",
+                "Start()",
+            ),
+            // Enough for all threads. The heaps want 4 GiB of addresses and more.
+            (3 << 30, "heard: V8 says: ", "Fatal process out of memory"),
+        ] {
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("engine::tests::why_v8_cannot_start_is_heard")
+                .env(ROOM, room.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+            let said = String::from_utf8(ended.stderr).unwrap();
+            assert!(said.starts_with(begin), "{said}");
+            assert!(said.contains(reason), "{said}");
+        }
+    }
 
     #[test]
     fn only_v8s_words_for_a_long_array_spare_the_process() {

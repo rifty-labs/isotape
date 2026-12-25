@@ -15,6 +15,8 @@ const HANDED_BACK = 2;
 const START = 20_000;
 /** A program that does not stop is back after this long, or lost. */
 const LOST = 4000;
+/** What the thread of a program that has ended does, mostly nothing. */
+const STAYS = [...Array<undefined>(8).fill(undefined), "does not stop", "makes forms"] as const;
 /** What takes a moment takes less than this: the end of a process, or of a run that was cancelled. */
 const MOMENT = 100;
 const HEAP = 3584;
@@ -39,8 +41,8 @@ let heapLooks = 0;
 class Process implements Place {
   readonly domain: string;
   runs: Run[] = [];
-  /** Programs that have ended and whose threads go on: whose, and when that is decided. */
-  staying: { readonly tenant: string; until: number }[] = [];
+  /** Programs that have ended and whose threads go on: whose, when that is decided, and whether they only make forms. */
+  staying: { readonly tenant: string; until: number; readonly makesForms: boolean }[] = [];
   taken = 0;
   /** Whether the last run that left it had found no room there. */
   isFull = false;
@@ -79,6 +81,10 @@ class Process implements Place {
 
   get idle(): boolean {
     return this.runs.length === 0;
+  }
+
+  get makesForms(): boolean {
+    return this.staying.some(({ makesForms }) => makesForms);
   }
 
   get isLeaving(): boolean {
@@ -272,8 +278,8 @@ class Round {
     const owners = new Map<Process, Asks>();
     for (const asks of tenants) {
       const free = this.candidates(asks, owners).sort((a, b) => goneBy(a) - goneBy(b) || a.guess - b.guess);
-      // If its own is promised to one ahead, it waits for that one. If that is idle, it waits for runs elsewhere to end.
-      const own = free.find((one) => one === asks.process && !this.rules.shared && !(one.idle && asks.isAtMost));
+      // If its own is promised to one ahead, it waits for that one.
+      const own = free.find((one) => one === asks.process && !this.rules.shared && !isElsewhere(asks, one));
       const chosen = asks.process !== undefined ? own : asks.needsProcess ? free[0] : undefined;
       if (chosen !== undefined) owners.set(chosen, asks);
     }
@@ -432,7 +438,7 @@ class Round {
     if (instead.isEnding) return;
     for (const other of free) {
       assert.ok(!other.isEnding, "a process was ended, and another one ends anyway");
-      const [own, its] = [instead, other].map((one) => this.rules.shared ? Infinity : tenants.find(({ process, isAtMost }) => process === one && !isAtMost)?.waits.since ?? Infinity) as [number, number];
+      const [own, its] = [instead, other].map((one) => this.rules.shared ? Infinity : tenants.find((asks) => asks.process === one && !isElsewhere(asks, one))?.waits.since ?? Infinity) as [number, number];
       assert.ok(own > its || (own === its && instead.idleSince <= other.idleSince), "not the one to end first");
     }
   }
@@ -608,7 +614,7 @@ class Round {
           at(process.idleSince + START, () => this.end(process));
         }
       }
-      for (const run of process.runs) at(run.endsAt, () => this.leavePlace(run, process, process.isReady && this.random.below(10) === 0));
+      for (const run of process.runs) at(run.endsAt, () => this.leavePlace(run, process, process.isReady ? this.random.pick(STAYS) : undefined));
       if (!process.isEnding) for (const one of process.staying) at(one.until, () => this.decide(one, process));
     }
     if (next.at === Infinity || next.at > until) return false;
@@ -638,7 +644,7 @@ class Round {
 
   /** Whether the thread of a program that did not stop is back, or lost: then it goes with its process. */
   decide(one: Process["staying"][number], process: Process): void {
-    if (this.random.below(2) === 0) {
+    if (this.random.below(one.makesForms ? 10 : 2) !== 1) {
       process.staying.splice(process.staying.indexOf(one), 1);
       this.turns.back(one.tenant);
       return this.waitsForAll(one.tenant);
@@ -648,11 +654,14 @@ class Round {
     else this.leave(process);
   }
 
-  leavePlace(run: Run, process: Process, stays = false, isFull = false): void {
+  leavePlace(run: Run, process: Process, stays?: "does not stop" | "makes forms", isFull = false): void {
     process.runs.splice(process.runs.indexOf(run), 1);
     process.isFull = isFull && !process.idle;
-    this.turns.left(run, stays);
-    if (stays) process.staying.push({ tenant: run.request.tenant, until: this.now + this.random.below(LOST) });
+    this.turns.left(run, stays !== undefined);
+    if (stays !== undefined) {
+      const until = this.now + this.random.below(LOST);
+      process.staying.push({ tenant: run.request.tenant, until, makesForms: stays === "makes forms" });
+    }
     this.waitsForAll(run.request.tenant);
     if (!process.idle) return;
     if (process.isReady) process.idleSince = this.now;
@@ -679,7 +688,7 @@ class Round {
       if (process.runs.length === 1 || run.stoppedAt < Infinity || process.isForOne) continue;
       assert.ok(run.handed <= HANDED_BACK, "a run is handed back again and again");
       this.handedBack[run.handed]!++;
-      this.leavePlace(run, process, false, true);
+      this.leavePlace(run, process, undefined, true);
       run.endsAt = Infinity;
       run.foundNoRoom = true;
       this.queue(run);
@@ -769,6 +778,14 @@ function goneBy({ isEnding, idle, idleSince, idleBy }: Process): number {
 function isPromised({ process, waits }: Asks, owners: Map<Process, Asks>): boolean {
   // A process of all is promised to nobody. If one ahead needs its place, it is idle and that one gets it now.
   return process !== undefined && process.domain !== "" && (owners.get(process)?.waits.since ?? Infinity) < waits.since;
+}
+
+/**
+ * Whether what this tenant waits for is not in its own process, which is idle: runs in others, or a program that did not
+ * stop. The forms that are made there are done soon, and then its next run goes there.
+ */
+function isElsewhere({ isAtMost }: Asks, own: Process): boolean {
+  return own.idle && !own.makesForms && isAtMost;
 }
 
 /** A tenant with a run that waits, and what is in its way. */
@@ -1205,6 +1222,19 @@ test("a run that was sent away does not wait for others of its tenant that hold 
   assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs.includes(run)));
 });
 
+test("a run that was sent away gets no more than its tenant's half in processes of all, also where one has room", () => {
+  const { round, comes, settle } = ofAll({ maxProcesses: 2 });
+  const full = comes("a", 1700)!;
+  assert.equal(comes("b", 1700), full);
+  const second = comes("c", 128)!;
+  assert.notEqual(second, full);
+  const request = { tenant: "a", limits: { heapMiB: 1900, wallMs: LONGEST } };
+  const run = { ...full.runs[0]!, order: round.came++, handed: 1, foundNoRoom: true, request };
+  round.queue(run);
+  settle();
+  assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs.includes(run)));
+});
+
 test("nobody waits for the runs in processes that take no more, however many tenants hold however many", () => {
   for (const shared of [false, true]) {
     for (const maxProcesses of [1, 2, 7, 8]) {
@@ -1227,7 +1257,7 @@ test("programs that did not stop count for their tenant until they are gone, and
       const rules = { maxRuns: 3, maxRunsPerTenant: 3, maxProcesses, shared };
       const { round, all: [process], comes } = scene(rules, [{ runs: ["a", "a", "a", "b"], is: "leaving" }]);
       const [first, second, third] = process!.runs as [Run, Run, Run];
-      for (const run of [first, second, third]) round.leavePlace(run, process!, true);
+      for (const run of [first, second, third]) round.leavePlace(run, process!, "does not stop");
       // `b` still runs there, and all that `a` has is lost.
       assert.equal(comes("a"), undefined);
       assert.ok(comes("x") !== undefined && comes("x") !== undefined, "the places of `maxRuns` are free");
@@ -1273,6 +1303,23 @@ test("a run that is to have a process of its own never goes beside others, and h
   assert.equal(two.comes("a", 2), undefined);
   assert.equal(two.comes("x"), undefined);
   assert.equal(two.comes("c"), two.all[1]);
+});
+
+test("a run that is to have a process of its own waits for that also where its tenant has one that starts", () => {
+  const rules = { maxRuns: 2, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
+  const { round, all, comes, ends, settle } = scene(rules, [{ runs: ["a", "a"] }, { runs: ["b", "b"] }, { runs: ["x"], is: "starting" }]);
+  const [a, b, x] = all as [Process, Process, Process];
+  // Their tenants are at their maximum, ahead in line, and need their processes again in a moment.
+  for (const process of [a, b]) for (const run of [...process.runs]) round.leavePlace(run, process, "makes forms");
+  x.readyAt = Infinity;
+  for (const tenant of ["a", "b"]) assert.equal(comes(tenant), undefined);
+  assert.equal(comes("x", 2), undefined);
+  // The next run of `a` is ahead, and with that there are as many as may be.
+  round.lose(a);
+  settle();
+  ends("a");
+  assert.equal(x.runs.length, 1);
+  assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs[0]!.request.tenant === "x"));
 });
 
 test("one that has worn out a process of all is alone from then on, until that process is gone", () => {

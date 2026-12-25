@@ -12,7 +12,7 @@ import { end, filtered, memory, Peak, secluded, tree } from "./processes.ts";
 import type { Answer, AttackResult, Command, CrowdTimes, GreedyTimes, Held, Times } from "./service.ts";
 import { CACHE, HERE, ROOT, serviceEnvironment, type Tools } from "./setup.ts";
 import type { Side } from "./sides.ts";
-import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, SMALL, type Speed, WAITING } from "./work.ts";
+import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, runsBare, SMALL, type Speed, WAITING } from "./work.ts";
 
 /** Figures by name, or why there are none. */
 export type Cell = { readonly [figure: string]: number } | { readonly none: string };
@@ -137,15 +137,16 @@ export const speedMeasure = (speed: Speed): Measure => ({
 });
 
 /** Asks the baseline of `bench/`; `bench/src/engine/mod.rs` says how. The input is a part of the program's text. */
-async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: number, samples: number): Promise<Cell> {
-  if (work.host.length > 0 || work.id.startsWith("bytes")) return NO_SERVICE;
+async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs }: Speed, warmUp: number, samples: number): Promise<Cell> {
+  if (!runsBare(work)) return NO_SERVICE;
   const scenario = JSON.stringify({
     id: work.id,
     title: work.id,
-    measure: newTenant ? "new_process" : "run",
+    measure: newTenant ? "new_process" : bareIsReady ? "run_after_pause" : "run",
     snapshot: work.prepared ?? null,
     has_clock: false,
     shared_bytes: null,
+    calls_host: false,
     // As with the candidates: a text seen before is compiled already.
     is_known: !newTenant,
     heap_bytes: HEAP_MIB * 1024 * 1024,
@@ -160,7 +161,12 @@ async function bare(tools: Tools, { work, newTenant, pauseMs }: Speed, warmUp: n
   if (!newTenant) {
     const each = await withService(start(), async (service) => {
       await send(service, warmUp);
-      return (await service.line(String(samples))) as number[];
+      const each: number[] = [];
+      for (let i = 0; i < samples; i++) {
+        await sleep(pauseMs);
+        each.push(...((await service.line("1")) as number[]));
+      }
+      return each;
     });
     return { time: median(each) / 1e6 };
   }

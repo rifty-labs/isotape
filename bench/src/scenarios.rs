@@ -1,6 +1,8 @@
 //! What is measured. A scenario is plain data: it goes to every engine as one line of JSON, so
 //! an engine may be written in any language.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,6 +24,9 @@ pub struct Scenario {
     pub has_clock: bool,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub shared_bytes: Option<SharedBytes>,
+    /// The program is a function that is called with nothing and with an object of host functions, and gives a promise of
+    /// its result. The one host function there is, `nothing`, does nothing, and the program waits for its answer.
+    pub calls_host: bool,
     /// Every run is one of the same text, and the engine may start from what V8 compiled in the runs before. If
     /// not, V8 compiles the text in each run, as in the first of a program.
     pub is_known: bool,
@@ -32,7 +37,8 @@ pub struct Scenario {
 
 /// The text of an ES module, the same for every engine, so that V8 does the same work in each. Its
 /// default export is the result as a string of JSON, or `undefined`, which counts as `null`. With
-/// [`SharedBytes`] it is a function that takes an array of them and returns that string. The
+/// [`SharedBytes`] it is a function that takes an array of them and returns that string, and so it is if it
+/// [calls the host](Scenario::calls_host). The
 /// engine compares every result, outside the measured time. The source and the JSON are ASCII, so
 /// that no engine needs more than one way to write or read them.
 #[derive(Clone, Serialize, Deserialize)]
@@ -51,12 +57,25 @@ pub enum Measure {
     /// One run in an engine that has run before: from handing over the program to holding its
     /// result, with the isolate made, and gone again.
     Run,
+    /// The same after a [`PAUSE`], in which an engine may make the isolate for it. The harness waits, not the engine.
+    RunAfterPause,
     /// The time of one operation among `count` in a run: a run of the program less a run of
-    /// `without`, the same program that does none, divided by `count`.
+    /// `without`, the same program that does none, divided by `count`. Each of the two comes after a [`PAUSE`], so that
+    /// both or none find an isolate ready.
     PerOperation { count: u32, without: Program },
     /// From starting the engine's process to holding the result of its first run.
     NewProcess,
 }
+
+impl Measure {
+    /// Whether there is a [`PAUSE`] before each run that counts.
+    pub fn has_pauses(&self) -> bool {
+        matches!(self, Self::RunAfterPause | Self::PerOperation { .. })
+    }
+}
+
+/// Long enough for what an engine still does when a run has ended: taking its isolate down, and making the next one.
+pub const PAUSE: Duration = Duration::from_millis(10);
 
 /// Stored once per process, `len` bytes for each `Uint8Array` a program finds: those of the first are
 /// all 1, of the second 2, and so on. The program may write to them, and no other run sees that.
@@ -80,12 +99,31 @@ impl Scenario {
 }
 
 const NATIVE_CALLS: u32 = 100_000;
+/// So many that what a run differs from the next by, mostly in making its heap, is little for each.
+const HOST_CALLS: u32 = 10_000;
+/// Arrays of 1000 numbers, 8 bytes each with and without pointer compression: about 80 MiB. V8 has them on a few hundred
+/// pages, like what most programs keep, and not each on a page of its own.
+const KEPT_ARRAYS: u32 = 10_500;
 const SHARED_ARRAYS: u32 = 64;
 /// Small enough that all arrays together stay under the 64 MiB of buffers at which V8 with its default
 /// flags begins to collect garbage because of them. The time to map does not depend on it.
 const SHARED_BYTES: usize = 512 * 1024;
 
+/// Those that a result has.
 pub fn all() -> Vec<Scenario> {
+    every()
+        .into_iter()
+        .filter(|one| !is_on_request(one))
+        .collect()
+}
+
+/// Measured only by `try` with its name: a full run would take far longer with them.
+pub fn is_on_request(scenario: &Scenario) -> bool {
+    scenario.calls_host
+}
+
+/// Those on request too.
+pub fn every() -> Vec<Scenario> {
     let run = |id: &str, title: &str, source: &str, result: &str| Scenario {
         id: id.into(),
         title: title.into(),
@@ -93,6 +131,7 @@ pub fn all() -> Vec<Scenario> {
         snapshot: None,
         has_clock: false,
         shared_bytes: None,
+        calls_host: false,
         is_known: false,
         heap_bytes: 128 * 1024 * 1024,
         program: program(source, result),
@@ -124,8 +163,41 @@ pub fn all() -> Vec<Scenario> {
         shared,
     };
 
-    vec![
+    let host_calls = |id: &str, title: &str, kept: u32| {
+        let calls = |count: u32| Program {
+            source: format!(
+                "export default async (_, host) => {{
+                   const numbers = new Array(1000).fill(0.5), kept = [];
+                   for (let i = 0; i < {kept}; i++) kept.push(numbers.slice());
+                   let answers = 0;
+                   for (let i = 0; i < {count}; i++) {{
+                     if (await host.nothing() === undefined) answers++;
+                   }}
+                   return JSON.stringify([kept.length, answers]);
+                 }}"
+            ),
+            result: vec![kept, count].into(),
+            shared: 0,
+        };
+        Scenario {
+            calls_host: true,
+            measure: Measure::PerOperation {
+                count: HOST_CALLS,
+                without: calls(0),
+            },
+            program: calls(HOST_CALLS),
+            ..run(id, title, "", "null")
+        }
+    };
+
+    let mut all = vec![
         run("empty", "fresh isolate, empty program", "", "null"),
+        after_pause(run(
+            "empty-after-pause",
+            "fresh isolate, empty program",
+            "",
+            "null",
+        )),
         Scenario {
             snapshot: Some(include_str!("../scenarios/runtime.js").into()),
             ..run(
@@ -141,6 +213,12 @@ pub fn all() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         ),
+        after_pause(run(
+            "function-after-pause",
+            "small customer function on an input",
+            &function,
+            include_str!("../scenarios/price-order.result.json"),
+        )),
         Scenario {
             is_known: true,
             ..run(
@@ -187,7 +265,42 @@ pub fn all() -> Vec<Scenario> {
             measure: Measure::NewProcess,
             ..run("first-run", "first run in a new process", "1 + 1", "2")
         },
-    ]
+        host_calls(
+            "host-call",
+            "waiting for a host function that does nothing",
+            0,
+        ),
+        host_calls(
+            "host-call-full-heap",
+            "the same with about 80 MiB kept on the heap",
+            KEPT_ARRAYS,
+        ),
+    ];
+    for scenario in &mut all {
+        scenario.title += &who_is_ready(scenario);
+    }
+    all
+}
+
+fn after_pause(run: Scenario) -> Scenario {
+    Scenario {
+        measure: Measure::RunAfterPause,
+        ..run
+    }
+}
+
+/// Who has an isolate ready when a run comes. isotape's worker makes one ahead, and the table is read without the README.
+fn who_is_ready(scenario: &Scenario) -> String {
+    match scenario.measure {
+        Measure::RunAfterPause | Measure::PerOperation { .. } => format!(
+            "; before each run a pause of {} ms, in which \"to its result\" and \"from Node\" make their isolate",
+            PAUSE.as_millis()
+        ),
+        // It makes none for a snapshot, nor before the first run.
+        Measure::NewProcess => String::new(),
+        _ if scenario.snapshot.is_some() => String::new(),
+        Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
+    }
 }
 
 /// Of an expression. An empty one stands for a program that does nothing.
@@ -208,7 +321,7 @@ mod tests {
 
     #[test]
     fn a_scenario_is_read_with_all_of_its_fields_and_no_others() {
-        for scenario in all() {
+        for scenario in every() {
             let whole = serde_json::to_value(&scenario).unwrap();
             assert!(serde_json::from_value::<Scenario>(whole.clone()).is_ok());
             for field in whole.as_object().unwrap().keys() {

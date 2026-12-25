@@ -44,6 +44,13 @@ struct Refused {
     arch: u32,
 }
 
+impl Refused {
+    /// One of ours. The others are a signal that someone sent, and a call in the way of another processor.
+    fn is_a_call(&self) -> bool {
+        self.code == SYS_SECCOMP && self.arch == arch::ARCH
+    }
+}
+
 /// SIGSYS came from a filter, and not from someone who sent it.
 const SYS_SECCOMP: c_int = 1;
 
@@ -54,8 +61,11 @@ pub(super) fn install() -> io::Result<()> {
     // On the thread's signal stack if it has one: the stack may be nearly full.
     action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
     // SAFETY: `on_refused` has the signature SA_SIGINFO asks for and only does what a signal
-    // handler may do. The set holds SIGSYS alone; it is written before it is read.
+    // handler may do. `set` holds SIGSYS alone; it is written before it is read.
     unsafe {
+        // No signal comes while it runs, which is a millisecond at most. Another handler could make a call that has to be
+        // answered too, and that one would end the process. And the signal stack may have no room for two.
+        libc::sigfillset(&mut action.sa_mask);
         if libc::sigaction(libc::SIGSYS, &action, std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -80,7 +90,60 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
             &mut *context.cast::<libc::ucontext_t>(),
         )
     };
-    let call = c_long::from(refused.call);
+    if refused.is_a_call() {
+        let arguments = arch::arguments(context);
+        if let Some(result) = answer(c_long::from(refused.call), arguments) {
+            return arch::answer(context, result);
+        }
+    }
+    name_and_die(refused, context)
+}
+
+/// For the calls that honest libraries make and that need not end the process. None for all others.
+fn answer(call: c_long, arguments: [u64; 6]) -> Option<c_int> {
+    // SAFETY: `on_refused` has both from the refused call.
+    let path = unsafe { path_of(call, &arguments) };
+    if path.is_some_and(is_dispensable) {
+        return Some(-libc::EACCES);
+    }
+    // `fstat` in the C library, versions 2.33 to 2.36. Not a rule of the filter, because
+    // that cannot see that the path is empty; with a path this call looks at any file.
+    if call == libc::SYS_newfstatat
+        && path == Some(b"")
+        && arguments[3] == libc::AT_EMPTY_PATH as u64
+    {
+        // SAFETY: the kernel writes to where the refused call wanted the answer, and checks
+        // the address.
+        let fstat = || unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) };
+        return Some(result_of(fstat));
+    }
+    // The C library asks this way whether it writes to a terminal.
+    if call == libc::SYS_ioctl && matches!(arguments[1], libc::TCGETS | TCGETS2) {
+        return Some(-libc::ENOTTY);
+    }
+    if call == libc::SYS_futex {
+        return futex_within_the_process(arguments);
+    }
+    None
+}
+
+/// The path that the call would have read.
+///
+/// # Safety
+///
+/// `arguments` are those of `call`, which this thread has made and which was refused. The path may be used until the
+/// thread goes on after it.
+unsafe fn path_of<'a>(call: c_long, arguments: &[u64; 6]) -> Option<&'a [u8]> {
+    let path = arguments[arch::path_argument(call)?] as *const c_char;
+    // SAFETY: the call that was refused would have read a path from there. If the pointer
+    // is wrong, the process ends by SIGSEGV instead of SIGSYS.
+    (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) }.to_bytes())
+}
+
+/// Apart from `on_refused`, so that a call that is answered needs no room for the line, nor time to make it.
+#[cold]
+#[inline(never)]
+fn name_and_die(refused: &Refused, context: &libc::ucontext_t) -> ! {
     let mut line = Line::default();
     if refused.code != SYS_SECCOMP {
         line.text(b"another process sent it SIGSYS");
@@ -89,36 +152,8 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         line.number(refused.call as u64, 10);
         line.text(b" in the way of another processor (32-bit), which the sandbox forbids");
     } else {
+        let call = c_long::from(refused.call);
         let arguments = arch::arguments(context);
-        let path = arch::path_argument(call).map(|index| arguments[index] as *const c_char);
-        // SAFETY: the call that was refused would have read a path from there. If the pointer
-        // is wrong, the process ends by SIGSEGV instead of SIGSYS.
-        let path = path
-            .filter(|path| !path.is_null())
-            .map(|path| unsafe { CStr::from_ptr(path) }.to_bytes());
-        if path.is_some_and(is_dispensable) {
-            return arch::answer(context, -libc::EACCES);
-        }
-        // `fstat` in the C library, versions 2.33 to 2.36. Not a rule of the filter, because
-        // that cannot see that the path is empty; with a path this call looks at any file.
-        if call == libc::SYS_newfstatat
-            && path == Some(b"")
-            && arguments[3] == libc::AT_EMPTY_PATH as u64
-        {
-            // SAFETY: the kernel writes to where the refused call wanted the answer, and checks
-            // the address.
-            let result = unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) };
-            let result = match result {
-                0 => 0,
-                // SAFETY: has no requirement.
-                _ => -unsafe { *libc::__errno_location() },
-            };
-            return arch::answer(context, result);
-        }
-        // The C library asks this way whether it writes to a terminal.
-        if call == libc::SYS_ioctl && matches!(arguments[1], libc::TCGETS | TCGETS2) {
-            return arch::answer(context, -libc::ENOTTY);
-        }
         line.text(b"it made the system call ");
         line.text(
             names::name(call)
@@ -128,7 +163,8 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         line.text(b" (number ");
         line.number(refused.call as u64, 10);
         line.text(b"), which the sandbox forbids; ");
-        if let Some(path) = path {
+        // SAFETY: both are from the refused call.
+        if let Some(path) = unsafe { path_of(call, &arguments) } {
             line.text(b"path ");
             line.text(path);
             line.text(b"; ");
@@ -141,6 +177,62 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
     }
     line.end();
     die()
+}
+
+/// Waiting and waking without the flag that says "within this process", which the filter wants. Two do so for whom that
+/// makes no difference: the C++ library of V8, where threads wait for the first one to make what all of them use
+/// (`__cxa_guard_acquire`), and `pthread_join`.
+///
+/// So this does the same with the flag. But the kernel wakes `pthread_join` without it, when the thread has ended, and
+/// that does not come here. So nobody sleeps for long: whoever waits this way has to look again after each time, since
+/// it may always be woken for nothing. A wait with a time limit is not among them, and is not done.
+///
+/// None if it is another one, or with a limit. That goes for a wait for some of the wakes only, and for a clock with a
+/// plain wait or a wake: the kernel has an error for most of these, and no library that we know makes them.
+fn futex_within_the_process(arguments: [u64; 6]) -> Option<c_int> {
+    let [place, operation, number, limit, _, bits] = arguments;
+    let moment = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    let operation = operation as c_int;
+    let is_for_any = operation & !libc::FUTEX_CLOCK_REALTIME == libc::FUTEX_WAIT_BITSET
+        && bits as c_int == libc::FUTEX_BITSET_MATCH_ANY;
+    let (operation, limit) = if operation == libc::FUTEX_WAKE {
+        (libc::FUTEX_WAKE, std::ptr::null())
+    } else if limit == 0 && (operation == libc::FUTEX_WAIT || is_for_any) {
+        // Without a limit both wait for the same, and are woken by the same.
+        (libc::FUTEX_WAIT, &raw const moment)
+    } else {
+        return None;
+    };
+    let operation = operation | libc::FUTEX_PRIVATE_FLAG;
+    let result = result_of(|| {
+        // SAFETY: the kernel checks `place`, and `moment` lives until the call is over.
+        unsafe { libc::syscall(libc::SYS_futex, place, operation, number, limit) }
+    });
+    Some(if result == -libc::ETIMEDOUT {
+        0
+    } else {
+        result
+    })
+}
+
+/// What the kernel answers to a call: a value, or an error number below zero. Leaves `errno` as the thread had it, which
+/// this handler has interrupted and which may still want to read it.
+fn result_of(call: impl FnOnce() -> c_long) -> c_int {
+    // SAFETY: the place is that of this thread and lives as long as it does. The C library writes there during the call, so
+    // there is no reference to it.
+    unsafe {
+        let errno = libc::__errno_location();
+        let before = errno.read();
+        let result = match call() {
+            -1 => -errno.read(),
+            result => result as c_int,
+        };
+        errno.write(before);
+        result
+    }
 }
 
 const TCGETS2: u64 = 0x802c_542a;

@@ -23,6 +23,7 @@ import { numberOf } from "../src/tenant-number.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
+import { numbersAre, sameNumber } from "./tenants.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -84,6 +85,21 @@ test("an end of a run that was taken back before it was sent", time, async (t) =
   assert.match(result.reason, /\(unknown-run\)/);
 });
 
+test("pieces of a word about a run that was not sent yet are not kept when that run is taken back", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxRuns: 2 }), starterOf("ends the next run too"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  const host = { ask: () => controller.abort() };
+  const [first, second, third] = [pool.run(request()), pool.run(request({ host })), pool.run(request({ signal: controller.signal }))];
+  assert.equal((await first).status, "ok");
+  const result = await second;
+  await third;
+  assert.deepEqual(seen.wrong, []);
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(unknown-run\)/);
+});
+
 test("calls whose answers nobody reads do not pile up", time, async (t) => {
   const run = open(t, "calls");
   let calls = 0;
@@ -93,6 +109,80 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("a call that crosses the cancel of its run on the way is no fault, and calls no function", time, async (t) => {
+  const run = open(t, "calls across a cancel");
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort(), new Promise(() => {})) };
+  const result = await run({ host, signal: controller.signal });
+  assert.ok(result.status === "cancelled");
+  assert.deepEqual([calls, result.callsNotSent], [1, 1]);
+  // In the same process: in another one it would be the first, and call.
+  assert.equal((await run()).status, "ok");
+});
+
+test("a function that cancels the run is the last one it calls, also of those that came with it", time, async (t) => {
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort()) };
+  const result = await open(t, "calls twice")({ host, signal: controller.signal });
+  assert.ok(result.status === "cancelled");
+  assert.deepEqual([calls, result.callsNotSent], [1, 1]);
+});
+
+test("calls after a cancel count beside answers that nobody reads", time, async (t) => {
+  const controller = new AbortController();
+  let calls = 0;
+  // Larger than a pipe holds. The second call cancels.
+  const host = { ask: () => (++calls === 2 ? controller.abort() : byPipe(10 << 20)) };
+  const result = await open(t, "holds and calls")({ host, signal: controller.signal, limits: { hostCalls: 2 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  assert.equal(calls, 2);
+});
+
+test("a cancelled program calls no function any more, and not without end", time, async (t) => {
+  const run = open(t, "calls on after a cancel");
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort()) };
+  const result = await run({ host, signal: controller.signal, limits: { hostCalls: 4 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  assert.equal(calls, 1);
+});
+
+test("an answer to a cancelled program is not made: no room in the file, and no shared bytes on their way", time, async (t) => {
+  // The first worker of a service tells whether there are files.
+  const pool = new Pool(readPoolOptions({}), starterOf("calls once"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const shared = pool.shareBytes(() => new Uint8Array(1 << 20));
+  for (const cancelled of ["never", "before", "while it is read"]) {
+    const isCancelled = cancelled !== "never";
+    const controller = new AbortController();
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<unknown>();
+    const host = { ask: () => (asked.resolve(), answer.promise) };
+    const result = pool.run(request({ tenant: cancelled, host, signal: controller.signal }));
+    await asked.promise;
+    if (cancelled === "before") controller.abort();
+    const value = [shared, new Uint8Array(100_000), 0];
+    if (cancelled === "while it is read") Object.defineProperty(value, 2, { get: () => controller.abort() });
+    answer.resolve(value);
+    await new Promise((resolve) => setImmediate(resolve));
+    const worker = [...pool.state.processes].find(({ domain }) => domain === cancelled)!;
+    const { file, held, runs } = worker.state;
+    assert.equal(controller.signal.aborted, isCancelled);
+    if (process.platform === "linux") assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1, cancelled);
+    assert.equal(held.size, isCancelled ? 0 : 1, cancelled);
+    assert.equal([...runs.values()][0]!.untaken > 0, !isCancelled, cancelled);
+    worker.end();
+    assert.equal((await result).status, "lost");
+  }
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
@@ -191,6 +281,16 @@ test("no sandbox, no run", time, async (t) => {
   });
 });
 
+test("a worker that was ready cannot say later that nothing ran", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starterOf("no sandbox any more"));
+  t.after(() => pool.close(true));
+  // Also not of the runs of others.
+  for (const result of await Promise.all(["a", "b"].map((tenant) => pool.run(request({ tenant }))))) {
+    assert.ok(result.status === "lost" && !result.alone);
+    assert.match(result.reason, /\(out-of-order\)/);
+  }
+});
+
 // No program can bring this about: the third process has no other run.
 test("a run that every process hands back is given up after the third", time, async (t) => {
   const run = open(t, "leaves");
@@ -266,15 +366,16 @@ test("a process may take runs after one that ended at a limit, and leave for tha
   await closed;
   const fourth = starts.mock.calls.filter(({ arguments: [{ order }] }) => order === 4);
   assert.deepEqual([fourth.length, (fourth[2]!.this as WorkerProcess).taken], [3, 1]);
+  assert.ok(starts.mock.calls.every(({ arguments: [run] }) => !run.foundNoRoom), "what had not begun did not lack room");
   assert.deepEqual(seen.wrong, []);
 });
 
 /** A process of its own, whose clock the test sets. */
-function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
+function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}, isForOne = false) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
-  const worker = new WorkerProcess(lonely(t, name), false, "a", owner);
+  const worker = new WorkerProcess(lonely(t, name), false, "a", owner, undefined, isForOne);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -362,9 +463,9 @@ test("a run has no time from one that came later and is still on its way", time,
 
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
 test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
-  const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
   const starts = watchStarts(t);
-  const start = (name: string) => {
+  const start = (name: string, trustedCode = "") => {
+    const request = readPrepareOptions({ trustedCode, limits: { wallMs: 5_000 } });
     const gone = Promise.withResolvers<void>();
     const setup = new Setup(lonely(t, name), request, () => gone.resolve());
     setup.start();
@@ -390,8 +491,9 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   }
   const unlocked = start("no sandbox");
   await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
-  const early = start("early");
-  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
+  // Larger than a pipe holds, so that it cannot all be under way.
+  const early = start("early", " ".repeat(10 << 20));
+  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. .*\(unknown-run\)/ });
   const full = start("full");
   await assert.rejects(full.setup.result, {
     code: "ISOTAPE_SETUP_FAILED",
@@ -502,6 +604,58 @@ test("a process in which a program goes on after its end has 10 seconds to say w
   assert.deepEqual(heard, [true, "a"]);
 });
 
+test("a run whose forms are being made keeps its place among those of its tenant, and nobody else's", time, async (t) => {
+  const options = readPoolOptions({ placement: "shared-process", maxProcesses: 1, maxRunsPerTenant: 1, maxRuns: 1 });
+  const pool = new Pool(options, starterOf("makes forms"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const { turns } = pool.state;
+  // Its result is there before the forms are.
+  assert.equal((await pool.run(request())).status, "ok");
+  const second = pool.run(request());
+  const waits = () => turns.tenants.get("a")!.next !== undefined;
+  assert.deepEqual([waits(), turns.running], [true, 0]);
+  assert.equal((await pool.run(request({ tenant: "b" }))).status, "ok");
+  // The worker has said that the thread is back.
+  assert.equal((await second).status, "ok");
+});
+
+test("a process that makes forms stays for the next run of its tenant if that is ahead of the others", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1, maxRunsPerTenant: 1 }), starterOf("makes forms for a while"));
+  t.after(async () => {
+    await pool.close(true);
+    assert.deepEqual(seen.wrong, []);
+  });
+  const seen = watchSteps(t);
+  const ends: string[] = [];
+  const run = async (name: string, tenant: string) => {
+    assert.equal((await pool.run(request({ tenant }))).status, "ok");
+    ends.push(name);
+  };
+  const first = run("a1", "a");
+  const [process] = pool.state.processes;
+  const second = run("a2", "a").then(() => assert.equal(process!.taken, 2, "in the same process"));
+  await Promise.all([first, second, run("b", "b")]);
+  assert.deepEqual(ends, ["a1", "a2", "b"]);
+});
+
+test("a process that makes forms has a minute for it", time, async (t) => {
+  const { worker, run, owner, early, late, gone } = lone(t, "makes forms");
+  const heard: unknown[] = [];
+  owner.freed = (_process, _run, stays) => heard.push(stays);
+  owner.back = (tenant) => heard.push(tenant);
+  assert.equal((await run.result).status, "ok");
+  early(59_000);
+  assert.deepEqual([heard, worker.isEnding], [[true], false]);
+  late(60_100);
+  assert.equal(worker.isEnding, true);
+  await gone;
+  assert.deepEqual(heard, [true, "a"]);
+});
+
 test("a program that is gone before its run gives up its place counts once", time, async (t) => {
   const host = { ask: () => byPipe(10 << 20) };
   const { worker, run, owner, late, gone } = lone(t, "holds and comes back", { host, limits: { wallMs: 100_000 } });
@@ -555,7 +709,7 @@ test("a process gains no time for a program that goes on by saying late that it 
   await gone;
 });
 
-test("a run that waits for a program to be gone keeps the service alive, and nothing does after that", time, () => {
+test("a run that waits for a thread to be back keeps the service alive, and nothing does after that", time, () => {
   const script = `
     import { workerBinary } from "../src/binary.ts";
     import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -568,12 +722,14 @@ test("a run that waits for a program to be gone keeps the service alive, and not
     await new Promise((resolve) => setImmediate(resolve));
     console.log((await run()).status);
   `;
-  const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script, attacker("is late")], {
-    encoding: "utf8",
-    cwd: import.meta.dirname,
-    timeout: 10_000,
-  });
-  assert.deepEqual({ stdout, status }, { stdout: "limit\nok\n", status: 0 });
+  for (const [name, first] of [["is late", "limit"], ["makes forms for a while", "ok"]] as const) {
+    const { stdout, status } = spawnSync(process.execPath, ["--input-type=module", "-e", script, attacker(name)], {
+      encoding: "utf8",
+      cwd: import.meta.dirname,
+      timeout: 10_000,
+    });
+    assert.deepEqual({ stdout, status }, { stdout: `${first}\nok\n`, status: 0 }, name);
+  }
 });
 
 test("a program that goes on takes a place of its tenant until its thread is back, and none from the others", time, async (t) => {
@@ -633,6 +789,22 @@ test("the places of a program that goes on are nobody else's until its thread is
     await pool.close(true);
     assert.deepEqual(seen.wrong, []);
   }
+});
+
+test("a thread that makes forms keeps no places: it reads nothing there any more", needsFile, async (t) => {
+  const seen = watchSteps(t);
+  const pool = new Pool(readPoolOptions({}), starterOf("makes forms"));
+  t.after(() => pool.close(true));
+  // The first worker of a service tells whether there are files.
+  assert.equal((await pool.run(request())).status, "ok");
+  const run = pool.run(request({ tenant: "b", input: new Uint8Array(100_000) }));
+  const worker = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+  const places = () => worker.state.file!.state.places.length;
+  assert.equal(places(), 1);
+  assert.equal((await run).status, "ok");
+  assert.deepEqual([worker.state.staying.size, places()], [1, 0]);
+  await pool.close(true);
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("a process that is worn out when its last run is gone is ended at once", time, async (t) => {
@@ -721,6 +893,95 @@ test("a process of one run alone marks nobody, whatever it says", time, async (t
   // It says this after the other.
   await until(() => own!.state.leavingSince < Infinity);
   assert.deepEqual([shared!.wornBy, own!.wornBy], [numberOf("a"), undefined]);
+});
+
+/** A pool with one process for all, which this worker is. */
+function sharedBy(t: TestContext, name: string, more: { readonly mostTenants?: number } = {}) {
+  const pool = new Pool({ ...readPoolOptions({ placement: "shared-process", maxProcesses: 1 }), ...more }, starterOf(name));
+  const seen = watchSteps(t);
+  const all = () => [...pool.state.processes];
+  t.after(async () => {
+    const closed = pool.close(true);
+    for (const process of all()) process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  return { all, pool, run: (tenant: string, code = "") => pool.run(request({ tenant, code, limits: { wallMs: 100_000 } })) };
+}
+
+test("a process that is worn out by a tenant it was never sent has broken the protocol", time, async (t) => {
+  const { all, run } = sharedBy(t, "worn out by nobody");
+  const results: Promise<RunResult>[] = [];
+  const left: number[] = [];
+  for (let round = 0; round < 4; round++) {
+    results.push(run("b"), run("a"));
+    const process = all().at(-1)!;
+    await until(() => process.isLeaving || !all().includes(process));
+    left.push(all().filter(({ isEnding }) => !isEnding).length);
+  }
+  assert.deepEqual(left, [0, 0, 0, 0], "a process goes on after that");
+  for (const result of await Promise.all(results)) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /^isotape ended the worker process\. .*\(unknown-tenant\)/);
+  }
+});
+
+for (const [what, first, gone] of [["", "x", "a"], [" though it had another number there", ...sameNumber()]] as const) {
+  test(`a process may be worn out by a tenant of which nothing is left in it${what}`, time, async (t) => {
+    const { all, run } = sharedBy(t, "worn out by one that is gone");
+    void run(first);
+    // More than a process keeps of the texts of one tenant.
+    assert.equal((await run(gone, " ".repeat(9 << 20))).status, "ok");
+    const [process] = all();
+    assert.deepEqual([...process!.state.tenants.keys()], [first]);
+    void run("b");
+    await until(() => process!.isLeaving);
+    assert.equal(process!.wornBy, numberOf(gone));
+    assert.equal(process!.isEnding, false);
+  });
+}
+
+test("a number in a process stays that of the tenant that had it there first", time, async (t) => {
+  numbersAre(t, { first: 7, second: 7, third: 8 });
+  const { all, run } = sharedBy(t, "worn out by one that is gone");
+  void run("first");
+  // It is called 8 there, and nothing of it is left when the third one comes.
+  assert.equal((await run("second", " ".repeat(9 << 20))).status, "ok");
+  void run("third");
+  const [process] = all();
+  await until(() => process!.isLeaving);
+  assert.equal(process!.wornBy, 7);
+  assert.deepEqual([...process!.state.tenants.values()].map(({ number }) => number), [7, 9]);
+});
+
+test("a process that has had as many tenants as it may can still be worn out by one of them", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by one that is gone", { mostTenants: 3 });
+  void run("a");
+  assert.equal((await run("b")).status, "ok");
+  void run("c");
+  const [process] = all();
+  await until(() => process!.wornBy !== undefined);
+  assert.deepEqual([process!.wornBy, [...pool.state.turns.marked]], [numberOf("b"), [numberOf("b")]]);
+  void run("b");
+  assert.ok(all().at(-1)!.isForOne);
+});
+
+for (const isForOne of [false, true]) {
+  test(`a process of one ${isForOne ? "run alone" : "tenant"} cannot name another one`, time, async (t) => {
+    const { run, gone } = lone(t, "worn out by another", {}, isForOne);
+    const result = await run.result;
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+    await gone;
+  });
+}
+
+test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
+  const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });
+  for (const result of await Promise.all([run("a"), run("b")])) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+  }
 });
 
 // The starter ends such a process, or should.

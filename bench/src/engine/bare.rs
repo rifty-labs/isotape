@@ -2,7 +2,7 @@
 //! up by `isotape-core`, because V8's own settings are part of the work: the flags, its threads,
 //! the sizes of the heap. Everything else isotape does is what we measure.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use crate::sys::{self, SharedBytes};
 pub struct Bare {
     limits: isotape_core::Limits,
     has_clock: bool,
+    calls_host: bool,
     snapshot: Option<&'static [u8]>,
 }
 
@@ -23,9 +24,19 @@ pub struct Program {
     form: Option<OnceCell<Vec<u8>>>,
 }
 
+/// What a program runs in. None has yet.
+struct Fresh {
+    context: v8::Global<v8::Context>,
+    isolate: v8::OwnedIsolate,
+}
+
 /// For [`now`], which V8 calls without a pointer to `Bare`.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static SHARED: OnceLock<Vec<SharedBytes>> = OnceLock::new();
+thread_local! {
+    /// The call of the host function that has no answer yet.
+    static CALL: Cell<Option<v8::Global<v8::PromiseResolver>>> = const { Cell::new(None) };
+}
 
 impl Side for Bare {
     const FLAGS: &'static [&'static str] = isotape_core::V8_FLAGS;
@@ -48,18 +59,12 @@ impl Side for Bare {
     }
 
     fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
-        (self.run_to_its_end(program).0, None)
+        (self.run_to_its_end(self.fresh(), program).0, None)
     }
 }
 
 impl Bare {
-    /// The result, and the moment it was there. The isolate went after that.
-    ///
-    /// It does not look for what only isotape refuses, such as a module without a default export or a
-    /// rejected promise that nobody waits for: isotape runs the same program, and fails there.
-    fn run_to_its_end(&self, program: &Program) -> (Option<String>, Duration) {
-        let Program { program, form } = program;
-        let known = form.as_ref().and_then(OnceCell::get);
+    fn fresh(&self) -> Fresh {
         let mut params = v8::CreateParams::default()
             .set_max_young_generation_size_in_bytes(self.limits.young_heap_bytes())
             .set_max_old_generation_size_in_bytes(self.limits.old_heap_bytes());
@@ -67,8 +72,28 @@ impl Bare {
             params = params.snapshot_blob(snapshot.into());
         }
         let mut isolate = v8::Isolate::new(params);
+        let context = {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            v8::Global::new(scope, context)
+        };
+        Fresh { context, isolate }
+    }
+
+    /// The result, and the moment it was there. The isolate went after that.
+    ///
+    /// It does not look for what only isotape refuses, such as a module without a default export or a
+    /// rejected promise that nobody waits for: isotape runs the same program, and fails there.
+    fn run_to_its_end(&self, fresh: Fresh, program: &Program) -> (Option<String>, Duration) {
+        let Program { program, form } = program;
+        let known = form.as_ref().and_then(OnceCell::get);
+        // In this order: the isolate has to go last.
+        let Fresh {
+            mut isolate,
+            context,
+        } = fresh;
         v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::new(scope, Default::default());
+        let context = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context);
         if self.has_clock {
             install_clock(scope);
@@ -128,6 +153,9 @@ impl Bare {
             let this = v8::undefined(scope).into();
             result = (function.call(scope, this, &[arrays.into()])).expect("the program runs");
         }
+        if self.calls_host {
+            result = run_with_host(scope, result.cast());
+        }
         assert!(
             result.is_undefined() || result.is_string(),
             "a program gives JSON or nothing"
@@ -149,8 +177,13 @@ impl Bare {
 }
 
 /// The baseline for isotape as a service sees it. The service has its result before the isolate is taken
-/// down, so here the time ends there, too.
-pub struct UntilResult(Bare);
+/// down, so here the time ends there, too. And as isotape makes an isolate before there is a run for it, this one does so
+/// too where it has the time: in the pause before each run, if the scenario [has those](scenarios::Measure::has_pauses).
+pub struct UntilResult {
+    bare: Bare,
+    makes_ahead: bool,
+    ahead: Option<Fresh>,
+}
 
 impl Side for UntilResult {
     const FLAGS: &'static [&'static str] = Bare::FLAGS;
@@ -158,16 +191,30 @@ impl Side for UntilResult {
     type Program = Program;
 
     fn start(scenario: &Scenario) -> Self {
-        Self(Bare::start(scenario))
+        Self::of(Bare::start(scenario), scenario)
     }
 
     fn program(&self, scenario: &Scenario, program: &scenarios::Program) -> Program {
-        self.0.program(scenario, program)
+        self.bare.program(scenario, program)
     }
 
     fn run(&mut self, program: &Program) -> (Option<String>, Option<Duration>) {
-        let (result, ended) = self.0.run_to_its_end(program);
+        let fresh = self.ahead.take().unwrap_or_else(|| self.bare.fresh());
+        let (result, ended) = self.bare.run_to_its_end(fresh, program);
+        if self.makes_ahead {
+            self.ahead = Some(self.bare.fresh());
+        }
         (result, Some(ended))
+    }
+}
+
+impl UntilResult {
+    fn of(bare: Bare, scenario: &Scenario) -> Self {
+        Self {
+            bare,
+            makes_ahead: scenario.measure.has_pauses(),
+            ahead: None,
+        }
     }
 }
 
@@ -212,6 +259,7 @@ impl Bare {
                 ..Default::default()
             },
             has_clock: scenario.has_clock,
+            calls_host: scenario.calls_host,
             snapshot: scenario.snapshot.as_deref().map(build_snapshot),
         }
     }
@@ -252,6 +300,43 @@ fn now(
 ) {
     let started = STARTED.get().expect("set at the start");
     result.set_double(started.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// Calls the function of a program that [calls the host](Scenario::calls_host), and answers its calls until its promise has
+/// the result. An answer comes when the program can do nothing more, as from a service.
+fn run_with_host<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    function: v8::Local<'s, v8::Function>,
+) -> v8::Local<'s, v8::Value> {
+    let host = v8::Object::new(scope);
+    let nothing = v8::Function::new(scope, nothing).expect("V8 makes a function");
+    let key = v8::String::new(scope, "nothing").expect("a short string");
+    host.set(scope, key.into(), nothing.into());
+    let undefined = v8::undefined(scope).into();
+    let promise = function.call(scope, undefined, &[undefined, host.into()]);
+    // V8 has done all that could be done when `call` and `resolve` return.
+    let promise = promise.expect("the program runs").cast::<v8::Promise>();
+    while let Some(call) = CALL.take() {
+        v8::scope!(let scope, scope);
+        let undefined = v8::undefined(scope).into();
+        v8::Local::new(scope, call).resolve(scope, undefined);
+    }
+    assert!(
+        promise.state() == v8::PromiseState::Fulfilled,
+        "the program did not run to its end"
+    );
+    promise.result(scope)
+}
+
+fn nothing(
+    scope: &mut v8::PinScope<'_, '_>,
+    _: v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    let call = v8::PromiseResolver::new(scope).expect("V8 makes a promise");
+    result.set(call.get_promise(scope).into());
+    let before = CALL.replace(Some(v8::Global::new(scope, call)));
+    assert!(before.is_none(), "the program waits for each answer");
 }
 
 fn map_all<'s>(
@@ -311,6 +396,33 @@ mod tests {
     #[should_panic(expected = "the program did not run to its end")]
     fn a_program_that_throws_is_not_taken_for_one_without_a_result() {
         run("throw 1; export default undefined");
+    }
+
+    /// Else isotape, which has done so, would look faster than bare V8.
+    #[test]
+    fn after_a_pause_the_isolate_is_there_before_the_run() {
+        LazyLock::force(&SIDE);
+        for (id, is_ready) in [
+            ("empty", false),
+            ("empty-after-pause", true),
+            ("native-call", true),
+        ] {
+            let scenario = scenarios::all().into_iter().find(|one| one.id == id);
+            let scenario = scenario.unwrap();
+            let bare = Bare {
+                limits: Default::default(),
+                has_clock: scenario.has_clock,
+                calls_host: scenario.calls_host,
+                snapshot: None,
+            };
+            let mut side = UntilResult::of(bare, &scenario);
+            let program = side.program(&scenario, &scenario.program);
+            // The second run takes what the first has made.
+            for _ in 0..2 {
+                side.run(&program);
+                assert_eq!(side.ahead.is_some(), is_ready, "{id}");
+            }
+        }
     }
 
     /// isotape reads none. A file the baseline reads for each isolate would hide overhead.

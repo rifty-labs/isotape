@@ -49,6 +49,10 @@ pub(crate) fn start() -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_started() -> bool {
+    THREAD.get().is_some()
+}
+
 /// A program has ended or has collected garbage. That can be anywhere on its stack, so this only wakes the thread: it
 /// neither allocates nor takes a lock.
 pub(crate) fn pages_were_left() {
@@ -112,7 +116,7 @@ pub fn look_after_kept_pages() -> bool {
     let Some(room) = heap::Room::ahead(0) else {
         return false;
     };
-    drop(counts::isolate(v8::CreateParams::default()));
+    heap::give_up(counts::isolate(v8::CreateParams::default()));
     drop(room);
     true
 }

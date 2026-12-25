@@ -14,6 +14,15 @@ User. isotape follows the newest `v8` crate. Cost: rifty's "as Node v24.16.0" no
 holds for text that V8 itself produces (error messages, stack frames); rifty records the
 differences.
 
+## 2026-12-25 V8 is built by us, from sources that are not ours
+
+User. The newest `v8` crate lacked fixes for dozens of published holes that the branch it came from already had, so
+isotape builds V8 from that branch itself, on GitHub, with the rest of the crate as it is. This is not the fork that
+`GOAL.md` excludes: V8's sources are those of V8 and Deno, compared by their hash, and a change of our own to them would need
+a new decision. Cost: whoever uses isotape trusts our build of V8 and no longer that of Deno, so each build is made twice,
+and its files are signed by GitHub and never changed; every batch of fixes is a build and a pull request; and between the end of one line of V8 and the first
+crate with the next, seven weeks last time, there is still nothing newer to build.
+
 ## 2026-12-23 Placement is chosen by the consumer
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
@@ -56,11 +65,12 @@ ways to its compiler have to be looked through again.
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
-document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand
-on the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is
-no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
-socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
-only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
+document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand on
+the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is no OS
+sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file, a socket, a
+call to the kernel's Mach part and a message to it are refused and that threads still work, and refuses to
+run, by name, if not. A break in any other rule only our tests on that version show, so each new macOS needs a
+run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
 
 ## 2026-12-24 A small process starts the workers
 
@@ -125,7 +135,7 @@ stay until its thread is back or its process has ended. To give programs the fil
 
 ## 2026-12-24 The worker says "no room" and never lets a run wait for a program that goes on
 
-Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and the
+Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and nearly all of it with arrays that it has made shorter, and the
 service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
 it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
 neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. That a process
