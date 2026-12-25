@@ -9,7 +9,7 @@ for (let turn = 0; turn < 4; turn++) {
   }
 }
 
-// In a service: how much they grew in the last minute.
+// These are since the start. In a service, subtract the numbers of a minute ago.
 const { runs, processesEndedForOthers } = isotape.counts(); // 12 and 10
 if (processesEndedForOthers > runs / 10) {
   console.warn('Many runs wait for a new process: raise maxProcesses');

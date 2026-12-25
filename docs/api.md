@@ -253,6 +253,8 @@ export interface Counts {
 }
 ```
 
+- **All this is for a `maxProcesses` of at least `maxRuns`, as by default.** With fewer, programs of different tenants also wait for each other to end, and with
+  `'shared-process'` for room in the heap, which these numbers do not show. Then raise it to `maxRuns` first, if you have the memory.
 - **Compare how much `processesEndedForOthers` and `runs` grew in the same time,** say in a minute: the numbers go on from the start of the
   `Isotape` and are never set back, so keep the last ones and subtract. If `processesEndedForOthers` hardly grew, `maxProcesses` is large
   enough. At more than one for each ten runs, raise it if you have the memory. That line is our advice, not a limit of anything.
@@ -264,7 +266,7 @@ export interface Counts {
   single tenant, if its programs [do not stop](#limits), [wear out](#placement) their process or leave [no room](#placement) in it while other runs of it go on: it
   then has several processes.
 - **`processesStarted` less `processesEndedForOthers`** is how many are still there or ended for any other reason: idle for `idleProcessMs`, crashed, worn
-  out, ended because of a program that did not stop, or there for a single run that had no room elsewhere. If that goes on growing with the runs, a larger
+  out, never up, ended because of a program that did not stop, or there for a single run that had no room elsewhere. If that goes on growing with the runs, a larger
   `maxProcesses` does not help, and a longer `idleProcessMs` only if your tenants pause for longer than that.
 - **With `'shared-process'`** the tenants share processes, so `processesEndedForOthers` stays near 0. `processesStarted` grows there for the reasons of the
   point before, and the numbers do not tell which it is.
@@ -281,7 +283,7 @@ for (let turn = 0; turn < 4; turn++) {
   }
 }
 
-// In a service: how much they grew in the last minute.
+// These are since the start. In a service, subtract the numbers of a minute ago.
 const { runs, processesEndedForOthers } = isotape.counts(); // 12 and 10
 if (processesEndedForOthers > runs / 10) {
   console.warn('Many runs wait for a new process: raise maxProcesses');
@@ -296,14 +298,17 @@ one of a group around that: then set `maxProcesses` yourself. Do that also if th
 `node:cluster`: each takes all of the memory for its own. So **the default differs from machine to machine.** Set a number if you want the
 same everywhere.
 
-- **An idle process** takes a few MiB, its own copy of the [shared bytes](#shared-bytes) and [prepared states](#prepared-environment) it has used, and for
+- **An idle process** takes a few MiB, its own copy of the [shared bytes](#shared-bytes) and [prepared states](#prepared-environment) it has used, source texts with their
+  compiled forms, what programs left behind, up to 256 MiB before isotape replaces the process, and for
   [about half a minute](#placement) the heaps of programs that have ended there: up to about 1 GiB with the default limits, if 8 programs of a tenant ran at once
   and each filled its heap, and up to 4 GiB with `'shared-process'`. Take as many places as you have tenants that are active within `idleProcessMs`, if that fits into your memory.
-- **More places do not let more programs run at once:** that is `maxRuns`. But hostile tenants can take up to four times as much memory with 256 places as with
+- **More places than `maxRuns` do not let more programs run at once.** But hostile tenants can take up to four times as much memory with 256 places as with
   64: with programs that do not stop, see the table in [memory to plan for](#isotape), and with the heaps that many of them leave within the same half minute.
 - **Your service pays for each place as well.** It keeps the source texts of a process in its own JavaScript heap until that process ends. They count for up to
   8 MiB for a tenant, and can take twice that there, because V8 may keep two bytes for a character that is sent as one. With the default placement that is up to 1 GiB
-  with 64 places, and 4 GiB with 256. If that heap is full, Node ends your service. So limit how large `code` and `modules` may be, or set a lower `maxProcesses`.
+  with 64 places, and 4 GiB with 256. If that heap is full, Node ends your service. A limit on the size of `code` does not prevent that: many
+  small programs of a tenant add up as well. Set a lower `maxProcesses`, or give Node a larger heap with `--max-old-space-size`
+  ([#345](https://github.com/rifty-labs/isotape/issues/345)).
 - **On Linux each process also takes 4 open files of your service:** about 1,030 with 256 places, and up to 1,024 more while you call `prepare`. If `ulimit -n`
   allows fewer, runs that need a new process fail, mostly with `ISOTAPE_WORKER_START_FAILED`, even while others are idle
   ([#341](https://github.com/rifty-labs/isotape/issues/341)).
