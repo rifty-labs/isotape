@@ -149,7 +149,7 @@ fn a_setup_has_no_web_assembly() {
         .assert_error("undefined");
 }
 
-/// Both ways to throw, and each way to read the message.
+/// With the message that V8 made for it, with none, and with that of another.
 const THROWS: [&str; 3] = [
     "throw thrown",
     "again(thrown, inJavaScript)",
@@ -200,7 +200,7 @@ fn a_program_is_asked_nothing_about_what_it_throws() {
 
 /// V8 copies a text to put a word before it. There is no room for a copy of most of these, and for only one of the last.
 #[test]
-fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
+fn a_long_text_that_is_thrown_is_copied_once_at_most() {
     for (thrown, begins) in [
         ("'ab'.repeat(6 << 20)", "abab"),
         // In one piece.
@@ -212,6 +212,11 @@ fn a_long_text_that_is_thrown_is_copied_once_at_a_time() {
         ("'a'.repeat(2 ** 29 - 24)", "aaaa"),
         // With its word it is just as long as that, and takes 1 GiB in one piece.
         ("'\\u0100'.repeat(2 ** 29 - 33)", "\u{100}\u{100}"),
+        // An error has its text as a string of its own.
+        (
+            "new Error('\\u0100'.repeat(2 ** 28))",
+            "Error: \u{100}\u{100}",
+        ),
         // Deep on one side, and on the other.
         (
             "(() => { let text = 'begin'.repeat(4); for (let i = 0; i < 100_000; i++) text += 'x'; return text })()",
