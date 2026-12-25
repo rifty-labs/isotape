@@ -1,6 +1,7 @@
 #[path = "x86_64.rs"]
 mod arch;
 mod filter;
+mod memory;
 mod names;
 mod report;
 
@@ -9,6 +10,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+
+pub(crate) use memory::OwnMemory;
 
 use crate::Unavailable;
 
@@ -47,21 +50,25 @@ pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unav
 }
 
 /// See [`crate::lock_down`].
-pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<(), Unavailable> {
+pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<OwnMemory, Unavailable> {
+    let memory = OwnMemory::open().map_err(Unavailable::Proc)?;
     // SAFETY: the contract is the same.
-    unsafe { lock(false) }
+    unsafe { lock(Some(&memory))? };
+    Ok(memory)
 }
 
 /// See [`crate::lock_starter`].
 pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
     // SAFETY: the contract is the same.
-    unsafe { lock(true) }
+    unsafe { lock(None) }
 }
 
+/// A worker brings what it reads its own memory by, the starter nothing.
+///
 /// # Safety
 ///
 /// See [`crate::lock_down`].
-unsafe fn lock(is_starter: bool) -> Result<(), Unavailable> {
+unsafe fn lock(worker: Option<&OwnMemory>) -> Result<(), Unavailable> {
     let failed = |what| move |error| Unavailable::Setting { what, error };
 
     // Through the thread that asks for it the kernel ties the process to its parent, below.
@@ -78,7 +85,7 @@ unsafe fn lock(is_starter: bool) -> Result<(), Unavailable> {
     // No core dump, and nothing to read for other processes of the same user.
     set(libc::PR_SET_DUMPABLE, 0).map_err(failed("PR_SET_DUMPABLE"))?;
     // The starter has to end its workers before it ends, and learns from its orders when to.
-    if !is_starter {
+    if worker.is_some() {
         set(libc::PR_SET_PDEATHSIG, libc::SIGKILL).map_err(failed("PR_SET_PDEATHSIG"))?;
     }
 
@@ -86,14 +93,13 @@ unsafe fn lock(is_starter: bool) -> Result<(), Unavailable> {
     let environment = environment().map_err(Unavailable::Proc)?;
 
     // The filter of the starter answers with errors, and sends no signal.
-    if !is_starter {
+    if worker.is_some() {
         report::install().map_err(failed("a handler for SIGSYS"))?;
     }
     set(libc::PR_SET_NO_NEW_PRIVS, 1).map_err(failed("PR_SET_NO_NEW_PRIVS"))?;
-    install_filter(&if is_starter {
-        filter::program_of_starter()
-    } else {
-        filter::program(process)
+    install_filter(&match worker {
+        Some(memory) => filter::program(process, memory.descriptor()),
+        None => filter::program_of_starter(),
     })?;
 
     // SAFETY: the caller promises that nobody else uses the environment.

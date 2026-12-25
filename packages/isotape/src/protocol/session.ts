@@ -123,6 +123,8 @@ export class Session {
   #stage: "nothing" | "ready" | "unavailable" = "nothing";
   #leaving = false;
   #wornOut = false;
+  /** And has said whose programs did it. */
+  #isKnownByWhom = false;
   #broken: { readonly error: unknown } | undefined;
 
   /** `sharedBytesId` finds the handles in what host functions return. */
@@ -285,7 +287,7 @@ export class Session {
         if (id !== 0 || this.#leaving) throw new ProtocolError("out-of-order");
         return 0;
       case Kind.wornOut:
-        if (id !== 0 || !this.#takesMore) throw new ProtocolError("out-of-order");
+        if (id !== 0 || this.#leaving || this.#isKnownByWhom) throw new ProtocolError("out-of-order");
         return WORN_OUT_ROOM;
       case Kind.back:
         if (!this.#staying.has(id)) throw new ProtocolError("unknown-run");
@@ -329,7 +331,10 @@ export class Session {
       case Kind.wornOut: {
         const tenant = readWornOut(body);
         this.#noPieces(Kind.wornOut);
+        // First it may not know by whom, and then say it.
+        if (this.#wornOut && tenant === 0) throw new ProtocolError("out-of-order");
         this.#wornOut = true;
+        this.#isKnownByWhom = tenant !== 0;
         return { type: "worn-out", tenant };
       }
       case Kind.back:

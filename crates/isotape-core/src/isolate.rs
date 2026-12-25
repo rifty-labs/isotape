@@ -18,7 +18,7 @@ use crate::engine;
 use crate::heap::{self, After, Share};
 use crate::limits::Limits;
 use crate::lost::Lost;
-use crate::malloc;
+use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
@@ -169,6 +169,23 @@ pub(crate) struct RunIsolate {
     pages: pages::Owner,
     heap: heap::Inside,
     memory: malloc::Owner,
+    is_here: IsHere,
+}
+
+/// The isolate of a program is there, and with it what the program holds. Goes after all of that.
+struct IsHere(Arc<Account>);
+
+impl IsHere {
+    fn new(account: &Arc<Account>, buffers: &Arc<Budget>) -> Self {
+        account.isolate_comes(buffers);
+        Self(account.clone())
+    }
+}
+
+impl Drop for IsHere {
+    fn drop(&mut self) {
+        self.0.isolate_goes();
+    }
 }
 
 impl RunIsolate {
@@ -229,6 +246,7 @@ impl RunIsolate {
             snapshot,
             pages,
         } = blank;
+        let is_here = IsHere::new(&running.control.memory, &array_buffers);
         let watched = Rc::new(Watched {
             running,
             array_buffers,
@@ -256,6 +274,7 @@ impl RunIsolate {
             pages,
             heap,
             memory,
+            is_here,
         }
     }
 
@@ -299,7 +318,7 @@ impl RunIsolate {
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
         drop((self.pages, self.heap, self.memory));
-        std::mem::forget((self.isolate, self.watched, self._snapshot));
+        std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
     }
 }
 

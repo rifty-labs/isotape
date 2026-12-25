@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::{ptr, thread};
 
-use isotape_sandbox::{Act, Closed, Unavailable, check, do_and_tell, end_within, try_out};
+use isotape_sandbox::{
+    Act, Closed, OwnMemory, Unavailable, check, do_and_tell, end_within, try_out,
+};
 use mach2::exception_types::{EXC_MASK_BREAKPOINT, EXC_MASK_CRASH};
 use mach2::message::{
     MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_RCV_MSG, MACH_RCV_TIMED_OUT,
@@ -48,6 +50,7 @@ pub fn main() -> ExitCode {
             every_mach_call,
             catches_faults,
             libraries,
+            own_memory,
             time_zone,
             cannot_lock,
             wrong_thread,
@@ -77,6 +80,7 @@ pub fn main() -> ExitCode {
             others_cannot_read_its_environment,
             the_environment_is_gone_from_memory,
             it_leaves_no_core_dump,
+            it_can_ask_how_much_memory_it_has,
             threads_from_before_and_after_are_locked,
             a_file_open_during_the_lock_stays_with_its_thread,
             no_call_is_open_that_is_not_listed_here,
@@ -1465,6 +1469,21 @@ fn no_mach_call_is_open_that_is_not_listed_here() {
 
 // What still works.
 
+fn own_memory(_: &[String]) {
+    let mut memory = lock(&[]);
+    let before = memory.held().unwrap();
+    // A release build leaves them out else.
+    let bytes = std::hint::black_box(vec![1_u8; 64 << 20]);
+    let with_them = memory.held().unwrap();
+    assert!(with_them > before, "{before} {with_them}");
+    drop(bytes);
+    say("asked");
+}
+
+fn it_can_ask_how_much_memory_it_has() {
+    run("own_memory", &[]).assert_ok("asked\n");
+}
+
 fn libraries(_: &[String]) {
     lock(&[]);
     // SAFETY: `time` and `now` are alive during the calls.
@@ -1557,7 +1576,7 @@ fn cannot_lock(args: &[String]) {
     say(&format!("{error:?}\n{error}"));
 }
 
-fn lock_down(closed: Closed) -> Result<(), Unavailable> {
+fn lock_down(closed: Closed) -> Result<OwnMemory, Unavailable> {
     // SAFETY: nothing here uses the environment.
     unsafe { isotape_sandbox::lock_down(closed) }
 }

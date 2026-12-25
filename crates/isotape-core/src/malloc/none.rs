@@ -17,3 +17,6 @@ pub(super) fn cache_per_thread() -> bool {
 }
 
 pub(super) fn empty_cache() {}
+
+pub(crate) const KEPT_BY_A_THREAD: usize = 0;
+pub(crate) const HELPERS_KEEP: usize = 0;

@@ -8,7 +8,7 @@ use std::panic::catch_unwind;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 
-use isotape_sandbox::{Closed, Unavailable};
+use isotape_sandbox::{Closed, OwnMemory, Unavailable};
 
 /// What a copy does, given the arguments its test passed.
 pub type Inside = fn(&[String]);
@@ -72,8 +72,8 @@ pub fn main_with(
 
 /// Locks this process, which has one thread, with stdin, stdout and stderr kept, as well as `others`.
 #[allow(dead_code, reason = "V8 has threads before the lock")]
-pub fn lock(others: &[BorrowedFd<'_>]) {
-    lock_after(close(others));
+pub fn lock(others: &[BorrowedFd<'_>]) -> OwnMemory {
+    lock_after(close(others))
 }
 
 /// The first half of [`lock`], for a process that is to have threads before the second.
@@ -81,9 +81,9 @@ pub fn close(others: &[BorrowedFd<'_>]) -> Closed {
     try_close(others).unwrap()
 }
 
-pub fn lock_after(closed: Closed) {
+pub fn lock_after(closed: Closed) -> OwnMemory {
     // SAFETY: the insides do not use the environment after this.
-    unsafe { isotape_sandbox::lock_down(closed) }.unwrap();
+    unsafe { isotape_sandbox::lock_down(closed) }.unwrap()
 }
 
 pub fn try_close(others: &[BorrowedFd<'_>]) -> Result<Closed, Unavailable> {

@@ -47,7 +47,7 @@ pub enum Message {
     Call(Call),
     Ended(u32, Ended),
     Leaving,
-    /// The tenant that left the most.
+    /// The tenant that left the most, or 0.
     WornOut(u32),
     /// The run, and how many bytes of answers its program has taken.
     Taken(u32, u32),
@@ -496,6 +496,23 @@ impl Service {
     pub fn end_of(&mut self, run: u32) -> Ended {
         self.wait(|message| match message {
             Message::Ended(id, ended) if id == run => Ok(ended),
+            other => Err(other),
+        })
+    }
+
+    /// Waits until the worker says that it is worn out, and by whom.
+    #[track_caller]
+    pub fn worn_out(&mut self) -> u32 {
+        self.wait(|message| match message {
+            Message::WornOut(by) => Ok(by),
+            other => Err(other),
+        })
+    }
+
+    #[track_caller]
+    pub fn first_end_of(&mut self, runs: &[u32]) -> (u32, Ended) {
+        self.wait(|message| match message {
+            Message::Ended(id, ended) if runs.contains(&id) => Ok((id, ended)),
             other => Err(other),
         })
     }

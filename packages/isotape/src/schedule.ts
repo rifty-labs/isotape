@@ -1,4 +1,5 @@
 import { Line } from "./line.ts";
+import { Separated } from "./separated.ts";
 import { numberOf } from "./tenant-number.ts";
 
 /** What all heaps of one process may take together; docs/protocol.md, "Heap". */
@@ -196,6 +197,8 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
    * and not by who meant to, so it must cost no more than time: for each run the start of a process, and compiling anew.
    */
   marked: ReadonlySet<number> = new Set();
+  /** The same goes for their runs, for a while. */
+  readonly separated = new Separated();
   /** Runs that have a place in a process. */
   running = 0;
   /** How many runs have ever started. */
@@ -313,6 +316,7 @@ export interface Waiting<R, P> {
   readonly tenants: { get(name: string): Tenant<R> | undefined };
   readonly open: { get(domain: string): readonly P[] | undefined };
   readonly marked: { readonly size: number; has(tenant: number): boolean };
+  readonly separated: { readonly size: number; has(tenant: number): boolean };
   readonly running: number;
   readonly starts: number;
   readonly kept: Kept<R, P> | undefined;
@@ -393,7 +397,10 @@ export function nextStep<R extends Work, P extends Place>(
   for (const tenant of waiting.line) {
     if (tenant.running >= rules.maxRunsPerTenant) continue;
     const next = tenant.next!;
-    let isAlone = needsOwn(next, rules) || (waiting.marked.size > 0 && waiting.marked.has(tenant.number));
+    let isAlone =
+      needsOwn(next, rules) ||
+      (waiting.marked.size > 0 && waiting.marked.has(tenant.number)) ||
+      (waiting.separated.size > 0 && waiting.separated.has(tenant.number));
     // Nothing to add up with the default options, or if none of its runs is at work.
     if (rules.shared && !isAlone && mostHeapMiB < Infinity && tenant.running > 0) {
       const has = heapIn(waiting, tenant);

@@ -10,8 +10,10 @@ const KEY = crypto.randomBytes(16);
  *
  * Two of 4 billion can still be the same. Those that are in a process at a time get different ones there, see `#tenant` in
  * process.ts. Otherwise it costs the wrong tenant what a mark costs, see `marked` in schedule.ts.
+ *
+ * Never 0, which is no tenant: see `worn-out` in docs/protocol.md.
  */
 export function numberOf(tenant: string): number {
   // UTF-16, because UTF-8 makes different lone surrogates one.
-  return crypto.createHash("sha256").update(KEY).update(tenant, "utf16le").digest().readUInt32LE(0);
+  return crypto.createHash("sha256").update(KEY).update(tenant, "utf16le").digest().readUInt32LE(0) || 1;
 }

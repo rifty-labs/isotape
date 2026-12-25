@@ -129,6 +129,7 @@ mod output;
 mod own_script;
 mod pages;
 mod platform;
+mod process;
 mod program;
 mod run;
 mod setup;
@@ -165,6 +166,9 @@ pub use lost::Lost;
 pub use outcome::GuestError;
 #[doc(hidden)]
 pub use pages::{javascript_code, javascript_code_reserved};
+pub use process::bound_process;
+#[doc(hidden)]
+pub use process::bound_process_at;
 pub use program::{Answer, Answered, Input, Program};
 #[doc(hidden)]
 pub use run::has_its_threads;

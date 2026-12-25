@@ -30,7 +30,7 @@ use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
 use crate::program::Program;
 use crate::run::{self, Running};
-use crate::{Lost, Snapshot, counts, json, kept_pages, wasm, watchdog};
+use crate::{Lost, Snapshot, counts, json, kept_pages, process, wasm, watchdog};
 
 /// With [`KeepReady::Auto`] a state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
 /// V8 stores a row of the same value as one number, so 400 KB can be 400 MiB.
@@ -56,6 +56,8 @@ pub(crate) struct Spare {
     blank: Blank,
     /// What V8 has opened for its state.
     pieces: Option<heap::Pieces>,
+    /// The part of the bound of the process that is for its state. A run has its own.
+    ahead: Option<process::Ahead>,
     /// The next one is not made before this one is gone, or a run's.
     _reserved: Reserved,
 }
@@ -66,6 +68,9 @@ impl Spare {
         share.has_isolate();
         if let Some(pieces) = self.pieces {
             pieces.give_to(share);
+        }
+        if let Some(ahead) = self.ahead {
+            ahead.give();
         }
         (self.context, self.blank)
     }
@@ -590,6 +595,8 @@ impl Spare {
         }
         let room = room?;
         let pieces = is_from_a_state.then(heap::Pieces::note);
+        let fills = snapshot.as_ref().map(Snapshot::fills);
+        let ahead = fills.map(process::Ahead::new);
         let mut blank = Blank::ahead(heap_bytes, array_buffer_bytes, snapshot);
         let is_full = Cell::new(false);
         let data = std::ptr::from_ref(&is_full).cast_mut().cast();
@@ -622,6 +629,7 @@ impl Spare {
             context,
             blank,
             pieces,
+            ahead,
             _reserved: reserved,
         };
         if is_full.get() {

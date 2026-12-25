@@ -451,19 +451,83 @@ pub(super) fn empty_cache() {
     thread_cache::empty();
 }
 
-/// How many blocks a thread keeps at most of each size up to 128 bytes, of each up to 256, and of each up to 512.
-#[cfg(test)]
-const CACHED: [usize; 3] = if cfg!(target_os = "macos") {
-    [38, 19, 9]
+/// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
+/// each. All that is said about full caches follows from this.
+/// `kDefaultLargeSizeThreshold`, `kDefaultMultiplier` and `SetGlobalLimits` in `thread_cache.h` and `.cc`. On macOS we ask
+/// for [fewer](thread_cache::FEWER).
+const CACHED: [(usize, usize, usize, usize); 3] = if cfg!(target_os = "macos") {
+    [(16, 128, 16, 38), (144, 256, 16, 19), (320, 512, 64, 9)]
 } else {
-    [128, 64, 32]
+    [(16, 128, 16, 128), (144, 256, 16, 64), (320, 512, 64, 32)]
 };
 
-/// What a thread keeps at most of blocks it has freed, in bytes. The sizes are 16 bytes apart up to 256, and 64 above.
+/// A page of the system, for this `malloc`.
+const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    16 * 1024
+} else {
+    4 * 1024
+};
+
+/// The run of pages that blocks of `size` are cut from: it goes back when none of them is in use. 4 to 16 pages, the
+/// first number of them that leaves next to nothing over. `None` for some sizes: they get the one that leaves the least.
+/// `ComputeSystemPagesPerSlotSpan` in `partition_bucket.cc`.
+const fn run_of(size: usize) -> Option<usize> {
+    let mut fours = 1;
+    while fours <= 4 {
+        let run = fours * 4 * PAGE;
+        if run % size * 50 <= PAGE {
+            return Some(run);
+        }
+        fours += 1;
+    }
+    None
+}
+
+/// The runs around one in `part` of the blocks that a thread keeps, if each lies in another one. And the longest run.
+const fn runs_around(part: usize) -> (usize, usize) {
+    let (mut sum, mut longest) = (0, 0);
+    let mut at = 0;
+    while at < CACHED.len() {
+        let (mut size, last, step, blocks) = CACHED[at];
+        while size <= last {
+            let run = run_of(size).expect("the sizes that threads keep have one");
+            sum += blocks / part * run;
+            if run > longest {
+                longest = run;
+            }
+            size += step;
+        }
+        at += 1;
+    }
+    (sum, longest)
+}
+
+/// The most that the cache of one thread keeps from going back to the system: 31 MiB, also on a Mac with
+/// its larger pages and fewer blocks.
+pub(crate) const KEPT_BY_A_THREAD: usize = runs_around(1).0;
+
+/// The same for V8's own threads together, 16 at most, which empty theirs [often](super::EMPTY_AFTER): what each has freed since,
+/// and an eighth of its cache, which it takes at once when it needs one block. 109 MiB, or 116 on
+/// a Mac with an Apple chip.
+pub(crate) const HELPERS_KEEP: usize = {
+    let (taken, longest) = runs_around(8);
+    16 * (taken + super::EMPTY_AFTER * longest)
+};
+
+/// The bytes in the blocks that a thread keeps at most.
 #[cfg(test)]
-pub(crate) const MOST_CACHED: usize = CACHED[0] * (16 + 128) * 8 / 2
-    + CACHED[1] * (144 + 256) * 8 / 2
-    + CACHED[2] * (320 + 512) * 4 / 2;
+pub(crate) const MOST_CACHED: usize = {
+    let (mut sum, mut at) = (0, 0);
+    while at < CACHED.len() {
+        let (mut size, last, step, blocks) = CACHED[at];
+        while size <= last {
+            sum += size * blocks;
+            size += step;
+        }
+        at += 1;
+    }
+    sum
+};
 
 #[cfg(test)]
 pub(super) use thread_cache::stats;

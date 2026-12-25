@@ -67,7 +67,7 @@ nobody has written to costs next to nothing.
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
 | 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](api.md#placement) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
-| 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
+| 21 | `worn-out` | 0 | varint tenant, or 0 if none is known to have done it, see "Worn out" below |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
 | 23 | `back` | run | |
 
@@ -78,7 +78,7 @@ string, or `2` and a double. The outcomes:
 |---|---|---|---|
 | 0 | finished | the result, a value, which may begin with [its longest bytes](#the-longest-bytes) | run |
 | 1 | error | name, message, stack, code. Texts of at most 8,192 units; the worker cuts them | both |
-| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop | both |
+| 2 | limit | `0` memory, `1` cpu, `2` wall, `3` value, `4` process-memory: the programs of its process held too much together, and this one was chosen to stop, `5` the same, but they are of several tenants, nobody can say whose doing it is, and all had to stop | both |
 | 3 | cancelled | | both, after `cancel` |
 | 4 | input too large | nothing of the program ran: there was no room for the input and what else has to be there first. So it can come with a small input or none | run |
 | 5 | limits too small | varints: the least `heapMiB` and `buffersMiB` for this environment | run |
@@ -194,13 +194,20 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
+The worker also sends `worn-out` for the memory of the whole process, see `docs/api.md`, "Limits": with `--shared-process` when it is near its bound,
+and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
+a tenant that ever had one there a process of its own for a while, `docs/api.md`, "Placement".
+
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
-of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all
+of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for
+the memory of the whole process, and nobody can say whose doing that is. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
-A worker may only name a tenant that it was sent, in any `start` since it began. Any other number is `unknown-tenant`.
+A worker may only name a tenant that it was sent, in any `start` since it began, or 0. Any other number is `unknown-tenant`.
+It comes once, or twice: first with 0, and then with the tenant, if programs leave too much in V8 after that.
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants of a
-process have different ones, unless their names give the same number and one of them is no longer there. The worker adds up by it what a tenant's programs
+process have different ones, unless their names give the same number and one of them is no longer there. 0 stands for no
+tenant, and the service gives it to none. The worker adds up by it what a tenant's programs
 hold and what they have left. The service makes it from the tenant's name and a key that it chooses when it starts, 32 bits
 in all: so it needs no list of the names of all that ever came, and a name says nothing about the number. For each process
 it keeps the numbers of the tenants of which it has sent a run there, for as long as the process lives, to check `worn-out`.

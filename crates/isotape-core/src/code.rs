@@ -54,7 +54,7 @@ use crate::{Limits, engine, watchdog};
 const MIB: usize = 1024 * 1024;
 
 /// What V8 reserves: `kMaximalCodeRangeSize` in its `src/common/globals.h`. A jump on ARM reaches less far.
-const RANGE_BYTES: usize = if cfg!(target_arch = "aarch64") {
+pub(crate) const RANGE_BYTES: usize = if cfg!(target_arch = "aarch64") {
     256 * MIB
 } else {
     512 * MIB
