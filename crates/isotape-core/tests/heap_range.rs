@@ -1287,6 +1287,15 @@ scenes! {
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
+    /// With 80 MiB of it, a string of 160 is past the limit and the 48 MiB beside it. Alone it would not be.
+    fn machine_code_counts_beside_a_large_string() {
+        let text = "const text = 'a'.repeat(160 << 20); text.indexOf('b'); return text.length";
+        assert_eq!(with_code(1, text).end(), ended("167772160"));
+        let run = with_code(1, &format!("{}; {text}", hold(320)));
+        assert_eq!(run.end(), ended("memory"));
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
     /// All programs share 512 MiB for it, or 256 on arm64. V8 looks at it only when it comes to its limit or collects
     /// garbage, so it has to have a limit again. With one, each of these has 112 MiB at most, and all of them fit.
     fn machine_code_of_several_programs_costs_no_thread() {

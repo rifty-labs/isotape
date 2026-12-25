@@ -4126,7 +4126,7 @@ pub(crate) mod tests {
         assert!(program.may_open(PIECE));
         assert!(program.account.is_over());
         // What it had before its stop costs it none of the pages that it needs to stop.
-        program.known_code.set(500 * MIB);
+        program.known_code.set(2 * LARGE_AFTER_STOP);
         assert!(program.may_open(PIECE));
     }
 
