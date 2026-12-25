@@ -96,7 +96,7 @@ Nothing to do if they are green. If one is red, begin here.
 |---|---|---|
 | V8 knows each flag we set; one it does not know it skips | `V8_FLAGS` in `isotape-core/src/engine.rs` | `isotape-core/tests/flags.rs` |
 | The words V8 prints before it gives up on an array that is too long | `HEADER`, `TOO_LONG` in `engine.rs` | `isotape-worker/tests/hostile.rs` |
-| How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `isotape-core/tests/snapshots.rs` |
+| How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `objects_that_v8_would_store_empty_are_refused` in `isotape-worker/tests/setups.rs` |
 | The names V8 adds only when a program starts | `WATCHER` in `late_names.rs` | `isotape-core/tests/snapshots.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
 | For a buffer it is asked for, V8 collects young ones at 64 MiB, and all garbage before it refuses (`Heap::AllocateExternalBackingStore`) | `Place::array` in `in_place.rs` | `isotape-core/tests/counts.rs`, `isotape-core/tests/in_place.rs` |
