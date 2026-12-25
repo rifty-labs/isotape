@@ -182,8 +182,9 @@ fn ends_with_the_process(code: &str) {
         input: sizes(&SIZES),
         ..job(1, code)
     });
-    assert_eq!(service.worn_out(), 0);
+    // First: if nobody stops it, it ends by its time, and nothing is worn out.
     service.end_of(run).assert_limit("process-memory");
+    assert_eq!(service.worn_out(), 0);
     takes_no_more(&mut service);
     service.close().assert_quiet();
 }
