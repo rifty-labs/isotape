@@ -148,17 +148,12 @@ pub fn launch(
         let mut engines: Vec<Option<Engine>> = SIDES.iter().map(|_| None).collect();
         for &side in &turns[..SIDES.len()] {
             let mut engine = Engine::start(programs, SIDES[side].engine, scenario)?;
-            engine.samples(plan.warm_up)?;
+            engine.warm_up(plan.warm_up)?;
             engines[side] = Some(engine);
         }
         let mut engines: Vec<Engine> = engines.into_iter().flatten().collect();
         for side in turns {
-            let engine = &mut engines[side];
-            let taken = if let Measure::RunAfterPause = scenario.measure {
-                engine.samples_after_pauses(plan.per_turn + 1)?
-            } else {
-                engine.samples(plan.per_turn + 1)?
-            };
+            let taken = engines[side].samples(plan.per_turn + 1)?;
             samples[side].extend_from_slice(&taken[1..]);
         }
         for (mut engine, identity) in engines.into_iter().zip(&mut identities) {
@@ -241,6 +236,9 @@ fn describe(identity: &Identity) -> String {
 /// A running engine. See `engine/mod.rs` for what it understands.
 pub struct Engine {
     name: String,
+    measure: Measure,
+    /// Which of the two programs of [`Measure::PerOperation`] goes first, in turns.
+    without_first: bool,
     /// A service is up long before, so its engine says itself how long a first run took.
     times_first_run: bool,
     process: Child,
@@ -273,7 +271,9 @@ impl Engine {
         let commands = process.stdin.take();
         let answers = process.stdout.take().expect("asked for a pipe above");
         let mut engine = Self {
-            name: format!("{side} in \"{}\"", scenario.title),
+            name: format!("{side} in {}", scenario.id),
+            measure: scenario.measure.clone(),
+            without_first: false,
             times_first_run: side == CLIENT,
             process,
             commands,
@@ -284,23 +284,50 @@ impl Engine {
         Ok(engine)
     }
 
-    pub fn samples(&mut self, count: usize) -> Result<Vec<f64>, String> {
-        let samples: Vec<f64> = self.ask(&count.to_string())?;
-        if samples.len() == count {
-            Ok(samples)
-        } else {
-            Err(format!("{} gave a wrong number of samples", self.name))
+    /// As many runs of each program as so many samples have, one right after the other.
+    fn warm_up(&mut self, samples: usize) -> Result<(), String> {
+        if let Measure::PerOperation { .. } = self.measure {
+            self.runs("without ", samples)?;
         }
+        self.runs("", samples).map(drop)
     }
 
-    /// Its process has nothing to do in the pauses, whatever engine it is.
-    pub fn samples_after_pauses(&mut self, count: usize) -> Result<Vec<f64>, String> {
-        let mut samples = Vec::with_capacity(count);
-        for _ in 0..count {
-            thread::sleep(PAUSE);
-            samples.extend(self.samples(1)?);
+    pub fn samples(&mut self, count: usize) -> Result<Vec<f64>, String> {
+        if !self.measure.has_pauses() {
+            return self.runs("", count);
         }
-        Ok(samples)
+        (0..count).map(|_| self.sample_after_pauses()).collect()
+    }
+
+    fn sample_after_pauses(&mut self) -> Result<f64, String> {
+        let Measure::PerOperation { count, .. } = self.measure else {
+            return self.run_after_pause("");
+        };
+        self.without_first = !self.without_first;
+        let (with, less) = if self.without_first {
+            let less = self.run_after_pause("without ")?;
+            (self.run_after_pause("")?, less)
+        } else {
+            let with = self.run_after_pause("")?;
+            (with, self.run_after_pause("without ")?)
+        };
+        Ok((with - less) / f64::from(count))
+    }
+
+    /// Its process has nothing to do in the pause but to make an isolate, whatever engine it is.
+    fn run_after_pause(&mut self, which: &str) -> Result<f64, String> {
+        thread::sleep(PAUSE);
+        Ok(self.runs(which, 1)?[0])
+    }
+
+    /// `which`: what stands before the number in the command, see `engine/mod.rs`.
+    fn runs(&mut self, which: &str, count: usize) -> Result<Vec<f64>, String> {
+        let times: Vec<f64> = self.ask(&format!("{which}{count}"))?;
+        if times.len() == count {
+            Ok(times)
+        } else {
+            Err(format!("{} gave a wrong number of times", self.name))
+        }
     }
 
     /// The nanoseconds up to the end of the first run, since `started` of [`sys::now`]: just before this engine
