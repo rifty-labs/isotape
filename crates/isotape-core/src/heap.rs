@@ -1027,9 +1027,8 @@ impl Share {
         let left = self.waits_for_code.get();
         says_that_it_is_over();
         self.has_just_collected.set(true);
-        // One that has filled its own heap is about to be told to stop. Then it has no time for that. V8 goes by the old objects alone.
-        let old = self.counted() - self.known_new.get();
-        if is_second && old + PIECE < old_heap_of(self.heap_bytes) {
+        // One that has filled its own heap is about to be told to stop. Then it has no time for that.
+        if is_second && !self.has_filled(old_heap_of(self.heap_bytes)) {
             self.waits_for_code
                 .set(Some(left.unwrap_or(self.time_to_wait.get())));
         }
@@ -1064,6 +1063,12 @@ impl Share {
         is_last
     }
 
+    /// Whether the program has all but a step of `limit`, which V8 has for the old objects and machine code. What there is for new objects is
+    /// no part of that.
+    fn has_filled(&self, limit: usize) -> bool {
+        self.counted() - self.known_new.get() + PIECE >= limit
+    }
+
     /// V8 cannot make an object and is about to collect garbage for it a last time. Whether that is because the
     /// heap is full. `limit`: what V8 lets the old objects have now.
     ///
@@ -1078,7 +1083,7 @@ impl Share {
         }
         self.refused.set(0);
         self.refusal.last_try();
-        let is_full = self.counted() + PIECE >= limit;
+        let is_full = self.has_filled(limit);
         if !is_full {
             self.is_past_limit.set(true);
         }
