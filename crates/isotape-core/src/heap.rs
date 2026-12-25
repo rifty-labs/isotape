@@ -305,6 +305,11 @@ pub(crate) fn wait_until_it_is_said(is_cancelled: impl Fn() -> bool) {
     }
 }
 
+/// Whether nothing begins any more in this process. The service may not know yet, see [`wait_until_it_is_said`].
+pub(crate) fn is_leaving() -> bool {
+    lock().leaving != Leaving::No
+}
+
 /// Whether what live isolates may take, and what the runs need that wait, is no more than half of the heap. Then the
 /// next run finds room for its share, unless many come at once or it asks for more than half.
 pub(crate) fn is_half_free() -> bool {
@@ -447,7 +452,8 @@ impl Claim {
     ///
     /// `is_cancelled` ends all that, see [`wake`]. `let_go` gives back what the thread of the run has and can do without. It
     /// comes before all else that makes room, and before the run waits or is sent away: others may need that room, and cannot ask
-    /// for it.
+    /// for it. Not once the process is leaving: that can take a lock of V8 that a lost thread keeps, and first the run has to
+    /// end as "not begun".
     pub(crate) fn take(
         &self,
         account: &Arc<Account>,
@@ -488,7 +494,9 @@ impl Claim {
             if may_begin && !is_short && self.has_a_piece(&heap) {
                 break;
             }
-            if let Some(let_go) = let_go.take() {
+            if heap.leaving == Leaving::No
+                && let Some(let_go) = let_go.take()
+            {
                 drop(heap);
                 let_go();
                 heap = lock();
@@ -534,7 +542,7 @@ impl Claim {
                 if to_empty {
                     drop(heap);
                     let given_back = GIVEN_BACK.load(Ordering::Acquire);
-                    make_room(addresses);
+                    make_room(addresses, For::ARunToBegin);
                     if !is_short {
                         spare_goes = look_at_spare();
                         // If it went meanwhile, what is read after the look has it.
@@ -794,7 +802,7 @@ impl Share {
         let is_awaited = heap.awaited > 0;
         drop(heap);
         if is_short {
-            make_room(0);
+            make_room(0, For::AProgram);
         } else if is_awaited {
             // Whoever waits could not have us counted while the state was loaded, and may wait for just that.
             interrupt(&isolate.thread_safe_handle(), count_now, ptr::null_mut());
@@ -1203,7 +1211,7 @@ impl Drop for Share {
         }
         self.charge(0);
         let mut heap = lock();
-        heap.tenants[self.slot] = None;
+        let gone = heap.tenants[self.slot].take();
         for asked in &mut heap.asked {
             *asked &= !(1 << self.slot);
         }
@@ -1211,6 +1219,8 @@ impl Drop for Share {
         drop(heap);
         CHANGED.notify_all();
         kept_pages::pages_were_left();
+        // Not under the lock: it can have the last handle of the isolate, and that is memory.
+        drop(gone);
     }
 }
 
@@ -1736,9 +1746,13 @@ impl Room {
             // Not while it waits for its turn: `empty_the_store` would take it for an isolate that is being made, and
             // find no room for its own.
             STEPS.fetch_sub(promise, Ordering::Relaxed);
-            let _turn = Turn::wait(is_cancelled)?;
+            let _turn = Turn::wait(&is_cancelled)?;
             if is_short(STEPS.load(Ordering::Relaxed) + promise) {
-                empty_the_store();
+                empty_the_store_for(For::ARunToBegin);
+                if is_leaving() {
+                    wait_until_it_is_said(is_cancelled);
+                    return None;
+                }
             }
             STEPS.fetch_add(promise, Ordering::Relaxed);
         }
@@ -1786,10 +1800,31 @@ impl Drop for Room {
 }
 
 /// Less is to be nobody's, so that `more` fits beside it.
-fn make_room(more: usize) {
-    empty_the_store();
-    if lock().is_short(more) {
+fn make_room(more: usize, whom: For) {
+    empty_the_store_for(whom);
+    let heap = lock();
+    let is_needed = heap.is_short(more) && whom.may_go_into_v8(&heap);
+    drop(heap);
+    if is_needed {
         ask_all(Question::Count);
+    }
+}
+
+/// Who needs the room.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum For {
+    /// It may go on until the process ends.
+    AProgram,
+    /// It cannot begin any more once the process is leaving, and another process can take it. So it must not go into V8 then:
+    /// it could wait there for a lock of a lost thread, or be lost too.
+    ARunToBegin,
+    /// An isolate made ahead. The same goes for it: no run would get it any more.
+    NoRun,
+}
+
+impl For {
+    fn may_go_into_v8(self, heap: &Heap) -> bool {
+        self == Self::AProgram || heap.leaving == Leaving::No
     }
 }
 
@@ -1918,9 +1953,13 @@ impl Drop for Emptying {
 /// caller needs is not there then.
 /// It is not promised here, unlike with [`Room`]: programs that keep to their share would be refused for it.
 pub(crate) fn empty_the_store() {
+    empty_the_store_for(For::AProgram);
+}
+
+fn empty_the_store_for(whom: For) {
     // The first to go. That needs no room.
     spare::let_go();
-    empty_the_store_beside_the_spare();
+    empty_the_store_beside_the_spare(whom);
 }
 
 /// For an isolate with this state that no run waits for, on the thread that makes it. The run that has just ended had the same
@@ -1938,17 +1977,21 @@ pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
     };
     if could_fit {
         EMPTIES_AHEAD.set(true);
-        empty_the_store_beside_the_spare();
+        empty_the_store_beside_the_spare(For::NoRun);
         EMPTIES_AHEAD.set(false);
     }
     could_fit
 }
 
-fn empty_the_store_beside_the_spare() {
+fn empty_the_store_beside_the_spare(whom: For) {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());
     malloc::uncounted(|| {
         let _turn = Emptying::begin();
+        // Only now: a thread can be lost while this one waits for its turn.
+        if !whom.may_go_into_v8(&lock()) {
+            return;
+        }
         let open = open_or_promised(STEPS.load(Ordering::Relaxed));
         if open + NEW_ISOLATE <= RANGE_BYTES - READ_ONLY {
             counts::isolate(v8::CreateParams::default())
@@ -1962,10 +2005,10 @@ fn empty_the_store_beside_the_spare() {
 
 /// Returns when the isolate that no run waits for is gone, if it has to go, and what V8 kept of it too: with a state that can be
 /// some hundred MiB, all in the way of a large object. `false` if it may never go, see [`Wait::InVain`].
-pub(crate) fn wait_until_the_spare_is_gone() -> bool {
+pub(crate) fn wait_until_the_spare_is_gone(whom: For) -> bool {
     let wait = spare::wait_until_it_is_gone();
     if wait == Wait::Over {
-        empty_the_store_beside_the_spare();
+        empty_the_store_beside_the_spare(whom);
     }
     wait != Wait::InVain
 }
@@ -2116,6 +2159,28 @@ pub(crate) mod tests {
         assert_eq!(empties(), (true, 1));
         BEYOND.store(READ_ONLY + PIECE, Ordering::Relaxed);
         assert_eq!(empties(), (false, 0));
+    }
+
+    /// It could wait there for a lock of that thread, and nobody will need its isolate.
+    #[test]
+    fn who_makes_an_isolate_ahead_stays_out_of_v8_once_a_thread_is_lost() {
+        if !is_alone(
+            "heap::tests::who_makes_an_isolate_ahead_stays_out_of_v8_once_a_thread_is_lost",
+        ) {
+            return;
+        }
+        pretend_open(100 * MIB);
+        // A lost thread keeps it.
+        std::mem::forget(Emptying::begin());
+        let before = counts::counts().isolates;
+        let makes = thread::spawn(|| empty_the_store_ahead_for(Held::default()));
+        while WAIT_TO_EMPTY.load(Ordering::Relaxed) == 0 {
+            assert!(!makes.is_finished(), "it did not need that");
+            thread::yield_now();
+        }
+        leave_with_a_lost_thread(|| ());
+        makes.join().unwrap();
+        assert_eq!(counts::counts().isolates, before);
     }
 
     /// The room for that isolate is what it is emptied for.
@@ -3277,6 +3342,169 @@ pub(crate) mod tests {
         }
         leave_with_a_lost_thread(|| ());
         waits.join().unwrap();
+    }
+
+    /// `begins` is a run that needs V8's store empty to begin, and says whether it could. A thread is lost while it waits to
+    /// empty it. It must stay out of V8 then, where it could wait for a lock of that thread, and must not end before the
+    /// service knows that the process is leaving.
+    fn has_not_begun_if_a_thread_is_lost(
+        begins: impl FnOnce(&dyn Fn() -> bool) -> bool + Send + 'static,
+    ) {
+        // A lost thread keeps it.
+        std::mem::forget(Emptying::begin());
+        let before = counts::counts().isolates;
+        let looks = Arc::new(AtomicUsize::new(0));
+        let look = {
+            let looks = looks.clone();
+            move || {
+                looks.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        };
+        let run = thread::spawn(move || begins(&look));
+        while WAIT_TO_EMPTY.load(Ordering::Relaxed) == 0 {
+            assert!(!run.is_finished(), "it did not need that");
+            thread::yield_now();
+        }
+        let (says, may_be_said) = std::sync::mpsc::channel::<()>();
+        thread::spawn(|| leave_with_a_lost_thread(move || may_be_said.recv().unwrap()));
+        while lock().leaving == Leaving::No {
+            thread::yield_now();
+        }
+        // The first of these looks may have come before the loss.
+        let looked = looks.load(Ordering::Relaxed);
+        while looks.load(Ordering::Relaxed) < looked + 3 {
+            assert!(!run.is_finished(), "it did not wait for that");
+            wake();
+            thread::yield_now();
+        }
+        says.send(()).unwrap();
+        assert!(!run.join().unwrap(), "it has begun");
+        assert_eq!(counts::counts().isolates, before);
+    }
+
+    #[test]
+    fn a_run_without_a_place_stays_out_of_v8_once_a_thread_is_lost() {
+        if !is_alone("heap::tests::a_run_without_a_place_stays_out_of_v8_once_a_thread_is_lost") {
+            return;
+        }
+        let (_claim, _program) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        has_not_begun_if_a_thread_is_lost(|look| {
+            let run = limited_to(1024 * MIB);
+            let begun = run.take(&Arc::default(), look, || ()).map(drop);
+            assert_ne!(begun, Err(Refused::NoRoom));
+            begun.is_ok()
+        });
+    }
+
+    /// It has its share, and only the range is too full for its isolate.
+    #[test]
+    fn a_run_without_an_isolate_stays_out_of_v8_once_a_thread_is_lost() {
+        if !is_alone("heap::tests::a_run_without_an_isolate_stays_out_of_v8_once_a_thread_is_lost")
+        {
+            return;
+        }
+        has_not_begun_if_a_thread_is_lost(|look| {
+            let share = share(64 * MIB, Held::default());
+            pretend_charged(4050 * MIB);
+            let counted = || {
+                let steps = STEPS.load(Ordering::Relaxed);
+                (steps, CHARGED.load(Ordering::Relaxed))
+            };
+            let before = counted();
+            let has_begun = Room::make(&share, look).is_some();
+            assert_eq!(counted(), before);
+            has_begun
+        });
+    }
+
+    /// The program could be the lost one, and keep the lock that whoever asks it needs.
+    #[test]
+    fn a_run_without_room_asks_no_program_once_a_thread_is_lost() {
+        if !is_alone("heap::tests::a_run_without_room_asks_no_program_once_a_thread_is_lost") {
+            return;
+        }
+        let program = share(64 * MIB, Held::default());
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        program.run(&mut isolate);
+        pretend_open(3900 * MIB);
+        has_not_begun_if_a_thread_is_lost(|look| {
+            let begun = limited_to(64 * MIB).take(&Arc::default(), look, || ());
+            begun.is_ok()
+        });
+        assert!(lock().is_short(64 * MIB));
+        assert_eq!(lock().asked, [0; 2]);
+        drop(isolate);
+    }
+
+    /// It has an isolate made ahead. To take that down it goes into V8, where it could wait for a lock of a lost thread, and then
+    /// nobody would hear that it has not begun.
+    #[test]
+    fn a_run_keeps_what_it_has_while_the_process_leaves() {
+        if !is_alone("heap::tests::a_run_keeps_what_it_has_while_the_process_leaves") {
+            return;
+        }
+        let (says, may_be_said) = std::sync::mpsc::channel::<()>();
+        thread::spawn(|| leave(move || may_be_said.recv().unwrap()));
+        while lock().leaving == Leaving::No {
+            thread::yield_now();
+        }
+        let run = accepted(100 * MIB);
+        let (looks, has_let_go) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let look = || {
+            looks.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let let_go = || has_let_go.store(true, Ordering::Relaxed);
+        thread::scope(|threads| {
+            let begins = threads.spawn(|| run.take(&Arc::default(), look, let_go).map(drop));
+            while looks.load(Ordering::Relaxed) < 3 {
+                assert!(!begins.is_finished(), "it did not wait for that");
+                wake();
+                thread::yield_now();
+            }
+            says.send(()).unwrap();
+            assert_eq!(begins.join().unwrap(), Err(Refused::NotBegun));
+        });
+        assert!(!has_let_go.into_inner());
+    }
+
+    /// The thread that [`is_freed`] looks at. 0: none.
+    static WATCHED: AtomicUsize = AtomicUsize::new(0);
+    static FREED_UNDER_THE_LOCK: AtomicUsize = AtomicUsize::new(0);
+
+    fn this_thread() -> usize {
+        // SAFETY: it has no conditions. It takes no memory, unlike a `thread_local` on macOS.
+        unsafe { libc::pthread_self() as usize }
+    }
+
+    /// `free` was called on this thread.
+    pub(crate) fn is_freed() {
+        if WATCHED.load(Ordering::Relaxed) == this_thread() && HEAP.try_lock().is_err() {
+            FREED_UNDER_THE_LOCK.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Or a lost thread that keeps the lock of `malloc` could keep this one too, see [`lock`]. The run was stopped before its code
+    /// began, so nobody else has the handle of its isolate.
+    #[test]
+    fn a_share_gives_no_memory_back_under_the_lock() {
+        if !is_alone("heap::tests::a_share_gives_no_memory_back_under_the_lock") {
+            return;
+        }
+        let share = share(64 * MIB, Held::default());
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        share.run(&mut isolate);
+        drop(isolate);
+        WATCHED.store(this_thread(), Ordering::Relaxed);
+        // It does see it.
+        let heap = lock();
+        drop(std::hint::black_box(Box::new(0)));
+        drop(heap);
+        assert_eq!(FREED_UNDER_THE_LOCK.swap(0, Ordering::Relaxed), 1);
+        drop(share);
+        assert_eq!(FREED_UNDER_THE_LOCK.load(Ordering::Relaxed), 0);
     }
 
     /// Whether nobody waits any more for what a lost thread may have.
