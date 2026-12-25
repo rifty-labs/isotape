@@ -7,7 +7,7 @@ import { IsotapeError } from "./errors.ts";
 import type { Held, HeldOwner } from "./held.ts";
 import { copyOf } from "./options.ts";
 import type { Outgoing } from "./outbox.ts";
-import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, type Outcome, ProtocolError, type Session } from "./protocol/index.ts";
+import { type Answer, ANSWER_WINDOW, bodyLength, type Frame, type Long, ProtocolError, type Session } from "./protocol/index.ts";
 import { MAX_KEY_UNITS } from "./protocol/names.ts";
 import { HEADER_BYTES } from "./protocol/wire.ts";
 import type { Link, Run } from "./run.ts";
@@ -718,7 +718,8 @@ export class WorkerProcess implements ChildOwner, Place {
       this.#owner.allHaveToGo(this.#everSent.values());
     }
     run.end(message, this.#given === 1);
-    const isWell = !this.#wasNearBound && !isForMemory(message.outcome);
+    // One that was stopped for working memory or machine code was chosen for what it had itself, so nobody has to be kept from it.
+    const isWell = !this.#wasNearBound && !(type === "limit" && message.outcome.limit === "process-memory-of-all");
     // In a process of all it is known who filled it if nobody else was ever there. And one that was cancelled, or never began, has
     // proved nothing.
     if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#everSent.size === 1) {
@@ -971,10 +972,6 @@ function apart(frames: Frame[]): Frame[] {
       return own.subarray(end, (end += piece.length));
     }),
   );
-}
-
-function isForMemory(outcome: Outcome): boolean {
-  return outcome.type === "limit" && outcome.limit.startsWith("process-memory");
 }
 
 /** Apart from the rest, so that the functions made here hold nothing but these. */

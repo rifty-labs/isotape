@@ -358,6 +358,11 @@ const attacks: Record<string, () => void> = {
       ended(run, Uint8Array.of(2, 5));
     });
   },
+  /** Stops any run for working memory or machine code, and is far from its bound on memory in all. */
+  "too much of one kind for one": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, Uint8Array.of(2, 4)));
+  },
   /** Is worn out by the tenant of its run, for what that has left in V8, and the run ends well. */
   "worn out by its own": () => {
     send(Kind.hello, 0, writeHello);

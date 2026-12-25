@@ -168,6 +168,23 @@ test("who leaves much in V8 with a process to itself has not come near the bound
   assert.ok(!separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is known for it");
 });
 
+/** The process chooses whom to stop then, and that is whoever has the most. So nobody else has to be kept from it. */
+test("who is stopped for working memory or machine code is not separated for it", time, async (t) => {
+  const { all, pool, run } = shared(t, "too much of one kind for one");
+  const { separated } = pool.state.turns;
+  const result = async () => {
+    const ended = await run("a").result;
+    assert.ok(ended.status === "limit" && ended.limit === "process-memory" && ended.alone);
+    await until(() => all().length === 0 || !all()[0]!.isForOne);
+  };
+  await result();
+  assert.equal(separated.size, 0);
+  // With a process to itself it has shown that it stays away from the bound.
+  separated.add([numberOf("a")]);
+  await result();
+  assert.ok(!separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is known for it");
+});
+
 test("who only comes near the bound with a process to itself is known too", time, async (t) => {
   const { all, pool, run } = shared(t, "nearly too full for one");
   const { separated } = pool.state.turns;

@@ -458,7 +458,7 @@ pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
 /// `left` is what each tenant has from programs that are gone. Nobody can give that back, so a tenant that has no more
 /// than an equal part of the whole is left alone, even if it does not fit then: with more than its part
 /// goes who does it. Tenants that have next to nothing do not make that part smaller: nobody else could use it.
-/// Past [`PROCESS_LOSE_AT`] that does not help any more, and all count.
+/// Past [`PROCESS_LOSE_AT`] that does not help any more, and all that hold something count.
 fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
     let running: Vec<&Account> = running
         .iter()
@@ -1496,6 +1496,27 @@ mod tests {
         stop_until_the_rest_fits(&running, &HashMap::from([(7, 2100 * MIB)]));
         assert_eq!(over(), 3);
         assert!(!neighbour.is_over());
+        // What it has left is too much alone. When its programs have to go, that does not count for who comes after them.
+        let hostile: Vec<Account> = (0..4).map(|_| Account::of(7)).collect();
+        for account in &hostile {
+            account.held.store(250 * MIB * 2, Ordering::Relaxed);
+        }
+        let running: Vec<&Account> = hostile.iter().chain([&neighbour]).collect();
+        stop_until_the_rest_fits(&running, &HashMap::from([(7, 2100 * MIB)]));
+        assert!(hostile.iter().all(Account::is_over));
+        assert!(!neighbour.is_over());
+        // With one gone it has no more than its part, so the others go on. That there still is too much is what many have
+        // left who have next to nothing each.
+        let programs: Vec<Account> = (0..4).map(|_| Account::of(7)).collect();
+        for account in &programs {
+            account.held.store(230 * MIB * 2, Ordering::Relaxed);
+        }
+        let left = (100..140).map(|tenant| (tenant, 20 * MIB));
+        stop_until_the_rest_fits(
+            &programs.iter().collect::<Vec<_>>(),
+            &left.chain([(7, 1200 * MIB)]).collect(),
+        );
+        assert_eq!(programs.iter().filter(|it| it.is_over()).count(), 1);
         // Many others have left a block, and one runs that holds little.
         let left = (100..600).map(|tenant| (tenant, 4096));
         let little = Account::of(9);

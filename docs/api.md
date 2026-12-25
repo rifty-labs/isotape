@@ -112,8 +112,8 @@ export interface IsotapeOptions {
   **This sum is also [the bound](#limits) of the process,** for the runs that it has at that moment. A run counts from when the process gets it until its end is
   said, and longer if it [does not stop](#limits) or its [compiled form](#calling-the-same-function-many-times) is being made. Only the sum
   counts, not each line: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the process: by a very long string or array, or by
-  [many large ones](#limits). The working memory has a bound of its own besides: programs are stopped at 2 GiB, and past 3 the
-  process [ends](#limits) as soon as one of those asks for more.
+  [many large ones](#limits). Two lines have a bound of their own besides. Of working memory programs are stopped at 2 GiB, and past 3 the
+  process [ends](#limits) as soon as one of those asks for more. For machine code they are stopped when [little of its room](#limits) is free.
 
   To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared bytes, in full for each run that gets them, and the environment that it keeps
   [loaded for the next run](#what-a-run-costs), with its `ArrayBuffer`s: none with [`keepReady: 'nothing'`](#isotape), at most 64 MiB with `'auto'`, and with `'everything'` up to 360 MiB and the `ArrayBuffer`s. The bound grows by as much,
@@ -944,7 +944,7 @@ Whole numbers:
   been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. Only the system knows of
-  that memory, so isotape asks it how much the whole process has, a few times a second while programs run, and twenty to a hundred times near its [bound](#limits) and for a while after it was past it.
+  that memory, so isotape asks it how much the whole process has, a few times a second while programs run, and twenty to a hundred times near its [bound](#limits) and for a while after it was near or past it.
 - **A buffer of exactly 4096 or 8192 bytes takes a third more than that in memory.** Some bytes come on top of each, so only
   three fit where four would. `buffersMiB` does not count that, but [the whole process](#limits) does: it has 512 MiB for this and all else that no limit knows. If a program keeps very many of them,
   take one large buffer and cut it into parts.
@@ -1568,7 +1568,8 @@ next `input`.
   - *For how long.* One minute, if one of its runs in that time has had its process to itself, came to an end, and that did not come near its bound. One that was cancelled does not count. Else 10
     minutes. A tenant that brings a process of its own near its bound or past it, or a process of all past it that nobody else was ever in, is known to have done it: 10 minutes from the last time. So is one that was there
     when the same happens to another process within ten minutes. That can
-    be an honest one too, if a single run of it takes 1.8 GiB, or if it was there twice by chance.
+    be an honest one too, if a single run of it takes 1.8 GiB, or if it was there twice by chance. A program that ends for [working memory or machine code](#limits)
+    alone separates nobody: the one to stop is chosen by what its tenant has.
   - *What it costs an honest one.* Each run waits for the start of a process, and compiles its program anew, which counts for its `cpuMs` and `wallMs`. Its
     texts, prepared states and shared bytes are sent anew too. It never waits for a process because of this, its own or anybody's: see "Processes for one run" below. There can be [more processes](#isotape) than `maxProcesses`, up to `maxRuns + 1`.
   - *What it does not stop.* A hostile tenant that comes under new names is never the one that is known. It can end the runs of all in a process again and again, and keep
