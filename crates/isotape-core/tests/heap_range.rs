@@ -708,8 +708,9 @@ scenes! {
         while !runs.iter().any(Actor::has_said_something) {
             std::thread::yield_now();
         }
-        // Enough of it is gone now.
-        while isotape_core::heap_sums().1 > 384 * MIB {
+        // Until its isolate is gone too, and with that its share. Not until the other one is counted: if that has loaded
+        // only after that, there is room enough, and nobody asks it before someone needs the room.
+        while isotape_core::heap_sums().0 >= (2048 + 668 + 668) * MIB {
             std::thread::yield_now();
         }
         neighbour.go(call);
