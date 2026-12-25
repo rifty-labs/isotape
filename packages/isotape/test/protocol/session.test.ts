@@ -51,6 +51,8 @@ const ok = hex("00 00");
 const failedSetup = hex("01 00 00 00 00");
 const stored = hex("06 01 aa");
 const notBegun = hex("08");
+/** Only of a run with an environment. */
+const tooSmall = hex("05 09 00");
 const leaving = wire(cutBody(Kind.leaving, 0, new Uint8Array(0)));
 const wornOut = wire(cutBody(Kind.wornOut, 0, hex("07")));
 
@@ -72,8 +74,9 @@ function open(): { session: Session; start: (over?: Partial<Start>, limit?: Part
   const session = new Session(noSharedBytes);
   receive(session, hello);
   session.loadText(1, "x");
-  const start = (over: Partial<Start> = {}, limit: Partial<RunLimits> = {}) =>
-    session.start({
+  session.loadEnvironment(9, new Uint8Array(1));
+  const start = (over: Partial<Start> = {}, limit: Partial<RunLimits> = {}) => {
+    const { run } = session.start({
       tenant: 1,
       code: 1,
       modules: [],
@@ -81,8 +84,20 @@ function open(): { session: Session; start: (over?: Partial<Start>, limit?: Part
       input: inputOf(undefined),
       ...over,
       limits: { ...limits, ...limit },
-    }).run;
+    });
+    session.sent(run);
+    return run;
+  };
   return { session, start };
+}
+
+const setup = { trustedCode: "x", modules: [], limits };
+
+/** One that the worker has been sent. */
+function prepare(session: Session): number {
+  const { run } = session.prepare(setup);
+  session.sent(run);
+  return run;
 }
 
 function receive(session: Session, ...chunks: Buffer[]): FromWorker[] {
@@ -107,6 +122,25 @@ test("a run from start to end", () => {
   refuses(session, "unknown-run", ended(run, ok));
 });
 
+test("nothing is heard of a run before the worker has all of its `start`, not even a piece", () => {
+  const program = { tenant: 1, code: 1, modules: [], host: ["f"], input: inputOf(undefined), limits };
+  for (const begin of [(session: Session) => session.start(program), (session: Session) => session.prepare(setup)]) {
+    for (const kind of [Kind.call, Kind.taken, Kind.ended]) {
+      for (const bytes of [1, 2]) {
+        const { session } = open();
+        const { run } = begin(session);
+        // Refused at its header, before there is room for any of it.
+        refuses(session, "unknown-run", wire(cutBody(kind, run, Buffer.alloc(bytes))).subarray(0, HEADER_BYTES));
+        assert.deepEqual(session.state.partial, []);
+      }
+    }
+    const { session } = open();
+    const { run } = begin(session);
+    session.sent(run);
+    assert.equal(receive(session, ended(run, hex("02 00"))).length, 1);
+  }
+});
+
 test("nothing comes before the greeting, and it comes once", () => {
   for (const message of [ended(1, ok), call(1, 1, 0), wire(cutBody(99, 0, hello))]) {
     refuses(new Session(noSharedBytes), "no-hello", message);
@@ -115,21 +149,57 @@ test("nothing comes before the greeting, and it comes once", () => {
   refuses(new Session(noSharedBytes), "out-of-order", wire(cutBody(Kind.hello, 1, body(writeHello))));
 });
 
-test("a worker that cannot run programs says so", () => {
-  const { session, start } = open();
-  const run = start();
-  const bytes = hex("00 02 78");
-  assert.deepEqual(receive(session, wire(cutBody(Kind.unavailable, 0, bytes))), [
-    { type: "unavailable", what: "sandbox", message: "x" },
-  ]);
-  refuses(session, "out-of-order", ended(run, ok));
-  refuses(open().session, "out-of-order", wire(cutBody(Kind.unavailable, 1, bytes)));
+test("a worker that cannot run programs says so instead of its greeting", () => {
+  const refusal = wire(cutBody(Kind.unavailable, 0, hex("00 02 78")));
+  const session = new Session(noSharedBytes);
+  assert.deepEqual(receive(session, refusal), [{ type: "unavailable", what: "sandbox", message: "x" }]);
+  refuses(session, "out-of-order", hello);
+  refuses(new Session(noSharedBytes), "out-of-order", wire(cutBody(Kind.unavailable, 1, hex("00 02 78"))));
 
-  // The caller of `run` may repeat it then, so nothing may have run before.
+  // The caller of `run` may repeat it then. One that was ready may have run a program, whether it has said more or not.
+  refuses(open().session, "out-of-order", refusal);
   for (const first of [(run: number) => call(run, 1, 0), (run: number) => ended(run, ok)]) {
     const { session, start } = open();
     receive(session, first(start()));
-    refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, bytes)));
+    refuses(session, "out-of-order", refusal);
+  }
+});
+
+test("no pieces of a word about no run stay when it cannot come any more", () => {
+  /** The first byte of a message of two. */
+  const begin = (kind: number) => {
+    const bytes = wire(cutBody(kind, 0, new Uint8Array(2))).subarray(0, HEADER_BYTES + 1);
+    bytes.writeUInt16LE(1, 2);
+    return bytes;
+  };
+  for (const kind of [Kind.hello, Kind.unavailable]) refuses(new Session(noSharedBytes), "out-of-order", begin(kind), hello);
+  for (const last of [wornOut, leaving]) refuses(open().session, "out-of-order", begin(Kind.wornOut), last);
+  // It has no room at all, and so no pieces.
+  refuses(open().session, "too-large", begin(Kind.leaving));
+  refuses(open().session, "too-large", wire(cutBody(Kind.wornOut, 0, new Uint8Array(6))));
+  // The greeting of another version may be longer.
+  const other = Buffer.concat([body(writeHello), new Uint8Array(1000)]);
+  other[8]!++;
+  refuses(new Session(noSharedBytes), "wrong-version", wire(cutBody(Kind.hello, 0, other)));
+});
+
+test("limits are too small only for an environment, and only if it needs more than they are", () => {
+  const needs = (heapMiB: number, buffersMiB: number) =>
+    body((writer) => {
+      writer.u8(5);
+      writer.varint(heapMiB);
+      writer.varint(buffersMiB);
+    });
+  const limit = { heapMiB: 16, buffersMiB: 4 };
+  for (const [heapMiB, buffersMiB] of [[17, 4], [16, 5], [17, 0], [0, 5]] as const) {
+    const { session, start } = open();
+    const run = start({ environment: 9 }, limit);
+    assert.equal(receive(session, ended(run, needs(heapMiB, buffersMiB))).length, 1);
+    refuses(session, "out-of-order", ended(start({}, limit), needs(heapMiB, buffersMiB)));
+  }
+  for (const [heapMiB, buffersMiB] of [[16, 4], [0, 0], [15, 4]] as const) {
+    const { session, start } = open();
+    refuses(session, "out-of-order", ended(start({ environment: 9 }, limit), needs(heapMiB, buffersMiB)));
   }
 });
 
@@ -138,7 +208,7 @@ test("a worker that is leaving ends what it has, and takes nothing more", () => 
   const [first, second, third] = [start(), start(), start()];
   assert.deepEqual(receive(session, leaving), [{ type: "leaving" }]);
   assert.throws(() => start(), /is leaving/);
-  assert.throws(() => session.prepare({ trustedCode: "x", modules: [], limits }), /is leaving/);
+  assert.throws(() => session.prepare(setup), /is leaving/);
   // Runs beside it go on, and answers still go there.
   receive(session, call(first, 1, 0));
   assert.ok(session.answer(first, 1, { type: "failed" }));
@@ -151,14 +221,14 @@ test("only a worker that is leaving hands a run back", () => {
   const { session, start } = open();
   refuses(session, "out-of-order", ended(start(), notBegun));
   const { session: setups } = open();
-  const { run } = setups.prepare({ trustedCode: "x", modules: [], limits });
+  const run = prepare(setups);
   assert.equal(receive(setups, leaving, ended(run, notBegun)).length, 2);
 });
 
 test("`leaving` is about no run, is empty, and comes after the greeting", () => {
   refuses(new Session(noSharedBytes), "no-hello", leaving);
   refuses(open().session, "out-of-order", wire(cutBody(Kind.leaving, 1, new Uint8Array(0))));
-  refuses(open().session, "trailing-bytes", wire(cutBody(Kind.leaving, 0, new Uint8Array(1))));
+  refuses(open().session, "too-large", wire(cutBody(Kind.leaving, 0, new Uint8Array(1))));
   const { session } = open();
   receive(session, leaving);
   refuses(session, "out-of-order", wire(cutBody(Kind.unavailable, 0, hex("00 02 78"))));
@@ -225,9 +295,9 @@ test("a thread that goes on after the end of its run comes back once, and nobody
 });
 
 test("only a program that was told to stop goes on after its end, and `back` is empty", () => {
-  for (const outcome of [ok, hex("01 00 00 00 00"), hex("05 01 01"), notBegun]) {
+  for (const outcome of [ok, hex("01 00 00 00 00"), tooSmall, notBegun]) {
     const { session, start } = open();
-    const run = start();
+    const run = start({ environment: 9 });
     if (outcome === notBegun) receive(session, leaving);
     refuses(session, "out-of-order", ended(run, outcome, 0, 0, true));
   }
@@ -240,9 +310,9 @@ test("only a program that was told to stop goes on after its end, and `back` is 
 });
 
 test("a run that has called did run", () => {
-  for (const outcome of [hex("04"), hex("05 01 01"), notBegun]) {
+  for (const outcome of [hex("04"), tooSmall, notBegun]) {
     const { session, start } = open();
-    const [first, run] = [start(), start()];
+    const [first, run] = [start({ environment: 9 }), start({ environment: 9 })];
     if (outcome === notBegun) receive(session, leaving);
     receive(session, ended(first, outcome));
     receive(session, call(run, 1, 0));
@@ -352,7 +422,7 @@ test("the last message has room for all the output, and for a state as large as 
 
   const end = (stateBytes: number, output = 1 << 20, over = session) =>
     ended(
-      over.prepare({ trustedCode: "x", modules: [], limits }).run,
+      prepare(over),
       body((writer) => {
         writer.u8(6);
         writer.bytes(Buffer.alloc(stateBytes));
@@ -369,7 +439,7 @@ test("the last message has room for all the output, and for a state as large as 
 test("a preparation sends at most 1 MiB of output", () => {
   const { session } = open();
   const failed = (output: number) =>
-    ended(session.prepare({ trustedCode: "x", modules: [], limits }).run, failedSetup, output);
+    ended(prepare(session), failedSetup, output);
   receive(session, failed(1 << 20));
   refuses(session, "too-large", failed((1 << 20) + 1));
 });
@@ -388,18 +458,17 @@ test("a cancelled end needs a cancel", () => {
   receive(session, ended(second, ok));
   refuses(session, "out-of-order", ended(start(), cancelled));
 
-  const { run: setup } = setups.prepare({ trustedCode: "x", modules: [], limits });
-  assert.equal(setups.cancel(setup)!.length, 1);
-  receive(setups, ended(setup, cancelled));
+  const prepared = prepare(setups);
+  assert.equal(setups.cancel(prepared)!.length, 1);
+  receive(setups, ended(prepared, cancelled));
 });
 
 test("a run and a preparation end in their own ways", () => {
-  const prepare = (session: Session) => session.prepare({ trustedCode: "x", modules: [], limits }).run;
   for (const outcome of [stored, failedSetup]) {
     const { session } = open();
     assert.equal(receive(session, ended(prepare(session), outcome)).length, 1);
   }
-  for (const outcome of [ok, hex("04"), hex("05 01 01")]) {
+  for (const outcome of [ok, hex("04"), tooSmall]) {
     const { session } = open();
     refuses(session, outcome === ok ? "too-large" : "out-of-order", ended(prepare(session), outcome));
   }
@@ -557,14 +626,14 @@ test("objects are sent once and named only while the worker has them", () => {
 test("run ids start over after 2^32-1", () => {
   const session = new Session(noSharedBytes);
   session.lastRun = 2 ** 32 - 2;
-  const next = () => session.prepare({ trustedCode: "x", modules: [], limits }).run;
+  const next = () => prepare(session);
   assert.deepEqual([next(), next()], [2 ** 32 - 1, 1]);
 });
 
 test("a run that is still going keeps its id when they start over", () => {
   const session = new Session(noSharedBytes);
   session.lastRun = 2 ** 32 - 2;
-  const next = () => session.prepare({ trustedCode: "x", modules: [], limits }).run;
+  const next = () => prepare(session);
   const first = next();
   for (let id = 1; id <= 3; id++) assert.equal(next(), id);
   receive(session, hello, ended(2, failedSetup));
@@ -608,9 +677,8 @@ test("a program has taken answers: only of a run that goes on, and never a littl
   refuses(little.session, "bad-field", taken(little.start(), TAKEN_STEP - 1));
   const long = open();
   refuses(long.session, "too-large", wire(cutBody(Kind.taken, long.start(), new Uint8Array(6))));
-  const setup = open();
-  const { run: id } = setup.session.prepare({ trustedCode: "", modules: [], limits });
-  refuses(setup.session, "out-of-order", taken(id, TAKEN_STEP));
+  const { session: setups } = open();
+  refuses(setups, "out-of-order", taken(prepare(setups), TAKEN_STEP));
 });
 
 test("any messages give an event or a ProtocolError", () => {

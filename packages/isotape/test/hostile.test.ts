@@ -84,6 +84,21 @@ test("an end of a run that was taken back before it was sent", time, async (t) =
   assert.match(result.reason, /\(unknown-run\)/);
 });
 
+test("pieces of a word about a run that was not sent yet are not kept when that run is taken back", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ maxRuns: 2 }), starterOf("ends the next run too"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  const host = { ask: () => controller.abort() };
+  const [first, second, third] = [pool.run(request()), pool.run(request({ host })), pool.run(request({ signal: controller.signal }))];
+  assert.equal((await first).status, "ok");
+  const result = await second;
+  await third;
+  assert.deepEqual(seen.wrong, []);
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(unknown-run\)/);
+});
+
 test("calls whose answers nobody reads do not pile up", time, async (t) => {
   const run = open(t, "calls");
   let calls = 0;
@@ -93,6 +108,80 @@ test("calls whose answers nobody reads do not pile up", time, async (t) => {
   assert.match(result.reason, /\(too-many-calls\)/);
   // The socket takes a little, so one answer may be with it. Fewer if the calls came in one go.
   assert.ok(calls <= 5, `${calls} calls`);
+});
+
+test("a call that crosses the cancel of its run on the way is no fault, and calls no function", time, async (t) => {
+  const run = open(t, "calls across a cancel");
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort(), new Promise(() => {})) };
+  const result = await run({ host, signal: controller.signal });
+  assert.ok(result.status === "cancelled");
+  assert.deepEqual([calls, result.callsNotSent], [1, 1]);
+  // In the same process: in another one it would be the first, and call.
+  assert.equal((await run()).status, "ok");
+});
+
+test("a function that cancels the run is the last one it calls, also of those that came with it", time, async (t) => {
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort()) };
+  const result = await open(t, "calls twice")({ host, signal: controller.signal });
+  assert.ok(result.status === "cancelled");
+  assert.deepEqual([calls, result.callsNotSent], [1, 1]);
+});
+
+test("calls after a cancel count beside answers that nobody reads", time, async (t) => {
+  const controller = new AbortController();
+  let calls = 0;
+  // Larger than a pipe holds. The second call cancels.
+  const host = { ask: () => (++calls === 2 ? controller.abort() : byPipe(10 << 20)) };
+  const result = await open(t, "holds and calls")({ host, signal: controller.signal, limits: { hostCalls: 2 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  assert.equal(calls, 2);
+});
+
+test("a cancelled program calls no function any more, and not without end", time, async (t) => {
+  const run = open(t, "calls on after a cancel");
+  const controller = new AbortController();
+  let calls = 0;
+  const host = { ask: () => (calls++, controller.abort()) };
+  const result = await run({ host, signal: controller.signal, limits: { hostCalls: 4 } });
+  assert.ok(result.status === "lost");
+  assert.match(result.reason, /\(too-many-calls\)/);
+  assert.equal(calls, 1);
+});
+
+test("an answer to a cancelled program is not made: no room in the file, and no shared bytes on their way", time, async (t) => {
+  // The first worker of a service tells whether there are files.
+  const pool = new Pool(readPoolOptions({}), starterOf("calls once"));
+  t.after(() => pool.close(true));
+  const seen = watchSteps(t);
+  const shared = pool.shareBytes(() => new Uint8Array(1 << 20));
+  for (const cancelled of ["never", "before", "while it is read"]) {
+    const isCancelled = cancelled !== "never";
+    const controller = new AbortController();
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<unknown>();
+    const host = { ask: () => (asked.resolve(), answer.promise) };
+    const result = pool.run(request({ tenant: cancelled, host, signal: controller.signal }));
+    await asked.promise;
+    if (cancelled === "before") controller.abort();
+    const value = [shared, new Uint8Array(100_000), 0];
+    if (cancelled === "while it is read") Object.defineProperty(value, 2, { get: () => controller.abort() });
+    answer.resolve(value);
+    await new Promise((resolve) => setImmediate(resolve));
+    const worker = [...pool.state.processes].find(({ domain }) => domain === cancelled)!;
+    const { file, held, runs } = worker.state;
+    assert.equal(controller.signal.aborted, isCancelled);
+    if (process.platform === "linux") assert.equal(file?.state.places.length ?? 0, isCancelled ? 0 : 1, cancelled);
+    assert.equal(held.size, isCancelled ? 0 : 1, cancelled);
+    assert.equal([...runs.values()][0]!.untaken > 0, !isCancelled, cancelled);
+    worker.end();
+    assert.equal((await result).status, "lost");
+  }
+  assert.deepEqual(seen.wrong, []);
 });
 
 test("small answers nobody reads do not each keep a buffer that they share", time, async (t) => {
@@ -189,6 +278,16 @@ test("no sandbox, no run", time, async (t) => {
       "isotape runs no program without its sandbox. The worker process said: " +
       `${`seccomp? is missing${", allow it".repeat(1000)}`.slice(0, 8192)}.`,
   });
+});
+
+test("a worker that was ready cannot say later that nothing ran", time, async (t) => {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starterOf("no sandbox any more"));
+  t.after(() => pool.close(true));
+  // Also not of the runs of others.
+  for (const result of await Promise.all(["a", "b"].map((tenant) => pool.run(request({ tenant }))))) {
+    assert.ok(result.status === "lost" && !result.alone);
+    assert.match(result.reason, /\(out-of-order\)/);
+  }
 });
 
 // No program can bring this about: the third process has no other run.
@@ -336,9 +435,9 @@ test("a run has no time from one that came later and is still on its way", time,
 
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
 test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
-  const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
   const starts = watchStarts(t);
-  const start = (name: string) => {
+  const start = (name: string, trustedCode = "") => {
+    const request = readPrepareOptions({ trustedCode, limits: { wallMs: 5_000 } });
     const gone = Promise.withResolvers<void>();
     const setup = new Setup(lonely(t, name), request, () => gone.resolve());
     setup.start();
@@ -364,8 +463,9 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   }
   const unlocked = start("no sandbox");
   await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
-  const early = start("early");
-  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. / });
+  // Larger than a pipe holds, so that it cannot all be under way.
+  const early = start("early", " ".repeat(10 << 20));
+  await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. .*\(unknown-run\)/ });
   const full = start("full");
   await assert.rejects(full.setup.result, {
     code: "ISOTAPE_SETUP_FAILED",

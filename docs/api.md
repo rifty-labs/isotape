@@ -168,8 +168,8 @@ export interface IsotapeOptions {
   gone, which can take long if it hangs in the system. It keeps its place until then, and there is no new spare process.
   If all places are taken, the runs wait for the next turn of their
   tenant, and there is no new spare process before they have one of their own. The place they get then can be that of the old
-  one, and in that case they do wait until it is gone ([Placement](#placement)). If the sandbox is missing, starting
-  again would not help: the runs reject with `ISOTAPE_SANDBOX_UNAVAILABLE`, as in any other process.
+  one, and in that case they do wait until it is gone ([Placement](#placement)). If the sandbox is missing, the other
+  process has none either, and the runs reject with `ISOTAPE_SANDBOX_UNAVAILABLE`.
   Nobody has a right to it: a tenant whose programs crash their process or do not stop takes it each time or keeps it from
   being started, and so does a customer who comes under ever new names. Other new tenants then wait for a start, as if
   there were no spare process. It costs them that time, never a place.
@@ -368,9 +368,10 @@ export interface ResultBase {
   /** Failures of your own host functions in this run, the first 16. */
   readonly hostErrors: readonly HostError[];
   /**
-   * Host calls that still waited for room when the program ended: your service never saw them. `undefined` if nobody
-   * knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose program did not stop when told, or
-   * that V8 had to give up in the middle of one of its functions, such as when the memory is full there.
+   * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had
+   * cancelled the run. `undefined` if nobody knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose
+   * program did not stop when told, or that V8 had to give up in the middle of one of its functions, such as when the
+   * memory is full there.
    */
   readonly callsNotSent: number | undefined;
 }
@@ -502,7 +503,7 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - `waitingFor` names a function once, however many of its calls were open. It is made when your service reads the
   end of the run, so a busy event loop makes it inexact. A function that kept the loop busy past the limit and then
   answered is missing, unless another call of it is open: an empty list does not prove that your functions were
-  quick. And one that was called but had not begun is named.
+  quick. And one that was called but had not begun is named, and so is one that answered when you had cancelled the run.
 - `reason` ends with the last line the worker process wrote about itself, if it wrote one. When a program cost the
   others their process, that line names why: `out-of-memory`, `array-too-long`, `stack-full` or `did-not-stop`, and
   then the same in words. `out-of-memory` also stands for too much working memory: of that program, or of all in
@@ -514,7 +515,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
 ### Calls that were never sent
 
 A program can end while some of its [host calls](#host-functions) still wait for room, because `hostCalls` or
-`valueBytes` is used up by others. Your service never sees them, and `callsNotSent` is their number. This is a file,
+`valueBytes` is used up by others. Your functions never see them, and `callsNotSent` is their number. When you
+[cancel a run](#life-cycle), calls that were on their way then reach no function either, and are in the number too. This is a file,
 [`calls-not-sent.ts`](../packages/isotape/examples/calls-not-sent.ts):
 
 ```ts
@@ -546,7 +548,7 @@ await isotape.close();
 
 - **It counts no other call.** A call that failed did reach your function, or was refused inside the program because its
   argument could not cross or was too large, or because it had more than one. One that your service received and that had
-  no answer yet is not in it either: after a limit see `waitingFor`.
+  no answer yet is not in it either, unless it came when you had cancelled the run: after a limit see `waitingFor`.
 - **`undefined` is not 0.** `if (result.callsNotSent)` takes both for "nothing is missing".
 - Like all that comes out of a program, it is no proof: one that broke V8 can report any number up to 4 294 967 295.
   isotape only passes it on.
@@ -835,7 +837,7 @@ const result = await isotape.run({
   learns.
 - **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
   not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
-  `hostErrors` either. A program gets at most `hostCalls`
+  `hostErrors` either. Those that are left when you have cancelled the run are not started. A program gets at most `hostCalls`
   functions started this way, one after the other on your event loop, as at any time before.
 - Calls start in the order the program made them. They may finish in any order, and the program gets the answers in the order
   in which your functions finished.
@@ -1523,13 +1525,14 @@ macOS 15.8 is the oldest version isotape accepts. When the code changes, the tes
 worker process run on macOS 15, 26 and 27, as GitHub offers them. All tests run on 27 once a week, because a
 system can change while isotape does not.
 
-A newer version is not refused. At each start of a worker process isotape tries out that files and sockets are
-refused, that the process is told of a forbidden call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
-`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call that
-a new version of the system makes only later, for example for a large piece of memory, still ends the worker
-process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks the same.
-`reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and a command such
-as this one:
+A newer version is not refused. At each start of a worker process isotape tries out that files, sockets, one
+call to the Mach part of the kernel and one message to it are refused, that the process is told of a forbidden
+call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
+`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call
+that a new version of the system makes only later, for example for a large piece of memory, still ends the
+worker process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks
+the same. `reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and
+a command such as this one:
 
 ```sh
 sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
@@ -1575,7 +1578,9 @@ export interface CloseOptions {
   put a limit of your own around it if you cannot wait.
 - **Cancel one run.** Abort its `signal`. A waiting run resolves `'cancelled'` at once. A running one is
   stopped as for a time limit, and resolves within one second, or as soon after as your event loop is
-  free. If the run had already ended, its result stands.
+  free. If the run had already ended, its result stands. In any case isotape calls none of your host functions from the abort on:
+  [`callsNotSent`](#calls-that-were-never-sent) is how many calls came too late, and can be above 0 with `'ok'` too. What functions that still go
+  on return goes nowhere.
 - **A worker process that ended.** A run known to have caused it reports its limit; every other run handed
   to it resolves `'lost'`, even if its program had not begun, because isotape cannot know. Runs not yet
   handed to it go to a new process, and so do those of a [spare one](#isotape) that never was up. Nothing has to be reset.

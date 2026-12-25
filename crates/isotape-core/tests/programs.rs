@@ -603,6 +603,36 @@ fn no_function_a_program_can_reach_crosses_as_a_getter() {
     ended.assert_value("[true,[]]");
 }
 
+/// The setter of a stack is V8's own too, and takes the stack away from its `this`. As a getter it shows whether it ran, and on
+/// what.
+#[test]
+fn no_getter_runs_on_what_is_read() {
+    let code = r#"
+        const { set } = Object.getOwnPropertyDescriptor(new Error(), "stack");
+        let calls = 0;
+        const ours = () => ++calls;
+        export default async (_, host) => {
+            const seen = [];
+            // Fewer elements than have the words tried, and more.
+            for (const count of [2, 40]) {
+                for (const make of [() => Array(count).fill(1), () => ({ 0: 1, 1: 1 })]) {
+                    for (const get of [set, ours]) {
+                        const it = make();
+                        Error.captureStackTrace(it);
+                        const { get: stackOf } = Object.getOwnPropertyDescriptor(it, "stack");
+                        delete it.stack;
+                        Object.defineProperty(it, 1, { get, enumerable: true });
+                        const refused = await host.get(it).then(() => "crossed", (error) => error.message);
+                        seen.push(refused.includes("is a getter or setter") && typeof stackOf.call(it) === "string");
+                    }
+                }
+            }
+            return [seen, calls];
+        };"#;
+    let ended = common::answered(program(code).host_function("get"), &Model::Null, false).0;
+    ended.assert_value("[[true,true,true,true,true,true,true,true],0]");
+}
+
 /// It is a getter of V8's own.
 #[test]
 fn the_stack_that_a_program_asked_for_is_a_getter() {

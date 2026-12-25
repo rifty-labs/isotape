@@ -6,7 +6,7 @@
 //! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
 //! at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
 //! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
-//! [`Values::nobody`], and an array that may have one is looked at closely.
+//! [`Values::nobody`], and in an array that may have one each element is looked at before it is read.
 
 use std::cell::Cell;
 use std::io;
@@ -126,7 +126,7 @@ impl<'s> Values<'_, 's, '_> {
     }
 
     fn object(&mut self, value: v8::Local<'s, v8::Value>) -> Shape<Keys<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "ptrcomp"))]
         self.classes.moves.pass(self.scope, value.cast());
         let learns = match self.classes.look(self.scope, value.cast()) {
             Look::Known(names) => {
@@ -209,7 +209,7 @@ impl<'s> Values<'_, 's, '_> {
         }
         let mut names = Names::default();
         for index in 0..keys.length() {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "ptrcomp"))]
             self.classes.moves.pass(self.scope, object);
             let key = keys.get_index(self.scope, index)?;
             let text = key.try_cast::<v8::String>().ok()?;
@@ -482,14 +482,20 @@ impl<'s> Source for Values<'_, 's, '_> {
 
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
         let array = array.cast::<v8::Object>();
-        let element = self.read(array.get_index(self.scope, index))?;
-        if element.is_undefined()
-            || self.classes.may_have_getters(self.scope, array)
-            || self.arrays_inherit()
-        {
-            self.has_value(array, |scope| {
+        let has_value = |it: &mut Self| {
+            it.has_value(array, |scope| {
                 v8::Integer::new_from_unsigned(scope, index).into()
-            })?;
+            })
+        };
+        // Before it is read: a getter of V8's own would run, with the array as its `this`.
+        let is_looked_at =
+            self.classes.may_have_getters(self.scope, array) || self.arrays_inherit();
+        if is_looked_at {
+            has_value(self)?;
+        }
+        let element = self.read(array.get_index(self.scope, index))?;
+        if element.is_undefined() && !is_looked_at {
+            has_value(self)?;
         }
         Ok(element)
     }
