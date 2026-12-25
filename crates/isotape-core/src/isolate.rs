@@ -398,6 +398,9 @@ unsafe extern "C" fn collected(
     if is_full {
         control.collection_ends();
     }
+    if flags & last_resort == last_resort {
+        watched.share.wait_for_room_for_code();
+    }
 }
 
 /// Collects the garbage of the program if it was asked to, see `garbage` and `code`. For its own thread, between two steps.

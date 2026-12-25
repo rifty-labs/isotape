@@ -483,7 +483,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
 - `'limit'` with `'memory'` is nearly always the program's own doing. In rare cases other programs of the process have a
   part in it, also ones that have ended, and a repeat may succeed. They have imported millions of kinds of functions into
   WebAssembly, see [Limits](#limits). Or they have left types there that take [about 1 MiB](#webassembly) from the heap of
-  a program that uses it and has hardly any left. Or its large strings and arrays took more than its part of the heaps, and
+  a program that uses it and has hardly any left. Or they hold so much of the room for [machine code](#placement) that a
+  regular expression finds none for its own. Or its large strings and arrays took more than its part of the heaps, and
   the others needed [the rest](#limits). Or what is free of the [4 GiB](#placement) that all heaps of a process share is in
   small pieces, and none is large enough for one array or string. The program that needs it then ends with
   `'memory'` though it is within its own, and the process ends too, so its other runs are `'lost'`.
@@ -1434,12 +1435,14 @@ next `input`.
   the tenant whose programs have the most beyond their parts together, and of those the program with the most. So a program within
   its part is never ended for the others, with the gaps below. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
   programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost, and
-  a tenant can bring that about again and again. Two kinds of programs end without that: one with more than 128 MiB on its heap, or
+  a tenant can bring that about again and again: each time the room gets short after 80 MiB of it were free, or 40 on arm64. Two kinds of programs end without that: one with more than 128 MiB on its heap, or
   that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
   meanwhile. There the others with more than their part are asked first. And any program, if the room fills faster than it can collect. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
   milliseconds, or 10 if there is hardly any room left, others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
+  The same can happen if several programs compile regular expressions with many MiB of machine code at the same moment, since V8 does not
+  hear while it compiles one. A program that finds no room then waits up to half a second for those that were told to stop, also for another tenant's.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with
   up to twice what it has left, and be ended for that.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its

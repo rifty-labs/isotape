@@ -672,6 +672,11 @@ impl Share {
         after
     }
 
+    /// See [`code::wait_for_room`].
+    pub(crate) fn wait_for_room_for_code(&self) {
+        code::wait_for_room(self.slot);
+    }
+
     /// See [`Refusal::is_last_try`].
     pub(crate) fn is_last_try(&self) -> bool {
         let is_last = self.refusal.is_last_try();

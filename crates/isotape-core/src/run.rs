@@ -992,6 +992,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::allocator::Budget;
+    #[cfg(feature = "ptrcomp")]
+    use crate::code::tests::ONCE_IT_WAITS;
     use crate::codec::Maker;
     #[cfg(feature = "ptrcomp")]
     use crate::control::tests::BEFORE_IT_FORGETS;
@@ -2284,10 +2286,22 @@ pub(crate) mod tests {
         assert_eq!(grown(300).2, 2);
     }
 
-    /// An isolate in which code can run, for a run that has begun. How often it collects in `body` because it was asked.
+    /// How often a program collects in `body` because it was asked.
     #[cfg(feature = "ptrcomp")]
     fn collects_in(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Arc<Running>)) -> u32 {
         let (running, _hears) = running(0);
+        let mut before = 0;
+        in_an_isolate(&running, |scope| {
+            before = counts::counts().collected_when_asked;
+            body(scope, &running);
+            before = counts::counts().collected_when_asked - before;
+        });
+        before
+    }
+
+    /// An isolate in which code can run, for a run that has begun.
+    #[cfg(feature = "ptrcomp")]
+    fn in_an_isolate(running: &Arc<Running>, body: impl FnOnce(&mut v8::PinScope<'_, '_>)) {
         let share = running.share().unwrap();
         let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
         v8::scope!(let scope, &mut isolate.isolate);
@@ -2296,9 +2310,74 @@ pub(crate) mod tests {
         isolate::begin(scope);
         isolate::starts(scope);
         running.control.attach(scope.thread_safe_handle()).unwrap();
-        let before = counts::counts().collected_when_asked;
-        body(scope, &running);
-        counts::counts().collected_when_asked - before
+        body(scope);
+    }
+
+    /// V8 tries once more after its last collection, and then the thread is lost. The other one leaves only when it hears that
+    /// this one waits.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_finds_no_room_for_machine_code_waits_for_one_that_leaves() {
+        if !is_alone("run::tests::whoever_finds_no_room_for_machine_code_waits_for_one_that_leaves")
+        {
+            return;
+        }
+        // With 3550 it takes V8 more than 20 MiB in one piece. V8 drops the code of an
+        // expression that is not used, and equal ones have one code together.
+        const MAKE: &str = "const all = [];
+            const make = n => {
+                const it = new RegExp('\\\\p{L}'.repeat(n) + all.length, 'u');
+                const text = '\\u{44f}'.repeat(n + 9) + all.length;
+                all.push(() => it.test(text));
+                for (let k = 0; k < 2; k++) it.test(text);
+                all.forEach(use => use());
+            }; 0";
+        const OTHERS: usize = 5;
+        let leave = Arc::new(std::sync::Barrier::new(OTHERS + 1));
+        // One after the other, so that none of these finds too little room itself.
+        let others: Vec<_> = (0..OTHERS)
+            .map(|_| {
+                let (fills, has_filled) = mpsc::channel();
+                let leave = leave.clone();
+                let other = std::thread::spawn(move || {
+                    let limits = Limits {
+                        heap_bytes: 256 << 20,
+                        ..Limits::default()
+                    };
+                    let (running, _hears) = running_within(&limits, 1);
+                    in_an_isolate(&running, |scope| {
+                        evaluate(scope, MAKE);
+                        for _ in 0..8 {
+                            let left = code::reserved_bytes() - code::open();
+                            if left > 64 << 20 {
+                                evaluate(scope, "make(3550)");
+                            } else if left > 36 << 20 {
+                                evaluate(scope, "make(400)");
+                            }
+                        }
+                        fills.send(()).unwrap();
+                        leave.wait();
+                    });
+                });
+                has_filled.recv().unwrap();
+                other
+            })
+            .collect();
+        assert!(code::reserved_bytes() - code::open() <= 36 << 20);
+        let hears = on_a_thread(move |running| {
+            in_an_isolate(running, |scope| {
+                evaluate(scope, MAKE);
+                ONCE_IT_WAITS.set(Some(Box::new(move || {
+                    leave.wait();
+                })));
+                evaluate(scope, "make(3550); make(3550)");
+            });
+        });
+        // It would say that its thread is lost.
+        assert_eq!(hears.recv().ok(), None);
+        for other in others {
+            other.join().unwrap();
+        }
     }
 
     /// Else a program that keeps exactly to its part counts as one with more, and is ended for its neighbours.

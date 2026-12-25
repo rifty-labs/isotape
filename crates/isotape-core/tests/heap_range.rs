@@ -605,6 +605,32 @@ scenes! {
         assert_eq!(isotape_core::javascript_code(), 0);
     }
 
+    /// V8 needs more than 20 MiB in one piece for each of these, and hears nothing while it compiles one. All begin with
+    /// the last below the mark, so they need more than there is before anybody can be told to stop. Without the wait of
+    /// `code.rs` a thread is lost in one round of three.
+    fn large_expressions_at_the_same_moment_cost_no_thread() {
+        let before = if cfg!(target_arch = "aarch64") { 2 } else { 4 };
+        let body = format!("const large = i => {{
+                const it = new RegExp('\\\\p{{L}}'.repeat(3550) + i, 'u');
+                const text = '\\u{{44f}}'.repeat(3600) + i;
+                for (let k = 0; k < 3; k++) it.test(text);
+                all.push(it);
+            }};
+            for (let i = 0; i < {before}; i++) large(i);
+            await host.go();
+            large({before});
+            return 'whole'");
+        for _ in 0..4 {
+            let programs: Vec<_> = (0..5).map(|_| with_code(1, &body)).collect();
+            let calls: Vec<_> = programs.iter().map(Actor::waits).collect();
+            assert!(isotape_core::javascript_code() > 5 * before * 20 * MIB);
+            for (program, call) in programs.iter().zip(calls) {
+                program.go(call.unwrap());
+            }
+            end_filling(programs);
+        }
+    }
+
     /// Also if it is of the same tenant, and had more before.
     fn a_program_within_its_part_of_the_range_for_code_goes_on() {
         let small = with_code(1, &format!("for (let i = 0; i < 150; i++) make(i);

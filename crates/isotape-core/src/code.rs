@@ -16,9 +16,14 @@
 //! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
 //!
+//! | V8 finds no room for a piece | It collects all garbage a last time and tries once more. Before that the program waits for those that were told to stop: see [`wait_for_room`]. |
+//!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
 //! own functions, which it copies there once. Of the range V8 itself leaves up to 16 MiB empty if there is a multiple of 4 GiB
 //! in it, and on arm64 the few at its end that its jumps do not reach.
+//!
+//! One regular expression can need 25 MiB in one piece, and more takes V8 too much working memory. It hears nothing while it
+//! compiles one. So a few programs that do so at the same moment can fill the reserve, also after they were told to stop.
 //!
 //! **It is addresses that run out, not bytes.** V8 gives a function its own steps of [`PIECE`] if it is longer than half
 //! of one, and leaves the rest of the last step empty. V8 tells us the bytes of all such functions of a program
@@ -30,12 +35,13 @@
 //! On macOS the count can stay too high after a collection, see [`large_steps`]: at most double, and only for steps that
 //! nobody has opened since.
 
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use std::{ptr, thread};
 
 use crate::choose::{self, Holds};
+use crate::control::STOP_GRACE;
 #[cfg(doc)]
 use crate::garbage::Garbage;
 use crate::heap::{PIECE, SHARED_HEAP_BYTES, SLOTS};
@@ -94,6 +100,9 @@ const PATIENCE: Duration = Duration::from_millis(50);
 /// more than there is left.
 const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
 
+/// How long a program waits for room. Less than [`STOP_GRACE`]: it may have been told to stop itself, and is lost after that.
+const LONGEST_WAIT: Duration = STOP_GRACE.checked_div(2).unwrap();
+
 /// What a program has of the range. Its thread writes, the watchdog reads.
 #[derive(Default)]
 pub(crate) struct Code {
@@ -133,6 +142,10 @@ const LARGE_PAGE: u64 = 1 << 7;
 
 /// By slot, how many steps have its mark. One that V8 has closed keeps it until it is opened again.
 static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+/// Which program has waited for room and takes it now: its slot plus one, or 0. The next one that waits has to see first how
+/// much that is.
+static TAKES: AtomicU8 = AtomicU8::new(0);
 
 /// Whether there was room since the last [`look`]. It can be gone again before the watchdog comes to look.
 static HAD_ROOM: AtomicBool = AtomicBool::new(false);
@@ -189,16 +202,56 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
     MARKED[slot].fetch_add((bytes / PIECE) as u64, Ordering::Relaxed);
     code.open.fetch_add(bytes, Ordering::Relaxed);
     add(bytes);
+    has_taken(slot);
     true
+}
+
+/// V8 has found no room for something, has collected all garbage for that, and tries once more after this. Then it gives up,
+/// and the program loses its thread. If the range is nearly full, those that were told to stop are about to leave it. So
+/// this waits until they have, but only so long. Then one that waits goes on, and the next once that one has its piece.
+///
+/// For the thread of the program, which holds no lock here that another one needs to stop. Returns whether there is room.
+pub(crate) fn wait_for_room(slot: usize) -> bool {
+    open() <= MARK || take_room(slot)
+}
+
+fn take_room(slot: usize) -> bool {
+    #[cfg(test)]
+    tests::waits();
+    let mine = slot as u8 + 1;
+    let until = Instant::now() + LONGEST_WAIT;
+    while open() > MARK
+        || TAKES
+            .compare_exchange(0, mine, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// If the program in this slot was the one that took room, it is no more.
+fn has_taken(slot: usize) {
+    let mine = slot as u8 + 1;
+    if TAKES.load(Ordering::Relaxed) == mine {
+        let _ = TAKES.compare_exchange(mine, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 fn add(bytes: usize) {
     let before = OPEN.fetch_add(bytes, Ordering::Relaxed);
-    let all = before + bytes;
-    // The watchdog comes back by itself as long as there is too much, which can be too late once there is little left.
-    if before <= MARK && all > MARK || all > WAIT_BELOW {
+    if is_news(before, before + bytes) {
         watchdog::wake();
     }
+}
+
+/// Whether the watchdog has to look at once if programs have `all` now and had `before`. It comes back by itself as long as
+/// there is too much, which can be too late once there is little left.
+fn is_news(before: usize, all: usize) -> bool {
+    before <= MARK && all > MARK || all > WAIT_BELOW
 }
 
 fn unmark(mark: u8) {
@@ -241,6 +294,7 @@ impl Code {
             steps = small + most(large_steps(slot));
         }
         self.set(steps * PIECE);
+        has_taken(slot);
     }
 
     fn set(&self, open: usize) {
@@ -278,7 +332,6 @@ impl Code {
         let _ = self
             .asked
             .compare_exchange(ASKED, NOT_ASKED, Ordering::Relaxed, Ordering::Relaxed);
-        watchdog::wake();
     }
 
     /// The program was asked, and has collected its garbage. Whoever sees that sees also what it has now: [`look`] would
@@ -287,7 +340,6 @@ impl Code {
         let _ =
             self.asked
                 .compare_exchange(ASKED, HAS_COLLECTED, Ordering::Release, Ordering::Relaxed);
-        watchdog::wake();
     }
 
     /// Its thread is lost, and most likely never gives back what it has. Can be called more than once.
@@ -306,6 +358,7 @@ impl Code {
     /// Its isolate is gone, and its pages with it.
     pub(crate) fn end(&self, slot: usize) {
         self.set(0);
+        has_taken(slot);
         LOST.fetch_sub(self.lost.swap(0, Ordering::Relaxed), Ordering::Relaxed);
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
             return;
@@ -462,18 +515,27 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
 }
 
 #[cfg(all(test, feature = "ptrcomp"))]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
 
     use super::*;
     use crate::allocator::Budget;
     use crate::control::Stop;
+    use crate::heap::Hold;
     use crate::outcome::GuestError;
     use crate::run::tests::{is_alone, running};
 
     thread_local! {
         /// What happens the next time that [`look`] on this thread knows what the programs have, and not yet whom to take.
         static ONCE_MEASURED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// What happens the next time that this thread begins to wait for room.
+        pub(crate) static ONCE_IT_WAITS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn waits() {
+        if let Some(happens) = ONCE_IT_WAITS.take() {
+            happens();
+        }
     }
 
     pub(super) fn has_measured() {
@@ -702,6 +764,84 @@ mod tests {
         code.set(MARK + PIECE);
         assert_eq!(asks(&runs), None);
         assert_eq!(are_over(&runs), [true]);
+    }
+
+    /// Whoever has collected and still has the most goes before others are asked: they have less.
+    #[test]
+    fn nobody_is_asked_for_one_that_has_the_most_and_has_collected() {
+        if !is_alone("code::tests::nobody_is_asked_for_one_that_has_the_most_and_has_collected") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 2),
+            with_code(2, 1, half + 2, half),
+        ];
+        assert_eq!(asks(&runs), Some(0));
+        code_of(&runs[0]).has_collected();
+        assert_eq!(asks(&runs), None);
+        assert_eq!(are_over(&runs), [true, false]);
+    }
+
+    /// One look stops as many as it takes. One that did not stop in time is not taken for gone.
+    #[test]
+    fn beside_one_that_does_not_stop_all_that_have_more_go_at_once() {
+        if !is_alone("code::tests::beside_one_that_does_not_stop_all_that_have_more_go_at_once") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let more = MARK / MIB / 11;
+        let most = MARK / MIB - more;
+        let runs = [
+            with_code(1, 1, 0, most),
+            with_code(2, 1, most, more + 2),
+            with_code(3, 1, most + more + 2, more + 1),
+        ];
+        runs[0].control.stop(Stop::Cancelled);
+        // Its end is said, and its thread is not back.
+        runs[0].control.overdue(Hold::new()).unwrap();
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs)[1..], [true, true]);
+    }
+
+    #[test]
+    fn the_watchdog_looks_at_once_when_it_gets_short_and_at_each_step_when_little_is_left() {
+        assert!(!is_news(MARK - PIECE, MARK));
+        assert!(is_news(MARK, MARK + PIECE));
+        assert!(!is_news(MARK + PIECE, WAIT_BELOW));
+        assert!(is_news(WAIT_BELOW, WAIT_BELOW + PIECE));
+        assert!(is_news(WAIT_BELOW + PIECE, WAIT_BELOW + 2 * PIECE));
+    }
+
+    /// The threads that wait are asked for their answer, not for how long they took.
+    #[test]
+    fn whoever_finds_no_room_waits_until_others_have_left_and_then_one_takes_it_at_a_time() {
+        if !is_alone(
+            "code::tests::whoever_finds_no_room_waits_until_others_have_left_and_then_one_takes_it_at_a_time",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        // With room nobody waits, nor keeps others.
+        assert!(wait_for_room(1) && wait_for_room(2));
+        let leaves = with_code(3, 1, 0, MARK / MIB + 1);
+        assert!(!wait_for_room(1));
+        let waits = thread::spawn(|| take_room(1));
+        code_of(&leaves).set(MARK);
+        assert!(waits.join().unwrap());
+        // The next one waits until this one has its piece.
+        assert!(!take_room(2));
+        let first = Code::default();
+        assert!(opened(Some((&first, 1)), at(MARK / PIECE + 8), PIECE));
+        code_of(&leaves).set(0);
+        assert!(take_room(2));
+        // Or needs it no more.
+        assert!(!take_room(1));
+        Code::default().end(2);
+        assert!(take_room(1));
+        first.count(1, PIECE, 0);
+        assert!(take_room(2));
     }
 
     /// What it had before it collected is no reason to stop it.
