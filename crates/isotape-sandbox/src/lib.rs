@@ -102,8 +102,10 @@
 //! - Run machine code of its own: V8 needs memory it can write and then execute, so an owned
 //!   process has it too.
 //! - Use processor time and memory without a limit. Ending it is the service's part.
-//! - Read what the kernel says about this process in `/proc/self/status`: its memory, user, groups and settings.
-//!   The worker watches its memory by that. It stays one file, and `pread64` works for no other descriptor.
+//! - Read what the kernel says about this process in `/proc/self/status`: its memory, user, groups and settings,
+//!   the number of its starter, and how many signals wait for all processes of this user. The worker watches its memory by that.
+//!   It stays one file: `pread64` works for that number only. A process that closes it can have the number for memory of its own instead,
+//!   which it can read anyway.
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
 //!   number that a filter cannot tell from another one. So two owned processes can signal to each other: one starts and

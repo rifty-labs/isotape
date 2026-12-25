@@ -320,6 +320,17 @@ const attacks: Record<string, () => void> = {
       for (const one of runs) ended(one, Uint8Array.of(2, 5));
     });
   },
+  /** The same, but the run that has filled it ends well just before. */
+  "filled by one that is gone": () => {
+    send(Kind.hello, 0, writeHello);
+    const runs: number[] = [];
+    onStart((run) => {
+      if (runs.push(run) !== 3) return;
+      ended(runs.shift()!, ok);
+      wearOut(0);
+      for (const one of runs) ended(one, Uint8Array.of(2, 5));
+    });
+  },
   /** Holds too much with any run: near the bound first, and then past it. */
   "too full for one": () => {
     send(Kind.hello, 0, writeHello);
@@ -327,6 +338,27 @@ const attacks: Record<string, () => void> = {
       wearOut(0);
       ended(run, Uint8Array.of(2, 5));
     });
+  },
+  /** Is worn out by the tenant of its run, for what that has left in V8, and the run ends well. */
+  "worn out by its own": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run, tenant) => {
+      wearOut(tenant);
+      ended(run, ok);
+    });
+  },
+  /** Is near its bound with any run, and is gone before that ends. */
+  "nearly too full for one, and lost": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart(() => {
+      wearOut(0);
+      process.exit(1);
+    });
+  },
+  /** Has no room for the input of any run. */
+  "too small for one": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, Uint8Array.of(4)));
   },
   /** Is near its bound with any run, and that run ends well. */
   "nearly too full for one": () => {

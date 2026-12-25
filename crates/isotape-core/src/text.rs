@@ -54,6 +54,11 @@ impl Text {
         self.bytes.len()
     }
 
+    /// How large the block is that they lie in.
+    pub(crate) fn of_block(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes[self.place.clone()]
     }

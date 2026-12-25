@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
+import { numberOf } from "../src/tenant-number.ts";
 import { LATEST_MS, Separated, SOONEST_MS } from "../src/separated.ts";
 import { starterOf } from "./attackers.ts";
 import { watchSteps } from "./holds.ts";
@@ -12,13 +13,14 @@ const time = { timeout: 60_000 };
 
 test("who proves to be harmless shares again after a minute, and anybody else after ten", () => {
   const separated = new Separated();
-  for (const tenant of ["idle", "harmless", "caught"]) separated.add(tenant, 0);
+  const numbers = { idle: 1, harmless: 2, caught: 3, "a stranger": 4 };
+  for (const tenant of [1, 2, 3]) separated.add(tenant, 0);
   // Early is as good as late.
-  separated.ranAlone("harmless", true, 1);
-  separated.ranAlone("caught", false, 1000);
-  separated.ranAlone("caught", true, 2000);
-  separated.ranAlone("a stranger", true, 1);
-  const at = (now: number) => ["idle", "harmless", "caught", "a stranger"].filter((tenant) => separated.has(tenant, now));
+  separated.ranAlone(numbers.harmless, true, 1);
+  separated.ranAlone(numbers.caught, false, 1000);
+  separated.ranAlone(numbers.caught, true, 2000);
+  separated.ranAlone(numbers["a stranger"], true, 1);
+  const at = (now: number) => Object.entries(numbers).flatMap(([tenant, number]) => (separated.has(number, now) ? tenant : []));
   assert.deepEqual(at(SOONEST_MS - 1), ["idle", "harmless", "caught"]);
   assert.deepEqual(at(SOONEST_MS), ["idle", "caught"]);
   assert.deepEqual(at(LATEST_MS - 1), ["idle", "caught"]);
@@ -29,20 +31,20 @@ test("who proves to be harmless shares again after a minute, and anybody else af
 
 test("each time begins anew, and who was caught alone stays so", () => {
   const separated = new Separated();
-  separated.add("a", 0);
-  separated.ranAlone("a", true, 1);
-  separated.add("a", 1000);
-  assert.ok(separated.has("a", 1000 + SOONEST_MS), "what it did before does not count");
-  separated.ranAlone("b", false, 0);
-  separated.add("b", 1000);
-  separated.ranAlone("b", true, 2000);
-  assert.ok(separated.has("b", LATEST_MS + 999));
-  assert.ok(!separated.has("b", LATEST_MS + 1000));
+  separated.add(1, 0);
+  separated.ranAlone(1, true, 1);
+  separated.add(1, 1000);
+  assert.ok(separated.has(1, 1000 + SOONEST_MS), "what it did before does not count");
+  separated.ranAlone(2, false, 0);
+  separated.add(2, 1000);
+  separated.ranAlone(2, true, 2000);
+  assert.ok(separated.has(2, LATEST_MS + 999));
+  assert.ok(!separated.has(2, LATEST_MS + 1000));
 });
 
 test("who comes under new names all the time leaves no more of them than there were in ten minutes", () => {
   const separated = new Separated();
-  for (let n = 0; n < 5000; n++) separated.add(`name ${n}`, n * 1000);
+  for (let n = 0; n < 5000; n++) separated.add(n, n * 1000);
   assert.equal(separated.size, LATEST_MS / 1000);
 });
 
@@ -107,16 +109,35 @@ test("who passes the bound with a process to itself is known, and its result say
     assert.ok(ended.status === "limit" && ended.limit === "process-memory");
     return ended;
   };
-  // In a process of all nobody is caught, though nobody else was there. The process is new, so this was its only run.
-  assert.equal((await result()).alone, true);
-  assert.ok(separated.has("a"));
+  // The first time in a process of all, which is new. So this was its only run, and it is known as well.
+  for (const _ of [1, 2]) {
+    const alone = await result();
+    assert.equal(alone.alone, true);
+    assert.match(alone.reason!, /no other program was ever in that process/);
+    separated.ranAlone(numberOf("a"), true);
+    const later = performance.now() + SOONEST_MS;
+    assert.ok(separated.has(numberOf("a"), later + 1000), "it runs alone for the full time");
+    await until(() => all().length === 0);
+  }
+});
+
+test("who has filled a process and is gone before the others have to go is separated too", time, async (t) => {
+  const { all, pool, run } = shared(t, "filled by one that is gone");
+  const [first, ...others] = ["filled it", "b", "c"].map((tenant) => run(tenant).result);
+  assert.equal((await first!).status, "ok");
+  for (const result of others) assert.equal((await result).status, "limit");
   await until(() => all().length === 0);
-  const alone = await result();
-  assert.equal(alone.alone, true);
-  assert.match(alone.reason!, /no other program was ever in that process/);
-  separated.ranAlone("a", true);
-  const later = performance.now() + SOONEST_MS;
-  assert.ok(separated.has("a", later + 1000), "it runs alone for the full time");
+  assert.equal(pool.state.turns.separated.size, 3);
+  assert.ok(run("filled it").process()!.isForOne);
+});
+
+test("who leaves much in V8 with a process to itself has not come near the bound", time, async (t) => {
+  const { all, pool, run } = shared(t, "worn out by its own");
+  const { separated } = pool.state.turns;
+  separated.add(numberOf("a"));
+  assert.equal((await run("a").result).status, "ok");
+  await until(() => all().length === 0);
+  assert.ok(!separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is known for it");
 });
 
 test("who only comes near the bound with a process to itself is known too", time, async (t) => {
@@ -126,10 +147,28 @@ test("who only comes near the bound with a process to itself is known too", time
   assert.equal((await run("a").result).status, "ok");
   assert.equal(separated.size, 0);
   await until(() => all().length === 0);
-  separated.add("a");
+  separated.add(numberOf("a"));
   assert.equal((await run("a").result).status, "ok");
-  separated.ranAlone("a", true);
-  assert.ok(separated.has("a", performance.now() + SOONEST_MS + 1000), "it is free after a minute");
+  separated.ranAlone(numberOf("a"), true);
+  assert.ok(separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is free after a minute");
+});
+
+test("who comes near the bound with a process to itself and is lost is known too", time, async (t) => {
+  const { run, pool } = shared(t, "nearly too full for one, and lost");
+  const { separated } = pool.state.turns;
+  separated.add(numberOf("a"));
+  separated.ranAlone(numberOf("a"), true);
+  const result = await run("a").result;
+  assert.ok(result.status === "lost" && result.alone);
+  assert.ok(separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is free after a minute");
+});
+
+test("a run that has not begun proves nothing", time, async (t) => {
+  const { run, pool } = shared(t, "too small for one");
+  const { separated } = pool.state.turns;
+  separated.add(numberOf("a"));
+  await assert.rejects(run("a").result, { code: "ISOTAPE_INPUT_TOO_LARGE" });
+  assert.ok(separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is free after a minute");
 });
 
 test("a process of one tenant that says all had to go separates nobody", time, async (t) => {

@@ -26,7 +26,9 @@ use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, host, kept_pages, pages, threads, wasm, watchdog};
+use crate::{
+    Error, counts, engine, guest_error, host, kept_pages, pages, process, threads, wasm, watchdog,
+};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -416,7 +418,8 @@ impl Running {
     pub(crate) fn say_end(&self, body: Vec<u8>) {
         // The outlet has a lock that all runs share.
         malloc::uncounted(|| {
-            // First: whoever hears of the end may start the next run at once.
+            process::has_ended(&self.control.memory);
+            // Before the outlet: whoever hears of the end may start the next run at once.
             self.claim.release();
             self.outlet.ended(body);
         });
@@ -1790,6 +1793,37 @@ pub(crate) mod tests {
     }
 
     /// A thread that is lost while it makes a form costs the process, and its neighbours with it.
+    /// Its isolate is still there. But the next one may begin, and the process is not allowed the limits of both.
+    #[test]
+    fn a_program_has_no_part_in_the_bound_when_its_end_is_said() {
+        struct Looks(mpsc::Sender<usize>);
+        impl Outlet for Looks {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                self.0.send(process::allowed_now()).unwrap();
+            }
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                self.0.send(process::allowed_now()).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::a_program_has_no_part_in_the_bound_when_its_end_is_said") {
+            return;
+        }
+        let (says, hears) = mpsc::channel();
+        let program = Program::new("export default (_, host) => void host.call()")
+            .host_function("call")
+            .limits(Limits {
+                array_buffer_bytes: 5 << 20,
+                ..Limits::default()
+            });
+        let _run = crate::start(program, Looks(says)).unwrap();
+        assert_eq!(hears.iter().take(2).collect::<Vec<_>>(), [5 << 20, 0]);
+    }
+
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn no_form_is_made_if_the_process_could_be_lost_for_it() {

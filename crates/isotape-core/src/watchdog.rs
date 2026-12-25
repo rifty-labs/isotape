@@ -160,9 +160,10 @@ fn watch() {
             run.wear_out(0);
             if all_go {
                 for run in &lock().runs {
-                    // Told at the next look.
                     run.control.memory.stop_with_all();
                 }
+                // They are told at the next look.
+                next = Some(Instant::now());
             }
         }
         // Before `say_overdue`: this may keep the process from one more run that would be handed back.

@@ -189,7 +189,7 @@ comes instead, with the reason `unknown-owner`: there is nobody to name.
 
 The worker also sends `worn-out` for the memory of the whole process, see `docs/api.md`, "Limits": with `--shared-process` when it is near its bound,
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
-their tenants a process of its own for a while, `docs/api.md`, "Placement".
+a tenant that ever had one there a process of its own for a while, `docs/api.md`, "Placement".
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for

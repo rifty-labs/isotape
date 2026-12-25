@@ -12,21 +12,22 @@ interface Entry {
 }
 
 /**
- * The tenants whose runs get processes of their own for a while, by name: a process of all in which they had runs came past the
- * bound on its memory, and nobody can say whose doing that was. If it is one of them, it harms only itself from now on.
+ * The tenants whose runs get processes of their own for a while: a process of all in which they have ever had a run came past the
+ * bound on its memory, and nobody can say whose doing that was, nor when. If it is one of them, it harms only itself from now on.
+ * By what `numberOf` gives for them. If two share one, both are separated.
  *
  * Such a process never has a place in `maxProcesses`, see `mostProcesses`, so no run of anybody waits because of this. It costs
  * the start of a process for each run, so whoever proves to be harmless is free sooner.
  */
 export class Separated {
   /** The oldest `since` first. */
-  readonly #tenants = new Map<string, Entry>();
+  readonly #tenants = new Map<number, Entry>();
 
   get size(): number {
     return this.#tenants.size;
   }
 
-  has(tenant: string, now = performance.now()): boolean {
+  has(tenant: number, now = performance.now()): boolean {
     const entry = this.#tenants.get(tenant);
     if (entry === undefined) return false;
     if (now - entry.since < (entry.ranWell && !entry.isKnown ? SOONEST_MS : LATEST_MS)) return true;
@@ -35,17 +36,17 @@ export class Separated {
   }
 
   /** It had a run in a process of all that came past the bound. */
-  add(tenant: string, now = performance.now()): void {
+  add(tenant: number, now = performance.now()): void {
     this.#put(tenant, this.has(tenant, now) && this.#tenants.get(tenant)!.isKnown, now);
   }
 
-  /** A run of it that had a process to itself is over. `isWell`: the process did not come near its bound. */
-  ranAlone(tenant: string, isWell: boolean, now = performance.now()): void {
+  /** A run of it that was the only one in its process is over. `isWell`: the process did not come near its bound. */
+  ranAlone(tenant: number, isWell: boolean, now = performance.now()): void {
     if (!isWell) return this.#put(tenant, true, now);
     if (this.has(tenant, now)) this.#tenants.get(tenant)!.ranWell = true;
   }
 
-  #put(tenant: string, isKnown: boolean, now: number): void {
+  #put(tenant: number, isKnown: boolean, now: number): void {
     // Who never comes again is not asked for.
     for (const [old, { since }] of this.#tenants) {
       if (now - since < LATEST_MS) break;

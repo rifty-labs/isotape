@@ -41,7 +41,7 @@ impl<T: Into<Text>> From<T> for KeptText {
     fn from(text: T) -> Self {
         let text = text.into();
         let form = Form {
-            _known_text: Known::block(text.held()),
+            _known_text: Known::in_block(text.held(), text.of_block()),
             ..Form::default()
         };
         Self {
@@ -166,7 +166,8 @@ impl KeptText {
         form.is_given_up = bytes.is_none();
         // If there was another, its state is gone.
         form.kept = bytes.map(|bytes| {
-            let known = Known::block(bytes.len());
+            // An `Arc` has its two counts in the same block.
+            let known = Known::in_block(bytes.len(), bytes.len() + 2 * size_of::<usize>());
             (base.clone(), bytes, known)
         });
     }
@@ -214,12 +215,27 @@ mod tests {
     /// The process has many of them, and nobody else counts what is small.
     #[test]
     fn small_texts_and_forms_are_known() {
-        for (size, known) in [(1000, 1000), (64 * 1024 - 1, 64 * 1024 - 1), (64 * 1024, 0)] {
+        const LARGE: usize = 64 * 1024;
+        // The block of a form is larger by the counts of its `Arc`, and the allocator may know it for that alone.
+        for (size, known_form) in [
+            (1000, 1000),
+            (LARGE - 17, LARGE - 17),
+            (LARGE - 16, 0),
+            (LARGE, 0),
+        ] {
             let text = KeptText::from("a".repeat(size));
             text.keep(&OWN, Some(&vec![0; size]));
+            // Of a text whose length is just below that it depends on how much room it was written into.
+            let is_large = text.text.of_block() >= LARGE;
+            assert!(if size == 1000 {
+                !is_large
+            } else {
+                is_large || size < LARGE
+            });
+            let known = if is_large { 0 } else { size };
             let form = text.lock();
             let of_form = form.kept.as_ref().unwrap().2.bytes();
-            assert_eq!([form._known_text.bytes(), of_form], [known, known]);
+            assert_eq!([form._known_text.bytes(), of_form], [known, known_form]);
         }
     }
 

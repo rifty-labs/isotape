@@ -118,7 +118,7 @@ gaps, and the sum that users plan with stays the same. What threads can keep of 
 of its own, so nobody is stopped for it: whoever filled those blocks may be gone, and a neighbour would pay. Nobody is accused of
 a gap. Programs share the pages of `malloc`: one takes and lets go, another keeps a block between, and neither may know. Five ways to say whose a gap is were tried (by the size
 of the blocks, by the most a program ever had, by place, by a sample of small blocks, by who was there before), and each had a case in which an honest tenant paid for
-a hostile one. So where tenants share a process, all its runs end past the bound, and each of their tenants gets processes of its own for a while: whoever does it again harms only
+a hostile one. So where tenants share a process, all its runs end past the bound, and each tenant that ever had a run in it gets processes of its own for a while, because whoever filled it may be gone: whoever does it again harms only
 itself and is known. A process near its bound takes no more runs. The price: a hostile tenant can end the runs of the others in its process once, and under new names again and again.
 It costs no run a wait for a process, because processes for one run hold no place in `maxProcesses`. Where all programs are of one tenant, they go one by one, by a plain count of what each has let go. That a locked worker may ask costs one descriptor on Linux,
 of its own `/proc/self/status`, opened before the lock, and `pread64` for that alone. On macOS a process may ask for its own footprint (#57).

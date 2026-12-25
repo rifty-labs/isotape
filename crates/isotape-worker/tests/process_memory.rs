@@ -158,11 +158,29 @@ fn whoever_leaves_holes_goes_and_not_the_one_beside_it() {
 /// Whatever it has is its own, or stays when it is gone. So the next one gets another process.
 #[test]
 fn one_that_is_there_alone_goes_with_the_process() {
+    ends_with_the_process(KEEPS_ONE_IN_EACH_PAGE);
+}
+
+/// V8 gives back what an array had when it becomes shorter, but for the step of 256 KiB that it begins in. Those 2 GiB of
+/// addresses are open, and nearly nothing is behind them. They explain nothing.
+#[test]
+fn arrays_that_were_long_are_no_room_for_holes() {
+    let short = "for (let n = 0; n < 8000; n++) {
+        const one = new Array(16800).fill(1.5);
+        one.length = 1;
+        kept.push(one);
+      }
+      for (const size of sizes)";
+    ends_with_the_process(&KEEPS_ONE_IN_EACH_PAGE.replace("for (const size of sizes)", short));
+}
+
+#[track_caller]
+fn ends_with_the_process(code: &str) {
     let mut service = with_little_room(Whose::One, 1);
     let run = service.start(&Job {
         buffers_mib: 256,
         input: sizes(&SIZES),
-        ..job(1, KEEPS_ONE_IN_EACH_PAGE)
+        ..job(1, code)
     });
     assert_eq!(service.worn_out(), 0);
     service.end_of(run).assert_limit("process-memory");
@@ -252,10 +270,10 @@ fn near_the_bound_strangers_go_on_and_no_other_comes_to_them() {
 /// it had to stop for that memory or the service had cancelled it before.
 #[test]
 fn nobody_goes_for_what_a_stopped_program_still_holds() {
-    // More than 400 MiB between its blocks.
+    // With what lies between its blocks it holds 300 MiB.
     let hangs = "export default async (_, host) => {
         const kept = [];
-        for (const size of [700, 850, 1000, 1200, 1500, 1750, 2000]) {
+        for (const size of [700, 850, 1000, 1200]) {
           const all = [], step = Math.floor(16000 / size);
           for (let n = 0; n < 75 * 2 ** 20; n += size) all.push(new ArrayBuffer(size));
           for (let i = 0; i < all.length; i++) if (i % step) all[i].transfer(0); else kept.push(all[i]);
@@ -264,10 +282,12 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
         [].indexOf.call({ length: 2 ** 53 - 1, get 0() { host.meet(); } }, 1);
         return kept.length;
       }";
+    // With that of this one it is more than the 384 MiB that they may have.
     let works = "export default async (_, host) => {
         await host.meet();
+        const kept = new Uint8Array(120 * 2 ** 20).fill(1);
         const until = Date.now() + 1500;
-        while (Date.now() < until);
+        while (Date.now() < until) kept[0]++;
         return 'done';
       }";
     for (whose, is_cancelled) in [
@@ -278,20 +298,13 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
         let mut service = with_little_room(whose, 2);
         let neighbour = service.start(&job(2, works));
         let neighbours = service.call_of(neighbour);
-        // With what this one may have, all fit: 640 MiB. When it is gone there are 384.
-        let makes_room = service.start(&Job {
-            buffers_mib: 256,
-            ..job(3, WAITS)
-        });
-        let last = service.call_of(makes_room);
         let hostile = service.start(&job(1, hangs));
         service.call_of(hostile);
         if is_cancelled {
             service.cancel(hostile);
         }
-        service.answer(&last, &Model::Undefined);
-        service.end_of(makes_room).assert_value("\"done\"");
-
+        // It needs no answer to end, so this one goes past the bound with it still there.
+        service.answer(&neighbours, &Model::Undefined);
         let ended = service.end_of(hostile);
         if is_cancelled {
             assert_eq!(ended.outcome, Outcome::Cancelled);
@@ -300,9 +313,38 @@ fn nobody_goes_for_what_a_stopped_program_still_holds() {
         }
         assert!(ended.stays);
         service.leaving();
-        service.answer(&neighbours, &Model::Undefined);
         service.end_of(neighbour).assert_value("\"done\"");
         assert_lost(&service.close(), 0, DID_NOT_STOP);
+    }
+}
+
+/// Nobody lets go of anything here. But the blocks of all lie in the same pages, so the one that stays keeps those of the others.
+/// They are not small: V8 has a block of its own for each, and the gaps that those leave are part of what needs no explanation.
+#[test]
+fn nobody_goes_because_its_neighbours_have_gone() {
+    const FULL: &str = "export default async (_, host) => {
+        const kept = [];
+        for (let n = 0; n < 90 * 2 ** 20; n += 1000) kept.push(new ArrayBuffer(1000));
+        await host.meet();
+        const until = Date.now() + 1500;
+        while (Date.now() < until);
+        return kept.length > 1;
+      }";
+    for whose in [Whose::One, Whose::Strangers] {
+        // The caches of the others go with them.
+        let mut service = with_little_room(whose, 1);
+        let runs = [1, 2, 3, 4, 5, 6].map(|n| {
+            let tenant = if whose == Whose::One { 1 } else { n };
+            service.start(&job(tenant, FULL))
+        });
+        let calls = runs.map(|run| service.call_of(run));
+        for run in &runs[1..] {
+            service.cancel(*run);
+            assert_eq!(service.end_of(*run).outcome, Outcome::Cancelled);
+        }
+        service.answer(&calls[0], &Model::Undefined);
+        service.end_of(runs[0]).assert_value("true");
+        service.close().assert_quiet();
     }
 }
 

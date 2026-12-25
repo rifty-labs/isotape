@@ -144,9 +144,12 @@ export interface Owner extends HeldOwner {
   handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
-  /** The process holds too much memory, and all its runs have to stop. It is one of all tenants. */
-  allHaveToGo(process: WorkerProcess): void;
-  /** A run of this tenant is over that had a process to itself. `isWell`: that did not come near the bound on its memory. */
+  /**
+   * The process holds too much memory, and all its runs have to stop. It is one of all tenants. `tenants`: whoever has ever had a run
+   * in it, as `numberOf` has them, for whoever filled it may be gone. Said once.
+   */
+  allHaveToGo(tenants: Iterable<number>): void;
+  /** A run of this tenant is over, and no other was ever in its process. `isWell`: that did not come near the bound on its memory. */
   ranAlone(tenant: string, isWell: boolean): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
@@ -203,8 +206,10 @@ export class WorkerProcess implements ChildOwner, Place {
   readonly #mostTenants: number;
   #heapMiB = 0;
   #isFull = false;
-  /** It is for one run, and has said that it is worn out: that program has made it hold too much, or nearly. */
+  /** It is for one run, and has said that it is worn out, and not by what was left in V8: that program has made it hold too much, or nearly. */
   #wasNearBound = false;
+  /** It has said so of all its runs. */
+  #allHaveToGo = false;
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
@@ -621,7 +626,7 @@ export class WorkerProcess implements ChildOwner, Place {
         const by = this.#numberOf(message.tenant);
         // One for a run alone had nobody else in it. Any other counts, also if it takes no more runs already.
         if (!this.isForOne) this.wornBy = by;
-        else this.#wasNearBound = true;
+        else if (by === undefined) this.#wasNearBound = true;
       }
       this.#leaves(message.type === "worn-out" ? Infinity : performance.now());
       if (this.idle) this.end();
@@ -666,12 +671,18 @@ export class WorkerProcess implements ChildOwner, Place {
   #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
     const { type } = message.outcome;
     if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
-    if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.isForOne) {
+    if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.#allHaveToGo) {
+      this.#allHaveToGo = true;
       // Before its end reaches the service, which may start the next run of any of them then.
-      this.#owner.allHaveToGo(this);
+      this.#owner.allHaveToGo(this.#everSent.values());
     }
     run.end(message, this.#given === 1);
-    if (this.isForOne) this.#owner.ranAlone(run.request.tenant, !this.#wasNearBound && !isForMemory(message.outcome));
+    const isWell = !this.#wasNearBound && !isForMemory(message.outcome);
+    // In a process of all it is known who filled it if nobody else was ever there. And one that was cancelled, or never began, has
+    // proved nothing.
+    if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#given === 1) {
+      this.#owner.ranAlone(run.request.tenant, isWell);
+    }
     const { stays, makesForms } = message;
     if (stays || makesForms) {
       this.#staying.set(run.id, { tenant: run.request.tenant, makesForms, since: performance.now(), places: [] });
@@ -879,6 +890,8 @@ export class WorkerProcess implements ChildOwner, Place {
         if (this.#child.began) run.lose(this.#given === 1 && !this.#child.endedWithStarter, reason);
         else if (run.cancelled) run.endUnstarted();
         else run.reject(this.#child.refusal(reason));
+        // The system may have ended it for all that it took.
+        if (this.isForOne && this.#wasNearBound) this.#owner.ranAlone(run.request.tenant, false);
       }
       this.#free(run);
     }

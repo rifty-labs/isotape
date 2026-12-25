@@ -43,6 +43,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hint::black_box;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{
@@ -569,12 +570,14 @@ mod owner {
 }
 
 /// While it lives, what this thread takes from `malloc` is counted on one account.
-pub(crate) struct Owner(Arc<Account>);
+///
+/// Stays on its thread, like the pointer that it has set there.
+pub(crate) struct Owner(Arc<Account>, PhantomData<*const ()>);
 
 impl Owner {
     pub(crate) fn enter(account: Arc<Account>) -> Self {
         owner::set(Arc::as_ptr(&account));
-        Self(account)
+        Self(account, PhantomData)
     }
 }
 
@@ -919,7 +922,8 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
     // entry, `freed` gives it back.
     unsafe { Arc::increment_strong_count(owner) };
     let entry = Entry {
-        address: block.addr(),
+        // `left_by_tenant` makes a pointer of it again.
+        address: block.expose_provenance(),
         owner,
     };
     let account = if TABLE.enter(entry) {

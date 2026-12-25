@@ -271,7 +271,7 @@ class Round {
       if (!this.rules.shared || process.isForOne) continue;
       const { tenant } = run.request;
       this.separated.add(tenant);
-      this.turns.separated.add(tenant);
+      this.turns.separated.add(numberOf(tenant));
     }
   }
 
@@ -280,7 +280,7 @@ class Round {
     const [tenant] = this.separated;
     if (tenant === undefined) return;
     this.separated.delete(tenant);
-    this.turns.separated.add(tenant, performance.now() - LATEST_MS);
+    this.turns.separated.add(numberOf(tenant), performance.now() - LATEST_MS);
   }
 
   /** The bound for all processes, also those that take no more runs. */
