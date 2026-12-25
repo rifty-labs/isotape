@@ -17,11 +17,14 @@ struct Watched {
     /// When the thread wakes by itself. Runs that end leave it as it is: waking once for nothing
     /// is cheaper than a call to the system for each run.
     wakes: Option<Instant>,
+    /// When a program last came while there was none.
+    began: Option<Instant>,
 }
 
 static WATCHED: Mutex<Watched> = Mutex::new(Watched {
     runs: Vec::new(),
     wakes: None,
+    began: None,
 });
 static THREAD: OnceLock<Thread> = OnceLock::new();
 
@@ -50,6 +53,9 @@ pub(crate) fn is_started() -> bool {
 /// [`forget`], or lost.
 pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     let mut watched = lock();
+    if watched.runs.is_empty() {
+        watched.began = Some(now);
+    }
     // Others wait for the lock.
     malloc::uncounted(|| watched.runs.push(run.clone()));
     let look = match run.control.look(now) {
@@ -210,8 +216,9 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
     let mut next = malloc::stop_largest(&counts, left).then_some(now + OFTEN);
-    let (process, worn_out) =
-        looked.map_or((None, None), |looked| process::act(looked, &accounts, now));
+    let (process, worn_out) = looked.map_or((None, None), |looked| {
+        process::act(looked, &accounts, watched.began, now)
+    });
     let worn_out = watched.runs.first().cloned().zip(worn_out);
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();

@@ -1387,6 +1387,11 @@ mod tests {
         assert!(!accounts[2].has_room(LARGE));
         assert!(accounts[1].has_room(LARGE));
         TOTAL.fetch_sub(PROCESS_LOSE_AT - PROCESS_STOP_AT, Ordering::Relaxed);
+        // What ended programs have left is in that.
+        let much = (PROCESS_LOSE_AT - PROCESS_STOP_AT).cast_signed();
+        LEFT.fetch_add(much, Ordering::Relaxed);
+        assert!(!accounts[2].has_room(LARGE));
+        LEFT.fetch_sub(much, Ordering::Relaxed);
         assert!(accounts[2].has_room(LOSE_AT - 256 * MIB));
         assert!(!accounts[2].has_room(LOSE_AT - 256 * MIB + 1));
 

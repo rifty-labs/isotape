@@ -114,8 +114,10 @@ struct Bound {
     least: Option<[Found; 2]>,
     /// How much of [`PATIENCE`] is used up. It comes back while the process is far from its bound, as slowly as it went.
     waited: Duration,
-    /// When the last look was, if there was one, and whether it was far then.
-    last: Option<(Instant, bool)>,
+    /// When the last look was.
+    last: Option<Instant>,
+    /// When a program last came to a process that had none.
+    began: Option<Instant>,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
 }
@@ -358,6 +360,7 @@ impl Bound {
             least: None,
             waited: Duration::ZERO,
             last: None,
+            began: None,
             is_worn_out: false,
         }
     }
@@ -388,9 +391,11 @@ impl Bound {
         are_strangers: bool,
         now: Instant,
     ) -> (Step, Instant) {
-        // Nobody was there to look for a while, so the last look says nothing. But short programs, one after the other, do not
-        // put the second look off.
-        let is_new = self.next.is_none_or(|next| now >= next + EVERY);
+        // Nobody was there for a while, so the last look says nothing. But short programs, one after the other, do not
+        // put the second look off, and neither does a look that comes late.
+        let is_new = self
+            .next
+            .is_none_or(|next| self.began.is_some_and(|began| began >= next + EVERY));
         if is_new {
             self.was = Where::Far;
             self.steps = 0;
@@ -407,12 +412,11 @@ impl Bound {
             self.least = None;
         }
         let is_far = is == Where::Far;
-        let (last, was_far) = self.last.replace((now, is_far)).unwrap_or((now, true));
-        let passed = now.saturating_duration_since(last);
-        if is_new || (was_far && is_far) {
-            // One look is not enough: the bound is high for a moment if many programs come at once.
+        let passed = now.saturating_duration_since(self.last.replace(now).unwrap_or(now));
+        if is_new || is_far {
+            // Only what has passed: the bound is high for a moment if many programs come at once.
             self.waited = self.waited.saturating_sub(passed);
-        } else if is == Where::Past || (!is_far && are_strangers && !self.is_worn_out) {
+        } else if is == Where::Past || (are_strangers && !self.is_worn_out) {
             self.waited += passed;
         }
         // The next run would only take the place of one that has just ended.
@@ -453,9 +457,8 @@ impl Bound {
     fn has_to_act(&mut self, found: Found, was: Where, leaves: Leaves) -> bool {
         let least = self.least.unwrap_or([found; 2]);
         self.least = Some(least.map(|least| least.least(found)));
-        let [of_all, since_the_last] = self.on_top(found);
-        let is_little = since_the_last <= MEANWHILE && of_all <= 2 * MEANWHILE;
-        if leaves != Leaves::Nobody && self.is_patient() && is_little {
+        let since_the_last = self.on_top(found)[1];
+        if leaves != Leaves::Nobody && self.is_patient() && since_the_last <= MEANWHILE {
             // What it gives back shows at the next look, and then there are two again.
             self.was = match leaves {
                 Leaves::Ended => Where::Far,
@@ -521,10 +524,12 @@ pub(crate) struct WornOut {
     pub(crate) all_go: bool,
 }
 
-/// Does what has to happen then with the programs that are `running`, and says when to look again.
+/// Does what has to happen then with the programs that are `running`, and says when to look again. `began`: when one last came
+/// while there was none.
 pub(crate) fn act(
     looked: Looked,
     running: &[&Arc<Account>],
+    began: Option<Instant>,
     now: Instant,
 ) -> (Option<Instant>, Option<WornOut>) {
     let LookedAt {
@@ -542,6 +547,7 @@ pub(crate) fn act(
     if running.is_empty() {
         return (None, None);
     }
+    bound.began = began;
     let are_strangers = running.iter().any(|account| account.is_among_strangers());
     if !is_given_back && found.excess > -NOT_FAR {
         kept_pages::give_back(gone);
@@ -748,6 +754,19 @@ mod tests {
         assert!(went < PATIENCE + EVERY, "{went:?}");
     }
 
+    /// The machine can be so busy, or swap so much, that no look is in time.
+    #[test]
+    fn two_late_looks_are_two_looks() {
+        for (are_strangers, goes) in [(false, Step::One), (true, Step::All)] {
+            let (mut bound, start) = (bound(), Instant::now());
+            for (at_look, expected) in [(0, Step::Nothing), (1, goes)] {
+                let now = start + 10 * EVERY * at_look;
+                let step = bound.step(at(1), Nobody, are_strangers, now).0;
+                assert_eq!(step, expected);
+            }
+        }
+    }
+
     /// What was found before all programs had ended says nothing about the next ones.
     #[test]
     fn after_a_while_without_programs_all_begins_anew() {
@@ -755,6 +774,7 @@ mod tests {
         bound.steps = STEPS;
         assert_eq!(bound.step(at(1), Ended, false, now).0, Step::Nothing);
         let (later, much) = (now + 2 * EVERY, 2 * MEANWHILE);
+        bound.began = Some(later);
         for _ in 0..3 {
             let step = bound.step(at(much), Ended, false, later).0;
             assert_eq!(step, Step::Nothing);
@@ -894,7 +914,11 @@ mod tests {
     #[test]
     fn a_look_of_long_ago_does_not_count() {
         let (mut bound, now) = (bound(), Instant::now());
-        let mut step = |after| bound.step(at(1), Nobody, false, now + after).0;
+        // The program began when we look.
+        let mut step = |after| {
+            bound.began = Some(now + after);
+            bound.step(at(1), Nobody, false, now + after).0
+        };
         assert_eq!(step(Duration::ZERO), Step::Nothing);
         assert_eq!(step(AGAIN + EVERY), Step::Nothing);
         assert_eq!(step(2 * AGAIN + EVERY * 3 / 2), Step::One);
@@ -1023,7 +1047,7 @@ mod tests {
             if let Some(goes) = goes {
                 goes.isolate_goes();
             }
-            let (next, worn_out) = act(looked, &[&stays], now);
+            let (next, worn_out) = act(looked, &[&stays], None, now);
             now = next.unwrap();
             worn_out
         };

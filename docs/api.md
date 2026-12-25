@@ -123,7 +123,7 @@ export interface IsotapeOptions {
   above for [some seconds](#placement), by some 512 MiB, in `'shared-process'` by 256.
 
   **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB` +
-  79 MiB, 335 MiB with the defaults, and below six runs 576 MiB more:
+  79 MiB, 335 MiB with the defaults, and below six runs up to 576 MiB more:
 
   - In the default placement there are at most `maxRunsPerTenant`, and never more than `maxRuns` or than [fit](#placement).
   - In `'shared-process'` it is `maxRuns`, but only when that is less than [fit](#placement), 20 with the defaults. For those
@@ -890,7 +890,7 @@ Whole numbers:
   it was told to stop is not. Past the bound, programs end with `'process-memory'` until the others fit: those of
   the tenant who has the most at that moment, the largest first, whoever took the last of it. What its ended programs left counts for
   a tenant. One that has no more than an equal part of the 2 GiB, shared by all tenants that hold or have left some of it, loses no
-  program for this, unless there are more than 3 GiB. In the default
+  program for this, unless there are more than 3 GiB. For [the whole process](#limits) that promise does not hold: see there. In the default
   placement all programs of a process are one tenant's.
   **In `'shared-process'` a tenant can lose a program this way who did nothing wrong.** One program of
   another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the
@@ -931,6 +931,9 @@ Whole numbers:
     1000 bytes, or in a cache that kept one entry in ten, the last of 20 runs held less than its 2.0 GiB. With buffers of 250 bytes it held 4.4 GiB, and the last of 8 runs 1.9.
     What helps: `'process-per-tenant'`, where a tenant can bring that only upon itself, fewer runs in a process (`maxRuns` or `maxRunsPerTenant`), or in the program one large buffer
     that it cuts into parts.
+  - **So can one whose neighbours have left much in V8.** What programs [leave there](#placement) stays when they are gone, but the bound falls to that of the runs that go on. In
+    `'shared-process'` isotape sends a process with more than 256 MiB of that no more runs, but those inside can leave more before they end. In our test 18 programs left so much, each with a
+    WebAssembly module of 20,000 imports, that an honest one with 120 MiB of buffers and a little of everything else ended, 18 MiB past its 2.0 GiB. The same helps against it, and a smaller `cpuMs`.
 - **If you run hostile code, put one limit around your service and its worker processes all the same.** The bound is for each
   process, holds a moment late, and not at all for code that [has broken out of V8](../README.md#when-v8-has-a-hole). Leave enough for the
   rest of the machine. The limit has to cover swap too, or they can fill
@@ -945,7 +948,8 @@ Whole numbers:
 - Starting from the state of an `environment` takes working memory that is not counted, because your own setup
   decides how much, and no program: see [there](#prepared-environment). What a program makes V8 take once it
   runs is counted as without an `environment`. For [the whole process](#limits) it counts like all that the system
-  sees, and has room in the line for working memory.
+  sees. It has room in the line for working memory, unless the state is large, consists of very many small things and many runs begin from it at once:
+  loading it can take 5.3 times its size for each.
 - What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the
   program that asked for it has ended. So does some of what it needs for WebAssembly. No other run is charged
   for it, with one exception: V8 has one list of the kinds of functions that WebAssembly modules import, for the whole

@@ -1438,7 +1438,8 @@ fn no_mach_call_is_open_that_is_not_listed_here() {
 fn own_memory(_: &[String]) {
     let mut memory = lock(&[]);
     let before = memory.held().unwrap();
-    let bytes = vec![1_u8; 64 << 20];
+    // A release build leaves them out else.
+    let bytes = std::hint::black_box(vec![1_u8; 64 << 20]);
     let with_them = memory.held().unwrap();
     assert!(with_them > before, "{before} {with_them}");
     drop(bytes);
