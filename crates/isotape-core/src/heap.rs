@@ -1076,8 +1076,9 @@ static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 fn nobodys() -> usize {
     let charged = CHARGED.load(Ordering::Acquire);
     let open = open_or_promised(STEPS.load(Ordering::Relaxed));
+    // As `CHARGED`: whoever finds less here finds `GIVEN_BACK` too.
     open.saturating_sub(charged)
-        .max(BEYOND.load(Ordering::Relaxed))
+        .max(BEYOND.load(Ordering::Acquire))
 }
 
 /// Both together.
