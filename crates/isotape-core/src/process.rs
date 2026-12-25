@@ -348,10 +348,10 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// `takes`: [`Snapshot::takes`](crate::Snapshot::takes).
-    pub(crate) fn new(takes: usize) -> Self {
+    /// `fills`: [`Snapshot::fills`](crate::Snapshot::fills).
+    pub(crate) fn new(fills: usize) -> Self {
         Self {
-            _known: Known::new(takes),
+            _known: Known::new(fills),
             is_given: false,
         }
     }
@@ -498,6 +498,8 @@ impl Bound {
     /// Between half of it and all. If a tenant knew when we look, it could have many short programs there just then, and the bound would
     /// be high each time.
     fn within(&self, most: Duration, now: Instant) -> Duration {
+        // The key of the hash is from the system, from before any program, and only these looks use it: no program can read it, and
+        // who sees when others are ended sees only one of its results.
         let part = self.dice.hash_one(now) as u32;
         (most / 2).mul_f64(1.0 + f64::from(part) / f64::from(u32::MAX))
     }

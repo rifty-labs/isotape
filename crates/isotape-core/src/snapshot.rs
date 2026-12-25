@@ -122,6 +122,12 @@ impl Snapshot {
         (needs.held.addresses).saturating_add(needs.array_buffer_bytes)
     }
 
+    /// The memory of that. V8 gives a large object more addresses than it fills: up to nearly twice as many.
+    pub(crate) fn fills(&self) -> usize {
+        let needs = self.needs();
+        (needs.held.bytes).saturating_add(needs.array_buffer_bytes)
+    }
+
     /// What is stored, in bytes.
     pub(crate) fn len(&self) -> usize {
         self.state.len()
@@ -519,6 +525,17 @@ pub(crate) mod tests {
         assert_eq!(all_known(), bytes);
         drop(clone);
         assert_eq!(all_known(), 0);
+    }
+
+    /// The bound of the process grows by it, and is not to grow by what is not there.
+    #[test]
+    fn a_state_fills_its_bytes_and_not_its_addresses() {
+        let mut state = large();
+        let mut needs = state.needs();
+        (needs.held.bytes, needs.held.addresses) = (133 * MIB, 256 * MIB);
+        needs.array_buffer_bytes = 7 * MIB;
+        state.set_needs(needs);
+        assert_eq!((state.fills(), state.takes()), (140 * MIB, 263 * MIB));
     }
 
     /// They need not be true, so no sum of them may wrap around to a small one.

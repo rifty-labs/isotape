@@ -595,8 +595,8 @@ impl Spare {
         }
         let room = room?;
         let pieces = is_from_a_state.then(heap::Pieces::note);
-        let takes = snapshot.as_ref().map(Snapshot::takes);
-        let ahead = takes.map(process::Ahead::new);
+        let fills = snapshot.as_ref().map(Snapshot::fills);
+        let ahead = fills.map(process::Ahead::new);
         let mut blank = Blank::ahead(heap_bytes, array_buffer_bytes, snapshot);
         let is_full = Cell::new(false);
         let data = std::ptr::from_ref(&is_full).cast_mut().cast();
