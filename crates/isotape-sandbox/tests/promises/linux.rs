@@ -29,6 +29,7 @@ pub fn main() -> ExitCode {
             orphan,
             wakes,
             waits,
+            one_wait,
             interrupted_waits,
             endless_waits,
             many_threads,
@@ -69,6 +70,7 @@ pub fn main() -> ExitCode {
             it_ends_with_its_parent,
             it_cannot_wake_others,
             an_answered_wait_leaves_the_error_number_alone,
+            only_plain_waits_are_answered,
             an_answered_wait_lets_other_calls_be_answered,
             a_signal_during_an_answered_wait_ends_it_with_the_reason,
             many_threads_have_random_numbers,
@@ -775,6 +777,41 @@ fn waits(_: &[String]) {
 /// The handler runs between two steps of an honest thread.
 fn an_answered_wait_leaves_the_error_number_alone() {
     run("waits", &[]).assert_ok("77\n");
+}
+
+/// One call with this operation and this set of bits. Says what came back.
+fn one_wait(args: &[String]) {
+    let [operation, bits] = args else {
+        panic!("which wait?")
+    };
+    let place = &raw const IN_THE_FILE as u64;
+    let args = [place, number(operation), 7, 0, 0, number(bits)];
+    lock(&[]);
+    say(&call(libc::SYS_futex, args).unwrap().to_string());
+}
+
+/// Those that `__cxa_guard_acquire` and `pthread_join` make. The kernel has an error for most of the others.
+fn only_plain_waits_are_answered() {
+    let one =
+        |operation: c_int, bits: u32| run("one_wait", &[&operation.to_string(), &bits.to_string()]);
+    let clock = libc::FUTEX_CLOCK_REALTIME;
+    for (operation, bits) in [
+        (libc::FUTEX_WAKE, 0),
+        (libc::FUTEX_WAIT, 0),
+        (libc::FUTEX_WAIT_BITSET, u32::MAX),
+        (libc::FUTEX_WAIT_BITSET | clock, u32::MAX),
+    ] {
+        one(operation, bits).assert_ok("0\n");
+    }
+    for (operation, bits) in [
+        (libc::FUTEX_WAKE | clock, 0),
+        (libc::FUTEX_WAIT | clock, 0),
+        (libc::FUTEX_WAIT_BITSET, 0),
+        (libc::FUTEX_WAIT_BITSET, 1),
+        (libc::FUTEX_WAIT_BITSET | clock, 0),
+    ] {
+        one(operation, bits).assert_forbidden("futex");
+    }
 }
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
