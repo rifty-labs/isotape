@@ -806,9 +806,20 @@ Whole numbers:
   gone: what is free behind it is of little use to others. So 400 arrays of one number each take 3.2 GiB if they had
   8 MiB before. V8 also does that itself: `Object.keys` of a long array with few elements begins with room for all of them. A
   program ends with `'memory'` below its `heapMiB` if that is more than the other programs in the process leave,
-  or than 3.5 GiB. An example with a `heapMiB` of 128 in a full process: 150 arrays of 1 MiB, each made shorter
-  to the 40% that were used. Mostly the process goes on, but it can end as above. `slice` makes an array that takes only what it needs. V8 does not tell isotape
-  which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
+  or than 3.5 GiB. Mostly the process goes on, but it can end as above. A program that has the process to itself comes to that
+  only at 3.5 GiB. In a full one this program ends so with a `heapMiB` of 128, though its arrays hold no more than 60 MiB:
+
+  ```js
+  const all = [];
+  for (let i = 0; i < 150; i++) {
+    let it = new Array(131_072).fill(0.5); // 1 MiB
+    it.length = 52_000;                    // still counts as 1.25 MiB
+    all.push(it);
+  }
+  ```
+
+  With `it = it.slice(0, 52_000)` in place of `it.length = 52_000` each takes only what it needs, and the program finishes, also with 200
+  of them. V8 does not tell isotape which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
