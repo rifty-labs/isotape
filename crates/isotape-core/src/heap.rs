@@ -1470,6 +1470,11 @@ pub(crate) mod tests {
         drop(room);
     }
 
+    /// As if so much were nobody's that no share fits beside it.
+    pub(crate) fn fill_up() {
+        STEPS.fetch_add((ROOM / PIECE) as u64, Ordering::Relaxed);
+    }
+
     /// As if all of the range were open but its end, which has room for the largest object and `more`.
     pub(crate) fn leave_one_place(more: usize) {
         for block in &OPEN {

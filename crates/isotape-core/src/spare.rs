@@ -291,6 +291,8 @@ pub(crate) fn let_go() {
 pub(crate) fn wait_until_it_is_gone() {
     let mut state = lock();
     while state.place == Place::Unwanted && !state.is_lost {
+        #[cfg(all(test, feature = "ptrcomp"))]
+        tests::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -551,13 +553,14 @@ pub fn is_making_a_spare() -> bool {
 
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use isotape_protocol::Violation;
 
     use super::*;
     use crate::run::tests::is_alone;
-    use crate::{Lost, Outlet};
+    use crate::{Limits, Lost, Outlet};
 
     /// It goes with all that is left of its run.
     struct Silent(#[expect(dead_code, reason = "it only has to go")] mpsc::Sender<()>);
@@ -620,24 +623,125 @@ pub(crate) mod tests {
         pretend_one();
         wait_until_it_is_gone();
         let waits = || {
-            let_go();
+            pretend_one_that_goes();
             let (says, hears) = mpsc::channel();
             std::thread::spawn(move || {
                 wait_until_it_is_gone();
-                says.send(()).unwrap();
+                says.send(0).unwrap();
             });
-            let soon = std::time::Duration::from_millis(50);
-            assert!(hears.recv_timeout(soon).is_err());
+            somebody_waits(&hears);
             hears
         };
         let hears = waits();
         drop(reserved(None));
         hears.recv().unwrap();
         // One that is lost never goes, and its process ends soon.
-        pretend_one();
         let hears = waits();
         is_lost(Lost::OutOfMemory);
         hears.recv().unwrap();
+    }
+
+    /// How often somebody went to sleep in [`wait_until_it_is_gone`].
+    pub(super) static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+    fn pretend_one_that_goes() {
+        WAITS.store(0, Ordering::Relaxed);
+        pretend_one();
+        let_go();
+    }
+
+    /// `ended` says so if whoever should wait has come to its end without that.
+    fn somebody_waits(ended: &mpsc::Receiver<u8>) {
+        while WAITS.load(Ordering::Relaxed) == 0 {
+            assert!(ended.try_recv().is_err(), "it did not wait");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Says the outcome. `on_call` runs on the thread of the program.
+    struct OnCall(mpsc::Sender<u8>, fn());
+
+    impl Outlet for OnCall {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            (self.1)();
+        }
+        fn leaving(&self, _: Lost) {}
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, body: Vec<u8>) {
+            _ = self.0.send(body[0]);
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// The program needs room while the isolate is still on its way out. It gets it only after that.
+    fn waits_until_it_is_gone(program: Program, on_call: fn()) -> u8 {
+        let (says, ended) = mpsc::channel();
+        let _run = crate::start(program, OnCall(says, on_call)).unwrap();
+        somebody_waits(&ended);
+        drop(reserved(None));
+        ended.recv().unwrap()
+    }
+
+    const OK: u8 = 0;
+
+    /// V8 gives up at once if it finds no place for a large object of the state.
+    #[test]
+    fn a_run_loads_its_state_only_when_it_is_gone() {
+        if !is_alone("spare::tests::a_run_loads_its_state_only_when_it_is_gone") {
+            return;
+        }
+        let state = crate::snapshot::tests::large();
+        pretend_one_that_goes();
+        let program = Program::new("export default m.size").snapshot(&state);
+        assert_eq!(waits_until_it_is_gone(program, || ()), OK);
+    }
+
+    #[test]
+    fn a_program_that_finds_no_place_waits_until_it_is_gone() {
+        if !is_alone("spare::tests::a_program_that_finds_no_place_waits_until_it_is_gone") {
+            return;
+        }
+        // Each large array is cut short, and what stays of it pins its place. In the end no hole has 24 MiB.
+        let program = Program::new(
+            "const pins = [];
+            for (let i = 0; i < 250; i++) {
+                const it = new Array(24 * 262144 - 1000);
+                it.length = 40_000;
+                pins.push(it);
+            }
+            export default new Array(40 * 262144).length",
+        );
+        let limits = Limits {
+            heap_bytes: 600 << 20,
+            wall_time: std::time::Duration::MAX,
+            cpu_time: std::time::Duration::MAX,
+            ..Limits::default()
+        };
+        pretend_one_that_goes();
+        // Here it was not in the way, so there is no place after that either.
+        assert_ne!(waits_until_it_is_gone(program.limits(limits), || ()), OK);
+    }
+
+    #[test]
+    fn a_program_that_is_counted_while_the_range_is_short_waits_until_it_is_gone() {
+        if !is_alone(
+            "spare::tests::a_program_that_is_counted_while_the_range_is_short_waits_until_it_is_gone",
+        ) {
+            return;
+        }
+        // Garbage, so that V8 collects it.
+        let code = "export default (_, { go }) => {
+            go();
+            for (let i = 0; i < 400; i++) new Array(1 << 18).fill(i);
+            return 1;
+        }";
+        let program = Program::new(code).host_function("go");
+        waits_until_it_is_gone(program, || {
+            heap::tests::fill_up();
+            pretend_one_that_goes();
+        });
     }
 
     /// Nobody's run is lost with it, so there is no run to report. The process must not end at once: others go on in it.
