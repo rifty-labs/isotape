@@ -279,6 +279,7 @@ pub(crate) fn leave(say: impl FnOnce()) {
 pub(crate) fn leave_with_a_lost_thread(say: impl FnOnce()) {
     lock().has_lost_a_thread = true;
     EMPTIED.notify_all();
+    spare::a_thread_is_lost();
     leave(say);
 }
 
@@ -300,6 +301,7 @@ pub(crate) fn how_many_run() -> usize {
 pub(crate) fn get_ready() {
     CHANGED.notify_all();
     EMPTIED.notify_all();
+    spare::get_ready();
 }
 
 /// Those that wait look again: a run was cancelled, or there may be more room.

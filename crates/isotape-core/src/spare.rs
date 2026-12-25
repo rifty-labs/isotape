@@ -152,8 +152,8 @@ struct State {
     is_state_seen: bool,
     /// The isolate was ready then already.
     is_spare_seen: bool,
-    /// V8 lost a thread that made an isolate for no run. If it was this one it never goes, and else its thread may wait for a
-    /// lock of the lost one. The process is leaving.
+    /// V8 lost a thread. If it was the one with the isolate, that never goes, and else it may wait for a lock of the lost one.
+    /// The process is leaving.
     is_lost: bool,
 }
 
@@ -256,8 +256,6 @@ pub fn keep_a_spare(leaving: impl Fn(Lost) + Send + Sync + 'static) {
 /// The same for so many processors, after [`keep_a_spare`]. For tests.
 #[doc(hidden)]
 pub fn keep_a_spare_beside(processors: usize) {
-    // On macOS its first use takes memory. Under the lock a program inside of V8 could be lost for that, see `let_go`.
-    CHANGED.notify_all();
     let mut state = lock();
     state.is_wanted = true;
     state.processors = processors;
@@ -306,9 +304,18 @@ pub(crate) fn is_lost(why: Lost) {
         // Nobody would hear of it, and nothing would ever begin here again.
         isolate::die_outside(why);
     };
+    heap::leave_with_a_lost_thread(|| leaving(why));
+}
+
+/// It may be the one that has the isolate, or have a lock of V8's that this one waits for.
+pub(crate) fn a_thread_is_lost() {
     lock().is_lost = true;
     CHANGED.notify_all();
-    heap::leave_with_a_lost_thread(|| leaving(why));
+}
+
+/// As [`heap::get_ready`]: under the lock a program inside of V8 could be lost for that memory, see [`let_go`].
+pub(crate) fn get_ready() {
+    CHANGED.notify_all();
 }
 
 /// No program can start from this state any more.
@@ -642,11 +649,21 @@ pub(crate) mod tests {
             drop(reserved(None));
             hears.recv().unwrap();
         }
-        // One that is lost never goes, and its process ends soon. At once if nobody hears of it.
+        // One that is lost never goes, and its process ends soon. At once if nobody hears of it. The same goes for one whose
+        // thread waits for a lock of V8's that a lost run has.
         assert!(LEAVING.set(Box::new(|_| ())).is_ok());
-        let hears = waits(Place::Unwanted);
-        is_lost(Lost::OutOfMemory);
-        hears.recv().unwrap();
+        let (running, _hears) = run::tests::running(0);
+        let lost: [&dyn Fn(); 2] = [&|| running.lose(Lost::OutOfMemory), &|| {
+            is_lost(Lost::OutOfMemory)
+        }];
+        for lose in lost {
+            for place in [Place::Unwanted, Place::Taken] {
+                lock().is_lost = false;
+                let hears = waits(place);
+                lose();
+                hears.recv().unwrap();
+            }
+        }
     }
 
     /// How often somebody went to sleep in [`wait_until_it_is_gone`].
