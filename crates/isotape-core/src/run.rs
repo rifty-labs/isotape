@@ -978,6 +978,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::allocator::Budget;
     use crate::codec::Maker;
+    #[cfg(feature = "ptrcomp")]
+    use crate::control::tests::BEFORE_IT_FORGETS;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
     use crate::{Limits, sys};
@@ -2209,6 +2211,10 @@ pub(crate) mod tests {
             let before = counts::counts().collected_when_asked;
             assert!(control.ask_to_collect(Instant::now()));
             isolate::collect_if_asked(scope);
+            // Nor for its machine code.
+            ask_for_code(&running);
+            isolate::collect_if_asked(scope);
+            assert!(!control.memory.javascript.is_asked());
             let asked = counts::counts().collected_when_asked - before;
             (counted, has, asked)
         };
@@ -2217,7 +2223,86 @@ pub(crate) mod tests {
         let (counted, has, asked) = grown(1000);
         assert!(counted < 100 && has > 150, "{counted} MiB counted of {has}");
         assert_eq!(asked, 0);
-        assert_eq!(grown(300).2, 1);
+        assert_eq!(grown(300).2, 2);
+    }
+
+    /// An isolate in which code can run, for a run that has begun. How often it collects in `body` because it was asked.
+    #[cfg(feature = "ptrcomp")]
+    fn collects_in(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Arc<Running>)) -> u32 {
+        let (running, _hears) = running(0);
+        let share = running.share().unwrap();
+        let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+        v8::scope!(let scope, &mut isolate.isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        isolate::begin(scope);
+        isolate::starts(scope);
+        running.control.attach(scope.thread_safe_handle()).unwrap();
+        let before = counts::counts().collected_when_asked;
+        body(scope, &running);
+        counts::counts().collected_when_asked - before
+    }
+
+    /// As the watchdog does it.
+    #[cfg(feature = "ptrcomp")]
+    fn ask_for_code(running: &Running) {
+        running.control.memory.javascript.ask();
+        assert!(running.control.ask_to_collect(Instant::now()));
+    }
+
+    /// While a program collects because it was asked, it can be asked once more, for its machine code. It then sleeps, and
+    /// must not have forgotten that: nobody else is asked as long as it is waited for.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_is_asked_while_it_collects_does_so_again_before_it_sleeps() {
+        if !is_alone(
+            "run::tests::whoever_is_asked_while_it_collects_does_so_again_before_it_sleeps",
+        ) {
+            return;
+        }
+        for first_for_code in [false, true] {
+            let collects = collects_in(|scope, running| {
+                let control = &running.control;
+                if first_for_code {
+                    ask_for_code(running);
+                } else {
+                    // Worth a collection.
+                    evaluate(scope, "new ArrayBuffer(5e7); 0");
+                    assert!(control.ask_to_collect(Instant::now()));
+                }
+                let again = running.clone();
+                BEFORE_IT_FORGETS.set(Some(Box::new(move || {
+                    again.control.memory.javascript.forget_asking();
+                    ask_for_code(&again);
+                })));
+                let now = Some(Instant::now());
+                while matches!(control.wait(now), News::Collect) {
+                    isolate::collect_if_asked(scope);
+                }
+                assert!(!control.memory.javascript.is_asked());
+                // V8 still has the calls for between two steps.
+                evaluate(scope, "for (let i = 0; i < 1e5; i++);");
+            });
+            assert_eq!(collects, 2, "{first_for_code}");
+        }
+    }
+
+    /// Both ways to it are open to one that runs: the call between two steps comes also after it has collected.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_is_asked_for_two_reasons_at_once_collects_once() {
+        if !is_alone("run::tests::whoever_is_asked_for_two_reasons_at_once_collects_once") {
+            return;
+        }
+        let collects = collects_in(|scope, running| {
+            evaluate(scope, "new ArrayBuffer(5e7); 0");
+            assert!(running.control.ask_to_collect(Instant::now()));
+            ask_for_code(running);
+            evaluate(scope, "for (let i = 0; i < 1e5; i++);");
+            assert!(!running.control.memory.javascript.is_asked());
+            assert_eq!(running.control.asked_at(), None);
+        });
+        assert_eq!(collects, 1);
     }
 
     #[test]

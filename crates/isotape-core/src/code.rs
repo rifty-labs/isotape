@@ -13,10 +13,12 @@
 //! | V8 opens a piece for a program | [`opened`] counts it, before V8 can use it. |
 //! | V8 closes one | It does not say so. The count is right again after a collection of that program's garbage ([`Code::count`]), and when its isolate is gone. Until then it is too high, never too low. |
 //! | The range is filled past [`MARK`] | [`look`], on the thread of the watchdog: the tenant with the most beyond what is guaranteed, and of its programs the one with the most, is asked to collect its garbage. If that does not help it is stopped, and then the next. |
-//! | A program that was stopped does not come back | After [`PATIENCE`] it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
+//! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
+//! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
-//! own functions, which it copies there once.
+//! own functions, which it copies there once. Of the range V8 itself leaves up to 16 MiB empty if there is a multiple of 4 GiB
+//! in it, and on arm64 the few at its end that its jumps do not reach.
 //!
 //! **It is addresses that run out, not bytes.** V8 gives a function its own steps of [`PIECE`] if it is longer than half
 //! of one, and leaves the rest of the last step empty. V8 tells us the bytes of all such functions of a program
@@ -33,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::choose::{self, Holds};
+#[cfg(doc)]
+use crate::garbage::Garbage;
 use crate::heap::{PIECE, SHARED_HEAP_BYTES, SLOTS};
 use crate::limits::HEAP_CUSHION;
 use crate::run::Running;
@@ -85,6 +89,10 @@ const ASK_AGAIN_BELOW: usize = MARK - RESERVE / 4;
 /// How long the code of a program that was told to stop counts as gone though it is not.
 const PATIENCE: Duration = Duration::from_millis(50);
 
+/// The same above [`WAIT_BELOW`]. A program is mostly gone in less. Six processors can fill 50 MiB in [`PATIENCE`], which is
+/// more than there is left.
+const PATIENCE_WITHOUT_ROOM: Duration = Duration::from_millis(10);
+
 /// What a program has of the range. Its thread writes, the watchdog reads.
 #[derive(Default)]
 pub(crate) struct Code {
@@ -129,13 +137,14 @@ pub(crate) fn reserved(start: usize, len: usize) {
     if !cfg!(feature = "ptrcomp") {
         return;
     }
-    if len < RANGE_BYTES {
+    if len != RANGE_BYTES {
         engine::die(
-            "this build of V8 has less room for machine code than isotape shares out; build isotape with the \
+            "this build of V8 has more or less room for machine code than isotape shares out; build isotape with the \
              version of the crate `v8` that it asks for",
         );
     }
-    START.store(start, Ordering::Release);
+    // The system may put the range anywhere, and V8 begins with the first whole step.
+    START.store(start.next_multiple_of(PIECE), Ordering::Release);
 }
 
 /// The steps that these addresses begin in, or `None` if they are not in the range.
@@ -171,8 +180,9 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
 
 fn add(bytes: usize) {
     let before = OPEN.fetch_add(bytes, Ordering::Relaxed);
-    // The watchdog comes back by itself as long as there is too much.
-    if before <= MARK && before + bytes > MARK {
+    let all = before + bytes;
+    // The watchdog comes back by itself as long as there is too much, which can be too late once there is little left.
+    if before <= MARK && all > MARK || all > WAIT_BELOW {
         watchdog::wake();
     }
 }
@@ -222,13 +232,40 @@ impl Code {
         if open >= before {
             add(open - before);
         } else {
-            OPEN.fetch_sub(before - open, Ordering::Relaxed);
+            let less = before - open;
+            let all = OPEN.fetch_sub(less, Ordering::Relaxed);
+            // The watchdog has to see that there was room. Else who was asked before that is not asked the next time, but
+            // stopped at once.
+            if all > ASK_AGAIN_BELOW && all - less <= ASK_AGAIN_BELOW {
+                watchdog::wake();
+            }
         }
+    }
+
+    /// The program is to collect its garbage for this. [`Control::ask_to_collect`](crate::control::Control::ask_to_collect)
+    /// tells it, after this.
+    pub(crate) fn ask(&self) {
+        self.asked.store(ASKED, Ordering::Relaxed);
+        HAS_ASKED.store(true, Ordering::Relaxed);
+    }
+
+    /// For tests: as when there was room.
+    #[cfg(test)]
+    pub(crate) fn forget_asking(&self) {
+        self.asked.store(NOT_ASKED, Ordering::Relaxed);
     }
 
     /// Whether the program was asked to collect its garbage for this, and has not yet.
     pub(crate) fn is_asked(&self) -> bool {
         self.asked.load(Ordering::Relaxed) == ASKED
+    }
+
+    /// The program was asked, but a collection could take too long, as it knows only now. So it is as if it had not been.
+    pub(crate) fn cannot_collect(&self) {
+        let _ = self
+            .asked
+            .compare_exchange(ASKED, NOT_ASKED, Ordering::Relaxed, Ordering::Relaxed);
+        watchdog::wake();
     }
 
     /// The program was asked, and has collected its garbage.
@@ -308,8 +345,18 @@ fn forget_closed(slot: usize) {
     }
 }
 
-/// If the range is nearly full, asks a program to collect its garbage, or stops one. Returns whether to look again soon.
-pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> bool {
+/// What [`look`] found.
+#[derive(Default)]
+pub(crate) struct Look {
+    /// Whether to look again soon.
+    pub(crate) is_too_much: bool,
+    /// To be told by [`Control::ask_to_collect`](crate::control::Control::ask_to_collect), once the watchdog has let go of
+    /// its lock.
+    pub(crate) asks: Option<Arc<Running>>,
+}
+
+/// If the range is nearly full, picks a program that is to collect its garbage, or stops one.
+pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     let open = open();
     if open <= ASK_AGAIN_BELOW && HAS_ASKED.swap(false, Ordering::Relaxed) {
         for run in runs {
@@ -318,20 +365,30 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> bool {
         }
     }
     if open <= MARK {
-        return false;
+        return Look::default();
     }
+    let again = Look {
+        is_too_much: true,
+        asks: None,
+    };
+    let patience = if open <= WAIT_BELOW {
+        PATIENCE
+    } else {
+        PATIENCE_WITHOUT_ROOM
+    };
     let codes = || runs.iter().map(|run| (run, &run.control.memory.javascript));
     loop {
         let run_on: usize = codes()
-            .filter(|(run, _)| !run.control.leaves_soon(now, PATIENCE))
+            .filter(|(run, _)| !run.control.leaves_soon(now, patience))
             .map(|(_, code)| code.open.load(Ordering::Relaxed))
             .sum();
         let stays = run_on + LOST.load(Ordering::Relaxed);
         if stays <= MARK {
-            return true;
+            return again;
         }
+        // Nor one that an exception has ended: it hears no order any more.
         let running: Vec<_> = codes()
-            .filter(|(run, _)| !run.control.memory.is_over())
+            .filter(|(run, _)| !run.control.memory.is_over() && !run.control.is_stopped())
             .collect();
         let holds: Vec<Holds> = running
             .iter()
@@ -341,31 +398,79 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> bool {
                 gains: code.open.load(Ordering::Relaxed),
             })
             .collect();
-        let Some(&first) = choose::largest(&holds, stays - MARK).first() else {
-            return true;
+        // All that have more than their part.
+        let in_turn = choose::largest(&holds, usize::MAX);
+        let Some(&first) = in_turn.first() else {
+            return again;
         };
-        let (run, code) = running[first];
-        // Whoever was asked before has its time first.
-        let is_waited_for = running
-            .iter()
-            .any(|(_, code)| code.asked.load(Ordering::Relaxed) == ASKED);
-        if is_waited_for && open <= WAIT_BELOW {
-            return true;
+        let (first, code) = running[first];
+        let asked = |code: &Code| code.asked.load(Ordering::Relaxed);
+        if open <= WAIT_BELOW {
+            // Whoever was asked before has its time first.
+            if running.iter().any(|(_, code)| asked(code) == ASKED) {
+                return again;
+            }
+            // Told to stop while it collects, a program with a large heap could be lost, and among strangers the process with
+            // it. So somebody else is asked.
+            let can_be_asked = |(run, code): &(&Arc<Running>, &Code)| {
+                asked(code) == NOT_ASKED && !run.control.garbage.may_take_long()
+            };
+            let next = in_turn.iter().map(|&at| running[at]).find(can_be_asked);
+            if asked(code) != HAS_COLLECTED
+                && let Some((run, code)) = next
+            {
+                code.ask();
+                return Look {
+                    asks: Some(run.clone()),
+                    ..again
+                };
+            }
         }
-        if code.asked.load(Ordering::Relaxed) == NOT_ASKED && open <= WAIT_BELOW {
-            code.asked.store(ASKED, Ordering::Relaxed);
-            HAS_ASKED.store(true, Ordering::Relaxed);
-            run.control.ask_to_collect(now);
-            return true;
-        }
-        run.control.memory.stop_for_all();
+        first.control.memory.stop_for_all();
     }
 }
 
 #[cfg(all(test, feature = "ptrcomp"))]
 mod tests {
     use super::*;
-    use crate::run::tests::is_alone;
+    use crate::allocator::Budget;
+    use crate::control::Stop;
+    use crate::outcome::GuestError;
+    use crate::run::tests::{is_alone, running};
+
+    /// Where V8 would have put the range. Not at a whole step: the first one that is whole is the next.
+    const START: usize = (1 << 40) - 4096;
+
+    fn at(step: usize) -> usize {
+        (1 << 40) + step * PIECE
+    }
+
+    /// A program of `tenant` with `heap` MiB on its heap that has opened `mib` of a range that is made up, from `from` on.
+    fn with_code(tenant: u32, heap: usize, from: usize, mib: usize) -> Arc<Running> {
+        let (run, _) = running(tenant);
+        let control = &run.control;
+        control.garbage.begin(0, &Budget::new(usize::MAX));
+        control.garbage.grown(heap * MIB);
+        control.memory.javascript.begin(128 * MIB);
+        let code = Some((&control.memory.javascript, tenant as usize));
+        assert!(opened(code, at(from * MIB / PIECE), mib * MIB));
+        run
+    }
+
+    fn code_of(run: &Arc<Running>) -> &Code {
+        &run.control.memory.javascript
+    }
+
+    /// What the watchdog does. Which of `runs` is asked, if one is.
+    fn asks(runs: &[Arc<Running>]) -> Option<usize> {
+        let found = look(runs, Instant::now()).asks?;
+        assert!(found.control.ask_to_collect(Instant::now()));
+        runs.iter().position(|run| Arc::ptr_eq(run, &found))
+    }
+
+    fn are_over<const N: usize>(runs: &[Arc<Running>; N]) -> [bool; N] {
+        runs.each_ref().map(|run| run.control.memory.is_over())
+    }
 
     fn open_of(code: &Code) -> usize {
         code.open.load(Ordering::Relaxed) / PIECE
@@ -377,12 +482,10 @@ mod tests {
         if !is_alone("code::tests::it_counts_addresses_and_never_too_few") {
             return;
         }
-        const START: usize = 1 << 40;
         reserved(START, RANGE_BYTES);
         let (first, second) = (Code::default(), Code::default());
-        let at = |step: usize| START + step * PIECE;
-        assert!(!opened(Some((&first, 0)), START - PIECE, PIECE));
-        assert!(!opened(Some((&first, 0)), START + RANGE_BYTES, PIECE));
+        assert!(!opened(Some((&first, 0)), at(0) - PIECE, PIECE));
+        assert!(!opened(Some((&first, 0)), at(0) + RANGE_BYTES, PIECE));
         assert_eq!(open(), 0);
 
         // A page for small functions, eight large ones in a step each, and one in three.
@@ -415,6 +518,111 @@ mod tests {
         second.end(1);
         assert_eq!(open(), 0);
         assert!(OWNERS.iter().all(|it| it.load(Ordering::Relaxed) == 0));
+    }
+
+    /// A program that is told to stop while it collects hears it only afterwards. With a large heap its thread could be lost
+    /// for that, because of what its neighbours have.
+    #[test]
+    fn whoever_could_collect_for_long_is_not_asked_and_the_others_are() {
+        if !is_alone("code::tests::whoever_could_collect_for_long_is_not_asked_and_the_others_are")
+        {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let part = MARK / MIB / 4;
+        let runs = [
+            with_code(1, 300, 0, part + 2),
+            with_code(2, 20, part + 2, part + 1),
+            with_code(3, 20, 2 * part + 3, part),
+            with_code(4, 20, 3 * part + 3, part),
+        ];
+        assert_eq!(asks(&runs), Some(1));
+        // It has its time first.
+        assert_eq!(asks(&runs), None);
+        code_of(&runs[1]).has_collected();
+        assert_eq!(asks(&runs), Some(2));
+        // It finds out by itself that its heap is large.
+        runs[2].control.garbage.grown(300 * MIB);
+        code_of(&runs[2]).cannot_collect();
+        assert_eq!(asks(&runs), Some(3));
+        code_of(&runs[3]).has_collected();
+        assert_eq!(are_over(&runs), [false; 4]);
+        // Nobody is left to ask.
+        assert_eq!(asks(&runs), None);
+        assert_eq!(are_over(&runs), [true, false, false, false]);
+    }
+
+    /// Until its thread is back it has its code, but it hears nothing any more.
+    #[test]
+    fn whoever_has_ended_by_an_exception_is_not_waited_for() {
+        if !is_alone("code::tests::whoever_has_ended_by_an_exception_is_not_waited_for") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [
+            with_code(1, 1, 0, half + 2),
+            with_code(2, 1, half + 2, half),
+        ];
+        let thrown = GuestError::ours("Error", "left a job".into());
+        runs[0].control.fail(thrown);
+        assert_eq!(asks(&runs), Some(1));
+    }
+
+    /// The others go on filling the range as long as one that was stopped counts as gone.
+    #[test]
+    fn whoever_stops_late_is_waited_for_only_while_there_is_room() {
+        if !is_alone("code::tests::whoever_stops_late_is_waited_for_only_while_there_is_room") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [with_code(1, 1, 0, half), with_code(2, 1, half, half)];
+        let [late, other] = &runs;
+        let now = Instant::now();
+        late.control.stop(Stop::Cancelled);
+        let is_stopped_after = |time| {
+            look(&runs, now + time);
+            other.control.memory.is_over()
+        };
+        let code = Some((code_of(other), 2));
+        assert!(opened(
+            code,
+            at(2 * half * MIB / PIECE),
+            WAIT_BELOW - open()
+        ));
+        assert!(!is_stopped_after(2 * PATIENCE_WITHOUT_ROOM));
+        assert!(opened(code, at(WAIT_BELOW / PIECE), PIECE));
+        assert!(!is_stopped_after(PATIENCE_WITHOUT_ROOM / 2));
+        assert!(is_stopped_after(2 * PATIENCE_WITHOUT_ROOM));
+    }
+
+    /// Whoever has collected is stopped if the range fills again, but not if there was room meanwhile. Nobody may have looked then.
+    #[test]
+    fn the_watchdog_hears_that_there_is_room_again() {
+        if !is_alone("code::tests::the_watchdog_hears_that_there_is_room_again") {
+            return;
+        }
+        watchdog::start().unwrap();
+        reserved(START, RANGE_BYTES);
+        let code = Code::default();
+        assert!(opened(Some((&code, 0)), at(0), MARK));
+        let mut looks = watchdog::looks();
+        // Until it sleeps.
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = watchdog::looks();
+            if std::mem::replace(&mut looks, now) == now {
+                break;
+            }
+        }
+        code.set(ASK_AGAIN_BELOW);
+        // It takes no time at all. If it does not come the test is to end, too.
+        let has_looked = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            watchdog::looks() != looks
+        });
+        assert!(has_looked);
     }
 
     #[test]

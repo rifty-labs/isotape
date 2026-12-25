@@ -147,13 +147,17 @@ impl Garbage {
         let holds = self.holds();
         let left = self.left.fetch_min(holds, Ordering::Relaxed).min(holds);
         let garbage = holds - left;
-        let is_long = self.heap.load(Ordering::Relaxed) > LARGEST
-            || self.longest.load(Ordering::Relaxed) > nanos(SLOW);
-        if garbage >= WORTH.max(left) && !is_long {
+        if garbage >= WORTH.max(left) && !self.may_take_long() {
             garbage
         } else {
             0
         }
+    }
+
+    /// Whether a full collection could take so long that the program must not be asked for one, whatever for.
+    pub(crate) fn may_take_long(&self) -> bool {
+        self.heap.load(Ordering::Relaxed) > LARGEST
+            || self.longest.load(Ordering::Relaxed) > nanos(SLOW)
     }
 }
 

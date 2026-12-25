@@ -394,7 +394,7 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
     let control = &watched.running.control;
     let javascript = &control.memory.javascript;
     loop {
-        let is_for_code = javascript.is_asked() && !control.is_stopped();
+        let mut is_for_code = javascript.is_asked() && !control.is_stopped();
         if !is_for_code && control.asked_at().is_none() {
             return;
         }
@@ -402,6 +402,10 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
         // the pages V8 has kept of others, nor machine code.
         heap::count(isolate, false);
         control.garbage.grown(watched.share.known());
+        if is_for_code && control.garbage.may_take_long() {
+            is_for_code = false;
+            javascript.cannot_collect();
+        }
         // Else V8 has done so of its own accord meanwhile. What it says of machine code is not known then.
         if is_for_code || control.garbage.worth() > 0 {
             // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8

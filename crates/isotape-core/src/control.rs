@@ -377,6 +377,8 @@ impl Control {
     }
 
     pub(crate) fn has_collected(&self) {
+        #[cfg(test)]
+        tests::is_about_to_forget();
         self.lock().asked = None;
     }
 
@@ -617,9 +619,22 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::program::Answer;
+
+    thread_local! {
+        /// What happens just before the program on this thread forgets the next time that it was asked to collect.
+        pub(crate) static BEFORE_IT_FORGETS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn is_about_to_forget() {
+        if let Some(happens) = BEFORE_IT_FORGETS.take() {
+            happens();
+        }
+    }
 
     fn endless() -> Control {
         Control::new(Duration::MAX, Duration::MAX, Account::default())

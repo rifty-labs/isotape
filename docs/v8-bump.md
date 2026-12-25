@@ -142,6 +142,8 @@ Nothing to do if they are green. If one is red, begin here.
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
 | V8 collects garbage twice before it comes to its limit, then says so, and marks the collections after that as the last resort. Its limit can be set lower by taking the callback away and adding it again, but never below what is on the heap and a quarter more | `near_heap_limit` and `collected` in `isolate.rs`, `Share::lift` and `Share::lowered` in `heap.rs` | `machine_code_of_several_programs_costs_no_thread` and `what_moves_to_new_pages_after_the_stop_is_bounded` in `isotape-core/tests/heap_range.rs` |
 | V8 keeps the first 16 MiB of the range that all heaps share for objects that never change (`V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB`), and gives what it does not need of them to nobody | `READ_ONLY` in `heap.rs` | none: look at V8's own number |
+| Machine code of JavaScript is in the areas `code_space` and `code_large_object_space`, and V8 opens its range in steps of 256 KiB (`kRegularPageSize`). If not, programs count with too little or too much of it | `Share::spaces` in `heap.rs`, `PIECE` there | `programs_that_fill_the_range_for_code_cost_no_thread` and `whoever_has_dropped_its_code_is_asked_to_collect_it_and_goes_on` in `isotape-core/tests/heap_range.rs` |
+| That range has 512 MiB, and 256 on arm64 (`kMaximalCodeRangeSize` in `src/common/globals.h`). If not, the process ends when it makes its first isolate, and says so | `RANGE_BYTES` in `code.rs` | any test that runs a program |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
@@ -213,6 +215,14 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.
+- [ ] **`code.rs`** counts what programs have of the range for machine code. Three things no test sees in all cases:
+      - A step that V8 has opened never begins with two words that are zero: `MemoryChunk` in `src/heap/memory-chunk.h` has its
+        flags there, and the address of what V8 knows about it. If both could be zero, a step in use would count as closed.
+      - V8 closes a page of machine code at once and keeps none for later: `PagedSpaceBase::TearDown` in `paged-spaces.cc`,
+        `ReleasePage` and `SweepLargeSpace` in `mark-compact.cc`. One that it kept would count for nobody.
+      - What V8 itself takes of the range, in `code-range.cc`: a copy of its own functions, up to 16 MiB that stay empty if
+        there is a multiple of 4 GiB in it (`red_zones_`), and on arm64 the end that its jumps do not reach. `RESERVE` has to
+        have room for all that.
 - [ ] **How long a full collection takes.** `SLOW` and `LARGEST` in `garbage.rs` go by it. The maintainers have a check.
 - [ ] **System calls on rare ways.** A forbidden one ends the worker with a line that names it. Look for that line in the
       output of all test runs, also green ones.

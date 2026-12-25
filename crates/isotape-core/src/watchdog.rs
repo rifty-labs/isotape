@@ -130,12 +130,12 @@ fn watch() {
         LOOKS.fetch_add(1, Ordering::Relaxed);
         // Before the look: what comes later wakes this thread again.
         let again = heard.hear(&NEWS, Instant::now());
-        let (stuck, overdue, mut next, runs) = {
+        let (stuck, overdue, mut next, for_code, runs) = {
             let mut watched = lock();
-            let (stuck, overdue, next) = look_at_all(&mut watched);
+            let (stuck, overdue, next, for_code) = look_at_all(&mut watched);
             let is_too_much = garbage::is_too_much(&watched.runs);
             let runs = is_too_much.then(|| watched.runs.clone());
-            (stuck, overdue, next, runs)
+            (stuck, overdue, next, for_code, runs)
         };
         // Reporting takes locks of others, who may be waiting for ours.
         // First: this may keep the process from one more run that would be handed back.
@@ -146,6 +146,9 @@ fn watch() {
             run.say_overdue();
         }
         // Without our lock: V8 allocates for an interrupt.
+        if let Some(run) = for_code {
+            run.control.ask_to_collect(Instant::now());
+        }
         if let Some(runs) = runs
             && let Some(until) = garbage::ask(runs, Instant::now())
         {
@@ -166,8 +169,8 @@ const OFTEN: Duration = Duration::from_millis(5);
 type Runs = Vec<Arc<Running>>;
 
 /// Stops the runs that have to. Returns those that do not stop, those whose end is to be said though their
-/// thread may come back, and when to look again.
-fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
+/// thread may come back, when to look again, and the one that is to collect its garbage for the room for machine code.
+fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>, Option<Arc<Running>>) {
     let now = Instant::now();
     let accounts: Vec<&Account> = watched
         .runs
@@ -175,8 +178,8 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
         .map(|run| &*run.control.memory)
         .collect();
     let is_too_much = malloc::stop_largest(&accounts);
-    let is_too_much = code::look(&watched.runs, now) || is_too_much;
-    let mut next = is_too_much.then_some(now + OFTEN);
+    let code = code::look(&watched.runs, now);
+    let mut next = (is_too_much || code.is_too_much).then_some(now + OFTEN);
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
@@ -197,7 +200,7 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
         Look::Finished => false,
     });
     watched.wakes = next;
-    (stuck, overdue, next)
+    (stuck, overdue, next, code.asks)
 }
 
 #[cfg(test)]

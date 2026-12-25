@@ -1425,7 +1425,9 @@ next `input`.
   the tenant whose programs have the most beyond their parts together, and of those the program with the most. So a program within
   its part is never ended for the others, with the gaps below. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
   programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost, and
-  a tenant can bring that about again and again. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
+  a tenant can bring that about again and again. Two kinds of programs end without that: one with more than 128 MiB on its heap, or
+  that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
+  meanwhile. There the others with more than their part are asked first. And any program, if the room fills faster than it can collect. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
   milliseconds others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
