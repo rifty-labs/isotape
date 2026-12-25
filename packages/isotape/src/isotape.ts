@@ -15,10 +15,11 @@ export class Isotape {
   constructor(options: IsotapeOptions = {}) {
     checkNode();
     const poolOptions = readPoolOptions(options);
-    const { cacheDirectory } = poolOptions;
+    const { cacheDirectory, maxRuns, maxRunsPerTenant, shared } = poolOptions;
     const worker = workerBinary();
     const keeper = cacheDirectory === undefined ? undefined : new Keeper(cacheDirectory, worker);
-    this.#pool = new Pool(poolOptions, new Starter(worker), keeper);
+    const runsOfAWorker = shared ? maxRuns : Math.min(maxRuns, maxRunsPerTenant);
+    this.#pool = new Pool(poolOptions, new Starter(worker, worker, runsOfAWorker), keeper);
   }
 
   /** Resolves with whatever happens to the program. Rejects with an `IsotapeError` if nothing of it ran. */
