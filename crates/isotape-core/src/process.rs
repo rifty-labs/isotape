@@ -121,6 +121,13 @@ struct Program {
     has_ended: bool,
 }
 
+impl Program {
+    /// Its `array_buffer_bytes`. Those can be any number, and here they are added up: a limit above 1 TiB is none.
+    fn may_have(&self) -> usize {
+        self.buffers.limit().min(1 << 40)
+    }
+}
+
 #[derive(Default)]
 struct Here {
     programs: Vec<Program>,
@@ -163,6 +170,33 @@ fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
 /// [`CountsLarge`] as the global allocator.
 ///
 /// Does nothing in a build that cannot count what V8 takes from `malloc`.
+///
+/// ```
+/// use std::io;
+///
+/// #[global_allocator]
+/// static ALLOCATOR: isotape_core::CountsLarge = isotape_core::CountsLarge;
+///
+/// /// On Linux: `RssAnon` and `VmSwap` of `/proc/self/status`.
+/// fn held() -> io::Result<u64> {
+/// #   if !cfg!(target_os = "linux") { return Ok(0); }
+///     let status = std::fs::read_to_string("/proc/self/status")?;
+///     let kib = |name| -> Option<u64> {
+///         let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+///         line.split_whitespace().next()?.parse().ok()
+///     };
+///     match (kib("RssAnon:"), kib("VmSwap:")) {
+///         (Some(memory), Some(swap)) => Ok((memory + swap) * 1024),
+///         _ => Err(io::Error::other("no figure for the memory")),
+///     }
+/// }
+///
+/// isotape_core::start_v8(|why| {
+///     eprintln!("{why}");
+///     std::process::exit(1)
+/// });
+/// isotape_core::bound_process(held);
+/// ```
 pub fn bound_process(held: impl FnMut() -> io::Result<u64> + Send + 'static) {
     bound_process_at(MARK.cast_signed(), held);
 }
@@ -208,7 +242,7 @@ pub(crate) fn has_ended(account: &Arc<Account>) {
     if let Some(program) = programs.iter_mut().find(is_it)
         && !std::mem::replace(&mut program.has_ended, true)
     {
-        *allowed -= program.buffers.limit();
+        *allowed -= program.may_have();
     }
 }
 
@@ -228,7 +262,7 @@ impl Allowed {
         // Others wait for the lock.
         malloc::uncounted(|| {
             let mut here = lock(&HERE);
-            here.allowed += buffers.limit();
+            here.allowed += program.may_have();
             ALLOWED.fetch_max(here.allowed, Ordering::Relaxed);
             here.programs.push(program);
         });
@@ -241,10 +275,11 @@ impl Drop for Allowed {
         malloc::uncounted(|| {
             let mut here = lock(&HERE);
             let is_it = |program: &Program| Arc::ptr_eq(&program.buffers, &self.0);
-            if let Some(at) = here.programs.iter().position(is_it)
-                && !here.programs.swap_remove(at).has_ended
-            {
-                here.allowed -= self.0.limit();
+            if let Some(at) = here.programs.iter().position(is_it) {
+                let program = here.programs.swap_remove(at);
+                if !program.has_ended {
+                    here.allowed -= program.may_have();
+                }
             }
             here.gone += 1;
             if here.programs.is_empty() {
@@ -907,6 +942,54 @@ mod tests {
         assert_eq!(nobody - excess(), 107 * MIB.cast_signed());
         drop(leaving);
         assert_eq!(excess(), nobody);
+    }
+
+    #[test]
+    fn programs_without_a_limit_for_buffers_can_be_there_together() {
+        if !is_alone("process::tests::programs_without_a_limit_for_buffers_can_be_there_together") {
+            return;
+        }
+        let mut bound = bound();
+        let mut excess = || bound.ask_how_much().unwrap().excess;
+        let nobody = excess();
+        let without = || {
+            let account = Arc::new(Account::of(1));
+            (Allowed::new(&account, &Budget::new(usize::MAX)), account)
+        };
+        let (first, second) = (without(), without());
+        assert!(excess() < nobody - 1000 * MIB.cast_signed());
+        has_ended(&first.1);
+        drop((first, second));
+        assert_eq!(excess(), nobody);
+    }
+
+    /// What the system says is from before then, and its memory may be in it.
+    #[test]
+    fn nobody_goes_if_a_program_has_gone_since_the_system_was_asked() {
+        if !is_alone("process::tests::nobody_goes_if_a_program_has_gone_since_the_system_was_asked")
+        {
+            return;
+        }
+        const MUCH: u64 = 1 << 50;
+        bound_process(|| Ok(MUCH));
+        let come = || {
+            let account = Arc::new(Account::of(1));
+            (Allowed::new(&account, &Budget::new(MIB)), account)
+        };
+        let (stays, mut now) = (come(), Instant::now());
+        let mut looks = |goes: Option<Allowed>| {
+            let looked = look(now).unwrap();
+            drop(goes);
+            let (next, worn_out) = act(looked, &[&stays.1], now);
+            now = next.unwrap();
+            worn_out
+        };
+        assert_eq!(looks(None), None);
+        for _ in 0..5 {
+            assert_eq!(looks(Some(come().0)), None);
+        }
+        assert_eq!(looks(None), None);
+        assert_eq!(looks(None), Some(WornOut { all_go: true }));
     }
 
     /// Else what a program was allowed would look like memory on top when it goes.

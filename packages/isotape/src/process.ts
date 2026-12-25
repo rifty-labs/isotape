@@ -680,7 +680,7 @@ export class WorkerProcess implements ChildOwner, Place {
     const isWell = !this.#wasNearBound && !isForMemory(message.outcome);
     // In a process of all it is known who filled it if nobody else was ever there. And one that was cancelled, or never began, has
     // proved nothing.
-    if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#given === 1) {
+    if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#everSent.size === 1) {
       this.#owner.ranAlone(run.request.tenant, isWell);
     }
     const { stays, makesForms } = message;

@@ -260,8 +260,7 @@ export class Pool implements Owner, HeldOwner {
   }
 
   allHaveToGo(tenants: Iterable<number>): void {
-    if (!this.#options.shared) return;
-    for (const tenant of tenants) this.#turns.separated.add(tenant);
+    if (this.#options.shared) this.#turns.separated.add(tenants);
   }
 
   ranAlone(tenant: string, isWell: boolean): void {

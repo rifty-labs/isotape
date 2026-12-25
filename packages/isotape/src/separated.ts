@@ -1,6 +1,6 @@
 /** Whoever has run alone in a process without coming near its bound shares processes again after so long. */
 export const SOONEST_MS = 60_000;
-/** Whoever has not, or has passed the bound alone, after so long. */
+/** Whoever has not, or has passed the bound alone, or was there again when a process of all did within that time, after so long. */
 export const LATEST_MS = 600_000;
 
 interface Entry {
@@ -9,6 +9,8 @@ interface Entry {
   ranWell: boolean;
   /** It has passed the bound alone, or come near it: it is known, and not one of several. */
   isKnown: boolean;
+  /** It was in more than one process of all that did. Under one name nobody can do it every minute. */
+  isAgain: boolean;
 }
 
 /**
@@ -30,29 +32,39 @@ export class Separated {
   has(tenant: number, now = performance.now()): boolean {
     const entry = this.#tenants.get(tenant);
     if (entry === undefined) return false;
-    if (now - entry.since < (entry.ranWell && !entry.isKnown ? SOONEST_MS : LATEST_MS)) return true;
-    this.#tenants.delete(tenant);
-    return false;
+    const { since, ranWell, isKnown, isAgain } = entry;
+    // Whoever is free sooner stays in the table as long as the others: it may be there again.
+    if (now - since >= LATEST_MS) this.#tenants.delete(tenant);
+    return now - since < (ranWell && !isKnown && !isAgain ? SOONEST_MS : LATEST_MS);
   }
 
-  /** It had a run in a process of all that came past the bound. */
-  add(tenant: number, now = performance.now()): void {
-    this.#put(tenant, this.has(tenant, now) && this.#tenants.get(tenant)!.isKnown, now);
+  /** These had a run in a process of all that came past the bound. There can be 50,000 of them. */
+  add(tenants: Iterable<number>, now = performance.now()): void {
+    this.#forget(now);
+    for (const tenant of tenants) {
+      const before = this.#tenants.get(tenant);
+      this.#put(tenant, { since: now, ranWell: false, isKnown: before?.isKnown ?? false, isAgain: before !== undefined });
+    }
   }
 
   /** A run of it that was the only one in its process is over. `isWell`: the process did not come near its bound. */
   ranAlone(tenant: number, isWell: boolean, now = performance.now()): void {
-    if (!isWell) return this.#put(tenant, true, now);
-    if (this.has(tenant, now)) this.#tenants.get(tenant)!.ranWell = true;
+    this.#forget(now);
+    if (!isWell) return this.#put(tenant, { since: now, ranWell: false, isKnown: true, isAgain: false });
+    const entry = this.#tenants.get(tenant);
+    if (entry !== undefined) entry.ranWell = true;
   }
 
-  #put(tenant: number, isKnown: boolean, now: number): void {
-    // Who never comes again is not asked for.
-    for (const [old, { since }] of this.#tenants) {
+  #forget(now: number): void {
+    for (const [tenant, { since }] of this.#tenants) {
       if (now - since < LATEST_MS) break;
-      this.#tenants.delete(old);
+      this.#tenants.delete(tenant);
     }
+  }
+
+  /** As the last one. */
+  #put(tenant: number, entry: Entry): void {
     this.#tenants.delete(tenant);
-    this.#tenants.set(tenant, { since: now, ranWell: false, isKnown });
+    this.#tenants.set(tenant, entry);
   }
 }

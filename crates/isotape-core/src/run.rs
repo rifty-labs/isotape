@@ -1877,7 +1877,6 @@ pub(crate) mod tests {
         process.says(Said::Ended("takes", OK));
     }
 
-    /// A thread that is lost while it makes a form costs the process, and its neighbours with it.
     /// Its isolate is still there. But the next one may begin, and the process is not allowed the limits of both.
     #[test]
     fn a_program_has_no_part_in_the_bound_when_its_end_is_said() {
@@ -1909,6 +1908,7 @@ pub(crate) mod tests {
         assert_eq!(hears.iter().take(2).collect::<Vec<_>>(), [5 << 20, 0]);
     }
 
+    /// A thread that is lost while it makes a form costs the process, and its neighbours with it.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn no_form_is_made_if_the_process_could_be_lost_for_it() {

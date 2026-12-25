@@ -320,7 +320,17 @@ const attacks: Record<string, () => void> = {
       for (const one of runs) ended(one, Uint8Array.of(2, 5));
     });
   },
-  /** The same, but the run that has filled it ends well just before. */
+  /** The same with two. */
+  "too full for two": () => {
+    send(Kind.hello, 0, writeHello);
+    const runs: number[] = [];
+    onStart((run) => {
+      if (runs.push(run) !== 2) return;
+      wearOut(0);
+      for (const one of runs) ended(one, Uint8Array.of(2, 5));
+    });
+  },
+  /** As with three, but the run that has filled it ends well just before. */
   "filled by one that is gone": () => {
     send(Kind.hello, 0, writeHello);
     const runs: number[] = [];
