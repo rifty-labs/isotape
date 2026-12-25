@@ -1,5 +1,5 @@
 //! What an isolate that is made ahead saves, and what it costs: isotape's core with and without it, under more and more
-//! load. Apart from the scenarios, because bare V8 has nothing like it to compare with.
+//! load. Apart from the scenarios, because there only one run is at work at a time.
 //!
 //! The times are never a valid result: nothing here looks at whether the machine is quiet. The counts are exact.
 

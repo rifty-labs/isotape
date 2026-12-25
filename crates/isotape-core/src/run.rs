@@ -22,6 +22,7 @@ use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
+use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
@@ -427,10 +428,26 @@ impl Running {
 pub(crate) const SMALL: usize = 512;
 
 /// The run, and those that come for the spare isolates that this thread makes after it.
+///
+/// `malloc` keeps blocks that a run has freed for the next one on this thread, and with them pages that a program can
+/// choose, see [`malloc::empty_cache_after_run`]. They go here in two cases, else see [`threads::run`]:
+///
+/// - Among strangers, since the next run can be another tenant's. That can take 8 ms if a program has arranged it so, and
+///   the next run is not to begin with it. Runs on other threads can still wait in `malloc` meanwhile. [`on_thread`] does it,
+///   and here goes the little that the end of the run has left since.
+/// - Before this thread makes a spare isolate, since it can wait with that for ever.
+///
+/// Not after each run, because a small one takes some 5% longer then.
 fn on_threads(job: Job) {
     let mut next = Some((job, None));
     while let Some((job, spare)) = next {
+        let among_strangers = job.program.among_strangers;
         let reserved = on_thread(job, spare);
+        if among_strangers {
+            malloc::empty_cache();
+        } else if reserved.is_some() {
+            malloc::empty_cache_after_run();
+        }
         next = (reserved.and_then(Reserved::make)).map(|(job, spare)| (job, Some(spare)));
     }
 }
@@ -500,12 +517,19 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         running.outlet.worn_out(by.unwrap_or(running.tenant()));
         spare::keep_none();
     }
+    let snapshot = program.snapshot.take();
+    if program.among_strangers {
+        drop(program);
+        // Before the share goes. Else the next run would have room and begin on a new thread while this one waits for its turn,
+        // and so would the one after it.
+        malloc::empty_cache_after_run();
+    }
     drop(share);
     // Not on the thread of a program that had to be stopped, whatever for.
     if !running.control.has_ended_by_itself() {
         return None;
     }
-    spare::reserve(program.snapshot.as_ref())
+    spare::reserve(snapshot.as_ref())
 }
 
 /// How far the isolate of a run is when it gets it.
@@ -562,6 +586,7 @@ fn in_isolate(
     }
     let base = Base::of(program.tenant, program.snapshot.as_ref());
     scope.set_slot(Modules::new(&program.modules, Some(base)));
+    scope.set_slot(Rc::new(Shapes::default()));
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
@@ -1110,14 +1135,14 @@ pub(crate) mod tests {
     }
 
     /// Runs `body` in an isolate whose account has 6 MiB left.
-    fn with_6_mib_left<R: Send + 'static>(
+    pub(crate) fn with_6_mib_left<R: Send + 'static>(
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
         in_a_run(|| take(250 << 20), body)
     }
 
     /// In the context of a run that has no program yet. `before` comes when it has its isolate.
-    fn in_a_run<R: Send + 'static>(
+    pub(crate) fn in_a_run<R: Send + 'static>(
         before: impl FnOnce() + Send + 'static,
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
@@ -1225,6 +1250,8 @@ pub(crate) mod tests {
                     shared_bytes,
                     in_place: None,
                     file: None,
+                    shapes: None,
+                    in_long_list: false,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
@@ -1234,6 +1261,32 @@ pub(crate) mod tests {
             scope.set_slot(Modules::new(&modules, None));
             !control.memory.is_over()
         }));
+    }
+
+    /// Templates for objects are V8's and lie on the program's heap. The names of their properties we keep ourselves.
+    #[test]
+    fn the_names_kept_for_templates_count_for_the_program() {
+        if !is_alone("run::tests::the_names_kept_for_templates_count_for_the_program") {
+            return;
+        }
+        let is_over = |sets: usize| {
+            with_6_mib_left(move |scope, control| {
+                let context = scope.get_current_context();
+                let sets: Vec<Shapes> = (0..sets).map(|_| Shapes::default()).collect();
+                for shapes in &sets {
+                    // More than often enough, for fewer names than there are places.
+                    for call in 0..40 * 40 {
+                        let name = format!("n{:01023}", call % 40);
+                        let names = [isotape_protocol::Str::OneByte(name.as_bytes())];
+                        v8::scope!(let scope, scope);
+                        let mut values = [Some(v8::null(scope).into())];
+                        shapes.object(scope, context, &names, &mut values);
+                    }
+                }
+                control.memory.is_over()
+            })
+        };
+        assert_eq!([is_over(1), is_over(250)], [false, true]);
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this
@@ -1765,6 +1818,32 @@ pub(crate) mod tests {
         process.says(Said::Stays("hostile", CANCELLED));
         process.start_small("neighbour");
         process.says(Said::Ended("neighbour", NOT_BEGUN));
+    }
+
+    /// Else there would be room for the next run, on one more thread, and nothing would bound how many wait so.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_thread_that_waits_to_give_back_its_blocks_has_its_share_of_the_heap() {
+        if !is_alone(
+            "run::tests::a_thread_that_waits_to_give_back_its_blocks_has_its_share_of_the_heap",
+        ) {
+            return;
+        }
+        let process = Process::new();
+        let mut have_a_share = 0;
+        malloc::keep_the_turn(|| {
+            let program = Program::new("export default 1").among_strangers();
+            process.start("stranger", program, Grace::USUAL, || {});
+            process.says(Said::Ended("stranger", OK));
+            let began = Instant::now();
+            // Only so that the test ends if it never asks.
+            while malloc::ASKED_FOR_A_TURN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(began.elapsed() < Duration::from_secs(20));
+                std::thread::yield_now();
+            }
+            have_a_share = heap::how_many_run();
+        });
+        assert_eq!(have_a_share, 1);
     }
 
     /// V8 collects garbage a few times more after the stop, and nothing can interrupt it. With 1 GiB
