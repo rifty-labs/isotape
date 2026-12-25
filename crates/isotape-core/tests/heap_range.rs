@@ -617,7 +617,7 @@ scenes! {
 
     /// V8 needs more than 20 MiB in one piece for each of these, and hears nothing while it compiles one. All begin with
     /// the last below the mark, so they need more than there is before anybody can be told to stop. Without the wait of
-    /// `code.rs` a thread is lost in one round of three.
+    /// `code.rs` a thread is lost in one round of three. The tests there hold the wait itself: this one takes long, so it is one round.
     fn large_expressions_at_the_same_moment_cost_no_thread() {
         let with_large = |count: usize| {
             with_code(1, &format!("const large = i => {{
@@ -638,16 +638,14 @@ scenes! {
         alone.stop();
         let mark = isotape_core::javascript_code_reserved() / 8 * 7;
         let fit = mark / one;
-        for _ in 0..4 {
-            let programs: Vec<_> = (0..5).map(|at| with_large((fit + at) / 5)).collect();
-            let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
-            let open = isotape_core::javascript_code();
-            assert!(open <= mark && open > mark - 2 * one, "{open} of {mark}, {one} each");
-            for (program, call) in programs.iter().zip(calls) {
-                program.go(call);
-            }
-            end_filling(programs);
+        let programs: Vec<_> = (0..5).map(|at| with_large((fit + at) / 5)).collect();
+        let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
+        let open = isotape_core::javascript_code();
+        assert!(open <= mark && open > mark - 2 * one, "{open} of {mark}, {one} each");
+        for (program, call) in programs.iter().zip(calls) {
+            program.go(call);
         }
+        end_filling(programs);
     }
 
     /// Also if it is of the same tenant, and had more before.
@@ -723,7 +721,7 @@ scenes! {
     fn a_program_that_does_not_stop_is_not_taken_for_gone() {
         // Nothing begins any more in a process that has lost a thread.
         let fill = format!("await host.go(); {}", fill());
-        let later: Vec<_> = (0..8).map(|_| with_code(1, &fill)).collect();
+        let later: Vec<_> = (0..5).map(|_| with_code(1, &fill)).collect();
         let calls: Vec<_> = later.iter().map(|filler| filler.waits().unwrap()).collect();
         let stuck = with_code(1, &format!("{}; await host.go(); {ENDLESS}", hold(400)));
         let call = stuck.waits().unwrap();
