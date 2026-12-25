@@ -10,9 +10,6 @@ use crate::outcome::{GuestError, LONGEST_TEXT};
 
 const LONGEST_NAME: usize = 256;
 
-/// V8 puts it before the text of every error.
-const PREFIX: &str = "Uncaught ";
-
 /// The message of the error that V8 throws when a program has used up its stack.
 const OVERFLOW: &str = "Maximum call stack size exceeded";
 
@@ -29,9 +26,11 @@ pub(crate) fn read<'s>(
     thrown: v8::Local<v8::Value>,
     last: Option<v8::Local<'s, v8::Message>>,
 ) -> GuestError {
-    let own = v8::Exception::create_message(scope, thrown);
-    let last = last.filter(|_| !thrown.is_native_error());
-    let stack = stack(scope, thrown, last.unwrap_or(own));
+    // A new one can cost as much as the stack is long, so it is made only for what needs it.
+    let message = last
+        .filter(|_| !thrown.is_native_error())
+        .unwrap_or_else(|| v8::Exception::create_message(scope, thrown));
+    let stack = stack(scope, thrown, message);
     if thrown.is_native_error() {
         let error = thrown.cast::<v8::Object>();
         let text = |key| match data(scope, error, key) {
@@ -55,7 +54,10 @@ pub(crate) fn read<'s>(
             code,
         };
     }
-    let message = match text(scope, thrown, own) {
+    // The text V8 has in its message, but without a word before it, for which it would copy the whole.
+    let text = thrown.to_detail_string(scope);
+    let text = text.map(|text| cut(scope, text, LONGEST_TEXT));
+    let message = match text.unwrap_or_default() {
         text if text.is_empty() && thrown.is_object() => UNREADABLE.into(),
         text => text,
     };
@@ -65,20 +67,6 @@ pub(crate) fn read<'s>(
         stack,
         code: Code::None,
     }
-}
-
-/// The text of `thrown`, which is no error, cut. `own` is a message made from it.
-fn text(
-    scope: &v8::PinScope<'_, '_>,
-    thrown: v8::Local<v8::Value>,
-    own: v8::Local<v8::Message>,
-) -> String {
-    // V8 would say the same, and make a copy of the whole for that, in one piece.
-    if let Ok(thrown) = thrown.try_cast::<v8::String>() {
-        return cut(scope, thrown, LONGEST_TEXT);
-    }
-    let text = cut(scope, own.get(scope), PREFIX.len() + LONGEST_TEXT);
-    text.strip_prefix(PREFIX).unwrap_or(&text).to_owned()
 }
 
 /// The value of a data property of `object` or of what it inherits from. `None` if there is

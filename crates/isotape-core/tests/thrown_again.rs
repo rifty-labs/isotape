@@ -198,9 +198,9 @@ fn a_program_is_asked_nothing_about_what_it_throws() {
     }
 }
 
-/// V8 copies a text to put a word before it. There is no room for a copy of most of these, and for only one of the last.
+/// Its message has a word before it, and for that V8 makes the whole in one piece. There is no room for that.
 #[test]
-fn a_long_text_that_is_thrown_is_copied_once_at_most() {
+fn a_long_text_that_is_thrown_is_never_made_whole() {
     for (thrown, begins) in [
         ("'ab'.repeat(6 << 20)", "abab"),
         // In one piece.
@@ -228,8 +228,12 @@ fn a_long_text_that_is_thrown_is_copied_once_at_most() {
         ),
         // No error, but V8 takes the whole of its message. Of most other objects it says little.
         (
-            "Object.assign(Object.create(Error.prototype), { message: 'ab'.repeat(8 << 20) })",
-            "Error: abab",
+            "Object.assign(Object.create(Error.prototype), { message: '\\u0100'.repeat(2 ** 29 - 50) })",
+            "Error: \u{100}\u{100}",
+        ),
+        (
+            "new Proxy(new Error('\\u0100'.repeat(2 ** 29 - 50)), {})",
+            "Error: \u{100}\u{100}",
         ),
     ] {
         for throws in THROWS {
