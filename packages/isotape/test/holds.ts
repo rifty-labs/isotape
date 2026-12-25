@@ -413,12 +413,14 @@ export function watchSteps(t: TestContext): Seen {
       textIds.set(process, { pool, ids });
     }
     for (const process of processes) {
-      const { runs, session, file } = process.state;
+      const { runs, staying, session, file } = process.state;
       const places = had.get(process) ?? new Map<number, readonly Place[]>();
       had.set(process, places);
       for (const [id, run] of runs) if (run.places.length > 0) places.set(id, [...run.places]);
       for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
       for (const id of session.staying) {
+        // The thread of such a one reads nothing there any more.
+        if (staying.get(id)?.makesForms) continue;
         const own = places.get(id) ?? [];
         if (own.length > 0 && !runs.has(id)) seen.kept++;
         if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");

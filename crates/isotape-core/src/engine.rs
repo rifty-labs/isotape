@@ -160,6 +160,7 @@ pub fn start(die: fn(&str) -> !) {
         // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
+        heap::get_ready();
         configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
