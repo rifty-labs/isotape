@@ -16,7 +16,7 @@
 //! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
 //! | It sits in one long call of V8's own code | It does not hear us. After [`TO_COLLECT`] it counts as one that was not asked for that reason. |
 //! | Meanwhile a program finds no room, and has waited for long | [`HURRY`]: nobody is asked any more, and the first is stopped. |
-//! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
+//! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends, and if its isolate takes long to go. What such programs have still counts for their tenant: [`OUT_OF_REACH`]. |
 //! | V8 finds no room for a piece | It collects all garbage a last time, and gives the program up if it then finds none again. Before that try the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
@@ -37,7 +37,7 @@
 //! nobody has opened since.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
@@ -120,8 +120,9 @@ pub(crate) struct Code {
     guaranteed: AtomicUsize,
     asked: AtomicU8,
     is_lost: AtomicBool,
-    /// Its place in [`GOING`].
+    /// Its place in [`OUT_OF_REACH`].
     slot: AtomicUsize,
+    tenant: AtomicU32,
 }
 
 /// Not since there was room.
@@ -136,12 +137,20 @@ const CANNOT_COLLECT: u8 = 3;
 /// What all programs have, in bytes of addresses, and above that a number: see [`ROOM`].
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
-/// By slot, what a program has of that if it has come to its end and its isolate is about to go, else 0: the steps, and above
-/// [`GOING_STEPS`] since when, in microseconds after [`BEGAN`]. In one number, so nobody sees the one without the other. All else stays for
-/// now, whether the watchdog knows the program or not. A run without machine code never writes here.
-static GOING: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+/// By slot, the programs that no order can stop any more, though the range still has their machine code: it goes when their isolate goes. A
+/// run without machine code never writes here.
+static OUT_OF_REACH: [OutOfReach; SLOTS] = [const { OutOfReach::new() }; SLOTS];
 
-const GOING_STEPS: u32 = (RANGE_BYTES / PIECE).ilog2() + 1;
+struct OutOfReach {
+    /// The steps that it has, and above [`STEPS`] since when its isolate is about to go, in microseconds after [`BEGAN`], or 0 if it is not.
+    /// In one number, so nobody sees the one without the other. 0 if there is no such program.
+    what: AtomicU64,
+    tenant: AtomicU32,
+    /// What it has beyond its part. That still counts for its tenant.
+    counts: AtomicUsize,
+}
+
+const STEPS: u32 = (RANGE_BYTES / PIECE).ilog2() + 1;
 
 static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -234,6 +243,9 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
     };
     MARKED[slot].fetch_add((bytes / PIECE) as u64, Ordering::Relaxed);
     code.open.fetch_add(bytes, Ordering::Relaxed);
+    if code.is_lost.load(Ordering::Relaxed) {
+        code.stays();
+    }
     add(bytes);
     true
 }
@@ -386,9 +398,10 @@ pub(crate) fn reserved_bytes() -> usize {
 }
 
 impl Code {
-    /// The program of this run has this slot, and `heap_bytes` as its limit.
-    pub(crate) fn begin(&self, slot: usize, heap_bytes: usize) {
+    /// The program of this run has this slot, is of this tenant, and has `heap_bytes` as its limit.
+    pub(crate) fn begin(&self, slot: usize, tenant: u32, heap_bytes: usize) {
         self.slot.store(slot, Ordering::Relaxed);
+        self.tenant.store(tenant, Ordering::Relaxed);
         self.guaranteed
             .store(guaranteed(heap_bytes), Ordering::Relaxed);
     }
@@ -467,42 +480,46 @@ impl Code {
     /// Its thread is lost, and most likely never gives back what it has. It can even open more. Can be called more than once.
     pub(crate) fn lose(&self) {
         self.is_lost.store(true, Ordering::Relaxed);
-        // Else it may have no slot, not yet or not any more.
-        if self.open.load(Ordering::Relaxed) > 0 {
-            self.stays();
-        }
+        self.stays();
     }
 
     /// The program has come to its end, and its isolate goes next. Not if its thread is lost: then another one says the end.
     pub(crate) fn goes(&self) {
-        let steps = self.open.load(Ordering::Relaxed) / PIECE;
-        if steps == 0 || self.is_lost.load(Ordering::Relaxed) {
+        if !self.is_lost.load(Ordering::Relaxed) {
+            self.is_out_of_reach(|| after_began(Instant::now()));
+        }
+    }
+
+    /// The program has come to its end, and its isolate does not go yet.
+    pub(crate) fn stays(&self) {
+        self.is_out_of_reach(|| 0);
+    }
+
+    fn is_out_of_reach(&self, goes_since: impl FnOnce() -> u64) {
+        let open = self.open.load(Ordering::Relaxed);
+        if open == 0 {
+            // It may have no slot, not yet or not any more.
             return;
         }
-        let since = after_began(Instant::now()) << GOING_STEPS;
-        self.going().store(since | steps as u64, Ordering::Release);
-    }
-
-    /// Its isolate does not go yet.
-    pub(crate) fn stays(&self) {
-        if self.is_going() {
-            self.going().store(0, Ordering::Release);
-        }
-    }
-
-    fn going(&self) -> &'static AtomicU64 {
-        &GOING[self.slot.load(Ordering::Relaxed)]
-    }
-
-    fn is_going(&self) -> bool {
-        self.going().load(Ordering::Acquire) != 0
+        let place = &OUT_OF_REACH[self.slot.load(Ordering::Relaxed)];
+        let guaranteed = self.guaranteed.load(Ordering::Relaxed);
+        place
+            .tenant
+            .store(self.tenant.load(Ordering::Relaxed), Ordering::Relaxed);
+        place
+            .counts
+            .store(open.saturating_sub(guaranteed), Ordering::Relaxed);
+        let what = goes_since() << STEPS | (open / PIECE) as u64;
+        place.what.store(what, Ordering::Release);
     }
 
     /// Its isolate is gone, and its pages with it.
     pub(crate) fn end(&self, slot: usize) {
         // In this order: see `look`.
         self.set(0);
-        self.stays();
+        if !OUT_OF_REACH[slot].is_empty() {
+            OUT_OF_REACH[slot].what.store(0, Ordering::Release);
+        }
         has_taken(slot);
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
             return;
@@ -516,24 +533,42 @@ impl Code {
     }
 }
 
+/// In microseconds, and never 0.
 fn after_began(at: Instant) -> u64 {
-    at.saturating_duration_since(*BEGAN).as_micros() as u64
+    at.saturating_duration_since(*BEGAN).as_micros() as u64 + 1
 }
 
-/// What is about to go, in bytes of addresses. How long an isolate takes for that is up to the guest: it can leave a million small
-/// buffers. So one that has not gone within `patience` counts as if it stays.
-fn going(now: Instant, patience: Duration) -> usize {
-    let now = after_began(now);
-    let steps = GOING.iter().map(|going| {
-        let going = going.load(Ordering::Acquire);
-        let is_soon = now < (going >> GOING_STEPS) + patience.as_micros() as u64;
-        if is_soon {
-            going as usize % (1 << GOING_STEPS)
-        } else {
-            0
+impl OutOfReach {
+    const fn new() -> Self {
+        Self {
+            what: AtomicU64::new(0),
+            tenant: AtomicU32::new(0),
+            counts: AtomicUsize::new(0),
         }
-    });
-    steps.sum::<usize>() * PIECE
+    }
+
+    fn is_empty(&self) -> bool {
+        self.what.load(Ordering::Acquire) == 0
+    }
+
+    /// What it has that is about to go, in bytes of addresses, or else what counts for its tenant. How long an isolate takes to go is up to
+    /// the guest: it can leave a million small buffers. So one that has not gone within `patience` counts as if it stays.
+    fn look(&self, now: Instant, patience: Duration) -> Result<usize, Holds> {
+        let what = self.what.load(Ordering::Acquire);
+        let since = what >> STEPS;
+        if since != 0 && after_began(now) < since + patience.as_micros() as u64 {
+            return Ok(what as usize % (1 << STEPS) * PIECE);
+        }
+        let counts = if what == 0 {
+            0
+        } else {
+            self.counts.load(Ordering::Relaxed)
+        };
+        Err(Holds::out_of_reach(
+            self.tenant.load(Ordering::Relaxed),
+            counts,
+        ))
+    }
 }
 
 /// Whoever takes a mark away takes it off the count: another thread may be opening the step.
@@ -621,7 +656,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     };
     // Those that have more than their part, the first to go first. Nobody if there is enough without those that go anyway.
     let in_turn = |is_backwards: bool| {
-        let (mut running, mut holds) = (Vec::new(), Vec::new());
+        let (mut running, mut holds, mut stay) = (Vec::new(), Vec::new(), Vec::new());
         let mut goes = 0;
         // Before and after: what one opens that is about to go is not in what has been read of it.
         let before = self::open();
@@ -633,9 +668,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
             };
             let (run, asked) = (&runs[at], &asked[at]);
             let code = &run.control.memory.javascript;
-            // A lost one stays, and nothing can be done about it. One that goes is in `GOING`,
-            // also if it takes long: no order makes it faster.
-            if code.is_lost.load(Ordering::Relaxed) || code.is_going() {
+            if !OUT_OF_REACH[code.slot.load(Ordering::Relaxed)].is_empty() {
                 continue;
             }
             let has = code.open.load(Ordering::Acquire);
@@ -643,18 +676,30 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
             tests::has_read(code);
             if run.control.leaves_soon(now, patience) {
                 goes += has;
-            } else if !run.control.is_stopped() {
-                // One that an exception has ended hears no order any more.
+                continue;
+            }
+            let tenant = run.control.memory.tenant();
+            let counts = has.saturating_sub(code.guaranteed.load(Ordering::Relaxed));
+            if run.control.is_stopped() {
+                // It stops late, or an exception has ended it and it hears no order any more.
+                stay.push(Holds::out_of_reach(tenant, counts));
+            } else {
                 holds.push(Holds {
-                    tenant: run.control.memory.tenant(),
-                    counts: has.saturating_sub(code.guaranteed.load(Ordering::Relaxed)),
+                    tenant,
+                    counts,
                     gains: has,
+                    is_in_reach: true,
                 });
                 running.push((run, code, *asked));
             }
         }
         // In this order: what is gone meanwhile is taken off twice, and not left in.
-        goes += going(now, patience);
+        for place in &OUT_OF_REACH {
+            match place.look(now, patience) {
+                Ok(going) => goes += going,
+                Err(stays) => stay.push(stays),
+            }
+        }
         if self::open().min(before).saturating_sub(goes) <= MARK {
             return Vec::new();
         }
@@ -663,6 +708,8 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
             running.reverse();
             holds.reverse();
         }
+        // They are never chosen, so all that are have their place in `running`.
+        holds.append(&mut stay);
         let in_turn = choose::largest(&holds, usize::MAX);
         in_turn.into_iter().map(|at| running[at]).collect()
     };
@@ -777,7 +824,12 @@ pub(crate) mod tests {
 
     /// How many steps are about to go.
     pub(crate) fn going() -> usize {
-        super::going(Instant::now(), Duration::from_secs(60)) / PIECE
+        let look = |place: &OutOfReach| place.look(Instant::now(), Duration::from_secs(60));
+        OUT_OF_REACH
+            .iter()
+            .filter_map(|place| look(place).ok())
+            .sum::<usize>()
+            / PIECE
     }
 
     /// The slot of the program that takes room now.
@@ -798,7 +850,7 @@ pub(crate) mod tests {
         // Not one of the first: those the tests give out themselves.
         static SLOT: AtomicUsize = AtomicUsize::new(SLOTS / 2);
         let slot = SLOT.fetch_add(1, Ordering::Relaxed);
-        control.memory.javascript.begin(slot, 128 * MIB);
+        control.memory.javascript.begin(slot, tenant, 128 * MIB);
         let code = Some((&control.memory.javascript, slot));
         assert!(opened(code, at(from * MIB / PIECE), mib * MIB));
         run
@@ -1105,6 +1157,75 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [false]);
         look(&runs, after + PATIENCE_WITHOUT_ROOM);
         assert_eq!(are_over(&runs), [true]);
+    }
+
+    /// No order reaches that program any more, whatever the reason. Its tenant has the most, but the other one has the largest
+    /// program that can still be stopped.
+    fn a_tenant_pays_for(cannot_be_stopped: impl Fn(&Arc<Running>)) {
+        reserved(START, RANGE_BYTES);
+        let part = guaranteed(128 * MIB) / MIB;
+        let rest = MARK / MIB - 5 * part;
+        let runs = [
+            with_code(1, 1, 0, 2 * part),
+            with_code(2, 1, 2 * part, 3 * part),
+            with_code(1, 1, 5 * part, rest + 4),
+        ];
+        have_collected(&runs);
+        cannot_be_stopped(&runs[2]);
+        // Its run has ended: then the watchdog does not know it any more.
+        let is_known = runs[2].control.is_stopped();
+        look(
+            &runs[..if is_known { 3 } else { 2 }],
+            Instant::now() + PATIENCE,
+        );
+        assert_eq!(are_over(&runs)[..2], [true, false]);
+    }
+
+    #[test]
+    fn a_tenant_pays_for_an_isolate_that_goes_slowly() {
+        if !is_alone("code::tests::a_tenant_pays_for_an_isolate_that_goes_slowly") {
+            return;
+        }
+        a_tenant_pays_for(|run| assert!(run.control.finish().is_ok()));
+    }
+
+    #[test]
+    fn a_tenant_pays_for_a_program_that_stops_late() {
+        if !is_alone("code::tests::a_tenant_pays_for_a_program_that_stops_late") {
+            return;
+        }
+        a_tenant_pays_for(|run| run.control.stop(Stop::Cancelled));
+    }
+
+    #[test]
+    fn a_tenant_pays_for_its_lost_program() {
+        if !is_alone("code::tests::a_tenant_pays_for_its_lost_program") {
+            return;
+        }
+        a_tenant_pays_for(|run| {
+            let code = code_of(run);
+            code.lose();
+            // It can still open more.
+            let slot = code.slot.load(Ordering::Relaxed);
+            assert!(opened(
+                Some((code, slot)),
+                at(RANGE_BYTES / PIECE / 2),
+                PIECE
+            ));
+            let beyond = code.open.load(Ordering::Relaxed) - guaranteed(128 * MIB);
+            assert_eq!(OUT_OF_REACH[slot].counts.load(Ordering::Relaxed), beyond);
+        });
+    }
+
+    #[test]
+    fn a_tenant_pays_for_an_isolate_that_makes_forms() {
+        if !is_alone("code::tests::a_tenant_pays_for_an_isolate_that_makes_forms") {
+            return;
+        }
+        a_tenant_pays_for(|run| {
+            assert!(run.control.finish().is_ok());
+            code_of(run).stays();
+        });
     }
 
     /// Whoever has collected is stopped if the range fills again, but not if there was room meanwhile. The watchdog may not
@@ -1492,15 +1613,16 @@ pub(crate) mod tests {
             return;
         }
         let code = Code::default();
-        code.set(3 * PIECE);
+        code.begin(1, 7, 128 * MIB);
+        code.set(90 * PIECE);
         code.goes();
         code.goes();
-        assert_eq!(going(), 3);
+        assert_eq!(going(), 90);
         // A compiled form is made first.
         code.stays();
         assert_eq!(going(), 0);
         code.goes();
-        assert_eq!(going(), 3);
+        assert_eq!(going(), 90);
         // Its thread does not come so far.
         code.lose();
         assert_eq!(going(), 0);
@@ -1510,13 +1632,17 @@ pub(crate) mod tests {
         code.end(1);
         assert_eq!((going(), open()), (0, 0));
         let code = Code::default();
-        code.set(3 * PIECE);
+        code.begin(0, 7, 128 * MIB);
+        code.set(90 * PIECE);
         code.goes();
         // One is lost that has not begun, and so has no slot yet.
         Code::default().lose();
-        assert_eq!(going(), 3);
-        code.end(1);
+        assert_eq!(going(), 90);
+        code.end(0);
         assert_eq!((going(), open()), (0, 0));
+        // Nor does it count for its tenant any more.
+        let left = OUT_OF_REACH[0].look(Instant::now(), PATIENCE);
+        assert!(left.is_err_and(|left| left.counts == 0));
     }
 
     /// Not much has to be free for that.

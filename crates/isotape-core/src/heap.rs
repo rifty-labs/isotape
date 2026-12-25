@@ -583,7 +583,9 @@ impl Claim {
         }
         let is_tight = heap.is_tight();
         drop(heap);
-        account.javascript.begin(slot, self.heap_bytes);
+        account
+            .javascript
+            .begin(slot, account.tenant(), self.heap_bytes);
         if is_tight {
             spare::let_go();
         }

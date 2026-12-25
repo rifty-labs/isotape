@@ -1621,7 +1621,7 @@ next `input`.
   that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
   meanwhile. There the others with more than their part are asked first. And any program, if the room fills faster than it can collect. A program that does not stop when told keeps its code, until its process ends if it never stops, and after 50
   milliseconds, or 10 if there is hardly any room left, others with more than their part have to go in its place. The same holds for one that has ended, until its heap is gone:
-  with a million small buffers on it that can take a second. The gaps: if what such a program keeps and the parts
+  with a million small buffers on it that can take a second. What such programs keep counts for their tenant: its others go first. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
   The same can happen to a program that finds no room while it is within 16 MiB of its own `heapMiB`: it is told to stop and does not wait. And

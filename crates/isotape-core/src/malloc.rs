@@ -358,6 +358,7 @@ fn stop_until_the_rest_fits(running: &[&Account]) {
                 tenant: account.tenant,
                 counts: held,
                 gains: held,
+                is_in_reach: true,
             }
         })
         .collect();

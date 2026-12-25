@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-/// A program that runs and was not told to stop.
+/// A program of the process.
 #[derive(Clone, Copy)]
 pub(crate) struct Holds {
     pub(crate) tenant: u32,
@@ -10,6 +10,19 @@ pub(crate) struct Holds {
     pub(crate) counts: usize,
     /// What there is less when it is gone.
     pub(crate) gains: usize,
+    /// Whether it can still be told to stop. If not it is never chosen, but what it has counts for its tenant.
+    pub(crate) is_in_reach: bool,
+}
+
+impl Holds {
+    pub(crate) fn out_of_reach(tenant: u32, counts: usize) -> Self {
+        Self {
+            tenant,
+            counts,
+            gains: 0,
+            is_in_reach: false,
+        }
+    }
 }
 
 /// Whom to stop so that there is less by `too_much`, by their places in `running`, the first to go first. Fewer if there are not enough that
@@ -24,7 +37,7 @@ pub(crate) fn largest(running: &[Holds], too_much: usize) -> Vec<usize> {
         *tenants.entry(holds.tenant).or_default() += holds.counts;
     }
     let mut rest: Vec<usize> = (0..running.len())
-        .filter(|&at| running[at].counts > 0)
+        .filter(|&at| running[at].is_in_reach && running[at].counts > 0)
         .collect();
     let mut chosen = Vec::new();
     let mut gained = 0;
@@ -52,7 +65,15 @@ mod tests {
             tenant,
             counts,
             gains,
+            is_in_reach: true,
         }
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_stopped_counts_for_its_tenant_and_is_not_chosen() {
+        let running = [holds(7, 2, 24), holds(8, 5, 27), Holds::out_of_reach(7, 4)];
+        assert_eq!(largest(&running, 1000), [0, 1]);
+        assert_eq!(largest(&running[..2], 1000), [1, 0]);
     }
 
     #[test]
