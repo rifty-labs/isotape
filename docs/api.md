@@ -1201,7 +1201,8 @@ size: by 4 KiB, or by twice the length of the tenant's name if that is more. For
 
 The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
 functions that run had called; V8 compiles others when they are first called, in each run. For a program that runs once
-none is made. A run that begins before the form is ready compiles too.
+none is made. A run that begins before the form is ready compiles too. If the second run comes right after the first, on a busy
+machine or one with a single processor, the form can be made a run or a few later.
 
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
   small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more than
