@@ -267,7 +267,7 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// this together, no other is made.
 const MOST_ON_THE_HEAP: usize = 16 << 20;
 
-/// V8 takes less than this from `malloc` for a form: the most we saw was 45 MiB for a heap just under [`MOST_ON_THE_HEAP`].
+/// V8 takes less than this from `malloc` for a form: the most we saw was 48 MiB for a heap below [`MOST_ON_THE_HEAP`].
 const MOST_FOR_A_FORM: usize = 96 << 20;
 
 /// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.

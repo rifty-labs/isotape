@@ -1727,8 +1727,9 @@ pub(crate) mod tests {
             said
         };
         const MIB: usize = 1 << 20;
-        // The next bytes are too many for the program itself, or for all programs together.
-        for (own, all) in [(255 * MIB, 3200 * MIB), (0, 2040 * MIB)] {
+        // The next bytes are too many for the program itself, for all programs together, or for both: then the thread
+        // would be lost.
+        for (own, all) in [(255 * MIB, 0), (0, 2040 * MIB), (255 * MIB, 3200 * MIB)] {
             let functions = "()=>{},".repeat(40_000);
             let code = format!(
                 "const all = [{functions}]; export default (_, {{ go }}) => {{ go(); return {own} }}"
