@@ -146,8 +146,7 @@ fn watch() {
         // the system.
         left.look();
         let has_runs = !lock().runs.is_empty();
-        let looks = has_runs || process::looks_without_anybody();
-        let looked = looks.then(|| process::look(Instant::now())).flatten();
+        let looked = has_runs.then(|| process::look(Instant::now())).flatten();
         let (found, runs) = {
             let mut watched = lock();
             let found = look_at_all(&mut watched, looked, &left);
@@ -249,14 +248,12 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
         }
         Look::Finished => false,
     });
-    let process = process.or_else(|| {
-        // One may have come since we asked whether there are any.
-        let has_runs = !watched.runs.is_empty();
-        has_runs.then(|| process::first_look(now)).flatten()
-    });
-    next = next.into_iter().chain(process).min();
-    // Whoever comes to an empty process wakes the thread, see [`add`], also if it was about to look again: else it could find nobody each time.
-    watched.wakes = next.filter(|_| !watched.runs.is_empty());
+    // One may have come since we asked whether there are any.
+    let process = process.or(process::first_look(now));
+    if !watched.runs.is_empty() {
+        next = next.into_iter().chain(process).min();
+    }
+    watched.wakes = next;
     Found {
         stuck,
         overdue,
@@ -269,8 +266,6 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "ptrcomp")]
-    use crate::kept_pages;
     #[cfg(feature = "ptrcomp")]
     use crate::run::tests::{is_alone, running};
 
@@ -297,39 +292,6 @@ mod tests {
         run.control.memory.javascript.fill_for_tests();
         assert_eq!(looks_soon(), (true, true));
         assert_eq!(looks_soon(), (true, false));
-    }
-
-    /// A program that comes meanwhile must not wait for that look: between short programs, one after the other, it would find nobody
-    /// again and again.
-    #[test]
-    #[cfg(feature = "ptrcomp")]
-    fn it_looks_again_at_an_empty_process_and_whoever_comes_wakes_it() {
-        if !is_alone(
-            "watchdog::tests::it_looks_again_at_an_empty_process_and_whoever_comes_wakes_it",
-        ) {
-            return;
-        }
-        let looks = || {
-            let mut watched = Watched {
-                runs: Vec::new(),
-                wakes: None,
-                began: None,
-            };
-            let looks = process::looks_without_anybody();
-            let looked = looks.then(|| process::look(Instant::now())).flatten();
-            let found = look_at_all(&mut watched, looked, &LeftBy::default());
-            (found.next.is_some(), watched.wakes.is_some())
-        };
-        crate::bound_process_at(0, 0, || Ok(1 << 50));
-        // V8 has not given back what this one has left.
-        process::one_is_gone(false);
-        assert_eq!(looks(), (true, false));
-        // It has seen all, and then it sleeps.
-        crate::bound_process_at(0, 0, || Ok(1 << 50));
-        assert!(kept_pages::give_back_what_is_asked_for(|| true));
-        for _ in 0..2 {
-            assert_eq!(looks(), (false, false));
-        }
     }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.

@@ -118,9 +118,6 @@ struct Bound {
     last: Option<Instant>,
     /// When a program last came to a process that had none.
     began: Option<Instant>,
-    /// How far the process was past its bound the last time that nobody was there, see [`Bound::is_past_without_anybody`], and how many
-    /// isolates were gone then. `None` if a look has found somebody since.
-    without_anybody: Option<(isize, usize)>,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
     dice: RandomState,
@@ -186,7 +183,7 @@ fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
 }
 
 /// Bounds what the whole process takes. `held` says how much that is, in bytes: private memory, also what is in
-/// swap. It is asked a few times a second while programs run, once more when none is left, and up to a hundred times near the bound and for a while after the
+/// swap. It is asked a few times a second while programs run, and up to a hundred times near the bound and for a while after the
 /// process was past it, on the thread that also ends programs whose time is over. So it must be fast, and neither wait nor panic. If it fails, the process ends as
 /// [`start_v8`](crate::start_v8) says.
 ///
@@ -405,7 +402,6 @@ impl Bound {
             waited_past: Duration::ZERO,
             last: None,
             began: None,
-            without_anybody: None,
             is_worn_out: false,
             dice: RandomState::new(),
         }
@@ -431,17 +427,6 @@ impl Bound {
         })
     }
 
-    /// Whether what stays in the process when nobody is there is too much by itself, also with the parts of those that are here now. Then
-    /// whoever comes does not pay for it, but the process is to be replaced. Short programs with breaks between them would keep it past its bound
-    /// else: each finds that all begins anew. True only once, for the first that comes, and only if it is still so in `found`: the service can have had
-    /// a large text or state on its way here meanwhile.
-    fn is_past_without_anybody(&mut self, found: Found) -> bool {
-        let (runs, limits) = (RUNS.load(Ordering::Acquire), LIMITS.load(Ordering::Acquire));
-        let parts = self.table.sum(runs, limits) - self.table.sum(0, 0);
-        let past = self.without_anybody.take();
-        past.is_some_and(|(past, _)| past > parts) && found.excess > 0 && !self.is_worn_out
-    }
-
     /// What follows from it. `are_strangers`: the programs may be of several tenants.
     fn step(
         &mut self,
@@ -451,7 +436,7 @@ impl Bound {
         now: Instant,
     ) -> (Step, Instant) {
         // Nobody was there for a while, so the last look says nothing, and whoever comes now is not to pay for it. We cannot know
-        // whether the process was past its bound all that time; what stays there is seen when nobody is there. But short programs, one after the other, do not
+        // whether the process was past its bound all that time: docs/api.md says what that leaves open. But short programs, one after the other, do not
         // put the second look off, and neither does a look that comes late.
         let is_new = self
             .next
@@ -560,15 +545,6 @@ impl Bound {
     }
 }
 
-/// Whether to look though no program runs: once after some did, or until V8 has given back what they have left.
-pub(crate) fn looks_without_anybody() -> bool {
-    let bound = lock(&BOUND);
-    bound.as_ref().is_some_and(|bound| {
-        let has_seen = bound.without_anybody.map(|(_, gone)| gone);
-        !bound.is_worn_out && has_seen != Some(GONE.load(Ordering::Relaxed))
-    })
-}
-
 /// What a [`look`] has found.
 pub(crate) enum Looked {
     /// It is not time to look before this.
@@ -584,7 +560,7 @@ pub(crate) struct LookedAt {
     is_given_back: bool,
 }
 
-/// Looks if it is time to. While programs run, and [once more](looks_without_anybody) when they are gone, on the thread of the watchdog and without its lock: `held` asks
+/// Looks if it is time to. While programs run, on the thread of the watchdog and without its lock: `held` asks
 /// the system. `None` without a bound.
 pub(crate) fn look(now: Instant) -> Option<Looked> {
     let mut bound = lock(&BOUND);
@@ -633,29 +609,17 @@ pub(crate) fn act(
     let Some(bound) = &mut *bound else {
         return (None, None);
     };
-    // In this order: see `one_is_gone`.
-    let is_anybody_leaving = is_anybody_leaving();
-    let has_all_back = !is_anybody_leaving && GONE.load(Ordering::Acquire) == gone && is_given_back;
     if running.is_empty() {
-        if found.excess > 0 && !has_all_back {
-            kept_pages::give_back(gone);
-            return (Some(now + bound.within(SOON, now)), None);
-        }
-        bound.without_anybody = Some((found.excess, gone));
         return (None, None);
-    }
-    let is_past_without_anybody = bound.is_past_without_anybody(found);
-    if is_past_without_anybody {
-        // As after `Step::NoMore`.
-        bound.is_worn_out = true;
-        bound.waited = bound.waited_past;
     }
     bound.began = began;
     let are_strangers = running.iter().any(|account| account.is_among_strangers());
     if !is_given_back && found.excess > -NOT_FAR {
         kept_pages::give_back(gone);
     }
-    let leaves = if !has_all_back {
+    // In this order: see `one_is_gone`.
+    let is_anybody_leaving = is_anybody_leaving();
+    let leaves = if is_anybody_leaving || GONE.load(Ordering::Acquire) != gone || !is_given_back {
         Leaves::Ended
     } else if running.iter().any(|account| account.is_leaving()) {
         Leaves::Stopped
@@ -664,24 +628,23 @@ pub(crate) fn act(
     };
     let (step, next) = bound.step(found, leaves, are_strangers, now);
     let all_go = match step {
-        Step::Nothing => None,
-        Step::NoMore => Some(false),
+        Step::Nothing => return (Some(next), None),
+        Step::NoMore => false,
         Step::One => match who_goes(running) {
             Some(goes) => {
                 goes.stop_for_all();
-                None
+                return (Some(next), None);
             }
             None => {
                 // As after `Step::All`.
                 bound.is_worn_out = true;
                 bound.was = Where::Past;
-                Some(true)
+                true
             }
         },
-        Step::All => Some(true),
+        Step::All => true,
     };
-    let all_go = all_go.or(is_past_without_anybody.then_some(false));
-    (Some(next), all_go.map(|all_go| WornOut { all_go }))
+    (Some(next), Some(WornOut { all_go }))
 }
 
 /// Of those `running` that do not stop yet, the one that has let go of the most. `None` if there is only one: then the process
@@ -1447,101 +1410,6 @@ mod tests {
             assert_eq!(looks(at_look), Some(WornOut { all_go: true }), "{at_look}");
             assert!(lock(&BOUND).as_ref().unwrap().is_worn_out);
         }
-    }
-
-    /// Nobody pays for what others have left, and nobody can put off for ever that it is seen: programs that are over before a second look, with
-    /// breaks between them.
-    #[test]
-    fn a_process_that_is_past_its_bound_while_nobody_is_there_takes_no_more() {
-        if !is_alone(
-            "process::tests::a_process_that_is_past_its_bound_while_nobody_is_there_takes_no_more",
-        ) {
-            return;
-        }
-        static HELD: AtomicUsize = AtomicUsize::new(0);
-        // 100 MiB for the process, and 100 for each run.
-        let part = 100 * MIB.cast_signed();
-        bound_process_at(part, part, || Ok(HELD.load(Ordering::Relaxed) as u64));
-        let mut now = Instant::now();
-        // A program with one look, whose isolate goes, and then a break. Whether the process has to be replaced.
-        let mut one_comes_and_goes = |mib| {
-            HELD.store(mib * MIB, Ordering::Relaxed);
-            let place = Place::take(&Limits {
-                heap_bytes: 0,
-                array_buffer_bytes: 0,
-                ..Limits::default()
-            });
-            let account = Arc::new(Account::of(1));
-            account.isolate_comes(&Budget::new(MIB));
-            let worn_out = act(look(now).unwrap(), &[&account], Some(now), now).1;
-            if worn_out.is_some() {
-                assert!(!looks_without_anybody(), "it is known");
-                return worn_out;
-            }
-            account.ends();
-            drop(place);
-            // It is still there, then V8 has its pages, and then there is no room to give them back.
-            for at in 0..3 {
-                now += SOON;
-                assert!(looks_without_anybody());
-                let (next, says) = act(look(now).unwrap(), &[], None, now);
-                assert_eq!((next.is_some(), says), (mib > 100, None));
-                match at {
-                    0 => account.isolate_goes(),
-                    1 => _ = kept_pages::give_back_what_is_asked_for(|| false),
-                    _ => _ = kept_pages::give_back_what_is_asked_for(|| true),
-                }
-                if mib <= 100 {
-                    assert!(looks_without_anybody(), "an isolate is gone since");
-                    break;
-                }
-            }
-            now += SOON;
-            if mib > 100 {
-                assert_eq!(act(look(now).unwrap(), &[], None, now), (None, None));
-            }
-            now += PATIENCE;
-            worn_out
-        };
-        // Within the bound, and then no more than one that comes may have.
-        for mib in [100, 100, 200, 200, 200] {
-            assert_eq!(one_comes_and_goes(mib), None, "{mib}");
-        }
-        // Nobody has seen yet that it stays.
-        assert_eq!(one_comes_and_goes(201), None);
-        assert!(!looks_without_anybody());
-        // Nor does it.
-        for mib in [200, 201] {
-            assert_eq!(one_comes_and_goes(mib), None, "{mib}");
-        }
-        let no_more = Some(WornOut { all_go: false });
-        assert_eq!(one_comes_and_goes(201), no_more);
-    }
-
-    /// After a short break the last look still counts, and one can have to go in the same moment.
-    #[test]
-    fn a_process_that_takes_no_more_says_so_also_when_one_has_to_go() {
-        if !is_alone("process::tests::a_process_that_takes_no_more_says_so_also_when_one_has_to_go")
-        {
-            return;
-        }
-        bound_process(|| Ok(1 << 50));
-        let accounts = [(); 2].map(|()| Arc::new(Account::of(1)));
-        let [both, nobody] = [accounts.iter().collect(), Vec::new()];
-        let start = Instant::now();
-        let looks = |running: &[&Arc<Account>], at_look| {
-            let now = start + at_look * SOON;
-            act(look(now).unwrap(), running, None, now).1
-        };
-        assert_eq!(looks(&both, 0), None);
-        assert_eq!(looks(&nobody, 1), None);
-        // The time near the bound comes back, as always when nobody comes any more.
-        lock(&BOUND).as_mut().unwrap().waited += PATIENCE / 2;
-        assert_eq!(looks(&both, 2), Some(WornOut { all_go: false }));
-        let leave = accounts.iter().filter(|account| account.is_leaving());
-        assert_eq!(leave.count(), 1);
-        let bound = lock(&BOUND);
-        assert!(bound.as_ref().unwrap().waited < PATIENCE / 2);
     }
 
     /// One thread says that a program has ended, and another that its isolate is gone.

@@ -199,8 +199,7 @@ later, `leaving` still comes, and the 10 seconds begin then. If most of the code
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
 The worker also sends `worn-out` for the memory of the whole process, see `docs/api.md`, "Limits": with `--shared-process` when it is near its bound,
-in any case just before it stops all its runs because it is past it, and with the first run that comes after it stayed past it while no program was
-there. If it stops them with `--shared-process`, they end at limit `5`. The service gives each run of
+and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
 a tenant that ever had one there a process of its own for a while, `docs/api.md`, "Placement".
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
