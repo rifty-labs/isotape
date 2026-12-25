@@ -30,15 +30,15 @@ export interface IsotapeOptions {
 }
 
 export interface RunOptions {
-  /** Whose program this is. Required. */
+  /** Whose program this is, in at most 1,000 characters. Required. */
   readonly tenant: string;
   /** The program: the source text of an ES module. */
   readonly code: string;
-  /** Other modules the program may import: the exact name it imports, and the source text. */
+  /** Other modules the program may import: the exact name it imports, in at most 1,000 characters, and the source text. */
   readonly modules?: Readonly<Record<string, string>>;
   /** Given to the program as its first argument. */
   readonly input?: unknown;
-  /** Your functions the program may call, by name: its second argument. */
+  /** Your functions the program may call, by name, each in at most 1,000 characters: its second argument. */
   readonly host?: Readonly<Record<string, HostFunction>>;
   readonly limits?: Limits;
   /** Made by `prepare`. Default: plain JavaScript. */
@@ -167,7 +167,7 @@ export interface HostContext {
 export interface PrepareOptions {
   /** The source text of an ES module. Your own code only: every program of every tenant starts from what it leaves. */
   readonly trustedCode: string;
-  /** Other modules `trustedCode` may import. Trusted in the same way. */
+  /** Other modules `trustedCode` may import, with names of at most 1,000 characters. Trusted in the same way. */
   readonly modules?: Readonly<Record<string, string>>;
   /** Limits of the setup itself. The same defaults as `run`. */
   readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;

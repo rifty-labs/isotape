@@ -306,10 +306,21 @@ export class Pool implements Owner, HeldOwner {
     else this.#workOff();
   }
 
+  /** Also what is asked for meanwhile. Not by `shift`: that moves all that wait, and one signal can cancel thousands of runs. */
+  #doAsked(): void {
+    if (this.#asked.length === 0) return;
+    let done = 0;
+    try {
+      while (done < this.#asked.length) this.#asked[done++]!();
+    } finally {
+      this.#asked.splice(0, done);
+    }
+  }
+
   #workOff(): void {
     this.#updating = true;
     try {
-      while (this.#asked.length > 0) this.#asked.shift()!();
+      this.#doAsked();
     } finally {
       this.#updating = false;
     }
@@ -329,7 +340,7 @@ export class Pool implements Owner, HeldOwner {
     try {
       while (this.#changed) {
         this.#changed = false;
-        while (this.#asked.length > 0) this.#asked.shift()!();
+        this.#doAsked();
         // One thing at a time: what was asked for meanwhile, such as `close`, comes before the next.
         if (this.#startSetup() || this.#advance()) this.#changed = true;
         if (this.#closing !== undefined) for (const process of this.#processes) this.#rest(process);

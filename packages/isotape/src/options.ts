@@ -29,6 +29,13 @@ export function placesFor(machineBytes: number, containerBytes: number | undefin
   return Math.min(MOST_PLACES, Math.max(LEAST_PLACES, Math.floor(bytes / BYTES_FOR_A_PLACE) || 0));
 }
 
+/**
+ * How long the names of tenants, modules and host functions may be. V8 hashes one of more than 16,383 characters by its
+ * length alone, so many of one length would be compared with each other at each look, in a map or in an object. No honest
+ * name comes near this.
+ */
+export const MOST_NAME = 1000;
+
 /** Standard value, least, most. */
 type Range = readonly number[];
 
@@ -108,6 +115,7 @@ export function readRunOptions(options: RunOptions): RunRequest {
   checkNames(options, "The options of `run`", "", runNames);
   const { tenant, code, modules, input, host, limits, environment, signal } = options;
   if (typeof tenant !== "string" || tenant === "") throw wrong("tenant", tenant, "a string that is not empty");
+  if (tenant.length > MOST_NAME) throw tooLong("`tenant`", tenant, "Pass an id, or a hash of the name");
   if (typeof code !== "string") throw wrong("code", code, "a string, the source text of an ES module");
   const state = stateOf(environment);
   if (environment !== undefined && state === undefined) throw wrong("environment", environment, "what `prepare` resolved with");
@@ -259,6 +267,10 @@ function readTable<Kind extends keyof Kinds>(
   if (typeof table !== "object" || table === null || !isPlain(Object.getPrototypeOf(table))) {
     throw wrong(option, table, `${allowed}, as a plain object`);
   }
+  // Before `entries`, which looks up each name.
+  for (const name of Object.keys(table)) {
+    if (name.length > MOST_NAME) throw tooLong(`A name in \`${option}\``, name, "Give it a shorter one");
+  }
   const entries = Object.entries(table);
   for (const [name, value] of entries) {
     if (typeof value !== kind) throw wrong(`${option}[${JSON.stringify(cut(name))}]`, value, `a ${kind}`);
@@ -268,6 +280,10 @@ function readTable<Kind extends keyof Kinds>(
 
 function wrong(option: string, got: unknown, allowed: string): IsotapeError {
   return badOption(`\`${option}\` is ${show(got)}. Allowed: ${allowed}.`);
+}
+
+function tooLong(what: string, name: string, advice: string): IsotapeError {
+  return badOption(`${what} has ${name.length} characters: ${show(name)}. Allowed: at most ${MOST_NAME}. ${advice}.`);
 }
 
 /** What was given, short. Runs no code of the value. */

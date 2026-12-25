@@ -29,10 +29,24 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
 });
 
 test("`run` rejects a wrong option, and starts no process for it", async () => {
+  const unread = (): never => assert.fail("a value was read before the names were checked");
   const isotape = new Isotape();
   const cases: [object, string][] = [
     [{ tenant: "" }, '`tenant` is "". Allowed: a string that is not empty.'],
     [{ tenant: 42 }, "`tenant` is 42. Allowed: a string that is not empty."],
+    [
+      { tenant: "t".repeat(1001), modules: { get a() { return unread(); } }, host: { get b() { return unread(); } } },
+      `\`tenant\` has 1001 characters: "${"t".repeat(50)}…". Allowed: at most 1000. Pass an id, or a hash of the name.`,
+    ],
+    [
+      { host: { ["f".repeat(1001)]: () => 1 } },
+      `A name in \`host\` has 1001 characters: "${"f".repeat(50)}…". Allowed: at most 1000. Give it a shorter one.`,
+    ],
+    [
+      // No value is read before all names are known to be short: V8 looks up each, and compares long ones with each other.
+      { modules: { get a() { return unread(); }, ["m".repeat(1001)]: "" } },
+      `A name in \`modules\` has 1001 characters: "${"m".repeat(50)}…". Allowed: at most 1000. Give it a shorter one.`,
+    ],
     [{ code: undefined }, "`code` is missing. Allowed: a string, the source text of an ES module."],
     [{ signal: {} }, "`signal` is an object. Allowed: an AbortSignal."],
     [{ signal: Object.create(AbortSignal.prototype) }, "`signal` is an object. Allowed: an AbortSignal."],
