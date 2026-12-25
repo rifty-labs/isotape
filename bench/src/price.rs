@@ -167,6 +167,10 @@ fn sides_base(
     for (name, parts) in [
         ("without the lock on system calls", "lock"),
         ("without the proof of the lock", "checker"),
+        (
+            "without the proof of the lock and malloc's count",
+            "checker,malloc",
+        ),
         ("without malloc's count", "malloc"),
         ("without heap shares", "heap"),
         ("without the count of pages", "pages"),
