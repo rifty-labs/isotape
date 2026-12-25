@@ -470,6 +470,12 @@ pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R 
     result
 }
 
+/// For tests: programs that are not there hold `bytes` more from now on, or less.
+#[cfg(test)]
+pub(crate) fn let_others_hold(bytes: isize) {
+    TOTAL.fetch_add(bytes as usize, Ordering::Relaxed);
+}
+
 /// For tests: the program of `account` holds `bytes` more from now on.
 #[cfg(test)]
 pub(crate) fn hold(account: &Account, bytes: usize) {

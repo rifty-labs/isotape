@@ -11,6 +11,7 @@ import { after, test, type TestContext } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
 import { Isotape, type IsotapeOptions, type Limits, type RunOptions } from "isotape";
 import { workerBinary } from "../src/binary.ts";
+import { stateOf } from "../src/environment.ts";
 import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
@@ -19,6 +20,7 @@ import { Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { HEADER_BYTES, Writer } from "../src/protocol/wire.ts";
 import type { Run } from "../src/run.ts";
+import { Spare } from "../src/spare.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
 import { isKnown, starters, until, workers } from "./processes.ts";
@@ -613,6 +615,22 @@ test("one that breaks is replaced after a while, however often, and no run hears
   }
 });
 
+test("an environment is not loaded again and again if the processes break that have it, but once for each tenant who begins from it", time, async (t) => {
+  const { pass } = clock(t);
+  const told = loads(t);
+  const { pool, run, spare, lose } = open(t);
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  for (let i = 1; i < 4; i++) {
+    assert.equal((await run(`tenant ${i}`, from)).status, "ok");
+    await sent(pool);
+    await lose();
+    pass(10_000);
+    await spare();
+    await until(() => pool.state.spare!.isReady);
+    assert.deepEqual([pool.state.spare!.state.has, told.length], [undefined, i]);
+  }
+});
+
 test("while processes break, runs do not have more of them started ahead", time, async (t) => {
   const { pass } = clock(t);
   const flag = join(folder, "broken-now");
@@ -1157,6 +1175,339 @@ test("with a shared process, or if nothing may be idle, or if the service wants 
     assert.ok(!hasSpare());
     assert.equal(started.length, "idleProcessMs" in options ? 2 : 1);
   }
+});
+
+/** What each process is told to load before its first run, as `prepare` gave it, and for which limits. */
+function loads(t: TestContext) {
+  const told: { id: number; heapMiB: number; buffersMiB: number }[] = [];
+  const { loadAhead } = Session.prototype;
+  t.mock.method(Session.prototype, "loadAhead", function (this: Session, id: number, limits: Limits) {
+    told.push({ id, heapMiB: limits.heapMiB!, buffersMiB: limits.buffersMiB! });
+    return loadAhead.call(this, id, limits as never);
+  });
+  return told;
+}
+
+/** The next spare process that is told what to load, as soon as it is. The pipe has been given no more than the beginning of that. */
+function nextSpare(t: TestContext): Promise<Spare["state"]> {
+  const { promise, resolve } = Promise.withResolvers<Spare["state"]>();
+  const { ready } = Spare.prototype;
+  const mocked = t.mock.method(Spare.prototype, "ready", function (this: Spare) {
+    ready.call(this);
+    if (this.state.has === undefined) return;
+    mocked.mock.restore();
+    resolve(this.state);
+  });
+  return promise;
+}
+
+/** An environment of this pool, and the options of a run from it. */
+async function prepared(pool: Pool, code: string, keepReady: IsotapeOptions["keepReady"] = "everything") {
+  const environment = await pool.prepare(readPrepareOptions({ trustedCode: code, limits: { heapMiB: 512, cpuMs: 20_000 }, keepReady }));
+  return { environment, id: stateOf(environment)!.id, from: { environment, code: "export default x" } };
+}
+
+test("it loads the environment that the last tenant with a new process began with, for the same limits", time, async (t) => {
+  const told = loads(t);
+  const { pool, run, spare, lose } = open(t);
+  const [one, two, small] = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2"), await prepared(pool, "globalThis.x = 3", "auto")];
+  /** What the spare process that is there now was told to load. */
+  const loaded = async () => {
+    await spare();
+    await until(() => pool.state.spare!.isReady);
+    return pool.state.spare!.state.has && told.at(-1);
+  };
+  let tenants = 0;
+  /** The next tenant takes the spare process, and the one after that loads this. */
+  const next = async (over: Partial<RunOptions> = {}) => {
+    const last = pool.state.spare;
+    const { status, value } = await run(`tenant ${tenants++}`, over) as { status: string; value?: unknown };
+    assert.equal(status, "ok");
+    assert.ok(last === undefined || last.state.wasGiven);
+    return { value, loads: await loaded() };
+  };
+  const standard = { heapMiB: 128, buffersMiB: 128 };
+  assert.deepEqual(await next(), { value: 1, loads: undefined }, "nobody has asked for one yet");
+  const limits = { heapMiB: 64, buffersMiB: 32 };
+  assert.deepEqual(await next({ ...one.from, limits }), { value: 1, loads: { id: one.id, ...limits } });
+  assert.deepEqual(await next(one.from), { value: 1, loads: { id: one.id, ...standard } });
+  // Whoever has a process says nothing about the next tenant, and nothing is loaded twice.
+  const before = pool.state.spare;
+  await run("tenant 0", two.from);
+  await quiet();
+  assert.ok(pool.state.spare === before && told.length === 2);
+  one.environment.release();
+  await until(() => pool.state.spare !== before);
+  assert.equal(await loaded(), undefined);
+  assert.deepEqual(await next(small.from), { value: 3, loads: undefined });
+  assert.deepEqual(await next(two.from), { value: 2, loads: { id: two.id, ...standard } });
+  // One that breaks is as good as none.
+  const lost = pool.state.spare!;
+  assert.ok(stateOf(two.environment)!.holders.has(lost));
+  await lose();
+  assert.ok(!stateOf(two.environment)!.holders.has(lost));
+});
+
+/** The spare process has an environment, and was told to load it. */
+async function sent(pool: Pool): Promise<Spare> {
+  await until(() => pool.state.spare?.state.has?.loads.sent === true);
+  return pool.state.spare!;
+}
+const hasTenant = (pool: Pool, { state: { child } }: Spare) => [...pool.state.processes].some((process) => process.state.child === child);
+
+test("a tenant gets no process that was sent an environment which its run does not start from", time, async (t) => {
+  // With one place, that of the tenant before is taken meanwhile.
+  for (const maxProcesses of [1, 8]) {
+    const { pool, run, started } = open(t, { maxProcesses });
+    const own = await prepared(pool, "globalThis.x = 'only for those who start from it'");
+    const others = { none: [{}, 1], another: [(await prepared(pool, "globalThis.x = 5", "auto")).from, 5] } as const;
+    await run("first", own.from);
+    for (const [name, [over, value]] of Object.entries(others)) {
+      const loaded = await sent(pool);
+      const before = started.length;
+      const result = await run(`from ${name}`, over);
+      assert.ok(result.status === "ok" && result.value === value);
+      assert.equal(started.length, before + 1);
+      // `watchSteps` has looked at what each process was sent, after every step.
+      assert.ok(pool.state.spare === loaded && !hasTenant(pool, loaded), "it stays for the next");
+      const next = await run(`after ${name}`, own.from);
+      assert.ok(next.status === "ok" && next.value === "only for those who start from it");
+      assert.ok(hasTenant(pool, loaded));
+    }
+  }
+});
+
+test("one that did not fit two tenants in a row makes room for one that does", time, async (t) => {
+  const { pool, run, started } = open(t);
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  await run("a", from);
+  const loaded = await sent(pool);
+  await run("b");
+  assert.ok(loaded.isFree);
+  await run("c");
+  assert.ok(!loaded.isFree && !hasTenant(pool, loaded));
+  await until(() => pool.state.spare?.isReady === true && pool.state.spare !== loaded);
+  const next = pool.state.spare!;
+  assert.equal(next.state.has, undefined);
+  const before = started.length;
+  const result = run("d");
+  assert.ok(hasTenant(pool, next) && started.length === before);
+  assert.equal((await result).status, "ok");
+});
+
+test("a tenant whose run was cancelled before it was sent keeps the loaded process, and its next runs see nothing of that environment", time, async (t) => {
+  const { pool, run } = open(t);
+  const own = await prepared(pool, "globalThis.x = 1; globalThis.onlyHere = 1");
+  const other = await prepared(pool, "globalThis.x = 2", "auto");
+  const code = "export default [typeof x, typeof onlyHere]";
+  for (const [tenant, over, seen] of [["none", {}, "undefined"], ["another", { environment: other.environment }, "number"]] as const) {
+    await run(`before ${tenant}`, own.from);
+    const loaded = await sent(pool);
+    const starts = t.mock.method(Session.prototype, "sent");
+    const stop = new AbortController();
+    const cancelled = run(tenant, { ...own.from, signal: stop.signal });
+    assert.ok(hasTenant(pool, loaded));
+    stop.abort();
+    assert.equal((await cancelled).status, "cancelled");
+    assert.equal(starts.mock.callCount(), 0, "the worker has heard of the run");
+    starts.mock.restore();
+    // The first finds the isolate that was loaded, which goes, and the second may find one that was made after it.
+    for (let i = 0; i < 2; i++) {
+      const result = await run(tenant, { ...over, code });
+      assert.deepEqual(result.status === "ok" && result.value, [seen, "undefined"]);
+    }
+    assert.ok(hasTenant(pool, loaded), "it is still the same process");
+  }
+});
+
+test("runs that cannot be sent do not end the one that is loaded", time, async (t) => {
+  const { pool, run } = open(t);
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  await run("a", from);
+  const loaded = await sent(pool);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  for (const tenant of ["b", "c"]) await assert.rejects(run(tenant), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  start.mock.restore();
+  assert.ok(loaded.isFree);
+  assert.equal((await run("d", from)).status, "ok");
+  assert.ok(hasTenant(pool, loaded));
+});
+
+test("runs that are cancelled while they wait for a place do not end the one that is loaded: nothing was started for them", time, async (t) => {
+  const { pool, run, started } = open(t, { maxProcesses: 1 });
+  const { from } = await prepared(pool, "globalThis.x = 1");
+  await run("a", from);
+  const loaded = await sent(pool);
+  const old = started.at(-2)!;
+  old.staysOn = true;
+  const before = started.length;
+  for (const tenant of ["b", "c"]) {
+    const stop = new AbortController();
+    const cancelled = run(tenant, { signal: stop.signal });
+    stop.abort();
+    assert.equal((await cancelled).status, "cancelled");
+  }
+  assert.deepEqual([old.kills, old.hasEnded, started.length], [1, false, before]);
+  assert.ok(loaded.isFree);
+  assert.equal((await run("d", from)).status, "ok");
+  assert.ok(hasTenant(pool, loaded));
+  await old.kill();
+});
+
+test("a run that is cancelled while it waits for a place does not decide what is loaded for the next tenant", time, async (t) => {
+  clock(t);
+  const told = loads(t);
+  const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
+  const [one, two] = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2")];
+  const before = started.length;
+  await Promise.all([run("a", one.from), run("b", one.from)]);
+  // Before there is a spare one, which would have no such run wait.
+  assert.ok(!hasSpare() && started.length === before + 2);
+  const old = started.slice(before);
+  for (const start of old) start.staysOn = true;
+  const stop = new AbortController();
+  const cancelled = run("c", { ...two.from, signal: stop.signal });
+  assert.equal(pool.state.processes.size, 3, "its process waits for the end of another");
+  stop.abort();
+  assert.equal((await cancelled).status, "cancelled");
+  for (const start of old) if (start.kills > 0) await start.kill();
+  await sent(pool);
+  assert.deepEqual(told.map(({ id }) => id), [one.id]);
+  for (const start of old) start.staysOn = false;
+});
+
+test("the first run that is there when its process gets a place decides what is loaded for the next tenant", time, async (t) => {
+  clock(t);
+  for (const isFrom of [true, false]) {
+    for (const isCancelled of [true, false]) {
+      const told = loads(t);
+      const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
+      const { from, id } = await prepared(pool, "globalThis.x = 1");
+      const before = started.length;
+      await Promise.all([run("a"), run("b")]);
+      assert.ok(!hasSpare() && started.length === before + 2);
+      const old = started.slice(before);
+      for (const start of old) start.staysOn = true;
+      const stop = new AbortController();
+      const first = run("c", { ...(isFrom ? from : {}), signal: stop.signal });
+      const second = run("c", isFrom ? {} : from);
+      assert.equal(pool.state.processes.size, 3, "its process waits for the end of another");
+      if (isCancelled) stop.abort();
+      for (const start of old) if (start.kills > 0) await start.kill();
+      assert.deepEqual([(await first).status, (await second).status], [isCancelled ? "cancelled" : "ok", "ok"]);
+      await until(() => pool.state.spare?.isReady === true);
+      assert.deepEqual(told.map((load) => load.id), isFrom === isCancelled ? [] : [id]);
+      for (const start of old) start.staysOn = false;
+    }
+  }
+});
+
+test("a tenant whose first run could not be sent decides what is loaded next with the one that could", time, async (t) => {
+  const told = loads(t);
+  const { pool, run } = open(t);
+  const [one, two] = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2")];
+  await run("a", one.from);
+  const loaded = await sent(pool);
+  await run("b", two.from);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  await assert.rejects(run("c", one.from), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  start.mock.restore();
+  assert.ok(hasTenant(pool, loaded));
+  assert.equal((await run("c", one.from)).status, "ok");
+  await sent(pool);
+  assert.deepEqual(told.map(({ id }) => id), [one.id, one.id]);
+});
+
+test("two tenants who take turns with their environments cause one load for each process that is started", time, async (t) => {
+  const told = loads(t);
+  const { pool, run, started, spare } = open(t);
+  const both = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2")];
+  const setups = started.length;
+  for (let i = 0; i < 3; i++) for (const [tenant, { from }] of both.entries()) await run(`${tenant}`, from);
+  await spare();
+  await until(() => pool.state.spare!.isReady);
+  const before = [told.length, started.length];
+  for (let i = 0; i < 10; i++) for (const [tenant, { from }] of both.entries()) await run(`${tenant}`, from);
+  await quiet();
+  assert.deepEqual([told.length, started.length], before);
+  assert.ok(told.length <= started.length - setups - 1, "the first process was started for a run");
+});
+
+test("a tenant that comes while its environment is on its way to the spare process waits for the rest of that, and nothing is loaded ahead", time, async (t) => {
+  const { pool, run } = open(t);
+  // Larger than what a pipe takes at once.
+  const { environment, from } = await prepared(pool, "globalThis.y = new Uint8Array(24 << 20).fill(7); globalThis.x = 24");
+  const next = nextSpare(t);
+  await run("a", from);
+  const { child, has } = await next;
+  assert.ok(!has!.brings.sent && !has!.loads.sent, "all of it was sent already");
+  const spare = pool.state.spare!;
+  const result = run("b", from);
+  assert.ok(hasTenant(pool, spare));
+  const ended = await result;
+  assert.ok(ended.status === "ok" && ended.value === 24);
+  assert.ok(has!.brings.sent && !has!.loads.sent);
+  assert.equal(child.isEnding, false);
+  assert.equal(stateOf(environment)!.holders.has(spare), false);
+});
+
+test("the spare process ends when the environment is released that is loaded there or on its way", time, async (t) => {
+  for (const isThere of [false, true]) {
+    const { pool, run } = open(t);
+    const next = nextSpare(t);
+    const { environment, from } = await prepared(pool, "globalThis.y = new Uint8Array(24 << 20).fill(7); globalThis.x = 1");
+    await run("a", from);
+    const { has } = await next;
+    if (isThere) await until(() => has!.loads.sent);
+    assert.equal(has!.loads.sent, isThere);
+    const spare = pool.state.spare!;
+    environment.release();
+    const { state, holders } = stateOf(environment)!;
+    assert.deepEqual([state.isHeld, holders.size, spare.state.has, spare.isFree], [false, 0, undefined, false]);
+    assert.equal((await run("b")).status, "ok");
+    assert.ok(!hasTenant(pool, spare));
+    await until(() => pool.state.spare?.isReady === true && pool.state.spare !== spare);
+    assert.equal(pool.state.spare!.state.has, undefined);
+  }
+});
+
+test("one that was released before the run from it began is loaded for nobody", time, async (t) => {
+  const { pool, run, held, spare } = open(t, { maxRuns: 1 });
+  const { environment } = await prepared(pool, "globalThis.x = 1");
+  const { pass } = clock(t);
+  const first = await held("a");
+  const [began, end] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const host = { wait: () => (began.resolve(), end.promise) };
+  const result = run("b", { environment, code: "export default (_, host) => host.wait()", host });
+  environment.release();
+  first.end();
+  await began.promise;
+  // It has gone on for long enough, and still needs its environment.
+  pass(2000);
+  pool.update();
+  await spare();
+  await until(() => pool.state.spare!.isReady);
+  assert.equal(stateOf(environment)!.state.isHeld, true);
+  assert.equal(pool.state.spare!.state.has, undefined);
+  end.resolve();
+  assert.equal((await result).status, "ok");
+  assert.equal((await first.result).status, "ok");
+});
+
+test("without an environment for new tenants, or for a service that wants nothing, nothing is loaded", time, async (t) => {
+  const told = loads(t);
+  for (const [service, own] of [["auto", "auto"], ["auto", "nothing"], ["everything", "auto"], ["nothing", "everything"]] as const) {
+    const { pool, run, spare } = open(t, { keepReady: service });
+    const { from } = await prepared(pool, "globalThis.x = 1", own);
+    await run("a", from);
+    if (service === "nothing") await quiet();
+    else await spare().then(() => until(() => pool.state.spare!.isReady));
+  }
+  assert.deepEqual(told, []);
 });
 
 test("it ends when no run has begun for as long as a process may be idle", time, async (t) => {

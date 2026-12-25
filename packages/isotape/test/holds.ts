@@ -8,7 +8,7 @@ import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import type { PoolOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
-import type { WorkerProcess } from "../src/process.ts";
+import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
@@ -47,13 +47,15 @@ export function broken(pool: Pool): string[] {
   // Until one that was started ahead is up, or gone, there is no other.
   must(spares + processes.filter(({ isSpareStart }) => isSpareStart).length <= 1, "two processes are started ahead");
   if (spare !== undefined) {
-    const { child, wasGiven } = spare.state;
+    const { child, wasGiven, has } = spare.state;
     must(!wasGiven, "a process that was given to a tenant is the spare one");
     must(processes.every((process) => process.state.child !== child), "the spare process is also a tenant's");
     must(child.isLaunched, "a spare process is kept that was not started");
     must(child.session.state.runs.length === 0, "the spare process has a run");
     // The greeting may still wait for the pipe.
-    must(child.outbox.waiting.length <= 1, "the spare process is sent something");
+    // And one environment, and the order to load it.
+    must(child.outbox.waiting.length <= 3, "the spare process is sent something");
+    must(has === undefined || has.state.isForNewTenants, "the spare process has an environment that is not for new tenants");
     must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepReady !== "nothing", "there is a spare process where there may be none");
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
   }
@@ -150,14 +152,19 @@ export function broken(pool: Pool): string[] {
   // States and shared bytes. One is kept for as long as it is not released or a run needs it, and then nowhere.
   const users = new Map<Held, number>();
   for (const run of state.runs) for (const held of neededBy(run)) users.set(held, (users.get(held) ?? 0) + 1);
-  for (const held of new Set([...users.keys(), ...processes.flatMap((process) => [...process.state.held.keys()])])) {
+  const ofSpare = spare?.state.has?.state;
+  const inProcesses = processes.flatMap((process) => [...process.state.held.keys()]);
+  for (const held of new Set([...users.keys(), ...inProcesses, ...(ofSpare === undefined ? [] : [ofSpare])])) {
     const own = users.get(held) ?? 0;
     must(held.state.users === own, `${own} runs use a state or shared bytes, and ${held.state.users} are counted`);
     must(held.state.isHeld, "a run or a process has a state or shared bytes that are let go");
     must(!isLeftOver(held), "a state or shared bytes are kept that are released and that no run needs");
+    must(held.holders.has(spare!) === (held === ofSpare), "a state is counted for the spare process that does not have it, or not counted");
     for (const holder of held.holders) {
-      must(state.processes.has(holder), "a state or shared bytes are counted for a process that is gone");
-      must(holder.state.held.has(held), "a state or shared bytes are counted for a process that does not have them");
+      if (holder === spare) continue;
+      const process = holder as WorkerProcess;
+      must(state.processes.has(process), "a state or shared bytes are counted for a process that is gone");
+      must(process.state.held.has(held), "a state or shared bytes are counted for a process that does not have them");
     }
   }
 
@@ -375,7 +382,7 @@ function isLeftOver({ state: { users, isReleased, isHeld }, holders }: Held): bo
 /** The runs of a process that waited behind a full pipe, and since when it was full. */
 interface Stuck {
   readonly fullSince: number | undefined;
-  readonly runs: readonly Run[];
+  readonly runs: readonly Pick<Run, "id" | "start">[];
 }
 
 interface Seen {
@@ -396,6 +403,10 @@ export function watchSteps(t: TestContext): Seen {
   const textIds = new Map<WorkerProcess, { readonly pool: Pool; readonly ids: readonly number[] }>();
   /** Whose each process of the system is, from when it was given to a tenant. */
   const owners = new WeakMap<Child, WorkerProcess>();
+  /** The environments that each process was sent, whoever had it then, by the ids of these. */
+  const environments = new WeakMap<Session, Set<number>>();
+  /** The environments of the runs that a tenant's process was given, also of those that were never sent. */
+  const named = new WeakMap<WorkerProcess, Set<number>>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
   const leavingSince = new WeakMap<WorkerProcess, number>();
@@ -431,6 +442,11 @@ export function watchSteps(t: TestContext): Seen {
       const { child } = process.state;
       if ((owners.get(child) ?? process) !== process) tell("a process of one tenant is given to another");
       owners.set(child, process);
+      // GOAL.md: whoever breaks V8 there must find nothing of others, also not what is only left in the memory.
+      const own = named.get(process);
+      for (const id of environments.get(child.session) ?? []) {
+        if (own?.has(id) !== true) tell("a tenant has a process that was sent an environment that no run of this tenant there was called with");
+      }
     }
     if (spare !== undefined && owners.has(spare.state.child)) tell("a process of a tenant is the spare one again");
     if (isClosing && processes.size + setups.size === 0 && spare === undefined) pools.delete(pool);
@@ -479,9 +495,10 @@ export function watchSteps(t: TestContext): Seen {
       const before = stuck.get(process);
       // Without its run, nothing would end a worker that reads a little now and then, and never enough.
       if (!wasEnded && fullSince !== undefined && before?.fullSince === fullSince) {
-        if (before.runs.some(({ id }) => !runs.has(id))) tell("a run is taken back though the pipe is full");
+        // One that was sent has ended. Where a test lets the clock stand still, the pipe can have had room meanwhile.
+        if (before.runs.some(({ id, start }) => !runs.has(id) && !start?.sent)) tell("a run is taken back though the pipe is full");
       }
-      const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true);
+      const unsent = fullSince === undefined ? [] : [...runs.values()].filter(({ start }) => start?.sent !== true).map(({ id, start }) => ({ id, start }));
       stuck.set(process, { fullSince, runs: unsent });
       for (const run of runs.values()) {
         const { handed, deadline } = run;
@@ -499,12 +516,30 @@ export function watchSteps(t: TestContext): Seen {
     }
   };
   const { update, run, close, released: release } = Pool.prototype;
-  const { receive } = Session.prototype;
+  const { receive, loadEnvironment } = Session.prototype;
+  const { start } = WorkerProcess.prototype;
   // Not `t.mock`, which keeps the arguments of every call.
   t.after(() => {
     Object.assign(Pool.prototype, { update, run, close, released: release });
-    Session.prototype.receive = receive;
+    Object.assign(Session.prototype, { receive, loadEnvironment });
+    WorkerProcess.prototype.start = start;
   });
+  Session.prototype.loadEnvironment = function (id, state) {
+    environments.set(this, (environments.get(this) ?? new Set()).add(id));
+    return loadEnvironment.call(this, id, state);
+  };
+  WorkerProcess.prototype.start = function (run) {
+    const { environment } = run.request;
+    if (!named.has(this)) {
+      // Its first one. A later one of the same step may name what this one does not.
+      for (const id of environments.get(this.state.child.session) ?? []) {
+        if (id !== environment?.id) tell("a process that was sent an environment goes to a tenant whose first run was called with another, or with none");
+      }
+      named.set(this, new Set());
+    }
+    if (environment !== undefined) named.get(this)!.add(environment.id);
+    start.call(this, run);
+  };
   Session.prototype.receive = function (...args) {
     const rest = receive.apply(this, args);
     // What a worker says may change what the pool would do, and the pool must have noticed.

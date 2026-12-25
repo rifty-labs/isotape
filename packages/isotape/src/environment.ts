@@ -38,9 +38,14 @@ export class State extends Held {
     this.keepReady = keepReady;
   }
 
+  /** Whether the process that stands ready for the next tenant may load it. */
+  get isForNewTenants(): boolean {
+    return this.keepReady === "everything" && this.#loadedMiB <= MOST_KEPT_READY_MIB;
+  }
+
   /** The service has asked for something that it will not get, and nothing else would tell. */
   warnIfTooLarge(): void {
-    if (this.keepReady !== "everything" || this.#loadedMiB <= MOST_KEPT_READY_MIB) return;
+    if (this.keepReady !== "everything" || this.isForNewTenants) return;
     process.emitWarning(
       `isotape: a prepared environment is too large to be kept ready, so each run loads it. It takes ${this.#loadedMiB} MiB ` +
         `of the memory for heaps, and at most ${MOST_KEPT_READY_MIB} MiB fit beside the runs of a process. ` +

@@ -15,6 +15,7 @@ export const Kind = {
   bytes: 7,
   environment: 8,
   release: 9,
+  loadAhead: 10,
   // To the service.
   unavailable: 17,
   call: 18,
@@ -56,9 +57,13 @@ export const ANSWER_WINDOW = 4 * 1024 * 1024;
  */
 export const TAKEN_STEP = ANSWER_WINDOW / 2;
 
-export interface SetupLimits {
+/** What the isolate of a run is made with. */
+export interface HeapLimits {
   readonly heapMiB: number;
   readonly buffersMiB: number;
+}
+
+export interface SetupLimits extends HeapLimits {
   readonly cpuMs: number;
   readonly wallMs: number;
 }
@@ -210,6 +215,11 @@ export function writePrepare(writer: Writer, prepare: Prepare): void {
     writer.string(name);
     writer.string(source);
   }
+}
+
+export function writeLoadAhead(writer: Writer, { heapMiB, buffersMiB }: HeapLimits): void {
+  writer.varint(heapMiB);
+  writer.varint(buffersMiB);
 }
 
 export function writeAnswer(writer: Writer, call: number, answer: Answer, sharedBytesId: SharedBytesId): void {

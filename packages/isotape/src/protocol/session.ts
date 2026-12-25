@@ -9,6 +9,7 @@ import {
   type Ended,
   ENDED_ROOM,
   findLongest,
+  type HeapLimits,
   Kind,
   type Outcome,
   type Prepare,
@@ -26,6 +27,7 @@ import {
   WORN_OUT_ROOM,
   writeAnswer,
   writeHello,
+  writeLoadAhead,
   writePrepare,
   writeStart,
 } from "./messages.ts";
@@ -243,6 +245,12 @@ export class Session {
   /** Only for the state a preparation gave: V8 trusts these bytes blindly. */
   loadEnvironment(object: number, state: Uint8Array): Frame[] {
     return this.#bring(object, cutBody(Kind.environment, object, state));
+  }
+
+  /** The worker loads this environment now, for a first run with these limits. Once, and before any run. */
+  loadAhead(object: number, limits: HeapLimits): Frame[] {
+    this.#mustHave(object);
+    return cutMessage(Kind.loadAhead, object, compose((writer) => writeLoadAhead(writer, limits)));
   }
 
   /** The worker forgets a text, shared bytes or an environment. Runs that have it keep it. */

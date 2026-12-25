@@ -82,9 +82,11 @@ test("an environment that is too large to be kept ready is named once, if the se
     keepReady,
   });
   await of(24);
-  await of(21, "everything");
+  const largest = await of(21, "everything");
   assert.equal(warnings.mock.callCount(), 0);
+  assert.equal(stateOf(largest)!.isForNewTenants, true);
   const environment = await of(24, "everything");
+  assert.equal(stateOf(environment)!.isForNewTenants, false);
   for (let i = 0; i < 2; i++) {
     assert.equal(valueOf(await run("a", { environment, code: "export default all.length", limits: { heapMiB: 1000 } })), 24);
   }
