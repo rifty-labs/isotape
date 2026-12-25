@@ -1,7 +1,7 @@
-//! What the starter asks this system about the memory of a worker, and what it says to it about that.
+//! What the starter asks this system about a worker, and what it says to it about its memory.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -34,7 +34,7 @@ impl Groups<'_> {
 /// The bytes a worker may have while memory is short: half of what there is for this process.
 pub fn most_memory() -> io::Result<u64> {
     // Later a number that is missing means that the worker is about to end.
-    memory_of(std::process::id())
+    held_by(std::process::id())
         .map_err(|error| io::Error::other(format!("how much memory a process has: {error}")))?;
     most_memory_in(&Groups::of_this_system())
 }
@@ -117,15 +117,21 @@ fn is_short_in(groups: &Groups<'_>) -> io::Result<bool> {
     Ok(is_any_short(&memory(groups)?))
 }
 
-/// The bytes a process has. ESRCH if it is about to end, or has ended and was not looked at.
+/// What a process has.
+pub struct Held {
+    pub bytes: u64,
+    pub threads: u64,
+}
+
+/// ESRCH if it is about to end, or has ended and was not looked at.
 ///
-/// Of what it has written, those in memory and those in swap, and the tables for its addresses: one byte read in each
+/// Of the bytes it has written, those in memory and those in swap, and the tables for its addresses: one byte read in each
 /// 2 MiB fills them, and counts nowhere else. Not what it shares, because the kernel counts that once for each place it
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
 /// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
-pub fn memory_of(process: u32) -> io::Result<u64> {
+pub fn held_by(process: u32) -> io::Result<Held> {
     let folder = PathBuf::from(format!("/proc/{process}"));
-    match memory_in_status(&folder) {
+    match held_in_status(&folder) {
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
         result => return result,
     }
@@ -135,34 +141,61 @@ pub fn memory_of(process: u32) -> io::Result<u64> {
         .into_iter()
         .flatten()
         .flatten()
-        .find_map(|thread| memory_in_status(&thread.path()).ok())
+        .find_map(|thread| held_in_status(&thread.path()).ok())
         .ok_or(io::Error::from_raw_os_error(libc::ESRCH))
 }
 
 /// ESRCH if the thread has ended.
-fn memory_in_status(folder: &Path) -> io::Result<u64> {
-    // The kernel gives as much as there is room for, and what is behind that is not asked for.
-    let mut room = [0; 4096];
-    let length = File::open(folder.join("status"))?.read(&mut room)?;
-    let mut sum = 0;
+fn held_in_status(folder: &Path) -> io::Result<Held> {
+    let status = File::open(folder.join("status"))?;
+    let mut room = vec![0; 4096];
+    // The kernel gives as much as there is room for. The groups of the user stand before what is asked for here, and there
+    // may be thousands.
+    let length = loop {
+        let length = status.read_at(&mut room, 0)?;
+        if length < room.len() {
+            break length;
+        }
+        room.resize(room.len() * 2, 0);
+    };
+    let about = &room[..length];
+    let ended = || io::Error::from_raw_os_error(libc::ESRCH);
+    let mut bytes = 0;
     for name in ["RssAnon", "VmSwap", "VmPTE"] {
-        sum += number(&room[..length], name).ok_or(io::Error::from_raw_os_error(libc::ESRCH))?;
+        bytes += number(about, name).ok_or_else(ended)?;
     }
-    Ok(sum)
+    let threads = line(about, "Threads").and_then(|threads| threads.parse().ok());
+    Ok(Held {
+        bytes,
+        threads: threads.ok_or_else(ended)?,
+    })
 }
 
 /// Whether it is on its way out or has ended: for whatever reason, not one that comes now. A process closes its pipes
 /// after that has begun, and can be waited for only a moment later.
+///
+/// Its first thread alone may have ended, while others go on in one that a program has taken over. The pipes close with the
+/// last one.
 pub fn is_ending(process: u32) -> bool {
+    let folder = PathBuf::from(format!("/proc/{process}"));
+    let threads = || fs::read_dir(folder.join("task")).into_iter().flatten();
+    is_thread_ending(&folder) == Some(true)
+        && threads()
+            .flatten()
+            .all(|thread| is_thread_ending(&thread.path()) != Some(false))
+}
+
+/// None if it is gone.
+fn is_thread_ending(folder: &Path) -> Option<bool> {
     const PF_EXITING: u32 = 4;
     let flags = || {
-        let stat = fs::read(format!("/proc/{process}/stat")).ok()?;
+        let stat = fs::read(folder.join("stat")).ok()?;
         // "number (name) state ...", and the name may hold anything. The flags are field 9, the state is field 3.
         let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
         let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
         rest.split_whitespace().nth(9 - 3)?.parse::<u32>().ok()
     };
-    flags().is_some_and(|flags| flags & PF_EXITING != 0)
+    flags().map(|flags| flags & PF_EXITING != 0)
 }
 
 /// The memory of the machine, or what a group may have of it.
@@ -269,13 +302,18 @@ fn of_group(group: &Path) -> io::Result<Option<Memory>> {
     Ok(Some(Memory { size, left }))
 }
 
-/// In bytes. The kernel writes `Name:   123 kB`. Not all of it is UTF-8: the name of a process can be anything.
+/// In bytes. The kernel writes `Name:   123 kB`.
 fn number(about: &[u8], name: &str) -> Option<u64> {
+    let number = line(about, name)?.strip_suffix("kB")?;
+    Some(number.trim().parse::<u64>().ok()? << 10)
+}
+
+/// What stands behind `Name:`. Not all of the text is UTF-8: the name of a process can be anything.
+fn line<'a>(about: &'a [u8], name: &str) -> Option<&'a str> {
     let line = about
         .split(|byte| *byte == b'\n')
         .find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b":"))?;
-    let line = str::from_utf8(line).ok()?;
-    Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? << 10)
+    Some(str::from_utf8(line).ok()?.trim())
 }
 
 /// Makes workers the first processes that the kernel ends when there is no memory left, the largest of them before the
@@ -542,13 +580,26 @@ mod tests {
         };
         // Other tests of this process take a little too.
         let half = SIZE as u64 / 2;
-        let before = memory_of(own).unwrap();
+        let before = held_by(own).unwrap().bytes;
         map(libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1);
-        let shared = memory_of(own).unwrap();
+        let shared = held_by(own).unwrap().bytes;
         assert!(shared < before + half, "{before} {shared}");
         map(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1);
-        let written = memory_of(own).unwrap();
+        let written = held_by(own).unwrap().bytes;
         assert!(written > before + half, "{before} {written}");
+    }
+
+    #[test]
+    fn a_user_in_thousands_of_groups_hides_no_memory() {
+        let groups: String = (0..5000).map(|group| format!("{group} ")).collect();
+        let folder = group("many-groups", &[]);
+        let status = format!(
+            "Name:\tx\nGroups:\t{groups}\nVmPTE:\t 1 kB\nVmSwap:\t 2 kB\nRssAnon:\t 4 kB\nThreads:\t9\n"
+        );
+        fs::write(folder.join("status"), status).unwrap();
+        let held = held_in_status(&folder).unwrap();
+        assert_eq!((held.bytes, held.threads), (7 << 10, 9));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     /// The starter takes that answer for "it is about to end".
@@ -566,7 +617,7 @@ mod tests {
             libc::waitid(libc::P_PID, child.id(), &raw mut about, options)
         };
         assert_eq!(result, 0);
-        let error = memory_of(child.id()).unwrap_err();
+        let error = held_by(child.id()).err().unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
         assert!(is_ending(child.id()));
         assert!(!is_ending(std::process::id()));

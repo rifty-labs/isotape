@@ -37,6 +37,8 @@ const CLOSES_IN_CHILDREN: libc::c_int = 0;
 const KILL: u32 = 0;
 const START: u32 = 1;
 const NO_FILE: u32 = u32::MAX;
+/// So many runs a worker is said to have at a time.
+const RUNS: &str = "1";
 
 struct Starter {
     process: Child,
@@ -82,7 +84,7 @@ impl Starter {
         let theirs = OwnedFd::from(theirs);
         let mut command = Command::new(binary);
         command
-            .args(["start", program])
+            .args(["start", program, RUNS])
             .args(options)
             .env_clear()
             // Must not reach a worker.
@@ -138,6 +140,25 @@ impl Starter {
             )
         };
         assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// So many processes and threads this user may have for the starter to make another one. For it alone: nobody else is
+    /// refused anything. Gives what it was before.
+    #[cfg(target_os = "linux")]
+    fn allow_tasks(&self, most: u64) -> u64 {
+        let id = self.process.id() as i32;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let (kind, into) = (libc::RLIMIT_NPROC, &raw mut limit);
+        // SAFETY: the process was not waited for, so the number is its own, and `limit` lives until the calls have returned.
+        unsafe {
+            assert_eq!(libc::prlimit(id, kind, std::ptr::null(), into), 0);
+            let before = std::mem::replace(&mut limit.rlim_cur, most);
+            assert_eq!(libc::prlimit(id, kind, into, std::ptr::null_mut()), 0);
+            before
+        }
     }
 
     fn order(&mut self, what: u32, number: u32) {
@@ -1029,6 +1050,141 @@ ctypes.CDLL(None).syscall(SYS_exit, 0)
         assert!(!matches!(stays.state(), None | Some('Z')));
         fs::remove_file(script).unwrap();
     }
+}
+
+/// As one that a program has taken over: it would leave no room for the worker of anybody else.
+#[test]
+fn a_worker_with_more_threads_than_its_runs_can_need_is_ended_and_no_other() {
+    // It makes as many as it is told, and says so. They end with it.
+    let makes_threads = r#"read count || exit
+exec /usr/bin/python3 -I -c '
+import os, sys, threading
+threading.stack_size(1 << 16)
+never = threading.Event()
+for _ in range(int(sys.argv[1]) - 1):
+    threading.Thread(target=never.wait, daemon=True).start()
+os.write(1, b"up\n")
+os.read(0, 1)
+' "$count""#;
+    let script = script("makes-threads", makes_threads);
+    let mut starter = Starter::new(&script);
+    // 48, and 4 for its one run.
+    let mut stays = starter.start(1);
+    stays.waiting("stdin").write_all(b"52\n").unwrap();
+    stays.waiting("stdout").read_exact(&mut [0; 3]).unwrap();
+    let mut ends = starter.start(2);
+    ends.waiting("stdin").write_all(b"53\n").unwrap();
+    assert_eq!(
+        starter.line(),
+        r#"{"ended":2,"code":null,"signal":9,"threads":53}"#
+    );
+    // One look finds both.
+    assert!(!matches!(stays.state(), None | Some('Z')));
+    fs::remove_file(script).unwrap();
+}
+
+/// What a start is refused with when this user, or the container, has all the processes and threads it may have.
+#[cfg(target_os = "linux")]
+const NO_ROOM: i32 = libc::EAGAIN;
+
+/// A worker that took all of it is found by the next look.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_that_the_system_has_no_room_for_is_tried_again_and_the_next_ones_wait_behind_it() {
+    // SAFETY: has no requirement.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("the system has no such bound for root");
+        return;
+    }
+    let mut starter = Starter::new(YES);
+    let _stays = starter.start(1);
+    let before = starter.allow_tasks(0);
+    starter.order(START, 2);
+    starter.order(START, 3);
+    starter.order(START, 4);
+    // It is told at once of one that is not wanted any more. By then the starter has tried.
+    starter.order(KILL, 3);
+    assert_eq!(
+        starter.line(),
+        format!(r#"{{"refused":3,"error":{NO_ROOM}}}"#)
+    );
+    assert_eq!(starter.line(), r#"{"killed":3}"#);
+    starter.allow_tasks(before);
+    let _others = [starter.started(2), starter.started(4)];
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_that_the_system_never_has_room_for_is_refused_and_no_worker_ends_for_it() {
+    // SAFETY: has no requirement.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("the system has no such bound for root");
+        return;
+    }
+    let mut starter = Starter::new(YES);
+    // Without a worker there is nobody who could have taken the room.
+    let before = starter.allow_tasks(0);
+    starter.order(START, 1);
+    starter.order(KILL, 99);
+    assert_eq!(
+        starter.line(),
+        format!(r#"{{"refused":1,"error":{NO_ROOM}}}"#)
+    );
+    assert_eq!(starter.line(), r#"{"killed":99}"#);
+    starter.allow_tasks(before);
+    let stays = starter.start(2);
+    starter.allow_tasks(0);
+    for number in [3, 4] {
+        starter.order(START, number);
+    }
+    for number in [3, 4] {
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":{number},"error":{NO_ROOM}}}"#)
+        );
+    }
+    assert!(!matches!(stays.state(), None | Some('Z')));
+}
+
+/// Each takes memory of the kernel that counts for no process, and a service may have a million.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_may_have_few_files_open_and_never_more_than_the_service() {
+    let mut starter = Starter::new(YES);
+    for (service, most) in [(20_000, 16_384), (100, 100)] {
+        starter.allow_descriptors(service);
+        let worker = starter.start(most);
+        let limits = fs::read_to_string(format!("/proc/{}/limits", worker.id)).unwrap();
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with("Max open files"));
+        let numbers: Vec<_> = line.unwrap().split_whitespace().skip(3).take(2).collect();
+        assert_eq!(numbers, [most.to_string(), most.to_string()]);
+    }
+}
+
+/// Its first thread is all that the system shows of a process in one place.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_goes_on_without_its_first_thread_was_killed_by_the_starter() {
+    let headless = r#"exec /usr/bin/python3 -I -c '
+import ctypes, os, threading
+threading.Thread(target=lambda: os.read(0, 1)).start()
+ctypes.CDLL(None).syscall(SYS_exit, 0)
+'"#
+    .replace("SYS_exit", &libc::SYS_exit.to_string());
+    let script = script("no-first-thread", &headless);
+    let mut starter = Starter::new(&script);
+    let worker = starter.start(1);
+    worker.wait_for_end();
+    starter.order(KILL, 1);
+    let mut said = [starter.line(), starter.line()];
+    said.sort();
+    assert_eq!(
+        said,
+        [r#"{"ended":1,"code":null,"signal":9}"#, r#"{"killed":1}"#]
+    );
+    fs::remove_file(script).unwrap();
 }
 
 /// On Linux one that has ended has no memory any more. So it has to end between the look and the answer.

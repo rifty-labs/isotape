@@ -123,6 +123,16 @@ export interface IsotapeOptions {
   counts the rules allow; the last ones take 33 hostile tenants or more. If you run hostile code, lower `maxRuns`,
   `maxRunsPerTenant` and the limits of the runs to what your machine has, do not let one customer come under many names,
   and give the service a memory limit of its own, such as that of a container.
+- **Processes and threads.** The system allows a user, or a container, only so many together (`ulimit -u`, `TasksMax=` of systemd,
+  `pids.max` of a container, `--pids-limit` of Docker). When they are used up, no new worker process starts, and no other
+  program of that user either. An honest worker process has up to 23 threads and two for each run that it may have at a time.
+  A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks four times a second and ends a worker process with more than
+  48 threads and 4 for each run: more than 80 with the defaults, or 176 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
+  **What stays open:** between two looks such a program can start as many as the system allows. A start of a process that is refused then is
+  tried again for about a second, so as a rule it only takes longer. But if another worker process needs a new thread in that
+  quarter of a second, that process ends and its runs are `'lost'`. And a program can do this again with each run you give it
+  ([#183](https://github.com/rifty-labs/isotape/issues/183)). Let the system allow more than isotape can need, and that is the bound above times the
+  number of processes there may be: with the defaults 80 × 64, so 5,120, beside what your service needs itself.
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
@@ -476,7 +486,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   crashed it or drove it past its limits, one that did not stop when told took it along, or the operating
   system ended it, often [for want of memory](#when-memory-runs-out). Or the [starter](#life-cycle) ended: then `reason` says so, and no program is to blame. Or isotape
   ended it because [memory was short](#when-memory-runs-out): then `reason` says that too, something else may have filled the
-  machine, and a repeat may succeed. In
+  machine, and a repeat may succeed. Or because the process had [more threads](#isotape) than isotape ever starts there: then a program
+  has probably broken out of V8, and you should not repeat the run. In
   `'shared-process'` any tenant's program may have done that, also one that had finished. Only
   `alone: true` says that it was no other program in that process.
 - isotape never repeats a lost run by itself, because the program may already have called your functions.
@@ -1057,8 +1068,8 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   run there that needs them, and that run's time does not start until they are there. If a host function is the
   first to return them, the program runs already: sending them counts toward its `wallMs`.
 - **Few large ones are better than many small ones.** On Linux each handle is an open file in every
-  process that has it, and each run maps each of its handles. Both have a bound in the system, often about 65,000
-  mappings for a process. If the system refuses a mapping, the run ends with `status: 'error'` before the
+  process that has it, and each run maps each of its handles. A worker process may have 16,384 files open, or as many as your service if
+  that is less (`ulimit -n`). Mappings have a bound in the system, often about 65,000 for a process. If the system refuses a mapping, the run ends with `status: 'error'` before the
   program starts, or the host call rejects with `HOST_FUNCTION_FAILED`; the message says why. If it refuses the
   memory or the file for a copy, the process ends, and its runs are `'lost'`. With `vm.overcommit_memory=2`,
   by [the kernel's documentation](https://docs.kernel.org/mm/overcommit-accounting.html), Linux counts each handle in
@@ -1210,7 +1221,8 @@ next `input`.
   if it has those, its next run waits for one of its own, and the runs of others go ahead.
   If there are as many processes as [there may ever be](#isotape) and a run may start, one of them is idle or about to be gone. The
   new one waits until the system has ended that, and takes its place.
-- **Whatever one tenant does to the processes, the runs of others begin.** A process that takes no more runs may hand
+- **Whatever one tenant does to the processes, the runs of others begin,** as long as the system has room for
+  [processes and threads](#isotape). A process that takes no more runs may hand
   back those it has not begun, and they wait for another turn of their tenant. After the second time a run gets a process of its own,
   where no other program can come before it. So a run is handed back twice at most, however often a tenant repeats it.
   A [spare process](#isotape) that never was up does not count there: no program had anything to do with that.
@@ -1466,6 +1478,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
   process fails to start, as on Linux. isotape has to try that ahead here, with 11 files, because Node would close its connection to the
   starter otherwise. If other code of yours takes the last files in the milliseconds after that, Node does close it,
   and all worker processes of that `Isotape` end: their runs end as [when the starter ends](#life-cycle), and the reason names the limit.
+  There is no bound here for the files of a worker process but that of your service.
   With Node's `--permission`, let your service read `/dev/null`: isotape tries with that file, and no worker process starts without.
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.

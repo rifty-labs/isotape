@@ -33,6 +33,22 @@ const KILL: u32 = 0;
 /// The other orders start a worker, with these options.
 const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
 
+/// The threads of a worker beside those of its runs, twice of what we count: 16 of V8 at most, the first one, and those by
+/// the names `isotape-lost`, `-leave`, `-write`, `-late`, `-watch` and `-pages`.
+const THREADS: u64 = 48;
+/// For each run there may be at a time, also twice of what we count: its own, and one that still takes down the
+/// isolate of the run before.
+const THREADS_OF_A_RUN: u64 = 4;
+
+/// So many looks a start waits that the system had no room for: a worker that has taken all the threads there may be is
+/// found by the first, and gone before the next.
+const LOOKS_FOR_ROOM: u32 = 4;
+
+/// The files a worker may have open: its pipes, and one for each handle to shared bytes. An honest one with more would meet
+/// the bound for mappings soon, by default 65530. Each file costs the kernel about 2 KiB, which count for no process.
+#[cfg(target_os = "linux")]
+const MOST_FILES: libc::rlim_t = 16_384;
+
 /// The ends of a worker's pipes, in the order the service gets them.
 const PIPES: [&str; 3] = ["stdin", "stdout", "stderr"];
 
@@ -41,9 +57,13 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
+/// Ends all workers then. `runs`: how many one of them may have at a time. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
 /// the machine is short of it, and a file with the system's level.
-pub fn start(program: OsString, for_tests: &[&str]) -> ! {
+pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
+    let Ok(runs) = runs.parse::<u32>() else {
+        end(&format!("{} is no number of runs", plain(runs)))
+    };
+    let most_threads = THREADS + THREADS_OF_A_RUN * u64::from(runs);
     let most_memory = match for_tests.first() {
         None => system::most_memory(),
         Some(text) => match text.parse::<u32>() {
@@ -91,7 +111,8 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
         );
         end(&why);
     }
-    let mut starter = Starter::new(program, service, for_tests.get(1).map(PathBuf::from));
+    let level = for_tests.get(1).map(PathBuf::from);
+    let mut starter = Starter::new(program, service, most_threads, level);
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
@@ -117,6 +138,10 @@ struct Starter {
     service_id: u32,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
     workers: HashMap<u32, Child>,
+    /// Those that the system had no room for yet, in the order of the service.
+    waiting: VecDeque<Order>,
+    /// More than this no worker needs, so one that has more is not ours any longer.
+    most_threads: u64,
     /// Has the kernel end workers before all others when no memory is left. None if that cannot be.
     first_to_end: Option<system::FirstToEnd>,
     /// The most bytes a worker may have while the machine is short of memory. None as long as the system has not said.
@@ -125,8 +150,8 @@ struct Starter {
     level: Option<PathBuf>,
     /// When it last looked how much they have.
     looked: Instant,
-    /// Those killed for that, and the bytes they had.
-    out_of_control: HashMap<u32, u64>,
+    /// Those killed for that, and how much of what they had.
+    out_of_control: HashMap<u32, (&'static str, u64)>,
     /// Those that this process killed for any reason, and that were not ending already. If another one ends like that,
     /// somebody else did it.
     killed_here: HashSet<u32>,
@@ -142,13 +167,29 @@ struct Starter {
     answers: Vec<u8>,
 }
 
+/// To start a worker.
+struct Order {
+    number: u32,
+    options: &'static [&'static str],
+    file: Option<File>,
+    /// How often this process has looked at the workers since it could not follow it.
+    looks: u32,
+}
+
 impl Starter {
-    fn new(program: OsString, service: UnixStream, level: Option<PathBuf>) -> Self {
+    fn new(
+        program: OsString,
+        service: UnixStream,
+        most_threads: u64,
+        level: Option<PathBuf>,
+    ) -> Self {
         Self {
             program,
             service,
             service_id: parent_id(),
             workers: HashMap::new(),
+            waiting: VecDeque::new(),
+            most_threads,
             first_to_end: None,
             most_memory: None,
             level,
@@ -257,20 +298,25 @@ impl Starter {
                 self.look()?;
             }
             if self.looks_again_in() == Some(Duration::ZERO) {
-                self.look_at_memory()?;
+                self.look_at_workers()?;
+                self.start_waiting()?;
             }
         }
     }
 
-    /// When the memory of the workers is looked at next. None if there is nothing to look at.
+    /// When the workers are looked at next. None if there is nothing to look at, and no start waits for that.
     fn looks_again_in(&self) -> Option<Duration> {
-        (!self.workers.is_empty()).then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
+        let is_needed = !self.workers.is_empty() || !self.waiting.is_empty();
+        is_needed.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
     }
 
-    /// Kills those that have too much while the machine is short of memory. This is for one that a program has taken over,
-    /// so that it cannot take the machine down. Much alone is no reason: honest programs may need that much together, and
-    /// macOS counts shared bytes again for each run that reads them.
-    fn look_at_memory(&mut self) -> Result<(), String> {
+    /// Kills those that have too much. This is for one that a program has taken over, so that it cannot take the machine
+    /// down, nor all the processes and threads that this user or container may have: then no worker of anybody could
+    /// start.
+    ///
+    /// Of threads an honest one never has so many. Much memory is a reason only while the machine is short of it: honest
+    /// programs may need that much together, and macOS counts shared bytes again for each run that reads them.
+    fn look_at_workers(&mut self) -> Result<(), String> {
         self.looked = Instant::now();
         match self.end_those_with_too_much() {
             Ok(()) => Ok(()),
@@ -279,16 +325,17 @@ impl Starter {
     }
 
     fn end_those_with_too_much(&mut self) -> io::Result<()> {
-        let most = match self.most_memory {
-            Some(most) => most,
-            None => *self.most_memory.insert(system::most_memory()?),
+        let most_memory = match self.most_memory {
+            Some(most) => Ok(most),
+            None => system::most_memory(),
         };
+        self.most_memory = most_memory.as_ref().ok().copied();
         for (&number, worker) in &mut self.workers {
             if self.out_of_control.contains_key(&number) {
                 continue;
             }
-            let bytes = match system::memory_of(worker.id()) {
-                Ok(bytes) => bytes,
+            let system::Held { bytes, threads } = match system::held_by(worker.id()) {
+                Ok(held) => held,
                 // It is about to end.
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
                 Err(error) => {
@@ -297,7 +344,14 @@ impl Starter {
                     )));
                 }
             };
-            if bytes <= most {
+            if threads > self.most_threads {
+                kill(worker);
+                self.killed_here.insert(number);
+                self.out_of_control.insert(number, ("threads", threads));
+                continue;
+            }
+            // The error comes once all are looked at.
+            if most_memory.as_ref().map_or(true, |most| bytes <= *most) {
                 continue;
             }
             let is_short = system::is_short_of_memory(self.level.as_deref()).map_err(|error| {
@@ -306,14 +360,18 @@ impl Starter {
             if is_short {
                 kill(worker);
                 self.killed_here.insert(number);
-                self.out_of_control.insert(number, bytes);
+                self.out_of_control.insert(number, ("memory", bytes));
             }
         }
-        Ok(())
+        most_memory.map(drop)
     }
 
     fn obey(&mut self, what: u32, number: u32, file: u32) -> Result<(), String> {
         if what == KILL {
+            if let Some(at) = self.waiting.iter().position(|order| order.number == number) {
+                self.waiting.remove(at);
+                self.refuse(number, libc::EAGAIN)?;
+            }
             // It may have ended meanwhile, and the service hears of that.
             self.kill(number);
             self.killed.push(number);
@@ -322,7 +380,8 @@ impl Starter {
         let Some(options) = OPTIONS.get((what - 1) as usize) else {
             return Err(format!("there is no order {what}"));
         };
-        if self.workers.contains_key(&number) {
+        let mut waiting = self.waiting.iter();
+        if self.workers.contains_key(&number) || waiting.any(|order| order.number == number) {
             return Err(format!("worker {number} was started already"));
         }
         // Without it the worker does its work as well, and the service sends it all bytes by the pipe. Before this process
@@ -330,6 +389,57 @@ impl Starter {
         let file = (file != NO_FILE)
             .then(|| file_of(self.service_id, file).ok())
             .flatten();
+        let order = Order {
+            number,
+            options,
+            file,
+            looks: 0,
+        };
+        // They start in the order of the service: else those that wait could wait for ever.
+        if !self.waiting.is_empty() {
+            self.waiting.push_back(order);
+            return Ok(());
+        }
+        if let Some(order) = self.follow(order)? {
+            // Without a worker there is nobody to find.
+            if self.workers.is_empty() {
+                return self.refuse(number, libc::EAGAIN);
+            }
+            self.waiting.push_back(order);
+        }
+        Ok(())
+    }
+
+    /// Tries again to start those that the system had no room for. After a look, which has killed whoever took all of it.
+    fn start_waiting(&mut self) -> Result<(), String> {
+        while let Some(order) = self.waiting.pop_front() {
+            if let Some(order) = self.follow(order)? {
+                self.waiting.push_front(order);
+                break;
+            }
+        }
+        for order in &mut self.waiting {
+            order.looks += 1;
+        }
+        // Those that came first have waited longest.
+        while let Some(order) = (self.waiting).pop_front_if(|order| order.looks >= LOOKS_FOR_ROOM) {
+            self.refuse(order.number, libc::EAGAIN)?;
+        }
+        Ok(())
+    }
+
+    fn refuse(&self, number: u32, error: i32) -> Result<(), String> {
+        self.tell(&format!(r#"{{"refused":{number},"error":{error}}}"#))
+    }
+
+    /// Starts a worker. Gives the order back if there may be no more processes and threads now.
+    fn follow(&mut self, order: Order) -> Result<Option<Order>, String> {
+        let Order {
+            number,
+            options,
+            ref file,
+            ..
+        } = order;
         let first = self.first_to_end.as_ref();
         let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
         let spawned = self.spawn(options, file.as_ref());
@@ -359,22 +469,22 @@ impl Starter {
                         Err(error) if error.raw_os_error() == Some(libc::ETOOMANYREFS) => {
                             self.kill(number);
                             let started = message[..before].trim_end();
-                            return if started.is_empty() {
-                                Ok(())
-                            } else {
-                                self.tell(started)
-                            };
+                            if !started.is_empty() {
+                                self.tell(started)?;
+                            }
+                            return Ok(None);
                         }
                         Err(error) => return Err(cannot_tell(&error)),
                     }
                     self.under_way.push_back((number, end));
                     message.clear();
                 }
-                Ok(())
+                Ok(None)
             }
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => Ok(Some(order)),
             Err(error) => {
-                let code = error.raw_os_error().unwrap_or(0);
-                self.tell(&format!(r#"{{"refused":{number},"error":{code}}}"#))
+                self.refuse(number, error.raw_os_error().unwrap_or(0))?;
+                Ok(None)
             }
         }
     }
@@ -395,9 +505,10 @@ impl Starter {
         let stdio = |stream: UnixStream| Stdio::from(OwnedFd::from(stream));
         let mut command = Command::new(&self.program);
         #[cfg(target_os = "linux")]
-        // SAFETY: the function makes two system calls and nothing else, which is allowed after `fork`.
+        // SAFETY: the functions make three system calls and nothing else, which is allowed after `fork`.
         unsafe {
             command.pre_exec(end_with(std::process::id()));
+            command.pre_exec(allow_few_files()?);
         }
         if let Some(file) = file {
             let number = file.as_raw_fd();
@@ -444,7 +555,7 @@ impl Starter {
             let was_killed = status.signal() == Some(libc::SIGKILL);
             let was_killed_here = self.killed_here.remove(&number);
             let more = match self.out_of_control.remove(&number) {
-                Some(bytes) if was_killed => format!(r#","memory":{bytes}"#),
+                Some((what, much)) if was_killed => format!(r#","{what}":{much}"#),
                 // On a Mac that would tell nobody anything: the system ends other programs first there.
                 None if cfg!(target_os = "linux") && was_killed && !was_killed_here => {
                     r#","unasked":true"#.into()
@@ -561,6 +672,31 @@ fn end_with(starter: u32) -> impl FnMut() -> io::Result<()> {
             Err(io::ErrorKind::NotFound.into())
         }
     }
+}
+
+/// The same: a worker inherits what the service may have open, which can be a million, and each file takes memory of the
+/// kernel.
+#[cfg(target_os = "linux")]
+fn allow_few_files() -> io::Result<impl FnMut() -> io::Result<()>> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is ours, and the call fills it.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let limit = libc::rlimit {
+        rlim_cur: limit.rlim_cur.min(MOST_FILES),
+        rlim_max: limit.rlim_max.min(MOST_FILES),
+    };
+    Ok(
+        // SAFETY: the call reads `limit`, which the function owns.
+        move || match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        },
+    )
 }
 
 /// Cannot hit another process: whoever has a [`Child`] that was not waited for keeps its id from being used again.
@@ -712,7 +848,7 @@ mod tests {
     #[test]
     fn what_the_system_did_not_say_at_the_beginning_is_asked_again() {
         let (service, _hears) = UnixStream::pair().unwrap();
-        let mut starter = Starter::new("/bin/cat".into(), service, None);
+        let mut starter = Starter::new("/bin/cat".into(), service, 100, None);
         let not_now = || io::Error::other("not now");
         starter
             .bound(Err(not_now()), Err(not_now()), Ok(()))
@@ -722,7 +858,7 @@ mod tests {
         let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
         starter.workers.insert(1, worker.unwrap());
         assert!(starter.looks_again_in().is_some());
-        starter.look_at_memory().unwrap();
+        starter.look_at_workers().unwrap();
         assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
         starter.kill_all();
         starter.workers.remove(&1).unwrap().wait().unwrap();
@@ -733,7 +869,7 @@ mod tests {
     fn how_much_memory_there_is_is_not_said_if_a_limit_may_be_hidden() {
         let says = |sees_limits: io::Result<()>| {
             let (service, mut hears) = UnixStream::pair().unwrap();
-            let mut starter = Starter::new("/bin/cat".into(), service, None);
+            let mut starter = Starter::new("/bin/cat".into(), service, 100, None);
             let first_to_end = Err(io::Error::other("not now"));
             starter.bound(first_to_end, Ok(400), sees_limits).unwrap();
             assert_eq!(starter.most_memory, Some(400));
