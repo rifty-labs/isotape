@@ -50,6 +50,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Without a range that all heaps share there is nothing to count.
+const IS_COUNTED: u32 = cfg!(feature = "ptrcomp") as u32;
+
 /// What one run of `program` costs, and the large pieces of memory it took from Rust's allocator.
 #[track_caller]
 fn cost(program: Program, result: &str) -> (Counts, u32) {
@@ -78,6 +81,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         known_names: after.known_names - before.known_names,
         collected_when_asked: after.collected_when_asked - before.collected_when_asked,
         objects_at_once: after.objects_at_once - before.objects_at_once,
+        heaps_counted: after.heaps_counted - before.heaps_counted,
     };
     (cost, pieces)
 }
@@ -92,6 +96,8 @@ fn a_run_costs_what_is_written_here() {
         contexts: 1,
         // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
+        // When it begins.
+        heaps_counted: IS_COUNTED,
         ..Counts::default()
     };
     let small = || program("export default (x) => x").input(common::input(&Model::Number(1.0)));
@@ -115,10 +121,27 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
+        heaps_counted: IS_COUNTED,
         ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
+
+    // And once each time it sleeps.
+    for sleeps in [1, 5] {
+        let code = format!(
+            "export default async (_, {{ get }}) => {{
+                for (let i = 0; i < {sleeps}; i++) await get();
+            }}"
+        );
+        let program = program(&code).host_function("get");
+        let before = counts();
+        common::answered(program, &Model::Number(1.0), false);
+        let after = counts();
+        assert_eq!(after.answers_handed - before.answers_handed, sleeps);
+        let counted = after.heaps_counted - before.heaps_counted;
+        assert_eq!(counted, IS_COUNTED * (1 + sleeps));
+    }
 
     // Texts that come again: `cost` waits for what is done after the end, too.
     let texts = [

@@ -108,7 +108,7 @@ impl Garbage {
         self.tell();
     }
 
-    /// `heap` bytes are on the heap now, though V8 has collected nothing.
+    /// `heap` bytes are on the heap now, though V8 may have collected nothing.
     pub(crate) fn grown(&self, heap: usize) {
         self.heap.store(heap, Ordering::Relaxed);
     }

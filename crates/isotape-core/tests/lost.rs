@@ -56,13 +56,13 @@ fn a_lost_program_reports_its_limit_and_its_neighbour_goes_on() {
             "memory",
             &[Lost::ArrayTooLong][..],
         ),
-        // The heap is full inside one call. A single piece does not fit,
+        // The heap is full inside one call: of a single piece, or of many. It depends on the machine what is over
+        // first, the memory or the time to stop.
         (
             "'a'.repeat(2 ** 28).replace(/a/g, 'bb')",
             "memory",
-            &[Lost::OutOfMemory],
+            &[Lost::OutOfMemory, Lost::DidNotStop],
         ),
-        // or it fills up, and it depends on the machine what is over first: the memory, or the time to stop.
         (
             "new Array(2 ** 28).fill(0)",
             "memory",
