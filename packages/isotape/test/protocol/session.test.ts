@@ -468,7 +468,7 @@ test("a run and a preparation end in their own ways", () => {
     const { session } = open();
     assert.equal(receive(session, ended(prepare(session), outcome)).length, 1);
   }
-  for (const outcome of [ok, hex("04"), tooSmall]) {
+  for (const outcome of [ok, hex("04"), tooSmall, hex("09")]) {
     const { session } = open();
     refuses(session, outcome === ok ? "too-large" : "out-of-order", ended(prepare(session), outcome));
   }

@@ -23,6 +23,7 @@ import { numberOf } from "../src/tenant-number.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
+import { numbersAre, sameNumber } from "./tenants.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -296,6 +297,54 @@ test("a run that every process hands back is given up after the third", time, as
   await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: /^No worker process took the run: 3,/ });
 });
 
+for (const attack of ["no room", "no room after a call"]) {
+  test(`a process that breaks the protocol with a run it has ${attack === "no room" ? "no room for though that is alone" : attack}`, time, async (t) => {
+    const run = open(t, attack);
+    const host = { ask: () => 1 };
+    const result = attack === "no room" ? await run() : await Promise.all([run(), run({ host })]).then(([, second]) => second);
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(out-of-order\)/);
+  });
+}
+
+// Where there may be no other one, whoever is sent away gets one of its own at once. So it does if all are of one tenant.
+for (const [placement, maxProcesses, most] of [["shared-process", 1, 2], ["shared-process", 64, 3], ["process-per-tenant", 64, 2]] as const) {
+  test(`a process that has no room for anybody, one of ${maxProcesses} in \`${placement}\`: no run is given to more than ${most}`, time, async (t) => {
+    const pool = new Pool(readPoolOptions({ placement, maxProcesses, maxRunsPerTenant: 9 }), starterOf("no room beside"));
+    const all = () => [...pool.state.processes];
+    t.after(async () => {
+      const closed = pool.close(true);
+      for (const process of all()) process.end();
+      await closed;
+      assert.deepEqual(seen.wrong, []);
+    });
+    const seen = watchSteps(t);
+    const starts = t.mock.method(WorkerProcess.prototype, "start");
+    for (let i = 0; i < 9; i++) void pool.run(request({ tenant: placement === "shared-process" ? `t${i}` : "t", limits: { wallMs: 100_000 } }));
+    // In each process one stays, so all have found one.
+    await until(() => all().length === 9 && all().every(({ runs }) => [...runs].length === 1));
+    const given = new Map<Run, number>();
+    for (const { arguments: [run] } of starts.mock.calls) given.set(run, (given.get(run) ?? 0) + 1);
+    assert.deepEqual([given.size, Math.max(...given.values())], [9, most]);
+    assert.ok(all().filter(({ isForOne }) => !isForOne).length <= maxProcesses);
+  });
+}
+
+test("a process that had no room for a run is the last to be asked until one of its runs has ended", time, async (t) => {
+  const { worker, run: first, owner } = lone(t, "no room after an end", { limits: { wallMs: 100_000 } });
+  const heard: [Run, boolean][] = [];
+  owner.freed = (process, run) => heard.push([run, process.isFull]);
+  const [second, third] = [1, 2].map((order) => new Run(request({ limits: { wallMs: 100_000 } }), order)) as [Run, Run];
+  for (const run of [second, third]) worker.start(run);
+  await until(() => heard.length === 1 && third.start!.sent);
+  assert.deepEqual([worker.isFull, second.foundNoRoom, second.settled], [true, true, false]);
+  // The first ends, and then there is no room for the third. That is alone now, but was not when the worker looked.
+  worker.cancel(third);
+  assert.equal((await third.result).status, "cancelled");
+  assert.deepEqual(heard, [[second, true], [first, false], [third, false]]);
+  assert.equal(worker.idle, true);
+});
+
 test("what a run waited in its process is a part of what it waited", time, async (t) => {
   const result = await open(t, "waited")();
   assert.ok(result.status === "ok" && result.usage.waitedMs > 86_400_000);
@@ -317,15 +366,16 @@ test("a process may take runs after one that ended at a limit, and leave for tha
   await closed;
   const fourth = starts.mock.calls.filter(({ arguments: [{ order }] }) => order === 4);
   assert.deepEqual([fourth.length, (fourth[2]!.this as WorkerProcess).taken], [3, 1]);
+  assert.ok(starts.mock.calls.every(({ arguments: [run] }) => !run.foundNoRoom), "what had not begun did not lack room");
   assert.deepEqual(seen.wrong, []);
 });
 
 /** A process of its own, whose clock the test sets. */
-function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}) {
+function lone(t: TestContext, name: string, over: Partial<RunOptions> = {}, isForOne = false) {
   const begun = performance.now();
   const gone = Promise.withResolvers<void>();
   const owner: Owner = { ids: new ObjectIds(), freed() {}, back() {}, handBack() {}, leaving() {}, moved() {}, released() {}, step: (change) => change(), gone: () => gone.resolve() };
-  const worker = new WorkerProcess(lonely(t, name), false, "a", owner);
+  const worker = new WorkerProcess(lonely(t, name), false, "a", owner, undefined, isForOne);
   worker.launch();
   t.after(() => worker.end());
   const run = new Run(request({ limits: { wallMs: 5_000 }, ...over }), 0);
@@ -381,40 +431,18 @@ test("a process that does not end its run is ended 10 seconds after the wall lim
   }
 });
 
-test("a run may wait in the worker for one that came before it, and that does not end the process", time, async (t) => {
+test("a run has no time from those beside it: none waits in the worker for a program that goes on", time, async (t) => {
   const { worker, run: first, early, late, gone } = lone(t, "endless", { limits: { wallMs: 60_000 } });
   const second = new Run(request({ limits: { wallMs: 5_000 } }), 1);
   second.process = worker;
   worker.start(second);
-  await until(() => first.deadline !== Infinity && second.deadline !== Infinity);
-  // The heap can be full until the first is gone, 60 seconds and what it takes to stop it.
-  early(68_000);
-  assert.ok(second.deadline > first.deadline);
-  // But it does not wait for ever.
-  worker.cancel(first);
-  assert.ok(second.deadline <= performance.now() + 25_000);
-  late(10_100);
+  await until(() => second.start!.sent && second.deadline !== Infinity);
+  assert.ok(second.deadline <= performance.now() + 15_000);
+  assert.ok(first.deadline > second.deadline + 50_000);
+  early(13_000);
+  late(15_100);
   assert.equal((await second.result).status, "lost");
   await first.result;
-  await gone;
-});
-
-test("a run whose start others overtake on the way may wait for them, and that does not end the process", time, async (t) => {
-  // Larger than a pipe holds. The worker gives out the heap in the order in which it has read each `start` whole.
-  const { worker, run: first, early, late, gone } = lone(t, "endless", { input: new Uint8Array(10 << 20) });
-  const second = new Run(request({ limits: { wallMs: 60_000 } }), 1);
-  second.process = worker;
-  worker.start(second);
-  await until(() => second.start!.sent);
-  assert.equal(first.start!.sent, false);
-  await until(() => first.start!.sent && first.deadline !== Infinity);
-  early(68_000);
-  assert.ok(first.deadline > second.deadline);
-  // The second waits for nobody.
-  assert.ok(second.deadline <= performance.now() + 70_000);
-  late(85_100);
-  assert.equal((await first.result).status, "lost");
-  await second.result;
   await gone;
 });
 
@@ -865,6 +893,95 @@ test("a process of one run alone marks nobody, whatever it says", time, async (t
   // It says this after the other.
   await until(() => own!.state.leavingSince < Infinity);
   assert.deepEqual([shared!.wornBy, own!.wornBy], [numberOf("a"), undefined]);
+});
+
+/** A pool with one process for all, which this worker is. */
+function sharedBy(t: TestContext, name: string, more: { readonly mostTenants?: number } = {}) {
+  const pool = new Pool({ ...readPoolOptions({ placement: "shared-process", maxProcesses: 1 }), ...more }, starterOf(name));
+  const seen = watchSteps(t);
+  const all = () => [...pool.state.processes];
+  t.after(async () => {
+    const closed = pool.close(true);
+    for (const process of all()) process.end();
+    await closed;
+    assert.deepEqual(seen.wrong, []);
+  });
+  return { all, pool, run: (tenant: string, code = "") => pool.run(request({ tenant, code, limits: { wallMs: 100_000 } })) };
+}
+
+test("a process that is worn out by a tenant it was never sent has broken the protocol", time, async (t) => {
+  const { all, run } = sharedBy(t, "worn out by nobody");
+  const results: Promise<RunResult>[] = [];
+  const left: number[] = [];
+  for (let round = 0; round < 4; round++) {
+    results.push(run("b"), run("a"));
+    const process = all().at(-1)!;
+    await until(() => process.isLeaving || !all().includes(process));
+    left.push(all().filter(({ isEnding }) => !isEnding).length);
+  }
+  assert.deepEqual(left, [0, 0, 0, 0], "a process goes on after that");
+  for (const result of await Promise.all(results)) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /^isotape ended the worker process\. .*\(unknown-tenant\)/);
+  }
+});
+
+for (const [what, first, gone] of [["", "x", "a"], [" though it had another number there", ...sameNumber()]] as const) {
+  test(`a process may be worn out by a tenant of which nothing is left in it${what}`, time, async (t) => {
+    const { all, run } = sharedBy(t, "worn out by one that is gone");
+    void run(first);
+    // More than a process keeps of the texts of one tenant.
+    assert.equal((await run(gone, " ".repeat(9 << 20))).status, "ok");
+    const [process] = all();
+    assert.deepEqual([...process!.state.tenants.keys()], [first]);
+    void run("b");
+    await until(() => process!.isLeaving);
+    assert.equal(process!.wornBy, numberOf(gone));
+    assert.equal(process!.isEnding, false);
+  });
+}
+
+test("a number in a process stays that of the tenant that had it there first", time, async (t) => {
+  numbersAre(t, { first: 7, second: 7, third: 8 });
+  const { all, run } = sharedBy(t, "worn out by one that is gone");
+  void run("first");
+  // It is called 8 there, and nothing of it is left when the third one comes.
+  assert.equal((await run("second", " ".repeat(9 << 20))).status, "ok");
+  void run("third");
+  const [process] = all();
+  await until(() => process!.isLeaving);
+  assert.equal(process!.wornBy, 7);
+  assert.deepEqual([...process!.state.tenants.values()].map(({ number }) => number), [7, 9]);
+});
+
+test("a process that has had as many tenants as it may can still be worn out by one of them", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by one that is gone", { mostTenants: 3 });
+  void run("a");
+  assert.equal((await run("b")).status, "ok");
+  void run("c");
+  const [process] = all();
+  await until(() => process!.wornBy !== undefined);
+  assert.deepEqual([process!.wornBy, [...pool.state.turns.marked]], [numberOf("b"), [numberOf("b")]]);
+  void run("b");
+  assert.ok(all().at(-1)!.isForOne);
+});
+
+for (const isForOne of [false, true]) {
+  test(`a process of one ${isForOne ? "run alone" : "tenant"} cannot name another one`, time, async (t) => {
+    const { run, gone } = lone(t, "worn out by another", {}, isForOne);
+    const result = await run.result;
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+    await gone;
+  });
+}
+
+test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
+  const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });
+  for (const result of await Promise.all([run("a"), run("b")])) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+  }
 });
 
 // The starter ends such a process, or should.

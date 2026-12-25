@@ -261,6 +261,7 @@ const attacks: ((run: Run) => void)[] = [
   (run) => end(run, nothing(5, 100, 100)),
   (run) => end(run, nothing(6, 1, 1)),
   (run) => end(run, nothing(8)),
+  (run) => end(run, nothing(9)),
   (run) => end(run, nothing(99)),
   () => send(Kind.unavailable, 0, (writer) => (writer.u8(random.below(2)), writer.string("\x1b[2J no"))),
   () => send(Kind.hello, 0, writeHello),
@@ -280,9 +281,9 @@ const attacks: ((run: Run) => void)[] = [
   // A thread comes back twice, or was never late, or goes on after an end that no program has that was stopped.
   () => staying.length > 0 && (staying.push(staying[0]!), comeBack(), comeBack()),
   (run) => send(Kind.back, random.pick([0, run.id, run.id + 1000])),
-  (run) => end(run, nothing(random.pick([5, 8]), 1, 1), "", true),
+  (run) => end(run, nothing(random.pick([5, 8, 9]), 1, 1), "", true),
   // Only a program that has finished has forms made, and its thread cannot go on as well.
-  (run) => end(run, nothing(random.pick([3, 8])), "", random.below(2) === 0, true),
+  (run) => end(run, nothing(random.pick([3, 8, 9])), "", random.below(2) === 0, true),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),
@@ -307,7 +308,7 @@ function leave(): void {
 }
 
 function wearOut(): void {
-  // It may name anybody.
+  // If it names anybody but its own tenant, it breaks the protocol.
   const tenant = random.pick([number, random.below(2 ** 32)]);
   if (!leaving && !wornOut) send(Kind.wornOut, 0, (writer) => writer.varint(tenant));
   wornOut = true;
@@ -397,6 +398,8 @@ function onStart(id: number, message: Reader): void {
     id, token, functions, hostCalls, valueBytes, open: new Map(), hasCalled: false, cancelled: false, taken: 0,
   };
   if ((leaving || wornOut) && random.below(4) > 0) return end(run, nothing(8));
+  // Its other programs have what this one needs. Mostly right: the service may have others in mind.
+  if (runs.size > 0 && random.below(10) === 0) return end(run, nothing(9));
   // With long bytes it often goes on after its end: nobody else may get their places then.
   if (places.has(id) && random.below(2) === 0) return end(run, nothing(2, 1), "", true);
   runs.set(id, run);

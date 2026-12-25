@@ -226,8 +226,8 @@ export class Pool implements Owner, HeldOwner {
     run.reject(
       new IsotapeError(
         "ISOTAPE_WORKER_START_FAILED",
-        `No worker process took the run: ${times}, one after another, were about to end when it came, and the last ` +
-          "had no other run. Nothing of the program ran. This is a mistake in isotape: please report it.",
+        `No worker process took the run: ${times}, one after another, were about to end when it came or had no room for ` +
+          "it, and the last had no other run. Nothing of the program ran. This is a mistake in isotape: please report it.",
       ),
     );
   }
@@ -468,7 +468,7 @@ export class Pool implements Owner, HeldOwner {
     if (process === undefined) {
       const domain = domainOf(run.request.tenant, this.#options);
       const spare = this.#spareFor(isAlone);
-      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
+      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone, this.#options.mostTenants);
       if (spare !== undefined) this.#spare = undefined;
       if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);

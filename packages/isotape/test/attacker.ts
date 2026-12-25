@@ -282,6 +282,36 @@ const attacks: Record<string, () => void> = {
       wearOut(tenant);
     });
   },
+  /** Is worn out by a tenant that it was never sent. It says so once it has runs of two. */
+  "worn out by nobody": () => {
+    send(Kind.hello, 0, writeHello);
+    const sent = new Set<number>();
+    let told = false;
+    onStart((_, tenant) => {
+      sent.add(tenant);
+      if (told || sent.size < 2) return;
+      let other = 0;
+      while (sent.has(other)) other++;
+      wearOut(other);
+      told = true;
+    });
+  },
+  /** The same with its first run. */
+  "worn out by another": () => {
+    send(Kind.hello, 0, writeHello);
+    // Not a negative number: that would break the protocol in another way.
+    onStart((_, tenant) => wearOut((tenant ^ 1) >>> 0));
+  },
+  /** Its second run ends. With the third it is worn out by the tenant of the second, as an honest worker may be. */
+  "worn out by one that is gone": () => {
+    send(Kind.hello, 0, writeHello);
+    const sent: number[] = [];
+    onStart((run, tenant) => {
+      sent.push(tenant);
+      if (sent.length === 2) ended(run, ok);
+      if (sent.length === 3) wearOut(sent[1]!);
+    });
+  },
   /** Hands back a run when it is cancelled. */
   "too late": () => {
     send(Kind.hello, 0, writeHello);
@@ -332,6 +362,34 @@ const attacks: Record<string, () => void> = {
   "ends a run at once": () => {
     send(Kind.hello, 0, writeHello);
     ended(1, ok);
+  },
+  /** Has no room for any run, not even for one that is alone. */
+  "no room": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, Uint8Array.of(9)));
+  },
+  /** Never ends its first run, and has no room for any other. */
+  "no room beside": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run > 1 && ended(run, Uint8Array.of(9)));
+  },
+  /** Has no room for a run of which it has called a function. */
+  "no room after a call": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) return;
+      call(run, 1);
+      ended(run, Uint8Array.of(9));
+    });
+  },
+  /** Has no room for the second run, and for no other once the first has ended, which is when the third is cancelled. */
+  "no room after an end": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 2 && ended(run, Uint8Array.of(9)));
+    on(Kind.cancel, (run) => {
+      ended(1, ok);
+      ended(run, Uint8Array.of(9));
+    });
   },
   /** Hands back every run. */
   "leaves": () => {

@@ -78,11 +78,11 @@ interface Work {
   sent: boolean;
 }
 
-const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun"] as const);
+const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun", "no-room"] as const);
 const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit", "cancelled", "not-begun"] as const);
 /** The ends of a program that was told to stop. */
 const ofStopped: ReadonlySet<Outcome["type"]> = new Set(["limit", "cancelled", "input-too-large"]);
-const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
+const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun", "no-room"]);
 
 /**
  * Writes the input of a run, before it is known which process will get it. Its long bytes are still to be copied, see
@@ -139,6 +139,7 @@ export class Session {
   get state() {
     return {
       partial: this.#reader.partial,
+      takesMore: this.#takesMore,
       staying: [...this.#staying],
       runs: [...this.#work].map(([id, { calls, callsSize }]) => ({ id, calls: calls.size, callsSize })),
     };
