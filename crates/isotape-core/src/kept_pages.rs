@@ -49,6 +49,10 @@ pub(crate) fn start() -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_started() -> bool {
+    THREAD.get().is_some()
+}
+
 /// A program has ended or has collected garbage. That can be anywhere on its stack, so this only wakes the thread: it
 /// neither allocates nor takes a lock.
 pub(crate) fn pages_were_left() {
