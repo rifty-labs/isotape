@@ -10,14 +10,14 @@ fn it_makes_one_isolate_and_runs_no_program_in_it() {
     warm_up().unwrap();
     assert!(has_its_threads(), "the first run would wait for them");
     // It returns before that is done. Last, V8 compiles the functions around `JSON.parse` and `JSON.stringify`.
-    while counts().forms_made == 0 {
+    while counts().own_forms_made == 0 {
         std::thread::yield_now();
     }
     let warm = Counts {
         isolates: 1,
         contexts: 1,
         compiles: 1,
-        forms_made: 1,
+        own_forms_made: 1,
         ..Counts::default()
     };
     assert_eq!(counts(), warm);
@@ -31,7 +31,7 @@ fn it_makes_one_isolate_and_runs_no_program_in_it() {
         isolates: 2,
         contexts: 2,
         compiles: 3,
-        forms_made: 1,
+        own_forms_made: 1,
         heaps_counted: u32::from(cfg!(feature = "ptrcomp")),
         ..Counts::default()
     };
@@ -46,7 +46,7 @@ fn it_makes_one_isolate_and_runs_no_program_in_it() {
         isolates: 3,
         contexts: 3,
         compiles: 5,
-        forms_used: 2,
+        own_forms_used: 2,
         heaps_counted: 2 * u32::from(cfg!(feature = "ptrcomp")),
         ..one_run_more
     };

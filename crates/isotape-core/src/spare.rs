@@ -500,6 +500,9 @@ impl Spare {
             if is_from_a_state {
                 wasm::open_in_snapshot(scope)
             } else {
+                // Where nobody warms the process up, this is the first isolate in which no program and no setup has run. Without
+                // the form each compiles what it needs. Before `open`, or the first of the two would be made without it.
+                let _ = json::make_form(scope);
                 run::open(scope).and_then(|()| json::make(scope))
             }
             .expect("no program has run in this context yet that could make this fail");

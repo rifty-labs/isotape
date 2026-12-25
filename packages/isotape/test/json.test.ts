@@ -27,7 +27,8 @@ for (const placement of ["process-per-tenant", "shared-process"] as const) {
     // One run beside all of them, in the same process.
     const beside = await held(other, { wallMs: 100_000 });
     for (const [name, code] of Object.entries(programs)) {
-      const result = await run(own, { code: `export default (input) => { ${code} }`, input: 0, limits: { cpuMs: 200, wallMs: 30_000 } });
+      // Long enough for V8 to optimize the loop: after 200 ms it still looks for a stop in most of these.
+      const result = await run(own, { code: `export default (input) => { ${code} }`, input: 0, limits: { cpuMs: 1000, wallMs: 30_000 } });
       assert.deepEqual([result.status, result.status === "limit" && result.limit], ["limit", "cpu"], name);
       // Nobody could count them if the program had not stopped.
       assert.equal(result.callsNotSent, 0, name);

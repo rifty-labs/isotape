@@ -7,8 +7,8 @@
 //!
 //! - V8 must not copy the function into the loop, or the look is gone. It does not do that with a long one,
 //!   see [`SOURCE`].
-//! - V8's own must not get into the hands of a program. Ours are strict, so neither `caller` nor the frames of a stack
-//!   trace name them or anything around them, and they use nothing that a program can replace.
+//! - V8's own must not get into the hands of a program. They are strict, so neither `caller` nor the frames of a stack trace
+//!   give them away. Ours are strict too, and use nothing that a program can replace.
 //!
 //! Each is made when a program first asks for it, as the other globals are, or ahead by [`make`].
 
@@ -62,23 +62,27 @@ const SOURCE: &str = concat!(
 /// What a stack trace calls it. [`guest_error`](crate::guest_error) leaves such lines out.
 pub(crate) const SCRIPT: &str = "isotape/JSON";
 
-/// What V8 has compiled of [`SOURCE`], once for the process. Until it is there, or if V8 does not take it, each isolate
-/// compiles the text, and nothing else is different.
+/// What V8 has compiled of [`SOURCE`], once for the process: in [`warm_up`](crate::warm_up), or else with the first isolate
+/// that is made ahead. Until it is there, or if V8 does not take it, each isolate compiles the text, and nothing else is
+/// different.
 ///
 /// **V8 trusts what is in it.** It compares its own version and flags, the length of the text and the like, and then takes
 /// the bytes for code. Whoever could choose them would own the process. So:
 ///
-/// - [`make_form`] is the only one who writes it: from our text, in the isolate of [`warm_up`](crate::warm_up). No program
-///   ever runs in that one. One may already run in another isolate beside it, but to change what is in this one it would
-///   have to own the process already.
+/// - [`make_form`] is the only one who writes it: from our text, in an isolate in which no program has run. A program
+///   in another isolate beside it could change the bytes only after it has broken out of its isolate, and then it has the
+///   process anyway.
 /// - It is written once and never again. It does not come out of a file or a message, and does not leave the process.
 /// - The programs of all tenants read the same bytes. They are ordinary memory of the process, held here until it ends and
 ///   not on the heap of any isolate. V8 gets them for reading and copies what it needs to the heap of the isolate that asks.
 ///   No value of a program refers to them.
 static FORM: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Makes [`FORM`], if there is none. For an isolate that never runs a program.
+/// Makes [`FORM`], if there is none. Only for an isolate in which no program has run.
 pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    if FORM.get().is_some() {
+        return Some(());
+    }
     let script = compile(scope)?;
     let wrap = script.bind_to_current_context(scope).run(scope)?;
     // Only what was called has been compiled.
@@ -334,8 +338,8 @@ mod tests {
             }
         }
         let counts = counts::counts();
-        assert_eq!((counts.forms_made, counts.forms_refused), (1, 0));
-        assert!(counts.forms_used > 0);
+        assert_eq!((counts.own_forms_made, counts.own_forms_refused), (1, 0));
+        assert!(counts.own_forms_used > 0);
         // And this can tell: V8's own do not look by themselves.
         let (_, longest) = looks(|_| Some(()), "JSON.parse('1')", 0, 1000);
         assert!(longest > 1000, "{longest}");
@@ -358,6 +362,34 @@ mod tests {
         }
     }
 
+    /// Else a run would do it at its first call, and no count of ours would tell.
+    #[test]
+    fn what_is_made_before_a_run_is_compiled_to_the_last_function() {
+        if !is_alone("json::tests::what_is_made_before_a_run_is_compiled_to_the_last_function") {
+            return;
+        }
+        let bytecode = |scope: &mut v8::PinScope<'_, '_>| {
+            let statistics = scope.get_heap_code_and_metadata_statistics().unwrap();
+            statistics.bytecode_and_metadata_size()
+        };
+        let compiled_at_the_first_call = |scope: &mut v8::PinScope<'_, '_>| {
+            let json = json(scope).unwrap();
+            let ours = NAMES.map(|name| function(scope, json, name).unwrap());
+            let before = bytecode(scope);
+            for ours in ours {
+                call(scope, ours).unwrap();
+            }
+            bytecode(scope) - before
+        };
+        // Without a form, and nothing made ahead: more than both functions have in bytecode.
+        let of_both = in_context(install, compiled_at_the_first_call);
+        assert!(of_both > 1800, "{of_both}");
+        let ahead = |scope: &mut v8::PinScope<'_, '_>| install(scope).and_then(|()| make(scope));
+        assert_eq!(in_context(ahead, compiled_at_the_first_call), 0);
+        in_context(|_| Some(()), make_form).unwrap();
+        assert_eq!(in_context(install, compiled_at_the_first_call), 0);
+    }
+
     #[test]
     fn a_form_that_v8_refuses_costs_a_compile_and_no_run() {
         if !is_alone("json::tests::a_form_that_v8_refuses_costs_a_compile_and_no_run") {
@@ -377,8 +409,8 @@ mod tests {
         let source = "JSON.parse('[1, 2]').length";
         assert_eq!(in_context(install, |scope| evaluate(scope, source)), "2");
         let after = counts::counts();
-        assert_eq!(after.forms_refused - before.forms_refused, 1);
-        assert_eq!(after.forms_used, before.forms_used);
+        assert_eq!(after.own_forms_refused - before.own_forms_refused, 1);
+        assert_eq!(after.own_forms_used, before.own_forms_used);
         // The program, and ours.
         assert_eq!(after.compiles - before.compiles, 2);
         // Nothing takes the place of a form that is there.
@@ -621,7 +653,7 @@ mod tests {
             return;
         }
         let source = "let failed = 0, depth = 0;
-            const get = Object.getOwnPropertyDescriptor(JSON, 'isRawJSON') && (() => JSON.parse);
+            const get = () => JSON.parse;
             const dive = () => { depth++; try { dive(); } catch {} if (failed < 5) try { get(); } catch { failed++; } };
             dive(); `${failed > 0} ${JSON.parse('[1]').length}`";
         assert_eq!(

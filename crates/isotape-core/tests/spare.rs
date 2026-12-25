@@ -86,17 +86,19 @@ fn warm() {
 
 scenes! {
     /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
-    fn a_run_that_works_with_json_compiles_nothing_but_itself() {
+    fn a_run_that_works_with_json_finds_the_functions_made() {
         warm();
-        let compiles = || {
+        // What a run and the isolate that is made after it take: the same whether the program uses the two or not. They are made
+        // for the next run each time, and not once more in this one.
+        for code in ["export default '[1]'", "export default JSON.stringify(JSON.parse('[1]'))"] {
             let before = counts();
-            let (ended, cost, has_one) = cost(program("export default JSON.parse(JSON.stringify([1]))"));
-            ended.assert_value("[1]");
+            let (ended, cost, has_one) = cost(program(code));
+            ended.assert_value(r#""[1]""#);
             assert_eq!((cost, has_one), (FOUND_ONE, true));
-            counts().compiles - before.compiles
-        };
-        // The next one is made in this time too: our scripts, one for `WebAssembly` and these two.
-        assert_eq!([compiles(), compiles()], [1 + 3, 1 + 3]);
+            let after = counts();
+            assert_eq!(after.compiles - before.compiles, 2, "{code}");
+            assert_eq!(after.own_forms_used - before.own_forms_used, 2, "{code}");
+        }
     }
 
     fn a_run_makes_no_isolate_if_two_before_it_had_the_same_limits() {
@@ -111,9 +113,11 @@ scenes! {
         let after = counts();
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
-        // Ours too, one for `WebAssembly` and two for `JSON`, and each program. In a process that was warmed up V8 need not
-        // compile the two again: see `warm_up.rs`.
-        assert_eq!(after.compiles - before.compiles, 3 * (1 + 2 + 1));
+        // Our script too, and each program.
+        assert_eq!(after.compiles - before.compiles, 6);
+        // The functions around `JSON.parse` and `JSON.stringify` were compiled once, for the first that was made ahead.
+        assert_eq!(after.own_forms_made, 1);
+        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 2);
     }
 
     /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.
