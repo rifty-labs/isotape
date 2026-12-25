@@ -149,10 +149,14 @@ fn held_in(folder: &Path) -> io::Result<Held> {
     let about = &room[..length];
     let bytes: [Option<u64>; 3] = ["RssAnon", "VmSwap", "VmPTE"].map(|name| number(about, name));
     let threads = line(about, "Threads").and_then(|threads| threads.parse::<u64>().ok());
-    match (bytes.into_iter().sum(), threads) {
-        // The kernel shows there what it knows of the first thread.
-        (None, None | Some(..=1)) | (_, None) => Err(io::Error::from_raw_os_error(libc::ESRCH)),
-        (bytes, Some(threads)) => Ok(Held { bytes, threads }),
+    let bytes = bytes.into_iter().sum::<Option<u64>>();
+    // The state is that of the first thread. Without a number of bytes alone it may as well live: some systems that stand in
+    // for Linux do not say it. That is told once, see `most_memory`.
+    let goes_on_without_first = line(about, "State").is_some_and(|state| state.starts_with('Z'))
+        && threads.is_some_and(|threads| threads > 1);
+    match threads {
+        Some(threads) if bytes.is_some() || goes_on_without_first => Ok(Held { bytes, threads }),
+        _ => Err(io::Error::from_raw_os_error(libc::ESRCH)),
     }
 }
 
@@ -587,6 +591,21 @@ mod tests {
         fs::write(folder.join("status"), status).unwrap();
         let held = held_in(&folder).unwrap();
         assert_eq!((held.bytes, held.threads), (Some(7 << 10), 9));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_process_whose_first_thread_has_ended_goes_on_without_it() {
+        let folder = group("states", &[]);
+        let bytes_of = |state: &str, threads: u32| {
+            let status = format!("Name:\tx\nState:\t{state}\nThreads:\t{threads}\n");
+            fs::write(folder.join("status"), status).unwrap();
+            held_in(&folder).map(|held| (held.bytes, held.threads)).ok()
+        };
+        assert_eq!(bytes_of("Z (zombie)", 23), Some((None, 23)));
+        assert_eq!(bytes_of("Z (zombie)", 1), None);
+        // The system only does not say how much memory it has.
+        assert_eq!(bytes_of("S (sleeping)", 23), None);
         fs::remove_dir_all(folder).unwrap();
     }
 

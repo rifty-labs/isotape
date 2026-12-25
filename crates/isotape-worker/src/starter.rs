@@ -42,8 +42,8 @@ const THREADS: u64 = 128;
 /// For each run there may be at a time. One is what it needs.
 const THREADS_OF_A_RUN: u64 = 4;
 
-/// So many looks a start waits that the system had no room for. The first one is at once, and finds a worker that has taken
-/// all the threads there may be. It is gone before the next.
+/// So many looks a start waits that the system had no room for, after one at once. That one finds a worker that has taken all
+/// the threads there may be, and it is gone before the next.
 const LOOKS_FOR_ROOM: u32 = 8;
 
 /// The files a worker may have open: its pipes, and one for each handle to shared bytes. An honest one with more would meet
