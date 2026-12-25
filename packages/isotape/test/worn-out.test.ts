@@ -6,6 +6,7 @@ import { workerBinary } from "../src/binary.ts";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
 import type { WorkerProcess } from "../src/process.ts";
+import { Session } from "../src/protocol/index.ts";
 import { Starter } from "../src/starter.ts";
 import { numberOf } from "../src/tenant-number.ts";
 import { watchSteps } from "./holds.ts";
@@ -181,4 +182,39 @@ test("a process that has had as many tenants as it may takes no more runs, and n
   await last.end();
   await until(() => !all().includes(first.process));
   for (const { end } of next) await end();
+});
+
+test("only tenants whose run was sent to a process count there", time, async (t) => {
+  const { all, held, pool } = shared(t, { mostTenants: 2 });
+  const first = await held("a");
+  const run = (tenant: string, signal?: AbortSignal) => pool.run(readRunOptions({ tenant, code: "export default 1", signal }));
+  // Taken back before the pipe was given it.
+  const controller = new AbortController();
+  const cancelled = run("b", controller.signal);
+  controller.abort();
+  assert.equal((await cancelled).status, "cancelled");
+  // It cannot be sent. Such as one of 2 GiB, which no test machine should have to hold.
+  t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  }, { times: 1 });
+  await assert.rejects(run("c"), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  assert.deepEqual([[...first.process.state.everSent.values()], first.process.isLeaving], [[numberOf("a")], false]);
+  assert.equal((await run("d")).status, "ok");
+  assert.ok(first.process.isLeaving);
+  await first.end();
+  await until(() => !all().includes(first.process));
+});
+
+test("a process that waits for the end of another one takes runs of more tenants than it may, and goes on with all", time, async (t) => {
+  const { all, pool } = shared(t, { mostTenants: 2 });
+  const run = (tenant: string) => pool.run(readRunOptions({ tenant, code: "export default 1" }));
+  await run("a");
+  const [old] = all();
+  old!.end();
+  const results = ["a", "b", "c", "d"].map(run);
+  const next = all().at(-1)!;
+  assert.deepEqual([next.predecessor, next.taken, next.isLeaving], [old, 4, false]);
+  for (const { status } of await Promise.all(results)) assert.equal(status, "ok");
+  assert.ok(next.isLeaving);
+  await until(() => !all().includes(next));
 });

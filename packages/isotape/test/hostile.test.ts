@@ -23,7 +23,7 @@ import { numberOf } from "../src/tenant-number.ts";
 import { watchSteps } from "./holds.ts";
 import { starters, until } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
-import { sameNumber } from "./tenants.ts";
+import { numbersAre, sameNumber } from "./tenants.ts";
 
 const time = { timeout: 30_000 };
 const folder = mkdtempSync(join(tmpdir(), "isotape-"));
@@ -869,8 +869,8 @@ test("a process of one run alone marks nobody, whatever it says", time, async (t
 });
 
 /** A pool with one process for all, which this worker is. */
-function sharedBy(t: TestContext, name: string) {
-  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses: 1 }), starterOf(name));
+function sharedBy(t: TestContext, name: string, more: { readonly mostTenants?: number } = {}) {
+  const pool = new Pool({ ...readPoolOptions({ placement: "shared-process", maxProcesses: 1 }), ...more }, starterOf(name));
   const seen = watchSteps(t);
   const all = () => [...pool.state.processes];
   t.after(async () => {
@@ -879,7 +879,7 @@ function sharedBy(t: TestContext, name: string) {
     await closed;
     assert.deepEqual(seen.wrong, []);
   });
-  return { all, run: (tenant: string, code = "") => pool.run(request({ tenant, code, limits: { wallMs: 100_000 } })) };
+  return { all, pool, run: (tenant: string, code = "") => pool.run(request({ tenant, code, limits: { wallMs: 100_000 } })) };
 }
 
 test("a process that is worn out by a tenant it was never sent has broken the protocol", time, async (t) => {
@@ -913,6 +913,39 @@ for (const [what, first, gone] of [["", "x", "a"], [" though it had another numb
     assert.equal(process!.isEnding, false);
   });
 }
+
+test("a number in a process stays that of the tenant that had it there first", time, async (t) => {
+  numbersAre(t, { first: 7, second: 7, third: 8 });
+  const { all, run } = sharedBy(t, "worn out by one that is gone");
+  void run("first");
+  // It is called 8 there, and nothing of it is left when the third one comes.
+  assert.equal((await run("second", " ".repeat(9 << 20))).status, "ok");
+  void run("third");
+  const [process] = all();
+  await until(() => process!.isLeaving);
+  assert.equal(process!.wornBy, 7);
+  assert.deepEqual([...process!.state.tenants.values()].map(({ number }) => number), [7, 9]);
+});
+
+test("a process that has had as many tenants as it may can still be worn out by one of them", time, async (t) => {
+  const { all, pool, run } = sharedBy(t, "worn out by one that is gone", { mostTenants: 3 });
+  void run("a");
+  assert.equal((await run("b")).status, "ok");
+  void run("c");
+  const [process] = all();
+  await until(() => process!.wornBy !== undefined);
+  assert.deepEqual([process!.wornBy, [...pool.state.turns.marked]], [numberOf("b"), [numberOf("b")]]);
+  void run("b");
+  assert.ok(all().at(-1)!.isForOne);
+});
+
+test("a process that has had as many tenants as it may cannot name another one", time, async (t) => {
+  const { run } = sharedBy(t, "worn out by nobody", { mostTenants: 2 });
+  for (const result of await Promise.all([run("a"), run("b")])) {
+    assert.ok(result.status === "lost");
+    assert.match(result.reason, /\(unknown-tenant\)/);
+  }
+});
 
 // The starter ends such a process, or should.
 for (const attack of ["worn out", "goes on"]) {

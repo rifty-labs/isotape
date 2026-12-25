@@ -176,14 +176,15 @@ of them together. It may have no program there any more, and the last bit may be
 tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
 A worker may only name a tenant that it was sent, in any `start` since it began. Any other number is `unknown-tenant`.
 
-**Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants with runs in a
-process at a time have different ones. The worker adds up by it what a tenant's programs hold and what they have left. The
-service makes it from the tenant's name and a key that it chooses when it starts, 32 bits in all: so it needs no list of the
-names of all that ever came, and a name says nothing about the number. For each process it keeps the numbers it gave there, for as long as
-the process lives, to check `worn-out`. After 50,000 of them the process gets no more runs. It goes on with those it has, without a
-deadline, and ends when they are over. Two names can give the same
-number, though hardly ever. If both tenants are in a process at a time, the second one gets the next free number there. So,
-just as rarely, a tenant has another number in another process, or when it has been away.
+**Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants of a
+process have different ones, also if one of them is no longer there. The worker adds up by it what a tenant's programs
+hold and what they have left. The service makes it from the tenant's name and a key that it chooses when it starts, 32 bits
+in all: so it needs no list of the names of all that ever came, and a name says nothing about the number. For each process
+it keeps the numbers of the tenants of which it has sent a run there, for as long as the process lives, to check `worn-out`.
+After 50,000 of them the process gets no more runs. It goes on with those it has, without a deadline, and ends when they are
+over. Two names can give the same number, though hardly ever. If both tenants are in a process at a time, the second one gets
+the next number there that no other tenant has had. So, just as rarely, a tenant has another number in another process, or
+when it has been away.
 
 **Ids of runs.** The service counts up, and begins again with 1 after 2³²−1. The id of a run is free once the service
 has read its `ended`, and `back` if that is to come, even if an answer to it is still being written: the worker drops what
