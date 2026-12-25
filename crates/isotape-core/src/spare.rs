@@ -331,6 +331,7 @@ pub(crate) fn a_thread_is_lost() {
 
 /// As [`heap::get_ready`]: under the lock a program inside of V8 could be lost for that memory, see [`let_go`].
 pub(crate) fn get_ready() {
+    drop(lock());
     CHANGED.notify_all();
 }
 

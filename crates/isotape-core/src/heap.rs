@@ -312,8 +312,10 @@ pub(crate) fn how_many_run() -> usize {
 
 /// Call it before V8 starts. On macOS the first use of a `Condvar` takes memory, and [`wake`] is also called inside of V8:
 /// for that memory a program could be lost with our lock. That can come before any run has waited: the first one that finds
-/// too little room has the others counted before it does.
+/// too little room has the others counted before it does. The same goes for a `Mutex`: whoever says that a thread is lost takes
+/// ours first, and the lost one may have the lock of that memory.
 pub(crate) fn get_ready() {
+    drop(lock());
     CHANGED.notify_all();
     EMPTIED.notify_all();
     spare::get_ready();
