@@ -15,7 +15,7 @@
 //!
 //! | | |
 //! |---|---|
-//! | V8 opens a piece for a program: a page, or a large object | [`Share::may_open`] charges its share before. One that would pass it needs [`Share::hold`]. |
+//! | V8 opens a piece for a program: a page, or a large object | [`Share::may_open`] charges its share before. One that would pass it needs [`Share::hold`]. One that is stopped may pass it by a little: [`Share::takes_what_is_free`]. |
 //! | V8 opens a piece while it collects garbage | Nobody's until the count after that. It cannot be refused, and [`SPARE`] is there for it. |
 //! | An isolate is made, and its state loaded | [`Room::make`] charges its share before for what that takes: [`Held`]. |
 //! | An isolate is made that no run waits for, and its state loaded | [`Room::ahead`]: nobody's, and only if there is room beside all shares. |
@@ -79,6 +79,13 @@ const READ_ONLY: usize = 16 * MIB;
 
 /// All that programs can have open.
 const ROOM: usize = RANGE_BYTES - SPARE;
+
+/// The most that a program gets past its share to stop in, if no share needs the room: see [`Share::takes_what_is_free`].
+///
+/// No size is enough for all. In our tests 50 arrays that grow in turn opened 14 MiB after the stop, and a loop of 100
+/// turns that makes an array in each 17: V8 does not look for a stop between them. An array or a `Map` that grows needs
+/// its next size in one piece, which can be larger than any share.
+const TO_STOP: usize = 16 * MIB;
 
 /// More than those parts of an isolate without a snapshot.
 const NEW_ISOLATE: usize = 8 * MIB;
@@ -607,6 +614,7 @@ impl Claim {
             is_last_lift: Cell::new(false),
             refused: Cell::new(0),
             steps_to_stop: Cell::new(4),
+            left_to_stop: Cell::new(TO_STOP.min(addresses / 10)),
             refusal: Refusal::default(),
             account: account.clone(),
         }))
@@ -705,6 +713,8 @@ pub(crate) struct Share {
     refused: Cell<usize>,
     /// See [`may_go_on_to_stop`](Self::may_go_on_to_stop). For all programs together less than a part of [`SPARE`].
     steps_to_stop: Cell<usize>,
+    /// What it may still take past its share to stop in: see [`takes_what_is_free`](Self::takes_what_is_free).
+    left_to_stop: Cell<usize>,
     refusal: Refusal,
     account: Arc<Account>,
 }
@@ -944,7 +954,14 @@ impl Share {
 
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
     fn may_open(&self, len: usize) -> bool {
-        let is_granted = self.may_hold(len) && open_for_program(len);
+        // If the first says yes and the piece is refused all the same, it is the addresses that run out, and not the heap.
+        let is_granted = self.is_within_limit(len)
+            && if self.hold(len) {
+                open_for_program(len)
+            } else {
+                self.takes_what_is_free(len)
+                    || (len <= PIECE && self.may_go_on_to_stop() && open_for_program(len))
+            };
         if is_granted {
             self.refusal.granted();
             self.since.set(self.since.get() + len);
@@ -956,7 +973,7 @@ impl Share {
         is_granted
     }
 
-    fn may_hold(&self, len: usize) -> bool {
+    fn is_within_limit(&self, len: usize) -> bool {
         let more = self.since.get() + len;
         // V8 keeps its own limit for pages, but not for the request it has come to that for, and never for a large object.
         if self.known_bytes.get() + more > self.heap_bytes + HEAP_CUSHION {
@@ -976,12 +993,37 @@ impl Share {
                 return false;
             }
         }
-        // Here it is the addresses that run out, and not the heap.
-        self.hold(len) || (len <= PIECE && self.may_go_on_to_stop())
+        true
     }
 
-    /// A program that is stopped soon sees that, but it may need a few small objects until then. Without them its
-    /// thread would be lost. One that is inside a long call of V8's own code goes on for longer, and is lost.
+    /// A program that is stopped soon sees that, but until then it may need more objects than fit into its share. It gets a
+    /// tenth of its share on top, [`TO_STOP`] at most, for once and in pieces of any size, as long as the shares leave that
+    /// free. Whether it gets `len`; then that is open.
+    ///
+    /// Nothing is kept for it. If others have the room, it has [a few steps](Self::may_go_on_to_stop).
+    fn takes_what_is_free(&self, len: usize) -> bool {
+        if !self.account.is_over() {
+            return false;
+        }
+        let has = self.known_addresses.get() + self.since.get();
+        // V8 gives it pages that it has kept, and asks nobody. So it can be past its share already.
+        let past = (has + len).saturating_sub(has.max(self.addresses + self.more.get()));
+        if past > self.left_to_stop.get() {
+            return false;
+        }
+        // Until it is charged: another one could find the same room free.
+        let heap = lock();
+        let may = !heap.is_short(past) && open_for_program(len);
+        if may {
+            self.left_to_stop.set(self.left_to_stop.get() - past);
+            self.charge(has + len);
+        }
+        drop(heap);
+        may
+    }
+
+    /// Without a few small objects its thread would be lost, so it gets these whoever has the room. One that is inside a long
+    /// call of V8's own code goes on for longer, and is lost.
     fn may_go_on_to_stop(&self) -> bool {
         let left = self.steps_to_stop.get();
         let may = self.account.is_over() && left > 0;
@@ -3447,6 +3489,172 @@ pub(crate) mod tests {
         assert!(!program.is_full(56 * MIB));
         assert!(program.may_open(200 * MIB));
         assert!(program.account.is_over());
+    }
+
+    /// As if a count had found that the program has so much.
+    fn finds(program: &Share, addresses: usize) {
+        program.known_bytes.set(addresses);
+        program.known_addresses.set(addresses);
+        program.since.set(0);
+        program.charge(addresses);
+        program.hold(0);
+    }
+
+    /// As if so much were open beside what the shares are charged for that they leave `left` free.
+    fn leave_free(left: usize) {
+        let open = CHARGED.load(Ordering::Relaxed) + ROOM - lock().taken - left;
+        STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+    }
+
+    /// Two programs that are stopped at the end of their shares. The other shares take the rest.
+    fn two_that_stop() -> ([Rc<Share>; 2], Rc<Share>) {
+        let both = [(); 2].map(|()| share(128 * MIB, Held::default()));
+        let rest = SHARED_HEAP_BYTES - 2 * both[0].addresses - HEAP_CUSHION;
+        let rest = share(rest, Held::default());
+        for program in &both {
+            finds(program, program.addresses);
+            program.account.stop();
+        }
+        (both, rest)
+    }
+
+    /// The few steps that it gets whoever has the room.
+    fn takes_its_few_steps(program: &Share) -> bool {
+        (0..4).all(|_| program.may_open(PIECE)) && !program.may_open(PIECE)
+    }
+
+    /// What it has freed it does not get again: its thread may go on for long inside of one call.
+    #[test]
+    fn a_stopped_program_gets_room_to_stop_once() {
+        if !is_alone("heap::tests::a_stopped_program_gets_room_to_stop_once") {
+            return;
+        }
+        let (both, _rest) = two_that_stop();
+        let program = &both[0];
+        let has = program.addresses;
+        // With a megabyte left of its share, which does not count.
+        finds(program, has - MIB);
+        assert!(!program.may_open(TO_STOP + MIB + PIECE), "too much");
+        assert!(program.may_open(MIB + 5 * MIB));
+        assert!(!program.may_open(12 * MIB));
+        assert!(program.may_open(11 * MIB));
+        assert!(!program.may_open(2 * PIECE), "that was all");
+        assert!(takes_its_few_steps(program));
+        for _ in 0..3 {
+            finds(program, 0);
+            assert!(program.may_open(has));
+            assert!(!program.may_open(PIECE));
+        }
+    }
+
+    #[test]
+    fn only_a_stopped_program_gets_room_to_stop() {
+        if !is_alone("heap::tests::only_a_stopped_program_gets_room_to_stop") {
+            return;
+        }
+        let program = program();
+        let _rest = share(
+            SHARED_HEAP_BYTES - program.addresses - HEAP_CUSHION,
+            Held::default(),
+        );
+        finds(&program, program.addresses);
+        // It has garbage enough to be far from its limit.
+        program.known_bytes.set(0);
+        let tenth = program.addresses / 10 / PIECE * PIECE;
+        assert!(!program.may_open(PIECE));
+        program.account.stop();
+        assert!(!program.may_open(tenth + PIECE), "its share is small");
+        assert!(program.may_open(tenth));
+    }
+
+    #[test]
+    fn room_to_stop_is_only_what_the_shares_leave_free() {
+        if !is_alone("heap::tests::room_to_stop_is_only_what_the_shares_leave_free") {
+            return;
+        }
+        let (both, _rest) = two_that_stop();
+        leave_free(TO_STOP - PIECE);
+        assert!(!both[0].may_open(TO_STOP));
+        assert!(both[0].may_open(TO_STOP - PIECE));
+        assert!(!both[1].may_open(2 * PIECE), "that was all");
+        assert!(takes_its_few_steps(&both[1]));
+    }
+
+    #[test]
+    fn a_neighbour_has_its_whole_share_beside_many_that_stop() {
+        if !is_alone("heap::tests::a_neighbour_has_its_whole_share_beside_many_that_stop") {
+            return;
+        }
+        // It sleeps, and nobody can take back what it has past its share.
+        let sleeps = share(8 * MIB, Held::default());
+        sleeps.charge(sleeps.addresses + 200 * MIB);
+        let near = [(); 19].map(|()| share(128 * MIB, Held::default()));
+        let rest = SHARED_HEAP_BYTES - lock().taken - HEAP_CUSHION;
+        let neighbour = share(rest, Held::default());
+        for program in &near {
+            finds(program, program.addresses);
+            program.account.stop();
+        }
+        let open = CHARGED.load(Ordering::Relaxed) + BEYOND.load(Ordering::Relaxed);
+        STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+        let got = near.iter().filter(|it| it.may_open(TO_STOP)).count();
+        assert_eq!(got, (ROOM - lock().taken - 200 * MIB) / TO_STOP);
+        assert!(got < near.len());
+        assert!((0..neighbour.addresses / PIECE).all(|_| neighbour.may_open(PIECE)));
+    }
+
+    /// What is nobody's shows only in [`BEYOND`] here: a share is charged for more than is open.
+    #[test]
+    fn what_one_has_taken_to_stop_is_not_free_for_another() {
+        if !is_alone("heap::tests::what_one_has_taken_to_stop_is_not_free_for_another") {
+            return;
+        }
+        let (both, rest) = two_that_stop();
+        rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP);
+        STEPS.store(0, Ordering::Relaxed);
+        assert!(both[0].may_open(TO_STOP));
+        assert!(!both[1].may_open(2 * PIECE));
+    }
+
+    /// Each time there is room for one.
+    #[test]
+    fn two_that_ask_at_once_do_not_get_the_same_room() {
+        if !is_alone("heap::tests::two_that_ask_at_once_do_not_get_the_same_room") {
+            return;
+        }
+        let rest = share(
+            SHARED_HEAP_BYTES - 2 * (128 * MIB + HEAP_CUSHION) - HEAP_CUSHION,
+            Held::default(),
+        );
+        rest.charge(rest.addresses + ROOM - SHARED_HEAP_BYTES - TO_STOP);
+        const ROUNDS: usize = 2000;
+        let (here, got) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // Both leave this in the same moment. One that slept would come late.
+        let meet = |times: usize| {
+            here.fetch_add(1, Ordering::SeqCst);
+            while here.load(Ordering::SeqCst) < 2 * times {
+                thread::yield_now();
+            }
+        };
+        let ask = || {
+            let program = share(128 * MIB, Held::default());
+            program.account.stop();
+            for round in 0..ROUNDS {
+                finds(&program, program.addresses);
+                program.left_to_stop.set(TO_STOP);
+                STEPS.store(0, Ordering::Relaxed);
+                meet(3 * round + 1);
+                got.fetch_add(program.may_open(TO_STOP).into(), Ordering::Relaxed);
+                meet(3 * round + 2);
+                assert_eq!(got.load(Ordering::Relaxed), round + 1);
+                meet(3 * round + 3);
+            }
+        };
+        thread::scope(|threads| {
+            [(); 2]
+                .map(|()| threads.spawn(ask))
+                .map(|it| it.join().unwrap())
+        });
     }
 
     #[test]

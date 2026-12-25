@@ -806,6 +806,12 @@ Whole numbers:
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+  Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need. When it is stopped, V8 often needs
+  a few pieces more until the program sees that. For these it gets a tenth of that on top, once and at most 16 MiB, **but
+  only if that much is free**: isotape keeps nothing back for it. If it is not free, or the program needs more, V8 may not be
+  able to stop it alone: its run reports `'memory'`, and its process ends as above. The more of the 4 GiB the other
+  programs have, the likelier that is. An array or a `Map` that grows without end can need more at any time, because its
+  next size is one piece, which can be larger than all the program may have.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
