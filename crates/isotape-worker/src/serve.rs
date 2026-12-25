@@ -193,9 +193,10 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
-    // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
-    // only others, and they do not either. Nothing here uses a socket but the kept descriptors, which stay
-    // open. Nothing made an io_uring, a thread with descriptors of its own or a shared
+    // SAFETY: the process uses no environment from here on. The only other threads are V8's and one of the core, and all of
+    // them wait: there has been no isolate yet, so nobody gave them work. V8 looks at variables only for what a program
+    // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
+    // descriptors, which stay open. Nothing made an io_uring, a thread with descriptors of its own or a shared
     // mapping of a file that was opened for writing: `BytesFile::map` refuses such a one.
     let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
