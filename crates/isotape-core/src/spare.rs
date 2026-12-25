@@ -218,7 +218,8 @@ impl State {
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
 /// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, or have less than 1 GiB free in one piece.
-/// No run is refused because of it: one that finds no room waits until it is gone.
+/// A run that finds no room waits until it is gone, but beside programs that go on no longer than for any other room: a quarter of a
+/// second, then it ends with [`Outcome::NoRoom`](isotape_protocol::Outcome::NoRoom).
 ///
 /// **With a snapshot** it has the state loaded, and what V8 needs beside it. So there is none for a state that takes more than 64 MiB then, or is stored
 /// in more than 32, and it goes when no run has come for it for 15 to 30 seconds, or when the last clone of the snapshot goes.
