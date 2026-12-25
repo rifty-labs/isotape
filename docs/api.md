@@ -505,6 +505,8 @@ call open and wait for the time to run out. Do not bill anybody on them.
   that is a string are cut at 8 192 UTF-16 units each; for a thrown value that is not an error, `name`
   is `''` and `message` is its text, if it has one. They are the program's text: escape them before you
   show them on a page.
+- If WebAssembly caught a value that is not an error and threw it again, `stack` can be empty. If the program caught
+  another exception meanwhile, `stack` can name the place of that one.
 - A `SyntaxError` has the position of the mistake in `stack`.
 - A line of `stack` may name a function and its module but no position, as in `at f (main.js)`. That
   happens when the program has used up its stack: its position is not known then.
