@@ -136,13 +136,9 @@ impl Blank {
             // SAFETY: `snapshot` below keeps the bytes alive until the isolate is gone, and `RunIsolate` after it.
             params = params.snapshot_blob(unsafe { snapshot.startup_data() });
         }
-        // V8 loads the long texts of the state here. If it finds no place for one, it collects figures about
-        // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
-        // there yet, at address 0 plus an offset. No handler of ours can be set before that.
-        let mut isolate = malloc::uncounted(|| sys::lost_at_zero(|| make(params)));
+        let mut isolate = make(params);
         // Only now: what V8 reserves for an isolate is no buffer of the program.
         let pages = pages::Owner::enter(array_buffers.clone());
-        isolate.set_oom_error_handler(out_of_memory);
         configure(&mut isolate);
         if snapshot.is_none() {
             // A state brings it along: V8 keeps it on the heap.
@@ -298,6 +294,17 @@ impl RunIsolate {
         drop((self.pages, self.heap, self.memory));
         std::mem::forget((self.isolate, self.watched, self._snapshot));
     }
+}
+
+/// Where V8 makes each isolate, whoever it is for. If it finds no room, this thread is lost, see [`lose_this_thread`], and not
+/// the process with all runs in it.
+pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate {
+    // V8 also loads the long texts of a state here. If it finds no place for something, it collects figures about
+    // the isolate for its message, and one of those (`Heap::NumberOfNativeContexts`) reads a list that is not
+    // there yet, at address 0 plus an offset. No handler of ours can be set before that.
+    let mut isolate = malloc::uncounted(|| sys::lost_at_zero(make));
+    isolate.set_oom_error_handler(out_of_memory);
+    isolate
 }
 
 fn configure(isolate: &mut v8::Isolate) {
@@ -474,15 +481,18 @@ unsafe extern "C" fn collect_all(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_voi
 thread_local! {
     /// The run on this thread. V8's handlers for the worst get no pointer to it, so it is here.
     static RUNNING: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
-    /// An isolate that no run waits for is made on this thread.
-    static IS_AHEAD: Cell<bool> = const { Cell::new(false) };
+    /// This thread is in [`for_no_run`].
+    static IS_FOR_NO_RUN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// If V8 cannot go on in `body`, that is the end of the process, but not at once: the runs beside it may end first.
-pub(crate) fn ahead<R>(body: impl FnOnce() -> R) -> R {
-    IS_AHEAD.set(true);
+/// Whatever makes an isolate that is no run's belongs in here.
+pub(crate) fn for_no_run<R>(body: impl FnOnce() -> R) -> R {
+    // The first look at it on a thread takes memory, and the next one may be in a signal handler: see `hand_over`.
+    RUNNING.with_borrow(|running| debug_assert!(running.is_none()));
+    IS_FOR_NO_RUN.set(true);
     let result = body();
-    IS_AHEAD.set(false);
+    IS_FOR_NO_RUN.set(false);
     result
 }
 
@@ -494,9 +504,9 @@ pub(crate) fn running_here() -> Option<Arc<Running>> {
 
 /// If V8 cannot go on in `body`, the end of `running` is reported.
 pub(crate) fn guarded<R>(running: &Arc<Running>, body: impl FnOnce() -> R) -> R {
-    RUNNING.set(Some(running.clone()));
+    let before = RUNNING.replace(Some(running.clone()));
     let result = body();
-    RUNNING.set(None);
+    RUNNING.set(before);
     result
 }
 
@@ -546,7 +556,7 @@ fn hand_over(why: Lost) {
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),
-        None if IS_AHEAD.get() => no_run_yet(),
+        None if IS_FOR_NO_RUN.get() => no_run(),
         None => nobody(),
     };
     while LOST[why as usize]
@@ -572,7 +582,7 @@ fn nobody() -> *mut Running {
 }
 
 /// Nor this one: it stands for an isolate that no run waits for.
-fn no_run_yet() -> *mut Running {
+fn no_run() -> *mut Running {
     ptr::without_provenance_mut(2)
 }
 
@@ -587,7 +597,7 @@ fn report_lost() {
             if running == nobody() {
                 die_outside(why);
             }
-            if running == no_run_yet() {
+            if running == no_run() {
                 spare::is_lost(why);
                 continue;
             }
@@ -670,18 +680,18 @@ unsafe fn sample_this_thread(into: *mut Sample) {
 }
 
 /// No program is at fault, so there is nobody to report to.
-fn die_outside(why: Lost) -> ! {
+pub(crate) fn die_outside(why: Lost) -> ! {
     engine::die(format_args!("{}: outside any program", why.name()))
 }
 
 /// V8 cannot go on here, and its frames cannot be unwound. Ending the process at once would end
 /// every other program in it, so this thread sleeps for ever, its isolate with it, until the process
 /// ends for this reason. Another thread reports: here the stack may be nearly full, and then this one
-/// would keep every lock it takes. If it is neither the thread of a run nor of an isolate made ahead, there is nobody to
+/// would keep every lock it takes. If it is neither the thread of a run nor in [`for_no_run`], there is nobody to
 /// report to, and the process ends for the reason `why`.
 pub(crate) fn lose_this_thread(why: Lost) -> ! {
     let is_a_runs = RUNNING.try_with(|running| running.borrow().is_some());
-    if !is_a_runs.unwrap_or(false) && !IS_AHEAD.get() {
+    if !is_a_runs.unwrap_or(false) && !IS_FOR_NO_RUN.get() {
         die_outside(why);
     }
     hand_over(why);
@@ -816,5 +826,294 @@ mod tests {
             "V8 has filled it, and this is in its place"
         );
         assert_eq!(behind, [UNTOUCHED; 256]);
+    }
+}
+
+/// V8 finds no room for an isolate: for a run, to free memory, or before anybody needs one. The other runs must not be lost
+/// with it.
+#[cfg(all(test, feature = "ptrcomp"))]
+mod without_room {
+    use std::sync::{Mutex, mpsc};
+
+    use isotape_protocol::Violation;
+
+    use super::*;
+    use crate::heap::tests::{NO_END, STEPS_LEFT, pretend_charged, pretend_open};
+    use crate::run::tests::{is_alone, is_alone_and_dies_by};
+    use crate::{Outlet, counts, kept_pages, threads};
+
+    #[derive(Debug, PartialEq)]
+    enum Said {
+        Called,
+        Leaving(Lost),
+        /// The number of its outcome in docs/protocol.md.
+        Ended(u8),
+        /// The number of the limit that ended it, from there too.
+        Limit(u8),
+    }
+    const MEMORY: Said = Said::Limit(0);
+    const CANCELLED: Said = Said::Ended(3);
+    const NOT_BEGUN: Said = Said::Ended(8);
+
+    struct Says(mpsc::Sender<Said>);
+
+    impl Outlet for Says {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            self.0.send(Said::Called).unwrap();
+        }
+        fn leaving(&self, why: Lost) {
+            self.0.send(Said::Leaving(why)).unwrap();
+        }
+        fn worn_out(&self, _: u32) {
+            unreachable!("nothing is left behind");
+        }
+        fn ended(&self, body: Vec<u8>) {
+            let said = match body[..] {
+                [2, limit, ..] => Said::Limit(limit),
+                [outcome, ..] => Said::Ended(outcome),
+                [] => unreachable!("it has an outcome"),
+            };
+            self.0.send(said).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    fn start(code: &str) -> (crate::Run, mpsc::Receiver<Said>) {
+        let (says, said) = mpsc::channel();
+        const HOURS: Duration = Duration::from_secs(10_000);
+        let limits = Limits {
+            wall_time: HOURS,
+            cpu_time: HOURS,
+            ..Limits::default()
+        };
+        let program = Program::new(code).host_function("go").limits(limits);
+        (crate::start(program, Says(says)).unwrap(), said)
+    }
+
+    /// `make` leads to an isolate that finds no room, and returns who hears that the process has to end. If nobody else
+    /// does, it is whoever keeps a spare isolate.
+    fn a_neighbour_goes_on(
+        make: impl FnOnce() -> Option<mpsc::Receiver<Said>>,
+    ) -> mpsc::Receiver<Said> {
+        let (leaves, left) = mpsc::channel();
+        spare::keep_a_spare(move |why| leaves.send(Said::Leaving(why)).unwrap());
+        let (neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+        assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
+        STEPS_LEFT.store(0, Ordering::Relaxed);
+        let left = make().unwrap_or(left);
+        assert_eq!(left.recv(), Ok(Said::Leaving(Lost::OutOfMemory)));
+        STEPS_LEFT.store(NO_END, Ordering::Relaxed);
+        // As a neighbour does that has collected garbage: it must not wait for the lost thread.
+        heap::empty_the_store();
+        assert!(ends.try_recv().is_err());
+        neighbour.cancel();
+        assert_eq!(ends.recv(), Ok(CANCELLED));
+        assert_eq!(start("export default 1").1.recv(), Ok(NOT_BEGUN));
+        left
+    }
+
+    #[test]
+    fn that_makes_v8_close_its_pages_later() {
+        if !is_alone("isolate::without_room::that_makes_v8_close_its_pages_later") {
+            return;
+        }
+        kept_pages::look_after_kept_pages_every(Duration::from_millis(1));
+        a_neighbour_goes_on(|| {
+            pretend_open(64 << 20);
+            kept_pages::look_from_now_on();
+            None
+        });
+    }
+
+    #[test]
+    fn that_is_made_before_anybody_comes() {
+        if !is_alone("isolate::without_room::that_is_made_before_anybody_comes") {
+            return;
+        }
+        a_neighbour_goes_on(|| {
+            crate::warm_up().unwrap();
+            None
+        });
+    }
+
+    /// The run has not begun, and another process can take it.
+    #[test]
+    fn that_makes_room_for_a_run_that_waits() {
+        if !is_alone("isolate::without_room::that_makes_room_for_a_run_that_waits") {
+            return;
+        }
+        let said = a_neighbour_goes_on(|| {
+            pretend_open(3900 << 20);
+            Some(start("export default 1").1)
+        });
+        assert_eq!(said.recv(), Ok(NOT_BEGUN));
+    }
+
+    /// The same when the run has its share, and only the range is too full for its isolate.
+    #[test]
+    fn that_makes_room_for_the_isolate_of_a_run() {
+        if !is_alone("isolate::without_room::that_makes_room_for_the_isolate_of_a_run") {
+            return;
+        }
+        let said = a_neighbour_goes_on(|| {
+            pretend_charged(4050 << 20);
+            Some(start("export default 1").1)
+        });
+        assert_eq!(said.recv(), Ok(NOT_BEGUN));
+    }
+
+    /// The lost thread made room, and the next one has its share already and waits for its turn.
+    #[test]
+    fn that_makes_room_while_another_run_waits_for_that() {
+        if !is_alone("isolate::without_room::that_makes_room_while_another_run_waits_for_that") {
+            return;
+        }
+        let mut waits = None;
+        a_neighbour_goes_on(|| {
+            std::mem::forget(heap::Turn::wait(|| false));
+            pretend_charged(4050 << 20);
+            let start_one = || {
+                let run = start("export default 1");
+                while heap::how_many_run() < 2 {
+                    std::thread::yield_now();
+                }
+                run
+            };
+            let (cancelled, ends) = start_one();
+            cancelled.cancel();
+            assert_eq!(ends.recv(), Ok(CANCELLED));
+            while heap::how_many_run() > 1 {
+                std::thread::yield_now();
+            }
+            waits = Some(start_one().1);
+            crate::warm_up().unwrap();
+            None
+        });
+        assert_eq!(waits.unwrap().recv(), Ok(NOT_BEGUN));
+    }
+
+    /// Its own one, and it brings no state that could be too large.
+    #[test]
+    fn that_is_for_a_run() {
+        if !is_alone("isolate::without_room::that_is_for_a_run") {
+            return;
+        }
+        let said = a_neighbour_goes_on(|| Some(start("export default 1").1));
+        assert_eq!(said.recv(), Ok(NOT_BEGUN));
+    }
+
+    /// The program has collected garbage, and what others keep leaves too little. It ends as if its own heap were full.
+    #[test]
+    fn that_makes_room_for_a_program_that_runs() {
+        if !is_alone("isolate::without_room::that_makes_room_for_a_program_that_runs") {
+            return;
+        }
+        let mut isolates = 0;
+        let said = a_neighbour_goes_on(|| {
+            STEPS_LEFT.store(NO_END, Ordering::Relaxed);
+            // V8 has all the pages for that before the call, and asks for none after it.
+            let (program, said) = start(
+                "const drop_much = () => { for (let i = 0; i < 1e6; i++) globalThis.last = [i]; };
+                 export default async (_, { go }) => {
+                     drop_much();
+                     await go().catch(() => {});
+                     for (;;) drop_much();
+                 }",
+            );
+            assert_eq!(said.recv(), Ok(Said::Called));
+            isolates = counts::counts().isolates;
+            pretend_open(3900 << 20);
+            STEPS_LEFT.store(0, Ordering::Relaxed);
+            program.answer(1, crate::Answer::Failed);
+            Some(said)
+        });
+        assert_eq!(said.recv(), Ok(MEMORY));
+        // Not for a page of its own: it was making one, and its neighbour made the other. The run that did not begin made none.
+        assert_eq!(counts::counts().isolates, isolates + 2);
+    }
+
+    /// Wherever the room ends while V8 makes the isolate.
+    #[test]
+    fn that_has_room_for_a_part_of_it() {
+        const STEPS: &str = "ISOTAPE_TEST_STEPS";
+        const MANY: usize = 1000;
+        let name = "isolate::without_room::that_has_room_for_a_part_of_it";
+        let empty = || drop(counts::isolate(v8::CreateParams::default()));
+        let spare = || drop(Blank::ahead(Limits::MIN_HEAP_BYTES, 0, None));
+        let makers: [fn(); 2] = [empty, spare];
+        let Ok(given) = std::env::var(STEPS) else {
+            let with = |maker: usize, steps: usize| {
+                let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(STEPS, format!("{maker} {steps}"))
+                    .output()
+                    .unwrap();
+                assert!(ended.status.success(), "{maker} {steps}: {ended:?}");
+                String::from_utf8(ended.stdout).unwrap()
+            };
+            for maker in 0..makers.len() {
+                let said = with(maker, MANY);
+                let taken = said.lines().find_map(|line| line.strip_prefix("taken: "));
+                let taken: usize = taken.unwrap().parse().unwrap();
+                assert!((2..100).contains(&taken), "{taken}");
+                for steps in 0..taken {
+                    with(maker, steps);
+                }
+            }
+            return;
+        };
+        engine::start(engine::abort);
+        let (maker, steps) = given.split_once(' ').unwrap();
+        let make_one = makers[maker.parse::<usize>().unwrap()];
+        let steps = steps.parse().unwrap();
+        let (says, made) = mpsc::channel();
+        let make = move || {
+            STEPS_LEFT.store(steps, Ordering::Relaxed);
+            threads::run(Box::new(move || {
+                for_no_run(make_one);
+                says.send(()).unwrap();
+            }))
+            .unwrap();
+        };
+        if steps == MANY {
+            let (_neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+            assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
+            make();
+            made.recv().unwrap();
+            println!("\ntaken: {}", MANY - STEPS_LEFT.load(Ordering::Relaxed));
+        } else {
+            a_neighbour_goes_on(|| {
+                make();
+                None
+            });
+        }
+    }
+
+    /// Or it would hang: nothing begins any more in a process that has lost a thread.
+    #[test]
+    fn that_nobody_wants_to_hear_of() {
+        static WHY: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
+        fn say_so(why: &str) -> ! {
+            let says = WHY.lock().unwrap().take();
+            says.unwrap().send(why.to_owned()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let name = "isolate::without_room::that_nobody_wants_to_hear_of";
+        if !is_alone_and_dies_by(name, say_so) {
+            return;
+        }
+        // Without an isolate in the process V8 itself says that it cannot go on.
+        let (_neighbour, ends) = start("export default (_, { go }) => { go(); for (;;); }");
+        assert_eq!(ends.recv(), Ok(Said::Called), "it has begun");
+        let (says, said) = mpsc::channel();
+        *WHY.lock().unwrap() = Some(says);
+        STEPS_LEFT.store(0, Ordering::Relaxed);
+        crate::warm_up().unwrap();
+        let why = said.recv().unwrap();
+        assert!(why.contains(Lost::OutOfMemory.name()), "{why}");
     }
 }
