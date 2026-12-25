@@ -661,6 +661,11 @@ Whole numbers:
   number each take 1.3 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape
   which of its pages hold large objects. So a program with hundreds of them beside many small objects may count with up
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+  Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need.
+  When it is stopped it gets a tenth of that on top, at most 16 MiB, because V8 often needs a few pieces more until
+  the program sees that it is stopped. Some need more than that: an array or a `Map` that grows without end needs its next
+  size in one piece, which can be larger than all the program may have. If the others need the rest then, V8 cannot stop it
+  alone: its run reports `'memory'`, and its process ends as above.
 - **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`,
   `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are
   fixed: a program that holds more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real
@@ -1398,8 +1403,10 @@ next `input`.
 - **In `'shared-process'` a run can wait for another tenant's.** A program can keep others waiting while it stays within its
   `heapMiB`: with [large strings and arrays](#limits) it takes twice that and more. What bounds the wait is the
   `wallMs`, 10 s by default, of the runs that are there already or have waited longer. At worst these add up, because
-  those that wait may begin one after another. Reading the `input` of each comes on top, see [large bytes](#large-bytes). Once a run waits, those that are there get no more, and no later run gets
-  its room. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
+  those that wait may begin one after another. Reading the `input` of each comes on top, see [large bytes](#large-bytes). Once a run waits, those that are there get no more,
+  except the little that one gets to [stop in](#limits), and no later run gets its room. isotape keeps that little free for each
+  program that comes near the end of its room, whether it is stopped or not, and a run can wait for that too: until V8 gives
+  back memory that it keeps, or one of these programs ends or has less after collecting its garbage. A run waits from when all of its `input` is there, so a later one with a shorter `input` can be before it.
   The waiting run's own time limits have not begun, and you can cancel it. `usage.waitedMs` says how long it waited. If
   one tenant must not delay another, use `'process-per-tenant'`.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
