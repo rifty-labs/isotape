@@ -162,7 +162,7 @@ function readLimits(limits: Limits): RunLimits {
   return readNumbers(limits, "limits.", limitRanges);
 }
 
-export const standardLimits = readLimits({});
+const standardLimits = readLimits({});
 
 function copyInput(value: unknown): Pick<RunRequest, "input" | "sharedBytes"> {
   let sharedBytes: Set<Shared> | undefined;

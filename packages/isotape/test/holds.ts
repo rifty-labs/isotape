@@ -8,7 +8,7 @@ import type { Child } from "../src/child.ts";
 import type { Held } from "../src/held.ts";
 import type { PoolOptions } from "../src/options.ts";
 import { Pool } from "../src/pool.ts";
-import type { WorkerProcess } from "../src/process.ts";
+import { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
@@ -52,7 +52,7 @@ export function broken(pool: Pool): string[] {
     must(child.isLaunched, "a spare process is kept that was not started");
     must(child.session.state.runs.length === 0, "the spare process has a run");
     // The greeting may still wait for the pipe.
-    // And one environment, the order to load it, and that it is released.
+    // And one environment, and the order to load it.
     must(child.outbox.waiting.length <= 3, "the spare process is sent something");
     must(has === undefined || has.state.isForNewTenants, "the spare process has an environment that is not for new tenants");
     must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepReady !== "nothing", "there is a spare process where there may be none");
@@ -377,6 +377,10 @@ export function watchSteps(t: TestContext): Seen {
   const textIds = new Map<WorkerProcess, { readonly pool: Pool; readonly ids: readonly number[] }>();
   /** Whose each process of the system is, from when it was given to a tenant. */
   const owners = new WeakMap<Child, WorkerProcess>();
+  /** The environments that each process was sent, whoever had it then, by the ids of these. */
+  const environments = new WeakMap<Session, Set<number>>();
+  /** The environments that the runs given to a tenant's process start from. */
+  const named = new WeakMap<WorkerProcess, Set<number>>();
   /** What the pool went by in its last step. */
   const busyUntil = new WeakMap<WorkerProcess, number>();
   const leavingSince = new WeakMap<WorkerProcess, number>();
@@ -412,6 +416,11 @@ export function watchSteps(t: TestContext): Seen {
       const { child } = process.state;
       if ((owners.get(child) ?? process) !== process) tell("a process of one tenant is given to another");
       owners.set(child, process);
+      // GOAL.md: whoever breaks V8 there must find nothing of others, also not what is only left in the memory.
+      const own = named.get(process);
+      for (const id of environments.get(child.session) ?? []) {
+        if (own?.has(id) !== true) tell("a tenant has a process that was sent an environment that no run of this tenant there starts from");
+      }
     }
     if (spare !== undefined && owners.has(spare.state.child)) tell("a process of a tenant is the spare one again");
     if (isClosing && processes.size + setups.size === 0 && spare === undefined) pools.delete(pool);
@@ -480,12 +489,23 @@ export function watchSteps(t: TestContext): Seen {
     }
   };
   const { update, run, close, released: release } = Pool.prototype;
-  const { receive } = Session.prototype;
+  const { receive, loadEnvironment } = Session.prototype;
+  const { start } = WorkerProcess.prototype;
   // Not `t.mock`, which keeps the arguments of every call.
   t.after(() => {
     Object.assign(Pool.prototype, { update, run, close, released: release });
-    Session.prototype.receive = receive;
+    Object.assign(Session.prototype, { receive, loadEnvironment });
+    WorkerProcess.prototype.start = start;
   });
+  Session.prototype.loadEnvironment = function (id, state) {
+    environments.set(this, (environments.get(this) ?? new Set()).add(id));
+    return loadEnvironment.call(this, id, state);
+  };
+  WorkerProcess.prototype.start = function (run) {
+    const { environment } = run.request;
+    if (environment !== undefined) named.set(this, (named.get(this) ?? new Set()).add(environment.id));
+    start.call(this, run);
+  };
   Session.prototype.receive = function (...args) {
     receive.apply(this, args);
     // What a worker says may change what the pool would do, and the pool must have noticed.

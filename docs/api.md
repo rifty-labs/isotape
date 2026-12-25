@@ -188,7 +188,7 @@ export interface IsotapeOptions {
   nothing is made ahead either, so each run makes its isolate and loads its environment itself. Take that for a
   machine that has no room for one more process. `keepReady` also decides about the [isolate made ahead](#what-a-run-costs) in each process, see
   the table below. With `'everything'`, for the `Isotape` or for one environment, the spare process also [loads an environment](#an-environment-that-stays-loaded) before
-  its tenant comes. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
+  its tenant comes, and is then only for a tenant that starts from it. With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever
   `keepReady` says.
 
   **It stands beside `maxProcesses`.** So many processes for runs exist at most, with the other options at their defaults:
@@ -1096,12 +1096,17 @@ const result = await isotape.run({
   like them. That run does not wait for the load. After it the next one is loaded. There is one in a process: two like
   runs in a row from another environment, or from none, take its place, also if they are another tenant's. If a process
   had none yet, it changes nothing before its first two runs.
-- **What it does for a new tenant.** The [spare process](#isotape) loads one such environment before it is known which tenant comes: the one that the last run from any of
-  them began with, for the same `heapMiB` and `buffersMiB`. Before there was such a run it is the one you prepared last, for the standard limits. If the first run
-  of the tenant is like that, it finds its environment loaded, and so does the next. If it comes earlier, it loads its own and does not wait for the other. If it is
-  a run from another environment, or from none, or with other limits, it takes the process all the same, and the loaded environment goes: such a run does not wait for a load that still goes on, but both take processor
-  time then. A spare process loads once. If the choice changes, the next one takes that up, so tenants who take turns cause no more loads
-  than processes that are started. With `'shared-process'` there is no spare process, and so none of this.
+- **What it does for a new tenant.** The [spare process](#isotape) loads one such environment before it is known which tenant comes: the one from which the last tenant
+  that got a process began, for the same `heapMiB` and `buffersMiB`. If that tenant began with another kind of run, the spare process loads nothing. The first run of
+  the next tenant finds the environment loaded, and so does the run after it. If it comes earlier or has other limits, it loads the environment itself. With
+  `'shared-process'` there is no spare process, and so none of this.
+- **Who gets that process.** Only a tenant whose first run starts from the environment that is loaded there. What a process was sent can stay in its memory, where a program that
+  breaks V8 could read it, so no tenant gets a process that was sent an environment none of its own runs there start from. All other tenants wait for a start, as if there were
+  no spare process. The loaded one stays for the next tenant. When it did not fit two tenants in a row, it ends, and the next one follows the last of
+  them. So take `'everything'` if most new tenants start from the same environment. If they are mixed, fewer of them find a process ready than with `'auto'`.
+- **Whose environment it is.** isotape does not know: whatever run you give it to can read all of it. If you use one for several tenants, nothing may be in it that
+  one of them must not see: [no secret, and no customer's data](#prepared-environment). One with something of a single customer goes only into the runs of that customer. With the default placement, no process of
+  another tenant is sent it then. With `'shared-process'` it lies in the memory that all share.
 - **What it costs.** All that the environment takes once it is loaded, in up to `maxProcesses` + 1 processes, until each of them ends: `idleProcessMs` after its last run.
   [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
@@ -1502,8 +1507,8 @@ next `input`.
   The environment tells as much. If a run begins sooner than it takes to load its environment, and the tenant's own runs are not the reason, others
   have run from the same environment with the same limits there not long ago. It does not tell when.
   With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
-  one tenant. The first run in a process is different if an environment has [`keepReady: 'everything'`](#an-environment-that-stays-loaded): if it begins sooner than it takes to load
-  that, the last run from any such environment, of whatever tenant, was from the same one with the same limits, or it is the one you prepared last. It does not tell whose run that was, or when.
+  one tenant. The first run in a process is different if an environment has [`keepReady: 'everything'`](#an-environment-that-stays-loaded). From how long it takes, a
+  tenant can learn whether the last one that got a process, or the one before it, began from the same environment as its own run, and whether with the same limits. It does not tell who that was, or when.
   And all processes share the processors of the machine. While others keep these busy everything takes longer, the
   start of a run too, and a tenant can measure that, with this isolate or without it.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those

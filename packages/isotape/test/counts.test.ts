@@ -251,14 +251,14 @@ test("a state that is kept ready goes to the spare process before its tenant com
   assert.deepEqual(sent, ["hello", "environment", "loadAhead"]);
   await run("b", options);
   assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
-  // Another state, and none: the next one gets it all the same, and once.
+  // The next one gets it too. When it is released, that process is told nothing: it ends.
   await take.startSpare();
   await until(() => sent.push(...take().sent) >= 6);
-  await run("c");
-  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("c")] });
+  await run("b");
+  take();
   environment.release();
-  await run("c");
-  assert.deepEqual(take().sent.sort(), ["release", "release", "release", "start"]);
+  await run("b");
+  assert.deepEqual(take().sent.sort(), ["release", "release", "start"]);
 });
 
 test("shared bytes go to each process once, and a run that has them costs no message more", time, async (t) => {

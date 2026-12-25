@@ -15,8 +15,6 @@ interface Entry extends Outgoing {
   /** Messages that have to be sent before this one. */
   waitsFor: number;
   followers: Entry[] | undefined;
-  /** Nobody waits for it: it goes when nothing else does. */
-  yields: boolean;
 }
 
 const SHARED_BYTES = 64 * 1024;
@@ -59,16 +57,14 @@ export class Outbox {
 
   /**
    * `after` are the messages it must not overtake. `onSent` is called when the pipe is given the last of
-   * it, before the worker can have read that. One that `yields` lets all others go first, until one of them has to come
-   * after it.
+   * it, before the worker can have read that.
    */
-  send(frames: readonly Frame[], after: readonly (Outgoing | undefined)[], onSent?: () => void, yields = false): Outgoing {
-    const entry: Entry = { frames, onSent, sent: false, next: 0, waitsFor: 0, followers: undefined, yields };
+  send(frames: readonly Frame[], after: readonly (Outgoing | undefined)[], onSent?: () => void): Outgoing {
+    const entry: Entry = { frames, onSent, sent: false, next: 0, waitsFor: 0, followers: undefined };
     if (this.#closed) return entry;
     for (const other of after as readonly (Entry | undefined)[]) {
       if (other === undefined || other.sent) continue;
       entry.waitsFor++;
-      if (!yields) other.yields = false;
       (other.followers ??= []).push(entry);
     }
     if (entry.waitsFor === 0) this.#turns.push(entry);
@@ -128,10 +124,6 @@ export class Outbox {
     pipe.cork();
     while (this.#turns.length > 0 && !pipe.writableNeedDrain && this.#kept < MOST_KEPT) {
       const entry = this.#turns.shift()!;
-      if (entry.yields && this.#turns.some(({ yields }) => !yields)) {
-        this.#turns.push(entry);
-        continue;
-      }
       const frame = entry.frames[entry.next++]!;
       for (let i = 0; i < frame.length; i++) {
         const piece = frame[i]!;

@@ -15,6 +15,9 @@ export interface Ahead {
  * A worker process that stands ready and belongs to nobody. No code of any guest has run in it, and it has been sent
  * nothing but the greeting and one environment of the service. It is given away once, and nothing brings it back: who has it is its
  * owner from then on.
+ *
+ * What a process was sent can be read in its memory by whoever breaks V8 there, also after it was forgotten. So one that was sent
+ * an environment is for a tenant whose first run starts from the same one, or for nobody.
  */
 export class Spare implements ChildOwner, Holder {
   readonly #child: Child;
@@ -23,6 +26,7 @@ export class Spare implements ChildOwner, Holder {
   /** What it was sent, and the message that has it loaded. */
   #has: { readonly state: State; readonly brings: Outgoing; readonly loads: Outgoing } | undefined;
   #given = false;
+  #wasPassedOver = false;
   #ending = false;
   #retired = false;
 
@@ -42,12 +46,17 @@ export class Spare implements ChildOwner, Holder {
     this.#child.keepsService(false);
   }
 
-  /**
-   * Whether it can be given away. It need not be up yet: its start has a lead over one that begins now. If it never is up,
-   * the runs it was given get another process.
-   */
+  /** Whether it can be given away at all. */
   get isFree(): boolean {
     return !this.#given && !this.#ending;
+  }
+
+  /**
+   * Whether it can be given to the tenant whose first run starts from this environment, or from none. It need not be up yet: its
+   * start has a lead over one that begins now. If it never is up, the runs it was given get another process.
+   */
+  isFor(environment: State | undefined): boolean {
+    return this.isFree && (this.#has === undefined || this.#has.state === environment);
   }
 
   /** Whether it is up. */
@@ -65,27 +74,26 @@ export class Spare implements ChildOwner, Holder {
     const { state, brings, loads } = this.#has;
     this.#has = undefined;
     state.holders.delete(this);
-    const { session, outbox } = this.#child;
-    // Its first run comes now, so it is too late for that.
-    outbox.withdraw(loads);
-    if (outbox.withdraw(brings)) {
-      session.release(state.id);
-      return { child: this.#child, has: undefined };
-    }
     state.holders.add(owner);
+    // Its first run comes now, so it is too late for that.
+    this.#child.outbox.withdraw(loads);
     return { child: this.#child, has: [state, brings] };
   }
 
-  /** The service has released the environment. */
-  release(state: State): void {
-    if (this.#has?.state !== state) return;
-    const { brings, loads } = this.#has;
+  /**
+   * A new tenant came, and could not have it because of its environment. The first time it stays: the next one may fit. After two in
+   * a row it ends, so that there is one again that serves those who come.
+   */
+  passOver(): void {
+    if (this.#has === undefined) return;
+    if (this.#wasPassedOver) this.retire();
+    this.#wasPassedOver = true;
+  }
+
+  /** The service has released the environment. So no tenant can come for this process any more. */
+  release(): void {
     this.#has = undefined;
-    const { session, outbox } = this.#child;
-    const release = session.release(state.id);
-    // If it was sent, it went before this.
-    outbox.withdraw(loads);
-    if (!outbox.withdraw(brings)) outbox.send(release, [brings]);
+    this.retire();
   }
 
   /** Ends it, because nobody needs it. */
@@ -110,9 +118,8 @@ export class Spare implements ChildOwner, Holder {
     if (ahead === undefined) return;
     const { state, limits } = ahead;
     const { session, outbox } = this.#child;
-    // Whoever comes meanwhile does not wait for the rest of it.
-    const brings = outbox.send(state.bring(session), [], undefined, true);
-    const loads = outbox.send(session.loadAhead(state.id, limits), [brings], undefined, true);
+    const brings = outbox.send(state.bring(session), []);
+    const loads = outbox.send(session.loadAhead(state.id, limits), [brings]);
     this.#has = { state, brings, loads };
     state.holders.add(this);
   }
