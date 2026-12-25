@@ -490,7 +490,7 @@ impl Claim {
         // The first two can be the same though the store is not empty. A program gets pages from it and gives them back before it
         // was counted. Or V8 opens as much for a collection of garbage as it leaves after it, and the program is charged for the
         // same as before. Or one gives back as much as another is found to have more, before the run has looked. While a program
-        // goes on, the run is sent away for that after `FREED_WITHIN`. Once all have gone nobody else sees to those pages, so it
+        // goes on, the run is sent away after `FREED_WITHIN`, once those that had ended before are gone. Once all have gone nobody else sees to those pages, so it
         // tries once more. `kept_pages` cannot do it: it needs room, and so much is awaited already.
         // Known gap, for which there is no test: if so many pages are kept then that the range has no room even for the isolate
         // that empties the store, nothing is done, and the run waits until V8 has closed enough of them.
@@ -982,6 +982,7 @@ impl Share {
 
     /// The program asks for a piece of `len` bytes. Whether it gets it; then it is counted as open.
     fn may_open(&self, len: usize) -> bool {
+        let after_stop = self.pages_after_stop.get();
         // If the first says yes and the piece is refused all the same, it is the addresses that run out, and not the heap.
         // An object that grows within the last step it has opens nothing: that costs nobody anything.
         let is_granted = self.is_within_limit(len)
@@ -996,6 +997,8 @@ impl Share {
             self.since.set(self.since.get() + len);
             self.charge(self.known_addresses.get() + self.since.get());
         } else {
+            // V8 asks several times for each piece.
+            self.pages_after_stop.set(after_stop);
             self.refusal.refused();
             self.refused.set(len);
         }
@@ -3703,7 +3706,6 @@ pub(crate) mod tests {
         if !is_alone("heap::tests::a_run_that_waits_hears_that_an_isolate_is_gone") {
             return;
         }
-        empty_the_store();
         let (claim, program) = running(64 * MIB);
         program.charge(10 * PIECE);
         claim.release();
@@ -3726,7 +3728,7 @@ pub(crate) mod tests {
             LOOKS.store(0, Ordering::Relaxed);
             STEPS.fetch_sub(10, Ordering::Relaxed);
             drop(program);
-            assert_eq!(nobodys(), open);
+            let left = nobodys();
             while LOOKS.load(Ordering::Relaxed) == 0 {
                 thread::yield_now();
             }
@@ -3735,6 +3737,7 @@ pub(crate) mod tests {
             STEPS.fetch_sub(1, Ordering::Relaxed);
             wake();
             assert!(run.join().unwrap());
+            assert_eq!(left, open);
             assert_eq!(counts::counts().isolates - before, 1);
         });
     }
@@ -3766,10 +3769,10 @@ pub(crate) mod tests {
             let begin = |claim: &Claim| claim.take(&Arc::default(), || false, || ()).unwrap();
             let stays = begin(&others[0]);
             drop(begin(&others[1]));
-            assert_eq!(nobodys(), open);
+            let left = nobodys();
             // It was woken each time, and has waited beside the one that stays for as long as it may.
             assert_eq!(run.join().unwrap(), Err(Refused::NoRoom));
-            assert_eq!(counts::counts().isolates, before);
+            assert_eq!((left, counts::counts().isolates), (open, before));
             drop(stays);
         });
     }
@@ -4017,6 +4020,21 @@ pub(crate) mod tests {
         let program = &both[0];
         STEPS.store((ROOM / PIECE) as u64, Ordering::Relaxed);
         assert!((0..10).all(|_| !program.may_open(PIECE)));
+        leave_free(LEFT_BY_THE_STOPPED);
+        assert!(takes_its_few_steps(program));
+    }
+
+    /// V8 asks several times for each piece, and only [`AFTER_STOP`] is left for pages.
+    #[test]
+    fn what_a_stopped_program_is_refused_counts_for_nothing() {
+        if !is_alone("heap::tests::what_a_stopped_program_is_refused_counts_for_nothing") {
+            return;
+        }
+        let (both, _rest) = two_that_stop();
+        let program = &both[0];
+        STEPS.store((ROOM / PIECE) as u64, Ordering::Relaxed);
+        assert!((0..=AFTER_STOP / PIECE).all(|_| !program.may_open(PIECE)));
+        assert!(program.may_open(0));
         leave_free(LEFT_BY_THE_STOPPED);
         assert!(takes_its_few_steps(program));
     }
