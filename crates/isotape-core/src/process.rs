@@ -48,7 +48,8 @@ const MACHINE_CODE: usize = if cfg!(target_arch = "aarch64") {
 
 /// For what no line of the table is for: V8's own tables, stacks, what `malloc` keeps for the next block, and the gaps that
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
-/// of it.
+/// of it. The little more that V8 can give a stopped program comes from here too: 16 MiB for one. All can have 256 together, which
+/// is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE) before that is over.
 const REST: usize = 512 * MIB;
 
 /// The table in docs/api.md, under "Memory to plan for". The limits of the runs come on top.
@@ -491,10 +492,8 @@ impl Bound {
             }
             Step::Nothing
         } else if is != Where::Far && was != Where::Far && are_strangers && !self.is_worn_out {
-            if is == Where::Near {
-                // Nobody comes any more, so there is an end to those that can still leave. But what went past the bound is gone.
-                self.waited = self.waited_past;
-            }
+            // Nobody comes any more, so there is an end to those that can still leave. But what went past the bound is gone.
+            self.waited = self.waited_past;
             Step::NoMore
         } else {
             Step::Nothing
@@ -933,20 +932,22 @@ mod tests {
         }
     }
 
-    /// While no program is there the process is within its bound.
+    /// While no program is there the process is within its bound, and far from it.
     #[test]
     fn a_while_without_programs_gives_the_patience_back() {
-        let (mut bound, start) = (bound(), Instant::now());
-        let mut now = start;
-        for _ in 0..2 {
-            bound.began = Some(now);
-            let nearly = now + PATIENCE - EVERY;
-            while now < nearly {
-                let (step, next) = bound.step(at(1), Ended, false, now);
-                assert_eq!(step, Step::Nothing);
-                now = next;
+        for (excess, are_strangers) in [(1, false), (1, true), (0, true)] {
+            let (mut bound, start) = (bound(), Instant::now());
+            let mut now = start;
+            for _ in 0..2 {
+                bound.began = Some(now);
+                let nearly = now + PATIENCE - EVERY;
+                while now < nearly {
+                    let (step, next) = bound.step(at(excess), Ended, are_strangers, now);
+                    assert_eq!(step, Step::Nothing);
+                    now = next;
+                }
+                now += 5 * PATIENCE;
             }
-            now += 5 * PATIENCE;
         }
     }
 
@@ -1020,6 +1021,12 @@ mod tests {
                 let now = start + 10 * EVERY * at_look;
                 let step = bound.step(at(1), Nobody, are_strangers, now).0;
                 assert_eq!(step, expected);
+            }
+            // Nor does the process say after that that it takes no more.
+            for at_look in 2..5 {
+                let now = start + 10 * EVERY * at_look;
+                let step = bound.step(at(0), Nobody, are_strangers, now).0;
+                assert_eq!(step, Step::Nothing);
             }
         }
     }
