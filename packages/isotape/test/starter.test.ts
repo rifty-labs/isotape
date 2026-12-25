@@ -344,7 +344,7 @@ const isMac = process.platform === "darwin";
 const onMac = { ...time, skip: !isMac && "Linux tells shared bytes from others: see linux.rs of the starter" };
 
 /** What the starter is told in no service: that a worker may have 400 MiB, and that a file says how short of memory the machine is. */
-const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" 400 '${level}'`), workerBinary());
+const withLevel = (level: string) => new Starter(script("little-memory", `exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`), workerBinary());
 
 /** 800 MiB, within its limits if they say so. It needs them after it has waited too, else isotape has them collected. */
 const takesMuch = `
@@ -421,6 +421,58 @@ test("in the default placement a tenant that takes too much loses its own worker
   over.resolve("still here");
   const other = await beside;
   assert.ok(other.status === "ok" && other.value === "still here", JSON.stringify(other));
+});
+
+/** So many runs at once, all at work in one process, until the function that is given back is called. */
+async function manyAtOnce(pool: Pool, runs: number) {
+  let begun = 0;
+  const all = Promise.withResolvers<void>();
+  const over = Promise.withResolvers<void>();
+  const wait = () => {
+    if (++begun === runs) all.resolve();
+    return over.promise;
+  };
+  const options = { code: "export default (_, host) => host.wait()", host: { wait }, limits: { heapMiB: 8 } };
+  const results = Promise.all(Array.from({ length: runs }, (_, i) => pool.run(readRunOptions({ tenant: `t${i % 8}`, ...options }))));
+  await Promise.race([all.promise, results]);
+  return { results, end: over.resolve };
+}
+
+test("a worker with more threads than its runs can need is ended, and the reason says so", time, async (t) => {
+  // 128, and 4 for each of the 8 runs that a tenant may have, are allowed.
+  const makesThreads = `exec /usr/bin/python3 -I -c '
+import sys, threading
+threading.stack_size(1 << 16)
+for _ in range(160):
+    threading.Thread(target=threading.Event().wait, daemon=True).start()
+sys.stdin.read()
+'`;
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-threads", makesThreads), 8));
+  t.after(() => pool.close(true));
+  await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "export default 1" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /isotape ended the worker process\. It had 161 threads, more than isotape ever starts there\. /,
+  });
+});
+
+test("a worker with all the runs there may be has no more threads than we count", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), new Starter(workerBinary()));
+  t.after(() => pool.close(true));
+  let most = 0;
+  const count = () => {
+    for (const worker of workers()) most = Math.max(most, fs.readdirSync(`/proc/${worker}/task`).length);
+  };
+  // The next ones come while the threads of the last ones still end.
+  for (let i = 0; i < 5; i++) {
+    const { results, end } = await manyAtOnce(pool, 32);
+    count();
+    end();
+    count();
+    for (const { status } of await results) assert.equal(status, "ok");
+    count();
+  }
+  // 23 of its own, one for each run, and one for each of 64 isolates that are taken down.
+  assert.ok(most >= 32 && most <= 23 + 32 + 64, `${most}`);
 });
 
 test("workers run on if the kernel cannot be told to end them first, and a warning says so once", { ...time, skip: isMac && "macOS has no such order" }, async (t) => {
