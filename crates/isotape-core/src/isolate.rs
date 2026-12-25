@@ -163,6 +163,7 @@ impl Blank {
 /// Fields drop in this order: the isolate goes first, while everything it points into is
 /// still there. The memory of shared bytes is given back with `watched`, and counts on that.
 pub(crate) struct RunIsolate {
+    _is_over: IsOver,
     pub(crate) isolate: v8::OwnedIsolate,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
@@ -170,6 +171,16 @@ pub(crate) struct RunIsolate {
     heap: heap::Inside,
     memory: malloc::Owner,
     is_here: IsHere,
+}
+
+/// The end of the program is said before its isolate goes. So what V8 takes for that is no act of the program: it could be lost
+/// for it now.
+struct IsOver;
+
+impl Drop for IsOver {
+    fn drop(&mut self) {
+        malloc::from_here_uncounted();
+    }
 }
 
 /// The isolate of a program is there, and with it what the program holds. Goes after all of that.
@@ -268,6 +279,7 @@ impl RunIsolate {
         isolate.set_slot(watched.clone());
         isolate.set_host_import_module_dynamically_callback(modules::import);
         Self {
+            _is_over: IsOver,
             isolate,
             watched,
             _snapshot: snapshot,
@@ -684,11 +696,44 @@ pub(crate) fn is_in_atomics_wait() -> bool {
     of_us.state == ATOMICS_WAIT
 }
 
+/// What the thread of a program does.
+pub(crate) enum AtWork {
+    /// V8 collects garbage, or does something else on the heap.
+    Collecting,
+    /// The address of the function in C++, V8's or ours, that the program is calling with `new` now. 0 if it is in code of its own,
+    /// also in such code that the function has called. For a call without `new` it can be 0 too.
+    Calling(usize),
+}
+
+/// Can be called inside `malloc` too.
+pub(crate) fn at_work_here() -> AtWork {
+    /// Of `v8::StateTag`.
+    const GC: u16 = 1;
+    let mut of_us = Sample::default();
+    // SAFETY: as above.
+    unsafe { sample_this_thread(&mut of_us) };
+    if of_us.state == GC {
+        return AtWork::Collecting;
+    }
+    AtWork::Calling(of_us.called)
+}
+
+/// The address in [`AtWork::Calling`], or 0.
+pub(crate) fn called_here() -> usize {
+    match at_work_here() {
+        AtWork::Collecting => 0,
+        AtWork::Calling(called) => called,
+    }
+}
+
 /// `v8::SampleInfo`. V8 writes as much as its own has, whatever the size of this one is.
 #[repr(C)]
 #[derive(Default)]
 struct Sample {
-    _frames: [usize; 4],
+    _frames: usize,
+    /// 0 if none.
+    called: usize,
+    _contexts: [usize; 2],
     state: u16,
     _embedder: [u16; 3],
 }

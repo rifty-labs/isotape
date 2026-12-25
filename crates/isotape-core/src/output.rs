@@ -1,6 +1,6 @@
 //! What a program writes: `isotape.write` and `console`.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::codec;
 use crate::inspect::Line;
@@ -25,14 +25,20 @@ impl SharedOutput {
         })))
     }
 
+    /// Whoever says that a thread is lost needs it too.
+    fn lock(&self) -> MutexGuard<'_, Writer> {
+        malloc::reach_ahead();
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn take(&self) -> Output {
-        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut writer = self.lock();
         std::mem::take(&mut writer.output)
     }
 
     /// How many bytes [`append`](Self::append) still keeps.
     fn room(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).room
+        self.lock().room
     }
 
     /// Keeps `bytes` as far as there is room. `all` is false if something behind them was left
@@ -42,20 +48,22 @@ impl SharedOutput {
     /// Takes bytes and nothing of V8: a call into V8 can run out of memory, and then the
     /// thread stops for ever and keeps our lock. Whoever reports for it takes the output too.
     fn append(&self, stream: Stream, bytes: &[u8], all: bool) {
-        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Writer { room, output } = &mut *writer;
-        let target = match stream {
-            Stream::Out => &mut output.stdout,
-            Stream::Err => &mut output.stderr,
-        };
-        let taken = &bytes[..bytes.len().min(*room)];
-        // It has a limit of its own.
-        malloc::uncounted(|| target.extend_from_slice(taken));
-        *room -= taken.len();
-        if !all || taken.len() < bytes.len() {
-            output.truncated = true;
-            *room = 0;
-        }
+        // It has a limit of its own. Around the lock: `uncounted` can be the end of a thread.
+        malloc::uncounted(|| {
+            let mut writer = self.lock();
+            let Writer { room, output } = &mut *writer;
+            let target = match stream {
+                Stream::Out => &mut output.stdout,
+                Stream::Err => &mut output.stderr,
+            };
+            let taken = &bytes[..bytes.len().min(*room)];
+            target.extend_from_slice(taken);
+            *room -= taken.len();
+            if !all || taken.len() < bytes.len() {
+                output.truncated = true;
+                *room = 0;
+            }
+        });
     }
 }
 

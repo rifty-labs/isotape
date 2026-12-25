@@ -123,6 +123,8 @@ impl KeptText {
     }
 
     fn lock(&self) -> MutexGuard<'_, Form> {
+        // A program can import a text at any depth of its stack, and others share the lock.
+        malloc::reach_ahead();
         self.form.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

@@ -6,8 +6,8 @@
 
 use isotape_protocol::Code;
 
-use crate::json;
 use crate::outcome::{GuestError, LONGEST_TEXT};
+use crate::{json, wasm};
 
 const LONGEST_NAME: usize = 256;
 
@@ -216,10 +216,11 @@ struct Line<'s> {
 }
 
 impl Line<'_> {
-    /// In the function around `JSON.parse` or `JSON.stringify`. V8's own has no line either.
+    /// In what stands around `JSON.parse`, `JSON.stringify` or a constructor of WebAssembly. V8's own has no line either.
     fn is_ours(&self, scope: &v8::PinScope<'_, '_>) -> bool {
+        let is = |script, ours: &str| cut(scope, script, ours.len() + 1) == ours;
         self.script
-            .is_some_and(|script| cut(scope, script, json::SCRIPT.len() + 1) == json::SCRIPT)
+            .is_some_and(|script| is(script, json::SCRIPT) || is(script, wasm::SCRIPT))
     }
 
     fn is_at(&self, other: &Self) -> bool {

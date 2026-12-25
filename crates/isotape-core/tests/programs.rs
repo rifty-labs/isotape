@@ -361,6 +361,40 @@ fn a_module_may_import_one_that_is_running() {
     .assert_value(r#"["after","b"]"#);
 }
 
+/// Functions of ours stand in front of these. A program sees them in `error.stack`.
+#[test]
+fn an_error_from_webassembly_or_json_shows_no_line_of_ours() {
+    for (call, text) in [
+        ("new WebAssembly.Module(Uint8Array.of(1))", "CompileError: "),
+        ("new WebAssembly.Module(1)", "TypeError: "),
+        (
+            "new WebAssembly.Module(empty, { get builtins() { throw new Error('no') } })",
+            "Error: no",
+        ),
+        ("new WebAssembly.Instance(1)", "TypeError: "),
+        (
+            "new WebAssembly.Instance(new WebAssembly.Module(needs))",
+            "TypeError: ",
+        ),
+        ("new WebAssembly.Tag(1)", "TypeError: "),
+        ("JSON.parse('{')", "SyntaxError: "),
+    ] {
+        let begin = "const empty = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+             const needs = Uint8Array.of(...empty, 1, 4, 1, 0x60, 0, 0, 2, 7, 1, 1, 97, 1, 98, 0, 0);";
+        let ended = run(&format!(
+            "{begin}\nfunction f() {{ {call} }}\nexport default f()"
+        ));
+        let stack = &ended.assert_error(text).stack;
+        assert!(!stack.contains("isotape"), "{call}: {stack}");
+        assert!(stack.contains("at f (main.js:3:"), "{call}: {stack}");
+        run(&format!(
+            "{begin}\nlet all; try {{ {call} }} catch (error) {{ all = error.stack }}
+             export default /isotape\\/(WebAssembly|JSON):/.test(all)"
+        ))
+        .assert_value("true");
+    }
+}
+
 /// They would mean something else than the import they look like.
 #[test]
 fn only_plain_imports_work() {
