@@ -13,7 +13,7 @@ import { cancelled, type Prepared, Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
 import { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
-import type { RunResult } from "./types.ts";
+import type { Counts, RunResult } from "./types.ts";
 import { numberOf } from "./tenant-number.ts";
 
 /** The pool looks this often, or as often as `idleProcessMs`, for what is late or idle too long. */
@@ -63,6 +63,11 @@ export class Pool implements Owner, HeldOwner {
   /** With `cancelRuns`. */
   #isCancelled = false;
 
+  /** Three numbers for `counts`. */
+  #begun = 0;
+  #started = 0;
+  #endedForOthers = 0;
+
   constructor(options: PoolOptions, starter: Starter, keeper?: Keeper) {
     this.#options = options;
     this.#starter = starter;
@@ -89,6 +94,7 @@ export class Pool implements Owner, HeldOwner {
     environment?.use();
     if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.use();
     this.#runs.add(run);
+    this.#begun++;
     this.#ask(() => this.#turns.wait(run));
     if (aborted) this.#ask(() => this.#cancel(run));
     this.update();
@@ -247,7 +253,7 @@ export class Pool implements Owner, HeldOwner {
     const { predecessor, successor } = process;
     if (successor !== undefined) {
       successor.predecessor = undefined;
-      this.#ask(() => successor.launch());
+      this.#ask(() => this.#launch(successor));
     } else if (predecessor !== undefined) {
       // It ended before it began, so nothing waits for its end. The next one may have the place.
       predecessor.successor = undefined;
@@ -383,7 +389,7 @@ export class Pool implements Owner, HeldOwner {
           this.update();
         });
         this.#spare = spare;
-        spare.launch();
+        this.#launch(spare);
       });
     }
   }
@@ -414,6 +420,10 @@ export class Pool implements Owner, HeldOwner {
     return spare?.isFree && (!isAlone || spare.isReady) ? spare : undefined;
   }
 
+  get counts(): Counts {
+    return { runs: this.#begun, processesStarted: this.#started, processesEndedForOthers: this.#endedForOthers };
+  }
+
   /** For the tests: test/holds.ts has what must be true of it after every step. */
   get state() {
     return {
@@ -442,6 +452,7 @@ export class Pool implements Owner, HeldOwner {
     }
     if (step.instead?.isSpareStart) {
       // From now on it is beside the others, and the run need not wait for its end.
+      this.#endedForOthers++;
       step.instead.end();
       return true;
     }
@@ -492,8 +503,17 @@ export class Pool implements Owner, HeldOwner {
       this.#rest(process);
     }
     if (!isNew || process.isEnding) return;
-    if (instead !== undefined) instead.end();
-    else if (!process.isLaunched) process.launch();
+    if (instead !== undefined) {
+      // One that ends already does so for another reason.
+      if (!instead.isEnding) this.#endedForOthers++;
+      instead.end();
+    } else if (!process.isLaunched) this.#launch(process);
+  }
+
+  #launch(process: WorkerProcess | Spare): void {
+    process.launch();
+    // Not if it was ended before it began.
+    if (process.isLaunched) this.#started++;
   }
 
   /** What becomes of a process that has nothing to do. */

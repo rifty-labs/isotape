@@ -129,20 +129,23 @@ export class FrameReader {
 
   /**
    * `limit` gives the largest body a message may have, or throws if it may not come at all. It is
-   * asked at each header, before room is made for anything.
+   * asked at each header, before room is made for anything. `isOver` is asked after each message of several pieces, the
+   * only ones that can take much longer to read than the chunk they end in. If it says so, this gives back what is left
+   * of the chunk, which has to come first at the next call.
    */
   receive(
     chunk: Buffer,
     limit: (kind: number, id: number) => number,
     deliver: (kind: number, id: number, body: Buffer, apart: Apart | undefined) => void,
-  ): void {
+    isOver: () => boolean = () => false,
+  ): Buffer | undefined {
     let position = 0;
     for (;;) {
       if (this.#left < 0) {
         const missing = HEADER_BYTES - this.#headerLength;
         if (chunk.length - position < missing) {
           this.#headerLength += chunk.copy(this.#header, this.#headerLength, position);
-          return;
+          return undefined;
         }
         if (missing === HEADER_BYTES) this.#open(chunk, position, limit);
         else {
@@ -162,7 +165,7 @@ export class FrameReader {
       const part = (this.#part ??= new Part(this.#left));
       part.add(piece, (first) => this.#longest(this.#kind, first));
       this.#left -= piece.length;
-      if (this.#left > 0) return;
+      if (this.#left > 0) return undefined;
       this.#left = -1;
       this.#part = undefined;
       if (part.length === part.total) {
@@ -170,6 +173,7 @@ export class FrameReader {
         const name = key(this.#kind, this.#id);
         if (this.#parts.get(name) === part) this.#parts.delete(name);
         deliver(this.#kind, this.#id, part.bytes!, part.apart);
+        if (position < chunk.length && isOver()) return chunk.subarray(position);
       }
     }
   }

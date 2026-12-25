@@ -7,8 +7,9 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { after, test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { FrameReader } from "../src/protocol/frame.ts";
-import { Session } from "../src/protocol/index.ts";
+import { type FromWorker, Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { ObjectIds } from "../src/process.ts";
@@ -58,9 +59,15 @@ function watch(t: TestContext) {
     return _writev.call(this, chunks as never, ...rest);
   });
   const { receive } = Session.prototype;
-  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+  /** What the last run that ended has said of it. */
+  let makesForm = false;
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, accept: (message: FromWorker) => void) {
     toService.receive(chunk, () => Infinity, (kind) => void seen.received.push(names.get(kind)!));
-    return receive.call(this, chunk, ...rest);
+    // Without a word on when the turn is over, so that no piece comes here twice.
+    return receive.call(this, chunk, (message) => {
+      if (message.type === "ended") ({ makesForms: makesForm } = message);
+      accept(message);
+    });
   });
   const spares: Spare[] = [];
   const { launch } = Spare.prototype;
@@ -76,23 +83,43 @@ function watch(t: TestContext) {
     await until(() => spares.length > 0);
     launch.call(spares.shift()!);
   };
-  return Object.assign(take, { startSpare });
+  return Object.assign(take, { startSpare, makesForm: () => makesForm });
 }
 
 /**
- * The same as `take`, after the second run of a text in a process. That one costs a message more: its compiled form is made then,
- * and the worker says when that is done. The runs after it find the form.
+ * What a run costs after which the worker makes the compiled form of its text: a message more, which says that this is done.
+ * The runs after it find the form. A text has to have come before, so there was one run of it already. The worker notes that
+ * only when it has said the end of that run. On a busy machine the next one can be over sooner, and then a later one makes
+ * the form. So `again` runs the text until one does. Those before it cost the same without that message, and `writes` is the
+ * most that one of them took.
  */
-async function takeWithForm(take: ReturnType<typeof watch>): Promise<ReturnType<typeof take>> {
-  const all = take();
-  await until(() => {
-    const { sent, received, writes } = take();
-    all.sent.push(...sent);
-    all.received.push(...received);
-    all.writes += writes;
-    return all.received.includes("back");
-  });
-  return all;
+async function takeWithForm(take: ReturnType<typeof watch>, again: () => Promise<unknown>): Promise<ReturnType<typeof take>> {
+  const before: ReturnType<typeof take>[] = [];
+  for (;;) {
+    await again();
+    const all = take();
+    if (!take.makesForm()) {
+      before.push(all);
+      assert.ok(before.length < 13, `no run makes the form, and the last one cost ${JSON.stringify(all)}`);
+      // The thread of the last run may need a moment to get there: twice as long each time, 4 seconds in all.
+      await sleep(2 ** (before.length - 1));
+      continue;
+    }
+    await until(() => {
+      const { sent, received, writes } = take();
+      all.sent.push(...sent);
+      all.received.push(...received);
+      all.writes += writes;
+      return all.received.includes("back");
+    });
+    const received = all.received.filter((kind) => kind !== "back");
+    // Answers to calls may go out in more writes or fewer.
+    for (const { writes, ...one } of before) {
+      assert.deepEqual(one, { sent: all.sent, received, tenants: all.tenants });
+      all.writes = Math.max(all.writes, writes);
+    }
+    return all;
+  }
 }
 
 /** The process that stands ready for the next tenant says hello and is told so. That is all it costs until it is used. */
@@ -164,8 +191,8 @@ test("a run is one message there and one back, in one write", time, async (t) =>
     writes: 1,
     tenants: [numberOf("a")],
   });
-  await run("a", { input: 1 });
-  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
+  const withForm = await takeWithForm(take, () => run("a", { input: 1 }));
+  assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
   await run("a", { input: { list: [1, 2], text: "x".repeat(1000) } });
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
@@ -178,8 +205,8 @@ test("a new tenant's first run in a spare process that is up is sent in one writ
   await spareGreets(take);
   await run("b");
   assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
-  await run("b");
-  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("b")] });
+  const withForm = await takeWithForm(take, () => run("b"));
+  assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("b")] });
   await run("b");
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
 });
@@ -205,8 +232,10 @@ test("answers of 2 MiB together cost one message, which says that the program ha
     await run("a", { code, input: times, host: { get: () => "x".repeat(size) } });
     return take().received.filter((kind) => kind !== "call" && kind !== "hello");
   };
-  for (let i = 0; i < 2; i++) await run("a", { code, input: 0, host: { get: () => 1 } });
-  await takeWithForm(take);
+  const none = () => run("a", { code, input: 0, host: { get: () => 1 } });
+  await none();
+  take();
+  await takeWithForm(take, none);
   // Text: large bytes may go by a file, and then only the rest of their message counts.
   assert.deepEqual(await calls(100, 20_000), ["ended"]);
   // Two of them are a little more than 2 MiB with what stands before the text.
@@ -224,8 +253,8 @@ test("a state goes to each process once, and a run from it costs no message more
   // It waits for nothing. The state is in pieces, and `watch` sees messages when they are whole.
   assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
   await spareGreets(take);
-  await run("a", options);
-  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
+  const withForm = await takeWithForm(take, () => run("a", options));
+  assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
   await run("a", options);
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
   await Promise.all([run("b", options), run("b", options)]);
@@ -250,8 +279,8 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
     const isShared = placement === "shared-process";
     if (!isShared) await spareGreets(take);
-    await run("a", options);
-    assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
+    const withForm = await takeWithForm(take, () => run("a", options));
+    assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
     await run("a", options);
     assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
     await Promise.all([run("b", options), run("b", options)]);
@@ -317,8 +346,9 @@ test("a host call is one message each way, and calls overlap", time, async (t) =
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
   const options = { code, host: { echo: (i: unknown) => i } };
   const take = watch(t);
-  for (let i = 0; i < 2; i++) await run("a", options);
-  await takeWithForm(take);
+  await run("a", options);
+  take();
+  await takeWithForm(take, () => run("a", options));
   await run("a", options);
   const { sent, received } = take();
   assert.deepEqual(sent, ["start", "answer", "answer", "answer"]);

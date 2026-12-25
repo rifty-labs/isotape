@@ -10,7 +10,8 @@ use crate::text::Text;
 /// Runs that are given the same `KeptText`, or a clone of it, share the compiled form. It is made after
 /// the second of them that starts from the same state has come to a result, when the end of that run was
 /// said already. So none is made for a program that runs once, and none waits for it. Once it is there, V8
-/// compiles only functions that were never called before.
+/// compiles only functions that were never called before. That a run came to a result is noted after its end was said, too:
+/// if the second is over before that, one of the next runs makes the form.
 ///
 /// The message `ended` of a run after which one is made says so, and [`Outlet::back`](crate::Outlet::back) comes when it is done.
 /// Whoever counts what a tenant has at work counts the run until then.
