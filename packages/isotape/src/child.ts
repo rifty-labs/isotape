@@ -5,6 +5,7 @@ import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
 import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
+import { readInTurn } from "./turn.ts";
 
 /** How long a worker may take to be ready, from when the system has started it. The starter has its own time for that. */
 const START_MS = 30_000;
@@ -147,7 +148,11 @@ export class Child implements Asker {
     pipe.on("error", () => this.end());
     if (name === "stdout") {
       pipe.on("end", () => this.end());
-      pipe.on("data", this.#read);
+      pipe.on("data", (piece) => {
+        // Of one that has ended, only what the pipe still holds is left, and `failed` leaves little time for that.
+        if (this.#exit === undefined) readInTurn(pipe, piece, this.#read);
+        else this.#read(piece);
+      });
     } else pipe.unref();
     if (name === "stderr") pipe.on("data", this.#readNote);
     this.#hold();
