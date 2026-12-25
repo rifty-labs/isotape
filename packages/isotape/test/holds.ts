@@ -503,9 +503,10 @@ export function watchSteps(t: TestContext): Seen {
     Session.prototype.receive = receive;
   });
   Session.prototype.receive = function (...args) {
-    receive.apply(this, args);
+    const rest = receive.apply(this, args);
     // What a worker says may change what the pool would do, and the pool must have noticed.
     seen.look();
+    return rest;
   };
   Pool.prototype.update = function () {
     update.call(this);
