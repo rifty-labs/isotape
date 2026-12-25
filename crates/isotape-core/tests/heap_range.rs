@@ -7,6 +7,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -449,6 +450,38 @@ const CODE: &str = "let table = {};
     return expressions.length";
 
 scenes! {
+    /// V8 gives a program pages that it had kept, and does not ask us. While it sleeps nobody can ask it what it has.
+    fn a_program_is_counted_before_it_sleeps() {
+        isotape_core::look_after_kept_pages_every(Duration::MAX);
+        // V8 makes these arrays among the old objects once it has seen that they stay, and collects nothing for that.
+        let takes = Actor::start(
+            1000 * MIB,
+            "const make = () => new Array(1000).fill(1.5);
+            const live = new Array(65_000);
+            let n = 0;
+            while (n < 40_000) live[n++] = make();
+            for (let i = 0; i < 1_500_000; i++) { const it = { i }; }
+            await host.go();
+            while (n < 44_000) live[n++] = make();
+            await new Promise((resolve) => setTimeout(resolve, 1));
+            await host.go();
+            return live.length;",
+        );
+        let call = takes.waits().unwrap();
+        let ends = Actor::start(
+            440 * MIB,
+            "const all = [];
+            for (let i = 0; i < 45_000; i++) all.push(new Array(1000).fill(1.5));
+            return all.length",
+        );
+        assert_eq!(ends.end_for_good(), ended("45000"));
+        let (_, before) = isotape_core::heap_sums();
+        takes.go(call);
+        takes.waits().unwrap();
+        let (_, after) = isotape_core::heap_sums();
+        assert!(after + 30 * MIB < before, "{} MiB, then {}", before / MIB, after / MIB);
+    }
+
     /// V8 keeps the pages of programs that have ended for a while. They are nobody's.
     fn pages_of_ended_programs_are_no_neighbours_loss() {
         fill_with_pages_of_ended_programs();
@@ -847,16 +880,26 @@ scenes! {
     /// One text takes 430 MiB, and as much again in capitals. V8 makes both while the program is being stopped, but not
     /// one after the other for as long as there is room.
     fn a_stopped_program_gets_large_objects_up_to_1_gib() {
-        let capitals = |texts: usize| {
-            let code = format!(
-                "const all = Array.from({{ length: {texts} }}, (_, i) => String.fromCharCode(97 + i).repeat(450_000_000));
-                return all.map(Function.prototype.call, String.prototype.toUpperCase).length"
-            );
-            Actor::start(8 * MIB, &code).end_for_good()
-        };
-        assert_eq!(capitals(1), End { outcome: "memory".to_owned(), lost: None });
-        let lost = Some(Lost::OutOfMemory);
-        assert_eq!(capitals(2), End { outcome: "memory".to_owned(), lost });
+        let is_over = AtomicBool::new(false);
+        let most = std::thread::scope(|threads| {
+            let watches = threads.spawn(|| {
+                let mut most = 0;
+                while !is_over.load(Ordering::Relaxed) {
+                    most = most.max(isotape_core::heap_range().1);
+                    std::thread::yield_now();
+                }
+                most
+            });
+            let program = Actor::start(8 * MIB, "
+                const all = Array.from({ length: 3 }, (_, i) => String.fromCharCode(97 + i).repeat(450_000_000));
+                return all.map(Function.prototype.call, String.prototype.toUpperCase).length");
+            let end = program.end_for_good();
+            is_over.store(true, Ordering::Relaxed);
+            assert_eq!(end.outcome, "memory");
+            watches.join().unwrap()
+        });
+        // Its limit, what V8 can pass that by, and that. The rest is for other isolates.
+        assert!(most < (8 + 48 + 1024 + 32) * MIB, "{} MiB", most / MIB);
     }
 
     /// The others have what is free for all, and their threads are lost. Half of what this one has is garbage, and it is

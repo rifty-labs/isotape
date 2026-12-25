@@ -869,6 +869,7 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         // Under a lock that others wait for.
         malloc::uncounted(|| state.borrow().running.outlet.waits());
     }
+    heap::sleeps(scope);
     match control.wait(due) {
         News::Stopped => Err(End::Stopped),
         News::Due => Ok(()),
