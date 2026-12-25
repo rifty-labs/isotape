@@ -1431,7 +1431,8 @@ next `input`.
   with, and stay within their `heapMiB`: with [large strings and arrays](#limits) they take twice that, and many times that with arrays that they have made shorter. So one
   program with the default `heapMiB` can take nearly all there is in a process. If a run finds
   no room because of that, its process sends it back at once. If only pages are missing that V8 may be about to free, it waits for a
-  quarter of a second first. What becomes of the run:
+  quarter of a second first. The same goes if there is room in all, but no free piece is as large as the run's `heapMiB`, or as 1 GiB if that is
+  less: V8 needs one for a large array or string. What becomes of the run:
   - In `'shared-process'` it goes to another process, or to a new one. If `maxProcesses` allows none, it gets one of its own, which has
     no place in `maxProcesses`. After the second time it gets one of its own in any case. So what other tenants hold costs it two such
     ways at most, each with up to a quarter of a second for what V8 may free, and the start of two processes.
@@ -1446,11 +1447,12 @@ next `input`.
   Before its own process sends it back, or begins it, a run may also wait until programs are gone that had ended before it came, see
   [limits](#limits). `usage.waitedMs` has all of this, and the run's own time limits begin after it.
 - isotape keeps each program to its part of the 4 GiB, with one gap: programs can use them so that what is free is
-  in many small pieces. A neighbour that then needs a larger one ends with `'memory'` within its own limits, and its
+  in many small pieces. No run begins beside them unless one piece is large enough for it, see the point before. But that can change
+  while it goes on. If it then needs a larger piece than there is, it ends with `'memory'` within its own limits, and its
   process ends as after any program that cannot be stopped. That is an array of 100 MiB sooner than one of 8, but
-  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. A run
-  whose `environment` holds such an array or text rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
-  its process ends in the same way.
+  8 MiB can be too much as well: we have seen it with 2.5 of the 4 GiB in use. If the last large piece goes just while a run
+  begins whose `environment` holds such an array or text, it rejects `ISOTAPE_INPUT_TOO_LARGE` before its code begins, and
+  its process ends in the same way. Where another tenant must not be able to do that, use the default placement.
 - A run that has ended keeps its part of these 4 GiB while its [compiled form](#calling-the-same-function-many-times) is
   made, and with it those of the modules it imports. None is begun while the runs there and those that wait need more than
   half, so others wait only if the rest has no room for them: many runs that begin meanwhile, or one with a very large

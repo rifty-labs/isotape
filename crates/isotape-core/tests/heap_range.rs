@@ -555,30 +555,31 @@ scenes! {
     /// V8 gives pages that one program has left to any that needs some, and asks nobody. So a program could take them
     /// on top of its share, and the one they were meant for would miss them. Whoever begins finds its share free.
     fn pages_v8_hands_on_are_no_neighbours_loss() {
-        // 700 MiB in 1325 MiB of addresses, and the share has 1400.
+        // 700 MiB in 1325 MiB of addresses, and the share has 1418.
         let wasteful = "const all = [];
             for (let i = 0; i < 5300; i++) all.push(new Array(16_800).fill(1.5));
             await host.go();
             for (let i = 0; i < 300_000; i++) all.push(new Array(1000).fill(1.5));
             return all.length";
-        let wasteful = [(); 2].map(|()| Actor::start(1352 * MIB, wasteful));
+        let wasteful = [(); 2].map(|()| Actor::start(1370 * MIB, wasteful));
         let calls = wasteful.each_ref().map(|program| program.waits().unwrap());
-        // With the next one no address is left beyond the shares.
+        // With the next one no address is left beyond the shares. Its limit is less than half of what is free beside these two, or it
+        // would not begin: V8 keeps some pages of the one before, and they can lie in the middle of that.
         let fill = "const all = [];
-            for (let i = 0; i < 88_000; i++) all.push(new Array(1000).fill(1.5));
+            for (let i = 0; i < 83_600; i++) all.push(new Array(1000).fill(1.5));
             return all.length";
-        let before = Actor::start(736 * MIB, fill);
-        assert_eq!(before.end(), ended("88000"));
+        let before = Actor::start(700 * MIB, fill);
+        assert_eq!(before.end(), ended("83600"));
         before.gone();
-        let next = Actor::start(736 * MIB, &format!("await host.go(); {fill}"));
+        let next = Actor::start(700 * MIB, &format!("await host.go(); {fill}"));
         let go = next.waits().unwrap();
         let open = isotape_core::heap_range().1;
-        assert!(open + 736 * MIB <= 3968 * MIB, "{open} open");
+        assert!(open + 700 * MIB <= 3968 * MIB, "{open} open");
         for (program, call) in wasteful.iter().zip(calls) {
             program.go(call);
         }
         next.go(go);
-        assert_eq!(next.end(), ended("88000"));
+        assert_eq!(next.end(), ended("83600"));
         // The first may have what the other one gives back.
         for program in wasteful {
             let end = program.end();
@@ -1211,9 +1212,9 @@ scenes! {
         assert_eq!(neighbour.end(), ended("1"));
     }
 
-    /// V8 finds no place for a long text of the state while it makes the isolate, and stumbles over that before
-    /// anybody can tell it what to do then. That costs the run and not the process.
-    fn a_state_that_finds_no_place_costs_one_run() {
+    /// V8 would find no place for a long text of the state while it makes the isolate, and stumble over that before
+    /// anybody can tell it what to do then. So the run is sent away, and costs nobody anything.
+    fn a_state_that_finds_no_place_goes_elsewhere() {
         let state = state_of("globalThis.text = 'ab'.repeat(240 << 20); text.indexOf('c')");
         let holes = "const pins = []; let all = [];
             const add = size => {
@@ -1244,9 +1245,9 @@ scenes! {
             all_go_on();
         }
         let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state)).end();
-        // Nothing of the program ran.
-        let lost = Some(Lost::OutOfMemory);
-        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), lost });
+        assert_eq!(run, ended("NoRoom"));
+        // This one has a place for all that it may need.
+        assert_eq!(Actor::start(8 * MIB, "return 1").end(), ended("1"));
         all_go_on();
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("\"still here\""));
@@ -1685,6 +1686,13 @@ fn check_the_count(least: usize) {
     let seen = std::iter::repeat_with(look).take(100);
     let mut wrong = seen.take_while(|seen| !is_right(*seen)).collect::<Vec<_>>();
     assert!(wrong.len() < 100, "open, counted: {:?}", wrong.pop());
+    // The same for the largest piece that is free.
+    let is_right = |largest| {
+        isotape_core::heap_has_a_piece(largest) && !isotape_core::heap_has_a_piece(largest + STEP)
+    };
+    let seen = std::iter::repeat_with(largest_hole).take(100);
+    let mut wrong = seen.take_while(|seen| !is_right(*seen)).collect::<Vec<_>>();
+    assert!(wrong.len() < 100, "the largest: {:?}", wrong.pop());
 }
 
 const STEP: usize = 256 << 10;

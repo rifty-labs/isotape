@@ -33,7 +33,7 @@
 //!
 //! **Not closed:** programs can leave the range full of holes, so that a neighbour finds no room for a
 //! large object although there is enough in all: seen for 8 MiB, with 2.5 GiB open. That one is then lost, with the
-//! limit `memory`.
+//! limit `memory`. No run begins where that is so already, see [`Claim::take`], but it can become so while the run goes on.
 //!
 //! The functions V8 calls here run under its locks. They allocate nothing, do not call V8, and hold our
 //! lock for a few steps only.
@@ -102,7 +102,10 @@ const PAGE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
 const AFTER_STOP: usize = HEAP_CUSHION / 2;
 
 /// The same in large objects, with the one that it was stopped for: as large as the largest V8 makes.
-const LARGE_AFTER_STOP: usize = 1 << 30;
+const LARGE_AFTER_STOP: usize = LARGEST_OBJECT;
+
+/// The largest that V8 makes: a text of 2^29 characters with 2 bytes each, or an array with as many bytes.
+const LARGEST_OBJECT: usize = 1 << 30;
 
 struct Heap {
     /// Of the runs whose end was not said yet.
@@ -381,6 +384,8 @@ impl Claim {
     /// - for V8 to close pages that nobody needs, if no program goes on that could have them instead;
     /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most.
     ///
+    /// Beside others it also needs [a place](Self::has_a_place) for its largest object, and waits for that in the same way.
+    ///
     /// `is_cancelled` ends all that, see [`wake`]. `let_go` gives back what the thread of the run has and can do without. It
     /// comes before all else that makes room, and before the run waits or is sent away: others may need that room, and cannot ask
     /// for it.
@@ -400,6 +405,7 @@ impl Claim {
         // after it, and the program is charged for the same as before. Or one gives back as much as another is found to have more,
         // before the run has looked. The run waits until one of them changes, or V8 closes the pages: see `kept_pages`.
         let mut tried = None;
+        let mut has_tried = false;
         let mut until = None;
         let mut heap = lock();
         loop {
@@ -410,7 +416,8 @@ impl Claim {
             let is_open = heap.leaving == Leaving::No && !heap.is_held(self.turn);
             let has_share = heap.taken + addresses <= SHARED_HEAP_BYTES;
             let may_begin = is_open && has_share;
-            if may_begin && !heap.is_short(addresses) {
+            let is_short = heap.is_short(addresses);
+            if may_begin && !is_short && self.has_a_place(&heap) {
                 break;
             }
             if let Some(let_go) = let_go.take() {
@@ -438,7 +445,9 @@ impl Claim {
             if may_begin {
                 let given_up = GIVEN_UP.load(Ordering::Relaxed);
                 let left = || (nobodys(), BEYOND.load(Ordering::Acquire));
-                if tried != Some((left(), given_up)) {
+                // For a place once is enough: programs that go on open and close pieces all the time.
+                if !has_tried || is_short && tried != Some((left(), given_up)) {
+                    has_tried = true;
                     drop(heap);
                     let given_back = GIVEN_BACK.load(Ordering::Acquire);
                     make_room(addresses);
@@ -450,7 +459,8 @@ impl Claim {
                     heap = lock();
                     continue;
                 }
-                if !heap.is_short_until_closed(addresses) {
+                // In this order: if only the place is missing, whatever is closed from here on wakes the run.
+                if !heap.is_short_until_closed(addresses) && self.has_a_place(&heap) {
                     continue;
                 }
             }
@@ -509,6 +519,16 @@ impl Claim {
             refusal: Refusal::default(),
             account: account.clone(),
         }))
+    }
+
+    /// Whether what is free has a piece for an object as large as the run may make one. Without it the run could be lost with
+    /// `memory` within its limit, and the process with it.
+    ///
+    /// If no isolate is there, waiting or going elsewhere cannot give it a better one.
+    fn has_a_place(&self, heap: &Heap) -> bool {
+        let largest = self.heap_bytes.min(LARGEST_OBJECT);
+        // V8 puts a few words before the object.
+        heap.tenants.iter().all(Option::is_none) || has_a_piece(largest + PIECE)
     }
 
     /// The end of the run is about to be said.
@@ -1275,6 +1295,45 @@ fn disown(owner: &AtomicU16, mark: u16) {
     }
 }
 
+/// One bit for each step that is open, by whom and for whatever.
+static OPEN: [AtomicU64; RANGE_BYTES / BLOCK] = [const { AtomicU64::new(0) }; RANGE_BYTES / BLOCK];
+
+/// As many steps as a `u64` has bits.
+const BLOCK: usize = 64 * PIECE;
+
+/// The bits of these steps, block by block. None if an object only grew inside of its last step.
+fn bits(Range { start, end }: Range<usize>) -> impl Iterator<Item = (&'static AtomicU64, u64)> {
+    let blocks = start / 64..end.div_ceil(64);
+    blocks.filter(move |_| start < end).map(move |block| {
+        let from = start.max(block * 64) - block * 64;
+        let to = end.min((block + 1) * 64) - block * 64;
+        (&OPEN[block], u64::MAX >> (64 - (to - from)) << from)
+    })
+}
+
+/// Whether so many bytes are free in one piece.
+fn has_a_piece(len: usize) -> bool {
+    let needed = len.div_ceil(PIECE) as u32;
+    let mut free = 0;
+    OPEN[READ_ONLY / BLOCK..].iter().any(|block| {
+        let open = block.load(Ordering::SeqCst);
+        let mut at = 0;
+        while at < 64 {
+            let more = (open >> at).trailing_zeros().min(64 - at);
+            free += more;
+            at += more;
+            if free >= needed {
+                return true;
+            }
+            if at < 64 {
+                free = 0;
+                at += (open >> at).trailing_ones();
+            }
+        }
+        false
+    })
+}
+
 /// V8 has reserved `len` addresses for no program.
 pub(crate) fn reserved(start: usize, len: usize) {
     // The first of this size. V8 reserves it when it starts, and never gives it back.
@@ -1300,6 +1359,12 @@ pub fn heap_sums() -> (usize, usize) {
 pub fn heap_range() -> (usize, usize) {
     let open = STEPS.load(Ordering::Relaxed) & 0xffff_ffff;
     (START.load(Ordering::Relaxed), open as usize * PIECE)
+}
+
+/// Whether so many bytes of it are free in one piece. For tests.
+#[doc(hidden)]
+pub fn heap_has_a_piece(len: usize) -> bool {
+    has_a_piece(len)
 }
 
 /// The steps of the range that these addresses begin in.
@@ -1335,6 +1400,9 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         // More than what is taken off is there: this thread has promised it.
         STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
+    for (block, bits) in bits(steps.clone()) {
+        block.fetch_or(bits, Ordering::SeqCst);
+    }
     if let Some(share) = program {
         share.marks_steps(steps);
     }
@@ -1363,8 +1431,12 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         return false;
     };
     let count = closed.len() as u64;
-    for owner in &OWNERS[closed] {
+    for owner in &OWNERS[closed.clone()] {
         disown(owner, owner.load(Ordering::Relaxed));
+    }
+    // Before a run is woken for it.
+    for (block, bits) in bits(closed) {
+        block.fetch_and(!bits, Ordering::SeqCst);
     }
     let left = start % PIECE;
     // SAFETY: as in `may_open`.
@@ -1902,6 +1974,160 @@ mod tests {
         drop(next);
         let heap = lock();
         assert_eq!((heap.awaited, heap.taken, heap.claimed), (0, 0, 0));
+    }
+
+    /// A run with this limit.
+    fn limited_to(heap_bytes: usize) -> Claim {
+        Claim::new(heap_bytes, Held::default()).unwrap()
+    }
+
+    /// Steps are open all over the range, with `free` bytes between two of them.
+    fn leave_pieces_of(free: usize) {
+        let mut at = READ_ONLY;
+        while at < RANGE_BYTES {
+            assert_eq!(may_open(RANGE_BYTES + at, PIECE), Some(true));
+            at += PIECE + free;
+        }
+    }
+
+    #[test]
+    fn a_piece_is_free_only_as_a_whole() {
+        if !is_alone("heap::tests::a_piece_is_free_only_as_a_whole") {
+            return;
+        }
+        START.store(RANGE_BYTES, Ordering::Relaxed);
+        let first = READ_ONLY / PIECE;
+        let open = |at, steps| {
+            assert_eq!(
+                may_open(RANGE_BYTES + at * PIECE, steps * PIECE),
+                Some(true)
+            )
+        };
+        let shut = |at, steps| assert!(close(RANGE_BYTES + at * PIECE, steps * PIECE));
+        let has = |steps| has_a_piece(steps * PIECE);
+        // What V8 keeps for itself is no place.
+        let all = OWNERS.len() - first;
+        assert!(has(all) && !has(all + 1));
+        // From the middle of a block to the middle of the third after it, with a last step at the end of the range.
+        open(first, 10);
+        open(first + 210, all - 211);
+        assert!(has(200) && !has(201));
+        // Inside of one block.
+        open(first + 70, 140);
+        assert!(has(60) && !has(61));
+        open(first + 40, 1);
+        assert!(has(30) && !has(31));
+        shut(first + 40, 1);
+        assert!(has(60) && !has(61));
+        shut(first, OWNERS.len() - first - 1);
+        assert!(has(all));
+        // An object that grew inside of its last step.
+        assert_eq!(
+            may_open(RANGE_BYTES + first * PIECE + PAGE, PAGE),
+            Some(true)
+        );
+        assert!(has(all));
+    }
+
+    /// There is room in all, but not in one piece.
+    #[test]
+    fn a_run_begins_only_where_its_largest_object_has_a_place() {
+        if !is_alone("heap::tests::a_run_begins_only_where_its_largest_object_has_a_place") {
+            return;
+        }
+        let (claim, program) = running(64 * MIB);
+        leave_pieces_of(200 * MIB);
+        assert_eq!(begins(&limited_to(200 * MIB)), Err(Refused::NoRoom));
+        // V8 could have been about to close some of it.
+        assert_eq!(counts::counts().waits_in_vain, 1);
+        assert_eq!(begins(&limited_to(200 * MIB - PIECE)), Ok(()));
+        // Nothing is gained elsewhere if nobody is here.
+        claim.release();
+        drop(program);
+        assert_eq!(begins(&limited_to(200 * MIB)), Ok(()));
+        assert_eq!(counts::counts().waits_in_vain, 1);
+    }
+
+    /// No object is larger than 1 GiB, whatever the limit is.
+    #[test]
+    fn a_run_needs_no_larger_place_than_any_object_has() {
+        if !is_alone("heap::tests::a_run_needs_no_larger_place_than_any_object_has") {
+            return;
+        }
+        let (_claim, _program) = running(64 * MIB);
+        leave_pieces_of(1024 * MIB + PIECE);
+        assert_eq!(begins(&limited_to(2048 * MIB)), Ok(()));
+    }
+
+    /// What V8 keeps of programs that have ended is no reason to go elsewhere.
+    #[test]
+    fn a_run_empties_the_store_for_a_place() {
+        if !is_alone("heap::tests::a_run_empties_the_store_for_a_place") {
+            return;
+        }
+        let (_claim, _program) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let before = counts::counts().isolates;
+        let run = limited_to(1024 * MIB);
+        assert_eq!(begins(&run), Err(Refused::NoRoom));
+        assert_eq!(counts::counts().isolates - before, 1);
+        drop(run);
+        THEN.set(Some(Box::new(|| {
+            assert!(close(RANGE_BYTES + READ_ONLY + 1000 * MIB + PIECE, PIECE));
+        })));
+        assert_eq!(begins(&limited_to(1024 * MIB)), Ok(()));
+        assert_eq!(counts::counts().waits_in_vain, 1);
+    }
+
+    /// V8 closes what was in the way, and nothing else happens.
+    #[test]
+    fn a_run_that_waits_for_a_place_sleeps_until_there_is_one() {
+        if !is_alone("heap::tests::a_run_that_waits_for_a_place_sleeps_until_there_is_one") {
+            return;
+        }
+        let (ended, program) = running(64 * MIB);
+        leave_pieces_of(1000 * MIB);
+        let waits = limited_to(1024 * MIB);
+        // Its isolate is still there, so the run waits without a bound.
+        ended.release();
+        let before = counts::counts().isolates;
+        let (looks, is_over) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let look = || {
+            looks.fetch_add(1, Ordering::Relaxed);
+            is_over.load(Ordering::Relaxed)
+        };
+        /// Or the run would wait for ever if the test fails.
+        struct Cancel<'a>(&'a AtomicBool);
+        impl Drop for Cancel<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                wake();
+            }
+        }
+        thread::scope(|threads| {
+            let _cancel = Cancel(&is_over);
+            let run = threads.spawn(|| waits.take(&Arc::default(), look, || ()).map(drop));
+            let sleeps = || {
+                while ENOUGH_BELOW.load(Ordering::Relaxed) == 0 {
+                    assert!(!run.is_finished(), "it has begun");
+                    thread::yield_now();
+                }
+            };
+            sleeps();
+            // Not enough in one piece. It wakes the run all the same.
+            assert!(close(RANGE_BYTES + READ_ONLY, PIECE));
+            sleeps();
+            for _ in 0..10_000 {
+                thread::yield_now();
+            }
+            let looked = looks.load(Ordering::Relaxed);
+            assert!(looked < 10, "{looked}");
+            // It empties the store once: programs that go on close pieces all the time.
+            assert_eq!(counts::counts().isolates - before, 1);
+            assert!(close(RANGE_BYTES + READ_ONLY + 1000 * MIB + PIECE, PIECE));
+            assert_eq!(run.join().unwrap(), Ok(()));
+        });
+        drop(program);
     }
 
     /// Pages are open that belong to nobody, as far as we know. V8 may close them, or a program has them.

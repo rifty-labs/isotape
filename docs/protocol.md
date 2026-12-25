@@ -134,6 +134,8 @@ for that program. The worker begins each run whose share is free, whichever came
 - If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
 - V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
   waits 250 ms and then ends as "no room". If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+- The same if there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more. Once
+  no other isolate is there it begins all the same.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
