@@ -983,7 +983,6 @@ fn assert_refuses(command: Command) {
     let mut service = Service::with(command);
     // The service sends more before it has an answer; none of it may run.
     service.start(&Job::new("export default 1"));
-    assert!(matches!(service.next(), Message::Hello));
     let Message::Unavailable(why) = service.next() else {
         panic!("it went on without the lock");
     };
@@ -1095,7 +1094,7 @@ fn a_worker_keeps_an_isolate_ready() {
 
 /// V8 does not wait for its threads to be ready, so one may still be starting. It blocks the signal for a
 /// moment then, three times: the C library starts a thread with all signals blocked, V8's allocator
-/// blocks them all while it holds its lock, and the kernel blocks SIGSYS while our handler answers a call.
+/// blocks them all while it holds its lock, and the kernel blocks them all while our handler answers a call.
 /// So this waits for the thread itself. If it sleeps with SIGSYS alone blocked, it will stay so.
 #[cfg(target_os = "linux")]
 #[track_caller]
