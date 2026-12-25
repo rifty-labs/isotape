@@ -410,9 +410,9 @@ test("a run has no time from one that came later and is still on its way", time,
 
 /** The process of a setup is trusted, but V8 in it may fail in any way. */
 test("a setup in a process that says nothing, nonsense or no end rejects, and the process ends", time, async (t) => {
-  const request = readPrepareOptions({ trustedCode: "", limits: { wallMs: 5_000 } });
   const starts = watchStarts(t);
-  const start = (name: string) => {
+  const start = (name: string, trustedCode = "") => {
+    const request = readPrepareOptions({ trustedCode, limits: { wallMs: 5_000 } });
     const gone = Promise.withResolvers<void>();
     const setup = new Setup(lonely(t, name), request, () => gone.resolve());
     setup.start();
@@ -438,7 +438,8 @@ test("a setup in a process that says nothing, nonsense or no end rejects, and th
   }
   const unlocked = start("no sandbox");
   await assert.rejects(unlocked.setup.result, { code: "ISOTAPE_SANDBOX_UNAVAILABLE" });
-  const early = start("early");
+  // Larger than a pipe holds, so that it cannot all be under way.
+  const early = start("early", " ".repeat(10 << 20));
   await assert.rejects(early.setup.result, { code: "ISOTAPE_SETUP_FAILED", message: /isotape ended the worker process\. .*\(unknown-run\)/ });
   const full = start("full");
   await assert.rejects(full.setup.result, {
