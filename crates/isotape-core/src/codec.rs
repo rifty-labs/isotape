@@ -57,14 +57,13 @@ pub(crate) fn walk<R>(
     read: impl FnOnce(&mut Values<'_, '_, '_>) -> R,
 ) -> R {
     without_code(scope, |scope| {
-        let classes = Classes::new(scope);
         let mut values = Values {
             scope,
             control,
             prototypes: [None; 4],
             nobody: None,
             arrays_inherit: None,
-            classes,
+            classes: Classes::default(),
         };
         let result = read(&mut values);
         counts::known_names(values.classes.known);
@@ -484,7 +483,10 @@ impl<'s> Source for Values<'_, 's, '_> {
     fn element(&mut self, array: &Self::Value, index: u32) -> Result<Self::Value, Problem> {
         let array = array.cast::<v8::Object>();
         let element = self.read(array.get_index(self.scope, index))?;
-        if element.is_undefined() || self.classes.may_have_getters(array) || self.arrays_inherit() {
+        if element.is_undefined()
+            || self.classes.may_have_getters(self.scope, array)
+            || self.arrays_inherit()
+        {
             self.has_value(array, |scope| {
                 v8::Integer::new_from_unsigned(scope, index).into()
             })?;
@@ -787,7 +789,7 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         // SAFETY: `store` has `len` bytes there, and nobody else knows them. Any byte is a `MaybeUninit`.
         let room = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), len) };
         counts::long_copy();
-        // SAFETY: the caller of `Input::file` has promised both for each place in the value, until this thread is done.
+        // SAFETY: the caller of `Input::file` has promised both for each place in the value, for as long as the program is at work.
         unsafe { file.copy(at as usize, room)? };
         let buffer = v8::ArrayBuffer::with_backing_store(self.scope, &store.make_shared());
         let array = v8::Uint8Array::new(self.scope, buffer, 0, len);

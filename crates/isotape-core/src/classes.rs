@@ -21,9 +21,10 @@
 //! - Which list it has: a copy with more room, the same up to its number (`EnsureDescriptorSlack`).
 //! - What kinds of values a field may hold, that it is no constant any more, that the class is out of date
 //!   (`UpdateFieldType`, `ReplaceDescriptors`, `set_is_deprecated`). For that somebody has to write to an object. No
-//!   program does meanwhile, only V8 itself when it makes the text of an error's `stack`, and [`check`] to objects of its own,
-//!   before any class is known. Even then names, order, attributes and whether it is a getter stay: `UpdateFieldType` checks
-//!   that the property is a value, and all else makes a new class.
+//!   program does meanwhile. V8 does when it makes the text of an error's `stack`, and isotape to new objects of its own: in
+//!   [`check`], before any class is known, and for a global of ours that is asked for the first time. Even then names,
+//!   order, attributes and whether it is a getter stay: `UpdateFieldType` checks that the property is a value, and all else
+//!   makes a new class.
 //! - The size of its objects, once enough of a constructor's were made (`CompleteInobjectSlackTracking`), and what V8 keeps
 //!   about it for itself: which classes came from it, what compiled code relies on it, whose the list is. Nothing of that is
 //!   about its properties.
@@ -59,12 +60,14 @@ const LONGEST_NAMES: usize = 1024;
 
 /// What was found out while one value is read. No code of the program runs meanwhile, so it stays true.
 pub(crate) struct Classes<'s> {
-    /// Whether the check has passed. Before, and where no words are read at all, nobody may ask for one.
-    are_tried: bool,
     /// How many objects are still to be read without a look at their class.
     no_look: u32,
+    /// How many elements of arrays V8 is still asked about one by one, before the words are tried for them: see [`check`].
+    ask_first: u32,
+    /// Whether the words have been tried, so that the class of an array may be read.
+    are_tried: bool,
     places: Vec<Option<Seen<'s>>>,
-    /// An object without elements.
+    /// An object without elements. There is one as soon as the words may be read: see [`check`].
     empty: Option<v8::Local<'s, v8::Object>>,
     /// Objects whose names were not read.
     pub(crate) known: u32,
@@ -72,13 +75,12 @@ pub(crate) struct Classes<'s> {
     pub(crate) moves: tests::Moves,
 }
 
-impl Classes<'_> {
-    /// Before the first in a process, the words are tried: see [`check`].
-    pub(crate) fn new(scope: &mut v8::PinScope<'_, '_>) -> Self {
-        let are_tried = check(scope);
+impl Default for Classes<'_> {
+    fn default() -> Self {
         Self {
-            are_tried,
-            no_look: if are_tried { NO_LOOK_FIRST } else { u32::MAX },
+            no_look: NO_LOOK_FIRST,
+            ask_first: NO_LOOK_FIRST,
+            are_tried: CHECK.is_completed(),
             places: Vec::new(),
             empty: None,
             known: 0,
@@ -164,18 +166,22 @@ pub(crate) enum Look<'s> {
 impl<'s> Classes<'s> {
     pub(crate) fn look(
         &mut self,
-        scope: &v8::PinScope<'s, '_>,
+        scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Look<'s> {
-        if self.no_look > 0 {
-            self.no_look -= 1;
-            return Look::Usual;
-        }
-        if !words::ARE_READ || self.places.is_empty() {
+        self.no_look = self.no_look.saturating_sub(1);
+        if !words::ARE_READ || self.no_look > 0 {
             return Look::Usual;
         }
         // Before anything is read: this may collect garbage.
-        let empty = *self.empty.get_or_insert_with(|| v8::Object::new(scope));
+        let empty = match self.empty {
+            Some(empty) => empty,
+            None if check(scope) => *self.empty.insert(v8::Object::new(scope)),
+            None => return Look::Usual,
+        };
+        if self.places.is_empty() {
+            return Look::Usual;
+        }
         // Asked of each object, not only of the first of its class: what V8 keeps as a table can share a class with objects of
         // other names.
         if !words::class_has_names(object) {
@@ -203,7 +209,7 @@ impl<'s> Classes<'s> {
 
     /// `object` is a plain one, and is being read the usual way.
     pub(crate) fn remember(&mut self, object: v8::Local<'s, v8::Object>) {
-        if !words::ARE_READ || self.no_look > 0 || !words::class_has_names(object) {
+        if self.empty.is_none() || !words::class_has_names(object) {
             return;
         }
         if self.places.is_empty() {
@@ -247,7 +253,15 @@ impl<'s> Classes<'s> {
 
     /// Whether an element of `array` can be a getter. V8 has a getter only in arrays whose elements it keeps as a table, as
     /// it does those with an index far behind the others.
-    pub(crate) fn may_have_getters(&self, array: v8::Local<'_, v8::Object>) -> bool {
+    pub(crate) fn may_have_getters(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        array: v8::Local<'s, v8::Object>,
+    ) -> bool {
+        if !self.are_tried {
+            self.ask_first = self.ask_first.saturating_sub(1);
+            self.are_tried = self.ask_first == 0 && check(scope);
+        }
         !self.are_tried || words::elements_are_a_table(array)
     }
 }
@@ -257,7 +271,8 @@ impl<'s> Classes<'s> {
 #[cfg(all(
     feature = "ptrcomp",
     any(target_os = "linux", target_os = "macos"),
-    target_endian = "little"
+    target_endian = "little",
+    target_pointer_width = "64"
 ))]
 mod words {
     // Where the words are is in V8's sources. The first two are in `include/v8-internal.h` too, for whoever builds on V8.
@@ -357,7 +372,8 @@ mod words {
 #[cfg(not(all(
     feature = "ptrcomp",
     any(target_os = "linux", target_os = "macos"),
-    target_endian = "little"
+    target_endian = "little",
+    target_pointer_width = "64"
 )))]
 mod words {
     type Object<'s> = v8::Local<'s, v8::Object>;
@@ -384,7 +400,7 @@ mod words {
 static CHECK: Once = Once::new();
 
 /// Ends the process if the words are not where we read them. Once for a process, before the first is used, with objects of
-/// our own. `false` if there was no room for those: then nobody may read a word yet.
+/// our own. `false` if V8 did not make those, as in a run that is being stopped: then nobody may read a word yet.
 fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
     if words::ARE_READ && !CHECK.is_completed() {
         v8::scope!(let scope, scope);
@@ -401,7 +417,7 @@ fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
     CHECK.is_completed()
 }
 
-/// `None` if V8 has no room for the objects.
+/// `None` if V8 did not make the objects as we asked.
 fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str>> {
     use words::{class_has_names, elements_are_a_table, have_one_class, have_the_same_elements};
 
@@ -415,17 +431,21 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
     let with = |names: &[&str]| {
         let object = v8::Object::new(scope);
         for name in names {
-            object.create_data_property(scope, key(name)?, value)?;
+            let is_made = object.create_data_property(scope, key(name)?, value);
+            is_made.filter(|is_made| *is_made)?;
         }
         Some(object)
     };
     let (none, also_none) = (v8::Object::new(scope), v8::Object::new(scope));
     let (one, other) = (with(&["one"])?, with(&["other"])?);
     let numbers = with(&["one", "0"])?;
+    // V8 marks the class of an object with this name, in the same word, and that of every table too.
+    let marked = with(&["then"])?;
     let getter = with(&[])?;
     let nothing = v8::undefined(scope).into();
     let runs = v8::PropertyDescriptor::new_from_get_set(runs.into(), nothing);
-    getter.define_property(scope, key("one")?, &runs)?;
+    let is_made = getter.define_property(scope, key("one")?, &runs);
+    is_made.filter(|is_made| *is_made)?;
     let table = v8::Object::with_prototype_and_properties(
         scope,
         none.get_prototype(scope)?,
@@ -435,7 +455,8 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
     let array = v8::Array::new(scope, 0).into();
     let list = v8::Array::new_with_elements(scope, &[value, value]);
     let array_with_getter = v8::Array::new_with_elements(scope, &[value, value]);
-    array_with_getter.define_property(scope, key("1")?, &runs)?;
+    let is_made = array_with_getter.define_property(scope, key("1")?, &runs);
+    is_made.filter(|is_made| *is_made)?;
     // A program may have run in here before. V8 notes at the class of `{}` which others came from it, up to a bound, and
     // behind that each object gets a class of its own. So nothing here counts on one class for two objects with names.
     let expected = [
@@ -452,7 +473,7 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
         ("the elements", !have_the_same_elements(one, numbers)),
         (
             "a class with names",
-            class_has_names(none) && class_has_names(one),
+            [none, one, marked].into_iter().all(class_has_names),
         ),
         ("a table", !class_has_names(table)),
         ("the type", !class_has_names(array)),
@@ -479,7 +500,9 @@ mod tests {
 
     use super::{Classes, GROUP, Look, NO_LOOK_FIRST, Names, PLACES, words};
     use crate::codec;
+    use crate::control::Stop;
     use crate::counts;
+    use crate::outcome::Limit;
     use crate::run::tests::{in_a_run, is_alone, is_alone_with_flag};
 
     /// Makes one random value at each call: lists of objects that were made alike, with something odd here and there.
@@ -563,8 +586,8 @@ mod tests {
         );
     }
 
-    /// Where a class was, another can lie after a collection. So nobody may go by its old address: one that has moved is the
-    /// same as before.
+    /// Where a class was, another can lie after a collection. So nobody may go by its old address. Here nobody does: a class
+    /// that has moved is still known.
     #[test]
     fn a_class_is_known_by_an_object_and_not_by_its_address() {
         let name = "classes::tests::a_class_is_known_by_an_object_and_not_by_its_address";
@@ -580,7 +603,7 @@ mod tests {
                 let mut all = Vec::new();
                 for kind in 0..kinds.length() {
                     let objects = kinds.get_index(scope, kind).unwrap().cast::<v8::Array>();
-                    let mut classes = Classes::new(scope);
+                    let mut classes = Classes::default();
                     classes.no_look = 0;
                     let [.., last] = [0, 1, 2, 3, 4, 5].map(|at| {
                         let object = objects.get_index(scope, at).unwrap().cast();
@@ -655,10 +678,14 @@ mod tests {
         );
     }
 
-    /// The pages that V8 fills before a program starts never move, and have room left. This takes it: each prototype has a
-    /// class of its own, and so has what inherits from it.
-    fn leave_the_first_pages(scope: &v8::PinScope<'_, '_>) {
-        let program = "globalThis.kept = Array.from({ length: 5000 }, () => Object.create({}))";
+    /// The pages that V8 fills before a program starts never move. A collection finds more room on them, and moves classes from
+    /// other pages there. So this takes what room they have, and once more after a collection. Each prototype has a class
+    /// of its own, and so has what inherits from it.
+    fn leave_the_first_pages(scope: &mut v8::PinScope<'_, '_>) {
+        run(scope, "globalThis.kept = []");
+        let program = "kept.push(Array.from({ length: 5000 }, () => Object.create({}))); 0";
+        run(scope, program);
+        scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Full);
         run(scope, program);
     }
 
@@ -680,18 +707,77 @@ mod tests {
         }
         let have_one_class = in_a_run(
             || {},
-            |scope, control| {
+            |scope, _| {
                 let program =
                     "const kept = Array.from({ length: 2000 }, (_, i) => ({ ['n' + i]: null }));
                     const heirs = kept.map((it) => Object.setPrototypeOf({}, it));
                     [0, 1].map(() => { const it = {}; it.one = null; return it; })";
                 let made = run(scope, program).cast::<v8::Array>();
                 let [one, same] = [0, 1].map(|at| made.get_index(scope, at).unwrap().cast());
-                codec::walk(scope, control, |_| {});
+                assert!(super::check(scope));
                 words::have_one_class(one, same)
             },
         );
         assert!(!have_one_class, "the program has to reach the bound");
+    }
+
+    /// The words are tried with objects made in the program's isolate. Whoever has no use for them, or is being stopped, does
+    /// not pay for that.
+    #[test]
+    fn the_words_are_tried_only_when_they_are_read() {
+        if !is_alone("classes::tests::the_words_are_tried_only_when_they_are_read") {
+            return;
+        }
+        let [few, many] = [NO_LOOK_FIRST - 2, 100].map(|count| {
+            format!("Object.fromEntries(Array.from({{ length: {count} }}, (_, i) => ['n' + i, {{ a: 1 }}]))")
+        });
+        assert_eq!(are_tried_after([few, many]), [false, true]);
+    }
+
+    #[test]
+    fn the_words_are_tried_too_when_the_class_of_an_array_is_read() {
+        if !is_alone("classes::tests::the_words_are_tried_too_when_the_class_of_an_array_is_read") {
+            return;
+        }
+        let [few, many] = [NO_LOOK_FIRST - 1, NO_LOOK_FIRST]
+            .map(|count| format!("Array.from({{ length: {count} }}, () => 1)"));
+        assert_eq!(are_tried_after([few, many]), [false, true]);
+    }
+
+    /// Reads these values, and says after each whether the words have been tried in this process.
+    fn are_tried_after(programs: [String; 2]) -> [bool; 2] {
+        in_a_run(
+            || {},
+            move |scope, control| {
+                programs.map(|program| {
+                    let value = run(scope, &program);
+                    codec::walk(scope, control, |values| {
+                        let value = values.own(value);
+                        write_value(&mut Vec::new(), values, &value, u32::MAX).unwrap();
+                    });
+                    super::CHECK.is_completed()
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn the_words_are_not_tried_in_a_run_that_is_stopped() {
+        if !is_alone("classes::tests::the_words_are_not_tried_in_a_run_that_is_stopped") {
+            return;
+        }
+        in_a_run(
+            || {},
+            |scope, control| {
+                let many = run(scope, "Array.from({ length: 100 }, () => ({ a: 1 }))");
+                control.stop(Stop::Limit(Limit::Wall));
+                let end = codec::walk(scope, control, |values| {
+                    let many = values.own(many);
+                    write_value(&mut Vec::new(), values, &many, u32::MAX)
+                });
+                assert!(end.is_err() && !super::CHECK.is_completed());
+            },
+        );
     }
 
     /// Random programs, ordinary and hostile. What crosses must not depend on what was read before it: the same bytes with the
@@ -723,8 +809,11 @@ mod tests {
                         let mut message = Vec::new();
                         let end = codec::walk(scope, control, |values| {
                             values.classes.no_look = no_look;
-                            // The usual way does without any word of V8's memory, so each element is asked for too.
-                            values.classes.are_tried = no_look != u32::MAX;
+                            if no_look == u32::MAX {
+                                // Without any word of V8's memory, so V8 is asked about each element too.
+                                values.classes.ask_first = u32::MAX;
+                                values.classes.are_tried = false;
+                            }
                             let value = values.own(value);
                             let end = write_value(&mut message, values, &value, most);
                             known += values.classes.known;

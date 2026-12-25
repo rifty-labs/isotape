@@ -146,8 +146,8 @@
 //! macOS has no filter that a process writes for itself, but a sandbox with rules by name,
 //! `sandbox_init`. Browsers stand on it. Apple calls it deprecated, does not document its language and does
 //! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
-//! lock out before it returns: a file and a socket have to be refused; a new thread has to be able to
-//! sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
+//! lock out before it returns: a file and a socket have to be refused, for the file SIGSYS has to come as well; a new thread has
+//! to be able to sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
 //! to wait for its word with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
 //!
 //! The lock consists of
@@ -170,7 +170,7 @@
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
 //!
 //! A forbidden call ends the process by SIGSYS and one line, as on Linux. The line has no path, and it
-//! can be wrong about the call: macOS tells the main thread, whichever thread it was. The log of the
+//! can be wrong about the call: macOS tells the process and not the thread that made it. The log of the
 //! system has it right, and the line has the command that asks it. Some acts only get an error, because
 //! the call itself is needed or macOS does not ask about it by its number: a signal to another process,
 //! a question about another process. For a process that does not exist `kill` answers just that.
