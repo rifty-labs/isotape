@@ -12,36 +12,38 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use mach2::kern_return::{KERN_SUCCESS, kern_return_t};
+use mach2::port::MACH_PORT_RIGHT_SEND;
+use mach2::traps::mach_task_self;
+
+use super::ports::{mach_port_get_refs, mach_port_type};
 use super::report::{expect_one, has_come};
 use crate::Unavailable;
 
 /// So many milliseconds the signal may take. It was there at once each time we looked.
 const TOLD_WITHIN: u32 = 200;
 
+/// "Denied by security policy", from the kernel's `osfmk/mach/kern_return.h`.
+const KERN_DENIED: kern_return_t = 53;
+
 pub(super) fn run() -> Result<(), Unavailable> {
-    expect_one();
-    // SAFETY: the path ends in zero.
-    let file = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY) };
-    is_refused(
-        file,
-        "a file could be opened",
-        "opening a file fails, but not because it is forbidden",
+    // One call of each list of the profile, and one that no rule names. So what refuses it is the rule for all that is
+    // not in the list.
+    is_told(
+        a_file_is_refused,
+        "no file can be opened, as it should be, but the signal SIGSYS that has to come with that did not come",
     )?;
-    // Without it an honest worker would go on after a call that is not in the profile, with an error that may change what
-    // it does, and nobody would hear of it.
-    if !has_come(TOLD_WITHIN) {
-        return Err(Unavailable::Check(
-            "no file can be opened, as it should be, but the signal SIGSYS that has to come with that did not come",
-        ));
-    }
+    is_told(
+        a_mach_call_is_refused,
+        "a forbidden call to the kernel's Mach part is refused, but the signal SIGSYS that has to come with that did \
+         not come",
+    )?;
+    is_told(
+        a_routine_is_refused,
+        "a forbidden routine of the kernel is refused, but the signal SIGSYS that has to come with that did not come",
+    )?;
     // This one gets an error and no signal, see the profile.
-    // SAFETY: takes no pointers.
-    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    is_refused(
-        socket,
-        "a socket could be made",
-        "making a socket fails, but not because it is forbidden",
-    )?;
+    a_socket_is_refused()?;
     let works = std::thread::Builder::new()
         .spawn(|| {
             std::thread::sleep(Duration::from_millis(1));
@@ -54,6 +56,85 @@ pub(super) fn run() -> Result<(), Unavailable> {
         Err(Unavailable::Check(
             "a new thread could not sleep and handle a fault",
         ))
+    }
+}
+
+/// That a call is refused, and that the process hears of it. `is_refused` makes the call; `silent` says that no signal came.
+fn is_told(
+    is_refused: impl FnOnce() -> Result<(), Unavailable>,
+    silent: &'static str,
+) -> Result<(), Unavailable> {
+    expect_one();
+    is_refused()?;
+    // Without it an honest worker would go on after a call that is not in the profile, with an error that may change what
+    // it does, and nobody would hear of it.
+    if has_come(TOLD_WITHIN) {
+        Ok(())
+    } else {
+        Err(Unavailable::Check(silent))
+    }
+}
+
+fn a_file_is_refused() -> Result<(), Unavailable> {
+    // SAFETY: the path ends in zero.
+    let file = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY) };
+    is_refused(
+        file,
+        "a file could be opened",
+        "opening a file fails, but not because it is forbidden",
+    )
+}
+
+fn a_socket_is_refused() -> Result<(), Unavailable> {
+    // SAFETY: takes no pointers.
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    is_refused(
+        socket,
+        "a socket could be made",
+        "making a socket fails, but not because it is forbidden",
+    )
+}
+
+/// Asks what kind of right the process has to itself. If that is not refused it does no harm.
+fn a_mach_call_is_refused() -> Result<(), Unavailable> {
+    let mut kind = 0;
+    // SAFETY: `kind` is alive.
+    let answer = unsafe {
+        let this = mach_task_self();
+        mach_port_type(this, this, &mut kind)
+    };
+    is_denied(
+        answer,
+        "a forbidden call to the kernel's Mach part went through",
+        "a forbidden call to the kernel's Mach part fails, but not because it is forbidden",
+    )
+}
+
+/// Asks how many rights the process has to itself, by message. If that is not refused it does no harm.
+fn a_routine_is_refused() -> Result<(), Unavailable> {
+    let mut refs = 0;
+    // SAFETY: `refs` is alive.
+    let answer = unsafe {
+        let this = mach_task_self();
+        mach_port_get_refs(this, this, MACH_PORT_RIGHT_SEND, &mut refs)
+    };
+    is_denied(
+        answer,
+        "a forbidden routine of the kernel could be called",
+        "calling a forbidden routine of the kernel fails, but not because it is forbidden",
+    )
+}
+
+/// The same as [`is_refused`] for the Mach part of the kernel, which has numbers of its own.
+fn is_denied(
+    answer: kern_return_t,
+    done: &'static str,
+    other: &'static str,
+) -> Result<(), Unavailable> {
+    match answer {
+        KERN_DENIED => Ok(()),
+        KERN_SUCCESS => Err(Unavailable::Check(done)),
+        _ => Err(Unavailable::Check(other)),
     }
 }
 
@@ -110,16 +191,51 @@ fn comes_back_from_a_fault() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::report::{ONE_AT_A_TIME, install};
     use super::*;
 
-    fn said(descriptor: c_int, error: c_int) -> &'static str {
-        // SAFETY: the place is this thread's.
-        unsafe { *libc::__error() = error };
-        match is_refused(descriptor, "done", "other") {
+    fn words(result: Result<(), Unavailable>) -> &'static str {
+        match result {
             Ok(()) => "refused",
             Err(Unavailable::Check(what)) => what,
             Err(error) => panic!("{error}"),
         }
+    }
+
+    fn said(descriptor: c_int, error: c_int) -> &'static str {
+        // SAFETY: the place is this thread's.
+        unsafe { *libc::__error() = error };
+        words(is_refused(descriptor, "done", "other"))
+    }
+
+    /// Nothing is refused here, because the tests have no lock.
+    #[test]
+    fn what_goes_through_is_found_in_each_list() {
+        assert_eq!(words(a_file_is_refused()), "a file could be opened");
+        assert_eq!(words(a_socket_is_refused()), "a socket could be made");
+        let mach = words(a_mach_call_is_refused());
+        assert_eq!(
+            mach,
+            "a forbidden call to the kernel's Mach part went through"
+        );
+        let routine = words(a_routine_is_refused());
+        assert_eq!(routine, "a forbidden routine of the kernel could be called");
+        assert_eq!(words(is_denied(KERN_DENIED, "done", "other")), "refused");
+        assert_eq!(words(is_denied(4, "done", "other")), "other");
+    }
+
+    /// macOS cannot be told to refuse without the signal, so the test takes the place of the call.
+    #[test]
+    fn a_refusal_without_the_signal_is_not_enough() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap();
+        install().unwrap();
+        assert_eq!(words(is_told(|| Ok(()), "silent")), "silent");
+        let raises = || {
+            // SAFETY: the process has the handler, and the signal is expected.
+            assert_eq!(unsafe { libc::raise(libc::SIGSYS) }, 0);
+            Ok(())
+        };
+        assert_eq!(words(is_told(raises, "silent")), "refused");
     }
 
     #[test]
