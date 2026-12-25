@@ -220,6 +220,8 @@ impl Program {
     ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
     /// - The thread of the program gives back the memory that it has kept before it takes another program. Else that
     ///   stays for the next one, or for a second.
+    /// - V8 gets the memory for an `ArrayBuffer` filled with zeros, also where it is about to fill it itself. If it ever
+    ///   left a gap there, the program would read what another had in this memory.
     ///
     /// ```
     /// # use isotape_core::Program;

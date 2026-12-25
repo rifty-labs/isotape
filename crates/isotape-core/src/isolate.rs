@@ -166,7 +166,7 @@ impl RunIsolate {
             Some(_) => counts::isolate_from_a_state,
             None => counts::isolate,
         };
-        Self::make(&program.limits, running, share, snapshot, make)
+        Self::make(&program.limits, running, share, snapshot, make).of(program)
     }
 
     /// One whose state can be stored. Only [`into_blob`](Self::into_blob) may end it: V8 has no other
@@ -192,10 +192,15 @@ impl RunIsolate {
     }
 
     /// `blank` was made for the limits of the run, and nothing of any program has been in it.
-    pub(crate) fn from_blank(blank: Blank, running: Arc<Running>, share: Rc<Share>) -> Self {
+    pub(crate) fn from_blank(
+        blank: Blank,
+        program: &Program,
+        running: Arc<Running>,
+        share: Rc<Share>,
+    ) -> Self {
         let memory = malloc::Owner::enter(running.control.memory.clone());
         let heap = share.enter();
-        Self::bind(blank, running, share, memory, heap)
+        Self::bind(blank, running, share, memory, heap).of(program)
     }
 
     /// From here on what the isolate does is the run's.
@@ -242,9 +247,11 @@ impl RunIsolate {
         }
     }
 
-    /// See [`Budget::is_of_one_tenant`].
-    pub(crate) fn is_of_one_tenant(&self) {
-        self.watched.array_buffers.is_of_one_tenant();
+    fn of(self, program: &Program) -> Self {
+        if !program.among_strangers {
+            self.watched.array_buffers.leave_out_zeros();
+        }
+        self
     }
 
     /// Objects on the heap, garbage included.

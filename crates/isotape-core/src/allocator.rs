@@ -110,15 +110,17 @@ impl Budget {
         })
     }
 
-    /// All that was in this process before is of the tenant whose program this is. So V8 may get memory as it is where
-    /// it asks for some that it fills.
-    pub(crate) fn is_of_one_tenant(&self) {
+    /// For a program that is not [among strangers](crate::Program::among_strangers): all that was in this process before
+    /// is of its own tenant. So V8 may get memory as it is where it asks for some that it fills.
+    pub(crate) fn leave_out_zeros(&self) {
         self.gives_zeros.store(false, Ordering::Relaxed);
     }
 
-    /// For memory that `body` asks V8 for and that we fill, or give back unread.
+    /// For memory that `body` asks V8 for and that we fill, or give back unread. No code of the program may run in
+    /// `body`: what V8 asks for there has no zeros either.
     pub(crate) fn without_zeros<R>(&self, body: impl FnOnce() -> R) -> R {
-        let before = self.gives_zeros.swap(false, Ordering::Relaxed);
+        let before = self.gives_zeros.load(Ordering::Relaxed);
+        self.gives_zeros.store(false, Ordering::Relaxed);
         let result = body();
         self.gives_zeros.store(before, Ordering::Relaxed);
         result
@@ -248,7 +250,8 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
             // SAFETY: as in `allocate`, whose requirements are the same.
             return unsafe { allocate(budget, len) };
         }
-        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. Whoever asked fills it before anybody reads it.
+        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. Whoever asked fills it before anybody reads it,
+        // or gives it back unread.
         budget.allocate(len, |size| unsafe { libc::malloc(size) })
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
@@ -278,22 +281,29 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counts;
     use crate::engine;
-    use crate::isolate::watched;
-    use crate::run::tests::in_a_run;
+    use crate::isolate::{Blank, RunIsolate, watched};
+    use crate::program::Program;
+    use crate::run::tests::on_a_thread;
+    use std::sync::mpsc;
 
-    /// Whether V8 gets a byte that was in a buffer before, where it asks for one that it means to fill.
-    fn has_old_bytes(scope: &mut v8::PinScope<'_, '_>) -> bool {
-        // A small one, one of many pages, and one for which the system is asked.
-        [64, 100_000, 3 << 20].into_iter().any(|len| {
+    /// Whether V8 gets bytes that were in a buffer before, where it asks for one that it means to fill: a small one, and
+    /// one of many pages. For far larger ones the system is asked each time, so there is nothing to find.
+    fn has_old_bytes(scope: &mut v8::PinScope<'_, '_>) -> [bool; 2] {
+        [64, 100_000].map(|len| {
             let fill = |_| {
                 let store = v8::ArrayBuffer::new_backing_store(scope, len);
                 store.iter().for_each(|byte| byte.set(0xaa));
                 store
             };
-            drop((0..8).map(fill).collect::<Vec<_>>());
+            let mut filled: Vec<_> = (0..9).map(fill).collect();
+            // It stays, else the memory of the others could go back to the system.
+            let _last = filled.pop();
+            drop(filled);
             let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
-            // SAFETY: the memory was written to, by `calloc` or above.
+            // SAFETY: this may read bytes that nobody has written. They are read one by one through a `Cell`, and any
+            // value will do.
             let again = |_| unsafe {
                 v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none).unwrap()
             };
@@ -308,18 +318,47 @@ mod tests {
     #[test]
     fn v8_gets_old_bytes_only_for_a_program_alone_in_its_process() {
         engine::start(engine::abort);
-        in_a_run(
-            || (),
-            |scope, _| {
-                assert!(!has_old_bytes(scope));
+        for (is_ahead, is_shared) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (says, said) = mpsc::channel();
+            on_a_thread(move |running| {
+                let mut program = Program::new("");
+                if is_shared {
+                    program = program.among_strangers();
+                }
+                let share = running.share().unwrap();
+                let mut isolate = if is_ahead {
+                    let limits = &program.limits;
+                    let blank = Blank::ahead(limits.heap_bytes, limits.array_buffer_bytes);
+                    RunIsolate::from_blank(blank, &program, running.clone(), share)
+                } else {
+                    RunIsolate::new(&program, running.clone(), share)
+                };
+                v8::scope!(let scope, &mut isolate.isolate);
+                let context = counts::context(scope);
+                let scope = &mut v8::ContextScope::new(scope, context);
                 let budget = watched(scope).array_buffers.clone();
-                // Those that we fill.
-                assert!(budget.without_zeros(|| has_old_bytes(scope)));
-                assert!(!has_old_bytes(scope));
-                budget.is_of_one_tenant();
-                assert!(has_old_bytes(scope), "else this test would see none anyway");
-            },
-        );
+                let before = has_old_bytes(scope);
+                let ours = budget.without_zeros(|| has_old_bytes(scope));
+                says.send([before, ours, has_old_bytes(scope)]).unwrap();
+            });
+            let [before, ours, after] = said.recv().unwrap();
+            // The system's `malloc` on macOS may clear what it gets back, so there one of the two is enough.
+            let is_old = |found: [bool; 2]| {
+                found == [true; 2] || cfg!(target_os = "macos") && found[0] | found[1]
+            };
+            assert!(is_old(ours), "else this test would see none anyway");
+            for found in [before, after] {
+                let is_right = if is_shared {
+                    found == [false; 2]
+                } else {
+                    is_old(found)
+                };
+                assert!(
+                    is_right,
+                    "ahead: {is_ahead}, shared: {is_shared}, {found:?}"
+                );
+            }
+        }
     }
 
     #[test]

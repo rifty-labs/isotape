@@ -497,7 +497,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         let (mut isolate, start) = match spare {
             Some(Spare { context, blank }) => {
                 share.has_isolate();
-                let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
+                let isolate =
+                    RunIsolate::from_blank(blank, &program, running.clone(), share.clone());
                 (isolate, Start::Open(context))
             }
             None => {
@@ -506,9 +507,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Made(room))
             }
         };
-        if !program.among_strangers {
-            isolate.is_of_one_tenant();
-        }
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
