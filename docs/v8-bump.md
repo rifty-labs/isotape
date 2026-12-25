@@ -59,15 +59,28 @@ from the libraries to the settings, is that of rusty_v8 at the tag of our crate.
   those in `tools.json`. rusty_v8 itself does not look at them.
 - The build has no network. The libraries come by the commits that rusty_v8 names, its crates by its `Cargo.lock`.
 - Everything is built twice, on two machines, and one byte that differs stops the release.
-- Only the last job may write, only on `main`, started by hand, and it runs nothing that was built or checked out.
-- GitHub signs which workflow and commit made each file: `gh attestation verify <file> -R rifty-labs/isotape`.
+- Only the last job may write. It is started by hand on `main`, and runs nothing that was built or checked out.
+- GitHub signs which workflow, branch and commit made each file. Ask for all of it: with `-R` alone, a file that another
+  branch has made passes too.
+
+  ```
+  gh attestation verify <file> -R rifty-labs/isotape --signer-workflow rifty-labs/isotape/.github/workflows/v8.yml --source-ref refs/heads/main
+  ```
 - The files are in a release of this repository, `v8-<version>`. Nobody can change it, administrators included. One could
   delete it, but never put another one in its place ([releasing.md](releasing.md#releases-on-github)).
 
-**What nothing makes sure of.** Both twins start from the same image of GitHub, with its Python and rustup: what is wrong there
-is wrong in both. rustup takes the Rust compiler for rusty_v8's own build script by version, over HTTPS. And whoever can put a
-commit on `main` can change the build. The history then shows it, and the hashes that isotape asks for do not change by
-themselves.
+**What nothing makes sure of**
+
+- Both twins start from the same image of GitHub: what is wrong there is wrong in both. From it come Python, rustup, the headers
+  of Linux's C library and, on a Mac, Apple's SDK. No hash of ours compares them.
+- Two things are taken by name or version while the job runs: rustup gets the Rust compiler for rusty_v8's own build script, and
+  `apt-get` gets `libglib2.0-dev` with what it needs, which V8's scripts ask for.
+- After the comparison the files go through two machines that have no twin: the one that compares and the one that releases.
+- Whoever can push to this repository, to any branch, can change the workflow there, or make a release called `v8-…` by hand. The
+  command above says no to its files.
+- Whoever can put a commit on `main` can change the build. The history then shows it.
+
+In each case the hashes that isotape asks for do not change by themselves.
 
 ### The next V8
 
@@ -80,6 +93,7 @@ themselves.
    ninja changed, `fetch-tools.py` stops, and `tools.json` needs the new version and hashes.
 4. Push a branch. The workflow builds everything and releases nothing. One to two hours.
 5. After the merge, start the workflow `V8` on `main`. It builds once more and makes the release.
+6. Take the hashes for isotape only from files that the `gh attestation verify` above says yes to.
 
 ### What stays open
 

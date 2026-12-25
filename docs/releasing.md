@@ -168,7 +168,7 @@ notes can still be edited. So make a draft, add everything, look at it, and publ
 deleted, but [its tag cannot be used again](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases):
 the next one needs another name. `gh release verify <tag>` says whether a release is such a one.
 
-The ones called `v8-…` are not isotape. They have the V8 that isotape is built with: [v8-bump.md](v8-bump.md#our-own-build-of-v8).
+The ones called `v8-…` are not isotape. They have the V8 that we build for it: [v8-bump.md](v8-bump.md#our-own-build-of-v8).
 
 ## Crash reports
 

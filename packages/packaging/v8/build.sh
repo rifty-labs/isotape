@@ -17,7 +17,7 @@ case $kind in
   plain) features=() name= ;;
   *) echo "ptrcomp or plain, not $kind" >&2; exit 64 ;;
 esac
-# The build has no network: whatever it takes is here before, and was compared.
+# The build has no network: whatever it takes is here before. docs/v8-bump.md says what of it nobody has compared.
 case $(uname -sm) in
   "Linux x86_64") target=x86_64-unknown-linux-gnu offline=(unshare --map-current-user --net) ;;
   "Darwin arm64") target=aarch64-apple-darwin offline=(sandbox-exec -p '(version 1)(allow default)(deny network*)') ;;

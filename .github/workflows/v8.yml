@@ -61,7 +61,8 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  # The files of the release. Whoever has changed one machine has changed one twin.
+  # The files of the release. Whoever has changed one machine that builds has changed one twin. This machine and the next have
+  # none: docs/v8-bump.md.
   compare:
     needs: build
     runs-on: ubuntu-24.04
@@ -114,18 +115,21 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*
-      # A draft first: after it is published GitHub takes no more files, and changes none.
+      # After it is published GitHub takes no more files, and changes none. So `gh` makes a draft, adds everything, and publishes
+      # that one, or deletes it if a file fails. A draft that an earlier run has left stays as it is.
       - run: |
           cat > notes.md <<'TEXT'
-          The V8 that isotape is built with. **This is no release of isotape**, and nothing here is meant for others to use.
+          A build of V8 for isotape. **This is no release of isotape**, and nothing here is meant for others to use.
 
           V8's own sources and four small patches of Deno, none of ours, built by `.github/workflows/v8.yml` at the commit of
           this tag. Everything was built twice, on two machines, with the same bytes as the result. The files `sources_….txt`
-          name the commit of each library. Who made a file, and from what: `gh attestation verify <file> -R rifty-labs/isotape`.
-          More in `docs/v8-bump.md`.
+          name the commit of each library. More in `docs/v8-bump.md`. Whether a file is from that workflow on `main`:
+
+          ```
+          gh attestation verify <file> -R rifty-labs/isotape --signer-workflow rifty-labs/isotape/.github/workflows/v8.yml --source-ref refs/heads/main
+          ```
           TEXT
-          gh release create "$TAG" release/* --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "V8 ${TAG#v8-}, for building isotape" --notes-file notes.md
-          gh release edit "$TAG" --draft=false
+          gh release create "$TAG" release/* --prerelease --latest=false --target "$GITHUB_SHA" --title "V8 ${TAG#v8-}, for building isotape" --notes-file notes.md
       - name: What is there now is what was built, and nobody can change it
         run: |
           there=$(gh api "repos/$GH_REPO/releases/tags/$TAG")
