@@ -58,6 +58,7 @@ pub(crate) fn run(job: Job) -> io::Result<()> {
 /// `emptied` is for the test: it is called when the thread has waited for `idle_after` and has given back its blocks.
 fn wait(jobs: &Receiver<Job>, idle_after: Duration, emptied: impl FnOnce()) -> Job {
     jobs.recv_timeout(idle_after).unwrap_or_else(|_| {
+        // Not in turn: this thread is in the list, so a run can be waiting for it already.
         malloc::empty_cache();
         emptied();
         jobs.recv().expect("the thread holds a sender itself")
@@ -103,5 +104,27 @@ mod tests {
         // On a thread for runs, or it would empty its cache while it fills it.
         run(Box::new(test)).unwrap();
         hears.recv().expect("the thread says what went wrong");
+    }
+
+    /// Its next run can be another tenant's than those whose threads empty their caches.
+    #[test]
+    fn a_thread_that_can_be_given_a_run_waits_for_no_turn() {
+        engine::start(engine::abort);
+        let (says, hears) = mpsc::channel();
+        let mut heard = None;
+        malloc::keep_the_turn(|| {
+            let idle = move || {
+                let (sender, jobs) = mpsc::channel::<Job>();
+                let come = || {
+                    says.send(()).unwrap();
+                    sender.send(Box::new(|| ())).unwrap();
+                };
+                wait(&jobs, Duration::ZERO, come)();
+            };
+            run(Box::new(idle)).unwrap();
+            // Only so that the test ends if it does wait.
+            heard = Some(hears.recv_timeout(Duration::from_secs(20)));
+        });
+        assert_eq!(heard, Some(Ok(())));
     }
 }

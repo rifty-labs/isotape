@@ -53,7 +53,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::outcome::Limit;
-use crate::{engine, isolate, watchdog};
+use crate::{counts, engine, isolate, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -808,8 +808,7 @@ fn freed(block: *mut c_void) {
         match owner::count() {
             NEVER => {}
             EMPTY_AFTER.. => {
-                // Not in turn: V8 needs this thread, and it keeps little.
-                source::empty_cache();
+                empty_cache();
                 owner::set_count(1);
             }
             count => owner::set_count(count + 1),
@@ -910,17 +909,35 @@ pub(crate) fn empties_by_itself() {
 }
 
 /// Gives back the blocks that this thread has freed and keeps. Without [`cache_per_thread`] there are none.
+pub(crate) fn empty_cache() {
+    source::empty_cache();
+}
+
+/// [`empty_cache`] after a run, and counts it. Not for a thread that can be given a run meanwhile, which would wait too.
 ///
 /// One thread after the other: `malloc` holds its lock for all blocks of one size, and when several threads want it for that,
 /// one that needs a single block meanwhile seldom gets it. With 8 full caches at once its longest wait was 10 to 30 ms, and 1.5
 /// to 8 in turn, while all 8 were empty equally soon.
-pub(crate) fn empty_cache() {
-    static TURNS: Turns = Turns::new();
-    TURNS.take(LONGEST_WAIT, source::empty_cache);
+pub(crate) fn empty_cache_after_run() {
+    TURNS.take(LONGEST_WAIT, empty_cache);
+    counts::cache_emptied();
 }
 
+static TURNS: Turns = Turns::new();
+
 /// Longer than 8 full caches take. A thread that has waited so long goes on without its turn: no other can keep it for ever.
-const LONGEST_WAIT: Duration = Duration::from_millis(100);
+/// Unit tests see who waits by that it does not go on.
+const LONGEST_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(3600)
+} else {
+    Duration::from_millis(100)
+};
+
+/// For tests: does `work` while each thread that wants to empty its cache in turn has to wait.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn keep_the_turn(work: impl FnOnce()) {
+    TURNS.take(LONGEST_WAIT, work);
+}
 
 struct Turns {
     taken: Mutex<bool>,

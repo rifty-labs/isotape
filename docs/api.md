@@ -664,7 +664,7 @@ Whole numbers:
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. One
   written for this brought its process to 1.4 GB with the default limits, and there may be worse.
   The [small blocks that are kept for a while](#placement) come on top, with the memory around them: at worst about 620 MiB
-  in one process, on a Mac 2.1 GiB, by calculation.
+  in one process, on a Mac 2 GiB, by calculation.
   isotape does not bound this yet, but for a [last resort](#when-memory-runs-out). If you run hostile code, put one limit around your service and its
   worker processes together, and leave enough for the rest of the machine. It has to cover swap too, or they can fill
   that. With Docker, `--memory 4g --memory-swap 4g` gives a container 4 GiB and no swap; for a service of systemd it is
@@ -1313,14 +1313,16 @@ next `input`.
   once by default, that is 250 MiB, on a Mac 830. It can be more, because it counts for each thread: you have the result of
   a run before it is cleaned up, and the next ones can begin on other threads then, several of them if a large heap takes
   long to clean up. A tenant can keep that up for as long as it goes on. What bounds it is the room for heaps in a process:
-  about 20 threads at the default `heapMiB`, so 620 MiB, on a Mac 2.1 GiB, and more with a smaller one. What a program that
+  about 20 threads at the default `heapMiB`, so 620 MiB, on a Mac 2 GiB, and more with a smaller one. Those that are just
+  giving their blocks back come on top. What a program that
   [does not stop](#limits) keeps goes with its process.
 - To give these blocks back takes a moment, at most 1664 of them with the memory around each. It took less than 0.1 ms, or
   up to 8 ms when a program had arranged it so. That was measured on a rented Linux machine, so take it as a hint and not as
   a bound. No run of another tenant begins with it, and it is not on the `cpuMs` of the run. But a run that
   needs memory from `malloc` meanwhile can wait almost as long, partly on its own `cpuMs`. **In `'shared-process'` a
   hostile tenant can make the others wait so after each of its runs.** If several end at once, their threads give the
-  blocks back one after the other, so that others get a turn in between. With 8 at once, all arranged so, that took some
+  blocks back one after the other, so that others get a turn in between. A thread waits 100 ms for that at most, so with
+  more than about a dozen the last ones go together. With 8 at once, all arranged so, that took some
   40 to 70 ms in all on rented machines, and the longest single wait of a neighbour was 12 ms. There the
   smallest runs also take some 5% more processor time.
 - V8's own threads free buffers for all programs of a process, and keep small blocks too. There are as many as the machine
