@@ -339,6 +339,10 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   start(run: Run): void {
+    this.#room.start(() => this.#start(run));
+  }
+
+  #start(run: Run): void {
     const { code, modules, environment, hostNames, input, limits } = run.request;
     const tenant = this.#tenant(run.request.tenant);
     const sources = [code, ...modules.map(([, source]) => source)];
@@ -527,12 +531,13 @@ export class WorkerProcess implements ChildOwner, Place {
       const id = this.#owner.ids.take();
       const frames = this.#child.session.loadText(id, source);
       // The tenant is kept as long as the text, and its name can be long.
-      let size = Math.max(TEXT_OVERHEAD, 2 * tenant.name.length);
-      for (const frame of frames) for (const piece of frame) size += piece.length;
+      let sent = 0;
+      for (const frame of frames) for (const piece of frame) sent += piece.length;
+      const size = sent + Math.max(TEXT_OVERHEAD, 2 * tenant.name.length);
       const message = this.#child.outbox.send(frames, []);
       let own = copyOf(source);
       // Cut out of a string with wider characters it still takes two bytes for each. It was sent with one, and `size` has that.
-      if (size < 2 * own.length && !v8.isStringOneByteRepresentation(own)) own = Buffer.from(own, "latin1").toString("latin1");
+      if (sent < 2 * own.length && !v8.isStringOneByteRepresentation(own)) own = Buffer.from(own, "latin1").toString("latin1");
       text = { tenant, key: typeof key === "string" ? own : key, id, source: own, size, message, unsent: 0 };
       tenant.textBytes += size;
       this.#keep(text);

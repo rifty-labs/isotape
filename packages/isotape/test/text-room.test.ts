@@ -1,5 +1,6 @@
 /** What the service itself keeps of source texts, in all its processes: docs/api.md, "Placement". Counts, on real workers. */
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { test, type TestContext } from "node:test";
 import * as v8 from "node:v8";
 import { Isotape, type IsotapeOptions } from "isotape";
@@ -12,7 +13,7 @@ import { Starter } from "../src/starter.ts";
 import { TextRoom, textRoom } from "../src/text-room.ts";
 import { watchSteps } from "./holds.ts";
 
-const time = { timeout: 120_000 };
+const time = { timeout: 30_000 };
 const KIB = 1024;
 
 /** Pools whose service has so much room, and the texts that a run has sent. */
@@ -94,14 +95,47 @@ test("a text that takes two bytes a character counts so", time, async (t) => {
 
 test("a text cut out of one with wider characters is kept with one byte a character, as it is counted", time, async (t) => {
   const { room, run } = withRoom(t, 1000 * KIB, {});
-  const code = `я${program("cut", 300 * KIB)}`.slice(1);
+  const code = `я${program("cut", 200 * KIB)}`.slice(1);
   assert.equal(v8.isStringOneByteRepresentation(code), false);
-  assert.equal(await run("a", code), 1);
-  const [text] = room.state.shares.get("a")!.texts.keys();
-  assert.equal(text!.source, code);
-  assert.equal(v8.isStringOneByteRepresentation(text!.source), true);
-  assert.equal(await run("a", code), 0);
+  // A long name counts too, and must not hide what the text takes.
+  for (const tenant of ["a", "b".repeat(200 * KIB)]) {
+    assert.equal(await run(tenant, code), 1);
+    const [text] = room.state.shares.get(tenant)!.texts.keys();
+    assert.equal(text!.source, code);
+    assert.equal(v8.isStringOneByteRepresentation(text!.source), true);
+    assert.equal(await run(tenant, code), 0);
+  }
 });
+
+for (const [what, over] of [
+  ["a new module", { code: program("first", 700 * KIB), modules: { m: "export {}" } }],
+  ["other code", { code: program("second", 100) }],
+] as const) {
+  test(`a run with ${what} starts whole, also if another \`Isotape\` needs room in the middle of it`, time, async (t) => {
+    const { room, pools, run } = withRoom(t, 1000 * KIB, {}, {});
+    const [one, other] = pools as [Pool, Pool];
+    assert.equal(await run("a", program("first", 700 * KIB)), 1);
+    // It waits for its process. Once it is cancelled its text counts, and that of `a` has to leave.
+    const waits = new AbortController();
+    const cancelled = other.run(readRunOptions({ tenant: "b", code: program("other", 400 * KIB), signal: waits.signal }));
+    let isInside = false;
+    // Node calls this in the middle of a write.
+    const hook = createHook({
+      init(_, type) {
+        if (type !== "TickObject" || waits.signal.aborted) return;
+        isInside = true;
+        waits.abort();
+      },
+    }).enable();
+    const result = one.run(readRunOptions({ tenant: "a", ...over }));
+    hook.disable();
+    assert.ok(isInside, "nothing was written in the middle of the start");
+    assert.equal((await result).status, "ok");
+    assert.equal((await cancelled).status, "cancelled");
+    assert.ok(room.state.bytes <= room.most);
+    assert.equal(await run("a", program("third", 100)), 1);
+  });
+}
 
 test("a text that is larger than the room is sent for each run, and pushes out nobody's", time, async (t) => {
   const { run } = withRoom(t, 1000 * KIB, {});

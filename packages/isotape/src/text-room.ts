@@ -32,6 +32,8 @@ export class TextRoom {
   readonly #large = new Set<Share>();
   /** Of all tenants, the longest unused first. */
   readonly #texts = new Map<Text, Keeper>();
+  /** Starts of runs that are in the middle, of all pools. */
+  #starting = 0;
 
   constructor(most: number) {
     this.most = most;
@@ -84,12 +86,35 @@ export class TextRoom {
    * active neighbour with more than those would lose its text after every run.
    */
   makeRoom(): void {
-    while (this.#bytes > this.most) {
-      let largest: Share | undefined;
-      for (const share of this.#large) if (largest === undefined || share.bytes > largest.bytes) largest = share;
-      const [text, keeper] = (largest?.texts ?? this.#texts).entries().next().value!;
-      keeper.drop(text);
+    while (this.#starting === 0 && this.#bytes > this.most) {
+      const from = this.#giving;
+      // In one pass: each new one would go again over the gaps that the texts before have left in the map.
+      for (const [text, keeper] of from) {
+        keeper.drop(text);
+        if (this.#bytes <= this.most || this.#giving !== from) break;
+      }
     }
+  }
+
+  /**
+   * No text leaves in the middle of it. The run has chosen its texts and does not name them yet, and Node calls hooks of the
+   * service at each write: one that cancels a run of another `Isotape` would have the texts of this one dropped.
+   */
+  start(change: () => void): void {
+    this.#starting++;
+    try {
+      change();
+    } finally {
+      this.#starting--;
+      this.makeRoom();
+    }
+  }
+
+  /** Those of whom has to give way. */
+  get #giving(): Map<Text, Keeper> {
+    let largest: Share | undefined;
+    for (const share of this.#large) if (largest === undefined || share.bytes > largest.bytes) largest = share;
+    return largest?.texts ?? this.#texts;
   }
 }
 
