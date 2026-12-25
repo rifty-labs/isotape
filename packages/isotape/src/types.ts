@@ -177,9 +177,9 @@ export interface PrepareOptions {
 export interface Counts {
   /** Runs that were accepted, however they ended. */
   readonly runs: number;
-  /** Worker processes that were started for runs, the spare ones too. Not those of `prepare`. */
+  /** Starts of worker processes for runs, also of the spare ones, and also those that failed. Not those of `prepare`. */
   readonly processesStarted: number;
-  /** Idle processes that were ended before `idleProcessMs` because a new one needed their place in `maxProcesses`. */
+  /** Idle processes that were ended because a new one needed their place. */
   readonly processesEndedForOthers: number;
 }
 

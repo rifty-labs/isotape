@@ -442,6 +442,7 @@ export class Pool implements Owner, HeldOwner {
     }
     if (step.instead?.isSpareStart) {
       // From now on it is beside the others, and the run need not wait for its end.
+      this.#endedForOthers++;
       step.instead.end();
       return true;
     }

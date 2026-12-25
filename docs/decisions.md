@@ -161,4 +161,5 @@ User, 2026-12-24 (#140). One place for each 256 MiB of the machine, or of the co
 most 256. More places are what helps a service with more active tenants than places, and a fixed 64 left most of a large machine
 unused. If the memory cannot be read it is 64, as before. Price: the default differs between machines, so a service can start more processes in
 production than where it was tried, and hostile programs that do not stop can take up to four times as much on a large machine: 2,048 of them and
-not 512. `isotape.counts()` tells a service whether its number is too small.
+not 512. What idle processes keep can be four times as much too: heaps of programs that have ended, and source texts in the heap of the
+service. `isotape.counts()` tells a service whether its number is too small.
