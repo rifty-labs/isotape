@@ -768,12 +768,11 @@ Whole numbers:
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
 - **While your service reads what a program sent, every tenant waits, in both placements.** After about 4 ms of reading,
-  whatever else waits on your event loop has its turn before your service reads on. These 4 ms are for all processes together, but each has up to
-  64 KiB read in every turn, and one value is read in one go. So a high `valueBytes` lets one program hold your event loop for longer, and so do
-  several programs that send at the same time. As a hint, on GitHub's runners the slowest kinds, objects whose names or numeric keys are all different,
-  took 3 to 5 ms for each MiB of `valueBytes`: about 40 ms for one value with the default, and by that seconds with 1 GiB. With
-  the default `valueBytes`, one program that kept four calls open held the event loop for up to 17 ms at a time, and four such programs
-  of four tenants for up to 61 ms. The output of a program becomes text in one go too, up to `outputBytes`.
+  whatever else waits on your event loop has its turn before your service reads on, from all processes together. But one value is read in one go,
+  so a high `valueBytes` lets one program hold your event loop for longer. As a hint, on GitHub's runners the slowest kinds, objects whose names
+  or numeric keys are all different, took 3 to 5 ms for each MiB of `valueBytes`: about 40 ms for one value with the default, and by that seconds
+  with 1 GiB. Several programs that send at the same time do not hold it for longer than one, but each of them, and your own, waits for the others.
+  The output of a program becomes text in one go too, up to `outputBytes`.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
