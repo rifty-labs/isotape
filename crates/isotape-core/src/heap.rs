@@ -987,6 +987,11 @@ impl Share {
         true
     }
 
+    /// The isolate is gone, and its machine code with it. The rest is kept until this goes.
+    pub(crate) fn has_no_isolate_any_more(&self) {
+        self.account.javascript.end(self.slot);
+    }
+
     /// Asks V8 what is on the heap. `isolate` was made after [`enter`](Self::enter).
     pub(crate) fn held(&self, isolate: &mut v8::Isolate) -> Held {
         self.spaces(isolate).0

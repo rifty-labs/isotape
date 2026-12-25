@@ -15,6 +15,7 @@
 //! | The range is filled past [`MARK`] | [`look`], on the thread of the watchdog: the tenant with the most beyond what is guaranteed, and of its programs the one with the most, is asked to collect its garbage. If that does not help it is stopped, and then the next. |
 //! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
 //! | It sits in one long call of V8's own code | It does not hear us. After [`TO_COLLECT`] it counts as one that was not asked for that reason. |
+//! | Meanwhile a program finds no room, and has waited for long | [`HURRY`]: nobody is asked any more, and the first is stopped. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
 //! | V8 finds no room for a piece | It collects all garbage a last time, and gives the program up if it then finds none again. Before that try the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
 //!
@@ -36,7 +37,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
@@ -143,8 +144,11 @@ static BACK: AtomicUsize = AtomicUsize::new(0);
 /// The isolate is gone, so the thread came back. It is not lost any more, whoever is about to say so.
 const GONE: usize = usize::MAX;
 
-/// Where the range starts. 0 until V8 has reserved it.
+/// Where the first whole step of the range starts. 0 until V8 has reserved it.
 static START: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the last whole step ends. V8 opens nothing after that.
+static END: AtomicUsize = AtomicUsize::new(0);
 
 /// For each step of the range the slot plus one of the program it was opened for last, or 0. With [`FOLLOWS`] if it is
 /// not the first step of its piece.
@@ -162,6 +166,10 @@ static MARKED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Which program takes room now, of those that V8 has found none for: its slot plus one, or 0. The next one that waits has to see first how
 /// much that is.
 static TAKES: AtomicU8 = AtomicU8::new(0);
+
+/// A program has waited for room for half of its time. So nobody is asked to collect garbage any more before one is stopped: there
+/// is no time for that.
+static HURRY: AtomicBool = AtomicBool::new(false);
 
 /// [`OPEN`] has this once more for each time that there was room again: that can be over before the watchdog looks, or while it
 /// does. In one number, so nobody sees the room gone without having seen that it was there.
@@ -181,7 +189,8 @@ pub(crate) fn reserved(start: usize, len: usize) {
              version of the crate `v8` that it asks for",
         );
     }
-    // The system may put the range anywhere, and V8 begins with the first whole step.
+    // The system may put the range anywhere, and V8 uses only whole steps.
+    END.store((start + len) / PIECE * PIECE, Ordering::Relaxed);
     START.store(start.next_multiple_of(PIECE), Ordering::Release);
 }
 
@@ -190,7 +199,7 @@ fn steps(start: usize, len: usize) -> Option<std::ops::Range<usize>> {
     let range = START.load(Ordering::Acquire);
     let from = start
         .checked_sub(range)
-        .filter(|from| range != 0 && *from < RANGE_BYTES)?;
+        .filter(|_| range != 0 && start < END.load(Ordering::Relaxed))?;
     Some(from / PIECE..(from + len).div_ceil(PIECE).min(OWNERS.len()))
 }
 
@@ -235,7 +244,7 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
 ///
 /// For the thread of the program, which holds no lock here that another one needs to stop. Returns whether it is its turn.
 pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
-    if open() <= ENOUGH_FOR_ALL {
+    if is_enough_for_all() {
         return true;
     }
     let mine = slot as u8 + 1;
@@ -257,6 +266,9 @@ pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
     loop {
         let now = Instant::now();
         left.set(until.saturating_duration_since(now));
+        if left.get() <= LONGEST_WAIT / 2 && open() > MARK {
+            HURRY.store(true, Ordering::Relaxed);
+        }
         if is_my_turn() {
             return true;
         }
@@ -310,6 +322,11 @@ fn unmark(mark: u8) {
     if let Some(slot) = usize::from(mark & !FOLLOWS).checked_sub(1) {
         MARKED[slot].fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Whether nobody would wait for room now.
+pub(crate) fn is_enough_for_all() -> bool {
+    open() <= ENOUGH_FOR_ALL
 }
 
 /// Bytes of addresses that programs have in the range.
@@ -463,6 +480,8 @@ fn large_steps(slot: usize) -> usize {
     for (step, owner) in OWNERS.iter().enumerate() {
         let mark = owner.load(Ordering::Relaxed);
         if usize::from(mark & !FOLLOWS) != slot + 1 {
+            // If the rest of a longer piece still follows, that was closed.
+            is_closed = true;
             continue;
         }
         if mark & FOLLOWS == 0 {
@@ -470,8 +489,10 @@ fn large_steps(slot: usize) -> usize {
             let [flags, number] = [0, 1].map(|i| {
                 // SAFETY: a step with a mark was opened, so it is readable. It stays so when V8 closes it: V8 gives the memory
                 // back (`PageFreeingMode::kDiscard` in its `src/heap/code-range.cc`), but neither the addresses nor the right to
-                // read them. A step has more than two words, and starts at a multiple of 8. Others may write there
-                // meanwhile, so the reads are atomic. What they find decides about a count only.
+                // read them. A step has more than two words, and starts at a multiple of 8. If V8 has closed it and opens it
+                // again for another program, that one may write there meanwhile. V8 does so without atomics, so by the letter of the
+                // language that is a race. On the machines we build for a whole word is read or written at once. So each read
+                // finds the old word or the new one, and what it finds decides about a count only.
                 unsafe { AtomicU64::from_ptr(words.add(i)) }.load(Ordering::Relaxed)
             });
             is_closed = flags == 0 && number == 0;
@@ -498,6 +519,7 @@ pub(crate) struct Look {
 
 /// If the range is nearly full, picks a program that is to collect its garbage, or stops one.
 pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
+    let is_in_a_hurry = HURRY.swap(false, Ordering::Relaxed);
     let had_room = rooms();
     if SEEN.swap(had_room, Ordering::Relaxed) != had_room {
         for run in runs {
@@ -546,7 +568,7 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         }
         // Of these, whoever can be stopped. One that an exception has ended hears no order any more.
         let (running, holds): (Vec<_>, Vec<_>) = (codes.iter())
-            .filter(|(run, ..)| !run.control.memory.is_over() && !run.control.is_stopped())
+            .filter(|(run, ..)| !run.control.is_stopped())
             .map(|&(run, code, asked, has)| {
                 let holds = Holds {
                     tenant: run.control.memory.tenant(),
@@ -567,14 +589,14 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
         {
             return again;
         }
-        // All that have more than their part. If there is no time to ask them, the first is enough.
-        let too_much = if open <= WAIT_BELOW { usize::MAX } else { 1 };
-        let in_turn = choose::largest(&holds, too_much);
+        let has_time_to_ask = open <= WAIT_BELOW && !is_in_a_hurry;
+        // All that have more than their part.
+        let in_turn = choose::largest(&holds, usize::MAX);
         let Some(&first) = in_turn.first() else {
             return again;
         };
         let (first, _, first_asked) = running[first];
-        if open <= WAIT_BELOW {
+        if has_time_to_ask {
             // Whoever was asked before has its time first.
             let has_time = |run: &Running| {
                 let at = run.control.asked_at();
@@ -733,6 +755,9 @@ pub(crate) mod tests {
         let (first, second) = (Code::default(), Code::default());
         assert!(!opened(Some((&first, 0)), at(0) - PIECE, PIECE));
         assert!(!opened(Some((&first, 0)), at(0) + RANGE_BYTES, PIECE));
+        // V8 opens nothing in the last step, which is not whole: a part of it is not in the range, and may be somebody else's.
+        let last = RANGE_BYTES / PIECE - usize::from(whole != start);
+        assert!(!opened(Some((&first, 0)), at(last), PIECE));
         assert_eq!(open(), 0);
 
         // A page for small functions, eight large ones in a step each, and one in three.
@@ -789,6 +814,17 @@ pub(crate) mod tests {
         assert!(opened(Some((&first, 0)), at(0), 180 << 10));
         write(range, 0, [LARGE_PAGE, 1]);
         assert_eq!(MARKED[0].load(Ordering::Relaxed), 1);
+        first.end(0);
+
+        // Another thread is opening the first step of a long piece that was closed, and has not yet come to the rest.
+        assert!(opened(Some((&first, 0)), at(0), PIECE));
+        write(range, 0, [LARGE_PAGE, 1]);
+        assert!(opened(Some((&first, 0)), at(1), 3 * PIECE));
+        OWNERS[1].store(2, Ordering::Relaxed);
+        MARKED[0].fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(large_steps(0), 1);
+        assert_eq!(MARKED[0].load(Ordering::Relaxed), 1);
+        OWNERS[1].store(0, Ordering::Relaxed);
         first.end(0);
         assert_eq!(rooms(), 0, "the room was never short");
     }
@@ -1079,6 +1115,24 @@ pub(crate) mod tests {
         assert_eq!(takes(), None);
     }
 
+    /// The others are asked to collect their garbage as long as there is time.
+    #[test]
+    fn whoever_waits_does_not_hurry_the_watchdog_at_first() {
+        if !is_alone("code::tests::whoever_waits_does_not_hurry_the_watchdog_at_first") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let other = with_code(3, 1, 0, MARK / MIB + 1);
+        ONCE_IT_WAITS.set(Some(Box::new(move || {
+            // When it has looked at its time once.
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || code_of(&other).set(PIECE))));
+        })));
+        let hour = Duration::from_secs(3600);
+        assert!(wait_for_room(1, &Cell::new(hour)));
+        assert_eq!(WAITS.get(), 1);
+        assert!(!HURRY.load(Ordering::Relaxed));
+    }
+
     /// What the one before has opened is known to the next.
     #[test]
     fn nobody_goes_on_with_the_room_of_the_one_before() {
@@ -1108,6 +1162,33 @@ pub(crate) mod tests {
         has_taken(2);
         assert!(waits(3));
         assert_eq!(WAITS.get(), 1);
+    }
+
+    /// To ask one after the other can take longer than a program can wait, and its thread would be lost.
+    #[test]
+    fn nobody_is_asked_any_more_once_a_program_has_waited_for_long() {
+        if !is_alone("code::tests::nobody_is_asked_any_more_once_a_program_has_waited_for_long") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let third = MARK / MIB / 3 + 1;
+        let runs = [
+            with_code(1, 1, 0, third + 2),
+            with_code(2, 1, third + 2, third + 1),
+            with_code(3, 1, 2 * third + 3, third),
+        ];
+        let now = Instant::now();
+        assert_eq!(asks_at(&runs, now), Some(0));
+        let later = now + TO_COLLECT;
+        assert_eq!(asks_at(&runs, later), Some(1));
+        assert!(!wait_for_room(5, &Cell::new(Duration::ZERO)));
+        assert_eq!(asks_at(&runs, later), None);
+        assert_eq!(are_over(&runs), [true, false, false]);
+        // The room gets short again, and nobody waits.
+        code_of(&runs[0]).set(0);
+        assert_eq!(asks_at(&runs, later), None);
+        code_of(&runs[2]).set(2 * third * MIB);
+        assert_eq!(asks_at(&runs, later), Some(2));
     }
 
     /// Nor is it waited for longer than for its collection.

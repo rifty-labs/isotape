@@ -1295,7 +1295,8 @@ machine or one with a single processor, the form can be made a run or a few late
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
   small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more than
   160 MiB of [working memory](#limits) then: V8 needs some for the form, and could not go on without it. A program that always has
-  more is compiled in each run, as if it were new. A form that is there is used, whatever a run has on its heap.
+  more is compiled in each run, as if it were new. Nor is a form made while the programs of the process fill more than half of
+  the room for [machine code](#limits); a later run makes it then. A form that is there is used, whatever a run has on its heap.
 - **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the same
   text from others compile it each time, until you release that environment. If a text takes turns between two from the
   start, there may be no form.
@@ -1593,7 +1594,7 @@ next `input`.
   the tenant whose programs have the most beyond their parts together, and of those the program with the most. So a program within
   its part is never ended for the others, with the gaps below. One with more can be ended because of another tenant in `'shared-process'`, though not before that tenant's own
   programs as long as they have more beyond their parts together. Before that it is asked to collect its garbage, at its own cost. One
-  that does not hear that for a quarter of a second, since it is in one long call of V8, is passed over, and ended if the others have none. And
+  that does not hear that for a quarter of a second, since it is in one long call of V8, is passed over, and ended if the others have none, or as soon as a program has waited for room for a quarter of a second. And
   a tenant can bring that about again and again: each time the room gets short after 80 MiB of it were free, or 40 on arm64. Until so much was free nobody is asked twice. So a program that has collected
   can be ended when the room gets short again, whatever garbage it has by then. Two more kinds of programs end without being asked: one with more than 128 MiB on its heap, or
   that once took more than 200 milliseconds to collect all of its garbage, since it would hear only afterwards if it had to stop
@@ -1601,8 +1602,9 @@ next `input`.
   milliseconds, or 10 if there is hardly any room left, others with more than their part have to go in its place. The gaps: if what such a program keeps and the parts
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
-  The same can happen if several programs compile regular expressions with many MiB of machine code at the same moment, since V8 does not
-  hear while it compiles one. Each time that a program finds no room it waits up to half a second for those that were told to stop, or for one that
+  The same can happen to a program that finds no room while it is within 16 MiB of its own `heapMiB`: it is told to stop and does not wait. And
+  it can happen if several programs compile regular expressions with many MiB of machine code at the same moment, since V8 does not
+  hear while it compiles one. Each time that a program finds no room, now and then also for something else on its heap, it waits up to half a second for those that were told to stop, or for one that
   takes its room first, also for another tenant's. That counts for its own `wallMs`.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with
   up to twice what it has left, and be ended for that.

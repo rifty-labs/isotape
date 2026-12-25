@@ -6,6 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use isotape_protocol::Str;
 
+use crate::code;
 use crate::codec;
 use crate::counts;
 use crate::guest_error;
@@ -333,9 +334,12 @@ fn may_make_forms(isolate: &mut v8::Isolate) -> bool {
 }
 
 /// No form is begun while a run waits for the heap of this one, or the next one could. Nor if V8 could be refused memory
-/// for it: the thread is lost then, and the process goes with all runs in it.
+/// for it: the thread is lost then, and the process goes with all runs in it. Nor if the room for machine code gets short: the
+/// isolate has some, and nobody can stop it.
 fn is_room_for_a_form() -> bool {
-    heap::is_half_free() && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
+    heap::is_half_free()
+        && code::is_enough_for_all()
+        && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
 }
 
 fn each_text_once(
@@ -710,6 +714,27 @@ mod tests {
         let other = KeptText::from("export default 8");
         other.keep(&own(2), Some(&form));
         run(&other, 2);
+    }
+
+    /// Its isolate would keep what it has of that until the form is made, and nobody could stop it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_form_is_made_while_the_room_for_machine_code_gets_short() {
+        if !crate::run::tests::is_alone(
+            "modules::tests::no_form_is_made_while_the_room_for_machine_code_gets_short",
+        ) {
+            return;
+        }
+        let text = KeptText::from("export default 7");
+        let others = code::Code::default();
+        others.fill_for_tests();
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_none());
+        others.end(63);
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_some());
     }
 
     #[test]

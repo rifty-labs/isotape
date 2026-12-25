@@ -581,6 +581,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     if !has_isolate {
         return None;
     }
+    // Others may wait for that room, and what follows can take a while.
+    share.has_no_isolate_any_more();
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
@@ -2093,7 +2095,8 @@ pub(crate) mod tests {
         process.says(Said::Ended("neighbour", NOT_BEGUN));
     }
 
-    /// Else there would be room for the next run, on one more thread, and nothing would bound how many wait so.
+    /// Else there would be room for the next run, on one more thread, and nothing would bound how many wait so. But its machine code
+    /// is gone, and others may need the room.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_thread_that_waits_to_give_back_its_blocks_has_its_share_of_the_heap() {
@@ -2104,8 +2107,12 @@ pub(crate) mod tests {
         }
         let process = Process::new();
         let mut have_a_share = 0;
+        let mut code_is_open = usize::MAX;
         malloc::keep_the_turn(|| {
-            let program = Program::new("export default 1").among_strangers();
+            // V8 makes machine code for an expression when it is used once more.
+            let uses =
+                "const it = /a+b/; for (let i = 0; i < 9; i++) it.test('aab'); export default 1";
+            let program = Program::new(uses).among_strangers();
             process.start("stranger", program, Grace::USUAL, || {});
             process.says(Said::Ended("stranger", OK));
             let began = Instant::now();
@@ -2115,8 +2122,9 @@ pub(crate) mod tests {
                 std::thread::yield_now();
             }
             have_a_share = heap::how_many_run();
+            code_is_open = code::open();
         });
-        assert_eq!(have_a_share, 1);
+        assert_eq!((have_a_share, code_is_open), (1, 0));
     }
 
     /// V8 collects garbage a few times more after the stop, and nothing can interrupt it. With 1 GiB
