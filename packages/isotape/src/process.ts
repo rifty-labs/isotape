@@ -13,7 +13,7 @@ import { HEADER_BYTES } from "./protocol/wire.ts";
 import type { Link, Run } from "./run.ts";
 import { busyUntil, heapOf, type Place } from "./schedule.ts";
 import { type Shared, sharedOf } from "./shared-bytes.ts";
-import type { Ahead, Spare } from "./spare.ts";
+import type { Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
 import { numberOf } from "./tenant-number.ts";
 import { type Keeper, type Share, textRoom, type TextRoom } from "./text-room.ts";
@@ -184,8 +184,8 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   isNew = true;
   /** See `givenNow`. */
   isJustGiven = false;
-  /** For its owner: what its first run began with, if that was from an environment. */
-  beganWith: Ahead | undefined;
+  /** For its owner: whether it is known what its first run began with. */
+  isNoted = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
   /** If it is worn out: the tenant whose programs have left the most, as `numberOf` has it. Not set if the process names nobody. */

@@ -516,12 +516,7 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#owed.delete(run);
       this.#turns.started(run);
-      if (isNew) {
-        const { environment, limits } = run.request;
-        process.beganWith = environment && { state: environment, limits };
-        // The spare one. Any other counts once it is launched.
-        if (process.isLaunched) this.#noteAhead(process);
-      }
+      this.#noteAhead(process);
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
@@ -546,16 +541,24 @@ export class Pool implements Owner, HeldOwner {
     if (!process.isLaunched) return;
     this.#started++;
     if (process instanceof Spare) return;
-    // Only now: a run that cannot be sent, or is cancelled while its process waits for a place, drives out nobody and says nothing
-    // about the next tenant.
+    // Only now: a run that cannot be sent, or is cancelled while its process waits for a place, drives out nobody.
     this.#spare?.passOver();
     this.#noteAhead(process);
   }
 
-  /** A tenant has got this process. An environment that was released serves the runs called before that, and nobody new. */
-  #noteAhead({ beganWith }: WorkerProcess): void {
-    const isForNext = beganWith?.state.isForNewTenants && !beganWith.state.isReleased && this.#closing === undefined;
-    this.#ahead = isForNext ? beganWith : undefined;
+  /**
+   * The next spare one loads what the first run in this process began with. Called whenever that may be known: it is as soon as the
+   * process is launched and has a run. Those that were cancelled before that, or could not be sent, are not among its runs and say nothing.
+   */
+  #noteAhead(process: WorkerProcess): void {
+    if (process.isNoted || !process.isLaunched) return;
+    const [first] = process.runs;
+    if (first === undefined) return;
+    process.isNoted = true;
+    const { environment: state, limits } = first.request;
+    // One that was released serves the runs called before that, and nobody new.
+    const isForNext = state?.isForNewTenants && !state.isReleased && this.#closing === undefined;
+    this.#ahead = isForNext ? { state, limits } : undefined;
   }
 
   /** What becomes of a process that has nothing to do. */

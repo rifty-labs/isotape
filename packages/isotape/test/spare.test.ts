@@ -1361,6 +1361,48 @@ test("a run that is cancelled while it waits for a place does not decide what is
   for (const start of old) start.staysOn = false;
 });
 
+test("if the first run is cancelled while its process waits for a place, the next one there decides what is loaded for the next tenant", time, async (t) => {
+  for (const isCancelledFrom of [true, false]) {
+    const told = loads(t);
+    const { pool, run, started, hasSpare } = open(t, { maxProcesses: 2 });
+    const { from, id } = await prepared(pool, "globalThis.x = 1");
+    const before = started.length;
+    await Promise.all([run("a"), run("b")]);
+    assert.ok(!hasSpare() && started.length === before + 2);
+    const old = started.slice(before);
+    for (const start of old) start.staysOn = true;
+    const stop = new AbortController();
+    const cancelled = run("c", { ...(isCancelledFrom ? from : {}), signal: stop.signal });
+    const stays = run("c", isCancelledFrom ? {} : from);
+    assert.equal(pool.state.processes.size, 3, "its process waits for the end of another");
+    stop.abort();
+    assert.equal((await cancelled).status, "cancelled");
+    for (const start of old) if (start.kills > 0) await start.kill();
+    assert.equal((await stays).status, "ok");
+    await until(() => pool.state.spare?.isReady === true);
+    assert.deepEqual(told.map((load) => load.id), isCancelledFrom ? [] : [id]);
+    for (const start of old) start.staysOn = false;
+  }
+});
+
+test("a tenant whose first run could not be sent decides what is loaded next with the one that could", time, async (t) => {
+  const told = loads(t);
+  const { pool, run } = open(t);
+  const [one, two] = [await prepared(pool, "globalThis.x = 1"), await prepared(pool, "globalThis.x = 2")];
+  await run("a", one.from);
+  const loaded = await sent(pool);
+  await run("b", two.from);
+  const start = t.mock.method(Session.prototype, "start", () => {
+    throw new Error("too large");
+  });
+  await assert.rejects(run("c", one.from), { code: "ISOTAPE_VALUE_CANNOT_CROSS" });
+  start.mock.restore();
+  assert.ok(hasTenant(pool, loaded));
+  assert.equal((await run("c", one.from)).status, "ok");
+  await sent(pool);
+  assert.deepEqual(told.map(({ id }) => id), [one.id, one.id]);
+});
+
 test("two tenants who take turns with their environments cause one load for each process that is started", time, async (t) => {
   const told = loads(t);
   const { pool, run, started, spare } = open(t);
