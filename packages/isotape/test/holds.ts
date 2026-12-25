@@ -11,6 +11,7 @@ import type { WorkerProcess } from "../src/process.ts";
 import { Session } from "../src/protocol/index.ts";
 import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
+import { numberOf } from "../src/tenant-number.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -228,7 +229,7 @@ export function broken(pool: Pool): string[] {
     for (const { kind, id, bytes } of session.partial) {
       if (kind !== Kind.call && kind !== Kind.ended && kind !== Kind.taken) {
         // Once it is ready only `worn-out` can come in pieces of those that are about no run.
-        const room = isReady ? (kind === Kind.wornOut && !process.isLeaving ? WORN_OUT_ROOM : 0) : ENDED_ROOM;
+        const room = isReady ? (kind === Kind.wornOut && session.takesMore ? WORN_OUT_ROOM : 0) : ENDED_ROOM;
         must(id === 0 && bytes <= room, "a message about no run has too much room");
         continue;
       }
@@ -255,8 +256,14 @@ export function broken(pool: Pool): string[] {
     let kept = 0;
     const ids = new Set<number>();
     must(process.state.numbers.size === tenants.size, "a process has other numbers than tenants");
+    const { everSent, mostTenants } = process.state;
+    must(everSent.size < mostTenants || process.isLeaving, "a process has had as many tenants as it may and takes runs");
+    // Those that had a run on its way when the bound was reached.
+    must(everSent.size < mostTenants + maxRuns, "a process has had more tenants than it may");
     for (const [name, tenant] of tenants) {
-      must(process.state.numbers.get(tenant.number) === name, "a tenant is called what another one is");
+      must(process.state.numbers.has(tenant.number), "a tenant has a number that is free, or that of another one");
+      const wasSent = own.some(({ request, start }) => request.tenant === name && start?.sent === true);
+      must(!wasSent || everSent.get(tenant.number) === numberOf(name), "a process does not know whom it was sent");
       must(tenant.name === name, "a tenant is known by another name");
       const running = own.filter(({ request }) => request.tenant === name).length;
       must(tenant.runs === running, "a tenant has other runs than are counted");

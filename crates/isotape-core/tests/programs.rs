@@ -529,6 +529,144 @@ fn what_cannot_cross_is_refused_with_its_place() {
     run("const a = []; a.push(a); export default a").assert_error("TypeError: ");
     run("Array.prototype[1] = 2; export default [[1, undefined, 3], { a: undefined }]")
         .assert_value(r#"[[1,undefined,3],{"a":undefined}]"#);
+    // Long enough that not each element is asked for any more.
+    run("Array.prototype[1] = 2; export default [Array.from({ length: 20 }, () => 0), [1, , 3]]")
+        .assert_error("TypeError: `[1][1]` is a hole in an array.");
+    // Of an element nobody asks this.
+    run("export default Object.defineProperty([1, 2], 1, { enumerable: false })")
+        .assert_value("[1,2]");
+}
+
+/// V8 has getters of its own, which are no JavaScript: that of `stack` and those of WebAssembly run also where no code of the
+/// program may. A program can put them under any name. So it takes every function it can reach, also those behind getters and setters.
+#[test]
+fn no_function_a_program_can_reach_crosses_as_a_getter() {
+    let code = r#"
+        const found = new Map(), seen = new Set();
+        const look = (it, path) => {
+            if (Object(it) !== it || seen.has(it)) return;
+            seen.add(it);
+            if (typeof it === "function") found.set(it, path);
+            look(Reflect.getPrototypeOf(it), `${path}.__proto__`);
+            for (const key of Reflect.ownKeys(it)) {
+                const { value, get, set } = Reflect.getOwnPropertyDescriptor(it, key);
+                for (const more of [value, get, set]) look(more, `${path}.${String(key)}`);
+            }
+        };
+        export default async (_, host) => {
+            const captured = (it, stack) => {
+                Error.captureStackTrace(it);
+                if (stack !== undefined) it.stack = stack;
+                delete it.stack;
+                return it;
+            };
+            look(globalThis, "globalThis");
+            look(new Error("e"), "error");
+            look(host, "host");
+            look([][Symbol.iterator](), "iterator");
+            look((async function* () {})(), "generator");
+            // Each passes for a plain object then, and V8 still knows what it is.
+            const wasm = [
+                new WebAssembly.Table({ initial: 3, element: "anyfunc" }),
+                new WebAssembly.Global({ value: "i32" }, 42),
+                new WebAssembly.Memory({ initial: 1 }),
+            ].map((it) => Object.setPrototypeOf(it, Object.prototype));
+            const crossed = [];
+            const send = async (it, path) => {
+                try {
+                    await host.get(it);
+                    crossed.push(path);
+                } catch (error) {
+                    if (!error.message.includes("is a getter or setter")) crossed.push(`${path}: ${error.message}`);
+                }
+            };
+            // V8's getter looks at the object itself. Did it look at prototypes too, it would find this one everywhere.
+            captured(Object.prototype);
+            for (const [get, path] of found) {
+                for (const it of wasm) {
+                    await send(Object.defineProperty(it, "a", { get, enumerable: true, configurable: true }), `wasm ${path}`);
+                }
+                for (const stack of [undefined, 1]) {
+                    const as = (it, key) => Object.defineProperty(captured(it, stack), key, { get, enumerable: true });
+                    await send(as({ a: 1 }, "a"), path);
+                    await send(as([1, 2], 1), `[${path}]`);
+                    // An array without a stack comes first, and more elements than are looked at one by one.
+                    await send([[1], as([1, 2], 0)], `[[${path}]]`);
+                    await send({ a: Array.from({ length: 30 }, () => as({ b: 1 }, "b")) }, `30 of ${path}`);
+                }
+            }
+            return [found.size > 500, crossed];
+        };"#;
+    let program = program(code).host_function("get").limits(Limits {
+        wall_time: Duration::from_secs(60),
+        cpu_time: Duration::from_secs(60),
+        ..small()
+    });
+    let ended = common::answered(program, &Model::Null, false).0;
+    ended.assert_value("[true,[]]");
+}
+
+/// The setter of a stack is V8's own too, and takes the stack away from its `this`. As a getter it shows whether it ran, and on
+/// what.
+#[test]
+fn no_getter_runs_on_what_is_read() {
+    let code = r#"
+        const { set } = Object.getOwnPropertyDescriptor(new Error(), "stack");
+        let calls = 0;
+        const ours = () => ++calls;
+        export default async (_, host) => {
+            const seen = [];
+            // Fewer elements than have the words tried, and more.
+            for (const count of [2, 40]) {
+                for (const make of [() => Array(count).fill(1), () => ({ 0: 1, 1: 1 })]) {
+                    for (const get of [set, ours]) {
+                        const it = make();
+                        Error.captureStackTrace(it);
+                        const { get: stackOf } = Object.getOwnPropertyDescriptor(it, "stack");
+                        delete it.stack;
+                        Object.defineProperty(it, 1, { get, enumerable: true });
+                        const refused = await host.get(it).then(() => "crossed", (error) => error.message);
+                        seen.push(refused.includes("is a getter or setter") && typeof stackOf.call(it) === "string");
+                    }
+                }
+            }
+            return [seen, calls];
+        };"#;
+    let ended = common::answered(program(code).host_function("get"), &Model::Null, false).0;
+    ended.assert_value("[[true,true,true,true,true,true,true,true],0]");
+}
+
+/// It is a getter of V8's own.
+#[test]
+fn the_stack_that_a_program_asked_for_is_a_getter() {
+    let captured = |then: &str| {
+        run(&format!(
+            "const it = {{ a: 1 }}; Error.captureStackTrace(it); {then}; export default it"
+        ))
+    };
+    let visible = "Object.defineProperty(it, 'stack', { enumerable: true })";
+    let refused = "TypeError: `stack` is a getter or setter.";
+    captured(visible).assert_error(refused);
+    captured("").assert_error(refused);
+    captured(&format!("it.stack = 1; {visible}")).assert_error(refused);
+    // Whoever wants the text of it, asks for that.
+    captured("Object.defineProperty(it, 'stack', { value: 'here', enumerable: true })")
+        .assert_value(r#"{"a":1,"stack":"here"}"#);
+    // An array crosses with its elements only.
+    run("const it = [1, , 2]; it[1] = 3; Error.captureStackTrace(it); export default [it, it]")
+        .assert_value("[[1,3,2],[1,3,2]]");
+    // V8 keeps this one as it does an array with a getter.
+    run("const it = [1, 2]; Object.defineProperty(it, 1, { writable: false }); export default it")
+        .assert_value("[1,2]");
+    // To show the stack V8 would call this function of the program. It does not run, and only the getter is refused.
+    let shown = "Error.prepareStackTrace = () => { throw new Error('it ran') };
+        const it = [1, 2]; Error.captureStackTrace(it);
+        const { get } = Object.getOwnPropertyDescriptor(it, 'stack');";
+    run(&format!("{shown} export default it")).assert_value("[1,2]");
+    run(&format!(
+        "{shown} Object.defineProperty(it, 1, {{ get, enumerable: true }}); export default it"
+    ))
+    .assert_error("TypeError: `[1]` is a getter or setter.");
 }
 
 #[test]

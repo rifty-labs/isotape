@@ -136,10 +136,14 @@ Nothing to do if they are green. If one is red, begin here.
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
 | An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check before the first class is read in a process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
 | In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
+| There too: whether the elements of an array are a table. Only then one of them can be a getter | `ELEMENTS_KIND`, `LAST_LIST` in `classes.rs` | the check before the first class is read in a process, and `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
+| The getters of V8's own that run while a value is read, that of an error's `stack` and those of WebAssembly's objects, look only at their `this`, and not at its prototypes | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
+| V8 collects garbage twice before it comes to its limit, then says so, and marks the collections after that as the last resort. Its limit can be set lower by taking the callback away and adding it again, but never below what is on the heap and a quarter more | `near_heap_limit` and `collected` in `isolate.rs`, `Share::lift` and `Share::lowered` in `heap.rs` | `machine_code_of_several_programs_costs_no_thread` and `what_moves_to_new_pages_after_the_stop_is_bounded` in `isotape-core/tests/heap_range.rs` |
+| V8 keeps the first 16 MiB of the range that all heaps share for objects that never change (`V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB`), and gives what it does not need of them to nobody | `READ_ONLY` in `heap.rs` | none: look at V8's own number |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
@@ -153,7 +157,7 @@ Nothing to do if they are green. If one is red, begin here.
       the archive has other numbers, the build goes through and each process ends at its start, with both versions in the
       message (`start` in `engine.rs`). The next three points say what to compare. Each file has the numbers itself: change
       them there when you have looked. `views.rs` and `snapshot.rs` stop the build in the same way, see below.
-- [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
+- [ ] **`classes.rs`** reads four words and a byte of an object and of its hidden class in V8's memory. Compare them with the sources of
       the new V8:
 
       | In `classes.rs` | In V8 |
@@ -162,10 +166,12 @@ Nothing to do if they are green. If one is red, begin here.
       | `TYPE` 8 | `kMapInstanceTypeOffset` in the same file |
       | `PLAIN` 0x421 | `kJSObjectType` there. Objects with interceptors or access checks still have another |
       | `ELEMENTS` 8 | `JSObject::elements_` in `src/objects/js-objects.h`, behind the class and the properties, 4 bytes each |
+      | `ELEMENTS_KIND` 11 | `Map::bit_field2_` in `src/objects/map.h`; `Map::Bits2::ElementsKindBits` there begins at bit 2 |
+      | `LAST_LIST` 11 | `HOLEY_FROZEN_ELEMENTS` in `src/objects/elements-kind.h`. No kind up to it can hold a getter |
       | `BITS` 12 | `Map::bit_field3_` in `src/objects/map.h` |
       | `IS_TABLE` bit 21 | `Map::Bits3::IsDictionaryMapBit` there |
       | `address` | `Local` is a pointer to a handle: V8 is built without `V8_ENABLE_DIRECT_HANDLE` |
-      | `class_has_names` | The heap of a program lies in 4 GiB: `v8_enable_pointer_compression_8gb` is off |
+      | `whole_class` | The heap of a program lies in 4 GiB: `v8_enable_pointer_compression_8gb` is off |
 
       Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
       that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the

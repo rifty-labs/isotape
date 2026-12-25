@@ -468,7 +468,7 @@ export class Pool implements Owner, HeldOwner {
     if (process === undefined) {
       const domain = domainOf(run.request.tenant, this.#options);
       const spare = this.#spareFor(isAlone);
-      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone);
+      process = new WorkerProcess(this.#starter, this.#options.shared, domain, this, spare, isAlone, this.#options.mostTenants);
       if (spare !== undefined) this.#spare = undefined;
       if (!isAlone) this.#turns.opens(process);
       this.#processes.add(process);
