@@ -896,9 +896,9 @@ pub(crate) fn cache_per_thread() -> bool {
 /// A thread empties its cache before it frees one block more than this many, if it is not one [for runs](empties_by_itself).
 ///
 /// V8's threads free the buffers of programs, and what one of them keeps outlives the program. So a program could leave as
-/// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads and 104
-/// with pages of 16 KiB, and nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it
-/// took and did not need: at most 7 MiB, or 17. The price is one lock for each size that it keeps then.
+/// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads, and
+/// nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it took and did not need,
+/// on macOS 52: at most 7 MiB. The price is one lock for each size that it keeps then.
 const EMPTY_AFTER: usize = 64;
 const NEVER: usize = usize::MAX;
 
@@ -982,6 +982,9 @@ pub(crate) fn kept_by_this_thread() -> usize {
     source::stats().keeps as usize
 }
 
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) use source::MOST_CACHED;
+
 /// For tests that count. While another thread makes its cache, `malloc` does without one on this thread.
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) fn make_cache() {
@@ -1024,12 +1027,12 @@ mod tests {
         })
         .join()
         .unwrap();
-        // It takes 16 at a time.
         let filled = after.filled - before.filled;
-        assert!(filled <= 1000 / 10, "{filled}");
+        let most = 1000 / source::TAKEN_AT_ONCE;
+        assert!(filled <= most, "{filled}");
         assert_eq!(after.freed_to_cache - before.freed_to_cache, 1000);
         let from_cache = after.allocated_from_cache - before.allocated_from_cache;
-        assert!(from_cache >= 900, "{from_cache}");
+        assert!(from_cache >= 1000 - most, "{from_cache}");
     }
 
     /// What a thread keeps is on nobody's account, so it has to be little.
