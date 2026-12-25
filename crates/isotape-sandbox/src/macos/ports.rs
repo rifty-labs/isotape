@@ -27,6 +27,7 @@ use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 
+use super::Crashes;
 use crate::Unavailable;
 
 unsafe extern "C" {
@@ -48,14 +49,7 @@ unsafe extern "C" {
         kind: *mut u32,
         address: *mut u64,
     ) -> kern_return_t;
-    /// The call `_kernelrpc_mach_port_type_trap`.
-    pub(super) fn mach_port_type(
-        task: mach_port_name_t,
-        name: mach_port_name_t,
-        kind: *mut u32,
-    ) -> kern_return_t;
-    /// A routine that is called by message.
-    pub(super) fn mach_port_get_refs(
+    fn mach_port_get_refs(
         task: mach_port_name_t,
         name: mach_port_name_t,
         right: u32,
@@ -84,17 +78,21 @@ struct ToOther {
 
 /// Gives up every right to send to another process. Whatever wants a service of the system later gets
 /// an error. There must be no other thread.
-pub(super) fn give_back() -> Result<(), Unavailable> {
+pub(super) fn give_back(crashes: Crashes) -> Result<(), Unavailable> {
     // SAFETY: takes no pointers. The C library reads this place when it wants a service.
     let code =
         unsafe { task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, MACH_PORT_NULL) };
     check("to give up launchd", code)?;
     // These rights have no name in this process, so the list below does not show them.
+    let given_up = match crashes {
+        Crashes::ToldToNobody => EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY,
+        Crashes::ToldToChecker => EXC_MASK_ALL | EXC_MASK_CORPSE_NOTIFY,
+    };
     // SAFETY: takes no pointers. Without a place a fault becomes a signal.
     let code = unsafe {
         task_set_exception_ports(
             mach_task_self(),
-            EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY,
+            given_up,
             MACH_PORT_NULL,
             EXCEPTION_DEFAULT as c_int,
             0,

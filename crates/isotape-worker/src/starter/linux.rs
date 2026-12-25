@@ -325,6 +325,19 @@ impl FirstToEnd {
     }
 }
 
+/// The lock of a worker finds out by itself here whether it works.
+pub enum Checker {}
+
+impl Checker {
+    pub fn start(_: Option<&str>) -> Option<Self> {
+        None
+    }
+
+    pub fn verdict(self) -> Result<(), String> {
+        match self {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;

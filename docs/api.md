@@ -1509,7 +1509,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
 - A program that has broken out of V8 can learn how many groups of processes the system runs and how many processes are in each,
   by number and without names.
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers
-  and stacks, on the machine.
+  and stacks, on the machine. It counts as a crash too when the system ends a process for something the sandbox forbids.
 
 As on Linux, a program that has broken out of V8 can run machine code of its own, use processor time and
 memory, and learn whether a process with a given number exists.
@@ -1520,29 +1520,38 @@ macOS 15.8 is the oldest version isotape accepts. When the code changes, the tes
 worker process run on macOS 15, 26 and 27, as GitHub offers them. All tests run on 27 once a week, because a
 system can change while isotape does not.
 
-A newer version is not refused. At each start of a worker process isotape tries out that files, sockets, one
-call to the Mach part of the kernel and one message to it are refused, that the process is told of a forbidden
-call, and that threads work. `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if not, or
-`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. It does not try every rule. A call
+The sandbox does two things with something forbidden. macOS **refuses** it: that is the lock, and without it a program that has broken
+out of V8 could open files. And macOS **ends the process** at once, by SIGKILL. That is the notice: without it nothing would
+be open, but an honest worker process could go on with an error it does not expect, and nobody would learn that isotape and this
+macOS do not fit. Only connecting to a network and writing to the system's log are refused without an end.
+
+A newer version is not refused, but tried out:
+
+- **Once for each `Isotape`,** beside its first worker process: three short processes lock themselves in as a worker does, and each does one
+  thing that is forbidden, a system call, a call to the Mach part of the kernel and a message to it. macOS has to refuse it and to end the process.
+  This takes about as long as the start of the worker process. The files of isotape must not be replaced while your service
+  runs: worker processes that start later would be of the new version, which nobody has tried out.
+- **At each start of a worker process,** in it: that sockets are refused and that threads work.
+
+`run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if one of them is not so, or if it could not be shown, or
+`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. Not every rule is tried. A call
 that a new version of the system makes only later, for example for a large piece of memory, still ends the
 worker process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks
-the same. `reason`, or `message` if the worker never got ready, then has `the sandbox forbids`, the call, and
-a command such as this one:
+the same. `reason`, or `message` if the worker never got ready, then says that the process ended with signal SIGKILL, and
+its number. Other programs can end a process in the same way. The log of macOS says whether it was the sandbox, and for
+which call, but only an administrator can read it, so isotape does not do it for you:
 
 ```sh
 sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
 ```
 
-4711 is the number of the process. Take only this number from `reason` or `message`, and the command from here:
-a program that has broken out of V8 can write that line too, and what follows `sudo` can do anything. If the
-process ended more than an hour ago, ask for more than `1h`, such as `1d`.
+4711 is the number of the process. If the process ended more than an hour ago, ask for more than `1h`, such as `1d`.
+Take only the number from `reason` or `message`, and the command from here: what stands behind `Its last line` can come from a program that has broken
+out of V8, and what follows `sudo` can do anything.
 
-macOS tells the process of a forbidden call, but not which of its threads made it, so the call in `reason` can be
-the wrong one. The log of macOS has the right one, but only an administrator can read it, so isotape does not do it
-for you. If this happens with programs you trust, please open an
+If this happens with programs you trust, please open an
 [issue](https://github.com/rifty-labs/isotape/issues) with your version of macOS and everything the command
-prints; look through it first, it has paths of your machine. There is more than one refusal, because each
-worker process tries its sandbox out at the start.
+prints; look through it first, it has paths of your machine.
 
 ## Life cycle
 

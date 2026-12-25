@@ -1214,6 +1214,48 @@ fn workers_go_on_if_the_kernel_cannot_be_told_and_the_service_hears_of_it() {
     }
 }
 
+/// Whether the sandbox works is said by a process of its own. No worker is used without its word.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
+    let level = Level::new("checker");
+    thread::scope(|threads| {
+        for (name, checker, why) in [
+            (
+                "hangs",
+                "exec /bin/sleep 1000",
+                "did not answer within 15 seconds",
+            ),
+            ("is-killed", "kill -9 $$", "ended with signal: 9"),
+            ("fails", "echo yes; exit 3", "ended with exit status: 3"),
+            ("is-silent", "exit 0", "ended with exit status: 0"),
+            ("talks", "exec /usr/bin/yes", "said too much"),
+            (
+                "knows",
+                "echo it lets files be opened",
+                "it lets files be opened",
+            ),
+        ] {
+            let level = level.file();
+            threads.spawn(move || {
+                let checker = script(&format!("checker-{name}"), checker);
+                let mut starter = Starter::with(YES, &["400", level, &checker]);
+                starter.order(START, 1);
+                // Not that the worker has started, and none of its pipes.
+                let line = starter.line();
+                assert!(line.starts_with(r#"{"unavailable":""#), "{name}: {line}");
+                assert!(line.contains(why), "{name}: {line}");
+                assert!(starter.descriptors.is_empty(), "{name}");
+                starter.assert_refuses(why);
+                fs::remove_file(checker).unwrap();
+            });
+        }
+    });
+    let mut starter = Starter::with(YES, &["400", level.file(), "/nowhere/checker"]);
+    starter.order(START, 1);
+    assert!(starter.line().contains("could not start: No such file"));
+}
+
 /// Nothing else would bound the workers there.
 #[cfg(target_os = "macos")]
 #[test]

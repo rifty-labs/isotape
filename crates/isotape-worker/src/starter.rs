@@ -41,8 +41,8 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `for_tests` stands in for what the system says about memory: the MiB a worker may have while
-/// the machine is short of it, and a file with the system's level.
+/// Ends all workers then. `for_tests` stands in for what the system says: the MiB a worker may have while
+/// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
 pub fn start(program: OsString, for_tests: &[&str]) -> ! {
     let most_memory = match for_tests.first() {
         None => system::most_memory(),
@@ -91,7 +91,14 @@ pub fn start(program: OsString, for_tests: &[&str]) -> ! {
         );
         end(&why);
     }
-    let mut starter = Starter::new(program, service, for_tests.get(1).map(PathBuf::from));
+    // Now, so that it is ready about as soon as the first worker.
+    let checker = system::Checker::start(for_tests.get(2).copied());
+    let mut starter = Starter::new(
+        program,
+        service,
+        for_tests.get(1).map(PathBuf::from),
+        checker,
+    );
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
         .and_then(|()| starter.work(orders, ended));
@@ -140,10 +147,17 @@ struct Starter {
     killed: Vec<u32>,
     /// The beginning of a line of the service.
     answers: Vec<u8>,
+    /// Until it has said that the sandbox works, no pipe of a worker is given to the service. None if that is known.
+    checker: Option<system::Checker>,
 }
 
 impl Starter {
-    fn new(program: OsString, service: UnixStream, level: Option<PathBuf>) -> Self {
+    fn new(
+        program: OsString,
+        service: UnixStream,
+        level: Option<PathBuf>,
+        checker: Option<system::Checker>,
+    ) -> Self {
         Self {
             program,
             service,
@@ -159,7 +173,19 @@ impl Starter {
             under_way: VecDeque::new(),
             killed: Vec::new(),
             answers: Vec::new(),
+            checker,
         }
+    }
+
+    /// Waits for the checker, the first time. Without its word no worker is used: this process ends, and all workers with it.
+    fn wait_for_checker(&mut self) -> Result<(), String> {
+        let Some(checker) = self.checker.take() else {
+            return Ok(());
+        };
+        checker.verdict().inspect_err(|why| {
+            // The service hears of this process's end in any case.
+            let _ = self.tell(&format!(r#"{{"unavailable":"{}"}}"#, plain(why)));
+        })
     }
 
     /// What keeps workers from taking all memory.
@@ -347,6 +373,7 @@ impl Starter {
                 );
                 message.push('\n');
                 self.workers.insert(number, worker);
+                self.wait_for_checker()?;
                 for (end, pipe) in ends.into_iter().zip(PIPES) {
                     let before = message.len();
                     message.push_str(&format!(
@@ -712,7 +739,7 @@ mod tests {
     #[test]
     fn what_the_system_did_not_say_at_the_beginning_is_asked_again() {
         let (service, _hears) = UnixStream::pair().unwrap();
-        let mut starter = Starter::new("/bin/cat".into(), service, None);
+        let mut starter = Starter::new("/bin/cat".into(), service, None, None);
         let not_now = || io::Error::other("not now");
         starter
             .bound(Err(not_now()), Err(not_now()), Ok(()))
@@ -733,7 +760,7 @@ mod tests {
     fn how_much_memory_there_is_is_not_said_if_a_limit_may_be_hidden() {
         let says = |sees_limits: io::Result<()>| {
             let (service, mut hears) = UnixStream::pair().unwrap();
-            let mut starter = Starter::new("/bin/cat".into(), service, None);
+            let mut starter = Starter::new("/bin/cat".into(), service, None, None);
             let first_to_end = Err(io::Error::other("not now"));
             starter.bound(first_to_end, Ok(400), sees_limits).unwrap();
             assert_eq!(starter.most_memory, Some(400));

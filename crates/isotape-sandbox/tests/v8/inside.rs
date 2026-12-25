@@ -240,8 +240,13 @@ fn out_of_memory_ends_the_process_in_the_way_of_v8() {
     let end = run("heap_limit", &["do-not"]);
     assert!(end.stderr.contains("out of memory"), "{end:?}");
     assert!(!end.stderr.contains("isotape:"), "{end:?}");
+    let of_the_sandbox = if cfg!(target_os = "macos") {
+        libc::SIGKILL
+    } else {
+        libc::SIGSYS
+    };
     assert!(
-        end.signal.is_some() && end.signal != Some(libc::SIGSYS),
+        end.signal.is_some_and(|signal| signal != of_the_sandbox),
         "{end:?}"
     );
 }

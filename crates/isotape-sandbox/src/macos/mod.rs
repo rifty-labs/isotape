@@ -1,13 +1,16 @@
 mod check;
-mod names;
+mod checker;
 mod ports;
-mod report;
+mod trial;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 use crate::Unavailable;
+
+pub use checker::check;
+pub use trial::{Act, do_and_tell, end_within, try_out};
 
 unsafe extern "C" {
     fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
@@ -25,8 +28,20 @@ const OLDEST: (u32, u32) = (15, 8);
 
 const TIME_ZONE: &CStr = c"TZ=UTC";
 
-/// See [`crate::close_inherited`].
-pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unavailable> {
+/// Who hears from the kernel that this process crashed, or was ended for something forbidden.
+#[derive(Clone, Copy)]
+pub(crate) enum Crashes {
+    /// Every worker. The system writes its report.
+    ToldToNobody,
+    /// A trial, see `trial.rs`: the one right to another process that is not given up.
+    ToldToChecker,
+}
+
+/// See [`crate::close_inherited`]. Only a trial passes something else than [`Crashes::ToldToNobody`].
+pub(crate) unsafe fn close_inherited(
+    keep: &[BorrowedFd<'_>],
+    crashes: Crashes,
+) -> Result<(), Unavailable> {
     let version = version().map_err(failed("to say which version of macOS this is"))?;
     if is_too_old(&version) {
         return Err(Unavailable::TooOld(version));
@@ -52,7 +67,7 @@ pub(crate) unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<(), Unav
         tzset();
         bootstrap_port = services;
     }
-    ports::give_back()?;
+    ports::give_back(crashes)?;
     // SAFETY: the caller promises that nobody else uses the other descriptors.
     unsafe { close_all_but(keep) }.map_err(failed("to list the open descriptors"))
 }
@@ -85,7 +100,6 @@ fn unblock_faults() -> io::Result<()> {
             libc::SIGFPE,
             libc::SIGBUS,
             libc::SIGSEGV,
-            libc::SIGSYS,
         ] {
             libc::sigaddset(&mut faults, signal);
             let mut now: libc::sigaction = std::mem::zeroed();
@@ -112,7 +126,6 @@ pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<(), Unavailable> {
     }
     let environment = environment()?;
     forbid_core_dumps()?;
-    report::install().map_err(failed("a handler for SIGSYS"))?;
     // The C library connects to the system's log when it first has a complaint, and leaves the connection
     // open. An owned process could write to it. The library connects only once, so it does that here, before
     // the sockets are closed: a complaint of a thread or of `sandbox_init` after that makes no new one.

@@ -247,7 +247,7 @@ fn begin(name: &str, life: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// The lock reports a forbidden call by SIGSYS. Whoever started this process may have blocked it, and
+/// On Linux the lock reports a forbidden call by SIGSYS. Whoever started this process may have blocked it, and
 /// V8's threads will have the mask of this one.
 fn allow_reports() {
     // SAFETY: both calls get a set that lives as long as they run, and the first one fills it.
