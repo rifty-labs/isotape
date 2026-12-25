@@ -81,7 +81,7 @@ impl Table {
 
 /// How often we look while programs run, at least. Nobody knows when: see [`Bound::within`].
 const EVERY: Duration = Duration::from_millis(250);
-/// If it is not far to the bound any more, or was not a while ago.
+/// If it is not far to the bound any more.
 const SOON: Duration = Duration::from_millis(50);
 const NOT_FAR: isize = 256 * MIB.cast_signed();
 /// Past the bound: memory comes and goes between one count and the next, so nothing happens for one look.
@@ -458,7 +458,7 @@ impl Bound {
             self.waited = self.waited.saturating_sub(passed);
         }
         // The next run would only take the place of one that has just ended.
-        let settles = !is_far && leaves == Leaves::Ended && self.is_patient();
+        let settles = leaves == Leaves::Ended && self.is_patient();
         let step = if is == Where::Past && self.has_to_act(found, was, leaves) {
             let is_much = self.on_top(found)[0] > 2 * MEANWHILE;
             if are_strangers || is_much || self.steps == STEPS {
@@ -487,8 +487,8 @@ impl Bound {
         };
         let next = now
             + match is {
-                Where::Far if self.waited.is_zero() => self.within(EVERY, now),
-                Where::Far | Where::Near => self.within(SOON, now),
+                Where::Far => self.within(EVERY, now),
+                Where::Near => self.within(SOON, now),
                 Where::Past => AGAIN,
             };
         self.next = Some(next);
@@ -733,6 +733,7 @@ mod tests {
         let (mut bound, start) = (bound(), Instant::now());
         let (mut now, mut went) = (start, Vec::new());
         while went.len() < 2 {
+            assert!(now < start + 10 * PATIENCE, "it stays there");
             let (step, next) = bound.step(at(1), Stopped, false, now);
             if step != Step::Nothing {
                 assert_eq!(step, Step::One);
@@ -837,6 +838,11 @@ mod tests {
             assert!(now < start + 2 * PATIENCE);
         }
         bound.is_worn_out = true;
+        // However long they are near it after that.
+        let nearly = now + 2 * PATIENCE;
+        while now < nearly {
+            now = bound.step(at(0), Ended, true, now).1;
+        }
         for _ in 0..100 {
             let (step, next) = bound.step(at(1), Ended, true, now);
             assert_eq!(step, Step::Nothing);
@@ -889,6 +895,12 @@ mod tests {
             (isize::from(!is_near), Ended)
         });
         assert!(went < PATIENCE + EVERY, "{went:?}");
+        // Nor has it more because it says past the bound that nobody is to come any more.
+        let went = until_all_go(true, |passed| {
+            let is_early = passed < PATIENCE - 2 * EVERY;
+            (1, if is_early { Ended } else { Stopped })
+        });
+        assert!(went < PATIENCE + EVERY, "{went:?}");
     }
 
     /// The machine can be so busy, or swap so much, that no look is in time.
@@ -910,7 +922,7 @@ mod tests {
         let (mut bound, now) = (bound(), Instant::now());
         bound.steps = STEPS;
         assert_eq!(bound.step(at(1), Ended, false, now).0, Step::Nothing);
-        let (later, much) = (now + 2 * EVERY, 2 * MEANWHILE);
+        let (later, much) = (now + 2 * PATIENCE, 2 * MEANWHILE);
         bound.began = Some(later);
         for _ in 0..3 {
             let step = bound.step(at(much), Ended, false, later).0;
@@ -955,7 +967,7 @@ mod tests {
             // When it fits, that is forgotten.
             step(0);
             for _ in 0..3 {
-                assert_eq!(step(2 + MEANWHILE), Step::Nothing);
+                assert_eq!(step(501 + MEANWHILE), Step::Nothing);
             }
         }
     }
