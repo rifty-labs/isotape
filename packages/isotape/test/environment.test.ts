@@ -2,9 +2,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Isotape, PreparedEnvironment, type PrepareOptions, type RunResult } from "isotape";
+import { Isotape, PreparedEnvironment, type PrepareOptions, type RunOptions, type RunResult } from "isotape";
 import { State, stateOf } from "../src/environment.ts";
 import { ObjectIds } from "../src/process.ts";
+import { Session } from "../src/protocol/index.ts";
 import { open } from "./open.ts";
 import { hasBegunSetup, until, workers } from "./processes.ts";
 import { living, watchStarts } from "./starts.ts";
@@ -48,6 +49,58 @@ test("what a state wastes is read from its head, and never too little", () => {
   // No state is like that, and the worker refuses it. Its run must not wait for a room that no process has.
   assert.equal(wasted(held, 0n), 0);
   assert.equal(wasted(0n, 2n ** 64n - 1n), 632);
+});
+
+// What the worker makes of it: `spare.rs` and `heap_range.rs` in the tests of isotape-core.
+test("the worker hears what may be kept ready for the next run, and a service that wants nothing gets nothing", time, async (t) => {
+  const starts = t.mock.method(Session.prototype, "start");
+  const names = ["nothing", "auto", "everything"] as const;
+  for (const service of [undefined, ...names]) {
+    const { isotape, run } = open(t, { keepReady: service });
+    const said = async (options: Partial<RunOptions>) => {
+      await run("a", options);
+      return starts.mock.calls.at(-1)!.arguments[0].keepReady;
+    };
+    const ours = service ?? "auto";
+    assert.equal(await said({}), ours);
+    for (const own of [undefined, ...names]) {
+      const environment = await isotape.prepare({ trustedCode: "", keepReady: own });
+      assert.equal(await said({ environment }), service === "nothing" ? "nothing" : (own ?? ours), `${service} and ${own}`);
+    }
+    // It says nothing about the others.
+    assert.equal(await said({}), ours);
+  }
+});
+
+test("an environment that is too large to be kept ready is named once, if the service wants that", time, async (t) => {
+  const warnings = t.mock.method(process, "emitWarning", () => {});
+  const { isotape, run } = open(t);
+  // 16 MiB each, and a little that every state has.
+  const of = (rows: number, keepReady?: "everything") => isotape.prepare({
+    trustedCode: `globalThis.all = Array.from({ length: ${rows} }, () => new Array(4 << 20).fill(null))`,
+    limits: { heapMiB: 1000 },
+    keepReady,
+  });
+  await of(24);
+  await of(21, "everything");
+  assert.equal(warnings.mock.callCount(), 0);
+  const environment = await of(24, "everything");
+  for (let i = 0; i < 2; i++) {
+    assert.equal(valueOf(await run("a", { environment, code: "export default all.length", limits: { heapMiB: 1000 } })), 24);
+  }
+  assert.equal(warnings.mock.callCount(), 1);
+  const [message, options] = warnings.mock.calls[0]!.arguments as unknown as [string, object];
+  assert.match(message, /is too large to be kept ready, so each run loads it\. It takes (38[4-9]|39\d) MiB .* at most 360 MiB fit/);
+  assert.deepEqual(options, { code: "ISOTAPE_NOT_KEPT_READY" });
+});
+
+test("the example of docs/api.md with an environment that stays loaded is a file, and does what it says", time, async (t) => {
+  const file = "../examples/loaded-environment.ts";
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  assert.ok(read("../../../docs/api.md").includes(`\`\`\`ts\n${read(file)}\`\`\`\n`));
+  const run = t.mock.method(Isotape.prototype, "run");
+  await import(file);
+  assert.equal(valueOf(await run.mock.calls[0]!.result!), 1250);
 });
 
 test("a state does not keep what arrived together with it", time, async (t) => {
@@ -266,7 +319,7 @@ test("close waits for a setup, or ends it", time, async () => {
 });
 
 test("setups do not wait for runs, and at most `maxProcesses` of them have a process", time, async (t) => {
-  const { isotape, held } = open(t, { maxProcesses: 2 });
+  const { isotape, held } = open(t, { maxProcesses: 2, keepReady: "nothing" });
   let most = 0;
   const starts = watchStarts(t, () => (most = Math.max(most, living(starts))));
   const programs = await Promise.all([held("a"), held("b")]);

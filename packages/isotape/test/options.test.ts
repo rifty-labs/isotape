@@ -11,12 +11,14 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
     [{ maxRuns: 0 }, "`maxRuns` is 0. Allowed: a whole number from 1 to 2147483647."],
     [{ maxRunsPerTenant: 1.5 }, "`maxRunsPerTenant` is 1.5. Allowed: a whole number from 1 to 2147483647."],
     [{ maxProcesses: "8" }, '`maxProcesses` is "8". Allowed: a whole number from 1 to 2147483647.'],
+    [{ keepReady: "all" }, "`keepReady` is \"all\". Allowed: 'nothing', 'auto' or 'everything'."],
+    [{ keepReady: null }, "`keepReady` is null. Allowed: 'nothing', 'auto' or 'everything'."],
     [{ idleProcessMs: Infinity }, "`idleProcessMs` is Infinity. Allowed: a whole number from 0 to 2147483647."],
     [{ idleProcessMs: null }, "`idleProcessMs` is null. Allowed: a whole number from 0 to 2147483647."],
     [{ placement: "shared" }, "`placement` is \"shared\". Allowed: 'process-per-tenant' or 'shared-process'."],
     [
       { maxruns: 1 },
-      "`maxruns` is not an option. Allowed: maxRuns, maxRunsPerTenant, maxProcesses, idleProcessMs, placement, cacheDirectory.",
+      "`maxruns` is not an option. Allowed: maxRuns, maxRunsPerTenant, maxProcesses, idleProcessMs, placement, keepReady, cacheDirectory.",
     ],
     [{ cacheDirectory: "" }, '`cacheDirectory` is "". Allowed: a string, the path of a directory.'],
     [{ cacheDirectory: "/x\0" }, '`cacheDirectory` is "/x\\u0000". Allowed: a string, the path of a directory.'],
@@ -28,10 +30,24 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
 });
 
 test("`run` rejects a wrong option, and starts no process for it", async () => {
+  const unread = (): never => assert.fail("a value was read before the names were checked");
   const isotape = new Isotape();
   const cases: [object, string][] = [
     [{ tenant: "" }, '`tenant` is "". Allowed: a string that is not empty.'],
     [{ tenant: 42 }, "`tenant` is 42. Allowed: a string that is not empty."],
+    [
+      { tenant: "t".repeat(1001), modules: { get a() { return unread(); } }, host: { get b() { return unread(); } } },
+      `\`tenant\` has 1001 characters: "${"t".repeat(50)}…". Allowed: at most 1000. Pass an id, or a hash of the name.`,
+    ],
+    [
+      { host: { ["f".repeat(1001)]: () => 1 } },
+      `A name in \`host\` has 1001 characters: "${"f".repeat(50)}…". Allowed: at most 1000. Give it a shorter one.`,
+    ],
+    [
+      // No value is read before all names are known to be short: V8 looks up each, and compares long ones with each other.
+      { modules: { get a() { return unread(); }, ["m".repeat(1001)]: "" } },
+      `A name in \`modules\` has 1001 characters: "${"m".repeat(50)}…". Allowed: at most 1000. Give it a shorter one.`,
+    ],
     [{ code: undefined }, "`code` is missing. Allowed: a string, the source text of an ES module."],
     [{ signal: {} }, "`signal` is an object. Allowed: an AbortSignal."],
     [{ signal: Object.create(AbortSignal.prototype) }, "`signal` is an object. Allowed: an AbortSignal."],
@@ -87,7 +103,8 @@ test("`prepare` rejects a wrong option, and starts no process for it", async () 
   const isotape = new Isotape();
   const cases: [object | undefined, string][] = [
     [undefined, "The options of `prepare` must be an object, not missing."],
-    [{ code: "" }, "`code` is not an option. Allowed: trustedCode, modules, limits."],
+    [{ code: "" }, "`code` is not an option. Allowed: trustedCode, modules, limits, keepReady."],
+    [{ trustedCode: "", keepReady: true }, "`keepReady` is true. Allowed: 'nothing', 'auto' or 'everything'."],
     [{}, "`trustedCode` is missing. Allowed: a string, the source text of an ES module."],
     [{ trustedCode: "", modules: { a: 1 } }, '`modules["a"]` is 1. Allowed: a string.'],
     [{ trustedCode: "", limits: { hostCalls: 1 } }, "`limits.hostCalls` is not an option. Allowed: heapMiB, buffersMiB, cpuMs, wallMs."],

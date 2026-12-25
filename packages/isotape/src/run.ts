@@ -4,7 +4,7 @@ import { cannotCross, type RunRequest } from "./options.ts";
 import type { Place } from "./bytes-file.ts";
 import type { Outgoing } from "./outbox.ts";
 import type { Text, WorkerProcess } from "./process.ts";
-import type { Answer, Call, Ended, Frame } from "./protocol/index.ts";
+import type { Answer, Call, Ended, Frame, KeepReady } from "./protocol/index.ts";
 import type { Shared } from "./shared-bytes.ts";
 import type { HostContext, HostError, Output, RunResult } from "./types.ts";
 
@@ -82,6 +82,8 @@ export class Run {
 
   /** The process it has a place in. */
   process: WorkerProcess | undefined;
+  /** What its process may make ahead for the next one like it. The pool sets it. */
+  keepReady: KeepReady = "auto";
   /** What that process keeps about it. */
   id = 0;
   start: Outgoing | undefined;
@@ -110,6 +112,10 @@ export class Run {
   handed = 0;
   /** How many of them were spare ones that never were up. */
   neverUp = 0;
+  /** Whether one of them had no room for it. */
+  foundNoRoom = false;
+  /** Which it is of all that its process was given. */
+  nth = 0;
   startedAt = 0;
   /** When it was cancelled or settled. Its process ends it soon after that. */
   stoppedAt = Infinity;

@@ -5,6 +5,7 @@ import { IsotapeError } from "./errors.ts";
 import { Outbox } from "./outbox.ts";
 import { type FromWorker, MAX_ERROR_TEXT, ProtocolError, Session } from "./protocol/index.ts";
 import type { Asked, Asker, PipeName, Starter, Whom } from "./starter.ts";
+import { InTurn } from "./turn.ts";
 
 /** How long a worker may take to be ready, from when the system has started it. The starter has its own time for that. */
 const START_MS = 30_000;
@@ -57,6 +58,8 @@ export class Child implements Asker {
   /** Whether it has the file. Undefined until that is known. */
   #hasFile: boolean | undefined;
   readonly #pipes: Partial<Record<PipeName, Socket>> = {};
+  /** Reads its `stdout`. */
+  #output: InTurn | undefined;
   /** Of its pipes, those that are open. */
   #open = 0;
   /** How it ended. What it had said may still come. */
@@ -152,7 +155,8 @@ export class Child implements Asker {
     pipe.on("error", () => this.end());
     if (name === "stdout") {
       pipe.on("end", () => this.end());
-      pipe.on("data", this.#read);
+      const output = (this.#output = new InTurn(pipe, this.#read));
+      pipe.on("data", (piece) => output.take(piece));
     } else pipe.unref();
     if (name === "stderr") pipe.on("data", this.#readNote);
     this.#hold();
@@ -181,8 +185,17 @@ export class Child implements Asker {
     if (this.#gone) return;
     // On Linux the system has killed it. On macOS nobody does: it ends by itself when its pipe closes, unless a program
     // has taken it over. What it had said still counts, and what it says after a moment does not. If the service stood
-    // still meanwhile, what had come is read first.
-    const close = () => Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
+    // still meanwhile, what had come is read first, also if other workers have their turns in between. That is not
+    // waited for without end, because a program that lives on could always say more.
+    let latest = Infinity;
+    let quiet = 0;
+    const close = () => {
+      latest = Math.min(latest, performance.now() + LEFT_MS);
+      quiet = this.#output?.waits ? 0 : quiet + 1;
+      // The first time may come right after a pause, before the pipe has given what it holds.
+      if (quiet < 2 && performance.now() < latest) setImmediate(close);
+      else Object.values(this.#pipes).forEach((pipe) => pipe.destroy());
+    };
     setTimeout(() => setImmediate(close), LEFT_MS).unref();
   }
 
@@ -199,7 +212,10 @@ export class Child implements Asker {
   }
 
   #finishIfOver(): void {
-    if (this.#open === 0 && this.#exit !== undefined) this.#finish(this.#exit.code, this.#exit.signal);
+    if (this.#open > 0 || this.#exit === undefined) return;
+    // Its pipe can close while a piece of it waits for its turn.
+    if (this.#output?.waits) setImmediate(() => this.#finishIfOver());
+    else this.#finish(this.#exit.code, this.#exit.signal);
   }
 
   /** The service stays alive for one that something runs in, or whose end somebody waits for. */
@@ -272,13 +288,14 @@ export class Child implements Asker {
     return undefined;
   }
 
-  readonly #read = (chunk: Buffer): void => {
-    if (this.#deaf) return;
+  readonly #read = (chunk: Buffer, isOver: () => boolean): Buffer | undefined => {
+    if (this.#deaf) return undefined;
     try {
-      this.session.receive(chunk, this.#accept);
+      return this.session.receive(chunk, this.#accept, isOver);
     } catch (error) {
       this.#deaf = true;
       this.end(error instanceof ProtocolError ? error.message : `Its message could not be read: ${error}`);
+      return undefined;
     }
   };
 

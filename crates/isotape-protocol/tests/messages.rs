@@ -8,9 +8,9 @@ use common::{
     Model, ModelSource, cases, check_message, check_session, decode_value, opened, source, text,
 };
 use isotape_protocol::{
-    Answer, Code, EncodeError, EncodedValue, Ended, ErrorText, Header, Kind, Limit, Outcome,
-    Session, SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames, write_call,
-    write_hello, write_taken, write_unavailable, write_worn_out,
+    Answer, Code, EncodeError, EncodedValue, Ended, ErrorText, Header, KeepReady, Kind, Limit,
+    Outcome, Session, SetupLimits, Str, ToWorker, Unavailable, Usage, Violation, frames,
+    write_call, write_hello, write_taken, write_unavailable, write_worn_out,
 };
 use serde_json::{Value as Json, json};
 use vectors::{hex, list, model, vectors};
@@ -58,6 +58,11 @@ fn describe(message: ToWorker<'_>) -> (Json, Option<Model>) {
             let mut json = json!({
                 "type": "start",
                 "tenant": start.tenant,
+                "keepReady": match start.keep_ready {
+                    KeepReady::Nothing => "nothing",
+                    KeepReady::Auto => "auto",
+                    KeepReady::Everything => "everything",
+                },
                 "limits": all,
                 "code": start.code,
                 "modules": start.modules.iter().map(|&(name, id)| json!([string(name), id])).collect::<Vec<_>>(),
@@ -213,6 +218,7 @@ fn write(message: &Json) -> Vec<u8> {
                     Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"])))
                 }
                 "not-begun" => Ended::other(to, Outcome::NotBegun),
+                "no-room" => Ended::other(to, Outcome::NoRoom),
                 other => panic!("{other} is no outcome"),
             };
             let ended = match message["stays"].as_bool() {
@@ -381,6 +387,7 @@ fn start(environment: u8, code: u8, module: u8) -> Vec<u8> {
     vec![
         1,
         environment,
+        1,
         8,
         0,
         1,
@@ -394,6 +401,13 @@ fn start(environment: u8, code: u8, module: u8) -> Vec<u8> {
         2,
         b'a',
         module,
+        0, // No host functions. Then the padding, and the input: `undefined`.
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
     ]

@@ -841,7 +841,12 @@ test("one who throws when the starter has died does not keep the others from hea
     process.on("uncaughtException", ({ message }) => console.log(message));
     const starter = new Starter(workerBinary());
     for (const name of ["first", "second"]) {
-      const worker = starter.start("one", { ...deaf, failed() { throw new Error(name); } });
+      const worker = starter.start("one", {
+        ...deaf,
+        // Some may come before the starter dies. On macOS a worker stays as long as they are open, and they keep Node alive.
+        piped(_, pipe) { pipe.destroy(); },
+        failed() { throw new Error(name); },
+      });
       // Nothing else does.
       worker.keepsService(true);
     }

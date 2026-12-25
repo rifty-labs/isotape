@@ -51,7 +51,7 @@ nobody has written to costs next to nothing.
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 1 |
-| 2 | `start` | run | varints tenant, environment (0: none), `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
+| 2 | `start` | run | varints tenant, environment (0: none); a byte, what the worker may make ahead for the next run like this one: `0` nothing, `1` auto, `2` everything, see [`keepReady`](api.md#isotape); varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
 | 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |
@@ -65,7 +65,7 @@ nobody has written to costs next to nothing.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. Instead of `hello`: the worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code; with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](api.md#placement) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant: whose programs have left the most |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
@@ -85,6 +85,7 @@ string, or `2` and a double. The outcomes:
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
+| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs, or have left it in pieces that are too small | run, if there was another one in the process while it was |
 
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
@@ -123,13 +124,26 @@ difference is wasted, and nothing if it is negative. The worker refuses a state 
 until `ended` has arrived and the answers under way to the run are written, and gives a process no run that does not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
-So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
-the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
-own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
-by then. But a program can take more of the 4 GiB than its share while nobody needs that. The service does not know of that, so a run can wait until the
-last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
-the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
-ends loudly.
+So a `start` that fits once those are back waits for them, and its times start after that. A `cancel` ends the wait at once. A
+`start` that does not fit even then is a bug of the service, and the worker ends loudly.
+
+A program can take more of the 4 GiB than its share while nobody needs that, and only the worker sees it. A run never waits
+for that program. The worker begins each run whose share is free and that finds a large enough piece, whichever came first, and otherwise:
+
+- It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
+- If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
+- V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
+  waits 250 ms and then ends as "no room". The isolate made ahead of the next run goes for
+  that too, and is waited for in the same way, also if a state is still being loaded into it. If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+- If there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more, the run
+  ends as "no room" at once. It waits for that only while the isolate made ahead is on its way out, 250 ms at most, and for the isolates of runs that had ended before, as above. Once no other isolate of a run is
+  there it begins all the same.
+
+Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
+another process, see `docs/api.md`, "Placement". As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
+not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
+is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
+process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
 limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
@@ -148,13 +162,20 @@ such an `ended` is late. One that says `leaving` is late 10 seconds after that o
 service looks once a second. It ends a process that is still late when it looks again, half a second later or more: normally within 2 seconds.
 
 **Forms.** After the second run of a text the worker makes the compiled form that the next runs start from, on the thread of that run.
+It notes that a text came only after the `ended` of that run. So a run that comes right after may end before that, and then one of the next runs makes the form.
 Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and `back` when it is done. In between the service counts the run toward
 `maxRunsPerTenant`, since a thread of the tenant is at work, but not toward `maxRuns`. Other runs begin as always. If the thread
 is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
-text for each. A process says it once: for the first program that is lost, and of two lost at almost the same
+text for each. A process says it once: for the first thread that is lost, and of two lost at almost the same
 moment, for either.
+
+The worker can also say `leaving` without a program that is lost: V8 can run out of memory while it makes an isolate
+in which no program is yet. That is one [ahead of the next run](api.md#what-a-run-costs), the one that `--ahead` asks for, an empty one that
+makes V8 give back memory, or that of a run without a state. Then the name is `out-of-memory`, and no `ended` belongs to it, unless it was made
+for a run: one that was about to begin ends as "not begun", and one whose program needed the memory with the limit `memory`. All else is the
+same. If the system itself refuses V8 the memory, or no other isolate is in the process, the worker can end without `leaving`.
 
 | Name | What the program did |
 |---|---|
@@ -254,7 +275,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-tenant` | `worn-out` names a tenant of which the process was sent no run (`WorkerProcess` in `process.ts` checks this) |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; `leaving` or `back` has a body; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
+| `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8, 9) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; "no room" for a run that was alone there all the time; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|

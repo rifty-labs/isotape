@@ -12,11 +12,19 @@ export interface IsotapeOptions {
    */
   readonly maxRunsPerTenant?: number;
   /**
-   * Worker processes that take programs, busy and idle together. At least 1. Default 64. Not a bound for all: old ones
-   * may still be finishing. All together are at most the larger of `maxProcesses` and `maxRuns + 1`, and `maxProcesses`
-   * more while setups run.
+   * Worker processes that take programs, busy and idle together. At least 1. Default: one for each 256 MiB of memory, at
+   * least 64 and at most 256. Not a bound for all: old ones may still be finishing. All together are at most the larger of
+   * `maxProcesses` and `maxRuns + 1`, one more with the spare process, and `maxProcesses` more while setups run.
    */
   readonly maxProcesses?: number;
+  /**
+   * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
+   * worker process for the next tenant that has none, beside `maxProcesses`. And in each process an isolate for the next run, with
+   * its prepared environment loaded if that is not large, for as long as such runs come. 'everything': also with a large
+   * environment, and for as long as the process is there. 'nothing': none of it, which takes the least memory. Fixed for as long as
+   * the instance lives. Default 'auto'.
+   */
+  readonly keepReady?: 'nothing' | 'auto' | 'everything';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
@@ -24,15 +32,15 @@ export interface IsotapeOptions {
 }
 
 export interface RunOptions {
-  /** Whose program this is. Required. */
+  /** Whose program this is, in at most 1,000 characters. Required. */
   readonly tenant: string;
   /** The program: the source text of an ES module. */
   readonly code: string;
-  /** Other modules the program may import: the exact name it imports, and the source text. */
+  /** Other modules the program may import: the exact name it imports, in at most 1,000 characters, and the source text. */
   readonly modules?: Readonly<Record<string, string>>;
   /** Given to the program as its first argument. */
   readonly input?: unknown;
-  /** Your functions the program may call, by name: its second argument. */
+  /** Your functions the program may call, by name, each in at most 1,000 characters: its second argument. */
   readonly host?: Readonly<Record<string, HostFunction>>;
   readonly limits?: Limits;
   /** Made by `prepare`. Default: plain JavaScript. */
@@ -124,9 +132,12 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
+  /**
+   * From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. Rarely also up to 5
+   * seconds in which the program stood still for the memory of an isolate made ahead: docs/api.md, "Placement".
+   */
   readonly waitedMs: number;
-  /** From the start of the program to its end. Compiling its code is part of it. */
+  /** From the start of the program to its end, without what `waitedMs` has of that. Compiling its code is part of it. */
   readonly wallMs: number;
   /** Processor time of the program's thread. */
   readonly cpuMs: number;
@@ -139,7 +150,7 @@ export interface Limits {
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;
-  /** Time from the start of the program, whatever it waits for included. Default 10 000. */
+  /** Time from the start of the program, as `wallMs` of `Usage` counts it: whatever it waits for itself is included. Default 10 000. */
   readonly wallMs?: number;
   /** Output kept, `stdout` and `stderr` together. Default 1 048 576. */
   readonly outputBytes?: number;
@@ -161,10 +172,25 @@ export interface HostContext {
 export interface PrepareOptions {
   /** The source text of an ES module. Your own code only: every program of every tenant starts from what it leaves. */
   readonly trustedCode: string;
-  /** Other modules `trustedCode` may import. Trusted in the same way. */
+  /** Other modules `trustedCode` may import, with names of at most 1,000 characters. Trusted in the same way. */
   readonly modules?: Readonly<Record<string, string>>;
   /** Limits of the setup itself. The same defaults as `run`. */
   readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;
+  /**
+   * Whether an isolate with this environment loaded is kept ready for the next run from it: see `keepReady` of `IsotapeOptions`.
+   * If that is 'nothing' for the `Isotape`, it is 'nothing' here too. Default: what the `Isotape` has.
+   */
+  readonly keepReady?: 'nothing' | 'auto' | 'everything';
+}
+
+/** Plain numbers since the `Isotape` was made. They only go up. */
+export interface Counts {
+  /** Runs that were accepted, however they ended. */
+  readonly runs: number;
+  /** Starts of worker processes for runs, also of the spare ones, and also those that failed. Not those of `prepare`. */
+  readonly processesStarted: number;
+  /** Idle processes that were ended because a new one needed their place. */
+  readonly processesEndedForOthers: number;
 }
 
 export interface CloseOptions {

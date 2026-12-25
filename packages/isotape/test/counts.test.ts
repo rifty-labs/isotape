@@ -7,8 +7,10 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { after, test, type TestContext } from "node:test";
+import type { RunOptions } from "isotape";
+import { setTimeout as sleep } from "node:timers/promises";
 import { FrameReader } from "../src/protocol/frame.ts";
-import { Session } from "../src/protocol/index.ts";
+import { type FromWorker, Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
 import { Reader } from "../src/protocol/wire.ts";
 import { ObjectIds } from "../src/process.ts";
@@ -16,6 +18,7 @@ import { Spare } from "../src/spare.ts";
 import { numberOf } from "../src/tenant-number.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
+import { countWalks } from "./walks.ts";
 import { sameNumber } from "./tenants.ts";
 import { until, workers } from "./processes.ts";
 
@@ -58,9 +61,15 @@ function watch(t: TestContext) {
     return _writev.call(this, chunks as never, ...rest);
   });
   const { receive } = Session.prototype;
-  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+  /** What the last run that ended has said of it. */
+  let makesForm = false;
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, accept: (message: FromWorker) => void) {
     toService.receive(chunk, () => Infinity, (kind) => void seen.received.push(names.get(kind)!));
-    return receive.call(this, chunk, ...rest);
+    // Without a word on when the turn is over, so that no piece comes here twice.
+    return receive.call(this, chunk, (message) => {
+      if (message.type === "ended") ({ makesForms: makesForm } = message);
+      accept(message);
+    });
   });
   const spares: Spare[] = [];
   const { launch } = Spare.prototype;
@@ -76,23 +85,43 @@ function watch(t: TestContext) {
     await until(() => spares.length > 0);
     launch.call(spares.shift()!);
   };
-  return Object.assign(take, { startSpare });
+  return Object.assign(take, { startSpare, makesForm: () => makesForm });
 }
 
 /**
- * The same as `take`, after the second run of a text in a process. That one costs a message more: its compiled form is made then,
- * and the worker says when that is done. The runs after it find the form.
+ * What a run costs after which the worker makes the compiled form of its text: a message more, which says that this is done.
+ * The runs after it find the form. A text has to have come before, so there was one run of it already. The worker notes that
+ * only when it has said the end of that run. On a busy machine the next one can be over sooner, and then a later one makes
+ * the form. So `again` runs the text until one does. Those before it cost the same without that message, and `writes` is the
+ * most that one of them took.
  */
-async function takeWithForm(take: ReturnType<typeof watch>): Promise<ReturnType<typeof take>> {
-  const all = take();
-  await until(() => {
-    const { sent, received, writes } = take();
-    all.sent.push(...sent);
-    all.received.push(...received);
-    all.writes += writes;
-    return all.received.includes("back");
-  });
-  return all;
+async function takeWithForm(take: ReturnType<typeof watch>, again: () => Promise<unknown>): Promise<ReturnType<typeof take>> {
+  const before: ReturnType<typeof take>[] = [];
+  for (;;) {
+    await again();
+    const all = take();
+    if (!take.makesForm()) {
+      before.push(all);
+      assert.ok(before.length < 13, `no run makes the form, and the last one cost ${JSON.stringify(all)}`);
+      // The thread of the last run may need a moment to get there: twice as long each time, 4 seconds in all.
+      await sleep(2 ** (before.length - 1));
+      continue;
+    }
+    await until(() => {
+      const { sent, received, writes } = take();
+      all.sent.push(...sent);
+      all.received.push(...received);
+      all.writes += writes;
+      return all.received.includes("back");
+    });
+    const received = all.received.filter((kind) => kind !== "back");
+    // Answers to calls may go out in more writes or fewer.
+    for (const { writes, ...one } of before) {
+      assert.deepEqual(one, { sent: all.sent, received, tenants: all.tenants });
+      all.writes = Math.max(all.writes, writes);
+    }
+    return all;
+  }
 }
 
 /** The process that stands ready for the next tenant says hello and is told so. That is all it costs until it is used. */
@@ -133,7 +162,7 @@ test("a worker costs the service one order, and only the first one a process tha
 });
 
 test("a run in a process that is there changes only of its output whether it keeps the service", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const seen: string[] = [];
   const { channel } = spawned.at(-1)!;
@@ -154,7 +183,7 @@ test("a run in a process that is there changes only of its output whether it kee
 });
 
 test("a run is one message there and one back, in one write", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const take = watch(t);
   await run("a", { input: 1 });
   // The first in a process brings the text, and waits for nothing.
@@ -164,8 +193,8 @@ test("a run is one message there and one back, in one write", time, async (t) =>
     writes: 1,
     tenants: [numberOf("a")],
   });
-  await run("a", { input: 1 });
-  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
+  const withForm = await takeWithForm(take, () => run("a", { input: 1 }));
+  assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
   await run("a", { input: { list: [1, 2], text: "x".repeat(1000) } });
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
@@ -178,8 +207,8 @@ test("a new tenant's first run in a spare process that is up is sent in one writ
   await spareGreets(take);
   await run("b");
   assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
-  await run("b");
-  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("b")] });
+  const withForm = await takeWithForm(take, () => run("b"));
+  assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("b")] });
   await run("b");
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("b")] });
 });
@@ -198,15 +227,17 @@ test("a call nobody awaits is one message, and the end of the run waits for none
 });
 
 test("answers of 2 MiB together cost one message, which says that the program has them, and less than that costs none", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const take = watch(t);
   const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
   const calls = async (times: number, size: number) => {
     await run("a", { code, input: times, host: { get: () => "x".repeat(size) } });
     return take().received.filter((kind) => kind !== "call" && kind !== "hello");
   };
-  for (let i = 0; i < 2; i++) await run("a", { code, input: 0, host: { get: () => 1 } });
-  await takeWithForm(take);
+  const none = () => run("a", { code, input: 0, host: { get: () => 1 } });
+  await none();
+  take();
+  await takeWithForm(take, none);
   // Text: large bytes may go by a file, and then only the rest of their message counts.
   assert.deepEqual(await calls(100, 20_000), ["ended"]);
   // Two of them are a little more than 2 MiB with what stands before the text.
@@ -224,8 +255,8 @@ test("a state goes to each process once, and a run from it costs no message more
   // It waits for nothing. The state is in pieces, and `watch` sees messages when they are whole.
   assert.deepEqual(take().sent, ["hello", "text", "environment", "start"]);
   await spareGreets(take);
-  await run("a", options);
-  assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
+  const withForm = await takeWithForm(take, () => run("a", options));
+  assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
   await run("a", options);
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
   await Promise.all([run("b", options), run("b", options)]);
@@ -250,8 +281,8 @@ test("shared bytes go to each process once, and a run that has them costs no mes
     assert.deepEqual(take().sent, ["hello", "text", "bytes", "start"]);
     const isShared = placement === "shared-process";
     if (!isShared) await spareGreets(take);
-    await run("a", options);
-    assert.deepEqual(await takeWithForm(take), { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
+    const withForm = await takeWithForm(take, () => run("a", options));
+    assert.deepEqual(withForm, { sent: ["start"], received: ["ended", "back"], writes: 1, tenants: [numberOf("a")] });
     await run("a", options);
     assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
     await Promise.all([run("b", options), run("b", options)]);
@@ -313,12 +344,13 @@ test("large bytes have at most one place in the service on their way in, and two
 });
 
 test("a host call is one message each way, and calls overlap", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const code = "export default (_, host) => Promise.all([1, 2, 3].map((i) => host.echo(i)))";
   const options = { code, host: { echo: (i: unknown) => i } };
   const take = watch(t);
-  for (let i = 0; i < 2; i++) await run("a", options);
-  await takeWithForm(take);
+  await run("a", options);
+  take();
+  await takeWithForm(take, () => run("a", options));
   await run("a", options);
   const { sent, received } = take();
   assert.deepEqual(sent, ["start", "answer", "answer", "answer"]);
@@ -440,18 +472,38 @@ test("a tenant has one number, also when all its texts have left and when it was
   assert.deepEqual(take().tenants, [numberOf("a")]);
 });
 
-test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {
-  // The least one counts: 4 KiB, or its name, two bytes a letter, if that is more.
-  for (const [name, least] of [["", 4096], ["x".repeat(1 << 20), 2 << 20]] as const) {
-    // One store: 32 runs at once have the heap of more than one process.
-    const { run } = open(t, { placement: "shared-process", maxProcesses: 1 });
-    const most = (64 << 20) / least;
-    const take = watch(t);
-    await Promise.all(Array.from({ length: most + 100 }, (_, i) => run(`${i}${name}`, { code: "export default 1" })));
-    const left = take().sent.filter((kind) => kind === "release").length;
-    assert.ok(left >= 100 && left < 100 + most / 10, `${left}`);
-    t.mock.restoreAll();
-  }
+test("very many tenants with tiny texts do not stay, nor do those with the longest names", { timeout: 120_000 }, async (t) => {
+  // One store: 32 runs at once have the heap of more than one process.
+  const { run } = open(t, { placement: "shared-process", maxProcesses: 1 });
+  // Each counts for at least 4 KiB, which is more than its name takes.
+  const most = (64 << 20) / 4096;
+  const take = watch(t);
+  await Promise.all(Array.from({ length: most + 100 }, (_, i) => run(`${i}`.padEnd(1000, "x"), { code: "export default 1" })));
+  const left = take().sent.filter((kind) => kind === "release").length;
+  assert.ok(left >= 100 && left < 100 + most / 10, `${left}`);
+});
+
+test("a run costs the service the same however many texts of its tenant are on their way", time, async (t) => {
+  const steps = [3000, 12_000].map((count) => {
+    const { isotape } = open(t, { maxProcesses: 1, keepReady: "nothing" });
+    const modules = Object.fromEntries(Array.from({ length: count }, (_, i) => [`m${i}`, `//${i}`]));
+    const run = (options: Partial<RunOptions>) => {
+      const controller = new AbortController();
+      const result = isotape.run({ tenant: "a", code: "export default 1", signal: controller.signal, ...options });
+      return { result, cancel: () => controller.abort() };
+    };
+    // Its process is not up before this turn of the event loop is over, so all of it is on its way.
+    const many = run({ modules });
+    void many.result;
+    const few = countWalks(() => {
+      for (let i = 0; i < 20; i++) run({ code: `export default ${i}` }).cancel();
+    });
+    // What one run brings costs so much for each of it, and not more the more it brings.
+    const all = countWalks(() => many.cancel());
+    assert.ok(all < 30 * count, `${all} steps to take back ${count} modules`);
+    return few;
+  });
+  assert.equal(steps[1], steps[0]);
 });
 
 test("a list of modules with one text under very many names is not kept", time, async (t) => {
@@ -483,7 +535,7 @@ test("a process keeps 64 MiB of texts of all tenants; the one not used for longe
 });
 
 test("a process keeps 8 MiB of texts of a tenant; the one not used for longest leaves first and comes back", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const code = (i: number) => `export default ${i}; //${"x".repeat(1 << 20)}`;
   const value = async (i: number) => {
     const result = await run("a", { code: code(i) });
@@ -502,7 +554,7 @@ test("a process keeps 8 MiB of texts of a tenant; the one not used for longest l
 });
 
 test("the name of a tenant takes nothing from its 8 MiB", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const program = (letters: number) => `export default 1; //${"x".repeat(letters)}`;
   const sizeOf = (code: string) => new Session(() => undefined).loadText(1, code).flat().reduce((size, piece) => size + piece.length, 0);
   const most = 8 << 20;
@@ -517,7 +569,7 @@ test("the name of a tenant takes nothing from its 8 MiB", time, async (t) => {
 });
 
 test("a run cancelled before it was sent is never sent, and its text stays no longer than others", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const cancelled = async (code: string) => {
     const controller = new AbortController();
     const result = run("a", { code, signal: controller.signal });
@@ -548,7 +600,7 @@ test("a run cancelled before it was sent is never sent, and its text stays no lo
 });
 
 test("a text that has to go is released after all of it was sent, not before", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const take = watch(t);
   const controller = new AbortController();
@@ -566,7 +618,7 @@ test("a text that has to go is released after all of it was sent, not before", t
 });
 
 test("a run that cannot be sent leaves no text, and none has to leave for it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   await run("a");
   const take = watch(t);
   t.mock.method(Session.prototype, "start", () => {
@@ -578,7 +630,7 @@ test("a run that cannot be sent leaves no text, and none has to leave for it", t
 });
 
 test("a text larger than the store does not stay in it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const code = `export default 1; //${"x".repeat(8 << 20)}`;
   await run("a");
   const take = watch(t);
@@ -736,7 +788,7 @@ test("a host function that goes on after the end keeps nothing of its run", time
 });
 
 test("a text that stays keeps nothing of the runs that used it", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const first = async () => {
     const host = { unused: () => 1 };
     assert.equal((await run("a", { host })).status, "ok");
@@ -764,7 +816,7 @@ test("a signal that lives on, and cannot be let go of, keeps nothing of the runs
 });
 
 test("the longest array is copied once in the service, there and back, and not in one go", time, async (t) => {
-  const { run } = open(t, { maxProcesses: 1 });
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const LENGTH = 3 * 2 ** 20 + 1;
   const limits = { buffersMiB: 32 };
   const input = new Uint8Array(LENGTH).fill(7);

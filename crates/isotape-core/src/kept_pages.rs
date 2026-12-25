@@ -8,6 +8,8 @@
 //! So a thread of ours leaves V8 a page now and then, with an isolate that is made and dropped. If V8's task is at work
 //! that changes nothing, else it starts it. Whatever other programs do meanwhile, it cannot keep V8 from that. The task closes
 //! the pages without the lock of V8's store, so no program waits for that.
+//!
+//! The same thread sees to it that a state nobody starts from any more is not kept loaded, see [`spare::look`].
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,7 +17,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use crate::{counts, heap, threads};
+use crate::{counts, engine, heap, isolate, spare, sys, threads};
 
 /// Less than this may stay: small programs leave much less, and do not wake the thread.
 const MAY_STAY: usize = 16 * 1024 * 1024;
@@ -57,7 +59,14 @@ pub(crate) fn is_started() -> bool {
 /// neither allocates nor takes a lock.
 pub(crate) fn pages_were_left() {
     LEFT.fetch_add(1, Ordering::SeqCst);
-    if may_be_much()
+    if may_be_much() {
+        look_from_now_on();
+    }
+}
+
+/// Wakes the thread. It neither allocates nor takes a lock.
+pub(crate) fn look_from_now_on() {
+    if !IS_AWAKE.load(Ordering::SeqCst)
         && !IS_AWAKE.swap(true, Ordering::SeqCst)
         && let Some(thread) = THREAD.get()
     {
@@ -72,6 +81,9 @@ fn may_be_much() -> bool {
 }
 
 fn watch() {
+    if let Err(error) = sys::guard_stack() {
+        engine::die(format_args!("the system refused to guard a stack: {error}"));
+    }
     loop {
         while !IS_AWAKE.load(Ordering::SeqCst) {
             thread::park();
@@ -86,11 +98,14 @@ fn look_until_it_is_done() {
         let pause = Duration::from_millis(LOOK_EVERY_MS.load(Ordering::Relaxed));
         thread::sleep(pause);
         let left = LEFT.load(Ordering::SeqCst);
+        // First: what goes with an isolate that was made ahead may be kept too.
+        look_after_the_spare();
         let has_looked = look_after_kept_pages();
         if is_done(has_looked, left != seen, may_be_much()) {
             IS_AWAKE.store(false, Ordering::SeqCst);
             // Whoever left something just before that has not woken us.
-            let is_more = LEFT.load(Ordering::SeqCst) != left && may_be_much();
+            let is_more =
+                spare::may_forget_a_state() || LEFT.load(Ordering::SeqCst) != left && may_be_much();
             if !is_more || IS_AWAKE.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -105,18 +120,24 @@ fn is_done(has_looked: bool, has_more: bool, may_be_much: bool) -> bool {
     !may_be_much || has_looked && !has_more
 }
 
+/// What the thread does each time for an isolate that was made ahead from a state: see [`spare::look`]. For tests.
+#[doc(hidden)]
+pub fn look_after_the_spare() -> bool {
+    spare::look()
+}
+
 /// What the thread does each time. False if there was no room for it. For tests.
 #[doc(hidden)]
 pub fn look_after_kept_pages() -> bool {
     if !may_be_much() {
         return true;
     }
-    // V8 ends the process if an isolate finds no room. Without it the pages stay for now: a run that needs the room
+    // The process has to end if an isolate finds no room. Without it the pages stay for now: a run that needs the room
     // makes V8 close them itself.
     let Some(room) = heap::Room::ahead(0) else {
         return false;
     };
-    heap::give_up(counts::isolate(v8::CreateParams::default()));
+    isolate::for_no_run(|| heap::give_up(counts::isolate(v8::CreateParams::default())));
     drop(room);
     true
 }

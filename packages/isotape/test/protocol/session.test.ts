@@ -80,6 +80,7 @@ function open(): { session: Session; start: (over?: Partial<Start>, limit?: Part
       tenant: 1,
       code: 1,
       modules: [],
+      keepReady: "auto",
       host: ["f", "g"],
       input: inputOf(undefined),
       ...over,
@@ -123,7 +124,7 @@ test("a run from start to end", () => {
 });
 
 test("nothing is heard of a run before the worker has all of its `start`, not even a piece", () => {
-  const program = { tenant: 1, code: 1, modules: [], host: ["f"], input: inputOf(undefined), limits };
+  const program = { tenant: 1, code: 1, modules: [], keepReady: "auto" as const, host: ["f"], input: inputOf(undefined), limits };
   for (const begin of [(session: Session) => session.start(program), (session: Session) => session.prepare(setup)]) {
     for (const kind of [Kind.call, Kind.taken, Kind.ended]) {
       for (const bytes of [1, 2]) {
@@ -468,7 +469,7 @@ test("a run and a preparation end in their own ways", () => {
     const { session } = open();
     assert.equal(receive(session, ended(prepare(session), outcome)).length, 1);
   }
-  for (const outcome of [ok, hex("04"), tooSmall]) {
+  for (const outcome of [ok, hex("04"), tooSmall, hex("09")]) {
     const { session } = open();
     refuses(session, outcome === ok ? "too-large" : "out-of-order", ended(prepare(session), outcome));
   }
@@ -649,7 +650,7 @@ test("large bytes and inputs are cut without a copy", () => {
 
   for (const size of [1, MAX_PAYLOAD, 2 * MAX_PAYLOAD]) {
     const input = inputOf(bytes.subarray(0, size));
-    const { frames } = session.start({ tenant: 1, code: 1, modules: [], host: [], input, limits });
+    const { frames } = session.start({ tenant: 1, code: 1, modules: [], keepReady: "auto", host: [], input, limits });
     // What goes before the input is a frame of its own, unless both fit into one.
     assert.equal(frames.length, size === 1 ? 1 : 1 + Math.ceil(input.length / MAX_PAYLOAD));
     const sent = wire(frames);

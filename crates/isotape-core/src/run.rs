@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
@@ -11,7 +12,7 @@ use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
-use crate::heap::{self, Held, Room, Share};
+use crate::heap::{self, Held, Refused, Room, Share};
 use crate::isolate::{self, RunIsolate};
 use crate::kept_text::{Base, KeptText};
 use crate::limits::Limits;
@@ -26,7 +27,9 @@ use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
-use crate::{Error, counts, engine, guest_error, host, kept_pages, pages, threads, wasm, watchdog};
+use crate::{
+    Error, counts, engine, guest_error, host, json, kept_pages, pages, threads, wasm, watchdog,
+};
 
 /// What the native operations work on. Lives in a slot of the isolate.
 pub(crate) struct RunState {
@@ -98,6 +101,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
+    /// It also comes for a run that has not begun, if V8 finds no room for its isolate. That run ends as "not begun", or
+    /// as "input too large" if its [`Snapshot`] was being loaded.
     /// With [`Lost::UnknownOwner`] no program is lost. Then it comes instead of [`worn_out`](Self::worn_out), which would have
     /// nobody to name, and the process has to end all the same.
     ///
@@ -173,18 +178,19 @@ impl Run {
 /// Starts `program` in a fresh isolate, on a thread that runs nothing else meanwhile, and returns.
 /// What comes of it goes to `outlet`, maybe before this returns.
 ///
-/// If the heap of the process is still taken by runs that have ended, the new one waits for it, and
+/// If the heap of the process is still taken by runs that had ended before, the new one waits for it, and
 /// also as long as the thread of such a run is not back: at most [`LOST_AFTER`](crate::LOST_AFTER) less
 /// [`STOP_GRACE`](crate::STOP_GRACE). Then it begins, or ends as "not begun". Its times start after that.
 /// Nobody waits for the thread of a program [`among_strangers`](Program::among_strangers).
 /// But whoever an ended run belongs to, the new one waits for a compiled form that is being made from it. That has no
 /// limit of time, but little to do, see [`KeptText`](crate::KeptText).
 ///
-/// It also waits while programs hold more than their limits because they waste addresses, see
-/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). That can take until those programs end. No run that comes later
-/// takes its room.
+/// It never waits for a program that goes on. Some hold more than their limits because they waste addresses, see
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). If they leave too little, or no free piece as large as
+/// the limit of the new one (1 GiB if that is less) and 256 KiB more, that one ends as "no room", with nothing of it begun. It is given a moment before that, a quarter of a second, if some of what is taken may be memory
+/// that V8 has yet to give back.
 ///
-/// It does not wait for limits: if those of the programs that run leave too little for its own, that is
+/// It does not wait for limits either: if those of the programs that run leave too little for its own, that is
 /// [`Error::NoHeapLeft`] at once. What the state of a snapshot wastes counts there like a part of the limit.
 ///
 /// An error means that nothing has started and `outlet` will not be called.
@@ -220,9 +226,10 @@ fn held_by(program: &Program) -> Held {
 }
 
 /// Does now what is done once in a process, so that the first run need not: starts V8, the
-/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. Returns at once.
+/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. There V8 also
+/// compiles our own scripts, for all runs: those around `JSON.parse`, `JSON.stringify` and `WebAssembly`. Returns at once.
 ///
-/// For a process that is started before anybody needs it. No code runs in that isolate, and the next
+/// For a process that is started before anybody needs it. No code but ours runs in that isolate, and the next
 /// run gets one of its own as always. It is small and has no share of the heap, so runs that start
 /// meanwhile wait for nothing.
 ///
@@ -232,16 +239,21 @@ fn held_by(program: &Program) -> Held {
 /// ```
 pub fn warm_up() -> Result<(), Error> {
     start_engine()?;
-    threads::run(Box::new(|| {
+    let make = || {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
         {
             v8::scope!(let scope, &mut isolate);
-            counts::context(scope);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // Without it each run compiles what it needs.
+            let _ = json::make_form(scope);
+            let _ = wasm::make_form(scope);
         }
         heap::give_up(isolate);
-    }))
-    .map_err(|error| Error::System("a thread", error))
+    };
+    threads::run(Box::new(move || isolate::for_no_run(make)))
+        .map_err(|error| Error::System("a thread", error))
 }
 
 /// V8 and the two threads that every run needs. Does nothing if they are there.
@@ -265,6 +277,9 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
+    /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
+    /// lost then, another process can take the run.
+    is_at_work: AtomicBool,
 }
 
 impl Running {
@@ -285,23 +300,40 @@ impl Running {
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
+            is_at_work: AtomicBool::new(false),
         }))
     }
 
-    /// Waits for its share of the heap. If the process is about to end, nothing may begin, and nothing
-    /// need begin that was cancelled: that is reported then.
-    pub(crate) fn share(&self) -> Option<Rc<Share>> {
+    /// Its share of the heap. If programs that go on have too much of it, or the process is about to end, nothing may
+    /// begin, and nothing need begin that was cancelled: that is reported then.
+    pub(crate) fn share(self: &Arc<Self>) -> Option<Rc<Share>> {
         self.share_or(|| ())
     }
 
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
-    fn share_or(&self, let_go: impl FnOnce()) -> Option<Rc<Share>> {
+    fn share_or(self: &Arc<Self>, let_go: impl FnOnce()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        let share = self.claim.take(&self.control.memory, is_cancelled, let_go);
-        if share.is_none() {
-            self.end_unstarted(Outcome::NotBegun);
+        // It may make an isolate, so that V8 gives back memory.
+        let take = || self.claim.take(&self.control.memory, is_cancelled, let_go);
+        match isolate::guarded(self, take) {
+            Ok(share) => return Some(share),
+            Err(Refused::NotBegun) => self.end_unstarted(Outcome::NotBegun),
+            Err(Refused::NoRoom) => self.end_unstarted(Outcome::NoRoom),
         }
-        share
+        None
+    }
+
+    /// From here on no other process can take it.
+    pub(crate) fn begins(&self) {
+        self.is_at_work.store(true, Ordering::Relaxed);
+    }
+
+    /// `body` loads its state. If that finds no place here, it may find none in another process either.
+    fn loads_state<R>(&self, body: impl FnOnce() -> R) -> R {
+        self.is_at_work.store(true, Ordering::Relaxed);
+        let result = body();
+        self.is_at_work.store(false, Ordering::Relaxed);
+        result
     }
 
     /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
@@ -356,13 +388,23 @@ impl Running {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave(why);
+        if !self.is_at_work.load(Ordering::Relaxed) {
+            return self.end_unstarted(Outcome::NotBegun);
+        }
         if let GivenUp::Now(finish) = self.control.give_up() {
             self.end(&finish);
         }
     }
 
     fn leave(&self, why: Lost) {
-        heap::leave(|| self.outlet.leaving(why));
+        let say = || self.outlet.leaving(why);
+        match why {
+            // Its thread may come back, or there is none.
+            Lost::DidNotStop | Lost::UnknownOwner => heap::leave(say),
+            Lost::OutOfMemory | Lost::ArrayTooLong | Lost::StackFull => {
+                heap::leave_with_a_lost_thread(say)
+            }
+        }
     }
 
     /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
@@ -478,7 +520,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         });
         return None;
     }
-    // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
+    // If it has to wait, or the range is short, the isolate that is here goes first, unless the process is leaving. The run makes one when there is room.
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
             counts::spare_dropped();
@@ -497,16 +539,37 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         }
         return None;
     };
-    isolate::guarded(&running, || {
+    let has_isolate = isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
-            Some(Spare { context, blank }) => {
-                share.has_isolate();
-                let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
+            Some(spare) => {
+                let (context, blank) = spare.give_to(&share);
+                let isolate =
+                    RunIsolate::from_blank(blank, &program, running.clone(), share.clone());
                 (isolate, Start::Open(context))
             }
             None => {
-                let room = Room::make(&share);
-                let isolate = RunIsolate::new(&program, running.clone(), share.clone());
+                let is_cancelled = || running.control.is_stopped();
+                // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
+                // be about to close what the isolate made ahead had in it. That is little, and leaves enough on one side of it.
+                // A thread can be lost while it waits, and mostly that isolate goes for just that reason: see `heap::For`.
+                if let Some(state) = &program.snapshot
+                    && !heap::has_a_place(state.held().addresses)
+                    && (!heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
+                        || heap::is_leaving())
+                {
+                    heap::wait_until_it_is_said(is_cancelled);
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
+                }
+                let Some(room) = Room::make(&share, is_cancelled) else {
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
+                };
+                let make = || RunIsolate::new(&program, running.clone(), share.clone());
+                let isolate = match program.snapshot {
+                    None => make(),
+                    Some(_) => running.loads_state(make),
+                };
                 (isolate, Start::Made(room))
             }
         };
@@ -515,7 +578,11 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         if let Some(body) = ended {
             running.say_end(body);
         }
+        true
     });
+    if !has_isolate {
+        return None;
+    }
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
@@ -535,7 +602,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         }
         spare::keep_none();
     }
-    let has_snapshot = program.snapshot.is_some();
+    let snapshot = program.snapshot.take();
     if program.among_strangers {
         drop(program);
         // Before the share goes. Else the next run would have room and begin on a new thread while this one waits for its turn,
@@ -544,10 +611,10 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     }
     drop(share);
     // Not on the thread of a program that had to be stopped, whatever for.
-    if has_snapshot || !running.control.has_ended_by_itself() {
+    if !running.control.has_ended_by_itself() {
         return None;
     }
-    spare::reserve()
+    spare::reserve(snapshot.as_ref())
 }
 
 /// How far the isolate of a run is when it gets it.
@@ -561,6 +628,7 @@ enum Start {
 /// Our part of a context that did not come out of a snapshot.
 pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     wasm::open(scope)?;
+    json::install(scope)?;
     ops::install(scope)
 }
 
@@ -578,8 +646,9 @@ fn in_isolate(
     let is_open = matches!(start, Start::Open(_));
     let context = match (&start, &program.snapshot) {
         (Start::Open(context), _) => v8::Local::new(scope, context),
-        (Start::Made(_), Some(_)) => malloc::uncounted(|| {
-            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
+        (Start::Made(_), Some(_)) => running.loads_state(|| {
+            malloc::uncounted(|| counts::context_from_a_state(scope))
+                .expect("a snapshot has a context at index 0")
         }),
         (Start::Made(_), None) => counts::context(scope),
     };
@@ -605,6 +674,7 @@ fn in_isolate(
     scope.set_slot(Modules::new(&program.modules, Some(base)));
     scope.set_slot(Rc::new(Shapes::default()));
     let mut body = Vec::with_capacity(SMALL);
+    running.begins();
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
     let input = match input {
@@ -694,7 +764,8 @@ fn in_isolate(
             running.complete_without_value(&mut body, outcome, &finish);
         }
         Err(End::Stopped) => {
-            unreachable!("whoever stops a program says why first")
+            let error = nobody_stopped_it();
+            running.complete_without_value(&mut body, Outcome::Error(error.as_text()), &finish);
         }
     }
     Some(body)
@@ -713,8 +784,18 @@ pub(crate) enum End {
     Error(GuestError),
     /// The result takes more than the limit for values.
     TooLarge,
-    /// The program was told to stop; `Control` knows why.
+    /// The program was told to stop; `Control` knows why, or has the exception that left a job.
+    ///
+    /// V8 says it only then. It stops a program by itself only for its debugger, and we start none. When it gives nothing
+    /// back and there is no exception, it was stopping before. If that is ever wrong: [`nobody_stopped_it`].
     Stopped,
+}
+
+/// The error of a run that V8 ended as if it had been told to. That is a fault of ours, or a new one of V8. It costs this
+/// run and no other. Only the run says so: whoever started this process may end it if it writes much to its error output.
+pub(crate) fn nobody_stopped_it() -> GuestError {
+    let what = "V8 stopped the program, but nobody had asked for it. This is a bug in isotape, please report it.";
+    GuestError::ours("Error", what.into())
 }
 
 impl End {
@@ -953,16 +1034,12 @@ pub(crate) fn why(caught: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>)
     if caught.has_terminated() {
         return End::Stopped;
     }
-    match (caught.exception(), caught.message()) {
-        (Some(thrown), Some(message)) => {
-            // V8 caught it at the last `throw`. An error itself knows where it was made.
-            let message = match thrown.is_native_error() {
-                true => v8::Exception::create_message(caught, thrown),
-                false => message,
-            };
-            End::Error(guest_error::read(caught, thrown, message))
+    match caught.exception() {
+        Some(thrown) => {
+            let last = caught.message();
+            End::Error(guest_error::read(caught, thrown, last))
         }
-        _ => End::Stopped,
+        None => End::Stopped,
     }
 }
 
@@ -972,8 +1049,7 @@ fn rejection(scope: &v8::PinScope<'_, '_>, promise: v8::Local<v8::Promise>) -> E
 
 /// What the service hears of an exception that nobody caught, when the call it left is over.
 pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value>) -> GuestError {
-    let message = v8::Exception::create_message(scope, thrown);
-    guest_error::read(scope, thrown, message)
+    guest_error::read(scope, thrown, None)
 }
 
 #[cfg(test)]
@@ -1036,33 +1112,15 @@ pub(crate) mod tests {
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
+            is_at_work: AtomicBool::new(true),
         });
         (running, hears)
     }
 
-    /// A run that got this isolate and was cancelled before it could begin. `ended`: when that is said.
+    /// A run that got this isolate and was cancelled before it could begin.
     #[cfg(feature = "ptrcomp")]
-    pub(crate) fn cancelled_with(spare: Spare, ended: fn()) {
-        struct Says(fn());
-        impl Outlet for Says {
-            fn call(&self, _: u32, _: &mut Vec<u8>) {
-                unreachable!("nothing runs");
-            }
-            fn leaving(&self, _: Lost) {
-                unreachable!("nothing runs");
-            }
-            fn worn_out(&self, _: u32) {
-                unreachable!("nothing runs");
-            }
-            fn ended(&self, _: Vec<u8>) {
-                (self.0)();
-            }
-            fn broken(&self, _: Violation) -> ! {
-                unreachable!("nothing runs");
-            }
-        }
-        let (mut running, _hears) = running(0);
-        Arc::get_mut(&mut running).unwrap().outlet = Box::new(Says(ended));
+    pub(crate) fn cancelled_with(spare: Spare) {
+        let (running, _hears) = running(0);
         running.control.stop(Stop::Cancelled);
         let program = Program::new("");
         assert!(on_thread(Job { program, running }, Some(spare)).is_none());
@@ -1265,12 +1323,28 @@ pub(crate) mod tests {
         assert!(began && matches!(outcome, Outcome::Limit(isotape_protocol::Limit::Memory)));
     }
 
+    /// The others wait for a thread that may come back, as for any other.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_that_did_not_stop_is_no_lost_thread() {
+        if !is_alone("run::tests::a_program_that_did_not_stop_is_no_lost_thread") {
+            return;
+        }
+        let (running, _hears) = running(0);
+        for (why, is_lost) in [
+            (Lost::DidNotStop, false),
+            (Lost::UnknownOwner, false),
+            (Lost::StackFull, true),
+        ] {
+            running.leave(why);
+            assert_eq!(heap::tests::has_lost_a_thread(), is_lost, "{why:?}");
+        }
+    }
+
     /// A setup has no input, and the service takes no such answer for one.
     #[test]
-    fn what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup() {
-        if !is_alone(
-            "run::tests::what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup",
-        ) {
+    fn what_is_lost_before_its_program_begins_says_how_far_it_was() {
+        if !is_alone("run::tests::what_is_lost_before_its_program_begins_says_how_far_it_was") {
             return;
         }
         struct End(mpsc::Sender<Vec<u8>>);
@@ -1285,11 +1359,15 @@ pub(crate) mod tests {
                 unreachable!()
             }
         }
-        // As on the wire: the limit `memory`, and an input that is too large.
-        for (is_setup, outcome) in [(true, &[2, 0][..]), (false, &[4])] {
+        // As on the wire: the limit `memory`, an input that is too large, and not begun.
+        for (is_setup, is_at_work, outcome) in [
+            (true, true, &[2, 0][..]),
+            (false, true, &[4]),
+            (false, false, &[8]),
+        ] {
             let (says_end, end) = mpsc::channel();
             let limits = Limits::default();
-            Running::accept(
+            let running = Running::accept(
                 &limits,
                 Held::default(),
                 Account::default(),
@@ -1297,9 +1375,12 @@ pub(crate) mod tests {
                 End(says_end),
                 Grace::USUAL,
             )
-            .unwrap()
-            .lose(Lost::OutOfMemory);
-            assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
+            .unwrap();
+            if is_at_work {
+                running.begins();
+            }
+            running.lose(Lost::OutOfMemory);
+            assert!(end.recv().unwrap().starts_with(outcome), "{outcome:?}");
         }
     }
 
@@ -1464,6 +1545,11 @@ pub(crate) mod tests {
         is_alone_with(name, engine::abort, || ())
     }
 
+    /// The same with another end of the process than to abort.
+    pub(crate) fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
+        is_alone_with(name, die, || ())
+    }
+
     /// The same, with a flag of V8 that ours do not have.
     pub(crate) fn is_alone_with_flag(name: &str, flag: &str) -> bool {
         is_alone_with(name, engine::abort, || {
@@ -1571,6 +1657,49 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok("leaving"));
         wait_for_the_report(&ours);
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// We know of no way for that to happen, so the test does it. The process lives, and a setup is not taken for done.
+    #[test]
+    fn a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours() {
+        struct Ends(mpsc::Sender<Vec<u8>>);
+        impl Outlet for Ends {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("no host functions");
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {
+                panic!("nothing was left behind");
+            }
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours") {
+            return;
+        }
+        const ENDLESS: &str = "while (true) {}";
+        let (says, hears) = mpsc::channel();
+        let outlet = || Ends(says.clone());
+        let program = || start(Program::new(ENDLESS), outlet()).unwrap();
+        let setup = || crate::prepare(crate::Setup::new(ENDLESS), outlet()).unwrap();
+        for run in [program(), setup()] {
+            let body = loop {
+                match hears.try_recv() {
+                    Ok(body) => break body,
+                    Err(_) => run.0.control.terminate_unseen(),
+                }
+            };
+            // The number of an error in docs/protocol.md.
+            assert_eq!(body[0], 1, "{body:?}");
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("nobody had asked for it"), "{text}");
+        }
     }
 
     /// So long that no test gets there.

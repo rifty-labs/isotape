@@ -78,11 +78,11 @@ interface Work {
   sent: boolean;
 }
 
-const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun"] as const);
+const ofRun = new Set(["ok", "error", "limit", "cancelled", "input-too-large", "limits-too-small", "not-begun", "no-room"] as const);
 const ofPreparation = new Set(["environment", "cannot-be-kept", "error", "limit", "cancelled", "not-begun"] as const);
 /** The ends of a program that was told to stop. */
 const ofStopped: ReadonlySet<Outcome["type"]> = new Set(["limit", "cancelled", "input-too-large"]);
-const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun"]);
+const nothingRan: ReadonlySet<Outcome["type"]> = new Set(["input-too-large", "limits-too-small", "not-begun", "no-room"]);
 
 /**
  * Writes the input of a run, before it is known which process will get it. Its long bytes are still to be copied, see
@@ -254,11 +254,14 @@ export class Session {
    * Reads what the pipe gave and hands on each message that is complete. Throws `ProtocolError` at
    * the first wrong byte; the messages before it stand. Any error ends the session, one of `deliver`
    * or of the system too, and is thrown again at every later call: the rest of the chunk is lost.
+   *
+   * Gives back what is left of the chunk if `isOver` said so after a message of several pieces: that has to come first
+   * at the next call.
    */
-  receive(chunk: Buffer, deliver: (message: FromWorker) => void): void {
+  receive(chunk: Buffer, deliver: (message: FromWorker) => void, isOver?: () => boolean): Buffer | undefined {
     if (this.#broken !== undefined) throw this.#broken.error;
     try {
-      this.#reader.receive(chunk, this.#limit, (kind, id, body, apart) => deliver(this.#accept(kind, id, body, apart)));
+      return this.#reader.receive(chunk, this.#limit, (kind, id, body, apart) => deliver(this.#accept(kind, id, body, apart)), isOver);
     } catch (error) {
       this.#broken = { error };
       throw error;

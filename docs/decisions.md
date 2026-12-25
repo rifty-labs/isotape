@@ -141,3 +141,34 @@ without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has
 The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
 it. And a place in it is used again only when no thread reads there any more, so the bytes of a program that does not stop
 stay until its thread is back or its process has ended. To give programs the file itself and copy nothing is a step of its own.
+
+## 2026-12-24 The worker says "no room" and never lets a run wait for a program that goes on
+
+Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and nearly all of it with arrays that it has made shorter, and the
+service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
+it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
+neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. That a process
+had no room is only a hint for the service: nobody tells it when the program needs the room no more, so a run that can go
+nowhere else asks there again and never waits. Cost: for a run that meets such neighbours up to two vain ways and the start of
+up to two processes, and one more outcome in the protocol. For pages that V8 frees late a run still waits a quarter of a second, a
+guess: our tests count how often that was not enough (`waits_in_vain`), and a service does not see it.
+
+## 2026-12-24 Of the idle processes the one unused for longest is ended, and the spare one stands beside `maxProcesses`
+
+Manager and author (#140). With more active tenants than `maxProcesses`, a tenant's run often finds that its process was ended for
+another. A model with the pool's own code, 64 places and 16 callers, counted the starts for 1,000 runs. Tenants in a strict turn are
+the worst case for "unused for longest": 452 with 65 tenants, 1,000 with 80. A random idle one would make that 36 and 433. But where tenants
+come at random both cost the same (192 and 197 with 80), and where 64 at a time come for some 20 runs and go, random costs 184 and not 102.
+"Used last" is best in a strict turn, and lets a tenant choose whom it drives out: it asks for a process right after that one's
+run. So the rule stays, and more places are what helps. The spare process had one of the places, so there was none when all were
+taken, which is when it is needed. Now it stands beside them. Cost: one more idle process, also with `maxProcesses: 1`, unless
+`keepReady` is `'nothing'`; and it hides the wait for a start and saves none.
+
+## 2026-12-24 The default of `maxProcesses` goes by memory
+
+User, 2026-12-24 (#140). One place for each 256 MiB of the machine, or of the container's limit if that is lower, at least 64 and at
+most 256. More places are what helps a service with more active tenants than places, and a fixed 64 left most of a large machine
+unused. If the memory cannot be read it is 64, as before. Price: the default differs between machines, so a service can start more processes in
+production than where it was tried, and hostile programs that do not stop can take up to four times as much on a large machine: 2,048 of them and
+not 512. What idle processes keep can be four times as much too: heaps of programs that have ended. Source texts in the heap of the
+service cannot: all processes share an eighth of that heap (#345). `isotape.counts()` tells a service whether its number is too small.

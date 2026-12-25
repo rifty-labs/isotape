@@ -1286,7 +1286,7 @@ fn console_runs_no_guest_code() {
              [Error: <an error whose message cannot be read without running its code>] \
              { message: [Getter/Setter] } ]",
         ),
-        // Ours are native, and V8 enters native functions also where it stops JavaScript.
+        // Ours are native, and V8 15.8.62.23 entered native functions also where it stops JavaScript.
         (
             "log(Object.defineProperty({}, 'a', { get: console.error.bind(null, 'ran'), enumerable: true }))",
             "{ a: [Getter/Setter] }",
@@ -1677,7 +1677,8 @@ fn limits_go_on_after_an_exception_that_left_a_job() {
     let ended = Service::new().run(&Job {
         heap_mib: 16,
         ..Job::script(&format!(
-            "{LEFT} queueMicrotask(JSON.parse.bind(null, '[' + '[],'.repeat(2 ** 21) + '0]'))"
+            // Twice as long, and not to be stopped half way. (`JSON.parse` will not do: V8 looks before each call of it.)
+            "{LEFT} queueMicrotask(''.toUpperCase.bind('ß'.repeat(2 ** 23)))"
         ))
     });
     ended.assert_limit("memory");

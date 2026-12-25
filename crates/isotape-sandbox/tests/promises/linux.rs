@@ -29,8 +29,9 @@ pub fn main() -> ExitCode {
             orphan,
             wakes,
             waits,
+            one_wait,
             interrupted_waits,
-            endless_waits,
+            waits_until_stdin_ends,
             many_threads,
             early_thread,
             late_thread,
@@ -69,8 +70,10 @@ pub fn main() -> ExitCode {
             it_ends_with_its_parent,
             it_cannot_wake_others,
             an_answered_wait_leaves_the_error_number_alone,
+            only_plain_waits_are_answered,
             an_answered_wait_lets_other_calls_be_answered,
             a_signal_during_an_answered_wait_ends_it_with_the_reason,
+            a_sent_signal_is_not_taken_for_a_call,
             many_threads_have_random_numbers,
             threads_may_read_files_during_the_lock,
             a_file_open_during_the_lock_shares_its_number_with_nobody,
@@ -777,6 +780,63 @@ fn an_answered_wait_leaves_the_error_number_alone() {
     run("waits", &[]).assert_ok("77\n");
 }
 
+/// One call with this operation and this set of bits, and with a time limit or none. Says what came back.
+fn one_wait(args: &[String]) {
+    let [operation, bits, limit] = args else {
+        panic!("which wait?")
+    };
+    let moment = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    let limit = if limit == "limit" {
+        &raw const moment as u64
+    } else {
+        0
+    };
+    let place = &raw const IN_THE_FILE as u64;
+    let args = [place, number(operation), 7, limit, 0, number(bits)];
+    lock(&[]);
+    say(&call(libc::SYS_futex, args).unwrap().to_string());
+}
+
+/// Those that `__cxa_guard_acquire` and `pthread_join` make. The kernel has an error for most of the others.
+fn only_plain_waits_are_answered() {
+    let one = |operation: c_int, bits: u32, limit| {
+        run(
+            "one_wait",
+            &[&operation.to_string(), &bits.to_string(), limit],
+        )
+    };
+    let clock = libc::FUTEX_CLOCK_REALTIME;
+    for (operation, bits) in [
+        (libc::FUTEX_WAKE, 0),
+        (libc::FUTEX_WAIT, 0),
+        (libc::FUTEX_WAIT_BITSET, u32::MAX),
+        (libc::FUTEX_WAIT_BITSET | clock, u32::MAX),
+    ] {
+        one(operation, bits, "none").assert_ok("0\n");
+    }
+    for (operation, bits) in [
+        (libc::FUTEX_WAKE | clock, 0),
+        (libc::FUTEX_WAIT | clock, 0),
+        (libc::FUTEX_WAIT_BITSET, 0),
+        (libc::FUTEX_WAIT_BITSET, 1),
+        (libc::FUTEX_WAIT_BITSET | clock, 0),
+        (libc::FUTEX_WAIT_BITSET | clock, 1),
+    ] {
+        one(operation, bits, "none").assert_forbidden("futex");
+    }
+    // Else a thread would be told that it was woken, and not that its time is over.
+    for (operation, bits) in [
+        (libc::FUTEX_WAIT, 0),
+        (libc::FUTEX_WAIT_BITSET, u32::MAX),
+        (libc::FUTEX_WAIT_BITSET | clock, u32::MAX),
+    ] {
+        one(operation, bits, "limit").assert_forbidden("futex");
+    }
+}
+
 static TICKS: AtomicU32 = AtomicU32::new(0);
 /// In no file, unlike [`IN_THE_FILE`]: so this wakes nobody in the process of another test.
 static NOBODY_WAITS: AtomicU32 = AtomicU32::new(0);
@@ -835,38 +895,48 @@ fn an_answered_wait_lets_other_calls_be_answered() {
     run("interrupted_waits", &[]).assert_ok("done\n");
 }
 
-fn endless_waits(_: &[String]) {
+fn waits_until_stdin_ends(_: &[String]) {
     lock(&[]);
     say("ready");
-    loop {
+    let mut stdin = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // A test needs a few. The bound is for a handler that answers without a wait: then this process ends, and the test sees
+    // it. Else that would look for ever for a moment when this one sleeps.
+    for _ in 0..30_000 {
+        // SAFETY: `stdin` lives until the call is over. It does not wait.
+        if unsafe { libc::poll(&mut stdin, 1, 0) } != 0 {
+            return;
+        }
         wait_a_moment();
     }
 }
 
 /// What the kernel says of a process while it sleeps.
 fn status_asleep(process: u32) -> String {
-    let mut before = None;
+    let look = || std::fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+    let sleeps = |status: &str| {
+        let mut lines = status.lines();
+        let line = lines.find(|line| line.starts_with("voluntary_ctxt_switches"));
+        line.map(str::to_owned)
+    };
     loop {
-        let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+        // One right after the other: on a busy machine it wakes in between if this thread lets others go first.
+        let (before, status) = (look(), look());
         assert!(!status.contains("State:\tZ"), "it has ended");
         // The lines are written one after another. If it has slept as often as in the text before, it slept all along.
-        let sleeps = status
-            .lines()
-            .find(|line| line.starts_with("voluntary_ctxt_switches"));
-        let sleeps = sleeps
-            .filter(|_| status.contains("State:\tS"))
-            .map(str::to_owned);
-        if sleeps.is_some() && sleeps == before {
+        if status.contains("State:\tS") && sleeps(&status) == sleeps(&before) {
             return status;
         }
-        before = sleeps;
         thread::yield_now();
     }
 }
 
 /// The stack for signals has room for one handler, and on some processors not for one inside another.
 fn a_signal_during_an_answered_wait_ends_it_with_the_reason() {
-    let mut child = command("endless_waits", &[]).spawn().unwrap();
+    let mut child = command("waits_until_stdin_ends", &[]).spawn().unwrap();
     assert_eq!(first_line(&mut child), "ready");
     // From here on it sleeps only in the handler.
     let status = status_asleep(child.id());
@@ -878,6 +948,26 @@ fn a_signal_during_an_answered_wait_ends_it_with_the_reason() {
     // SAFETY: no pointers. Nobody has waited for the child, so the number is still its own.
     let sent = unsafe { libc::kill(child.id() as c_int, libc::SIGSYS) };
     assert_eq!(sent, 0);
+    let end = end(child);
+    assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
+    let said = "isotape: the worker process ends: another process sent it SIGSYS\n";
+    assert_eq!(end.stderr, said);
+}
+
+/// Who sends a signal may put a value where the kernel puts the number of a refused call and the kind of processor.
+fn a_sent_signal_is_not_taken_for_a_call() {
+    let mut child = command("waits_until_stdin_ends", &[]).spawn().unwrap();
+    assert_eq!(first_line(&mut child), "ready");
+    // It nearly always comes right after a wait that was answered, so the thread still has the arguments of one.
+    status_asleep(child.id());
+    let this_processor = 0xc000_003e_u64; // AUDIT_ARCH_X86_64
+    let value = libc::sigval {
+        sival_ptr: (this_processor << 32 | libc::SYS_futex as u64) as *mut c_void,
+    };
+    // SAFETY: nobody follows the pointer. Nobody has waited for the child, so the number is still its own.
+    let sent = unsafe { libc::sigqueue(child.id() as c_int, libc::SIGSYS, value) };
+    assert_eq!(sent, 0);
+    // This ends its stdin.
     let end = end(child);
     assert_eq!(end.signal, Some(libc::SIGSYS), "{end:?}");
     let said = "isotape: the worker process ends: another process sent it SIGSYS\n";
@@ -1313,16 +1403,19 @@ fn arguments_are_checked() {
     run("arguments", &[]).assert_ok("as listed\n");
 }
 
-/// `getpid` the way 32-bit programs call it. There it is number 20, which is `writev` here.
+/// Makes the call of this number the way 32-bit programs do. There 20 is `getpid`, and 202 is `getegid32`. Here they
+/// are `writev` and `futex`.
 fn other_tables(args: &[String]) {
     if args[0] == "locked" {
         lock(&[]);
     }
-    let mut result = 20_u64;
-    // SAFETY: the call takes no pointers. `r8` to `r11` may be lost.
+    let mut result = number::<u64>(&args[1]);
+    // In our table the second argument is in `rsi`: if the call were taken for a `futex`, it would be a wake.
+    let wake = libc::FUTEX_WAKE as u64;
+    // SAFETY: the calls take no pointers. `r8` to `r11` may be lost.
     unsafe {
         std::arch::asm!(
-            "int 0x80", inout("rax") result,
+            "int 0x80", inout("rax") result, in("rsi") wake,
             out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         );
     }
@@ -1334,20 +1427,18 @@ fn other_tables(args: &[String]) {
 }
 
 fn the_tables_of_other_processors_are_closed() {
-    let free = run("other_tables", &["free"]);
+    let free = run("other_tables", &["free", "20"]);
     if free.signal == Some(libc::SIGSEGV) {
         println!("this kernel has no 32-bit calls, so there is nothing to close");
         return;
     }
     free.assert_ok("called\n");
-    let locked = run("other_tables", &["locked"]);
-    assert_eq!(locked.signal, Some(libc::SIGSYS), "{locked:?}");
-    assert!(
-        locked
-            .stderr
-            .contains("number 20 in the way of another processor"),
-        "{locked:?}"
-    );
+    for number in ["20", "202"] {
+        let locked = run("other_tables", &["locked", number]);
+        assert_eq!(locked.signal, Some(libc::SIGSYS), "{locked:?}");
+        let said = format!("number {number} in the way of another processor");
+        assert!(locked.stderr.contains(&said), "{locked:?}");
+    }
 }
 
 // What still works.

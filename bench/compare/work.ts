@@ -82,8 +82,8 @@ export const runsBare = ({ host, id }: Work) => host.length === 0 && !id.startsW
 
 const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => {
   const newTenant = more.newTenant ?? false;
-  // isotape makes the next isolate in the pause, so bare V8 does, too. Neither does so for a prepared environment.
-  const bareIsReady = !newTenant && work.prepared === undefined && runsBare(work);
+  // isotape makes the next isolate in the pause, so bare V8 does, too.
+  const bareIsReady = !newTenant && runsBare(work);
   return {
     title: title + (bareIsReady ? "; bare V8 has its isolate ready, isotape mostly" : newTenant ? "; bare V8 starts a process for each" : ""),
     work,
@@ -149,8 +149,8 @@ export const SPEEDS: readonly Speed[] = [
 ];
 
 /**
- * Many tenants, each with the small program, so many programs at once. isotape keeps 64 processes by default, one for
- * each tenant, so there is a line with more tenants than that.
+ * Many tenants, each with the small program, so many programs at once. isotape keeps a process for each tenant, by default
+ * 64 on a machine with up to 16 GiB of memory, so there is a line with more tenants than that.
  */
 export const CROWDS = [
   { tenants: 64, atOnce: 16, rounds: 5 },

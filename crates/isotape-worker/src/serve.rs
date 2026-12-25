@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::iter;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ use crate::outbox::Outbox;
 /// How long the other runs may go on after a program that did not stop. docs/protocol.md has it too.
 const LEAVE_WITHIN: Duration = Duration::from_secs(10);
 
-/// A program is lost: `Worker::leave` ends the process [`LEAVE_WITHIN`] after this.
+/// A thread is lost: `Worker::leave` ends the process [`LEAVE_WITHIN`] after this.
 static LEAVES: AtomicBool = AtomicBool::new(false);
 
 /// `Worker::leave` runs. A thread allocates while it starts, and a lost program can make that
@@ -66,6 +66,21 @@ impl Worker {
     pub fn lock(&self) -> MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// V8 cannot go on with one of its threads: the process ends [`LEAVE_WITHIN`] after this.
+    fn leave(&self, why: Lost) {
+        // First of all, and without a lock: the lost thread may hold one of V8's, and others may
+        // wait for it with one of ours. In a build that does not count, it may also hold
+        // the one of `malloc`, so nothing up to here may allocate. Starting a thread would.
+        LEAVES.store(true, Ordering::Release);
+        self.leave.unpark();
+        // Before the first lock that another one may keep for ever: then this line is all the service hears.
+        say_lost(why);
+        let mut open = self.lock();
+        if open.session.leave() {
+            self.outbox.send_first(Kind::Leaving, 0, Vec::new());
+        }
+    }
 }
 
 /// The way of one run to the service.
@@ -85,20 +100,7 @@ impl Outlet for Line {
     }
 
     fn leaving(&self, why: Lost) {
-        // First of all, and without a lock: the lost thread may hold one of V8's, and others may
-        // wait for it with one of ours. In a build that does not count, it may also hold
-        // the one of `malloc`, so nothing up to here may allocate. Starting a thread would.
-        LEAVES.store(true, Ordering::Release);
-        self.0.worker.leave.unpark();
-        // Before the first lock that another one may keep for ever: then this line is all the service hears.
-        say_lost(why);
-        let mut open = self.0.worker.lock();
-        if open.session.leave() {
-            self.0
-                .worker
-                .outbox
-                .send_first(Kind::Leaving, 0, Vec::new());
-        }
+        self.0.worker.leave(why);
     }
 
     fn worn_out(&self, by: u32) {
@@ -188,7 +190,13 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
     // It reads how many processors there are, and the lock forbids to open files.
-    isotape_core::keep_a_spare();
+    static WORKER: OnceLock<&'static Worker> = OnceLock::new();
+    isotape_core::keep_a_spare(|why| {
+        // It is there before anything makes an isolate.
+        if let Some(worker) = WORKER.get() {
+            worker.leave(why);
+        }
+    });
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
@@ -216,6 +224,7 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
         leave.thread().clone(),
         Outbox::new(output),
     )));
+    WORKER.get_or_init(|| worker);
     if let Err(unavailable) = locked {
         let why = unavailable.to_string();
         let mut body = write_unavailable(Unavailable::Sandbox, &why);
@@ -609,6 +618,7 @@ unsafe fn program(
     // The session has checked that these objects are there.
     let mut program = Program::new(objects.texts[&start.code].clone())
         .tenant(start.tenant)
+        .keep_ready(start.keep_ready)
         .limits(Limits {
             output_bytes: start.output_bytes as usize,
             value_bytes: start.value_bytes,
@@ -632,7 +642,7 @@ unsafe fn program(
 mod tests {
     use std::sync::{Weak, mpsc};
 
-    use isotape_protocol::Str;
+    use isotape_protocol::{KeepReady, Str};
 
     use super::*;
 
@@ -723,6 +733,7 @@ mod tests {
         let start = Start {
             tenant: 1,
             environment: None,
+            keep_ready: KeepReady::Auto,
             limits: SetupLimits {
                 heap_mib: 16,
                 buffers_mib: 1,
@@ -848,6 +859,7 @@ mod tests {
         let start = Start {
             tenant: 1,
             environment: None,
+            keep_ready: KeepReady::Auto,
             limits: SetupLimits {
                 heap_mib: 16,
                 buffers_mib: 16,
