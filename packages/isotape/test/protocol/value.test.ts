@@ -583,6 +583,9 @@ test("a bigint of any length is read right after any other", () => {
     return i % 3 === 0 ? -value : value;
   }));
   assert.ok(isDeepStrictEqual(decode(encode(values)), values));
+  // Short ones of many lengths, so that some end close to where the room for them ends.
+  const mixed = Array.from({ length: 20_000 }, (_, i) => (1n << BigInt((2 + ((i * i) % 11)) * 64 - 1)) + BigInt(i));
+  assert.ok(isDeepStrictEqual(decode(encode(mixed)), mixed));
 });
 
 test("a bigint is read right after one that could not be read", (t) => {
