@@ -104,7 +104,8 @@ Nothing to do if they are green. If one is red, begin here.
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
 | An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check at the first value of each process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
 | In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
-| The only getter of V8's own that runs while a value is read and finds something is that of an error's `stack`, and it looks only at its `this` | `nobody` and `has_stack` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
+| There too: whether the elements of an array are a table. Only then one of them can be a getter | `ELEMENTS_KIND`, `LAST_LIST` in `classes.rs` | the check at the first value of each process, and `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
+| The only getter of V8's own that runs while a value is read and finds something is that of an error's `stack`, and it looks only at its `this` | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
@@ -120,7 +121,7 @@ Nothing to do if they are green. If one is red, begin here.
       version of V8, also if only the last of its four numbers is another, and at a V8 we have built ourselves. The next
       three points say what to compare. Each file has the numbers itself: change them there when you have looked. `views.rs` and
       `snapshot.rs` stop the build in the same way, see below.
-- [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
+- [ ] **`classes.rs`** reads four words and a byte of an object and of its hidden class in V8's memory. Compare them with the sources of
       the new V8:
 
       | In `classes.rs` | In V8 |
@@ -129,6 +130,8 @@ Nothing to do if they are green. If one is red, begin here.
       | `TYPE` 8 | `kMapInstanceTypeOffset` in the same file |
       | `PLAIN` 0x421 | `kJSObjectType` there. Objects with interceptors or access checks still have another |
       | `ELEMENTS` 8 | `JSObject::elements_` in `src/objects/js-objects.h`, behind the class and the properties, 4 bytes each |
+      | `ELEMENTS_KIND` 11 | `Map::bit_field2_` in `src/objects/map.h`; `Map::Bits2::ElementsKindBits` there begins at bit 2 |
+      | `LAST_LIST` 11 | `HOLEY_FROZEN_ELEMENTS` in `src/objects/elements-kind.h`. No kind up to it can hold a getter |
       | `BITS` 12 | `Map::bit_field3_` in `src/objects/map.h` |
       | `IS_TABLE` bit 21 | `Map::Bits3::IsDictionaryMapBit` there |
 

@@ -231,6 +231,12 @@ impl<'s> Classes<'s> {
     }
 }
 
+/// Whether an element of `array` can be a getter. V8 has a getter only in arrays whose elements it keeps as a table, as it
+/// does those with an index far behind the others.
+pub(crate) fn may_have_getters(array: v8::Local<'_, v8::Object>) -> bool {
+    !words::ARE_READ || words::elements_are_a_table(array)
+}
+
 /// What we read of V8's memory. Each address is used at once: every function begins with the handle, and nothing in here
 /// asks V8 for anything, so no collection comes in between.
 #[cfg(all(
@@ -253,6 +259,11 @@ mod words {
     const PLAIN: u16 = 0x421;
     /// `JSObject::elements_`: the properties whose names are numbers.
     const ELEMENTS: usize = 8;
+    /// `Map::bit_field2_`: 8 bits, of which `Bits2::ElementsKindBits` begin at the third.
+    const ELEMENTS_KIND: usize = 11;
+    const ELEMENTS_KIND_SHIFT: u8 = 2;
+    /// `HOLEY_FROZEN_ELEMENTS`: up to this kind the elements of an array are a list of values. Behind it is the table.
+    const LAST_LIST: u8 = 11;
     /// `Map::bit_field3_`
     const BITS: usize = 12;
     /// `Map::Bits3::IsDictionaryMapBit`: V8 keeps objects with many names, or from which some were deleted, as tables.
@@ -288,13 +299,10 @@ mod words {
 
     /// Whether every object of its class has its names, and is plain.
     pub(super) fn class_has_names(object: v8::Local<'_, v8::Object>) -> bool {
-        // SAFETY: the address comes from the handle just now, and nothing here can move the object or its class. All of a
-        // program's heap lies in the same 4 GiB, and a compressed pointer, which has its lowest bit set, is the lower half
-        // of the whole one. A class is longer than what we read of it. V8's other threads may mark it meanwhile; they
-        // write to none of these fields.
+        let class = whole_class(object);
+        // SAFETY: nothing here can move the class. It is longer than what we read of it. V8's other threads may mark it
+        // meanwhile; they write to none of these fields.
         let (kind, bits) = unsafe {
-            let class = class(object) as usize;
-            let class = address(object).map_addr(|address| address & !0xffff_ffff | (class - 1));
             let kind = class.wrapping_add(TYPE).cast::<u16>().read();
             (kind, class.wrapping_add(BITS).cast::<u32>().read())
         };
@@ -305,6 +313,20 @@ mod words {
         // SAFETY: whatever lies on V8's heap begins with its class. The address comes from the handle just now, and nothing
         // here can move the object.
         unsafe { address(object).wrapping_add(CLASS).cast::<u32>().read() }
+    }
+
+    pub(super) fn elements_are_a_table(array: v8::Local<'_, v8::Object>) -> bool {
+        // SAFETY: as in `class_has_names`. V8 writes this field only while it makes a class.
+        let bits = unsafe { whole_class(array).wrapping_add(ELEMENTS_KIND).read() };
+        bits >> ELEMENTS_KIND_SHIFT > LAST_LIST
+    }
+
+    /// The address of its class. Good until V8 is asked for anything.
+    fn whole_class(object: v8::Local<'_, v8::Object>) -> *const u8 {
+        let class = class(object) as usize;
+        // All of a program's heap lies in the same 4 GiB, and a compressed pointer, which has its lowest bit set, is the
+        // lower half of the whole one.
+        address(object).map_addr(|address| address & !0xffff_ffff | (class - 1))
     }
 
     /// Good until V8 is asked for anything.
@@ -339,6 +361,9 @@ mod words {
     pub(super) fn class_has_names(_: Object<'_>) -> bool {
         false
     }
+    pub(super) fn elements_are_a_table(_: Object<'_>) -> bool {
+        true
+    }
 }
 
 /// Ends the process if the words are not where we read them. Once for a process, before the first is used, with objects of
@@ -362,7 +387,7 @@ pub(crate) fn check(scope: &mut v8::PinScope<'_, '_>) {
 
 /// `None` if V8 has no room for the objects.
 fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str>> {
-    use words::{class_has_names, have_one_class, have_the_same_elements};
+    use words::{class_has_names, elements_are_a_table, have_one_class, have_the_same_elements};
 
     let runs = v8::Function::new(
         scope,
@@ -392,6 +417,9 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
         &[value],
     );
     let array = v8::Array::new(scope, 0).into();
+    let list = v8::Array::new_with_elements(scope, &[value, value]);
+    let array_with_getter = v8::Array::new_with_elements(scope, &[value, value]);
+    array_with_getter.define_property(scope, key("1")?, &runs)?;
     // A program may have run in here before. V8 notes at the class of `{}` which others came from it, up to a bound, and
     // behind that each object gets a class of its own. So nothing here counts on one class for two objects with names.
     let expected = [
@@ -412,6 +440,14 @@ fn what_is_wrong(scope: &mut v8::PinScope<'_, '_>) -> Option<Option<&'static str
         ),
         ("a table", !class_has_names(table)),
         ("the type", !class_has_names(array)),
+        (
+            "the elements of an array",
+            !elements_are_a_table(list.into()),
+        ),
+        (
+            "an array with a getter",
+            elements_are_a_table(array_with_getter.into()),
+        ),
     ];
     Some(
         expected

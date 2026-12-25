@@ -608,6 +608,9 @@ fn the_stack_that_a_program_asked_for_is_a_getter() {
     // An array crosses with its elements only.
     run("const it = [1, , 2]; it[1] = 3; Error.captureStackTrace(it); export default [it, it]")
         .assert_value("[[1,3,2],[1,3,2]]");
+    // V8 keeps this one as it does an array with a getter.
+    run("const it = [1, 2]; Object.defineProperty(it, 1, { writable: false }); export default it")
+        .assert_value("[1,2]");
     // To show the stack V8 would call this function of the program. It does not run, and only the getter is refused.
     let shown = "Error.prepareStackTrace = () => { throw new Error('it ran') };
         const it = [1, 2]; Error.captureStackTrace(it);
