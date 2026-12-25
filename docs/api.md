@@ -1905,7 +1905,8 @@ next `input`.
   - *What is free is in small pieces*, too small for the next string or array of the program. One of 100 MiB meets that sooner than one of 8, but we have
     seen it with 8 too, with 2.5 of the 4 GiB in use. A run begins beside others only if there is a piece large enough for it, see the point before, but that can change later.
   - *Others take more than their parts* where isotape cannot refuse it: many that are stopped at the same moment and need
-    [a little more](#limits) for that, or one with a very large heap.
+    [a little more](#limits) for that, many whose garbage V8 collects at the same moment, or one with a very large heap. Nobody has to have
+    stopped those in the middle: V8 collects by itself when a program needs room, and moves objects to new pages for that before the old ones are free.
 
   The program then ends at once, and its process takes no new runs. The others there have 10 seconds to finish, and those that do not are `'lost'`.
   Fewer programs at once (`maxRuns` or `maxRunsPerTenant`) or a smaller `heapMiB` make it rarer, and so does `slice` instead of making a large
