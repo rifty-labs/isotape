@@ -128,11 +128,11 @@ export interface IsotapeOptions {
 - **Processes and threads.** The system allows a user, or a container, only so many together (`ulimit -u`, `TasksMax=` of systemd,
   `pids.max` of a container, `--pids-limit` of Docker). When they are used up, no new worker process starts, and no other
   program of that user either. An honest worker process has up to 23 threads, one for each run that it may have at a time, and for a moment up to 64 more for
-  programs that have just ended. As a rule it is far fewer. A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks four times a second and ends a worker process with more than
+  programs that have just ended. As a rule it is far fewer. A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks at least four times a second, at moments that a program cannot foresee, and ends a worker process with more than
   128 threads and 4 for each run: more than 160 with the defaults, or 256 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
   **What stays open:** between two looks such a program can start as many as the system allows. A start of a process that is refused then is
-  tried again for about two seconds, so as a rule it only takes longer. But if another worker process needs a new thread in that
-  quarter of a second, that process ends and its runs are `'lost'`. And a program can do this again with each run you give it
+  tried again for one to two seconds, so as a rule it only takes longer. But if another worker process needs a new thread in that
+  quarter of a second, that process ends and its runs are `'lost'`, or `run` rejects `ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each run you give it
   ([#183](https://github.com/rifty-labs/isotape/issues/183)). Let the system allow more than isotape can need, and that is the bound above times the
   number of processes there may be: with the defaults 160 × 64, so 10,240, beside what your service needs itself.
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
@@ -1428,7 +1428,7 @@ with. This is how they work on Linux; for a Mac see [there](#macos).
   7.3.9, for containers and other groups with a limit:
   [CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470), mended in 7.3.10 and 7.4. We have not shown that this
   is what we saw, so on every system let something start the service again.
-- **isotape ends a worker process that has too much before that.** Four times a second the [starter](#life-cycle) looks how much
+- **isotape ends a worker process that has too much before that.** At least four times a second the [starter](#life-cycle) looks how much
   memory each worker process has. It ends one that has more than half of all there is, if less than an eighth is left, and the
   reason says "short of memory". "All there is" means the machine, or the smallest memory limit of the groups (cgroups v2)
   your service was in when the starter began, such as that of its container. A limit of the older cgroups v1 it does not go by, and
@@ -1469,7 +1469,7 @@ network, new programs, reading or signalling other processes. It is weaker in th
   kernel ends every worker with the starter.
 - **The starter has no lock of its own**, because a process that starts from inside a sandbox cannot set up its own.
   It runs no program and reads nothing a program has written. On Linux it is locked as far as its work allows.
-- **A last resort against a process that takes too much memory.** The starter looks at the memory of each worker four times a second,
+- **A last resort against a process that takes too much memory.** The starter looks at the memory of each worker at least four times a second,
   but not while your service stands still with many starts under way. It ends one that has more than half of what the
   machine has, if macOS also reports that the machine is short of memory. The runs in it resolve `'lost'`, a
   `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says "The machine is short of memory". It is no

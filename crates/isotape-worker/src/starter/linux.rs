@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// How often it looks how much memory each worker has.
-pub const LOOK_EVERY: Duration = Duration::from_millis(250);
+pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 
 /// Whether something else ends a worker that takes all memory, so that workers may run if nobody can look: the kernel
 /// does, see [`FirstToEnd`].
@@ -174,6 +174,8 @@ pub fn is_ending(process: u32) -> bool {
 /// the last one has seen that.
 fn is_thread_ending(folder: &Path) -> Option<bool> {
     const PF_EXITING: u64 = 4;
+    /// It has taken the signal that ends it. The kernel says so a little before the other.
+    const PF_SIGNALED: u64 = 0x400;
     const SIGKILL: u64 = 1 << (libc::SIGKILL - 1);
     let stat = fs::read(folder.join("stat")).ok()?;
     // "number (name) state ...", and the name may hold anything. The state is field 3, the flags are field 9, and the signals
@@ -181,7 +183,7 @@ fn is_thread_ending(folder: &Path) -> Option<bool> {
     let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
     let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
     let number = |field: usize| rest.split_whitespace().nth(field - 3)?.parse::<u64>().ok();
-    Some(number(9)? & PF_EXITING != 0 || number(31)? & SIGKILL != 0)
+    Some(number(9)? & (PF_EXITING | PF_SIGNALED) != 0 || number(31)? & SIGKILL != 0)
 }
 
 /// The memory of the machine, or what a group may have of it.

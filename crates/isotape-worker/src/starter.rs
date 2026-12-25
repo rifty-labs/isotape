@@ -9,6 +9,7 @@ mod system;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
@@ -41,8 +42,8 @@ const THREADS: u64 = 128;
 /// For each run there may be at a time. One is what it needs.
 const THREADS_OF_A_RUN: u64 = 4;
 
-/// So many looks a start waits that the system had no room for: a worker that has taken all the threads there may be is
-/// found by the first, and gone before the next.
+/// So many looks a start waits that the system had no room for. The first one is at once, and finds a worker that has taken
+/// all the threads there may be. It is gone before the next.
 const LOOKS_FOR_ROOM: u32 = 8;
 
 /// The files a worker may have open: its pipes, and one for each handle to shared bytes. An honest one with more would meet
@@ -151,6 +152,8 @@ struct Starter {
     level: Option<PathBuf>,
     /// When it last looked how much they have.
     looked: Instant,
+    /// And how long after that it looks again.
+    pause: Duration,
     /// Those killed for that, and how much of what they had.
     out_of_control: HashMap<u32, (&'static str, u64)>,
     /// Those that this process killed for any reason, and that were not ending already. If another one ends like that,
@@ -195,6 +198,7 @@ impl Starter {
             most_memory: None,
             level,
             looked: Instant::now(),
+            pause: pause(),
             out_of_control: HashMap::new(),
             killed_here: HashSet::new(),
             told: HashSet::new(),
@@ -308,7 +312,7 @@ impl Starter {
     /// When the workers are looked at next. None if there is nothing to look at, and no start waits for that.
     fn looks_again_in(&self) -> Option<Duration> {
         let is_needed = !self.workers.is_empty() || !self.waiting.is_empty();
-        is_needed.then(|| system::LOOK_EVERY.saturating_sub(self.looked.elapsed()))
+        is_needed.then(|| self.pause.saturating_sub(self.looked.elapsed()))
     }
 
     /// Kills those that have too much. This is for one that a program has taken over, so that it cannot take the machine
@@ -319,6 +323,7 @@ impl Starter {
     /// programs may need that much together, and macOS counts shared bytes again for each run that reads them.
     fn look_at_workers(&mut self) -> Result<(), String> {
         self.looked = Instant::now();
+        self.pause = pause();
         match self.end_those_with_too_much() {
             Ok(()) => Ok(()),
             Err(error) => self.cannot_look(&error),
@@ -426,9 +431,15 @@ impl Starter {
             if self.workers.is_empty() {
                 return self.refuse(number, libc::EAGAIN);
             }
-            self.waiting.push_back(order);
+            return self.wait_for_room(order);
         }
         Ok(())
+    }
+
+    /// Looks at once: whoever has taken all the room has it now, and could give it back before the next look.
+    fn wait_for_room(&mut self, order: Order) -> Result<(), String> {
+        self.waiting.push_back(order);
+        self.look_at_workers()
     }
 
     /// Tries again to start those that the system had no room for. After a look, which has killed whoever took all of it.
@@ -854,6 +865,15 @@ extern "C" fn one_ended(_: libc::c_int) {
     }
 }
 
+/// Until the next look: between half of the longest time and all of it. Nobody can tell which, or a worker that a program has
+/// taken over could have little whenever this process looks.
+fn pause() -> Duration {
+    let longest = system::LOOK_WITHIN;
+    // The keys of a `HashMap` come from the system, and nobody else knows them.
+    let number = RandomState::new().hash_one(()) as u32;
+    longest - (longest / 2).mul_f64(f64::from(number) / f64::from(u32::MAX))
+}
+
 /// For a text in JSON.
 fn plain(text: &str) -> String {
     let is_plain = |char: char| (' '..='~').contains(&char) && !matches!(char, '"' | '\\');
@@ -883,6 +903,38 @@ mod tests {
         assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
         starter.kill_all();
         starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
+
+    /// A worker that has all the room has it at that moment. It could have less when the next look comes.
+    #[test]
+    fn a_start_without_room_looks_at_the_workers_at_once() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        // One thread is too many.
+        let mut starter = Starter::new("/bin/cat".into(), service, 0, None);
+        let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
+        starter.workers.insert(1, worker.unwrap());
+        let order = Order {
+            number: 2,
+            options: &[],
+            file: None,
+            looks: 0,
+        };
+        starter.wait_for_room(order).unwrap();
+        assert_eq!(starter.out_of_control.get(&1), Some(&("threads", 1)));
+        assert_eq!(starter.waiting.len(), 1);
+        starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
+
+    #[test]
+    fn nobody_can_tell_when_the_next_look_comes() {
+        let pauses: HashSet<_> = (0..100).map(|_| pause()).collect();
+        assert!(pauses.len() > 90, "{}", pauses.len());
+        let longest = system::LOOK_WITHIN;
+        assert!(
+            pauses
+                .iter()
+                .all(|pause| (longest / 2..=longest).contains(pause))
+        );
     }
 
     /// The service would take a part of it for its files, and it may be far more than the limit that nobody sees.

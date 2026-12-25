@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// How often it looks how much memory each worker has.
-pub const LOOK_EVERY: Duration = Duration::from_millis(250);
+pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 
 const LEVEL: &CStr = c"kern.memorystatus_vm_pressure_level";
 

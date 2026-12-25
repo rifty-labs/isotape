@@ -315,16 +315,16 @@ with all workers. So the service opens a file there for each of the three pipes 
 tries whether it could open 8 more. It closes one when a pipe has come, and the rest if none comes any more.
 
 **A start that the system has no room for** (`EAGAIN`: this user or container may have no more processes and threads) is not
-refused at once. A worker that a program has taken over may have used up all there may be, and the next look at the workers
-(see "Threads" below) finds it. So the starter tries again after each look, and says `refused` when 8 looks have not helped,
-which is after about two seconds. Orders to start that come meanwhile wait behind it, and each has 8 looks of its own. An order to kill one that waits is answered
+refused at once. A worker that a program has taken over may have used up all there may be. So the starter looks at the workers (see
+"Threads" below) in that moment, while it has them. It tries again after each look that follows, and says `refused` when 8 of these have
+not helped, which is after one to two seconds. Orders to start that come meanwhile wait behind it, and each has 8 looks of its own. An order to kill one that waits is answered
 at once, with `refused` and `killed`. If there is no worker at all nobody can be found, and the start is refused at once.
 
 `{"ended":n,"code":c,"signal":s}` follows by itself when a worker has ended, after its pipes have arrived. It has
 `"memory":bytes` too if the starter killed the worker for having that much, `"threads":n` if it was for these, or `"headless":n` if its first thread had ended and others went on, and on Linux `"unasked":true` if the worker was
 killed (SIGKILL) and not by the starter. The system does that when no memory is left, and the reason for the runs says so. An
 order to kill comes also when the service sees that a pipe of a worker has closed. So the starter looks before it kills
-whether the worker is ending already, and does not take that for its own doing: each of its threads has ended or is about to (`PF_EXITING` or a SIGKILL that waits, in `/proc/<pid>/task/<tid>/stat`). The
+whether the worker is ending already, and does not take that for its own doing: each of its threads has ended or is about to (`PF_EXITING`, `PF_SIGNALED` or a SIGKILL that waits, in `/proc/<pid>/task/<tid>/stat`). The
 first thread alone says nothing. A program that has taken over the worker can end that one and go on.
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
@@ -351,7 +351,8 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
   It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
   the one that is ending. Only a group of their own for the workers would rule that out (#183).
-- *The starter looks,* every 250 ms while there are workers: `/proc/<pid>/status`, one file for each. If the first thread
+- *The starter looks* while there are workers, each time 125 to 250 ms after the last one. How long is left to chance, or a worker
+  that a program has taken over could have little whenever it looks. It reads `/proc/<pid>/status`, one file for each. If the first thread
   of a worker has ended, that file says nothing of memory, and the starter ends the worker. An honest one ends with its first thread,
   so a program has taken this one over. Else it adds `RssAnon`,
   `VmSwap` and `VmPTE`, and kills a worker with more than half of `MemTotal`, or of the smallest `memory.max` of the groups it
@@ -364,7 +365,7 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
 A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
 nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.
 
-**Memory on macOS.** The starter asks the system every 250 ms while there are workers what each one holds
+**Memory on macOS.** The starter asks the system as often as on Linux what each one holds
 (`proc_pid_rusage`, one call for each). It kills one with more than half of the machine's memory, but only while the
 system is short of memory: `kern.memorystatus_vm_pressure_level` is not 1. It asks for that level only if it has found
 one with so much. Much alone is no reason, because both numbers below count a page once for each place it is mapped at:
