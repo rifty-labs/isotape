@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::holes::{Gaps, Holes};
 use crate::malloc::{self, Account};
-use crate::{engine, heap, pages};
+use crate::{engine, heap, pages, threads};
 
 const MIB: usize = 1024 * 1024;
 
@@ -52,6 +52,10 @@ const SOON: Duration = Duration::from_millis(50);
 const NOT_FAR: isize = (MARK / 2).cast_signed();
 /// Past the mark, before we act and after each step: memory comes and goes between one count and the next.
 const AGAIN: Duration = Duration::from_millis(20);
+
+/// Who went first is remembered until the process has fitted for so long. Threads empty their caches within it after the last
+/// program, and less is allowed then: that can be too much again, and is still the same one's doing.
+const REMEMBERED: Duration = threads::IDLE_AFTER.saturating_mul(2);
 
 /// How many programs are stopped one by one: as many as a tenant has by default.
 const STEPS: usize = 8;
@@ -82,8 +86,14 @@ struct Bound {
     /// The least that the process was past the mark, since the last step if there was one.
     least: isize,
     /// Whose program was the first that had to stop since the process came past the mark, of those tenants of which we know that
-    /// they have filled it.
+    /// they have filled it. Forgotten when the process has fitted for as long as [`REMEMBERED`].
     first: Option<u32>,
+    /// The first look that found nothing too much, of those without a break until now.
+    fits_since: Option<Instant>,
+    /// What is only allowed and not counted: buffers of programs, and what threads can keep. At the last look, and when
+    /// [`least`](Self::least) began.
+    allowance: isize,
+    allowed_then: isize,
     /// It was said that the process takes no more runs.
     is_worn_out: bool,
 }
@@ -138,6 +148,9 @@ pub fn bound_process_at(mark: isize, held: impl FnMut() -> io::Result<u64> + Sen
         steps: 0,
         least: isize::MAX,
         first: None,
+        fits_since: None,
+        allowance: 0,
+        allowed_then: 0,
         is_worn_out: false,
     });
     IS_BOUND.store(true, Ordering::Release);
@@ -320,6 +333,7 @@ impl Bound {
         let before = may_have();
         let held = (self.ask)()?;
         let may_have = before.max(may_have());
+        self.allowance = (malloc::caches() + ALLOWED.load(Ordering::Relaxed)).cast_signed();
         Ok(isize::try_from(held).unwrap_or(isize::MAX) - may_have)
     }
 
@@ -332,12 +346,23 @@ impl Bound {
 
     fn next_step(&mut self, excess: isize, is_leaving: bool, now: Instant) -> (Step, Instant) {
         if excess <= 0 {
+            let first = self.first;
             self.begins_anew();
+            let since = *self.fits_since.get_or_insert(now);
+            self.first = first.filter(|_| now < since + REMEMBERED);
             let next = if excess > -NOT_FAR { SOON } else { EVERY };
             return (Step::Nothing, now + next);
         }
-        self.least = self.least.min(excess);
-        if is_leaving && excess <= self.least + more_meanwhile(self.steps) {
+        self.fits_since = None;
+        if self.least == isize::MAX {
+            self.allowed_then = self.allowance;
+        }
+        // By what is allowed now, and by what was at the beginning. Nothing comes on top if a program goes, whose memory goes
+        // first and then its part, nor if another one begins and takes what it may.
+        let by_then = excess + self.allowance - self.allowed_then;
+        self.least = self.least.min(excess.max(by_then));
+        let on_top = excess.min(by_then) - self.least;
+        if is_leaving && on_top <= more_meanwhile(self.steps) {
             // What it gives back shows at the next look.
             self.is_past = false;
             return (Step::Nothing, now + AGAIN);
@@ -596,6 +621,9 @@ mod tests {
             steps: 0,
             least: isize::MAX,
             first: None,
+            fits_since: None,
+            allowance: 0,
+            allowed_then: 0,
             is_worn_out: false,
         }
     }
@@ -660,6 +688,67 @@ mod tests {
         bound.has_others(now + 2 * EVERY);
         assert_eq!((bound.first, bound.steps), (None, 0));
         assert_eq!(bound.step(1, false, now + 2 * EVERY).0, Step::Nothing);
+    }
+
+    /// A program gives back its memory, and then what it was allowed goes too. That is nothing on top, and those that stay do not
+    /// go for it. What really comes on top still counts.
+    #[test]
+    fn what_a_program_was_allowed_goes_with_it_and_nobody_else_does() {
+        let mut bound = bound();
+        let now = Instant::now();
+        bound.steps = 2;
+        bound.allowance = 500;
+        let much = more_meanwhile(2);
+        assert_eq!(bound.step(much, true, now).0, Step::Nothing);
+        assert_eq!(bound.step(1, true, now).0, Step::Nothing);
+        bound.allowance = 500 - 3 * much;
+        for _ in 0..3 {
+            assert_eq!(bound.step(1 + 4 * much, true, now).0, Step::Nothing);
+        }
+        assert_eq!(bound.step(2 + 4 * much, true, now).0, Step::Nothing);
+        assert_eq!(bound.step(2 + 4 * much, true, now).0, Step::One);
+    }
+
+    /// Another one begins while somebody is on its way out, and takes what it may.
+    #[test]
+    fn nobody_goes_for_who_begins_meanwhile() {
+        let mut bound = bound();
+        let now = Instant::now();
+        bound.steps = 2;
+        let much = more_meanwhile(2);
+        assert_eq!(bound.step(1, true, now).0, Step::Nothing);
+        bound.allowance = 3 * much;
+        for excess in [1 - 3 * much, 1, 1, 1 + much, 1 + much] {
+            // It is still too much without the part of the new one.
+            assert_eq!(bound.step(excess.max(1), true, now).0, Step::Nothing);
+        }
+        assert_eq!(bound.step(2 + much, true, now).0, Step::Nothing);
+        assert_eq!(bound.step(2 + much, true, now).0, Step::One);
+    }
+
+    /// Whoever begins and ends programs all the time gets no more by it.
+    #[test]
+    fn what_comes_and_goes_does_not_hide_what_comes_on_top() {
+        let mut bound = bound();
+        let now = Instant::now();
+        let much = more_meanwhile(0);
+        let share = much / 2;
+        bound.allowance = 10 * much;
+        // It grows by a little each time, while one more is there for a moment.
+        let grew = (1..100).find(|round| {
+            let excess = much + round * much / 10;
+            let mut step = |excess, allowance| {
+                bound.allowance = allowance;
+                bound.step(excess, true, now).0
+            };
+            step(excess, 10 * much) == Step::One
+                || step(excess - share, 10 * much + share) == Step::One
+                || step(excess, 10 * much) == Step::One
+        });
+        assert!(
+            grew.is_some_and(|rounds| (11..=14).contains(&rounds)),
+            "{grew:?}"
+        );
     }
 
     /// What is known of the first one to go is forgotten when the process was empty, and only then.
@@ -805,7 +894,7 @@ mod tests {
 
     /// It is gone when all have to go, and nobody else is named for it.
     #[test]
-    fn who_went_first_is_remembered_until_the_process_fits() {
+    fn who_went_first_is_remembered_until_the_process_has_fitted_for_a_while() {
         let mut bound = bound();
         let now = Instant::now();
         for tenant in [7, 8] {
@@ -815,7 +904,12 @@ mod tests {
         }
         bound.step(1, false, now);
         assert_eq!(bound.first, Some(7));
-        bound.step(0, false, now);
+        // When a thread empties its cache, less is allowed. So it can be too much again.
+        for (excess, after) in [(0, 0), (0, 1), (1, 2), (0, 3), (0, 4)] {
+            bound.step(excess, false, now + Duration::from_secs(after));
+            assert_eq!((bound.first, bound.steps), (Some(7), 0), "{after}");
+        }
+        bound.step(0, false, now + Duration::from_secs(5));
         assert_eq!(bound.first, None);
     }
 

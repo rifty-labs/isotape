@@ -727,7 +727,7 @@ Whole numbers:
   of the process end so, and the next ones get a new process.
   - While a program that was told to stop does not hear it, the others go on, for the seconds that
     [the process has left](#placement). Only if the process gets 256 MiB more meanwhile, or 64 once two had to end, the next one
-    ends. How long a tenant can make use of that, and what the process holds then, is under [Placement](#placement).
+    ends. What a program was allowed goes with it, and that does not count as more. How long a tenant can make use of that, and what the process holds then, is under [Placement](#placement).
   - An honest tenant can lose a run by this in `'shared-process'` if another one brings the process to the bound, and
     the honest one is above its own part too, by more than the other.
   - **A hostile tenant can end the runs of all others in `'shared-process'` without going above its part**, if a program of

@@ -12,7 +12,7 @@ use crate::{engine, malloc, sys};
 pub(crate) const STACK_BYTES: usize = 4 * 1024 * 1024;
 
 /// A thread without a run for so long gives back what `malloc` keeps for it.
-const IDLE_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const IDLE_AFTER: Duration = Duration::from_secs(1);
 
 type Job = Box<dyn FnOnce() + Send>;
 
