@@ -1366,7 +1366,9 @@ next `input`.
   twice, for one program at a time. The run counts toward its `maxRunsPerTenant` until then, so all in all a tenant never has more
   threads at work than that. And while more than half is taken, no tenant gets a new form; with the default
   `heapMiB` that is from 11 runs at once on. The same goes while the programs there have more than some 1.9 GiB of
-  [working memory](#limits) together. Forms that are there stay in use.
+  [working memory](#limits) together. One tenant can bring that about within its limits, with 8 programs at once, for as long as
+  they run. Forms that are there stay in use. A text of another tenant that has none is compiled in each run until then, which
+  counts toward its `cpuMs` and `wallMs`.
 - **When memory runs out,** worker processes end first, on Linux before every other program of the machine, see
   [there](#when-memory-runs-out). Whose runs are `'lost'` then, on Linux:
   - *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all memory. Other
