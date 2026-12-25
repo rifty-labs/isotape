@@ -70,6 +70,14 @@ pub(crate) const SHARED_HEAP_BYTES: usize = if cfg!(feature = "ptrcomp") {
     usize::MAX
 };
 
+/// What is to be free before V8 collects all garbage of a program in place of its thread. V8 moves objects out of pages with holes, and closes
+/// those pages only after that. It moves up to 12 MiB of the old ones at a time (`compaction_max_evacuated_bytes_mb_for_reduce_memory`), and an object of
+/// 128 KiB takes a page of 256 for itself, so that can open 24. New objects come on top, and what V8 keeps for itself in another space. So this is no bound: the most that we
+/// have measured for one program is 29 MiB.
+///
+/// It is not set aside: programs that keep to their shares would be refused for it, also if V8 opens much less.
+const MOVES: usize = 32 * MIB;
+
 /// The end of the range that programs cannot take. It is for collecting garbage, and for the parts of a new
 /// isolate that V8 does not take from the pages it keeps. [`READ_ONLY`] is a part of it that nobody gets.
 const SPARE: usize = 128 * MIB;
@@ -150,6 +158,8 @@ struct Heap {
     is_making_room: bool,
     /// See [`Emptying`].
     is_emptying: bool,
+    /// See [`InPlace`].
+    is_collecting_in_place: bool,
     /// See [`leave_with_a_lost_thread`].
     has_lost_a_thread: bool,
     /// The turns of the [`Hold`]s, in no order. Grows in [`with_a_place`] only.
@@ -235,6 +245,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     leaving: Leaving::No,
     is_making_room: false,
     is_emptying: false,
+    is_collecting_in_place: false,
     has_lost_a_thread: false,
     holds: Vec::new(),
     next_turn: 0,
@@ -243,6 +254,8 @@ static CHANGED: Condvar = Condvar::new();
 /// For those that wait in [`Emptying::begin`]. Not [`CHANGED`]: runs that wait for room would have each other empty the store
 /// again and again.
 static EMPTIED: Condvar = Condvar::new();
+/// For those that wait in [`InPlace::begin`].
+static COLLECTED: Condvar = Condvar::new();
 
 /// A run that waits could begin if less than this were nobody's. 0: none waits for that. The most if several do.
 ///
@@ -312,6 +325,7 @@ pub(crate) fn leave_with_a_lost_thread(say: impl FnOnce()) {
         }
     }
     EMPTIED.notify_all();
+    COLLECTED.notify_all();
     spare::a_thread_is_lost();
     leave(say);
 }
@@ -358,6 +372,7 @@ pub(crate) fn get_ready() {
     drop(lock());
     CHANGED.notify_all();
     EMPTIED.notify_all();
+    COLLECTED.notify_all();
     spare::get_ready();
 }
 
@@ -636,7 +651,7 @@ impl Claim {
             is_past_limit: Cell::new(false),
             pages_after_stop: Cell::new(0),
             had_after_stop: Cell::new(None),
-            is_stopped_now: Cell::new(false),
+            is_collected_now: Cell::new(false),
             looked_at: Cell::new(0),
             lifted: Cell::new(0),
             is_last_lift: Cell::new(false),
@@ -732,11 +747,12 @@ pub(crate) struct Share {
     /// See [`is_full`](Self::is_full).
     is_past_limit: Cell<bool>,
     pages_after_stop: Cell<usize>,
-    /// The addresses it had when V8 first collected garbage after the stop, or later in
-    /// [`collected_now`](Self::collected_now).
+    /// The addresses it had when V8 first collected garbage after the stop, or what [`collected_now`](Self::collected_now) has
+    /// put there later.
     had_after_stop: Cell<Option<usize>>,
-    /// [`collected_now`](Self::collected_now) has said that the program has to stop.
-    is_stopped_now: Cell<bool>,
+    /// We had V8 collect all garbage inside a call of the program, and that has told it to stop, or was done in place of losing its
+    /// thread. After that its thread is lost without another one. What V8 collects of its own accord does not count.
+    is_collected_now: Cell<bool>,
     /// The addresses it had when it last had the others [looked at](Question::Look).
     looked_at: Cell<usize>,
     /// What V8's limit has to be again after [`lift`](Self::lift). 0 if it is.
@@ -768,8 +784,8 @@ pub(crate) enum After {
     Enough,
     /// The addresses run out. Some of what the program has may be garbage that a small collection does not see.
     CollectAll,
-    /// The same, and the program does not come to it: it is inside one long call. V8 has to do it before the call goes
-    /// on, see [`Share::collected_now`].
+    /// The same, and the program does not come to it: it is inside one long call. Or its thread would be lost. V8 has to do it
+    /// before the call goes on, see [`Share::may_collect_now`] and [`Share::collected_now`].
     CollectAllNow,
     /// The program has more than there is for it.
     Stop,
@@ -885,7 +901,13 @@ impl Share {
         let is_enough = self.count(isolate, is_full);
         self.is_collecting.set(false);
         if self.goes_on_taking() {
-            return After::Lose;
+            // Some of that may be garbage, and a small collection does not see that of old objects. So all of it is collected
+            // before the thread is given up. Once: a call can make garbage without end.
+            return if is_full || self.is_collected_now.replace(true) {
+                After::Lose
+            } else {
+                After::CollectAllNow
+            };
         }
         match (is_enough, is_full) {
             (true, _) => {
@@ -896,7 +918,7 @@ impl Share {
             (false, false) if self.is_asked.replace(true) => {
                 // V8 was asked to collect all, and does not come to that: the program is inside one long call. Once is
                 // enough if that stops it: after that it may take no more.
-                if !self.is_stopped_now.get() && self.takes_from_others() {
+                if !self.is_collected_now.get() && self.takes_from_others() {
                     After::CollectAllNow
                 } else {
                     After::Enough
@@ -906,15 +928,41 @@ impl Share {
         }
     }
 
+    /// Before all garbage is collected as [`After::CollectAllNow`] says. If that is in place of losing the thread, it may have to
+    /// wait here for others that do the same, and an error says what has to happen instead. Keep the result until the garbage is collected.
+    pub(crate) fn may_collect_now(&self) -> Result<Option<InPlace>, After> {
+        if !self.is_collected_now.get() {
+            return Ok(None);
+        }
+        let Some(turn) = InPlace::begin() else {
+            return Err(After::Lose);
+        };
+        // The others may have given back enough meanwhile.
+        if !self.goes_on_taking() {
+            self.is_collected_now.set(false);
+            return Err(After::Enough);
+        }
+        // What V8 opens for this nobody can refuse, and programs that keep to their shares would be refused for it.
+        if open_or_promised(STEPS.load(Ordering::Relaxed)) + MOVES > ROOM {
+            return Err(After::Lose);
+        }
+        Ok(Some(turn))
+    }
+
     /// The garbage was collected as [`After::CollectAllNow`] says.
     pub(crate) fn collected_now(&self, isolate: &mut v8::Isolate) -> After {
+        // Set before: its thread was about to be lost. If not, this is to stop it.
+        let in_place_of_its_thread = self.is_collected_now.get();
         let after = self.collected(isolate, true);
-        if after == After::Stop {
+        if after == After::Stop || in_place_of_its_thread {
             // The call goes on, so the program gets nothing more while it may take from others. This also counts for
             // one that was stopped before and had more then: it could take that much again. The space for new objects is
             // at its smallest here, and to grow back to its size counts as taking more.
-            self.had_after_stop.set(Some(self.known_addresses.get()));
-            self.is_stopped_now.set(true);
+            let has = self.known_addresses.get();
+            let had = self.had_after_stop.get().filter(|_| in_place_of_its_thread);
+            self.had_after_stop
+                .set(Some(had.map_or(has, |had| had.min(has))));
+            self.is_collected_now.set(true);
         }
         after
     }
@@ -2165,6 +2213,38 @@ impl Drop for Emptying {
     fn drop(&mut self) {
         lock().is_emptying = false;
         EMPTIED.notify_all();
+    }
+}
+
+/// One stopped program after another has all its garbage collected in place of losing its thread. Many can be about to lose it at once,
+/// and what V8 opens for [all of them](MOVES) together would leave the programs beside them too little.
+///
+/// Once a thread is [lost for good](leave_with_a_lost_thread) nobody gets a turn any more. One that is lost here may keep it.
+///
+/// Whoever waits has no more time to stop for that. If it is over, the watchdog gives up the program, but its thread may still come back. So it keeps
+/// its place here, and what it has can be free again before the process ends.
+pub(crate) struct InPlace(());
+
+impl InPlace {
+    fn begin() -> Option<Self> {
+        let mut heap = lock();
+        while heap.is_collecting_in_place && !heap.has_lost_a_thread {
+            #[cfg(all(test, feature = "ptrcomp"))]
+            tests::WAIT_TO_COLLECT.fetch_add(1, Ordering::Relaxed);
+            heap = COLLECTED.wait(heap).unwrap_or_else(PoisonError::into_inner);
+        }
+        if heap.has_lost_a_thread {
+            return None;
+        }
+        heap.is_collecting_in_place = true;
+        Some(Self(()))
+    }
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        lock().is_collecting_in_place = false;
+        COLLECTED.notify_one();
     }
 }
 
@@ -3611,6 +3691,9 @@ pub(crate) mod tests {
     /// How often somebody went to sleep in [`Emptying::begin`].
     pub(super) static WAIT_TO_EMPTY: AtomicUsize = AtomicUsize::new(0);
 
+    /// The same in [`InPlace::begin`].
+    pub(super) static WAIT_TO_COLLECT: AtomicUsize = AtomicUsize::new(0);
+
     #[test]
     fn who_waits_to_empty_the_store_goes_on_when_a_thread_is_lost() {
         if !is_alone("heap::tests::who_waits_to_empty_the_store_goes_on_when_a_thread_is_lost") {
@@ -4638,6 +4721,229 @@ pub(crate) mod tests {
         );
         fill(scope);
         assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
+    /// A small collection leaves old objects alone, also once nobody has them any more.
+    #[test]
+    fn a_stopped_program_is_not_lost_for_garbage() {
+        if !is_alone("heap::tests::a_stopped_program_is_not_lost_for_garbage") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let program = share(8 * MIB, Held::default());
+        program.has_begun.set(true);
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        program.account.stop();
+        program.collected(scope, false);
+        fill(scope);
+        run(scope, "all = [];");
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        scope.low_memory_notification();
+        let after = program.collected_now(scope);
+        assert!(!program.goes_on_taking());
+        assert_ne!(after, After::Lose);
+        // Once: a call that makes garbage without end would have all of it collected again and again.
+        fill(scope);
+        run(scope, "all = [];");
+        assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
+    /// What it had when it was stopped was garbage, and others may have that room now. So it may not have it again.
+    #[test]
+    fn what_was_collected_in_place_of_its_thread_a_stopped_program_does_not_get_back() {
+        if !is_alone(
+            "heap::tests::what_was_collected_in_place_of_its_thread_a_stopped_program_does_not_get_back",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let [has_enough, has_too_much] = [(); 2].map(|()| share(8 * MIB, Held::default()));
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        for (program, after) in [(&has_enough, After::Enough), (&has_too_much, After::Stop)] {
+            program.has_begun.set(true);
+            program.account.stop();
+            (0..3).for_each(|_| fill(scope));
+            program.collected(scope, false);
+            let had = program.had_after_stop.get().unwrap();
+            fill(scope);
+            assert_eq!(program.collected(scope, false), After::CollectAllNow);
+            run(
+                scope,
+                if after == After::Stop {
+                    "all.length = 8000;"
+                } else {
+                    "all = [];"
+                },
+            );
+            scope.low_memory_notification();
+            assert_eq!(program.collected_now(scope), after);
+            fill(scope);
+            assert!(program.held(scope).addresses < had);
+            assert_eq!(program.collected(scope, false), After::Lose);
+            run(scope, "all = [];");
+            scope.low_memory_notification();
+        }
+    }
+
+    /// Others have closed something meanwhile, so it takes nothing from them just then. It still has more than when it was stopped.
+    #[test]
+    fn a_stopped_program_may_not_keep_what_it_has_taken_since() {
+        if !is_alone("heap::tests::a_stopped_program_may_not_keep_what_it_has_taken_since") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let program = share(8 * MIB, Held::default());
+        let _rest = share(
+            SHARED_HEAP_BYTES - program.addresses - HEAP_CUSHION,
+            Held::default(),
+        );
+        program.has_begun.set(true);
+        let others = (RANGE_BYTES / PIECE) as u64;
+        STEPS.fetch_add(others, Ordering::Relaxed);
+        program.account.stop();
+        program.collected(scope, false);
+        fill(scope);
+        fill(scope);
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        STEPS.fetch_sub(others, Ordering::Relaxed);
+        assert_eq!(program.collected_now(scope), After::Stop);
+        STEPS.fetch_add(others, Ordering::Relaxed);
+        assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
+    /// All its garbage has just been collected, so what it has is what it takes.
+    #[test]
+    fn a_stopped_program_that_goes_on_taking_is_lost_after_a_full_collection() {
+        if !is_alone(
+            "heap::tests::a_stopped_program_that_goes_on_taking_is_lost_after_a_full_collection",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let [asked, by_itself] = [(); 2].map(|()| share(8 * MIB, Held::default()));
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        for program in [&asked, &by_itself] {
+            program.has_begun.set(true);
+            program.account.stop();
+            program.collected(scope, false);
+        }
+        fill(scope);
+        assert_eq!(asked.collected(scope, false), After::CollectAllNow);
+        scope.low_memory_notification();
+        assert_eq!(asked.collected_now(scope), After::Lose);
+        assert_eq!(by_itself.collected(scope, true), After::Lose);
+    }
+
+    /// A stopped program that has taken more than its share, and so much that others may be short of room if `others` is open too.
+    fn about_to_be_lost(scope: &mut v8::PinScope, others: usize) -> Rc<Share> {
+        let program = share(8 * MIB, Held::default());
+        program.has_begun.set(true);
+        STEPS.fetch_add((others / PIECE) as u64, Ordering::Relaxed);
+        program.account.stop();
+        program.collected(scope, false);
+        fill(scope);
+        fill(scope);
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        program
+    }
+
+    /// V8 opens pages for each of them, and nobody can refuse those: all together would take the room of the programs beside them.
+    #[test]
+    fn stopped_programs_have_their_garbage_collected_one_after_another() {
+        if !is_alone("heap::tests::stopped_programs_have_their_garbage_collected_one_after_another")
+        {
+            return;
+        }
+        // All of the range is given away, and this much is open that is nobody's.
+        const OTHERS: usize = 512 * MIB;
+        let _rest = share(
+            SHARED_HEAP_BYTES - 8 * MIB - 2 * HEAP_CUSHION,
+            Held::default(),
+        );
+        let waits = || {
+            thread::spawn(|| {
+                let mut isolate = counts::isolate(v8::CreateParams::default());
+                v8::scope!(let scope, &mut isolate);
+                let context = counts::context(scope);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let program = about_to_be_lost(scope, OTHERS);
+                let after = program.may_collect_now().map(|turn| turn.is_some());
+                (after, program.is_collected_now.get())
+            })
+        };
+        // A thread can wake for no reason, and then it goes to sleep once more.
+        let sleeps = || WAIT_TO_COLLECT.load(Ordering::Relaxed);
+        let wait_for = |waits: &thread::JoinHandle<_>, before| {
+            while sleeps() == before {
+                assert!(!waits.is_finished(), "it has not waited");
+                thread::yield_now();
+            }
+        };
+        let gone = || STEPS.fetch_sub((OTHERS / PIECE) as u64, Ordering::Relaxed);
+
+        let turn = InPlace::begin().unwrap();
+        let before = sleeps();
+        let program = waits();
+        wait_for(&program, before);
+        drop(turn);
+        assert_eq!(program.join().unwrap(), (Ok(true), true));
+        gone();
+
+        // The one before it has given back enough. Then nothing is collected, and it still can be later.
+        let turn = InPlace::begin().unwrap();
+        let before = sleeps();
+        let program = waits();
+        wait_for(&program, before);
+        gone();
+        drop(turn);
+        assert_eq!(program.join().unwrap(), (Err(After::Enough), false));
+
+        // The one before it is lost, and may have the turn for ever.
+        let _turn = InPlace::begin().unwrap();
+        let before = sleeps();
+        let program = waits();
+        wait_for(&program, before);
+        leave_with_a_lost_thread(|| ());
+        assert_eq!(program.join().unwrap().0, Err(After::Lose));
+    }
+
+    #[test]
+    fn no_garbage_is_collected_in_place_of_a_thread_without_room_for_that() {
+        if !is_alone(
+            "heap::tests::no_garbage_is_collected_in_place_of_a_thread_without_room_for_that",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let program = about_to_be_lost(scope, ROOM);
+        // V8 closes some pages by itself, so not to the last one.
+        let opens_until = |open: usize| {
+            let has = open_or_promised(STEPS.load(Ordering::Relaxed)) / PIECE;
+            STEPS.fetch_add((open / PIECE) as u64, Ordering::Relaxed);
+            STEPS.fetch_sub(has as u64, Ordering::Relaxed);
+        };
+        opens_until(ROOM - MOVES + 4 * MIB);
+        assert!(matches!(program.may_collect_now(), Err(After::Lose)));
+        opens_until(ROOM - MOVES - 4 * MIB);
+        assert!(matches!(program.may_collect_now(), Ok(Some(_))));
+        // This is to stop a program, and that is not in place of its thread.
+        program.is_collected_now.set(false);
+        assert!(matches!(program.may_collect_now(), Ok(None)));
     }
 
     /// Objects of 250 KiB have a step each, and we may take the pages beside them for more of these.
