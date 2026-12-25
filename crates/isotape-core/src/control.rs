@@ -912,6 +912,29 @@ mod tests {
         assert!(matches!(control.look(nearly + HOURS + SECOND), Look::Stuck));
     }
 
+    /// [`Control::finish`] goes by these too. No clock has to be right for it.
+    #[test]
+    fn what_a_program_stood_still_for_others_it_has_waited() {
+        crate::engine::start(crate::engine::abort);
+        let mut control = Control::new(Duration::MAX, Duration::MAX, Account::default());
+        let isolate = crate::counts::isolate(Default::default());
+        // Before the program begins it is a part of the wait as it is.
+        control.lock().still.before = SECOND;
+        let start = control.attach(isolate.thread_safe_handle()).unwrap();
+        assert_eq!(control.lock().still.before, Duration::ZERO);
+        // As if it had waited for a second and begun 10 seconds ago.
+        let start = start - 10 * SECOND;
+        control.accepted = start - SECOND;
+        let mut state = control.lock();
+        state.started.as_mut().unwrap().at = start;
+        for (still, free) in [(2 * SECOND, 2 * SECOND), (8 * SECOND, MOST_STILL)] {
+            state.still.before = still;
+            let times = control.times(&state);
+            assert_eq!(times.waited, SECOND + free);
+            assert!(times.wall + free <= start.elapsed());
+        }
+    }
+
     /// It can bring them about with other runs of its tenant.
     #[test]
     fn no_program_goes_on_for_ever_with_such_waits() {

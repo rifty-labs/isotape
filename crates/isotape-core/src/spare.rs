@@ -908,7 +908,10 @@ pub(crate) mod tests {
         assert_eq!(outcome, OK);
 
         heap::tests::leave_one_place(0);
+        let before = counts::counts().isolates;
         assert_eq!(waits_until_it_is_gone(program(), || ()), OK);
+        // Its own, and one that has V8 give back what it kept of the other: that can be in the way too.
+        assert_eq!(counts::counts().isolates - before, 2);
     }
 
     /// V8 can come to the limit of a program because it finds no place, and loses the thread if there is none after that. It does

@@ -318,7 +318,8 @@ same everywhere.
 - **An idle process** takes a few MiB, its own copy of the [shared bytes](#shared-bytes) and [prepared states](#prepared-environment) it has used, source texts with their
   compiled forms, what programs left behind, up to 256 MiB before isotape replaces the process, and for
   [about half a minute](#placement) the heaps of programs that have ended there: up to about 1 GiB with the default limits, if 8 programs of a tenant ran at once
-  and each filled its heap, and up to 4 GiB with `'shared-process'`. Take as many places as you have tenants that are active within `idleProcessMs`, if that fits into your memory.
+  and each filled its heap, and up to 4 GiB with `'shared-process'`. With `keepReady: 'everything'` also a [loaded environment](#isotape), up to 360 MiB and its
+  `ArrayBuffer`s. Take as many places as you have tenants that are active within `idleProcessMs`, if that fits into your memory.
 - **More places than `maxRuns` do not let more programs run at once.** But hostile tenants can take up to four times as much memory with 256 places as with
   64: with programs that do not stop, see the table in [memory to plan for](#isotape), and with the heaps that many of them leave within the same half minute.
 - **Your service pays for each place as well.** It keeps the source texts of a process in its own JavaScript heap until that process ends. For all processes
@@ -584,9 +585,12 @@ export interface HostError {
 }
 
 export interface Usage {
-  /** From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. */
+  /**
+   * From the call of `run` to the start of the program: the queue, the start of a process, and the wait in it. Rarely also up to 5
+   * seconds in which the program stood still for the memory of an isolate made ahead: docs/api.md, "Placement".
+   */
   readonly waitedMs: number;
-  /** From the start of the program to its end. Compiling its code is part of it. */
+  /** From the start of the program to its end, without what `waitedMs` has of that. Compiling its code is part of it. */
   readonly wallMs: number;
   /** Processor time of the program's thread. */
   readonly cpuMs: number;
@@ -713,7 +717,7 @@ export interface Limits {
   readonly buffersMiB?: number;
   /** Processor time. Default 1 000. */
   readonly cpuMs?: number;
-  /** Time from the start of the program, whatever it waits for included. Default 10 000. */
+  /** Time from the start of the program, as `wallMs` of `Usage` counts it: whatever it waits for itself is included. Default 10 000. */
   readonly wallMs?: number;
   /** Output kept, `stdout` and `stderr` together. Default 1 048 576. */
   readonly outputBytes?: number;
@@ -750,7 +754,8 @@ Whole numbers:
   two, travels in one message of at most 2032 MiB. More is refused with `ISOTAPE_BAD_OPTION` at the call.
   `cpuMs` and `wallMs` are for your code. What V8 then takes to store the state and to try it comes on top.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
-- **Time limits end a run within one second.** V8 is told to stop at the limit. A few built-in
+- **Time limits end a run within one second.** The one exception is a program that stands still for an isolate made ahead just then: it
+  ends when [that wait](#placement) is over. V8 is told to stop at the limit. A few built-in
   operations, such as filling an enormous array, do not react, nor does a loop inside WebAssembly whose
   instructions take long: `memory.fill` of many megabytes, or `memory.grow` again and again after it was
   refused. After one second the run reports its limit
@@ -1179,7 +1184,7 @@ const result = await isotape.run({
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
   they are: it never takes that from a run. Or when two runs in a row came from
   another environment, or had another `heapMiB` or `buffersMiB`. So in `'shared-process'` it is there less often when that process is full. The next is loaded after a run that
-  ends with room enough again. If only memory that V8 keeps of ended programs is in the way, isotape has V8 give it back first. What all this can cost the
+  ends with room enough again. If memory that V8 keeps of ended programs may be in the way, isotape has V8 give it back first. What all this can cost the
   other tenants of a shared process is under [Placement](#placement).
 - **How large it can be.** It is loaded ahead only if all runs that a process can still accept have room beside it, and a piece of 1 GiB
   stays free. As [always](#what-a-run-costs), it also needs a processor that no program uses. So it
