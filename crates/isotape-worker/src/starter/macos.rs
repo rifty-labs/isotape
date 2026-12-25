@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::wait;
+use super::{NO_ROOM_TO_CHECK, NotShown, WORKS, wait};
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
@@ -156,7 +156,8 @@ impl FirstToEnd {
 }
 
 /// The process that says whether this macOS ends a process for what the sandbox forbids: `isotape-worker check`. It stands
-/// between this one and that: what it has to do with other processes ends with it, before any worker is used.
+/// between this one and that: what it has to do with other processes ends with it, before any worker is used. Dropped, it is
+/// ended.
 pub struct Checker(io::Result<Child>);
 
 impl Checker {
@@ -180,29 +181,29 @@ impl Checker {
     }
 
     /// Waits until it has said that all is well. Whatever else it says or does is a reason to use no worker.
-    pub fn verdict(self) -> Result<(), String> {
+    pub fn verdict(mut self) -> Result<(), NotShown> {
         let not_shown = |why: &str| {
-            format!(
+            NotShown::Because(format!(
                 "the sandbox for the worker process is not available: it could not be shown that it works. The process \
-                 that tries it out, `isotape-worker check`, {why}. Start the service again, and if this comes again \
+                 that tries it out, `isotape-worker check`, {why}. The next run tries it again. If this comes again, \
                  please report it, with the version of macOS"
-            )
+            ))
         };
-        let mut checker = self
-            .0
-            .map_err(|error| not_shown(&format!("could not start: {error}")))?;
-        let said = Self::listen(&mut checker);
-        if said.is_err() {
-            // It has not ended, or nobody knows. Nothing else can go wrong with a child.
-            let _ = checker.kill();
-        }
-        let status = checker.wait();
-        let said = said.map_err(|why| not_shown(&why))?;
-        let status =
-            status.map_err(|error| not_shown(&format!("could not be waited for: {error}")))?;
+        let checker = match &mut self.0 {
+            Ok(checker) => checker,
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                return Err(NotShown::NoRoom);
+            }
+            Err(error) => return Err(not_shown(&format!("could not start: {error}"))),
+        };
+        let said = Self::listen(checker).map_err(|why| not_shown(&why))?;
+        let status = checker
+            .wait()
+            .map_err(|error| not_shown(&format!("could not be waited for: {error}")))?;
         match said.trim_end() {
-            "yes" if status.success() => Ok(()),
-            why if status.success() && !why.is_empty() => Err(why.into()),
+            WORKS if status.success() => Ok(()),
+            NO_ROOM_TO_CHECK if status.success() => Err(NotShown::NoRoom),
+            why if status.success() && !why.is_empty() => Err(NotShown::Because(why.into())),
             _ => Err(not_shown(&format!("ended with {status} and did not say"))),
         }
     }
@@ -232,6 +233,16 @@ impl Checker {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(unread(error)),
             }
+        }
+    }
+}
+
+impl Drop for Checker {
+    fn drop(&mut self) {
+        if let Ok(checker) = &mut self.0 {
+            // Does nothing to one that was waited for. Nothing else can go wrong with a child.
+            let _ = checker.kill();
+            let _ = checker.wait();
         }
     }
 }

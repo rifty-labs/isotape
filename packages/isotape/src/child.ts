@@ -21,9 +21,10 @@ const OUT_OF_MEMORY =
   "Often the system does that because no memory is left, and it takes worker processes first. Lower the limits, or for runs " +
   '`maxRuns`, or give the machine or its container more memory: docs/api.md, "When memory runs out".';
 
-/** On macOS nothing but the system's log says which of the two it was. */
+/** On macOS nothing but the system's log says whether it was that. */
 const maybeForbidden = (pid: number | undefined) =>
-  `Either somebody killed it, or macOS did because it did something the sandbox forbids. The log of macOS tells: docs/api.md, "Versions of macOS". The process was ${pid}.`;
+  "Maybe macOS ended it because it did something the sandbox forbids. The log of macOS tells: docs/api.md, \"Versions of macOS\". " +
+  `If it does not, something else ended it, such as another program, or macOS for want of memory. The process was ${pid}.`;
 
 export type WorkMessage = Exclude<FromWorker, { readonly type: "ready" | "unavailable" }>;
 

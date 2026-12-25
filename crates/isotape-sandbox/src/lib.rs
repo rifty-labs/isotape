@@ -205,7 +205,7 @@ mod line;
 
 /// Only on macOS, where the lock has to be tried out in processes of their own.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use system::{Act, check, try_out};
+pub use system::{Act, NotShown, check, try_out};
 
 /// For the tests of `check`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

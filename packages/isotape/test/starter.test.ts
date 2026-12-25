@@ -223,7 +223,7 @@ test("a reason has all isotape says about the end of a worker, and behind it 300
   const { run } = open(t, workerBinary(), script("ends-loudly", "printf '\\033%0900d' 0 >&2; kill -KILL $$"));
   await assert.rejects(run(), (error: Error) => {
     const why = isMac
-      ? ' Either somebody killed it, or macOS did because it did something the sandbox forbids\\. .*, "Versions of macOS"\\. The process was \\d+\\.'
+      ? ' Maybe macOS ended it because it did something the sandbox forbids\\. .*, "Versions of macOS"\\. .* The process was \\d+\\.'
       : ' Often the system does that because no memory is left, .*, "When memory runs out"\\.';
     const reason = `The worker process ended with signal SIGKILL\\.${why} Its last line: \\?0{299}`;
     assert.match(error.message, new RegExp(`^A worker process could not start\\. ${reason}$`));

@@ -310,10 +310,14 @@ order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`
 not say that all is well.
 
 **The checker**, only on macOS. The kernel ends a worker by SIGKILL when it does something forbidden. Whether this macOS does so
-cannot be tried in a worker, which would be gone. So the starter runs `isotape-worker check` once, as soon as it is up and beside
+cannot be tried in a worker, which would be gone. So the starter runs `isotape-worker check` once, beside
 the first worker, and gives the service nothing of that worker, not even its number, before the checker has ended with `yes` on
 its descriptor 1. Anything else that it says there is the reason why no worker is used. If it says nothing, ends in another
 way or is not done after 15 seconds, the starter says that it could not be shown that the sandbox works. All workers end then, and the starter.
+
+`no room` is a word of its own: the system lets this user have no more processes now, which says nothing about the sandbox. Then, and if there
+was no room for the checker itself, the starter ends that first worker, and refuses the order as it does if there is no room for a
+worker. With the next order it runs the checker again.
 
 - The checker starts three processes at once, `isotape-worker check <act>`. Each locks itself as a worker does and makes one
   forbidden call: a system call (`call`), a call to the kernel's Mach part (`mach-call`), a routine called by message

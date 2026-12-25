@@ -6,6 +6,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use super::NotShown;
+
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 
@@ -358,7 +360,7 @@ impl Checker {
         None
     }
 
-    pub fn verdict(self) -> Result<(), String> {
+    pub fn verdict(self) -> Result<(), NotShown> {
         match self {}
     }
 }

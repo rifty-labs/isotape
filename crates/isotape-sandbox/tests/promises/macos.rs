@@ -91,6 +91,7 @@ pub fn main() -> ExitCode {
             a_list_that_does_not_work_is_found,
             a_trial_that_cannot_lock_itself_says_why,
             a_trial_that_says_nothing_shows_nothing,
+            a_trial_that_is_ended_before_it_is_locked_is_named_with_its_number,
             a_checker_does_not_wait_for_ever,
             only_a_trial_tells_another_process_of_its_end,
             a_fault_ends_it_even_if_signals_were_blocked,
@@ -1730,6 +1731,11 @@ fn trial(args: &[String]) {
         // SAFETY: this process uses no other descriptor, and no environment.
         "real" => unsafe { try_out(act) },
         "says nothing" => return,
+        // What the lock tries out needs a call that the rules lack.
+        "ends too early" => {
+            lock(&[]);
+            return ask_what_is_forbidden();
+        }
         "hangs" => {
             // For a checker that does not end it. More than that one waits.
             end_within(30);
@@ -1803,6 +1809,19 @@ fn a_trial_that_cannot_lock_itself_says_why() {
 fn a_trial_that_says_nothing_shows_nothing() {
     let end = run("checks", &["says nothing", ""]);
     assert!(end.stdout.contains("could not be shown"), "{end:?}");
+}
+
+/// So a macOS that is too new for the rules shows itself first. The log has the call, under the number of the process.
+fn a_trial_that_is_ended_before_it_is_locked_is_named_with_its_number() {
+    let end = run("checks", &["ends too early", ""]);
+    assert_eq!(end.code, Some(0), "{end:?}");
+    assert!(
+        end.stdout.contains("while it still locked itself in"),
+        "{end:?}"
+    );
+    let number = end.stdout.split("The process was ").nth(1).unwrap();
+    let number = number.split('.').next().unwrap();
+    assert!(number.parse::<u32>().is_ok(), "{end:?}");
 }
 
 fn a_checker_does_not_wait_for_ever() {

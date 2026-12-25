@@ -15,7 +15,7 @@ use mach2::traps::mach_task_self;
 use super::{Crashes, close_inherited, lock_down};
 
 /// So many seconds a trial may take, which are about 20 ms. After that it ends by itself.
-const SECONDS: u32 = 10;
+pub(super) const SECONDS: u32 = 10;
 
 /// What a trial says on descriptor 1. First one of these two, behind the first the reason:
 pub(super) const NOT_LOCKED: u8 = b'0';

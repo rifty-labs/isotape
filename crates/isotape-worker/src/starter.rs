@@ -54,6 +54,13 @@ const MOST_FILES: libc::rlim_t = 16_384;
 /// The ends of a worker's pipes, in the order the service gets them.
 const PIPES: [&str; 3] = ["stdin", "stdout", "stderr"];
 
+/// What `isotape-worker check` writes to its descriptor 1 if all is well. Otherwise the next one, or the reason.
+#[cfg(target_os = "macos")]
+pub const WORKS: &str = "yes";
+/// The system has no room for the processes that try it.
+#[cfg(target_os = "macos")]
+pub const NO_ROOM_TO_CHECK: &str = "no room";
+
 /// What Node answers to a message with a descriptor.
 const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
@@ -113,9 +120,8 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
         );
         end(&why);
     }
-    // Now, so that it is ready about as soon as the first worker.
-    let checker = system::Checker::start(for_tests.get(2).copied());
     let level = for_tests.get(1).map(PathBuf::from);
+    let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits)
@@ -171,8 +177,21 @@ struct Starter {
     killed: Vec<u32>,
     /// The beginning of a line of the service.
     answers: Vec<u8>,
-    /// Until it has said that the sandbox works, no pipe of a worker is given to the service. None if that is known.
-    checker: Option<system::Checker>,
+    /// Whether it was shown that the sandbox works. Until then no pipe of a worker is given to the service.
+    is_checked: bool,
+    /// What shows it, if not this program.
+    checker: Option<String>,
+}
+
+/// Why no worker may be used.
+#[cfg_attr(
+    target_os = "linux",
+    expect(dead_code, reason = "there the lock finds out by itself")
+)]
+enum NotShown {
+    /// The system has no room for the processes that show it. A later try may go well.
+    NoRoom,
+    Because(String),
 }
 
 /// To start a worker.
@@ -190,7 +209,7 @@ impl Starter {
         service: UnixStream,
         most_threads: u64,
         level: Option<PathBuf>,
-        checker: Option<system::Checker>,
+        checker: Option<String>,
     ) -> Self {
         Self {
             program,
@@ -210,19 +229,26 @@ impl Starter {
             under_way: VecDeque::new(),
             killed: Vec::new(),
             answers: Vec::new(),
+            is_checked: false,
             checker,
         }
     }
 
-    /// Waits for the checker, the first time. Without its word no worker is used: this process ends, and all workers with it.
-    fn wait_for_checker(&mut self) -> Result<(), String> {
-        let Some(checker) = self.checker.take() else {
-            return Ok(());
-        };
-        checker.verdict().inspect_err(|why| {
-            // The service hears of this process's end in any case.
-            let _ = self.tell(&format!(r#"{{"unavailable":"{}"}}"#, plain(why)));
-        })
+    /// Waits for the checker's word. Without it no worker is used: this process ends, and all workers with it. False if the
+    /// system had no room for it, which says nothing about the sandbox.
+    fn hear_checker(&mut self, checker: Option<system::Checker>) -> Result<bool, String> {
+        match checker.map_or(Ok(()), system::Checker::verdict) {
+            Ok(()) => {
+                self.is_checked = true;
+                Ok(true)
+            }
+            Err(NotShown::NoRoom) => Ok(false),
+            Err(NotShown::Because(why)) => {
+                // The service hears of this process's end in any case.
+                let _ = self.tell(&format!(r#"{{"unavailable":"{}"}}"#, plain(&why)));
+                Err(why)
+            }
+        }
     }
 
     /// What keeps workers from taking all memory.
@@ -492,6 +518,13 @@ impl Starter {
             ref file,
             ..
         } = order;
+        // Beside the first worker, and ready about as soon. If that one cannot start, the checker is ended, too: with the next
+        // order things may be different.
+        let checker = if self.is_checked {
+            None
+        } else {
+            system::Checker::start(self.checker.as_deref())
+        };
         let first = self.first_to_end.as_ref();
         let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
         let spawned = self.spawn(options, file.as_ref());
@@ -501,15 +534,23 @@ impl Starter {
             self.tell_gap("end-first", &error)?;
         }
         match spawned {
-            Ok((worker, ends)) => {
+            Ok((mut worker, ends)) => {
                 let mut message = format!(
                     r#"{{"started":{number},"pid":{},"file":{}}}"#,
                     worker.id(),
                     file.is_some()
                 );
                 message.push('\n');
+                let is_shown = self.hear_checker(checker);
+                if !matches!(is_shown, Ok(true)) {
+                    // It is in no list yet, and the service has not heard of it. The end comes at once.
+                    kill(&mut worker);
+                    let _ = worker.wait();
+                }
+                if !is_shown? {
+                    return Ok(Some(order));
+                }
                 self.workers.insert(number, worker);
-                self.wait_for_checker()?;
                 for (end, pipe) in ends.into_iter().zip(PIPES) {
                     let before = message.len();
                     message.push_str(&format!(

@@ -1578,12 +1578,14 @@ A newer version is not refused, but tried out:
   runs: worker processes that start later would be of the new version, which nobody has tried out.
 - **At each start of a worker process,** in it: that sockets are refused and that threads work.
 
-`run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if one of them is not so, or if it could not be shown, or
-`ISOTAPE_WORKER_START_FAILED` if the worker ends or hangs while it tries. Not every rule is tried. A call
+`run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE` if one of them is not so, or if it could not be shown: one of the three may end or hang while
+it still locks itself in, which is the most likely thing to happen on a macOS too new for isotape. A machine that is very busy can look
+the same, so the next `run` tries again. If the three do well and only the worker ends or hangs while it tries, that is
+`ISOTAPE_WORKER_START_FAILED`, and so it is if the system has no room for these processes. Not every rule is tried. A call
 that a new version of the system makes only later, for example for a large piece of memory, still ends the
 worker process, and the runs in it are `'lost'`. That is on purpose: a program that has broken out of V8 looks
 the same. `reason`, or `message` if the worker never got ready, then says that the process ended with signal SIGKILL, and
-its number. Other programs can end a process in the same way. The log of macOS says whether it was the sandbox, and for
+its number. So does the `message` of `ISOTAPE_SANDBOX_UNAVAILABLE` if one of the three was ended before it was locked in. The log of macOS says whether it was the sandbox, and for
 which call, but only an administrator can read it, so isotape does not do it for you:
 
 ```sh
@@ -1591,6 +1593,8 @@ sudo log show --last 1h --predicate 'eventMessage CONTAINS "(4711) deny"'
 ```
 
 4711 is the number of the process. If the process ended more than an hour ago, ask for more than `1h`, such as `1d`.
+If the log has no such line, it was not the sandbox: another program ended the process, or macOS did, for example because
+[no memory was left](#macos).
 Take only the number from `reason` or `message`, and the command from here: what stands behind `Its last line` can come from a program that has broken
 out of V8, and what follows `sudo` can do anything.
 
@@ -1760,8 +1764,8 @@ export type IsotapeErrorCode =
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
-| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run, or your service had no memory to read a [large](#large-bytes) `input` again for the next process | the message has the reason, often the system's memory or process limits. On a Mac, "It was not ready in time" can also mean that macOS is newer than [the versions isotape was tested on](#versions-of-macos) |
-| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it |
+| `ISOTAPE_WORKER_START_FAILED` | a worker process, or the one that starts them, could not start or ended before it was ready, or, by a mistake in isotape, three in a row did not begin this run, or your service had no memory to read a [large](#large-bytes) `input` again for the next process | the message has the reason, often the system's memory or process limits |
+| `ISOTAPE_SANDBOX_UNAVAILABLE` | the worker process, or the one that starts them, could not lock itself in: the container forbids it, or this macOS is older than 15.8 or so new that isotape does not know it yet; or, on a Mac, it could not be shown that the lock [works](#versions-of-macos), which a very busy machine can cause too | the message has the reason and, if something helps, what: a setting of the container, an update of macOS. If macOS is too new, update isotape or report it. The next `run` tries again |
 | `ISOTAPE_UNSUPPORTED_NODE` | this version of Node is too old | the message names it and the versions that work: install one of them |
 | `ISOTAPE_UNSUPPORTED_PLATFORM` | there is no worker for this system, or Node is the build for Intel on a Mac with Apple silicon | the message lists the supported ones, or says which Node to install |
 | `ISOTAPE_BROKEN_INSTALL` | the package with the worker for this system is missing, of another version than `isotape`, or may not be executed | the message says how to mend it |

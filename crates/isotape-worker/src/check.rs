@@ -3,14 +3,18 @@
 
 use std::process::Command;
 
-use isotape_sandbox::{Act, try_out};
+use isotape_sandbox::{Act, NotShown, try_out};
 
-/// Written to descriptor 1 if all is well. Otherwise the reason.
-const WORKS: &str = "yes";
+use crate::starter::{NO_ROOM_TO_CHECK, WORKS};
 
 pub fn check() {
     let said = std::env::current_exe()
-        .map_err(|error| format!("this program does not find itself: {error}"))
+        .map_err(|error| {
+            NotShown::Because(format!(
+                "the sandbox for the worker process is not available: it could not be tried out, because the program does not \
+                 find itself: {error}"
+            ))
+        })
         .and_then(|this| {
             isotape_sandbox::check(|act| {
                 let mut trial = Command::new(&this);
@@ -18,7 +22,11 @@ pub fn check() {
                 trial
             })
         });
-    println!("{}", said.err().as_deref().unwrap_or(WORKS));
+    match said {
+        Ok(()) => println!("{WORKS}"),
+        Err(NotShown::NoRoom) => println!("{NO_ROOM_TO_CHECK}"),
+        Err(NotShown::Because(why)) => println!("{why}"),
+    }
 }
 
 /// One of the processes that [`check`] starts.

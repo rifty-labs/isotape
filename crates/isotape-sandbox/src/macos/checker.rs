@@ -3,6 +3,7 @@
 //! It is a process of its own, which lives for a moment before the first worker is used. So no process that lives while
 //! programs run has anything to do with the ends of others.
 
+use std::fmt;
 use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -18,10 +19,35 @@ use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t};
 use mach2::task::task_set_exception_ports;
 use mach2::traps::mach_task_self;
 
-use super::trial::{Act, FAILED, LOCKED, NOT_LOCKED, REFUSED, WENT_THROUGH, end_within};
+use super::trial::{
+    Act, FAILED, LOCKED, NOT_LOCKED, REFUSED, SECONDS as TRIAL_SECONDS, WENT_THROUGH, end_within,
+};
 
 /// More than a trial may take, so that this process can still say which one was late.
 const SECONDS: u32 = 12;
+
+/// Why [`check`] has not shown that the lock works.
+#[derive(Debug)]
+pub enum NotShown {
+    /// The system lets this user have no more processes now. That says nothing about the lock: try again later.
+    NoRoom,
+    /// A text for people: what is wrong, and what to do.
+    Because(String),
+}
+
+impl fmt::Display for NotShown {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRoom => to.write_str(
+                "it could not be tried whether the sandbox works: the system lets this user have no more processes \
+                 (`ulimit -u`)",
+            ),
+            Self::Because(why) => to.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for NotShown {}
 
 /// Starts one trial for each [`Act`], all at the same time, and says what is wrong if this macOS does not end each of them for
 /// what it did. `trial` gives the command, and the process has to call [`try_out`](super::try_out) with the same act.
@@ -51,25 +77,27 @@ const SECONDS: u32 = 12;
 ///
 /// # Errors
 ///
-/// A text for people: what is wrong, and what to do.
-pub fn check(trial: impl Fn(Act) -> Command) -> Result<(), String> {
+/// Do not use a locked process then. After [`NotShown::NoRoom`] another try may go well.
+pub fn check(trial: impl Fn(Act) -> Command) -> Result<(), NotShown> {
     end_within(SECONDS);
-    let port = answer_for_crashes().map_err(|what| not_shown(&what))?;
+    let not_shown = |what: String| NotShown::Because(not_shown(&what));
+    let port = answer_for_crashes().map_err(not_shown)?;
     // What is started from here on inherits it. This process itself must not have it any longer than that: it would wait for its
     // own answer if it crashed.
-    tell_crashes_to(port).map_err(|what| not_shown(&what))?;
+    tell_crashes_to(port).map_err(not_shown)?;
     let trials = Act::ALL.map(|act| (act, start(trial(act))));
-    tell_crashes_to(MACH_PORT_NULL).map_err(|what| not_shown(&what))?;
+    tell_crashes_to(MACH_PORT_NULL).map_err(not_shown)?;
     // All of them, so that none is left when this returns.
     let ends = trials.map(|(act, trial)| (act, trial.and_then(end)));
     for (act, end) in ends {
-        let (said, status) = end.map_err(|error| {
-            not_shown(&format!(
-                "the process that tries {} could not run: {error}",
+        let (id, said, status) = end.map_err(|error| match error.raw_os_error() {
+            Some(libc::EAGAIN) => NotShown::NoRoom,
+            _ => not_shown(format!(
+                "The process that tries {} could not run: {error}",
                 act.what()
-            ))
+            )),
         })?;
-        judge(act, &said, status)?;
+        judge(act, id, &said, status).map_err(NotShown::Because)?;
     }
     Ok(())
 }
@@ -82,15 +110,15 @@ fn start(mut trial: Command) -> std::io::Result<Child> {
         .spawn()
 }
 
-fn end(mut trial: Child) -> std::io::Result<(Vec<u8>, ExitStatus)> {
+fn end(mut trial: Child) -> std::io::Result<(u32, Vec<u8>, ExitStatus)> {
     let mut said = Vec::new();
     if let Some(stdout) = trial.stdout.take() {
         stdout.take(4096).read_to_end(&mut said)?;
     }
-    Ok((said, trial.wait()?))
+    Ok((trial.id(), said, trial.wait()?))
 }
 
-fn judge(act: Act, said: &[u8], status: ExitStatus) -> Result<(), String> {
+fn judge(act: Act, id: u32, said: &[u8], status: ExitStatus) -> Result<(), String> {
     let what = act.what();
     let wrong = |how: &str| {
         Err(unavailable(&format!(
@@ -107,8 +135,17 @@ fn judge(act: Act, said: &[u8], status: ExitStatus) -> Result<(), String> {
         }
         [LOCKED, WENT_THROUGH] => wrong("went through"),
         [LOCKED, FAILED] => wrong("fails, but not because it is forbidden"),
+        // The rules lack something that this macOS needs. A worker would end in the same way.
+        [] if status.signal() == Some(libc::SIGKILL) => Err(not_shown(&format!(
+            "The process that tries {what} was ended by SIGKILL while it still locked itself in. If macOS did that, this \
+             version may be too new for isotape. Its log tells: docs/api.md, `Versions of macOS`. The process was {id}"
+        ))),
+        [] if status.signal() == Some(libc::SIGALRM) => Err(not_shown(&format!(
+            "The process that tries {what} could not lock itself in within {TRIAL_SECONDS} seconds. The machine may be very \
+             busy, or this version of macOS too new for isotape"
+        ))),
         _ => Err(not_shown(&format!(
-            "the process that tries {what} ended with {status} and said {:?}",
+            "The process that tries {what} ended with {status} and said `{}`",
             String::from_utf8_lossy(said)
         ))),
     }
@@ -120,7 +157,7 @@ fn unavailable(why: &str) -> String {
 
 fn not_shown(why: &str) -> String {
     unavailable(&format!(
-        "it could not be shown that it works. {why}. Start the service again, and if this comes again please report it, \
+        "it could not be shown that it works. {why}. The next run tries it again. If this comes again, please report it, \
          with the version of macOS"
     ))
 }
@@ -232,7 +269,7 @@ mod tests {
     use super::*;
 
     fn judged(said: &[u8], status: i32) -> String {
-        match judge(Act::Call, said, ExitStatus::from_raw(status)) {
+        match judge(Act::Call, 4711, said, ExitStatus::from_raw(status)) {
             Ok(()) => "ok".into(),
             Err(why) => why,
         }
@@ -247,7 +284,14 @@ mod tests {
             (b"13", 0, "a forbidden system call went through"),
             (b"14", 0, "fails, but not because it is forbidden"),
             (b"12", KILLED, "is not ended"),
-            (b"", KILLED, "could not be shown"),
+            (b"", KILLED, "still locked itself in"),
+            (b"", KILLED, "The process was 4711."),
+            (
+                b"",
+                libc::SIGALRM,
+                "could not lock itself in within 10 seconds",
+            ),
+            (b"", 0, "could not be shown"),
             (b"1", 0, "could not be shown"),
             (b"1", libc::SIGALRM, "could not be shown"),
             (b"1", libc::SIGSYS, "could not be shown"),

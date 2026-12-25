@@ -1415,6 +1415,66 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
     assert!(starter.line().contains("could not start: No such file"));
 }
 
+/// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_start_is_refused_if_there_is_no_room_for_the_checker_and_the_next_one_tries_again() {
+    let level = Level::new("no-room-to-check");
+    let mark = std::env::temp_dir().join(format!("isotape-was-here-{}", std::process::id()));
+    let checker = script(
+        "checker-no-room",
+        &format!(
+            "if [ -e '{0}' ]; then echo yes; else : > '{0}'; echo no room; fi",
+            mark.display()
+        ),
+    );
+    let mut starter = Starter::with(YES, &["400", level.file(), &checker]);
+    starter.order(START, 1);
+    // Nothing else, such as the end of a worker that the service never heard of.
+    starter.order(KILL, 99);
+    assert_eq!(
+        starter.line(),
+        format!(r#"{{"refused":1,"error":{}}}"#, libc::EAGAIN)
+    );
+    assert_eq!(starter.line(), r#"{"killed":99}"#);
+    let _workers = [starter.start(1), starter.start(2)];
+    fs::remove_file(checker).unwrap();
+    fs::remove_file(mark).unwrap();
+}
+
+/// With the bound of the system itself. It is that of the starter alone: the kernel counts all processes of this user, but
+/// refuses one only to a process with a low bound.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_room_for_processes_is_not_taken_for_a_sandbox_that_does_not_work() {
+    let before = || {
+        let few = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: `few` is alive.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const few) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut starter = Starter::under(before, WORKER, YES, &[]);
+    for number in 1..=2 {
+        starter.order(START, number);
+        assert_eq!(
+            starter.line(),
+            format!(r#"{{"refused":{number},"error":{}}}"#, libc::EAGAIN)
+        );
+    }
+    // And for the processes that the checker starts.
+    let mut checker = Command::new(WORKER);
+    // SAFETY: the function makes one call, which is allowed after `fork`.
+    unsafe { checker.arg("check").pre_exec(before) };
+    let said = checker.output().unwrap();
+    assert_eq!(said.stdout, b"no room\n", "{said:?}");
+    assert!(said.status.success(), "{said:?}");
+}
+
 /// Nothing else would bound the workers there.
 #[cfg(target_os = "macos")]
 #[test]

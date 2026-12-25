@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 use crate::Unavailable;
 
-pub use checker::check;
+pub use checker::{NotShown, check};
 pub use trial::{Act, do_and_tell, end_within, try_out};
 
 unsafe extern "C" {
