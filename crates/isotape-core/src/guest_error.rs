@@ -10,19 +10,26 @@ use crate::outcome::{GuestError, LONGEST_TEXT};
 
 const LONGEST_NAME: usize = 256;
 
-/// V8 puts it before the text of every error.
-const PREFIX: &str = "Uncaught ";
-
 /// The message of the error that V8 throws when a program has used up its stack.
 const OVERFLOW: &str = "Maximum call stack size exceeded";
 
 const UNREADABLE: &str = "<an error whose message cannot be read without running its code>";
 
-pub(crate) fn read(
-    scope: &v8::PinScope<'_, '_>,
+/// `last` is the message that V8 has when it gives us an exception. It made that at the last `throw`, so it knows the
+/// place, which only an error knows itself.
+///
+/// But V8 has one message for all exceptions. WebAssembly can catch one, run code that catches another, and throw the first
+/// again. Then `last` is that of the other, or there is none. V8 does not say which, so nothing but the place is taken from
+/// it, and that only for what is no error.
+pub(crate) fn read<'s>(
+    scope: &v8::PinScope<'s, '_>,
     thrown: v8::Local<v8::Value>,
-    message: v8::Local<v8::Message>,
+    last: Option<v8::Local<'s, v8::Message>>,
 ) -> GuestError {
+    // A new one can cost as much as the stack is long, so it is made only for what needs it.
+    let message = last
+        .filter(|_| !thrown.is_native_error())
+        .unwrap_or_else(|| v8::Exception::create_message(scope, thrown));
     let stack = stack(scope, thrown, message);
     if thrown.is_native_error() {
         let error = thrown.cast::<v8::Object>();
@@ -47,14 +54,16 @@ pub(crate) fn read(
             code,
         };
     }
-    let text = cut(scope, message.get(scope), PREFIX.len() + LONGEST_TEXT);
-    let text = match text.strip_prefix(PREFIX).unwrap_or(&text) {
-        "" if thrown.is_object() => UNREADABLE,
+    // The text V8 has in its message, but without a word before it, for which it would copy the whole.
+    let text = thrown.to_detail_string(scope);
+    let text = text.map(|text| cut(scope, text, LONGEST_TEXT));
+    let message = match text.unwrap_or_default() {
+        text if text.is_empty() && thrown.is_object() => UNREADABLE.into(),
         text => text,
     };
     GuestError {
         name: String::new(),
-        message: text.to_owned(),
+        message,
         stack,
         code: Code::None,
     }
