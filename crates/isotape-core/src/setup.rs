@@ -110,7 +110,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
         let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
         let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
             drop(room);
-            share.run(isolate);
+            isolate::begin(isolate);
         });
         (isolate, ended)
     });
@@ -205,7 +205,7 @@ fn evaluate(
     isolate: &mut v8::Isolate,
     setup: &Setup,
     running: &Arc<Running>,
-    is_made: impl FnOnce(&v8::Isolate),
+    is_made: impl FnOnce(&mut v8::Isolate),
 ) -> Option<(Finish, Left)> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -227,6 +227,7 @@ fn evaluate(
     let Some(started) = control.attach(handle) else {
         return Some((control.finish().ok()?, nothing));
     };
+    isolate::starts(scope);
     watchdog::add(running, started);
     // It shares its process with nobody, so its clocks need not be coarse.
     let mut state = RunState::new(&setup.limits, false, running.clone(), started);

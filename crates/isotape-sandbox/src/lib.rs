@@ -104,7 +104,10 @@
 //! - Use processor time and memory without a limit. Ending it is the service's part.
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
-//!   number that a filter cannot tell from another one.
+//!   number that a filter cannot tell from another one. So two owned processes can signal to each other: one starts and
+//!   ends threads, the other looks which numbers there are.
+//! - Wake a thread of another process that waits at an address of a file both have in memory, by the end of a thread of
+//!   its own. It cannot wait there itself, so two locked processes hear nothing of each other by this.
 //! - Attack the kernel through the calls that are left, and use processor side channels.
 //!
 //! # What a forbidden call does
@@ -124,8 +127,11 @@
 //! There are three exceptions. They get an error code, because an honest library asks and does
 //! well without: `clone3` (the C library then uses `clone`), the question whether a descriptor
 //! is a terminal, and opening one of the few files listed in `src/linux/report.rs`, such as the
-//! number of processors. And one gets its answer: `fstat`, which the C library in versions 2.33
-//! to 2.36 asks for by a call that could also look at any file.
+//! number of processors. And two get their answer: `fstat`, which the C library in versions 2.33
+//! to 2.36 asks for by a call that could also look at any file; and threads that wait for each other in a way
+//! (`futex` without the private flag) that would also reach other processes. The answer to these goes no further than this
+//! process. Joining a thread waits like that, and so notices its end up to a millisecond late. A signal may come as late.
+//! A thread that has begun to wait like that before the lock is not woken by another one after it: let none do so.
 //!
 //! The C library blocks all signals while it starts a program or a thread. A forbidden call in
 //! there ends the process without the line. So does one of the exceptions, but for `clone3`.
@@ -146,9 +152,10 @@
 //! macOS has no filter that a process writes for itself, but a sandbox with rules by name,
 //! `sandbox_init`. Browsers stand on it. Apple calls it deprecated, does not document its language and does
 //! not support rules of others, so a new version of macOS may break it. That is why [`lock_down`] tries the
-//! lock out before it returns: a file and a socket have to be refused, for the file SIGSYS has to come as well; a new thread has
-//! to be able to sleep, and to handle a fault. **That may hang** where macOS has changed. Whoever starts this process has
-//! to wait for its word with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
+//! lock out before it returns: a file, a socket, a call to the kernel's Mach part and a message to it have to be
+//! refused, and for all but the socket SIGSYS has to come as well; a new thread has to be able to sleep, and to
+//! handle a fault. **That may hang** where macOS has changed. Whoever starts this process has to wait for its word
+//! with a time limit and end it then. macOS 15.8 is the oldest version it accepts.
 //!
 //! The lock consists of
 //!
@@ -170,7 +177,7 @@
 //! It fails with [`Unavailable::Profile`] inside any other sandbox, even one that allows everything.
 //!
 //! A forbidden call ends the process by SIGSYS and one line, as on Linux. The line has no path, and it
-//! can be wrong about the call: macOS tells the main thread, whichever thread it was. The log of the
+//! can be wrong about the call: macOS tells the process and not the thread that made it. The log of the
 //! system has it right, and the line has the command that asks it. Some acts only get an error, because
 //! the call itself is needed or macOS does not ask about it by its number: a signal to another process,
 //! a question about another process. For a process that does not exist `kill` answers just that.

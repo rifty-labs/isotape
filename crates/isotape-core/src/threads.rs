@@ -76,8 +76,8 @@ mod tests {
             let blocks: Vec<_> = (0..300).map(|_| Vec::<u8>::with_capacity(size)).collect();
             drop(blocks);
         }
-        let full = malloc::kept_by_this_thread();
-        assert!(full > 60_000, "{full}");
+        let kept = malloc::kept_by_this_thread();
+        assert!(kept > malloc::MOST_CACHED / 4, "{kept}");
     }
 
     #[test]
@@ -90,7 +90,7 @@ mod tests {
             sender.send(Box::new(|| ())).unwrap();
             // It is there already.
             wait(&jobs, Duration::ZERO, || panic!("nothing to wait for"))();
-            assert!(malloc::kept_by_this_thread() > 60_000);
+            assert!(malloc::kept_by_this_thread() > malloc::MOST_CACHED / 4);
 
             let mut left = None;
             let come = || {

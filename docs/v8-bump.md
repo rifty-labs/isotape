@@ -38,55 +38,86 @@ line after rusty_v8 has taken it, and only the last numbers of the version chang
 it was on 7 November; on 24 December the branch it came from had fixes for dozens of published holes more (#151, which also
 says how to look again). The daily job does not see this.
 
-**Tried once, on 24 December 2026, and not adopted:** V8 15.8.62.112 from the first of the three places below, in rusty_v8 at
-the tag of our crate, with nothing else changed. All of CI passed with the archives, and a release up to its dry run. The
-sources of step 1 were tried in one job of their own, from a folder and with our packing changed for it; from a git
-repository only the notices and the list were made, and nothing was built. The other two places nobody has tried.
-[GOAL.md](../GOAL.md) rules out a V8 fork of our own, so the owner of the project decides first whether a build of our own
-is one.
+So isotape builds V8 itself, from the branch that rusty_v8 takes its V8 from: see the next section. If that branch has ended
+too, the way that is left is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a newer line.
 
-The cheapest is to ask [rusty_v8](https://github.com/denoland/rusty_v8/issues) for a release. If that is not enough, isotape
-can use a V8 that we have built. There are three places to take the fix from:
+## Our own build of V8
 
-| From | Good | Bad |
-|---|---|---|
-| the branch `<version>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), which rusty_v8 takes its V8 from | the same line of V8, with the fixes made for it since | it ends when Chrome stops mending that line: the one of 15.2 had its last version on 14 October 2026, seven weeks before there was a crate with a newer V8. And it is rewritten with each update, so a commit we use has to be kept in a repository of our own |
-| `main` of rusty_v8 | a newer V8, if there is one | often there is none: in 2026 it got 15.8 on 17 November, two weeks before the crate. Everything under "What to look at by hand" applies |
-| one commit of V8, put onto the V8 of our crate | the smallest change | one has to know which commit; it may need others, and what it mends may not be public |
+`.github/workflows/v8.yml` builds it on GitHub's machines, from `packages/packaging/v8`. **Until isotape takes it, which is a
+change of its own, all builds still take the V8 of the crate.**
 
-What there is to do follows. It is no list of commands: those of the trial, for the build, the names of the files and the
-packing of the crate, are
-[in a comment of #151](https://github.com/rifty-labs/isotape/issues/151#issuecomment-8027690210). Begin with them.
+That change has to say in every build where our V8 lies, with a variable of the `v8` crate such as `RUSTY_V8_ARCHIVE`. Five places
+hand on only the variables they name, and have to learn it: `packages/packaging/linux/build.sh`, the jobs `old-c-library` and
+`new-c-library` in `ci.yml`, `build` in `bench/src/main.rs`, and `buildIsotape` in `bench/compare/setup.ts`. The first three run in
+a container, which has to see the files too. A build that does not get the variable takes the V8 of the crate from GitHub, and only the
+new hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
 
-1. A fork of rusty_v8 at the tag of our crate, with its folder `v8` at the chosen commit. Put what
-   `cargo package --no-verify` makes of it into a git repository: the fork itself has more in it, such as the libraries of
-   V8's tests, and packing stops at those.
-   Then, in our `Cargo.toml`, a `[patch.crates-io]` for `v8` with the address (`git`) and the commit (`rev`) of that
-   repository, and `cargo update -p v8`. A folder (`path`) will not do: packing takes it for a crate of our own and finds
-   no `v8`.
+**What it is made from.** The sources of V8 at one of V8's own tags, and four small patches of Deno, which every release of
+rusty_v8 has as well: they concern the build, a check on Macs and a processor we do not use. None is ours, and none will be. The rest,
+from the libraries to the settings, is that of rusty_v8 at the tag of our crate. `source.env` names each commit.
 
-   The notices and the list of what is in the worker, with the number of V8 in it, are made from these sources. With another
-   archive alone they would be wrong. `check-worker.ts` refuses the worker if the two numbers of V8 differ, and only then:
-   one commit put onto V8 leaves the number as it was, and nothing notices.
-2. `V8_FROM_SOURCE=1` builds V8 in the fork, for Linux on x64 and on a Mac with Apple silicon, with our features of the crate. What
-   it needs is under "Build V8 from Source" in the README of rusty_v8. Its scripts download clang, libclang and Rust's
-   tools without a look at their hashes, which are in V8's `DEPS`. For Linux it builds on Ubuntu 22.04, and so should we:
-   the archive may ask for the glibc of the machine it was built on.
-3. The archive and the file `src_binding_….rs` of each build go to a place that CI can read. `RUSTY_V8_ARCHIVE` names the
-   folder with both, in each workflow. Three places hand on only the variables they name, and have to learn this one:
-   `packages/packaging/linux/build.sh`, the job `old-c-library` in `ci.yml`, and `build` in `bench/src/main.rs`. The first
-   two run in a container, which has to see the folder too. CI and `bench/` also build with a V8 without pointer
-   compression, which is an archive of its own. **Without the variable the build takes the old V8 from GitHub.** The new
-   hashes in `RUSTY_V8_ARCHIVE_SHA256` make that an error.
-4. All steps above, from the notices on. `take-notices.ts` takes them from rusty_v8 itself and has to learn about the fork.
+**What makes sure of that**
 
-What it costs:
+- `take-source.sh` compares the commit of the tag and the whole tree with the patches on top. It is the tree of a commit in
+  [denoland/v8](https://github.com/denoland/v8), so anybody can compare the two there. Deno rewrites that branch with each update, and the
+  commit may be gone one day. V8's tag stays, the patches are here, and the sources are a file of the release.
+- `fetch-tools.py` compares every tool with a hash: compiler, libclang and Rust with those in V8's `DEPS`, gn and ninja with
+  those in `tools.json`. rusty_v8 itself does not look at them.
+- The build has no network. The libraries come by the commits that rusty_v8 names, its crates by its `Cargo.lock`.
+- Each build is made twice, on two machines, and one byte that differs stops the release. Each of the two writes the hashes of
+  its files into its own log, which no other job can change. The archive of V8's sources is packed once, after the builds, and
+  its tree is compared.
+- Only the last job may write. It is started by hand on `main`, and runs nothing that was built or checked out.
+- GitHub signs which workflow, branch and commit made each file. With `gh` 2.97 or newer, this says whether a file is from that
+  workflow on `main`. It looks at the bytes only: a file of an earlier build, or one with the name of another, passes too.
 
-- **Time to build.** On GitHub's runners for private repositories, with nothing in a cache: 2 h 13 min for Linux, 1 h 52 min
-  for the one without pointer compression, 20 min for macOS.
-- **The proof.** Whoever builds V8 has to show what from. Today that is rusty_v8. Then it is us: the build has to run in CI,
-  from a commit that is named, and all tests on both systems have to pass with it.
-- **Every fix after that.** Until a crate has caught up, each new hole is this work once more. Then the patch goes out again.
+  ```
+  gh attestation verify <file> -R rifty-labs/isotape --signer-workflow rifty-labs/isotape/.github/workflows/v8.yml --source-ref refs/heads/main
+  ```
+- The files are in a release of this repository, `v8-<version>`. Nobody can change it, administrators included. One could
+  delete it, but never put another one in its place ([releasing.md](releasing.md#releases-on-github)).
+
+**What nothing makes sure of**
+
+- Both twins start from the same image of GitHub: what is wrong there is wrong in both. Every program and header that this section
+  does not name comes from it, such as Python, the linker, the headers of Linux's C library and, on a Mac, Apple's SDK.
+- Two things are taken by name or version while the job runs: rustup gets the Rust compiler for rusty_v8's own build script, and
+  `apt-get` gets `libglib2.0-dev` with what it needs, which V8's scripts ask for.
+- Between the builds and the release. A job can replace what another job of the same run has uploaded, its twin's files too, and
+  the machines that compare and release have no twin. The logs of the builds show it to whoever looks: step 6 below.
+- Whoever can push to this repository, to any branch, can change the workflow there, or make a release called `v8-…` by hand. The
+  command above says no to its files, but not to those of an earlier build of `main`. Step 6 does.
+- Whoever can put a commit on `main` can change the build. The history then shows it.
+
+In each case the hashes that isotape asks for do not change by themselves.
+
+### The next V8
+
+1. The newest commit of the branch `<line>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), with the
+   line of our crate, such as 15.8. Below Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
+   In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`. If our crate is another one
+   than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. Nothing notices if both are old.
+2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
+   than build and portability is a question for the owner of the project.
+3. If `DEPS` is another one than before, V8 may want other libraries than rusty_v8 has: then wait for rusty_v8. If only gn or
+   ninja changed, `fetch-tools.py` stops, and `tools.json` needs the new version and hashes.
+4. Push a branch with `v8-build` in its name. The workflow builds everything and releases nothing. One to two hours.
+5. After the merge, start the workflow `V8` on `main`. It builds once more and makes the release.
+6. Take the hashes for isotape only from files that the `gh attestation verify` above says yes to, and only if both builds of a
+   file wrote its name with the same hash into their logs, in the run that you started in step 5:
+   `gh run view <run> -R rifty-labs/isotape --log | grep '  out/'`, with two spaces. GitHub keeps these logs for 90 days. The
+   sources are not in them: `take-source.sh` gets the same ones again.
+
+### What stays open
+
+**A build of our own makes the wait shorter and does not end it.**
+
+- Chrome mends the line we are on for as long as it likes. When it stops, the branch gets nothing new, and there is no build to
+  make until rusty_v8 has a crate with the next line. The one of 15.2 had its last version on 14 October 2026, and the first
+  crate with 15.8 came on 2 December: **seven weeks**.
+- Also before that a line gets fewer fixes than the newest one. Not each fix is carried back, and the notes of Chrome do not say
+  whether an older line has the hole.
+- Moving to the next line before rusty_v8 has it would be work on rusty_v8 itself: a fork, which [GOAL.md](../GOAL.md) rules out.
 
 ## What a test watches
 
@@ -98,14 +129,19 @@ Nothing to do if they are green. If one is red, begin here.
 | The words V8 prints before it gives up on an array that is too long | `HEADER`, `TOO_LONG` in `engine.rs` | `isotape-worker/tests/hostile.rs` |
 | How V8 writes objects with C++ behind them into a stored state | `has_lost_contents` in `snapshot.rs` | `objects_that_v8_would_store_empty_are_refused` in `isotape-worker/tests/setups.rs` |
 | The names V8 adds only when a program starts | `WATCHER` in `late_names.rs` | `isotape-core/tests/snapshots.rs` |
+| The V8 that is linked has the version of the bindings. If not, the process ends at its start and names both | `start` in `engine.rs` | `a_v8_of_another_version_is_not_started` in `engine.rs` |
 | No typed arrays on V8's own heap | `allocator.rs` | the build |
 | For a buffer it is asked for, V8 collects young ones at 64 MiB, and all garbage before it refuses (`Heap::AllocateExternalBackingStore`) | `Place::array` in `in_place.rs` | `isotape-core/tests/counts.rs`, `isotape-core/tests/in_place.rs` |
 | What V8 takes from `malloc` under the lock that stops a program: up to 64 bytes for one that waits, and nothing else. How it says that a thread waits, without a look at the stack | `WAITER` in `malloc.rs`, `is_in_atomics_wait` in `isolate.rs` | `a_program_that_waits_is_not_lost_with_the_lock_that_stops_the_others` and `a_program_is_lost_at_a_small_block_with_no_javascript_around_it` in `isotape-core/src/run.rs` |
 | V8's allocator gives a small block the same room each time the same is asked for, and `operator new` the same as `malloc`. If not, the bounds hold for another number of bytes than they say, or a program is charged for good for blocks it has freed | `Sizes` in `malloc.rs`, `known` in `malloc/partition_alloc.rs` | `the_size_of_a_small_block_follows_from_what_was_asked_for` in `malloc.rs` |
+| An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check before the first class is read in a process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
+| In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
+| V8 collects garbage twice before it comes to its limit, then says so, and marks the collections after that as the last resort. Its limit can be set lower by taking the callback away and adding it again, but never below what is on the heap and a quarter more | `near_heap_limit` and `collected` in `isolate.rs`, `Share::lift` and `Share::lowered` in `heap.rs` | `machine_code_of_several_programs_costs_no_thread` and `what_moves_to_new_pages_after_the_stop_is_bounded` in `isotape-core/tests/heap_range.rs` |
+| V8 keeps the first 16 MiB of the range that all heaps share for objects that never change (`V8_CONTIGUOUS_COMPRESSED_RO_SPACE_SIZE_MB`), and gives what it does not need of them to nobody | `READ_ONLY` in `heap.rs` | none: look at V8's own number |
 | The system calls V8 makes | `isotape-sandbox/src/linux/filter.rs`, `src/macos/profile.sb` | `isotape-sandbox/tests/v8.rs` |
 | The oldest glibc and the libraries of the system | `packages/packaging/src/check-worker.ts` | the build of the packages |
 
@@ -113,20 +149,40 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
-- [ ] **The build stops with "another V8" in `malloc/partition_alloc.rs`** when the first two numbers of V8's version change.
-      isotape calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the compiler nor the linker sees
-      when their fields change. Compare three declarations in `third_party/partition_alloc/src/partition_alloc` of the new crate
-      with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
+- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
+      version of V8, also if only the last of its four numbers is another. At a V8 we have built ourselves it stops only if that
+      has other numbers and comes with its `src_binding_….rs`: with one commit put onto the same V8, compare by hand. If only
+      the archive has other numbers, the build goes through and each process ends at its start, with both versions in the
+      message (`start` in `engine.rs`). The next three points say what to compare. Each file has the numbers itself: change
+      them there when you have looked. `views.rs` and `snapshot.rs` stop the build in the same way, see below.
+- [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
+      the new V8:
+
+      | In `classes.rs` | In V8 |
+      |---|---|
+      | `CLASS` 0 | `kHeapObjectMapOffset` in `include/v8-internal.h` |
+      | `TYPE` 8 | `kMapInstanceTypeOffset` in the same file |
+      | `PLAIN` 0x421 | `kJSObjectType` there. Objects with interceptors or access checks still have another |
+      | `ELEMENTS` 8 | `JSObject::elements_` in `src/objects/js-objects.h`, behind the class and the properties, 4 bytes each |
+      | `BITS` 12 | `Map::bit_field3_` in `src/objects/map.h` |
+      | `IS_TABLE` bit 21 | `Map::Bits3::IsDictionaryMapBit` there |
+      | `address` | `Local` is a pointer to a handle: V8 is built without `V8_ENABLE_DIRECT_HANDLE` |
+      | `class_has_names` | The heap of a program lies in 4 GiB: `v8_enable_pointer_compression_8gb` is off |
+
+      Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
+      that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the
+      two versions of V8, over the files that the list names, shows quickly whether there is anything to look at.
+- [ ] **`malloc/partition_alloc.rs`** calls PartitionAlloc's `ConfigurePartitions` with structs by value, and neither the
+      compiler nor the linker sees when their fields change. Compare three declarations in
+      `third_party/partition_alloc/src/partition_alloc` of the new crate with ours: `SchedulerLoopQuarantineConfig` in `scheduler_loop_quarantine.h`, `ConfigurePartitions` in
       `shim/allocator_shim.h`, `ThreadCacheStats` in `partition_stats.h`. Look at the type of each argument, too: a class
-      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so. Then change the number.
-- [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
-      `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance` of the crate allocates
-      twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
-      `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
+      with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so.
+- [ ] **`shapes.rs`** calls `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance`
+      of the crate allocates twice for each object. If it no longer does, use that. In the new crate look at
+      `DictionaryTemplateInfo` in `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
       granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
       and from how many on its objects are of another kind (128). `Local` is still a
-      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number. Then change
-      the number.
+      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
@@ -157,6 +213,7 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Numbers that were measured:** `HEAP_CUSHION` in `limits.rs`, `START_ROOM` in `snapshot.rs`, `CLOSED_BYTES` in
       `sys/stack.rs`. Their comments say what they are. The hostile tests in a release build notice when one is far too
       small, not when it is just enough.
+- [ ] **How long a full collection takes.** `SLOW` and `LARGEST` in `garbage.rs` go by it. The maintainers have a check.
 - [ ] **System calls on rare ways.** A forbidden one ends the worker with a line that names it. Look for that line in the
       output of all test runs, also green ones.
 - [ ] **Reasons that may be gone.** Several flags work around something in V8; each names its issue.

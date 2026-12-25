@@ -553,7 +553,7 @@ pub fn is_making_a_spare() -> bool {
 
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use isotape_protocol::Violation;
@@ -648,6 +648,30 @@ pub(crate) mod tests {
         WAITS.store(0, Ordering::Relaxed);
         pretend_one();
         let_go();
+    }
+
+    /// What `judge` says, on this thread. One is on its way out meanwhile, and `gone` happens as soon as somebody waits for that.
+    pub(crate) fn with_one_that_goes<R>(
+        gone: impl FnOnce() + Send,
+        judge: impl FnOnce() -> R,
+    ) -> R {
+        pretend_one_that_goes();
+        let is_over = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while WAITS.load(Ordering::Relaxed) == 0 {
+                    if is_over.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+                gone();
+                drop(reserved(None));
+            });
+            let result = judge();
+            is_over.store(true, Ordering::Relaxed);
+            result
+        })
     }
 
     /// `ended` says so if whoever should wait has come to its end without that.

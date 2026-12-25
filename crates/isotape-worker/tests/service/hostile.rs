@@ -73,20 +73,31 @@ pub fn lost(wall_ms: u32, source: &str, whys: &[&str]) -> Ended {
 
 /// The same for `job`.
 pub fn lost_job(job: &Job, whys: &[&str]) -> Ended {
+    lost_beside(&[64], job, whys)
+}
+
+/// The same beside a run for each of `heaps`, with a heap of that many MiB.
+pub fn lost_beside(heaps: &[u32], job: &Job, whys: &[&str]) -> Ended {
     announce(job);
     let mut service = Service::new();
-    let beside = service.start(&Job {
-        host: &["wait"],
-        ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
-    });
-    let call = service.call_of(beside);
+    let mut beside = Vec::new();
+    for &heap_mib in heaps {
+        let run = service.start(&Job {
+            heap_mib,
+            host: &["wait"],
+            ..Job::new("export default async (_, host) => [await host.wait(), typeof poison]")
+        });
+        beside.push((run, service.call_of(run)));
+    }
     let first = service.start(job);
     let first = service.end_of(first);
     service.leaving();
-    service.answer(&call, &string("waited"));
-    service
-        .end_of(beside)
-        .assert_value(r#"["waited","undefined"]"#);
+    for (run, call) in beside {
+        service.answer(&call, &string("waited"));
+        service
+            .end_of(run)
+            .assert_value(r#"["waited","undefined"]"#);
+    }
     assert_lost(&service.close(), 0, whys);
     first
 }

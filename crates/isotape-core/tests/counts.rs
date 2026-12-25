@@ -50,6 +50,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Without a range that all heaps share there is nothing to count.
+const IS_COUNTED: u32 = cfg!(feature = "ptrcomp") as u32;
+
 /// What one run of `program` costs, and the large pieces of memory it took from Rust's allocator.
 #[track_caller]
 fn cost(program: Program, result: &str) -> (Counts, u32) {
@@ -75,13 +78,17 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         forms_made: after.forms_made - before.forms_made,
         answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
+        known_names: after.known_names - before.known_names,
+        collected_when_asked: after.collected_when_asked - before.collected_when_asked,
         objects_at_once: after.objects_at_once - before.objects_at_once,
+        heaps_counted: after.heaps_counted - before.heaps_counted,
     };
     (cost, pieces)
 }
 
 #[test]
 fn a_run_costs_what_is_written_here() {
+    objects_that_were_made_alike_are_asked_for_their_names_once();
     objects_with_names_that_come_often_are_made_in_one_call();
 
     let plain = Counts {
@@ -89,6 +96,8 @@ fn a_run_costs_what_is_written_here() {
         contexts: 1,
         // The script that prepares `WebAssembly`, and the program.
         compiles: 2,
+        // When it begins.
+        heaps_counted: IS_COUNTED,
         ..Counts::default()
     };
     let small = || program("export default (x) => x").input(common::input(&Model::Number(1.0)));
@@ -112,10 +121,27 @@ fn a_run_costs_what_is_written_here() {
         contexts_from_a_state: 1,
         // The state has the script's work in it.
         compiles: 1,
+        heaps_counted: IS_COUNTED,
         ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
+
+    // And once each time it sleeps.
+    for sleeps in [1, 5] {
+        let code = format!(
+            "export default async (_, {{ get }}) => {{
+                for (let i = 0; i < {sleeps}; i++) await get();
+            }}"
+        );
+        let program = program(&code).host_function("get");
+        let before = counts();
+        common::answered(program, &Model::Number(1.0), false);
+        let after = counts();
+        assert_eq!(after.answers_handed - before.answers_handed, sleeps);
+        let counted = after.heaps_counted - before.heaps_counted;
+        assert_eq!(counted, IS_COUNTED * (1 + sleeps));
+    }
 
     // Texts that come again: `cost` waits for what is done after the end, too.
     let texts = [
@@ -262,6 +288,57 @@ fn a_run_costs_what_is_written_here() {
     let code = "export default new Uint8Array(2 ** 20 + 1)";
     let (_, pieces) = cost(program(code), &bytes);
     assert_eq!(pieces, 1, "writing bytes");
+}
+
+/// However a program makes them. All in one test: the counts are those of the process.
+fn objects_that_were_made_alike_are_asked_for_their_names_once() {
+    // Until the 16th object of a message nobody looks. The list is the first. From there on four of a kind are read as if
+    // there were no others, and from the fifth we learn the names.
+    const NO_LOOK: u32 = 14;
+    const FIRST: u32 = 5;
+    let known = |make: &str| {
+        let code = format!(
+            "const all = Array.from({{ length: 1000 }}, (_, i) => ({make})); export default async (_, {{ get }}) => {{ \
+             await get(all); await get(all); return 1; }}"
+        );
+        let before = counts().known_names;
+        let program = program(&code).host_function("get").limits(Limits {
+            value_bytes: 64 << 20,
+            ..common::small()
+        });
+        common::answered(program, &Model::Null, false)
+            .0
+            .assert_value("1");
+        counts().known_names - before
+    };
+    // What is known is dropped after each message.
+    let two = |objects: u32| 2 * objects;
+    assert_eq!(
+        known("{ id: i, name: 'x', open: true }"),
+        two(1000 - NO_LOOK - FIRST)
+    );
+    // The names of the inner ones are others, and known as well. Here four of the first 15 are lists.
+    let inner = "{ id: i / 2, all: [{ a: 1 }, { a: 1.5 }], of: { id: i, name: '' } }";
+    assert_eq!(known(inner), two(4000 - 11 - 3 * FIRST));
+    // Names that are not Latin-1, more than a hundred, or more than 1 KiB of them.
+    assert_eq!(known("{ я: 1 }"), 0);
+    let many = |names: u32, tail: &str| {
+        known(&format!(
+            "Object.fromEntries(Array.from({{ length: {names} }}, (_, i) => ['n' + i + '{tail}', 1]))"
+        ))
+    };
+    assert_eq!(many(100, ""), two(1000 - NO_LOOK - FIRST));
+    assert_eq!(many(101, ""), 0);
+    assert_eq!(many(10, &"x".repeat(101)), 0);
+    // Names that are not in the hidden class: numbers, and those V8 keeps in a table.
+    assert_eq!(known("{ a: 1, 0: 1 }"), 0);
+    assert_eq!(
+        known("(() => { const it = { a: 1, b: 2 }; delete it.a; return it; })()"),
+        0
+    );
+    // There is room for 64 kinds, but those that would lie too close together share it.
+    let kinds = known("{ ['a' + i % 40]: 1, b: 2 }");
+    assert!(kinds > two(600), "{kinds}");
 }
 
 /// Which objects are made at once, whoever chooses the names. The small calls around that are not counted. All in one test:

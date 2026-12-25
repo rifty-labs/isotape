@@ -29,6 +29,7 @@ fn it_makes_one_isolate_and_runs_nothing_in_it() {
         isolates: 2,
         contexts: 2,
         compiles: 2,
+        heaps_counted: u32::from(cfg!(feature = "ptrcomp")),
         ..Counts::default()
     };
     assert_eq!(counts(), one_run_more);

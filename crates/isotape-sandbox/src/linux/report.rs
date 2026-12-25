@@ -54,8 +54,11 @@ pub(super) fn install() -> io::Result<()> {
     // On the thread's signal stack if it has one: the stack may be nearly full.
     action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
     // SAFETY: `on_refused` has the signature SA_SIGINFO asks for and only does what a signal
-    // handler may do. The set holds SIGSYS alone; it is written before it is read.
+    // handler may do. `set` holds SIGSYS alone; it is written before it is read.
     unsafe {
+        // No signal comes while it runs, which is a millisecond at most. Another handler could make a call that has to be
+        // answered too, and that one would end the process. And the signal stack may have no room for two.
+        libc::sigfillset(&mut action.sa_mask);
         if libc::sigaction(libc::SIGSYS, &action, std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -107,17 +110,18 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         {
             // SAFETY: the kernel writes to where the refused call wanted the answer, and checks
             // the address.
-            let result = unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) };
-            let result = match result {
-                0 => 0,
-                // SAFETY: has no requirement.
-                _ => -unsafe { *libc::__errno_location() },
-            };
+            let result =
+                result_of(|| unsafe { libc::syscall(libc::SYS_fstat, arguments[0], arguments[2]) });
             return arch::answer(context, result);
         }
         // The C library asks this way whether it writes to a terminal.
         if call == libc::SYS_ioctl && matches!(arguments[1], libc::TCGETS | TCGETS2) {
             return arch::answer(context, -libc::ENOTTY);
+        }
+        if call == libc::SYS_futex
+            && let Some(result) = futex_within_the_process(arguments)
+        {
+            return arch::answer(context, result);
         }
         line.text(b"it made the system call ");
         line.text(
@@ -141,6 +145,58 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
     }
     line.end();
     die()
+}
+
+/// Waiting and waking without the flag that says "within this process", which the filter wants. Two do so for whom that
+/// makes no difference: the C++ library of V8, where threads wait for the first one to make what all of them use
+/// (`__cxa_guard_acquire`), and `pthread_join`.
+///
+/// So this does the same with the flag. But the kernel wakes `pthread_join` without it, when the thread has ended, and
+/// that does not come here. So nobody sleeps for long: whoever waits this way has to look again after each time, since
+/// it may always be woken for nothing. A wait with a time limit is not among them, and is not done.
+///
+/// None if it is another one, or with a limit.
+fn futex_within_the_process(arguments: [u64; 6]) -> Option<c_int> {
+    let [place, operation, number, limit, ..] = arguments;
+    let moment = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    let (operation, limit) = match operation as c_int & !libc::FUTEX_CLOCK_REALTIME {
+        libc::FUTEX_WAKE => (libc::FUTEX_WAKE, std::ptr::null()),
+        // Without a limit both wait for the same, and are woken by the same.
+        libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET if limit == 0 => {
+            (libc::FUTEX_WAIT, &raw const moment)
+        }
+        _ => return None,
+    };
+    let operation = operation | libc::FUTEX_PRIVATE_FLAG;
+    let result = result_of(|| {
+        // SAFETY: the kernel checks `place`, and `moment` lives until the call is over.
+        unsafe { libc::syscall(libc::SYS_futex, place, operation, number, limit) }
+    });
+    Some(if result == -libc::ETIMEDOUT {
+        0
+    } else {
+        result
+    })
+}
+
+/// What the kernel answers to a call: a value, or an error number below zero. Leaves `errno` as the thread had it, which
+/// this handler has interrupted and which may still want to read it.
+fn result_of(call: impl FnOnce() -> c_long) -> c_int {
+    // SAFETY: the place is that of this thread and lives as long as it does. The C library writes there during the call, so
+    // there is no reference to it.
+    unsafe {
+        let errno = libc::__errno_location();
+        let before = errno.read();
+        let result = match call() {
+            -1 => -errno.read(),
+            result => result as c_int,
+        };
+        errno.write(before);
+        result
+    }
 }
 
 const TCGETS2: u64 = 0x802c_542a;
