@@ -1106,6 +1106,8 @@ fn a_worker_loads_a_state_ahead_when_it_is_told_to() {
     let job = Job {
         environment,
         keep_ready: 2,
+        // Not the same as the other limit: the worker must not take one for the other.
+        buffers_mib: 1,
         ..Job::new("export default one")
     };
     service.load_ahead(environment, &job);
@@ -1116,7 +1118,9 @@ fn a_worker_loads_a_state_ahead_when_it_is_told_to() {
             .filter(|name| matches!(name, Ok(name) if name == "isotape-run\n"))
             .count()
     };
+    let latest = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while of_runs() == 0 {
+        assert!(std::time::Instant::now() < latest, "nothing was loaded");
         std::thread::yield_now();
     }
     service.run(&job).assert_value("1");

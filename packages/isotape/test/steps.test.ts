@@ -4,10 +4,14 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Isotape, IsotapeError, type PreparedEnvironment, type RunOptions, type SharedBytes } from "isotape";
-import { readPoolOptions } from "../src/options.ts";
+import { workerBinary } from "../src/binary.ts";
+import { readPoolOptions, readPrepareOptions, readRunOptions } from "../src/options.ts";
+import { Pool } from "../src/pool.ts";
 import { Session } from "../src/protocol/index.ts";
+import { Spare } from "../src/spare.ts";
+import { Starter } from "../src/starter.ts";
 import { mostWithSpare, watchSteps } from "./holds.ts";
-import { signalIfThere, workers } from "./processes.ts";
+import { signalIfThere, until, workers } from "./processes.ts";
 import { onStart } from "./starts.ts";
 import { cases, limit, Random } from "./protocol/random.ts";
 
@@ -171,6 +175,99 @@ async function play(seed: number, seen: ReturnType<typeof watchSteps>): Promise<
   await Promise.all(results);
   assert.deepEqual(workers(), []);
 }
+
+/** Most runs are of a tenant that is new, and the process that stands ready is loaded for them, for others or for nobody. */
+async function playNewTenants(seed: number, seen: ReturnType<typeof watchSteps>): Promise<void> {
+  const random = new Random(seed);
+  const pool = new Pool(readPoolOptions({ maxProcesses: 1 + random.below(3), keepReady: "everything", idleProcessMs: 60_000 }), new Starter(workerBinary()));
+  let last = 0;
+  const prepare = async () => {
+    const x = ++last;
+    return { x, environment: await pool.prepare(readPrepareOptions({ trustedCode: `globalThis.x = ${x}` })) };
+  };
+  const environments = [await prepare(), await prepare()];
+  const results: Promise<unknown>[] = [];
+  const controllers: AbortController[] = [];
+  let tenants = 0;
+  const run = () => {
+    const from = random.pick([environments[0], environments[0], environments[1], undefined]);
+    const controller = new AbortController();
+    controllers.push(controller);
+    const tenant = `tenant ${random.below(5) === 0 ? random.below(tenants + 1) : tenants++}`;
+    const code = "export default typeof x === 'undefined' ? 0 : x";
+    results.push(pool.run(readRunOptions({ tenant, code, environment: from?.environment, signal: controller.signal })).then(
+      (result) => {
+        if (result.status === "cancelled" || (result.status === "ok" && result.value === (from?.x ?? 0))) return;
+        seen.wrong.push(`a run from ${from?.x} ended as ${JSON.stringify(result)}`);
+      },
+      (error) => void (error.code === "ISOTAPE_VALUE_CANNOT_CROSS" || seen.wrong.push(`a run is rejected with ${error}`)),
+    ));
+    if (random.below(6) === 0) controller.abort();
+  };
+  const cancel = () => random.pick(controllers.slice(-4))?.abort();
+  const replace = async () => {
+    const next = await prepare();
+    const [old] = environments.splice(random.below(2), 1, next);
+    old!.environment.release();
+  };
+  // The pool asks for a process in the middle of a step.
+  let isOpen = true;
+  const stop = onStart(() => {
+    if (isOpen && random.below(4) === 0) random.pick([run, cancel])();
+  });
+  const { start } = Session.prototype;
+  Session.prototype.start = function (message) {
+    if (random.below(10) === 0) throw new Error("too large");
+    return start.call(this, message);
+  };
+  for (let i = 0; i < 30; i++) {
+    const what = random.below(10);
+    if (what === 0) await replace();
+    else if (what === 1) cancel();
+    else if (what < 6) run();
+    else {
+      // The next tenant finds one that is up, with what it was sent.
+      await Promise.all(results);
+      if (pool.state.processes.size > 0) await until(() => pool.state.spare?.isReady === true);
+      run();
+    }
+    seen.look();
+  }
+  isOpen = false;
+  await pool.close(random.below(2) === 0);
+  stop();
+  Session.prototype.start = start;
+  await Promise.all(results);
+  assert.deepEqual(workers(), []);
+}
+
+test("no new tenant gets a process that is loaded for others, whatever comes in between", limit(120_000), async (t) => {
+  const { count } = cases(20);
+  const first = Number(process.env.ISOTAPE_SEED ?? 1);
+  const seen = watchSteps(t);
+  let [given, passedOver] = [0, 0];
+  const { giveTo, passOver } = Spare.prototype;
+  t.after(() => Object.assign(Spare.prototype, { giveTo, passOver }));
+  Spare.prototype.giveTo = function (owner) {
+    const all = giveTo.call(this, owner);
+    if (all.has !== undefined) given++;
+    return all;
+  };
+  Spare.prototype.passOver = function () {
+    if (this.state.has !== undefined) passedOver++;
+    passOver.call(this);
+  };
+  for (let seed = first; seed < first + count; seed++) {
+    try {
+      await playNewTenants(seed, seen);
+      assert.deepEqual(seen.wrong, []);
+    } catch (error) {
+      throw new Error(`To see it again: ISOTAPE_SEED=${seed}. ${seen.wrong.join("; ")}`, { cause: error });
+    }
+  }
+  t.diagnostic(`${given} got a loaded process, and ${passedOver} got another one instead`);
+  assert.ok(given > 0 && passedOver > 0);
+});
 
 test("what must hold in a pool holds after every step", limit(120_000), async (t) => {
   const { ISOTAPE_SEED } = process.env;
