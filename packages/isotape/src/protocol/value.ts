@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { types } from "node:util";
-import { deserialize } from "node:v8";
+import { deserialize, Deserializer } from "node:v8";
 import { ProtocolError, ValueError } from "./errors.ts";
 import { HIGHEST_INDEX, isIndex, nameCharge } from "./names.ts";
 import { ALIGNED_FROM, byteLength, type Longest, MAX_BODY, plainView, type Reader, TOO_LARGE, type Writer } from "./wire.ts";
@@ -8,8 +8,6 @@ import { ALIGNED_FROM, byteLength, type Longest, MAX_BODY, plainView, type Reade
 const MAX_DEPTH = 100;
 /** V8's own limit for a bigint: 2^30 bits. */
 const MAX_BIGINT_WORDS = 2 ** 24;
-/** Up to this length shifting word by word is faster than a call into V8. It is quadratic. */
-const SHORT_BIGINT_WORDS = 8;
 const MAX_DATE = 8.64e15;
 
 export const Tag = {
@@ -44,7 +42,8 @@ type Path = (string | number)[];
 
 /**
  * Appends `value` to the message. Throws `ValueError` for anything outside the table "Values" in
- * docs/api.md, and runs no getter of the value. After an error the message is dropped.
+ * docs/api.md. It runs no getter of the value but one at an index of an array: looking for those would be one more
+ * question to V8 for each element. After an error the message is dropped.
  */
 export function writeValue(writer: Writer, value: unknown, sharedBytesId: SharedBytesId): void {
   try {
@@ -253,29 +252,76 @@ function readBigInt(reader: Reader): bigint {
   reader.charge(Charge.other + words * 8);
   if (head === 1) throw new ProtocolError("bad-bigint");
   const start = reader.take(words * 8);
-  if (words > 0 && reader.buffer.readBigUInt64LE(reader.position - 8) === 0n) {
-    throw new ProtocolError("bad-bigint");
-  }
+  if (words === 0) return 0n;
+  const { buffer, position: end } = reader;
+  // The highest word.
+  if (buffer.readUInt32LE(end - 4) === 0 && buffer.readUInt32LE(end - 8) === 0) throw new ProtocolError("bad-bigint");
   const negative = head % 2 === 1;
-  if (words > SHORT_BIGINT_WORDS) return makeBigInt(negative, reader.buffer.subarray(start, reader.position));
-  let magnitude = 0n;
-  for (let at = reader.position - 8; at >= start; at -= 8) {
-    magnitude = (magnitude << 64n) | reader.buffer.readBigUInt64LE(at);
-  }
+  if (words > 1) return makeBigInt(negative, buffer, start, end);
+  const magnitude = buffer.readBigUInt64LE(start);
   return negative ? -magnitude : magnitude;
+}
+
+/** V8's own format for values: the byte before its version, the version, and what a bigint begins with. */
+const [VERSION_TAG, VERSION, BIGINT_TAG] = [0xff, 15, "Z".charCodeAt(0)];
+/** With the length in front, which takes at most 5 bytes. */
+const BIGINT_HEAD = 6;
+const DESK_BYTES = 16 * 1024;
+
+/** Where bigints are put for V8 to read, one behind the other. */
+interface Desk {
+  readonly bytes: Buffer;
+  readonly deserializer: Deserializer;
+  next: number;
+}
+
+let desk: Desk | undefined;
+
+function newDesk(): Desk {
+  const bytes = desk?.bytes ?? Buffer.allocUnsafeSlow(DESK_BYTES);
+  bytes[0] = 0;
+  const deserializer = new Deserializer(bytes);
+  // Written only now: Node must read the bytes when it is asked, and not have a copy of them.
+  bytes[0] = VERSION_TAG;
+  bytes[1] = VERSION;
+  deserializer.readHeader();
+  if (deserializer.getWireFormatVersion() !== VERSION) throw new Error("This version of Node reads bigints in another way");
+  return { bytes, deserializer, next: 2 };
 }
 
 /**
  * Through V8's own format, which holds the same words: by way of hexadecimal text a bigint takes six
- * times its size for a moment. These few bytes are ours, not the worker's, and every newer V8 reads
- * version 15.
+ * times its size for a moment, and shifting word by word is quadratic. These few bytes are ours, not the worker's,
+ * and every newer V8 reads version 15.
+ *
+ * One deserializer reads many: a new one for each takes ten times as long, and a program can send 75,000 in one
+ * message while all others wait.
  */
-function makeBigInt(negative: boolean, words: Buffer): bigint {
-  const head = [0xff, 15, "Z".charCodeAt(0)];
-  let rest = words.length * 2 + (negative ? 1 : 0);
-  for (; rest > 0x7f; rest >>>= 7) head.push((rest & 0x7f) | 0x80);
-  head.push(rest);
-  return deserialize(Buffer.concat([Buffer.from(head), words])) as bigint;
+function makeBigInt(negative: boolean, words: Buffer, start: number, end: number): bigint {
+  const needed = BIGINT_HEAD + end - start;
+  if (needed > DESK_BYTES / 2) {
+    const own = Buffer.allocUnsafeSlow(2 + needed);
+    own[0] = VERSION_TAG;
+    own[1] = VERSION;
+    return deserialize(own.subarray(0, putBigInt(own, 2, negative, words, start, end))) as bigint;
+  }
+  const used = desk !== undefined && desk.next + needed <= DESK_BYTES ? desk : newDesk();
+  // Given back only if all goes well. After an error, as for a full stack, the two would not agree on what is next.
+  desk = undefined;
+  used.next = putBigInt(used.bytes, used.next, negative, words, start, end);
+  const value = used.deserializer.readValue() as bigint;
+  desk = used;
+  return value;
+}
+
+/** Returns where it ends. */
+function putBigInt(to: Buffer, at: number, negative: boolean, words: Buffer, start: number, end: number): number {
+  to[at++] = BIGINT_TAG;
+  let rest = (end - start) * 2 + (negative ? 1 : 0);
+  for (; rest > 0x7f; rest >>>= 7) to[at++] = (rest & 0x7f) | 0x80;
+  to[at++] = rest;
+  words.copy(to, at, start, end);
+  return at + end - start;
 }
 
 /**
@@ -347,7 +393,10 @@ function read(reader: Reader, depth: number): unknown {
       const array = count <= 16 ? new Array<unknown>(count) : [];
       for (let i = 0; i < count; i++) {
         reader.paid(1);
-        array[i] = read(reader, depth + 1);
+        const element = read(reader, depth + 1);
+        // As with the names of `Object.prototype` below. It costs nothing that can be measured.
+        if (i in Array.prototype) define(array, i, element);
+        else array[i] = element;
       }
       return array;
     }
