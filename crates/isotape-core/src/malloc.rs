@@ -508,8 +508,14 @@ fn scatter(address: usize) -> u64 {
 
 fn scatter_by(secret: u64, address: usize) -> u64 {
     // Blocks begin at multiples of 16.
-    (address as u64 >> 4).wrapping_mul(secret)
+    let scaled = (address as u64 >> 4).wrapping_mul(secret);
+    // Blocks of one size lie at equal distances, and so do their products. For some secrets those come back to nearly
+    // the same few numbers, and then nearly all of the blocks would count, or none. This breaks the equal distances up.
+    (scaled ^ scaled >> 32).wrapping_mul(STEP)
 }
+
+/// Odd, and with its bits well mixed.
+const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// What a block counts for: 0 if it is not looked at.
 fn weight(scattered: u64, size: usize) -> usize {
@@ -1384,6 +1390,73 @@ mod tests {
         assert_eq!(weight(scatter(16), 5 * MIB), 5 * MIB);
     }
 
+    /// Blocks of one size lie next to each other. Whatever secret a process has drawn, the right share of them counts.
+    /// Else what it says of a program's memory is wrong for as long as it lives.
+    #[test]
+    fn blocks_in_a_row_count_for_what_they_hold_whatever_the_secret_is() {
+        const BLOCKS: usize = 1 << 18;
+        // With the address times the secret alone, a process with one of these was up to 120 MB off, of 230 MB.
+        let found = [
+            0xa289_2493_fd4a_bf9d,
+            0xc924_9262_3da9_ad4d,
+            0x1d01_c54f_80da_7391,
+        ];
+        // For these, blocks three or four times 16 bytes apart have nearly the same number again after a few of them.
+        let repeat = [3, 4]
+            .into_iter()
+            .flat_map(|distance| (1..=12).map(move |after| (u64::MAX / (distance * after)) | 1));
+        // Always the same ones, so that this test always says the same.
+        let any = (1..=40u64).map(|i| i.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
+        for secret in found.into_iter().chain(repeat).chain(any) {
+            for size in [48, 64, 256] {
+                let blocks = (0..BLOCKS).map(|i| scatter_by(secret, 0x7000_0000_0000 + i * size));
+                let counted: usize = blocks.map(|scattered| weight(scattered, size)).sum();
+                let real = size * BLOCKS;
+                assert!(
+                    counted.abs_diff(real) < real / 10,
+                    "{secret:#x}, {size}: {counted} for {real}"
+                );
+            }
+        }
+    }
+
+    /// Whether a block counts says nothing about the one beside it. So the number of pieces of 16 KiB with one, two
+    /// or three such blocks is what chance makes it.
+    #[test]
+    fn blocks_beside_each_other_count_independently() {
+        const PIECES: usize = 1024;
+        const PIECE: usize = 16 * 1024;
+        // Always the same ones, so that this test always says the same.
+        for secret in (1..=20u64).map(|i| i.wrapping_mul(0xD134_2543_DE82_EF95) | 1) {
+            for size in [48, 64, 1024] {
+                let blocks = PIECE / size;
+                let mut seen = [0usize; 4];
+                for piece in 0..PIECES {
+                    let start = 0x7000_0000_0000 + piece * PIECE;
+                    let counted = (0..blocks)
+                        .filter(|i| weight(scatter_by(secret, start + i * size), size) != 0)
+                        .count();
+                    if let Some(pieces) = seen.get_mut(counted) {
+                        *pieces += 1;
+                    }
+                }
+                let share = size as f64 / GRAIN as f64;
+                // The share of pieces with none, then with one more each time.
+                let mut chance = (1.0 - share).powi(blocks as i32);
+                for (counted, &pieces) in seen.iter().enumerate().skip(1) {
+                    chance *= (blocks - counted + 1) as f64 / counted as f64;
+                    chance *= share / (1.0 - share);
+                    let expected = chance * PIECES as f64;
+                    let spread = (expected * (1.0 - chance)).sqrt();
+                    assert!(
+                        (pieces as f64 - expected).abs() < 5.0 * spread,
+                        "{secret:#x}, {size}: {pieces} pieces with {counted}, not {expected:.0}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn blocks_are_found_until_they_are_freed_however_crowded_the_table_is() {
         // Chooses `SECRET`, which must not change under a table that is in use.
@@ -1446,6 +1519,7 @@ mod tests {
         // More of them in two of the places than their number can tell.
         for (place, blocks) in [(0, 200), (1, 200), (2, 500), (3, 500)] {
             let addresses: Vec<usize> = addresses(place).take(blocks).collect();
+            assert_eq!(addresses.len(), blocks);
             let filter = &table.filter[3][place];
             let mut is_in = vec![false; addresses.len()];
             let mut was_full = false;
@@ -1474,7 +1548,7 @@ mod tests {
                     step(at, &mut is_in);
                 }
             }
-            assert_eq!(was_full, place >= 2, "{} blocks", addresses.len());
+            assert_eq!(was_full, place >= 2, "{blocks} blocks");
         }
     }
 
@@ -1485,6 +1559,7 @@ mod tests {
         // SAFETY: as above.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
         let addresses: Vec<usize> = addresses(5).take(4).collect();
+        assert_eq!(addresses.len(), 4);
         let together = std::sync::Barrier::new(addresses.len());
         let (table, together) = (&table, &together);
         thread::scope(|scope| {
@@ -1505,14 +1580,22 @@ mod tests {
 
     /// Addresses of blocks in this place of the filter for shard 3, whatever `SECRET` is.
     fn addresses(place: usize) -> impl Iterator<Item = usize> {
-        let secret = SECRET.load(Ordering::Relaxed);
         // What `scatter` multiplies by, undone. Each step doubles the bits that are right, from 3.
-        let undo = (0..5).fold(secret, |undo, _| {
-            undo.wrapping_mul(2u64.wrapping_sub(secret.wrapping_mul(undo)))
-        });
+        let undo = |factor: u64| {
+            (0..5).fold(factor, |undo, _| {
+                undo.wrapping_mul(2u64.wrapping_sub(factor.wrapping_mul(undo)))
+            })
+        };
+        let undo_secret = undo(SECRET.load(Ordering::Relaxed));
+        let undo_step = undo(STEP);
         let of_place = 3 << 40 | ((place * (SLOTS / PLACES)) as u64) << 20;
-        (0..1u64 << 16)
-            .map(move |other| (other << 48 | of_place).wrapping_mul(undo))
+        // The bits below those of the place, which nothing reads.
+        (0..1u64 << 20)
+            .map(move |other| {
+                let scaled = (of_place | other).wrapping_mul(undo_step);
+                // The upper half is as it was, so this undoes itself.
+                (scaled ^ scaled >> 32).wrapping_mul(undo_secret)
+            })
             // An address loses 4 bits in `scatter`.
             .filter(|scaled| scaled >> 60 == 0)
             .map(|scaled| (scaled << 4) as usize)
