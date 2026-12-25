@@ -559,6 +559,16 @@ moment,** once less than 128 MiB is left beside the parts of all: isotape asks V
 one question to each of them for every 256 KiB that such a program takes, for as long as it runs. It may also take less
 than its `heapMiB` in all and never be stopped. In a test written for this each of seven others was asked 332 times.
 
+**Programs that have more than their part wait for each other,** also for those of other tenants. If such a program is
+inside one long step of V8's own code, such as a `map` over many texts, and the room gets short, V8 collects all of its
+garbage there. It does so for one program after another, since that takes room too, and each time takes as long as V8
+needs for the heap of that one. Nothing bounds this wait but the limits of the program itself: the order is not fixed,
+and one that had its turn can come again. The wait counts for `wallMs`. A program that is stopped meanwhile, by a limit
+or by its `signal`, still ends as told under [Programs that do not stop](api.md#programs-that-do-not-stop). But if its
+turn does not come within the second that it has to stop, its process is [given
+up](memory.md#why-did-a-run-end-with-lost) with it, and the other runs in it have 10 seconds to finish. A program within
+its part never waits for this: its part is its `heapMiB` and 48 MiB more.
+
 ### By your event loop
 
 **While your service reads what a program sent, every tenant waits, in both placements.** After about 4 ms of reading,

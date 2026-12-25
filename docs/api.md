@@ -1460,8 +1460,9 @@ points an honest one can cause the same without meaning to.
   can happen with more too;
 - [slow others down](neighbours.md#can-a-tenant-slow-others-down): their programs are compiled anew, their runs wait for
   memory, mostly some milliseconds, but up to half a second each time for [machine
-  code](memory.md#who-gets-the-room-for-machine-code), and they find no [isolate made
-  ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);
+  code](memory.md#who-gets-the-room-for-machine-code), those with more than their part of the heaps [wait for each
+  other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow, and they
+  find no [isolate made ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);
 - keep runs of others [waiting for room](neighbours.md#for-room-in-the-heaps-with-few-processes), if `maxProcesses` is
   below `maxRuns`, and with `maxProcesses: 1` for most of the time;
 - [learn](neighbours.md#what-can-a-tenant-learn-about-others) from its own start times whether others are at work, with

@@ -90,7 +90,9 @@ but does not set the place aside. The more is in use, the likelier this is:
   there is [a piece large enough for it](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on), but
   that can change later.
 - *Others take more than their parts* where isotape cannot refuse it: many that are stopped at the same moment and need
-  [a little more](#how-are-heaps-counted) for that, or one with a very large heap.
+  [a little more](#how-are-heaps-counted) for that, many whose garbage V8 collects at the same moment, or one with a
+  very large heap. Nobody has to have stopped those in the middle: V8 collects by itself when a program needs room, and
+  moves objects to new pages for that before the old ones are free.
 
 The program then ends at once, and its process takes no new runs. The others there have 10 seconds to finish, and those
 that do not are `'lost'`. Fewer programs at once (`maxRuns` or `maxRunsPerTenant`) or a smaller `heapMiB` make it rarer,
@@ -482,8 +484,11 @@ about 1.2 GiB if they were long before; `slice` makes one that does not. V8 does
 hold large objects. So a program with hundreds of them beside many small objects may count with up to twice what it
 takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 
-Its `heapMiB` and 48 MiB more of these addresses are its part: it is not stopped because others need them, but in [rare
-cases](#others-had-a-part-in-it) it finds no place for them.
+The `heapMiB` of a program and 48 MiB more of these addresses are its part. Before a program with more than that is
+stopped, V8 collects all of its garbage, for one program of the process after another. In `'shared-process'` it can wait
+there for the programs of [other tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps
+to its part does not wait there. It is not stopped because others need these addresses, but in [rare
+cases](#others-had-a-part-in-it) it finds no place among them.
 
 When it is stopped, it can get a little more, a tenth of that and at most 16 MiB, if that much is free. If not, its
 process may have to end with it: see [A full heap beside others](#why-did-a-run-end-with-lost).

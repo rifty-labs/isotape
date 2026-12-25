@@ -556,7 +556,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
             counts::spare_dropped();
-            heap::give_up(spare);
+            heap::give_up(spare.drop_isolate());
         }
     });
     let Some(share) = share else {
@@ -567,7 +567,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         drop(program);
         drop(running);
         if let Some(spare) = spare {
-            heap::give_up(spare);
+            heap::give_up(spare.drop_isolate());
         }
         return None;
     };
@@ -586,12 +586,18 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 // A thread can be lost while it waits, and mostly that isolate goes for just that reason: see `heap::For`.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
-                    && (!heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
-                        || heap::is_leaving())
                 {
-                    heap::wait_until_it_is_said(is_cancelled);
-                    running.end_unstarted(Outcome::NotBegun);
-                    return false;
+                    // Nobody has told it to go if the largest object still has a place.
+                    if heap::can_have_a_place(state.held().addresses) {
+                        spare::let_go();
+                    }
+                    if !heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
+                        || heap::is_leaving()
+                    {
+                        heap::wait_until_it_is_said(is_cancelled);
+                        running.end_unstarted(Outcome::NotBegun);
+                        return false;
+                    }
                 }
                 let Some(room) = Room::make(&share, is_cancelled) else {
                     running.end_unstarted(Outcome::NotBegun);
@@ -1668,6 +1674,56 @@ pub(crate) mod tests {
         }))
         .unwrap();
         hears
+    }
+
+    /// A thread that is lost while its garbage is collected opens nothing any more, so the next one has its turn.
+    #[cfg(feature = "ptrcomp")]
+    fn the_next_one_has_its_turn_after(is_lost: fn(&Arc<Running>)) {
+        let hears = on_a_thread(move |running| {
+            let _turn = heap::InPlace::begin(false).unwrap();
+            is_lost(running);
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+        let (says, has_its_turn) = mpsc::channel();
+        std::thread::spawn(move || says.send(heap::InPlace::begin(false).is_some()));
+        // Only so that a wait without end is seen.
+        let has_its_turn = has_its_turn.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(has_its_turn, Ok(true));
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_turn_ends_with_a_thread_that_v8_cannot_go_on_with() {
+        if is_alone("run::tests::a_turn_ends_with_a_thread_that_v8_cannot_go_on_with") {
+            the_next_one_has_its_turn_after(|_| isolate::lose_this_thread(Lost::OutOfMemory));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_turn_ends_with_a_thread_that_is_lost_in_malloc() {
+        if is_alone("run::tests::a_turn_ends_with_a_thread_that_is_lost_in_malloc") {
+            the_next_one_has_its_turn_after(|running| {
+                let mut isolate = counts::isolate(v8::CreateParams::default());
+                malloc::without_room(&running.control.memory, || {
+                    isolate.low_memory_notification();
+                });
+            });
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_turn_ends_with_a_thread_whose_stack_is_full() {
+        fn deeper(frames: usize) -> usize {
+            if frames == usize::MAX {
+                return 0;
+            }
+            black_box(deeper(black_box(frames + 1))) + 1
+        }
+        if is_alone("run::tests::a_turn_ends_with_a_thread_whose_stack_is_full") {
+            the_next_one_has_its_turn_after(|_| _ = deeper(0));
+        }
     }
 
     /// Its memory comes back when the isolate is gone, and until then nobody else has to go for it.
