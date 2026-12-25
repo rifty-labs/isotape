@@ -50,6 +50,18 @@ test("what a state wastes is read from its head, and never too little", () => {
   assert.equal(wasted(0n, 2n ** 64n - 1n), 632);
 });
 
+test("a state does not keep what arrived together with it", time, async (t) => {
+  const { isotape } = open(t);
+  const environment = await isotape.prepare({ trustedCode: "globalThis.answer = 42; console.log('x'.repeat(1_000_000))" });
+  assert.equal(environment.output.stdout.length, 1_000_001);
+  const { bytes } = stateOf(environment)!;
+  assert.ok(bytes.buffer.byteLength <= bytes.length * 1.125, `${bytes.length} bytes keep ${bytes.buffer.byteLength}`);
+  // A small rest is not worth a copy of a state that may have gigabytes.
+  const owner = { ids: new ObjectIds(), released: () => {} };
+  const whole = new Uint8Array(new ArrayBuffer(900), 100, 800);
+  assert.equal(new State(whole, owner).bytes, whole);
+});
+
 test("every run starts from the same state, whatever the one before did, in any process", time, async (t) => {
   const { isotape, run } = open(t);
   const environment = await isotape.prepare({
