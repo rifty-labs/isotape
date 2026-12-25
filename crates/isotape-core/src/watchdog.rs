@@ -206,6 +206,32 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>, Option<Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ptrcomp")]
+    use crate::run::tests::{is_alone, running};
+
+    /// Whoever was asked may not hear it. If nobody opens anything then, nothing else would wake the thread.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn it_looks_again_soon_while_there_is_too_much_machine_code() {
+        if !is_alone("watchdog::tests::it_looks_again_soon_while_there_is_too_much_machine_code") {
+            return;
+        }
+        let (run, _hears) = running(1);
+        let looks_soon = || {
+            // It has no thread, so it is not kept there.
+            let mut watched = Watched {
+                runs: vec![run.clone()],
+                wakes: None,
+            };
+            let (_, _, next, asks) = look_at_all(&mut watched);
+            let is_soon = next.is_some_and(|next| next <= Instant::now() + OFTEN);
+            (is_soon, asks.is_some())
+        };
+        assert_eq!(looks_soon(), (false, false));
+        run.control.memory.javascript.fill_for_tests();
+        assert_eq!(looks_soon(), (true, true));
+        assert_eq!(looks_soon(), (true, false));
+    }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.
     #[test]

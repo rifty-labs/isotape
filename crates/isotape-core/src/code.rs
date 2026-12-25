@@ -11,12 +11,11 @@
 //! | | |
 //! |---|---|
 //! | V8 opens a piece for a program | [`opened`] counts it, before V8 can use it. |
-//! | V8 closes one | It does not say so. The count is right again after a collection of that program's garbage ([`Code::count`]), and when its isolate is gone. Until then it is too high, never too low. |
+//! | V8 closes one | It does not say so. The count is right again after a collection of that program's garbage ([`Code::count`]), and when its isolate is gone. Until then it is too high, never too low. Only while V8 collects, what its own threads open for functions they move is missing. |
 //! | The range is filled past [`MARK`] | [`look`], on the thread of the watchdog: the tenant with the most beyond what is guaranteed, and of its programs the one with the most, is asked to collect its garbage. If that does not help it is stopped, and then the next. |
 //! | Its collection could take long | It is not asked: see [`Garbage::may_take_long`]. All others with more than their part are, one after the other, and if that does not help it is stopped. |
 //! | It sits in one long call of V8's own code | It does not hear us. After [`TO_COLLECT`] it counts as one that was not asked for that reason. |
 //! | A program that was stopped does not come back | After [`PATIENCE`], or [`PATIENCE_WITHOUT_ROOM`], it counts among those that stay, and the next has to go instead. So it is when its thread is lost, until the process ends. |
-//!
 //! | V8 finds no room for a piece | It collects all garbage a last time, and gives the program up if it then finds none again. Before that try the program waits for those that were told to stop, but not for long: see [`wait_for_room`]. |
 //!
 //! [`RESERVE`] is what programs can still open while one of them is asked and stopped, and what V8 opens for none: its
@@ -1142,6 +1141,30 @@ pub(crate) mod tests {
         assert_eq!(asks(&runs), None);
         assert!(ONCE_MEASURED.take().is_none());
         assert_eq!(are_over(&runs), [false]);
+    }
+
+    /// All of one tenant, and together they have by far the most.
+    #[test]
+    fn programs_within_their_part_have_nothing_that_counts() {
+        if !is_alone("code::tests::programs_within_their_part_have_nothing_that_counts") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let part = guaranteed(128 * MIB) / MIB;
+        let many = MARK / MIB / 2 / part + 1;
+        let mut runs: Vec<_> = (0..many).map(|i| with_code(1, 1, i * part, part)).collect();
+        let more = MARK / MIB - many * part + 1;
+        runs.push(with_code(2, 1, many * part, more));
+        assert_eq!(asks(&runs), Some(many));
+        code_of(&runs[many]).has_collected();
+        assert_eq!(asks(&runs), None);
+        let is_over: Vec<_> = (runs.iter().map(|run| run.control.memory.is_over())).collect();
+        assert_eq!(is_over.iter().position(|it| *it), Some(many));
+    }
+
+    /// Whether a program with this limit has been told its part.
+    pub(crate) fn has_its_part(code: &Code, heap_bytes: usize) -> bool {
+        code.guaranteed.load(Ordering::Relaxed) == guaranteed(heap_bytes)
     }
 
     #[test]

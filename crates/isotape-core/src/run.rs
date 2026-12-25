@@ -1009,7 +1009,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::allocator::Budget;
     #[cfg(feature = "ptrcomp")]
-    #[cfg(feature = "ptrcomp")]
     use crate::code::tests::{ONCE_IT_WAITS, WAITS};
     use crate::codec::Maker;
     #[cfg(feature = "ptrcomp")]

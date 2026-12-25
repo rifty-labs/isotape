@@ -3304,6 +3304,18 @@ pub(crate) mod tests {
         assert!(!has_its_turn());
     }
 
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_has_its_part_of_the_room_for_machine_code_from_the_beginning() {
+        if !is_alone(
+            "heap::tests::a_program_has_its_part_of_the_room_for_machine_code_from_the_beginning",
+        ) {
+            return;
+        }
+        let code = &program().account.javascript;
+        assert!(code::tests::has_its_part(code, 64 * MIB));
+    }
+
     /// V8 can announce more than once what it collects for.
     #[test]
     fn a_program_has_one_time_to_wait_for_a_piece_of_machine_code() {

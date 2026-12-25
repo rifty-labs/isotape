@@ -693,8 +693,8 @@ scenes! {
         honest.stop();
     }
 
-    /// V8 does not say what it collects garbage for a last time, so one that has filled its own heap waits too, though it needs no
-    /// room there. For longer than half a second, it would count as one that does not stop.
+    /// V8 collects garbage a last time for it too, and does not say what for. If it waited for room as others do, its time to stop could
+    /// be over before it comes to that.
     fn whoever_fills_its_heap_while_others_fill_the_range_for_code_keeps_its_thread() {
         let mark = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB / 8 * 7;
         // Each can be asked to collect, and does not hear it. The last one passes the mark.
