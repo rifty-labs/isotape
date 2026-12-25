@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::holes::{Gaps, Holes};
+use crate::holes::{Gaps, Holes, Made};
 use crate::malloc::{self, Account};
 use crate::{engine, heap, pages, threads};
 
@@ -502,14 +502,19 @@ pub(crate) fn act(
     let is_leaving = was_leaving || here.is_anybody_leaving();
     let (step, next) = bound.step(excess, is_leaving, now);
     let room = bound.mark + ALLOWED.load(Ordering::Relaxed).cast_signed();
+    // Whoever is above its part is on its way out, all of it. What comes on top then comes from there, and it would not help if
+    // somebody else had to go. The step counts all the same, so that this has an end.
+    let waits = step == Step::One
+        && here.furthest_above(running).is_none()
+        && here.is_whoever_is_above_leaving();
     let goes = match step {
-        Step::One => bound.choose(here, running, room),
-        Step::Nothing | Step::All => None,
+        Step::One if !waits => bound.choose(here, running, room),
+        _ => None,
     };
     if let Some(goes) = &goes {
         goes.stop_for_all();
     }
-    let all_go = step != Step::Nothing && goes.is_none();
+    let all_go = step != Step::Nothing && goes.is_none() && !waits;
     let by = if all_go {
         bound.is_worn_out = true;
         Some(bound.who_filled_it(&here.gaps, room))
@@ -563,14 +568,7 @@ impl Here {
     /// programs the one that keeps most of it.
     fn furthest_above(&self, running: &[&Arc<Account>]) -> Option<Arc<Account>> {
         let made = self.gaps.made(&self.programs());
-        let mut tenants: HashMap<u32, isize> = HashMap::new();
-        for (account, made) in self.accounts.iter().zip(&made) {
-            let (used, limit) = account.buffers();
-            *tenants
-                .entry(account.tenant())
-                .or_insert(made.by_tenant.cast_signed()) +=
-                used.cast_signed() - limit.cast_signed();
-        }
+        let tenants = self.above(&made);
         let candidates = self
             .accounts
             .iter()
@@ -586,6 +584,26 @@ impl Here {
             )
         });
         furthest.map(|(account, _)| account.clone())
+    }
+
+    /// How far each tenant is above its part, given what each program has `made`.
+    fn above(&self, made: &[Made]) -> HashMap<u32, isize> {
+        let mut tenants: HashMap<u32, isize> = HashMap::new();
+        for (account, made) in self.accounts.iter().zip(made) {
+            let (used, limit) = account.buffers();
+            *tenants
+                .entry(account.tenant())
+                .or_insert(made.by_tenant.cast_signed()) +=
+                used.cast_signed() - limit.cast_signed();
+        }
+        tenants
+    }
+
+    /// Whether a program is on its way out whose tenant is above its part.
+    fn is_whoever_is_above_leaving(&self) -> bool {
+        let tenants = self.above(&self.gaps.made(&self.programs()));
+        let mut accounts = self.accounts.iter();
+        accounts.any(|account| account.is_leaving() && tenants[&account.tenant()] > 0)
     }
 
     /// Of the tenant that has let go the most, also by programs that are gone, the program that has. And how much that is.
@@ -749,6 +767,38 @@ mod tests {
             grew.is_some_and(|rounds| (11..=14).contains(&rounds)),
             "{grew:?}"
         );
+    }
+
+    /// Those that have filled the process are told to stop, and one of them takes more until it hears it. That is no reason to
+    /// stop another tenant's program, which would not help. But it does not go on for ever.
+    #[test]
+    fn nobody_goes_in_place_of_who_is_on_its_way_out() {
+        if !is_alone("process::tests::nobody_goes_in_place_of_who_is_on_its_way_out") {
+            return;
+        }
+        bound_process_at(0, || Ok(0));
+        let hostile = program(1, 10, 100, 10);
+        // It is within its part, and has let go enough to be chosen if nobody is above.
+        let honest = program(2, 128, 120, 60);
+        let _are_here = [&hostile, &honest].map(|it| Allowed::new(&it.0, 0));
+        hostile.0.stop_for_all();
+        let mut steps = Vec::new();
+        for look in 1..100 {
+            let looked = Looked::Found {
+                excess: look * 1024 * MIB.cast_signed(),
+                is_leaving: true,
+            };
+            let (_, worn_out) = act(looked, &[&hostile.0, &honest.0], Instant::now());
+            assert!(!honest.0.is_leaving(), "at look {look}");
+            steps.push(lock(&BOUND).as_ref().unwrap().steps);
+            if let Some(WornOut { by, all_go }) = worn_out {
+                assert!(all_go);
+                // It was stopped by hand here, so it is not known as the first.
+                assert_eq!(by, 0);
+                break;
+            }
+        }
+        assert_eq!(steps.last(), Some(&(STEPS + 1)), "{steps:?}");
     }
 
     /// What is known of the first one to go is forgotten when the process was empty, and only then.
