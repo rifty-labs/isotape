@@ -435,7 +435,8 @@ export function nextStep<R extends Work, P extends Place>(
     if (other.isIdle) return { ...step, instead: other.process };
     promised.add(other.process);
   }
-  // If there is no more room at all, one was idle, and somebody has got its place above: see `mostProcesses`.
+  // If there is no more room at all, one is idle, see `mostProcesses`. Its own tenant is ahead then and waits only until its
+  // forms are made there, which does not take long. Any other one that is idle was given to somebody above.
   if (room !== undefined && (room.mayGrow || room.ending !== undefined)) {
     for (const tenant of waiting.sentAway) {
       if (tenant.running >= rules.maxRunsPerTenant) continue;
@@ -486,8 +487,8 @@ function firstWithRoom<P extends Place>({ open }: { readonly open: Waiting<unkno
  * more tenants than processes would start a process for each run. As many as may run at once, also if some of them are
  * cancelled: it may take long to be ready.
  *
- * None of these is to have a process of its own: it would have that by now. All of the promised ones are at work, so none is
- * idle, and then there may be one more or one is about to be gone, see `mostProcesses`.
+ * One that is to have a process of its own does not go there. It waits until there may be one more: see where `sentAway` is
+ * looked at.
  */
 function besideFirst<R extends Work, P extends Place>(
   rules: Rules,
@@ -499,7 +500,7 @@ function besideFirst<R extends Work, P extends Place>(
     if (!isStarting(process) || process.taken >= rules.maxRunsPerTenant) continue;
     const tenant = tenants.get(process.domain);
     if (tenant?.next === undefined || tenant.running >= rules.maxRunsPerTenant) continue;
-    if (!hasRoom(process, heapOf(tenant.next))) continue;
+    if (needsOwn(tenant.next, rules) || !hasRoom(process, heapOf(tenant.next))) continue;
     if (first === undefined || tenant.turn < first.tenant.turn) first = { tenant, process, isAlone: false, instead: undefined };
   }
   return first;

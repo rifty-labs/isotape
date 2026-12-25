@@ -1302,6 +1302,23 @@ test("a run that is to have a process of its own never goes beside others, and h
   assert.equal(two.comes("c"), two.all[1]);
 });
 
+test("a run that is to have a process of its own waits for that also where its tenant has one that starts", () => {
+  const rules = { maxRuns: 2, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
+  const { round, all, comes, ends, settle } = scene(rules, [{ runs: ["a", "a"] }, { runs: ["b", "b"] }, { runs: ["x"], is: "starting" }]);
+  const [a, b, x] = all as [Process, Process, Process];
+  // Their tenants are at their maximum, ahead in line, and need their processes again in a moment.
+  for (const process of [a, b]) for (const run of [...process.runs]) round.leavePlace(run, process, "makes forms");
+  x.readyAt = Infinity;
+  for (const tenant of ["a", "b"]) assert.equal(comes(tenant), undefined);
+  assert.equal(comes("x", 2), undefined);
+  // The next run of `a` is ahead, and with that there are as many as may be.
+  round.lose(a);
+  settle();
+  ends("a");
+  assert.equal(x.runs.length, 1);
+  assert.ok(round.processes.some(({ isForOne, runs }) => isForOne && runs[0]!.request.tenant === "x"));
+});
+
 test("one that has worn out a process of all is alone from then on, until that process is gone", () => {
   const rules = { maxRuns: 8, maxRunsPerTenant: 3, maxProcesses: 1, shared: true };
   const { all: [worn], comes, round } = scene(rules, [{ runs: ["a", "b"] }]);
