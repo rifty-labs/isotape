@@ -10,8 +10,10 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use common::{Ended, Outcome, program, small};
-use isotape_core::{Input, KeptText, Limits, Lost, Outlet, Program, SharedBytes, SharedBytesById};
-use isotape_protocol::Violation;
+use isotape_core::{
+    Input, KeptText, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
+};
+use isotape_protocol::{KeepReady, Violation};
 
 const MIB: usize = 1024 * 1024;
 
@@ -113,6 +115,27 @@ fn ends(program: Program) {
     drop(run);
 }
 
+/// An environment that takes 304 MiB of the heaps once it is loaded, and is stored in less than one. The process keeps an isolate
+/// with it for the next run.
+fn loaded_ahead() -> Snapshot {
+    let large = || Limits {
+        heap_bytes: 512 * MIB,
+        ..small()
+    };
+    let code = "globalThis.rows = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))";
+    let state = common::state_of(Setup::new(code).limits(large()));
+    isotape_core::keep_a_spare(|_| std::process::abort());
+    isotape_core::keep_a_spare_beside(8);
+    let is_there = (0..3).any(|_| {
+        let run = program("export default rows.length").snapshot(&state);
+        let run = run.limits(large()).keep_ready(KeepReady::Everything);
+        common::try_run(run).unwrap().assert_value("19");
+        isotape_core::has_spare()
+    });
+    assert!(is_there);
+    state
+}
+
 /// Memory of the process that nobody knows of.
 struct Unknown(*mut libc::c_void, usize);
 
@@ -147,9 +170,17 @@ fn nobody_stops_for_what_the_service_keeps_in_the_process() {
         cpu_time: Duration::from_secs(600),
         ..small()
     };
+    // Before there is a bound: these runs have more on their heaps than it gives them.
+    let state = loaded_ahead();
+
     // 150 MiB and its buffers: far less than each of the things below, and enough for a debug build of the tests.
     let without_heap = -limits().heap_bytes.cast_signed();
     isotape_core::bound_process_at(150 * MIB.cast_signed(), without_heap, held);
+
+    goes_on(program("while (true);").limits(limits()));
+    assert!(isotape_core::has_spare());
+    drop(state);
+    assert!(!isotape_core::has_spare());
 
     let kept = KeptText::from("a".repeat(300 * MIB).as_str());
     goes_on(program("while (true);").limits(limits()));

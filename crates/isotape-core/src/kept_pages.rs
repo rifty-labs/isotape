@@ -110,7 +110,7 @@ pub(crate) fn give_back_what_is_asked_for(empty: impl FnOnce()) -> bool {
 fn sleep(pause: Option<Duration>) {
     let until = pause.map(|pause| Instant::now() + pause);
     loop {
-        give_back_what_is_asked_for(|| isolate::for_no_run(heap::empty_the_store));
+        give_back_what_is_asked_for(|| isolate::for_no_run(heap::empty_the_store_for_the_bound));
         match until.map(|until| until.saturating_duration_since(Instant::now())) {
             None if IS_AWAKE.load(Ordering::SeqCst) => return,
             None => thread::park(),

@@ -115,9 +115,11 @@ export interface IsotapeOptions {
   [many large ones](#limits). The working memory has a bound of its own besides: programs are stopped at 2 GiB, and past 3 the
   process [ends](#limits) as soon as one of those asks for more.
 
-  To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, and its shared bytes, in full for each run that gets them. The bound grows by as much.
+  To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared bytes, in full for each run that gets them, and the environment that it keeps
+  [loaded for the next run](#what-a-run-costs), with its `ArrayBuffer`s: none with [`keepReady: 'nothing'`](#isotape), at most 64 MiB with `'auto'`, and with `'everything'` up to 360 MiB and the `ArrayBuffer`s. The bound grows by as much,
+  so no run ends for these. What V8 needs beside a loaded environment is in the line for working memory.
   What has no line of its own takes room from the others: what ended programs have [left in V8](#placement), messages, and small blocks that threads keep after their
-  run, which are few unless a program sets out to fill them. The [isolate made ahead](#what-a-run-costs) takes 1 to 3 MB, for no tenant. V8 keeps the heaps of
+  run, which are few unless a program sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8 keeps the heaps of
   programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the process comes near its bound, isotape has V8 give them back at once. Once for all processes
   together come the 256 MiB for [large bytes](#large-bytes). Honest
   programs take far less: the last four lines are mostly there for hostile ones. The process can pass the sum by
@@ -1537,7 +1539,7 @@ next `input`.
   or goes back to the queue. A process that comes near [the bound on its memory](#limits) in `'shared-process'`, or whose runs all had to end for that, takes no more runs either, but names nobody.
 - **A tenant can keep a process above [its bound](#limits) for some seconds, by 512 MiB, in `'shared-process'` by 256, and what its programs take in less than half a second.** More than the sum under [Memory to plan for](#isotape) and this it is never. While one of its programs is on its way out, isotape
   waits before it ends others for the memory of the process. If that one does not hear that it has to stop, it lasts until the process ends, about 10
-  seconds, and with programs that end one after the other 12 seconds. Then others go too: in `'shared-process'` all, and in the default placement one, and one more every
+  seconds, and with programs that end one after the other 12 seconds. The 12 hold also if the one that should stop stands still for an isolate made ahead meanwhile, which can take 5. Then others go too: in `'shared-process'` all, and in the default placement one, and one more every
   1.5 seconds for as long as that goes on, and after eight all. So there it is 24 seconds at most. It can do so again with new programs, in its own process.
 - **In `'shared-process'` one tenant can have the process of all replaced.** For that it has to fill it to less than 256 MiB below [its bound](#limits): with 20 runs in it to
   10.4 GiB, and when it is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that

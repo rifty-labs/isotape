@@ -1983,6 +1983,12 @@ pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
     could_fit
 }
 
+/// For the [bound](crate::bound_process) of the process, which grows by what the isolate that no run waits for has loaded: so that
+/// one can stay.
+pub(crate) fn empty_the_store_for_the_bound() {
+    empty_the_store_beside_the_spare(For::AProgram);
+}
+
 fn empty_the_store_beside_the_spare(whom: For) {
     // What this isolate opens is not for the program on this thread, and must not be refused.
     let program = INSIDE.replace(ptr::null());

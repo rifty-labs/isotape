@@ -337,6 +337,24 @@ impl Drop for Known {
     }
 }
 
+/// The state that is loaded in the isolate made ahead: the service wants it there, see [`KeepReady`](isotape_protocol::KeepReady).
+/// Drop it after that isolate.
+pub(crate) struct Ahead(#[expect(dead_code, reason = "it counts until it goes")] Known);
+
+impl Ahead {
+    /// `takes`: [`Snapshot::takes`](crate::Snapshot::takes).
+    pub(crate) fn new(takes: usize) -> Self {
+        Self(Known::new(takes))
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        // Before the bound falls: V8 may keep its pages for a while.
+        one_is_gone(false);
+    }
+}
+
 /// What has to happen for the memory of the process.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
@@ -1024,6 +1042,20 @@ mod tests {
         });
         assert!(bound.ask_how_much().unwrap().excess < 0);
         drop(came);
+    }
+
+    /// V8 may keep its pages for a while, and nobody is to go for those.
+    #[test]
+    fn a_state_that_was_loaded_ahead_is_in_the_bound_and_goes_like_a_program() {
+        if !is_alone(
+            "process::tests::a_state_that_was_loaded_ahead_is_in_the_bound_and_goes_like_a_program",
+        ) {
+            return;
+        }
+        let ahead = Ahead::new(300 * MIB);
+        assert_eq!((all_known(), GONE.load(Ordering::Relaxed)), (300 * MIB, 0));
+        drop(ahead);
+        assert_eq!((all_known(), GONE.load(Ordering::Relaxed)), (0, 1));
     }
 
     /// What the system says is from before then, and its memory may be in it. So may the pages that V8 keeps of it.
