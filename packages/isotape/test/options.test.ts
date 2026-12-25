@@ -33,6 +33,14 @@ test("`run` rejects a wrong option, and starts no process for it", async () => {
   const cases: [object, string][] = [
     [{ tenant: "" }, '`tenant` is "". Allowed: a string that is not empty.'],
     [{ tenant: 42 }, "`tenant` is 42. Allowed: a string that is not empty."],
+    [
+      { tenant: "t".repeat(1001) },
+      `\`tenant\` has 1001 characters: "${"t".repeat(50)}…". Allowed: at most 1000. Pass an id, or a hash of the name.`,
+    ],
+    [
+      { host: { ["f".repeat(1001)]: () => 1 } },
+      `A name in \`host\` has 1001 characters: "${"f".repeat(50)}…". Allowed: at most 1000. Give the function a shorter one.`,
+    ],
     [{ code: undefined }, "`code` is missing. Allowed: a string, the source text of an ES module."],
     [{ signal: {} }, "`signal` is an object. Allowed: an AbortSignal."],
     [{ signal: Object.create(AbortSignal.prototype) }, "`signal` is an object. Allowed: an AbortSignal."],

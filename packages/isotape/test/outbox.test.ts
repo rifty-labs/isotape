@@ -10,6 +10,7 @@ import { Session } from "../src/protocol/session.ts";
 import { compose } from "../src/protocol/wire.ts";
 import { left } from "./garbage.ts";
 import { until } from "./processes.ts";
+import { countWalks } from "./walks.ts";
 
 const FRAME = 64 * 1024;
 
@@ -269,4 +270,25 @@ test("the end of a large message goes in one write with what follows", { timeout
   await take();
   assert.deepEqual(taken.map(({ length }) => length), [2, 2 + 5]);
   assert.equal(outbox.fullSince, undefined);
+});
+
+test("to send a message or to take it back costs the same however many others wait", (t) => {
+  const count = 20_000;
+  const frames = small(1, 1);
+  const outbox = new Outbox();
+  // It writes once the code that sends is done.
+  const ticks: (() => void)[] = [];
+  const nextTick = t.mock.method(process, "nextTick", (tick: () => void) => void ticks.push(tick));
+  const all = Array.from({ length: count }, () => outbox.send(frames, []));
+  // Here and there in the queue.
+  const back = countWalks(() => {
+    for (let i = 0; i < count; i += 2) assert.ok(outbox.withdraw(all[(i * 7919) % count]!));
+  });
+  assert.ok(back < 5 * count, `${back} steps to take back ${count / 2} messages`);
+  const pipe = new Writable({ highWaterMark: 2 ** 30, write: (_piece, _encoding, done) => done() });
+  outbox.open(pipe);
+  nextTick.mock.restore();
+  const sent = countWalks(() => ticks[0]!());
+  assert.equal(all.filter((message) => message.sent).length, count / 2);
+  assert.ok(sent < 5 * count, `${sent} steps to send ${count / 2} messages`);
 });

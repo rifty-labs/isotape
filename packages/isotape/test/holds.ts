@@ -283,11 +283,14 @@ export function broken(pool: Pool): string[] {
         bytesOf += text.size;
         must(text.key === key && text.tenant === tenant, "a tenant has a text of another, or by another name");
         must(text.unsent === (named.get(text) ?? 0), "a text is kept for a run that is not there, or not for one that is");
-        must(texts.has(text) === (text.unsent === 0), "a text is in the store and on its way, or neither");
+        const isKept = texts.get(text.turn) === text;
+        must(isKept === (text.unsent === 0), "a text is in the store and on its way, or neither");
+        must((tenant.kept.get(text.turn) === text) === isKept, "a tenant has other texts to give up than the store");
         named.delete(text);
         if (text.unsent === 0) [keptOf, kept] = [keptOf + text.size, kept + 1];
       }
       bytes += keptOf;
+      must([...tenant.kept.values()].every((text) => tenant.texts.get(text.key) === text), "a tenant is to give up a text it does not have");
       must(bytesOf === tenant.textBytes, "the texts of a tenant have another size than is counted");
       must(keptOf <= TENANT_TEXT_BYTES, "a tenant has more than its part of the store");
     }
