@@ -1165,7 +1165,8 @@ fn go_on_after_refusals() {
 fn lock_and_watch() {
     let closed = close(&[]);
     thread::spawn(|| {
-        // SAFETY: the set is filled before it is used. The signals of refused calls are for the main thread.
+        // SAFETY: the set is filled before it is used. This thread takes no signal,
+        // so that those of refused calls go to the one that makes the calls: macOS does not promise that by itself.
         unsafe {
             let mut all = std::mem::zeroed();
             libc::sigfillset(&mut all);
@@ -1591,7 +1592,7 @@ fn other_thread(_: &[String]) {
     // Harms nobody if it is allowed, and no library makes it.
     // SAFETY: has no requirement.
     let thread = thread::spawn(|| unsafe { libc::getppid() });
-    // So the main thread is in another call when it hears of it.
+    // So the main thread, which has got the signal each time so far, is in another call by then.
     thread.join().unwrap();
 }
 

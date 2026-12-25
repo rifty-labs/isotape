@@ -254,8 +254,8 @@ mod thread_cache {
     // We hand over a struct of PartitionAlloc's by value, and the linker does not see what is in it. With another
     // one it would read other bytes than we wrote.
     const _: () = assert!(
-        v8::MAJOR_VERSION == 15 && v8::MINOR_VERSION == 8,
-        "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, then change this number"
+        crate::engine::is_v8([15, 8, 62, 23]),
+        "another V8: compare `Quarantine`, `configure` and `Stats` here with its PartitionAlloc, see docs/v8-bump.md, then change the numbers"
     );
 
     /// `StrongAlias<Tag, bool>` in `strong_alias.h`. Not a plain `bool`: on macOS those on the stack lie one byte

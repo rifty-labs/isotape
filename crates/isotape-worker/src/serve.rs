@@ -243,8 +243,7 @@ pub fn serve(
         Err(unavailable) => {
             let why = unavailable.to_string();
             let mut body = write_unavailable(Unavailable::Sandbox, &why);
-            // The service needs the greeting first to know who says it.
-            worker.outbox.send(Kind::Hello, 0, &mut write_hello());
+            // Instead of the greeting, which says that programs can run here.
             worker.outbox.send(Kind::Unavailable, 0, &mut body);
             end(&why);
         }

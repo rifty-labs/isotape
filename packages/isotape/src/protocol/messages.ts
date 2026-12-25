@@ -42,6 +42,9 @@ export const CALL_ROOM = 10;
 /** The most a `taken` holds. */
 export const TAKEN_ROOM = 5;
 
+/** The most a `worn-out` holds. */
+export const WORN_OUT_ROOM = 5;
+
 /**
  * A run gets no more answers while so many bytes of them are on their way to its worker or wait there: a program that
  * computes takes none, and no limit of the run counts them.

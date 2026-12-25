@@ -342,6 +342,7 @@ export class WorkerProcess implements ChildOwner, Place {
     }
     run.texts = texts;
     run.start = this.#child.outbox.send(frames, after, () => {
+      this.#child.session.sent(id);
       this.#releaseTexts(run);
       this.#runs.delete(id);
       this.#runs.set(id, run);
@@ -366,7 +367,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   cancel(run: Run): void {
     if (run.cancelled) return;
-    run.cancelled = true;
+    run.cancelled = run.unwanted = true;
     run.heldAnswers = [];
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
@@ -572,13 +573,14 @@ export class WorkerProcess implements ChildOwner, Place {
       return;
     }
     if (message.type === "back") return this.#back(message.run);
-    const run = this.#runs.get(message.run);
-    // It cannot know of a run it has not been sent. If it did, its answers would pile up here unread.
-    if (run?.start?.sent !== true) throw new ProtocolError("unknown-run");
+    // The session has heard nothing of a run that is not here.
+    const run = this.#runs.get(message.run)!;
     if (message.type === "call") {
       run.called(message);
       // A call is open until its answer is with the pipe: so answers nobody reads cannot pile up.
       if (run.openCalls > run.request.limits.hostCalls) throw new ProtocolError("too-many-calls");
+      // It crossed the cancel on its way. It stays open, so there are no more than `hostCalls` of these.
+      if (run.cancelled) return;
       // Later, because it runs code of the service, which may call `run` or `close`.
       if (run.unstarted.push(message) === 1) queueMicrotask(() => this.#startCalls(run));
       return;
@@ -598,7 +600,10 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #startCalls(run: Run): void {
     for (const call of run.unstarted) {
-      if (!run.settled) answerLater(run.link, call.call, call.fn, run.invoke(call));
+      if (run.settled) break;
+      // One before it may have done that.
+      if (run.unwanted) run.tooLate(call);
+      else answerLater(run.link, call.call, call.fn, run.invoke(call));
     }
     run.unstarted.length = 0;
   }
@@ -629,6 +634,8 @@ export class WorkerProcess implements ChildOwner, Place {
   }
 
   answer(run: Run, call: number, fn: number, answer: Answer): void {
+    // The worker gives a cancelled program no more answers. The call stays open until the run ends.
+    if (run.cancelled) return;
     this.#answering = run;
     const frames = this.#encode(run, call, fn, answer);
     this.#answering = undefined;
@@ -666,8 +673,7 @@ export class WorkerProcess implements ChildOwner, Place {
    */
   #sendAnswer(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
     if (run.untaken < ANSWER_WINDOW) return this.#handOver(run, frames, after);
-    // The worker gives a cancelled program no more answers.
-    if (!run.cancelled) run.heldAnswers.push({ frames: apart(frames), after });
+    run.heldAnswers.push({ frames: apart(frames), after });
   }
 
   #handOver(run: Run, frames: Frame[], after: readonly Outgoing[]): void {
