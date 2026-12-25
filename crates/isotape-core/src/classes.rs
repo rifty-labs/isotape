@@ -241,11 +241,8 @@ impl<'s> Classes<'s> {
 mod words {
     // Where the words are is in V8's sources. The first two are in `include/v8-internal.h` too, for whoever builds on V8.
     const _: () = assert!(
-        v8::MAJOR_VERSION == 15
-            && v8::MINOR_VERSION == 8
-            && v8::BUILD_NUMBER == 62
-            && v8::PATCH_LEVEL == 23,
-        "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change these numbers"
+        crate::engine::IS_THE_V8_WE_KNOW,
+        "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md"
     );
 
     /// `kHeapObjectMapOffset`: the class of whatever lies on V8's heap.

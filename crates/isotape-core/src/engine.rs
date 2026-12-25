@@ -87,6 +87,13 @@ static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
 static UNCOUNTED_MALLOC: AtomicBool = AtomicBool::new(false);
 
+/// The one V8 whose insides were compared with what `classes.rs` and `shapes.rs` take for granted. With any other the build
+/// stops, also if only the last number differs: docs/v8-bump.md says what to compare before the numbers here are changed.
+pub(crate) const IS_THE_V8_WE_KNOW: bool = v8::MAJOR_VERSION == 15
+    && v8::MINOR_VERSION == 8
+    && v8::BUILD_NUMBER == 62
+    && v8::PATCH_LEVEL == 23;
+
 /// For measurements only: lets programs run also where what V8 takes from `malloc` cannot be counted,
 /// which is without the feature `ptrcomp`. A small program can fill the memory of the machine there.
 /// Where it can be counted, this changes nothing.

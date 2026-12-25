@@ -113,9 +113,11 @@ Nothing to do if they are green. If one is red, begin here.
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
-- [ ] **The build stops with "another V8" in `classes.rs`** at every other version of V8, also if only the last of its four
-      numbers is another, and at a V8 we have built ourselves. isotape reads four words of an object and of its hidden class in
-      V8's memory. Compare them with the sources of the new V8:
+- [ ] **The build stops with "another V8", in `classes.rs` and in `shapes.rs`,** at every other version of V8, also if only the
+      last of its four numbers is another, and at a V8 we have built ourselves. Go through the next two points. Then change
+      the numbers of `IS_THE_V8_WE_KNOW` in `engine.rs`: they are for both.
+- [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
+      the new V8:
 
       | In `classes.rs` | In V8 |
       |---|---|
@@ -128,16 +130,13 @@ Nothing to do if they are green. If one is red, begin here.
 
       Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
       that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the
-      two versions of V8, over the files that the list names, shows quickly whether there is anything to look at. Then change
-      the numbers in `classes.rs`.
-- [ ] **The build stops with "another V8" in `shapes.rs`** when the first two numbers of V8's version change. isotape calls
-      `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance` of the crate allocates
-      twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
+      two versions of V8, over the files that the list names, shows quickly whether there is anything to look at.
+- [ ] **`shapes.rs`** calls `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance`
+      of the crate allocates twice for each object. If it no longer does, use that. In the new crate look at `DictionaryTemplateInfo` in
       `v8/src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for
       granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
       and from how many on its objects are of another kind (128). `Local` is still a
-      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number. Then change
-      the number.
+      pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
