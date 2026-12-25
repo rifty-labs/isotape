@@ -1341,14 +1341,15 @@ fn bits(Range { start, end }: Range<usize>) -> impl Iterator<Item = (&'static At
     })
 }
 
-/// These steps are open now. If that takes a place away, the isolate that no run waits for has to go.
+/// These steps are open now. If that takes a place away, the isolate that no run waits for has to go. But not for what is
+/// opened to make a place for it: whether there is one is seen after that.
 fn mark_open(steps: Range<usize>) {
     let mut is_new = false;
     for (block, bits) in bits(steps) {
         // Of two threads that do this at the same time, the later one sees both.
         is_new |= block.fetch_or(bits, Ordering::SeqCst) == 0;
     }
-    if is_new && !has_a_place(0) {
+    if is_new && !EMPTIES_AHEAD.get() && !has_a_place(0) {
         spare::let_go();
     }
 }
@@ -1569,6 +1570,8 @@ thread_local! {
     // As `INSIDE`.
     /// The steps that the isolate which is being made on this thread may still open.
     static PROMISED: Cell<u64> = const { Cell::new(0) };
+    /// This thread is in [`empty_the_store_ahead_for`].
+    static EMPTIES_AHEAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// For an isolate whose state takes so many addresses.
@@ -1840,7 +1843,9 @@ pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
             && nobodys() > READ_ONLY
     };
     if could_fit {
+        EMPTIES_AHEAD.set(true);
         empty_the_store_beside_the_spare();
+        EMPTIES_AHEAD.set(false);
     }
     could_fit
 }

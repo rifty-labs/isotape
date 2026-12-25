@@ -238,7 +238,7 @@ export interface IsotapeOptions {
   |---|---|---|
   | `'nothing'` | none | none |
   | `'auto'` | one idle process | without an environment 1 to 3 MB, as we measured. With one what it takes, at most 64 MiB, and working memory of V8 on top, mostly little. It goes 15 to 30 seconds after it was made if no run comes for it |
-  | `'everything'` | one idle process | the same, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top, and it stays until the process ends |
+  | `'everything'` | one idle process | the same, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top, and it stays until the process ends, unless [others need its place](#an-environment-that-stays-loaded) |
 
   So `'everything'` can hold a loaded environment in each of `maxProcesses` + 1 processes at once. With one of 300 MiB and the default of 64 that is 19 GiB, on top of
   what the programs take. It goes with its process, `idleProcessMs` after the last run there, so a tenant that always has runs keeps it.
@@ -1097,7 +1097,8 @@ const result = await isotape.run({
 - **What it costs.** All that the environment takes once it is loaded, in up to `maxProcesses` + 1 processes, until each of them ends: `idleProcessMs` after its last run.
   [`keepReady`](#isotape) has the figures. Take it for an environment that nearly every run needs, and not for each customer's own.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of its process need the room for their heaps, whoever's
-  they are: it never takes that from a run. So in `'shared-process'` it is there less often when that process is full. The next is loaded after a run that
+  they are: it never takes that from a run. Or when two runs in a row came from
+  another environment, or had another `heapMiB` or `buffersMiB`. So in `'shared-process'` it is there less often when that process is full. The next is loaded after a run that
   ends with room enough again. If only memory that V8 keeps of ended programs is in the way, isotape has V8 give it back first. What all this can cost the
   other tenants of a shared process is under [Placement](#placement).
 - **How large it can be.** It is loaded ahead only if all runs that a process can still accept have room beside it, and a piece of 1 GiB
@@ -1474,7 +1475,8 @@ next `input`.
   thread of its own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
   the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just then waits until it is
   gone. If other programs go on there, it waits a quarter of a second at most and then goes to another process, as told below under "No run waits in a process for a program that goes on there". A program that comes to its `heapMiB` while that isolate goes, for whatever reason, waits until it is gone. If its environment is still being loaded, that has to end first: it takes as long as that environment takes to load for any run. The slowest that we built, 3 million empty arrays, took 0.18 seconds to load and go, a hint from one machine; a slower or a busy one takes longer. It can be the environment of another tenant. If the program is at work already, it stands still meanwhile. That does not count for its limits, and `usage` has it in `waitedMs`. But no more than 5 seconds of such waits are taken off for a run, all of them together: the rest counts for its `wallMs`, so nobody can go on for ever with them. If it is stopped meanwhile, for instance by its `signal`, its run ends when the wait is over. The wait is shorter if V8 cannot go on with one of the threads of the process, so that the process takes no more runs: from then on a program waits a quarter of a second at most, even if that environment is still being loaded.
-- **With `keepReady: 'everything'` those waits can be longer.** How long is up to the environments that you prepare, no program can change it.
+- **With `keepReady: 'everything'` those waits can be longer.** How long is up to the environments that you prepare, and to how busy the machine is, also with
+  programs that begin meanwhile.
   The slowest that we built, 17 million empty arrays, took six times as long as the 3 million above in the same test. `ArrayBuffer`s come on top of the
   360 MiB that such an environment can take, and take time too, above all many small ones. So a load can last a second or more, and longer than the quarter of a second for which a run waits beside others: a
   run that needs just that room then goes to another process. One that starts from an environment itself, and finds no piece of 1 GiB beside it, waits until the load is over,

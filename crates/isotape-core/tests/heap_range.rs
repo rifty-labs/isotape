@@ -341,11 +341,17 @@ fn fill_with_pages_of_ended_programs() {
 
 /// They leave their pages. With [`with_v8s_timer`] V8 may have closed some already, if this took long.
 fn end_large_programs() {
+    end_programs_with("118", THIRD);
+}
+
+/// Three, with so many lists of [`IN_PAGES`] in each.
+fn end_programs_with(lists: &str, heap_bytes: usize) {
+    let code = IN_PAGES.replace("118", lists);
     let programs: Vec<_> = (0..3)
         .map(|_| {
             Actor::start(
-                THIRD,
-                &format!("{IN_PAGES} await host.go(); return all.length"),
+                heap_bytes,
+                &format!("{code} await host.go(); return all.length"),
             )
         })
         .collect();
@@ -353,11 +359,30 @@ fn end_large_programs() {
     let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
     for (program, call) in programs.iter().zip(calls) {
         program.go(call);
-        assert_eq!(program.end(), ended("118"));
+        assert_eq!(program.end(), ended(lists));
     }
     for program in programs {
         program.gone();
     }
+}
+
+/// After two runs from it, as always. `leave_pages`: programs of others have ended before.
+fn a_large_state_is_loaded_ahead(leave_pages: fn()) {
+    let state = state_of(
+        "globalThis.all = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))",
+    );
+    leave_pages();
+    assert!(isotape_core::heap_range().1 > 2500 * MIB);
+    isotape_core::keep_a_spare(|_| std::process::abort());
+    let run = || {
+        let run = program(600 * MIB, "return all.length").snapshot(&state);
+        let run = Actor::of(run.keep_ready(KeepReady::Everything));
+        assert_eq!(run.end(), ended("19"));
+        run.gone();
+        isotape_core::has_spare()
+    };
+    run();
+    assert!(run());
 }
 
 /// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
@@ -1334,19 +1359,18 @@ scenes! {
 
     /// There is room for it in all, but no piece that is large enough.
     fn a_large_state_is_loaded_ahead_although_v8_keeps_the_pages_of_others() {
-        let state = state_of("globalThis.all = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))");
-        isotape_core::keep_a_spare(|_| std::process::abort());
-        end_large_programs();
-        assert!(isotape_core::heap_range().1 > 2500 * MIB);
-        let run = || {
-            let run = program(600 * MIB, "return all.length").snapshot(&state);
-            let run = Actor::of(run.keep_ready(KeepReady::Everything));
-            assert_eq!(run.end(), ended("19"));
-            run.gone();
-            isotape_core::has_spare()
-        };
-        run();
-        assert!(run());
+        a_large_state_is_loaded_ahead(|| {
+            end_large_programs();
+            assert!(largest_hole() > 1100 * MIB);
+        });
+    }
+
+    /// Nor a piece for any isolate made ahead. The one that has V8 close the pages takes a new place before it does.
+    fn a_large_state_is_loaded_ahead_although_the_pages_of_others_leave_no_place() {
+        a_large_state_is_loaded_ahead(|| {
+            end_programs_with("131", 1146 * MIB);
+            assert!(largest_hole() < 1000 * MIB);
+        });
     }
 
     /// One tenant's runs have 300 MiB loaded ahead, which stay also if no run comes. The programs of others then have
