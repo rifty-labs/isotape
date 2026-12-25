@@ -806,8 +806,8 @@ test("one that says it is up costs no run if the service cannot write to it", ti
   await spare();
   const { child } = pool.state.spare!.state;
   child.session.receive = function (...args) {
-    receive.apply(this, args);
     heard++;
+    return receive.apply(this, args);
   };
   const result = run("b");
   await goOn();

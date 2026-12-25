@@ -899,13 +899,12 @@ Whole numbers:
 - The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
-- **While your service reads what a program sent, every tenant waits, in both placements.** One value is read in one go,
-  so a high `valueBytes` lets one program hold your event loop for longer. And Node may read up to 2 MiB of messages from one
-  process before anything else gets its turn: a program with several host calls open can fill them with values that take few
-  bytes and much time. As a hint, on GitHub's runners the slowest kinds, objects whose names or numeric keys are all different,
-  took 3 to 5 ms for each MiB of `valueBytes`: about 40 ms for one value with the default, and by that seconds with 1 GiB. With
-  the default `valueBytes`, one program that kept four calls open held the event loop for up to 270 ms at a time, and a
-  short run of another tenant took up to 500 ms. The output of a program becomes text in one go too, up to `outputBytes`.
+- **While your service reads what a program sent, every tenant waits, in both placements.** After about 4 ms of reading,
+  whatever else waits on your event loop has its turn before your service reads on, from all processes together. But one value is read in one go,
+  so a high `valueBytes` lets one program hold your event loop for longer. As a hint, on GitHub's runners the slowest kinds, objects whose names
+  or numeric keys are all different, took 3 to 5 ms for each MiB of `valueBytes`: about 40 ms for one value with the default, and by that seconds
+  with 1 GiB. Several programs that send at the same time do not hold it for longer than one, but each of them, and your own, waits for the others.
+  The output of a program becomes text in one go too, up to `outputBytes`.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
@@ -2017,7 +2016,7 @@ that makes a thousand calls or more waits 0.3 to 1 ms once, while V8 optimizes t
 In your service, a message over 64 KiB is copied again while it is written, because its buffer grows: less than
 twice its length in all; large bytes in it are not. When it arrives, one over 64 KiB, or one the pipe delivers in
 pieces, costs one more copy. The longest `Uint8Array` in it, if it has 64 KiB or more, does not: your service copies it once, 64 KiB at a
-time, to where you get it. Node takes up to 2 MiB from one process, and then other runs have their turn. So give back large bytes in one
+time, to where you get it. After about 4 ms of that, other runs have their turn. So give back large bytes in one
 array rather than in several: each of the others is copied as a whole once more, and no other run is served meanwhile.
 In the worker process, small calls made together are copied once more, all but the first, to go into the pipe
 together, and so is a small end of the run right after them.
