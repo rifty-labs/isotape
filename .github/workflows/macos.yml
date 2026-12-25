@@ -33,7 +33,7 @@ concurrency:
 
 env:
   # The prebuilt V8 for this platform; see ci.yml.
-  RUSTY_V8_ARCHIVE_SHA256: b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab
+  RUSTY_V8_ARCHIVE_SHA256: a25ac11951c187230b56f79d8cf02f3e594e055a81fd18fdcde10ae106cd9f31
 
 jobs:
   # Needs no Mac, so it does not run on one.
@@ -78,7 +78,7 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/**', '**/Cargo.toml') }}
           restore-keys: ${{ matrix.os }}-
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup toolchain install
@@ -88,7 +88,7 @@ jobs:
         run: sudo chmod 1777 /cores
       # The tests run in the worker as it is shipped, with its sandbox.
       - name: The sandbox, and the worker in it
-        run: cargo test --locked -p isotape-sandbox -p isotape-worker
+        run: cargo test --locked --no-fail-fast -p isotape-sandbox -p isotape-worker
       # The rest differs little between versions of macOS: a PR runs it on the oldest, main on all.
       # The bench harness measures isotape from Node, too.
       - if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
@@ -98,11 +98,11 @@ jobs:
       # isotape-protocol has nothing that differs between systems at all: ci.yml tests it, and once a week
       # macos-node.yml.
       - if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
-        run: cargo test --locked -p isotape-core -p isotape-bench
+        run: cargo test --locked --no-fail-fast -p isotape-core -p isotape-bench
       # As in ci.yml: how deep a stack is depends on the compiler.
       - name: What loses programs, in a release build too
         if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
-        run: cargo test --locked --release -p isotape-core -p isotape-worker
+        run: cargo test --locked --no-fail-fast --release -p isotape-core -p isotape-worker
       - name: The scenarios of the bench harness run once
         if: matrix.os == 'macos-15' || github.event_name != 'pull_request'
         run: cargo run --locked -p isotape-bench -- check

@@ -16,7 +16,7 @@ use crate::outcome::GuestError;
 use crate::run::{self, End, Outlet, Run, RunState, Running};
 use crate::snapshot::Snapshot;
 use crate::text::Text;
-use crate::{Error, counts, engine, late_names, ops, threads, wasm, watchdog};
+use crate::{Error, counts, engine, json, late_names, ops, threads, wasm, watchdog};
 
 /// The code that makes a state, and what it runs with.
 #[derive(Clone)]
@@ -105,12 +105,13 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     let Some(share) = running.share() else {
         return;
     };
+    running.begins();
     let ended = isolate::guarded(running, || {
-        let room = Room::make(&share);
+        let room = Room::make(&share, || false).expect("nobody else is here");
         let mut isolate = RunIsolate::for_setup(&setup.limits, running.clone(), share.clone());
         let ended = evaluate(&mut isolate.isolate, setup, running, |isolate| {
             drop(room);
-            share.run(isolate);
+            isolate::begin(isolate);
         });
         (isolate, ended)
     });
@@ -205,7 +206,7 @@ fn evaluate(
     isolate: &mut v8::Isolate,
     setup: &Setup,
     running: &Arc<Running>,
-    is_made: impl FnOnce(&v8::Isolate),
+    is_made: impl FnOnce(&mut v8::Isolate),
 ) -> Option<(Finish, Left)> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
@@ -218,15 +219,17 @@ fn evaluate(
     is_made(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     let added_late = wasm::prepare_snapshot(scope)
+        .and_then(|()| json::install(scope))
+        .and_then(|()| json::make(scope))
         .and_then(|()| ops::install(scope))
         .and_then(|()| late_names::watch(scope))
         .expect("no code has run in this context yet that could make this fail");
     scope.set_slot(Modules::new(&setup.modules, None));
 
-    let nothing = Left::State;
     let Some(started) = control.attach(handle) else {
-        return Some((control.finish().ok()?, nothing));
+        return Some((control.finish().ok()?, Left::State));
     };
+    isolate::starts(scope);
     watchdog::add(running, started);
     // It shares its process with nobody, so its clocks need not be coarse.
     let mut state = RunState::new(&setup.limits, false, running.clone(), started);
@@ -235,8 +238,9 @@ fn evaluate(
     let left = match run_code(scope, setup, control) {
         Ok(()) => what_it_left(scope, added_late),
         Err(End::Error(error)) => Left::Failed(error),
-        // `finish` says why.
-        Err(End::Stopped | End::TooLarge) => nothing,
+        // If somebody did, `finish` says why, and that goes first.
+        Err(End::Stopped) => Left::Failed(run::nobody_stopped_it()),
+        Err(End::TooLarge) => unreachable!("nobody asks for the value of a setup"),
     };
     Some((running.finish()?, left))
 }

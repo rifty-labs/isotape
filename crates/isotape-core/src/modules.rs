@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use isotape_protocol::Str;
 
@@ -267,6 +267,11 @@ static MAKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// this together, no other is made.
 const MOST_ON_THE_HEAP: usize = 16 << 20;
 
+/// V8 takes less than this from `malloc` for a form: the most we saw was 88 MiB, for a function that is not called and has a
+/// list of 839,000 numbers. Most of it is V8's table of the objects it has written, which has just doubled then. It doubles
+/// again at twice as many, and those do not fit into [`MOST_ON_THE_HEAP`].
+const MOST_FOR_A_FORM: usize = 96 << 20;
+
 /// Garbage included. New objects too, if they are large: V8 has no fixed bound for those.
 fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
     (0..isolate.number_of_heap_spaces())
@@ -276,45 +281,104 @@ fn heap_bytes(isolate: &mut v8::Isolate) -> usize {
         .sum()
 }
 
-/// The program of this isolate came to its result, and that was said. Makes the forms that its next runs start from,
-/// on the processor time of nobody's limit. So there is at most one such work for a tenant at a time, and no form is
-/// begun while a run waits for the heap of this one, or the next one could. What V8 takes from `malloc` for it counts as the program's.
-/// What is not done now, the next run does.
-pub(crate) fn make_forms(scope: &mut v8::PinScope<'_, '_>, tenant: u32) {
-    let mut compiled = modules(scope).without_form.take();
-    let Some(base) = modules(scope).base.clone() else {
-        return;
-    };
-    if compiled.is_empty() || heap_bytes(scope) > MOST_ON_THE_HEAP {
-        return;
+/// The texts of a run whose compiled forms are to be made. Until this goes, no others are made for its tenant.
+pub(crate) struct Forms {
+    tenant: u32,
+    base: Base,
+    texts: Vec<(KeptText, v8::Global<v8::UnboundModuleScript>)>,
+}
+
+/// The program of this isolate came to its result, which is not said yet. What there is to do for [`Forms::make`] after that,
+/// if anything. The service has to know of it before: it is work on a thread of the tenant, so the run keeps its place among
+/// those that its tenant may have at once until it is done.
+///
+/// A run that found all its forms looks at nothing here, and one of a new text only at the text.
+pub(crate) fn forms_to_make(scope: &mut v8::PinScope<'_, '_>, tenant: u32) -> Option<Forms> {
+    let base = modules(scope).base.clone()?;
+    let is_one_wanted =
+        (modules(scope).without_form.borrow().iter()).any(|(text, _)| text.may_want_form(&base));
+    if !is_one_wanted || !may_make_forms(scope) {
+        return None;
     }
-    // A text with two names came once.
-    compiled.sort_unstable_by_key(|(text, _)| text.address());
-    compiled.dedup_by_key(|(text, _)| text.address());
-    let lock = || MAKING.lock().unwrap_or_else(PoisonError::into_inner);
     {
-        let mut making = lock();
+        let mut making = making();
         if making.contains(&tenant) {
-            return;
+            return None;
         }
         // Under a lock that all runs share.
         malloc::uncounted(|| making.push(tenant));
     }
-    let mut written = 0;
-    for (text, script) in compiled {
-        if written > MOST_ON_THE_HEAP || !heap::is_half_free() {
-            break;
-        }
-        if !text.wants_form(&base) {
-            continue;
-        }
-        v8::scope!(let scope, scope);
-        let form = counts::form(&v8::Local::new(scope, script));
-        let form = form.as_deref().map(|form| &**form);
-        written += form.map_or(0, <[u8]>::len);
-        text.keep(&base, form);
+    Some(Forms {
+        tenant,
+        base,
+        texts: each_text_once(scope),
+    })
+}
+
+/// Instead of [`Forms::make`] if there is nothing to make: the texts came once more.
+pub(crate) fn texts_came(scope: &mut v8::PinScope<'_, '_>) {
+    let texts = each_text_once(scope);
+    if texts.is_empty() || !may_make_forms(scope) {
+        return;
     }
-    lock().retain(|&other| other != tenant);
+    if let Some(base) = &modules(scope).base {
+        for (text, _) in texts {
+            text.came(base);
+        }
+    }
+}
+
+fn may_make_forms(isolate: &mut v8::Isolate) -> bool {
+    heap_bytes(isolate) <= MOST_ON_THE_HEAP && is_room_for_a_form()
+}
+
+/// No form is begun while a run waits for the heap of this one, or the next one could, if it is for the room in all. Nor if V8 could be refused memory
+/// for it: the thread is lost then, and the process goes with all runs in it.
+fn is_room_for_a_form() -> bool {
+    heap::is_half_free()
+        && !heap::may_wait_for_a_piece()
+        && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
+}
+
+fn each_text_once(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> Vec<(KeptText, v8::Global<v8::UnboundModuleScript>)> {
+    let mut texts = modules(scope).without_form.take();
+    // A text with two names came once.
+    texts.sort_unstable_by_key(|(text, _)| text.address());
+    texts.dedup_by_key(|(text, _)| text.address());
+    texts
+}
+
+fn making() -> MutexGuard<'static, Vec<u32>> {
+    MAKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Forms {
+    /// Makes the forms that the next runs of the program start from, on the processor time of nobody's limit. What V8 takes
+    /// from `malloc` for it counts as the program's. What is not done now, a later run does.
+    pub(crate) fn make(mut self, scope: &mut v8::PinScope<'_, '_>) {
+        let mut written = 0;
+        for (text, script) in std::mem::take(&mut self.texts) {
+            if written > MOST_ON_THE_HEAP || !is_room_for_a_form() {
+                break;
+            }
+            if !text.wants_form(&self.base) {
+                continue;
+            }
+            v8::scope!(let scope, scope);
+            let form = counts::form(&v8::Local::new(scope, script));
+            let form = form.as_deref().map(|form| &**form);
+            written += form.map_or(0, <[u8]>::len);
+            text.keep(&self.base, form);
+        }
+    }
+}
+
+impl Drop for Forms {
+    fn drop(&mut self) {
+        making().retain(|&other| other != self.tenant);
+    }
 }
 
 fn in_text(scope: &v8::PinScope<'_, '_>, name: v8::Local<v8::String>) -> Text {
@@ -587,6 +651,8 @@ mod tests {
 
     use super::*;
     use crate::lost::Lost;
+    #[cfg(feature = "ptrcomp")]
+    use crate::run::tests::is_alone;
     use crate::{Outlet, Program};
 
     struct End(mpsc::Sender<Vec<u8>>);
@@ -636,6 +702,39 @@ mod tests {
         // Once: it was let go.
         assert_eq!(after.forms_refused, before.forms_refused + 1);
         assert!(text.form(&own(1)).is_none());
+    }
+
+    /// Why a form has to stay with its text. And if V8 did hash the text at each start from a form, it would give 8 here.
+    #[test]
+    fn v8_compares_only_the_length_of_a_text_with_its_form() {
+        let text = KeptText::from("export default 7");
+        run(&text, 2);
+        run(&text, 2);
+        let form = text.form(&own(2)).unwrap();
+        let other = KeptText::from("export default 8");
+        other.keep(&own(2), Some(&form));
+        run(&other, 2);
+    }
+
+    /// Or a run that needs one could wait for all forms of a program that has ended, and not only for the one that is being made.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_form_is_made_while_a_run_may_wait_for_a_large_piece() {
+        if !is_alone("modules::tests::no_form_is_made_while_a_run_may_wait_for_a_large_piece") {
+            return;
+        }
+        let text = KeptText::from("export default 7");
+        run(&text, 1);
+        heap::tests::leave_no_large_piece();
+        let waits = heap::Claim::new(8 << 20, heap::Held::default()).unwrap();
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_none());
+        // Or one program that leaves none would keep all others from having forms.
+        drop(waits);
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_some());
     }
 
     #[test]

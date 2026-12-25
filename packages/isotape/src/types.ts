@@ -7,16 +7,22 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop. Others wait. At least 1.
-   * Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
+   * form is being made. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
-   * Worker processes that take programs, busy and idle together. At least 1. Default 64. Not a bound for all: old ones
-   * may still be finishing. All together are at most the larger of `maxProcesses` and `maxRuns + 1`, and `maxProcesses`
-   * more while setups run.
+   * Worker processes that take programs, busy and idle together. At least 1. Default: one for each 256 MiB of memory, at
+   * least 64 and at most 256. Not a bound for all: old ones may still be finishing. All together are at most the larger of
+   * `maxProcesses` and `maxRuns + 1`, one more with the spare process, and `maxProcesses` more while setups run.
    */
   readonly maxProcesses?: number;
+  /**
+   * What isotape keeps ready before there is a run for it. 'auto': with 'process-per-tenant' and `idleProcessMs` above 0, a
+   * worker process for the next tenant that has none, beside `maxProcesses`. 'nothing' takes the least memory. Fixed for as
+   * long as the instance lives. Default 'auto'.
+   */
+  readonly keepReady?: 'nothing' | 'auto';
   /** A worker process with nothing to run ends after this long. 0 ends it at once. Default 30 000. */
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
@@ -53,9 +59,10 @@ export interface ResultBase {
   /** Failures of your own host functions in this run, the first 16. */
   readonly hostErrors: readonly HostError[];
   /**
-   * Host calls that still waited for room when the program ended: your service never saw them. `undefined` if nobody
-   * knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose program did not stop when told, or
-   * that V8 had to give up in the middle of one of its functions, such as when the memory is full there.
+   * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had
+   * cancelled the run. `undefined` if nobody knows how many: after `'lost'`, and after a `'limit'` or `'cancelled'` whose
+   * program did not stop when told, or that V8 had to give up in the middle of one of its functions, such as when the
+   * memory is full there.
    */
   readonly callsNotSent: number | undefined;
 }
@@ -164,6 +171,16 @@ export interface PrepareOptions {
   readonly modules?: Readonly<Record<string, string>>;
   /** Limits of the setup itself. The same defaults as `run`. */
   readonly limits?: Pick<Limits, 'heapMiB' | 'buffersMiB' | 'cpuMs' | 'wallMs'>;
+}
+
+/** Plain numbers since the `Isotape` was made. They only go up. */
+export interface Counts {
+  /** Runs that were accepted, however they ended. */
+  readonly runs: number;
+  /** Starts of worker processes for runs, also of the spare ones, and also those that failed. Not those of `prepare`. */
+  readonly processesStarted: number;
+  /** Idle processes that were ended because a new one needed their place. */
+  readonly processesEndedForOthers: number;
 }
 
 export interface CloseOptions {

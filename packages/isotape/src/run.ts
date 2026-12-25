@@ -73,7 +73,9 @@ export class Run {
   #reject!: (error: unknown) => void;
   /** Set when nothing more may come of it: no answer, no error, no second result. */
   settled = false;
-  /** Whether the caller has asked for its end. */
+  /** Whether the caller has asked for its end. No function is called from then on. */
+  unwanted = false;
+  /** Whether its process knows of that: later, if the pool was in the middle of a step. */
   cancelled = false;
   /** On the caller's signal. */
   listener: Disposable | undefined;
@@ -102,10 +104,16 @@ export class Run {
   heldAnswers: HeldAnswer[] = [];
   /** Host calls that have come and whose functions were not called yet. */
   readonly unstarted: Call[] = [];
+  /** Host calls that came when the caller had asked for its end. Their functions are not called. */
+  #lateCalls = 0;
   /** How many processes it has been given to. */
   handed = 0;
   /** How many of them were spare ones that never were up. */
   neverUp = 0;
+  /** Whether one of them had no room for it. */
+  foundNoRoom = false;
+  /** Which it is of all that its process was given. */
+  nth = 0;
   startedAt = 0;
   /** When it was cancelled or settled. Its process ends it soon after that. */
   stoppedAt = Infinity;
@@ -134,11 +142,18 @@ export class Run {
 
   /** Host calls the worker cannot have an answer to yet. */
   get openCalls(): number {
-    return this.#calls.size + this.unsent + this.heldAnswers.length;
+    return this.#calls.size + this.unsent + this.heldAnswers.length + this.#lateCalls;
   }
 
   called({ call, fn }: Call): void {
-    this.#calls.set(call, this.request.hostNames[fn]!);
+    if (this.cancelled) this.#lateCalls++;
+    else this.#calls.set(call, this.request.hostNames[fn]!);
+  }
+
+  /** It had come, but the caller asked for the end before its function was called. */
+  tooLate({ call }: Call): void {
+    this.#calls.delete(call);
+    this.#lateCalls++;
   }
 
   answered(call: number): void {
@@ -184,7 +199,7 @@ export class Run {
     const { limits } = this.request;
     // Each result names them again: for fields that are spread into an object V8 allocates again after every three.
     const hostErrors = this.#hostErrors;
-    const { callsNotSent } = ended;
+    const callsNotSent = ended.callsNotSent === undefined ? undefined : ended.callsNotSent + this.#lateCalls;
     const output = outputOf(ended);
     const usage = { waitedMs: this.startedAt - this.#called + ended.waitedMs, wallMs, cpuMs };
     switch (outcome.type) {

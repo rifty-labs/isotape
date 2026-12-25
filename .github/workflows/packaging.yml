@@ -46,12 +46,12 @@ jobs:
             runner: ubuntu-24.04
             script: packages/packaging/linux/build.sh
             symbols: isotape-worker.debug
-            v8: 9e33787aba63df9abe2e25ab879b110861abb58dfd063228b2abe8a621897375
+            v8: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
           - system: darwin-arm64
             runner: macos-15
             script: packages/packaging/macos/build.sh
             symbols: isotape-worker.dSYM
-            v8: b41518dff96cd58a4c1e4ba4671a8e05cbdf8e2354518d39b0b2eef1b2734eab
+            v8: a25ac11951c187230b56f79d8cf02f3e594e055a81fd18fdcde10ae106cd9f31
     name: worker for ${{ matrix.system }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -66,7 +66,14 @@ jobs:
         with:
           node-version: 24.14.1
           package-manager-cache: false
-      - run: ${{ matrix.script }}
+      - name: Build it, with our V8
+        run: |
+          # Any other of these variables wins over .cargo/config.toml, and could bring another V8 with the same number.
+          others=$(compgen -e | grep -E '^(RUSTY_V8|V8)_' | grep -vxF RUSTY_V8_ARCHIVE_SHA256 | tr '\n' ' ' || true)
+          [ -z "$others" ] || { echo "::error::Set here: $others. Take that away: .cargo/config.toml says which V8 a package gets."; exit 1; }
+          grep -q "^$RUSTY_V8_ARCHIVE_SHA256  librusty_v8_ptrcomp_release_" .cargo/v8/SHA256SUMS ||
+            { echo "::error::RUSTY_V8_ARCHIVE_SHA256 is \"$RUSTY_V8_ARCHIVE_SHA256\", and .cargo/v8/SHA256SUMS has no such V8."; exit 1; }
+          ${{ matrix.script }}
       # As a tarball: an artifact forgets which files may be executed.
       - run: tar -czf worker.tgz -C target/package/${{ matrix.system }} isotape-worker
       - run: tar -czf symbols.tgz -C target/package/${{ matrix.system }} ${{ matrix.symbols }}

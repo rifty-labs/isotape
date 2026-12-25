@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { totalmem } from "node:os";
 import { resolve } from "node:path";
 import { types } from "node:util";
 import { type State, stateOf } from "./environment.ts";
@@ -13,13 +14,27 @@ import type { CloseOptions, HostFunction, IsotapeOptions, Limits, PrepareOptions
 /** The longest a timer of Node can wait. */
 const MAX_MS = 2 ** 31 - 1;
 
+const LEAST_PLACES = 64;
+const MOST_PLACES = 256;
+/** Far more than an idle process takes. The rest is for the programs that are at work, and for your service. */
+const BYTES_FOR_A_PLACE = 256 * 1024 * 1024;
+
+/**
+ * The standard value of `maxProcesses`, by the memory of the machine and the limit of the service's container. Node gives 0
+ * if it cannot tell, and for a container without a limit a number beyond all memory.
+ */
+export function placesFor(machineBytes: number, containerBytes: number | undefined): number {
+  const bytes = containerBytes ? Math.min(machineBytes, containerBytes) : machineBytes;
+  return Math.min(MOST_PLACES, Math.max(LEAST_PLACES, Math.floor(bytes / BYTES_FOR_A_PLACE) || 0));
+}
+
 /** Standard value, least, most. */
 type Range = readonly number[];
 
 const poolRanges = {
   maxRuns: [32, 1, MAX_MS],
   maxRunsPerTenant: [8, 1, MAX_MS],
-  maxProcesses: [64, 1, MAX_MS],
+  maxProcesses: [LEAST_PLACES, 1, MAX_MS],
   idleProcessMs: [30_000, 0, MAX_MS],
 } satisfies { readonly [name in keyof IsotapeOptions]?: readonly number[] };
 
@@ -37,13 +52,14 @@ const limitRanges = {
   hostCalls: [64, 1, 1024],
 } satisfies { readonly [name in keyof Limits]-?: readonly number[] };
 
-const poolNames = [...Object.keys(poolRanges), "placement", "cacheDirectory"];
+const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory"];
 const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
 const prepareNames = ["trustedCode", "modules", "limits"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
-export type PoolOptions = { readonly shared: boolean; readonly cacheDirectory: string | undefined } & { readonly [name in keyof typeof poolRanges]: number };
+/** `mostTenants` is for tests: see process.ts. */
+export type PoolOptions = { readonly shared: boolean; readonly keepsReady: boolean; readonly cacheDirectory: string | undefined; readonly mostTenants?: number } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -63,18 +79,20 @@ export interface RunRequest {
 
 export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   checkNames(options, "The options of `new Isotape`", "", poolNames);
-  const { placement = "process-per-tenant", cacheDirectory } = options;
+  const { placement = "process-per-tenant", keepReady = "auto", cacheDirectory } = options;
   if (placement !== "process-per-tenant" && placement !== "shared-process") {
     throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
   }
+  if (keepReady !== "nothing" && keepReady !== "auto") throw wrong("keepReady", keepReady, "'nothing' or 'auto'");
   if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
     throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
   }
   return {
     shared: placement === "shared-process",
+    keepsReady: keepReady === "auto",
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
-    ...readNumbers(options, "", poolRanges),
+    ...readNumbers(options, "", { ...poolRanges, maxProcesses: [placesFor(totalmem(), process.constrainedMemory()), 1, MAX_MS] }),
   };
 }
 

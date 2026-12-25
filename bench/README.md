@@ -16,8 +16,8 @@ cargo run -p isotape-bench
 ```
 
 Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24 from 24.14.1 on, or 25.8.2 or newer, built for
-the same processor, a commit without local changes, no `config.toml` for cargo (`~/.cargo/config.toml`, or
-`.cargo/config.toml` in the repository or above it), and a quiet machine: close everything else first, plug a
+the same processor, a commit without local changes, no `config.toml` for cargo but the one of the repository
+(such as `~/.cargo/config.toml`, or `.cargo/config.toml` above the repository), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
 agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
 scenarios, prints the table and writes it to `results/`. That takes well over 20 minutes; about 19 of them are the
@@ -26,6 +26,7 @@ scenarios, prints the table and writes it to `results/`. That takes well over 20
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
 cargo run -p isotape-bench -- try empty        # one scenario
+cargo run -p isotape-bench -- try host-call    # one that is measured only on request
 cargo run -p isotape-bench -- show FILE.json   # print a result again
 cargo run -p isotape-bench -- check            # build, then run every scenario once, no times
 ```
@@ -43,7 +44,8 @@ cargo run --release -p isotape-bench -- spare
 ```
 
 A worker process makes an isolate before there is a run for it: see "What a run costs" in `docs/api.md`. This runs
-isotape's core with and without that, from one caller with pauses to four callers for each processor. For each it says
+isotape's core with and without that, from one caller with pauses to four callers for each processor, 60 at most, for two programs without a
+prepared environment and one with a small one. For each it says
 how long a run takes to its result, how many runs a second there are, how many had to make their isolate themselves, and
 how many isolates were made for nothing. It works on any machine, so the times are never valid; the counts are.
 `isotape-core` in the table of scenarios is without it, so that both sides do the same work. `isotape from Node` has it, as
@@ -122,15 +124,23 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate and the pauses, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a new `Isotape`, which starts the process that starts workers, and then the worker. A service pays for the first of these once | The end of the process. From Node also the start of Node, which a service has behind it |
 
+Two more are measured only by `try` with their names, since they would make a full run far longer. So there are no valid
+figures of them; `check` runs them.
+
+| Scenario | What it includes | What it leaves out |
+|---|---|---|
+| `host-call` | One `await` of a host function that does nothing, out of 10 000 one after another. From Node: a message to the service, its function, and a message back. In `isotape-core`: to the thread that waits for the run, and back. The baseline has the least that gives a program the same: a promise that is settled from outside when the program can do nothing more, on the same thread and without a message | The isolate and the pauses, as in `native-call` |
+| `host-call-full-heap` | The same by a program that keeps about 80 MiB, in arrays of 1000 numbers | The same, and making the arrays. Garbage of the calls that V8 collects among so much is in |
+
 ### After a pause
 
 How long a run takes from Node depends on what came just before it. A worker process makes one isolate
 [before there is a run for it](#isolates-made-ahead), and it does so when a run has ended. So there are two lines for a user of isotape:
 
-- **`empty`, `function`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
+- **`empty`, `function`, `snapshot`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
   starts differ more from each other here, and the spread is larger. `bare V8 to its result` makes every isolate within its
   time here, so **the overhead of `isotape from Node` can come out too small**. That holds for every scenario
-  without a pause but `snapshot` and `first-run`, for which none is made ahead. The fair comparison is the one after a pause.
+  without a pause but `first-run`, for which none is made ahead. The fair comparison is the one after a pause.
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
   for it.
 
@@ -152,7 +162,8 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
 - V8 is set up by the same code of `isotape-core` as for isotape: flags, locale, as many threads of V8's own, where V8 takes
   random numbers from, and that its `malloc` keeps small blocks for each thread. V8 by itself leaves that off, and a
   program that makes many small buffers is slower then. Whoever uses V8 can switch it on, so it is no merit of isotape
-  and both sides have it, the line with the default flags too. The heap sizes come from there as well. So the two cannot
+  and both sides have it, the line with the default flags too. On a Mac both keep fewer blocks than V8's `malloc` does when it
+  is only switched on, so what that costs is not in the overhead. The heap sizes come from there as well. So the two cannot
   drift apart. Two of the flags make a program wait while V8 compiles its hot functions, for safety. Both sides pay for
   that, so **the overhead does not show it**.
 - That price is on the line `bare V8, default flags`: the same baseline without isotape's flags. It keeps one of
@@ -167,8 +178,9 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
   `--intl-date-time-pattern-generator-cache-eviction` when the programs of one process together format dates
   for more than 9 locales, and `--no-large-page-pool` to one that makes and drops many objects of more than 128 KiB.
   For the first there is a hint from shared GitHub runners with 2 processors, not a figure of this harness (#54):
-  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also makes some programs take
-  more memory (#56). The flags about WebAssembly, and `--single-threaded`, which
+  wall time 0.43 to 1.01 of that without the flag, processor time 0.50 to 1.22. It also keeps what a
+  program has dropped for longer. So isotape asks a program to collect once those of a tenant hold more than
+  64 MiB together (#56); bare V8 is not asked. The flags about WebAssembly, and `--single-threaded`, which
   comes after V8 has started and is in no list, make a program wait while V8 checks and compiles its modules.
 - It compiles, links and evaluates the program as a module, as isotape does, and reads the default export. What
   isotape does beyond that is overhead. For every program: it puts its globals in place, reads the input, makes

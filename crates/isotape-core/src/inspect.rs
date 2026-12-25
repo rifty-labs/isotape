@@ -374,8 +374,7 @@ impl Line {
         object: v8::Local<v8::Object>,
         around: Option<&Around<'_>>,
     ) {
-        let message = v8::Exception::create_message(scope, object.into());
-        let error = guest_error::read(scope, object.into(), message);
+        let error = guest_error::read(scope, object.into(), None);
         let nested = around.is_some();
         if nested {
             self.push("[");

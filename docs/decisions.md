@@ -14,6 +14,15 @@ User. isotape follows the newest `v8` crate. Cost: rifty's "as Node v24.16.0" no
 holds for text that V8 itself produces (error messages, stack frames); rifty records the
 differences.
 
+## 2026-12-25 V8 is built by us, from sources that are not ours
+
+User. The newest `v8` crate lacked fixes for dozens of published holes that the branch it came from already had, so
+isotape builds V8 from that branch itself, on GitHub, with the rest of the crate as it is. This is not the fork that
+`GOAL.md` excludes: V8's sources are those of V8 and Deno, compared by their hash, and a change of our own to them would need
+a new decision. Cost: whoever uses isotape trusts our build of V8 and no longer that of Deno, so each build is made twice,
+and its files are signed by GitHub and never changed; every batch of fixes is a build and a pull request; and between the end of one line of V8 and the first
+crate with the next, seven weeks last time, there is still nothing newer to build.
+
 ## 2026-12-23 Placement is chosen by the consumer
 
 User. Shared process, or a process per trust domain in an OS sandbox (default). Cost: the
@@ -56,11 +65,12 @@ ways to its compiler have to be looked through again.
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
-document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand
-on the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is
-no OS sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file and a
-socket are refused and that threads still work, and refuses to run, by name, if not. A break in any other rule
-only our tests on that version show, so each new macOS needs a run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
+document the language of the profile and does not support custom ones. Chromium, WebKit and Firefox stand on
+the same mechanism, and nothing else lets a process that is not an app lock itself: the alternative is no OS
+sandbox on macOS. Cost: a new macOS may break it. At each start the worker tries out that a file, a socket, a
+call to the kernel's Mach part and a message to it are refused and that threads still work, and refuses to
+run, by name, if not. A break in any other rule only our tests on that version show, so each new macOS needs a
+run of them. It cannot run inside another sandbox. macOS 15.8 is the oldest version it accepts.
 
 ## 2026-12-24 A small process starts the workers
 
@@ -122,3 +132,34 @@ without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has
 The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
 it. And a place in it is used again only when no thread reads there any more, so the bytes of a program that does not stop
 stay until its thread is back or its process has ended. To give programs the file itself and copy nothing is a step of its own.
+
+## 2026-12-24 The worker says "no room" and never lets a run wait for a program that goes on
+
+Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and nearly all of it with arrays that it has made shorter, and the
+service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
+it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
+neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. That a process
+had no room is only a hint for the service: nobody tells it when the program needs the room no more, so a run that can go
+nowhere else asks there again and never waits. Cost: for a run that meets such neighbours up to two vain ways and the start of
+up to two processes, and one more outcome in the protocol. For pages that V8 frees late a run still waits a quarter of a second, a
+guess: our tests count how often that was not enough (`waits_in_vain`), and a service does not see it.
+
+## 2026-12-24 Of the idle processes the one unused for longest is ended, and the spare one stands beside `maxProcesses`
+
+Manager and author (#140). With more active tenants than `maxProcesses`, a tenant's run often finds that its process was ended for
+another. A model with the pool's own code, 64 places and 16 callers, counted the starts for 1,000 runs. Tenants in a strict turn are
+the worst case for "unused for longest": 452 with 65 tenants, 1,000 with 80. A random idle one would make that 36 and 433. But where tenants
+come at random both cost the same (192 and 197 with 80), and where 64 at a time come for some 20 runs and go, random costs 184 and not 102.
+"Used last" is best in a strict turn, and lets a tenant choose whom it drives out: it asks for a process right after that one's
+run. So the rule stays, and more places are what helps. The spare process had one of the places, so there was none when all were
+taken, which is when it is needed. Now it stands beside them. Cost: one more idle process, also with `maxProcesses: 1`, unless
+`keepReady` is `'nothing'`; and it hides the wait for a start and saves none.
+
+## 2026-12-24 The default of `maxProcesses` goes by memory
+
+User, 2026-12-24 (#140). One place for each 256 MiB of the machine, or of the container's limit if that is lower, at least 64 and at
+most 256. More places are what helps a service with more active tenants than places, and a fixed 64 left most of a large machine
+unused. If the memory cannot be read it is 64, as before. Price: the default differs between machines, so a service can start more processes in
+production than where it was tried, and hostile programs that do not stop can take up to four times as much on a large machine: 2,048 of them and
+not 512. What idle processes keep can be four times as much too: heaps of programs that have ended, and source texts in the heap of the
+service. `isotape.counts()` tells a service whether its number is too small.

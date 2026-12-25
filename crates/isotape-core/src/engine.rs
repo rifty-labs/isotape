@@ -43,7 +43,8 @@ pub const V8_FLAGS: &[&str] = &[
     // https://github.com/rifty-labs/isotape/issues/45
     // Cost: memory. V8 no longer begins a full collection because what survives the young ones, or
     // the `ArrayBuffer`s, have grown. What died among them often stays until a limit is near, so a
-    // program that holds little can fill its heap. https://github.com/rifty-labs/isotape/issues/56
+    // program that holds little can fill its heap. When the programs of a tenant hold much, isotape asks for one: see
+    // `garbage.rs`.
     // Some programs also take more processor time: `bench/README.md` has a hint of how much.
     "--no-incremental-marking",
     // V8 keeps what it works out for `Intl.DateTimeFormat` for the whole process. One of the
@@ -61,8 +62,8 @@ pub const V8_FLAGS: &[&str] = &[
     // the program that had dropped it still paid for it, and could be ended for what a neighbour keeps.
     // Cost: V8 opens and closes a piece for each such object. The store of pages for small objects stays.
     "--no-large-page-pool",
-    // A large array that becomes longer could grow where it is. V8 gives back the end of an array that was cut short in the
-    // same way as a whole one, and `heap.rs` tells them apart by where the object began.
+    // A large array that becomes longer could grow where it is. `heap.rs` tells the end of an array that was cut short from a
+    // whole one by where V8 has opened a piece.
     // Cost: none now. This version of V8 has the code for it and never calls it. When V8 is updated: look again.
     "--no-resize-large-object",
     // The same for WebAssembly: V8 compiles hot functions on the program's thread. On threads of V8's
@@ -80,6 +81,14 @@ pub const V8_FLAGS: &[&str] = &[
     // five programs could make more than the 65,530 that Linux often allows, which ends the process. The code
     // stays on the program's account either way. For what is left of it afterwards see `pages`.
     "--no-wasm-code-gc",
+    // V8 would hash the whole text of a module at each start from its compiled form, to see that the two belong together:
+    // about 0.3 ms for 100 KB. V8 still compares the length, as it did up to 15.8.62.23. isotape gives V8 a form in two
+    // places, and in both text and form cannot come apart:
+    // - `compile` in `modules.rs`: the form comes out of the same `KeptText` as the text it was made from.
+    // - `compile` in `json.rs`: the text is a constant of this binary, and the one form in the process is made from it there.
+    // **Whoever gives V8 a form in another place has to keep it with its text all the time in the same way, or take this
+    // flag out.** With the form of another text of the same length V8 runs that other program, and says nothing.
+    "--no-code-cache-source-hash-sha256",
     // For `set_late_flag`, which makes up for it.
     KEEP_FLAGS_OPEN,
 ];
@@ -120,7 +129,7 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
     if !malloc::cache_per_thread() {
         die(
             "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
-             what others do; build isotape with the version of the crate `v8` that it asks for",
+             what others do; build isotape with the V8 that `.cargo/config.toml` in its repository names",
         );
     }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
@@ -143,13 +152,32 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
 /// `die` is called then, with one line that says why. It has to end the process at once: V8 may be
 /// in any state, and other threads still run programs. The first `start` decides; a run without one
 /// writes the line to stderr and aborts.
+/// Memory for an isolate that no run waits for is another matter: [`keep_a_spare`](crate::keep_a_spare) takes a function for that.
 ///
 /// V8 also prints to C's `stderr`, and so could a program's text get there. From here on it goes
-/// nowhere. Rust's `eprintln` is not affected.
+/// nowhere. Rust's `eprintln` is not affected. Other threads must not print through C during this
+/// call: C has no safe way to give a process another `stderr` meanwhile.
+///
+/// If the V8 that is linked has another version than the bindings of the crate `v8`, the process ends here.
 pub fn start(die: fn(&str) -> !) {
+    start_linked_with(v8_version, die);
+}
+
+fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
     static START: Once = Once::new();
     START.call_once(|| {
         DIE.set(die).expect("only this sets it");
+        // Before anything of V8 is used. The build compares the bindings with the V8 whose memory we know, see `is_v8`,
+        // but the archive with V8 itself comes as a file of its own.
+        let linked = linked();
+        if linked != v8::VERSION_STRING {
+            die(&format!(
+                "isotape is linked with V8 {linked}, but was built for V8 {}, and would look in the wrong places of its \
+                 memory; docs/v8-bump.md in the repository of isotape says under `A build has another V8` where that can \
+                 come from",
+                v8::VERSION_STRING
+            ));
+        }
         // Before V8 allocates anything.
         if !malloc::install() && !UNCOUNTED_MALLOC.load(Ordering::Relaxed) {
             die(
@@ -157,21 +185,25 @@ pub fn start(die: fn(&str) -> !) {
                  program could be kept within its limits; build isotape with the feature `ptrcomp`",
             );
         }
+        // Both before V8 starts, so that `die` hears why it cannot.
+        v8::V8::set_fatal_error_handler(broken);
+        // And before V8 has threads.
+        // SAFETY: V8 prints nothing before it starts, and nothing of isotape prints through C. Whoever calls this in a
+        // process with more C code than that answers for it, see above; the worker has one thread here.
+        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
+        heap::get_ready();
         configure(V8_FLAGS, platform::new);
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
-                 version of the crate `v8` that it asks for",
+                 V8 that `.cargo/config.toml` in its repository names",
             );
         }
-        v8::V8::set_fatal_error_handler(broken);
         if let Err(error) = isolate::catch_overflows() {
             die(&format!(
                 "the system refused what catches a full stack: {error}"
             ));
         }
-        // SAFETY: V8's threads have only just started and print nothing.
-        unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
     });
 }
 
@@ -295,10 +327,20 @@ fn meaning(text: &[u8], after_header: bool) -> Meaning {
     }
 }
 
+/// Whether V8 is this one, down to the last of its four numbers. For what we took from the inside of V8, which any version
+/// may change without a word. A place that calls this does so while it compiles, with numbers of its own, so that somebody
+/// looks at each one when V8 is a new one. Not every place does: docs/v8-bump.md has them all.
+pub(crate) const fn is_v8(numbers: [u32; 4]) -> bool {
+    numbers[0] == v8::MAJOR_VERSION
+        && numbers[1] == v8::MINOR_VERSION
+        && numbers[2] == v8::BUILD_NUMBER
+        && numbers[3] == v8::PATCH_LEVEL
+}
+
 /// The version of the V8 this build is linked with.
 ///
 /// ```
-/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.23-rusty
+/// println!("V8 {}", isotape_core::v8_version()); // V8 15.8.62.113-rusty
 /// ```
 pub fn v8_version() -> &'static str {
     v8::V8::get_version()
@@ -364,6 +406,83 @@ mod tests {
         });
         assert!(baseline > 0);
         assert_eq!(baseline, isotape);
+    }
+
+    #[test]
+    fn a_v8_of_another_version_is_not_started() {
+        const CHILD: &str = "ISOTAPE_TEST_LINKED";
+        const HEARD: i32 = 7;
+        if std::env::var_os(CHILD).is_some() {
+            // No V8 is called that.
+            start_linked_with(
+                || "15.8.62.1-other",
+                |why| {
+                    eprintln!("heard: {why}");
+                    std::process::exit(HEARD)
+                },
+            );
+            return;
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("engine::tests::a_v8_of_another_version_is_not_started")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        let begin = format!(
+            "heard: isotape is linked with V8 15.8.62.1-other, but was built for V8 {}, ",
+            v8_version()
+        );
+        assert!(said.starts_with(&begin), "{said}");
+    }
+
+    /// V8 says it in two ways: it calls a handler when one of its checks fails, and only prints when it is out of memory.
+    #[cfg(all(target_os = "linux", feature = "ptrcomp"))]
+    #[test]
+    fn why_v8_cannot_start_is_heard() {
+        const ROOM: &str = "ISOTAPE_TEST_ROOM";
+        const HEARD: i32 = 7;
+        if let Some(room) = std::env::var_os(ROOM) {
+            let room: u64 = room.to_str().unwrap().parse().unwrap();
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+            // SAFETY: plain questions, and a local of ours.
+            unsafe {
+                let mut limit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
+                limit.rlim_cur = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + room;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
+            }
+            start(|why| {
+                eprintln!("heard: {why}");
+                // SAFETY: ends the process, and nothing of V8 runs any more.
+                unsafe { libc::_exit(HEARD) }
+            });
+            return;
+        }
+        for (room, begin, reason) in [
+            // Less than the stack of a thread.
+            (
+                1_u64 << 20,
+                "heard: V8 failed a check of its own: ",
+                "Start()",
+            ),
+            // Enough for all threads. The heaps want 4 GiB of addresses and more.
+            (3 << 30, "heard: V8 says: ", "Fatal process out of memory"),
+        ] {
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("engine::tests::why_v8_cannot_start_is_heard")
+                .env(ROOM, room.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+            let said = String::from_utf8(ended.stderr).unwrap();
+            assert!(said.starts_with(begin), "{said}");
+            assert!(said.contains(reason), "{said}");
+        }
     }
 
     #[test]

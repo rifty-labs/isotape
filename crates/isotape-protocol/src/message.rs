@@ -254,7 +254,8 @@ fn read_limits(reader: &mut Reader<'_>) -> Result<SetupLimits, Violation> {
     })
 }
 
-/// The first message, before any program runs. Kind [`Kind::Hello`], id 0.
+/// The first message, before any program runs. From a worker it says that programs can run in it, and one where they
+/// cannot sends [`write_unavailable`] instead. Kind [`Kind::Hello`], id 0.
 pub fn write_hello() -> Vec<u8> {
     [GREETING.as_slice(), &PROTOCOL_VERSION.to_le_bytes()].concat()
 }
@@ -268,8 +269,8 @@ pub enum Unavailable {
     Other,
 }
 
-/// The last message of a worker that cannot run programs. `message` names the missing feature or
-/// has the system's reason. Kind [`Kind::Unavailable`], id 0.
+/// The only message of a worker that cannot run programs, instead of its greeting. `message` names the missing
+/// feature or has the system's reason. Kind [`Kind::Unavailable`], id 0.
 pub fn write_unavailable(what: Unavailable, message: &str) -> Vec<u8> {
     let mut body = vec![what as u8];
     put_text(&mut body, message, MAX_ERROR_TEXT);
@@ -361,6 +362,10 @@ pub enum Outcome<'a> {
     /// has said that it is [leaving](crate::Session::leave), or V8 has no room for the types of one more program
     /// here, see [`wear_out`](crate::Session::wear_out). The service gives it to another process.
     NotBegun,
+    /// Nothing of the run has begun, and nothing will: programs that go on in this process have the heap it needs,
+    /// or have left it in pieces that are too small. They may have more than their limits, which the service cannot know. It gives the run to another
+    /// process, and asks here last while a run goes on that was here then. Never if no other run was there.
+    NoRoom,
 }
 
 /// Time a program waited and took, in milliseconds.
@@ -382,6 +387,7 @@ pub struct Usage {
 pub struct Ended<'a> {
     body: &'a mut Vec<u8>,
     stays: bool,
+    makes_forms: bool,
     calls_not_sent: u32,
 }
 
@@ -399,6 +405,7 @@ impl<'a> Ended<'a> {
         Ok(Self {
             body,
             stays: false,
+            makes_forms: false,
             calls_not_sent: 0,
         })
     }
@@ -444,10 +451,12 @@ impl<'a> Ended<'a> {
                 put_text(body, message, MAX_ERROR_TEXT);
             }
             Outcome::NotBegun => body.push(8),
+            Outcome::NoRoom => body.push(9),
         }
         Self {
             body,
             stays: false,
+            makes_forms: false,
             calls_not_sent: 0,
         }
     }
@@ -458,6 +467,16 @@ impl<'a> Ended<'a> {
     pub fn staying(self) -> Self {
         Self {
             stays: true,
+            ..self
+        }
+    }
+
+    /// The program finished with a value, and its thread goes on for a while: it makes the compiled forms that the next runs
+    /// start from. [`Kind::Back`] comes when it is done, as after [`staying`](Self::staying).
+    #[must_use]
+    pub fn making_forms(self) -> Self {
+        Self {
+            makes_forms: true,
             ..self
         }
     }
@@ -484,7 +503,12 @@ impl<'a> Ended<'a> {
         body.reserve_exact(printed.iter().sum::<usize>() + 1 + 3 * size_of::<f64>() + more);
         put_bytes(body, stdout);
         put_bytes(body, stderr);
-        body.push(u8::from(truncated) | u8::from(self.stays) << 1 | u8::from(calls.is_some()) << 2);
+        body.push(
+            u8::from(truncated)
+                | u8::from(self.stays) << 1
+                | u8::from(calls.is_some()) << 2
+                | u8::from(self.makes_forms) << 3,
+        );
         for ms in [usage.waited_ms, usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());
         }

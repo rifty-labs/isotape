@@ -93,6 +93,7 @@
 //! ```
 
 mod allocator;
+mod classes;
 mod clock;
 mod codec;
 mod control;
@@ -101,12 +102,14 @@ mod encoding;
 mod engine;
 mod error;
 mod file;
+mod garbage;
 mod guest_error;
 mod heap;
 mod host;
 mod in_place;
 mod inspect;
 mod isolate;
+mod json;
 mod kept_pages;
 mod kept_text;
 mod late_names;
@@ -146,9 +149,10 @@ pub use engine::{V8_FLAGS, allow_uncounted_malloc, start as start_v8, v8_version
 pub use error::Error;
 pub use file::BytesFile;
 #[doc(hidden)]
-pub use heap::{heap_range, heap_sums};
+pub use heap::{heap_has_a_piece, heap_range, heap_sums};
 pub use kept_pages::{
     is_looking_after_kept_pages, look_after_kept_pages, look_after_kept_pages_every,
+    look_after_the_spare,
 };
 pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
@@ -163,5 +167,7 @@ pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
 pub use spare::keep_a_spare;
 #[doc(hidden)]
-pub use spare::{has_spare, keep_a_spare_beside};
+pub use spare::{has_spare, is_making_a_spare, keep_a_spare_beside};
 pub use text::Text;
+#[doc(hidden)]
+pub use watchdog::looks;

@@ -1,10 +1,11 @@
 //! What a forbidden act ends in: a line on stderr that names the system call, and the end of the
 //! process by SIGSYS.
 //!
-//! macOS sends the signal to the process and not to the thread. The main thread gets it, whichever thread
-//! did it, and the other one goes on for a moment, with an error in its hands. So the line can only name
-//! what the main thread was doing. The log of macOS has the right name, but only an administrator may read
-//! it, which a service is often not. So the line gives the command that asks for it.
+//! macOS sends the signal to the process and not to the thread. So far the main thread always got it, whichever
+//! thread did it, but macOS does not promise that. The one that did it goes on for a moment, with an error in its
+//! hands. So the line can only name what the thread that got the signal was doing. The log of macOS has the right
+//! name, but only an administrator may read it, which a service is often not. So the line gives the command that
+//! asks for it.
 //!
 //! The sandbox has refused the act before anything here runs. So this file is about finding mistakes,
 //! not about safety: a guest that owns the process may replace the handler, and gets nothing for it.
@@ -14,13 +15,14 @@
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use super::names;
 use crate::line::Line;
 
-/// The main thread tries something forbidden to see that it is, `check.rs`.
-static TRYING: AtomicBool = AtomicBool::new(false);
-static REFUSED: AtomicBool = AtomicBool::new(false);
+/// `check.rs` tries something forbidden to see that it is. One SIGSYS is for that and ends nothing, whichever thread gets
+/// it and also if it is a little late: other threads run already, and macOS promises neither. [`has_come`] sets the bound.
+static EXPECTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn install() -> io::Result<()> {
     // SAFETY: a zeroed `sigaction` is a valid value; the fields that matter are set below.
@@ -38,19 +40,25 @@ pub(super) fn install() -> io::Result<()> {
     }
 }
 
-/// Runs something the sandbox has to refuse, on the main thread. Whether it did.
-pub(super) fn is_refused(act: impl FnOnce()) -> bool {
-    REFUSED.store(false, Ordering::Relaxed);
-    TRYING.store(true, Ordering::Relaxed);
-    act();
-    TRYING.store(false, Ordering::Relaxed);
-    REFUSED.load(Ordering::Relaxed)
+/// The next SIGSYS is for something that this process does to try the lock out. [`has_come`] has to follow.
+pub(super) fn expect_one() {
+    EXPECTED.store(true, Ordering::SeqCst);
+}
+
+/// Whether the expected SIGSYS is here, or comes within so many pauses of a millisecond. If not, it is expected no longer.
+/// Without a clock: a question that the rules forbid would bring a signal of its own, and that would count.
+pub(super) fn has_come(pauses: u32) -> bool {
+    for _ in 0..pauses {
+        if !EXPECTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    !EXPECTED.swap(false, Ordering::SeqCst)
 }
 
 extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    // SAFETY: asks for a number.
-    if TRYING.load(Ordering::Relaxed) && unsafe { libc::pthread_main_np() } == 1 {
-        REFUSED.store(true, Ordering::Relaxed);
+    if EXPECTED.swap(false, Ordering::SeqCst) {
         return;
     }
     // SAFETY: the kernel passes both, and nothing else uses them now. `getpid` has no requirement.
@@ -126,5 +134,49 @@ unsafe fn unblock() -> io::Result<()> {
             0 => Ok(()),
             error => Err(io::Error::from_raw_os_error(error)),
         }
+    }
+}
+
+/// For tests that expect a signal: there is one place for what is expected.
+#[cfg(test)]
+pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// If the signal did end something, it would end this test and all others with it.
+    #[test]
+    fn the_signal_of_the_check_may_come_on_any_thread_and_late_but_has_to_come() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap();
+        install().unwrap();
+        let long = 60_000;
+        for is_late in [false, true] {
+            expect_one();
+            let (go, wait) = std::sync::mpsc::channel();
+            let other = std::thread::spawn(move || {
+                wait.recv().unwrap();
+                // SAFETY: the signal goes to this thread, and the process has the handler.
+                assert_eq!(unsafe { libc::raise(libc::SIGSYS) }, 0);
+            });
+            if is_late {
+                std::thread::scope(|threads| {
+                    let waits = threads.spawn(|| has_come(long));
+                    go.send(()).unwrap();
+                    assert!(waits.join().unwrap());
+                });
+                other.join().unwrap();
+            } else {
+                go.send(()).unwrap();
+                other.join().unwrap();
+                assert!(has_come(0));
+            }
+        }
+        expect_one();
+        assert!(!has_come(1), "none came");
+        assert!(
+            !EXPECTED.load(Ordering::SeqCst),
+            "the next one is for a mistake again"
+        );
     }
 }

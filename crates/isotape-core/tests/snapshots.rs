@@ -150,6 +150,35 @@ fn wait_async_is_closed_for_the_setup_and_for_its_programs() {
     );
 }
 
+/// Or it could call them in a loop that nobody can stop: see `json.rs`, where a new context is searched the same way.
+#[test]
+fn a_program_finds_no_way_from_the_state_to_the_json_functions_of_v8() {
+    let search = "const known = new Set(), found = [];
+        const look = (value, how) => {
+            if (Object(value) !== value || known.has(value)) return;
+            known.add(value);
+            if (typeof value === 'function' && /^function (parse|stringify)\\(\\) \\{ \\[native code/.test(Function.prototype.toString.call(value))) found.push(how);
+            for (const key of Reflect.ownKeys(value)) {
+                const property = Reflect.getOwnPropertyDescriptor(value, key);
+                for (const part of ['value', 'get', 'set']) look(property?.[part], `${how}.${String(key)}`);
+            }
+            look(Reflect.getPrototypeOf(value), `${how}.__proto__`);
+        };
+        look(globalThis, 'it');
+        export default [...found, JSON.parse('[1]').length]";
+    for setup in [
+        "",
+        "globalThis.kept = [JSON.parse, JSON.stringify]; JSON.parse('1')",
+        "globalThis.kept = Object.getOwnPropertyDescriptors(JSON)",
+        "const { parse } = JSON; delete JSON.parse; JSON.parse = parse; Object.freeze(JSON)",
+        "globalThis.own = (text) => JSON.parse(text); own('1')",
+    ] {
+        let program = Program::new(search).snapshot(&state(setup));
+        // That one is another function, and shows that the search finds what is there.
+        assert_value(&program, r#"["it.Date.parse",1]"#);
+    }
+}
+
 #[test]
 fn a_stack_tells_the_setup_from_the_program() {
     let snapshot = state("globalThis.f = function f() { throw new Error('no') }");

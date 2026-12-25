@@ -23,6 +23,6 @@ pub use message::{
 pub use session::Session;
 pub use value::{
     DecodeError, Elements, EncodeError, EncodedValue, MAX_DEPTH, Members, Problem, Refusal, Shape,
-    Sink, Source, Step, write_value,
+    Sink, Source, Step, put_text_head, write_value,
 };
 pub use wire::{ALIGNED_FROM, ALIGNMENT, Str};

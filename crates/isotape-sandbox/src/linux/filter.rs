@@ -74,6 +74,9 @@ const THREAD_OPTIONS: c_int = libc::CLONE_SYSVSEM
 
 const RECEIVE_FLAGS: c_int = libc::MSG_DONTWAIT | libc::MSG_WAITALL | libc::MSG_CMSG_CLOEXEC;
 
+const MAP_OPTIONS: c_int =
+    libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE | libc::MAP_STACK;
+
 const MADV_GUARD_INSTALL: c_int = 102;
 const MADV_GUARD_REMOVE: c_int = 103;
 const MFD_NOEXEC_SEAL: c_int = 8;
@@ -92,11 +95,10 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
     // that thread to be one of this process. Other negative numbers mean the processor time of
     // any process, or a descriptor.
     let clock = || AllowIf(vec![vec![only(0, INT, 0xf)], vec![all_set(0, 0x8000_0004)]]);
-    let private_or_not = |operation: c_int| {
-        let flags = libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME;
+    let within_the_process = |operation: c_int| {
         vec![Condition {
-            mask: INT & !(flags as u64),
-            ..is(1, INT, operation)
+            mask: INT & !(libc::FUTEX_CLOCK_REALTIME as u64),
+            ..is(1, INT, operation | libc::FUTEX_PRIVATE_FLAG)
         }]
     };
 
@@ -104,11 +106,21 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
     vec![
         // Waiting and waking. Not the operations that pass on priority: they take the id of a
         // thread, also of another process, and have opened the kernel before.
+        //
+        // And only with the flag that says that all who wait are threads of this process. Without
+        // it an address in a file, such as the program itself, is one place for all processes that
+        // have the file in memory, also if they can only read it: two workers could wake each other
+        // there, and so tell each other anything. This rule alone would end honest workers now and
+        // then: the C++ library of V8 leaves the flag out where two threads want the same `static`
+        // for the first time (`__cxa_guard_acquire`), and so does `pthread_join`. `report` does it
+        // for them, with the flag. When a thread ends, the kernel itself wakes who waits at an
+        // address the thread was made with, or in its list of locks, and goes by the file. No
+        // filter sees that, but no worker can wait for it.
         (
             libc::SYS_futex,
             AllowIf(
                 [libc::FUTEX_WAKE, libc::FUTEX_WAIT, libc::FUTEX_WAIT_BITSET]
-                    .map(private_or_not)
+                    .map(within_the_process)
                     .into(),
             ),
         ),
@@ -142,8 +154,25 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
             ]]),
         ),
         // Memory, also as code: V8 has to write code and run it, so there is nothing to win by
-        // rules about what may be executable.
-        (libc::SYS_mmap, Allow),
+        // rules about what may be executable. The flags are those of V8 and its `malloc`, of the C
+        // library, and of `isotape-core`. And as they are, those of `getrandom` in glibc from 2.41
+        // on: it keeps its state in pages that the kernel may drop when memory is short, and wants
+        // more of them the more threads there are. It blocks signals there, so whoever is refused
+        // this ends without a line. Such pages count for the process as others do. Not MAP_SHARED,
+        // which none of them wants after the lock. Not MAP_HUGETLB: huge pages come from a pool of
+        // the machine, and count neither for the process nor for the memory limit of its group. Not
+        // MAP_LOCKED: such pages can never go to swap. Only the lower half is compared: whoever calls by `syscall`
+        // hands over an `int`, and what is above it may be anything. The kernel knows no flags there.
+        (
+            libc::SYS_mmap,
+            AllowIf(vec![
+                vec![Condition {
+                    mask: INT & !(MAP_OPTIONS as u64),
+                    ..is(3, INT, libc::MAP_PRIVATE)
+                }],
+                vec![is(3, INT, libc::MAP_DROPPABLE | libc::MAP_ANONYMOUS)],
+            ]),
+        ),
         (libc::SYS_munmap, Allow),
         (libc::SYS_mremap, Allow),
         (libc::SYS_mprotect, Allow),
@@ -228,12 +257,16 @@ fn rules(own_pid: libc::pid_t) -> Vec<(c_long, Rule)> {
             libc::SYS_prlimit64,
             AllowIf(vec![vec![is(0, INT, 0), is(2, LONG, 0)]]),
         ),
-        // Signals: handling them, and sending them to threads of this process (`abort`).
+        // Signals: handling them, and `abort`. Others that a thread blocks would wait for it, and
+        // the kernel counts those that wait for all processes of a user together.
         (libc::SYS_rt_sigaction, Allow),
         (libc::SYS_rt_sigprocmask, Allow),
         (libc::SYS_rt_sigreturn, Allow),
         (libc::SYS_sigaltstack, Allow),
-        (libc::SYS_tgkill, one_of(0, &[own_pid])),
+        (
+            libc::SYS_tgkill,
+            AllowIf(vec![vec![is(0, INT, own_pid), is(2, INT, libc::SIGABRT)]]),
+        ),
         // Time. The C library reads clocks without the kernel where the machine allows it, and
         // makes these calls where it does not.
         (libc::SYS_clock_gettime, clock()),

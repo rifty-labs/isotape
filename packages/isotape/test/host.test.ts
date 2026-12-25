@@ -221,15 +221,15 @@ test("what a function does after the end of the run goes nowhere", time, async (
 function readLate(t: TestContext, before = () => {}): void {
   const { receive } = Session.prototype;
   const kept = new WeakMap<Session, { reader: FrameReader; chunks: Buffer[] }>();
-  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, ...rest: [never]) {
+  t.mock.method(Session.prototype, "receive", function (this: Session, chunk: Buffer, deliver: never) {
     const { reader, chunks } = kept.get(this) ?? { reader: new FrameReader(), chunks: [] };
     kept.set(this, { reader, chunks });
     chunks.push(chunk);
     let hasEnded = false;
     reader.receive(chunk, () => Infinity, (kind) => void (hasEnded ||= kind === Kind.ended));
-    if (!hasEnded) return;
+    if (!hasEnded) return undefined;
     before();
-    receive.call(this, Buffer.concat(chunks.splice(0)), ...rest);
+    return receive.call(this, Buffer.concat(chunks.splice(0)), deliver);
   });
 }
 
@@ -329,6 +329,17 @@ test("`callsNotSent` is a number after every end but one that nobody could count
   const host = { wait: (i: unknown) => (i === 2 ? i : (i === 3 && controller.abort(), new Promise(() => {}))) };
   assert.deepEqual(await seen(ends("await all[0]", { host, signal: controller.signal })), ["cancelled", 2]);
   assert.deepEqual(await seen(run("a", { signal: controller.signal })), ["cancelled", 0], "it never began");
+  // The third and the fourth go out for the answers to the first two, so all five have been made then. The fourth is here
+  // already or on its way when the third one cancels the run. The fifth never goes out.
+  const other = new AbortController();
+  const called: unknown[] = [];
+  const cancels = { wait: (i: unknown) => (called.push(i), i === 3 && other.abort(), i) };
+  assert.deepEqual(await seen(ends("await new Promise(() => {})", { host: cancels, signal: other.signal })), ["cancelled", 2]);
+  assert.deepEqual(called, [1, 2, 3]);
+  // Cancelled by its first call, before it makes another one: what it never came to is no call.
+  const early = new AbortController();
+  const code = "export default (_, host) => { host.wait(1); for (;;); host.wait(2); }";
+  assert.deepEqual(await seen(ends("", { code, host: { wait: () => early.abort() }, signal: early.signal })), ["cancelled", 0]);
   // V8 looks for no stop in here.
   const goesOn = ends("[].indexOf.call({ length: 2 ** 53 - 1 }, 1)", { limits: { cpuMs: 100 } });
   assert.deepEqual(await seen(goesOn), ["limit", undefined]);
@@ -356,10 +367,23 @@ test("a function that comes with the end may throw, cancel its run, start one or
     };
     const result = await run("a", { code: LOGS, input: 3, host: { log }, signal: controller.signal });
     assert.equal(value(result), "done", does);
-    assert.deepEqual([started, result.hostErrors], [[1, 2, 3], []], does);
+    const cancels = does.includes("cancel");
+    assert.deepEqual([started, result.callsNotSent, result.hostErrors], [cancels ? [1, 2] : [1, 2, 3], cancels ? 1 : 0, []], does);
     if (other !== undefined) assert.equal(value(await other), 7);
     await closed;
   }
+  assert.deepEqual(seen.wrong, []);
+});
+
+test("a run that had ended before it was cancelled calls no function after that, and its end stands", time, async (t) => {
+  const seen = watchSteps(t);
+  const controller = new AbortController();
+  readLate(t, () => controller.abort());
+  const started: unknown[] = [];
+  const host = { log: (i: unknown) => void started.push(i) };
+  const result = await open(t).run("a", { code: LOGS, input: 3, host, signal: controller.signal });
+  assert.equal(value(result), "done");
+  assert.deepEqual([started, result.callsNotSent], [[], 3]);
   assert.deepEqual(seen.wrong, []);
 });
 

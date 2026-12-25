@@ -6,7 +6,7 @@ import { copyBytes, readCloseOptions, readPoolOptions, readPrepareOptions, readR
 import { Pool } from "./pool.ts";
 import type { SharedBytes } from "./shared-bytes.ts";
 import { Starter } from "./starter.ts";
-import type { CloseOptions, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
+import type { CloseOptions, Counts, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
 
 /** Starts worker processes, runs programs in them, ends them. A service needs one. */
 export class Isotape {
@@ -15,10 +15,11 @@ export class Isotape {
   constructor(options: IsotapeOptions = {}) {
     checkNode();
     const poolOptions = readPoolOptions(options);
-    const { cacheDirectory } = poolOptions;
+    const { cacheDirectory, maxRuns, maxRunsPerTenant, shared } = poolOptions;
     const worker = workerBinary();
     const keeper = cacheDirectory === undefined ? undefined : new Keeper(cacheDirectory, worker);
-    this.#pool = new Pool(poolOptions, new Starter(worker), keeper);
+    const runsOfAWorker = shared ? maxRuns : Math.min(maxRuns, maxRunsPerTenant);
+    this.#pool = new Pool(poolOptions, new Starter(worker, worker, runsOfAWorker), keeper);
   }
 
   /** Resolves with whatever happens to the program. Rejects with an `IsotapeError` if nothing of it ran. */
@@ -39,6 +40,11 @@ export class Isotape {
   /** Stores a copy of the bytes, which programs then read without one of their own. */
   async shareBytes(bytes: Uint8Array): Promise<SharedBytes> {
     return this.#pool.shareBytes(() => copyBytes(bytes));
+  }
+
+  /** How many runs and processes there were so far. Tells whether `maxProcesses` is too small. */
+  counts(): Counts {
+    return this.#pool.counts;
   }
 
   /** Takes no more runs, lets accepted ones finish or cancels them, and ends the processes. */

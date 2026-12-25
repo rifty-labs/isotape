@@ -1,8 +1,9 @@
 // A list of what is in a worker, for programs that look for known holes in it (CycloneDX 1.6).
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { cratesInside, readV8Notices } from "./licences.ts";
+import { sourcesOfV8 } from "./own-v8.ts";
 
 /** As V8 says it, from its own `v8-version.h`: without a last number of 0. The number of the crate is another one. */
 export function versionOfV8(header: string): string {
@@ -23,7 +24,7 @@ interface Sbom {
 export function sbom(system: string, version: string): Sbom {
   const crates = cratesInside(system);
   const v8 = crates.find(({ name }) => name === "v8")!;
-  const number = versionOfV8(readFileSync(join(dirname(v8.manifest_path), "v8/include/v8-version.h"), "utf8"));
+  const number = versionOfV8(readFileSync(join(sourcesOfV8(), "include/v8-version.h"), "utf8"));
   const libraries = readV8Notices().inside.map(({ name, licence }) => ({
     type: "library",
     "bom-ref": `v8@${v8.version}/${name}`,

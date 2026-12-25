@@ -6,7 +6,8 @@ use crate::Error;
 
 const MIB: usize = 1024 * 1024;
 
-/// How far V8 may go over [`Limits::heap_bytes`] while it stops a program that reached it.
+/// The room beside [`Limits::heap_bytes`] that each program has, for V8 to stop it in once it has reached that. V8 can
+/// pass this too, see there.
 ///
 /// With less, V8 runs out of memory for good while it is still collecting garbage, and the process
 /// has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
@@ -38,15 +39,18 @@ pub struct Limits {
     /// [`array_buffer_bytes`](Self::array_buffer_bytes) is nearly reached, so a program that holds
     /// little may still take all of both.
     ///
-    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program. One large string or array needs
+    /// V8 passes it by up to [`HEAP_CUSHION`] while it stops the program, and by up to half of that again, or a quarter of
+    /// what is on the heap, if a call of its own code does not stop. If that leaves other programs less than their
+    /// limit, this one is lost at once: see [`Outlet::leaving`](crate::Outlet::leaving). One large string or array needs
     /// its whole size at once, and what grows, such as a `Map`, the old size and the new one together. A
-    /// program that passes the limit and the cushion with one is stopped too. The object itself is still made, up
-    /// to 1 GiB, if no other program needs the room. Otherwise the program is lost: see
+    /// program that passes the limit and the cushion with one is stopped too. The object itself is still made, and others
+    /// that the same call needs, up to 1 GiB in all, if no other program needs the room. Otherwise the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving).
     ///
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
-    /// 128 KiB has steps to itself. So a program can take up to twice its limit of them. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may wait.
+    /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
+    /// that it makes shorter: each counts with all it had until it is gone. It is stopped for that if
+    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
@@ -64,7 +68,7 @@ pub struct Limits {
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
     /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state
-    /// while it loads, and 2.1 times, for another one, that stayed. Nor is storing one counted, after the code of the
+    /// while it loads, and 2.8 times, for another one, that stayed. Nor is storing one counted, after the code of the
     /// [setup](crate::Setup) has run; that code itself has the same bounds as a program.
     ///
     /// Some of what is counted outlives the program, and is counted for nobody then. V8 keeps what
@@ -178,8 +182,9 @@ impl Limits {
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
     pub(crate) fn heap_bytes_for_old(old: usize) -> usize {
-        (old + old.saturating_sub(1) / 7)
-            .min(old + 16 * MIB)
+        // A state says how many, and that need not be true.
+        old.saturating_add(old.saturating_sub(1) / 7)
+            .min(old.saturating_add(16 * MIB))
             .max(Self::MIN_HEAP_BYTES)
     }
 }

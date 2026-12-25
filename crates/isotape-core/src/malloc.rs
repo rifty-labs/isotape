@@ -154,17 +154,17 @@ pub(crate) fn who_left_the_most() -> Option<u32> {
 }
 
 /// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
-pub(crate) fn most(tenants: impl IntoIterator<Item = (u32, usize)>) -> Option<u32> {
+pub(crate) fn most<T: Copy + Ord>(tenants: impl IntoIterator<Item = (T, usize)>) -> Option<T> {
     let most = tenants
         .into_iter()
         .max_by_key(|&(tenant, amount)| (amount, tenant));
     most.map(|(tenant, _)| tenant)
 }
 
-/// Whose program runs on this thread. 0 if none does.
-pub(crate) fn tenant() -> u32 {
+/// Whose program runs on this thread. `None` if none does, or if what it does now is [`uncounted`].
+pub(crate) fn tenant() -> Option<u32> {
     // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
-    unsafe { owner::get().as_ref() }.map_or(0, Account::tenant)
+    unsafe { owner::get().as_ref() }.map(Account::tenant)
 }
 
 /// What one program holds.
@@ -307,6 +307,21 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
     let result = body();
     account.held.fetch_sub(bytes * 2, Ordering::Relaxed);
     result
+}
+
+/// For tests: does `body` while programs that are not there hold `bytes`.
+#[cfg(test)]
+pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R {
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    let result = body();
+    TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+    result
+}
+
+/// For tests: the program of `account` holds `bytes` more from now on.
+#[cfg(test)]
+pub(crate) fn hold(account: &Account, bytes: usize) {
+    account.add(bytes);
 }
 
 /// If the running programs hold too much together, marks some as [over](Account::is_over), until the
@@ -493,8 +508,14 @@ fn scatter(address: usize) -> u64 {
 
 fn scatter_by(secret: u64, address: usize) -> u64 {
     // Blocks begin at multiples of 16.
-    (address as u64 >> 4).wrapping_mul(secret)
+    let scaled = (address as u64 >> 4).wrapping_mul(secret);
+    // Blocks of one size lie at equal distances, and so do their products. For some secrets those come back to nearly
+    // the same few numbers, and then nearly all of the blocks would count, or none. This breaks the equal distances up.
+    (scaled ^ scaled >> 32).wrapping_mul(STEP)
 }
+
+/// Odd, and with its bits well mixed.
+const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// What a block counts for: 0 if it is not looked at.
 fn weight(scattered: u64, size: usize) -> usize {
@@ -711,6 +732,12 @@ pub(crate) fn would_fit(bytes: usize) -> bool {
     account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
 }
 
+/// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
+/// is held in all. Nobody can stop such a program any more.
+pub(crate) fn would_fit_after_the_end(bytes: usize) -> bool {
+    would_fit(bytes) && TOTAL.load(Ordering::Relaxed).saturating_add(bytes) <= PROCESS_STOP_AT
+}
+
 /// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
 /// the allocator for each block costs more than all the rest here. `GRAIN`: ask it all the same.
 struct Sizes([AtomicU16; GRAIN / 4]);
@@ -896,9 +923,9 @@ pub(crate) fn cache_per_thread() -> bool {
 /// A thread empties its cache before it frees one block more than this many, if it is not one [for runs](empties_by_itself).
 ///
 /// V8's threads free the buffers of programs, and what one of them keeps outlives the program. So a program could leave as
-/// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads and 104
-/// with pages of 16 KiB, and nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it
-/// took and did not need: at most 7 MiB, or 17. The price is one lock for each size that it keeps then.
+/// much there as [the cache](cache_per_thread) and the pages around it can hold, 31 MiB in each of up to 16 threads, and
+/// nobody would pay for it. Now a thread keeps what it has freed since, and up to 208 blocks that it took and did not need,
+/// on macOS 52: about 7 MiB at most. The price is one lock for each size that it keeps then.
 const EMPTY_AFTER: usize = 64;
 const NEVER: usize = usize::MAX;
 
@@ -982,6 +1009,9 @@ pub(crate) fn kept_by_this_thread() -> usize {
     source::stats().keeps as usize
 }
 
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) use source::MOST_CACHED;
+
 /// For tests that count. While another thread makes its cache, `malloc` does without one on this thread.
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) fn make_cache() {
@@ -1024,12 +1054,14 @@ mod tests {
         })
         .join()
         .unwrap();
-        // It takes 16 at a time.
+        // It takes 16 at a time, and 4 on macOS. It takes fewer where a run of pages ends, and how often that is depends on the
+        // blocks of other tests.
+        let most = 1000 / if cfg!(target_os = "macos") { 3 } else { 10 };
         let filled = after.filled - before.filled;
-        assert!(filled <= 1000 / 10, "{filled}");
+        assert!(filled <= most, "{filled}");
         assert_eq!(after.freed_to_cache - before.freed_to_cache, 1000);
         let from_cache = after.allocated_from_cache - before.allocated_from_cache;
-        assert!(from_cache >= 900, "{from_cache}");
+        assert!(from_cache >= 1000 - most, "{from_cache}");
     }
 
     /// What a thread keeps is on nobody's account, so it has to be little.
@@ -1129,7 +1161,7 @@ mod tests {
         .unwrap()
         .unwrap();
         // What a new thread takes for itself is in it, too.
-        assert!((4096..=(EMPTY_AFTER + 64) * 512).contains(&most), "{most}");
+        assert!((4096..=(EMPTY_AFTER + 16) * 512).contains(&most), "{most}");
     }
 
     /// C++ reads the last arguments of `configure` where we have written them. If not, it finds one of the ones that
@@ -1358,6 +1390,73 @@ mod tests {
         assert_eq!(weight(scatter(16), 5 * MIB), 5 * MIB);
     }
 
+    /// Blocks of one size lie next to each other. Whatever secret a process has drawn, the right share of them counts.
+    /// Else what it says of a program's memory is wrong for as long as it lives.
+    #[test]
+    fn blocks_in_a_row_count_for_what_they_hold_whatever_the_secret_is() {
+        const BLOCKS: usize = 1 << 18;
+        // With the address times the secret alone, a process with one of these was up to 120 MB off, of 230 MB.
+        let found = [
+            0xa289_2493_fd4a_bf9d,
+            0xc924_9262_3da9_ad4d,
+            0x1d01_c54f_80da_7391,
+        ];
+        // For these, blocks three or four times 16 bytes apart have nearly the same number again after a few of them.
+        let repeat = [3, 4]
+            .into_iter()
+            .flat_map(|distance| (1..=12).map(move |after| (u64::MAX / (distance * after)) | 1));
+        // Always the same ones, so that this test always says the same.
+        let any = (1..=40u64).map(|i| i.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
+        for secret in found.into_iter().chain(repeat).chain(any) {
+            for size in [48, 64, 256] {
+                let blocks = (0..BLOCKS).map(|i| scatter_by(secret, 0x7000_0000_0000 + i * size));
+                let counted: usize = blocks.map(|scattered| weight(scattered, size)).sum();
+                let real = size * BLOCKS;
+                assert!(
+                    counted.abs_diff(real) < real / 10,
+                    "{secret:#x}, {size}: {counted} for {real}"
+                );
+            }
+        }
+    }
+
+    /// Whether a block counts says nothing about the one beside it. So the number of pieces of 16 KiB with one, two
+    /// or three such blocks is what chance makes it.
+    #[test]
+    fn blocks_beside_each_other_count_independently() {
+        const PIECES: usize = 1024;
+        const PIECE: usize = 16 * 1024;
+        // Always the same ones, so that this test always says the same.
+        for secret in (1..=20u64).map(|i| i.wrapping_mul(0xD134_2543_DE82_EF95) | 1) {
+            for size in [48, 64, 1024] {
+                let blocks = PIECE / size;
+                let mut seen = [0usize; 4];
+                for piece in 0..PIECES {
+                    let start = 0x7000_0000_0000 + piece * PIECE;
+                    let counted = (0..blocks)
+                        .filter(|i| weight(scatter_by(secret, start + i * size), size) != 0)
+                        .count();
+                    if let Some(pieces) = seen.get_mut(counted) {
+                        *pieces += 1;
+                    }
+                }
+                let share = size as f64 / GRAIN as f64;
+                // The share of pieces with none, then with one more each time.
+                let mut chance = (1.0 - share).powi(blocks as i32);
+                for (counted, &pieces) in seen.iter().enumerate().skip(1) {
+                    chance *= (blocks - counted + 1) as f64 / counted as f64;
+                    chance *= share / (1.0 - share);
+                    let expected = chance * PIECES as f64;
+                    let spread = (expected * (1.0 - chance)).sqrt();
+                    assert!(
+                        (pieces as f64 - expected).abs() < 5.0 * spread,
+                        "{secret:#x}, {size}: {pieces} pieces with {counted}, not {expected:.0}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn blocks_are_found_until_they_are_freed_however_crowded_the_table_is() {
         // Chooses `SECRET`, which must not change under a table that is in use.
@@ -1420,6 +1519,7 @@ mod tests {
         // More of them in two of the places than their number can tell.
         for (place, blocks) in [(0, 200), (1, 200), (2, 500), (3, 500)] {
             let addresses: Vec<usize> = addresses(place).take(blocks).collect();
+            assert_eq!(addresses.len(), blocks);
             let filter = &table.filter[3][place];
             let mut is_in = vec![false; addresses.len()];
             let mut was_full = false;
@@ -1448,7 +1548,7 @@ mod tests {
                     step(at, &mut is_in);
                 }
             }
-            assert_eq!(was_full, place >= 2, "{} blocks", addresses.len());
+            assert_eq!(was_full, place >= 2, "{blocks} blocks");
         }
     }
 
@@ -1459,6 +1559,7 @@ mod tests {
         // SAFETY: as above.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
         let addresses: Vec<usize> = addresses(5).take(4).collect();
+        assert_eq!(addresses.len(), 4);
         let together = std::sync::Barrier::new(addresses.len());
         let (table, together) = (&table, &together);
         thread::scope(|scope| {
@@ -1479,14 +1580,22 @@ mod tests {
 
     /// Addresses of blocks in this place of the filter for shard 3, whatever `SECRET` is.
     fn addresses(place: usize) -> impl Iterator<Item = usize> {
-        let secret = SECRET.load(Ordering::Relaxed);
         // What `scatter` multiplies by, undone. Each step doubles the bits that are right, from 3.
-        let undo = (0..5).fold(secret, |undo, _| {
-            undo.wrapping_mul(2u64.wrapping_sub(secret.wrapping_mul(undo)))
-        });
+        let undo = |factor: u64| {
+            (0..5).fold(factor, |undo, _| {
+                undo.wrapping_mul(2u64.wrapping_sub(factor.wrapping_mul(undo)))
+            })
+        };
+        let undo_secret = undo(SECRET.load(Ordering::Relaxed));
+        let undo_step = undo(STEP);
         let of_place = 3 << 40 | ((place * (SLOTS / PLACES)) as u64) << 20;
-        (0..1u64 << 16)
-            .map(move |other| (other << 48 | of_place).wrapping_mul(undo))
+        // The bits below those of the place, which nothing reads.
+        (0..1u64 << 20)
+            .map(move |other| {
+                let scaled = (of_place | other).wrapping_mul(undo_step);
+                // The upper half is as it was, so this undoes itself.
+                (scaled ^ scaled >> 32).wrapping_mul(undo_secret)
+            })
             // An address loses 4 bits in `scatter`.
             .filter(|scaled| scaled >> 60 == 0)
             .map(|scaled| (scaled << 4) as usize)

@@ -4,8 +4,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use isotape_core::{
-    Input, KeptText, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById, Snapshot,
-    Text,
+    Answer, Input, KeptText, Limits, Lost, Outlet, Program, Setup, SharedBytes, SharedBytesById,
+    Snapshot, Text,
 };
 use isotape_protocol::Violation;
 
@@ -16,14 +16,24 @@ pub struct IsotapeCore {
     snapshot: Option<Snapshot>,
     /// None if the scenario has no shared bytes.
     shared: Vec<SharedBytes>,
+    /// `undefined`, what the host function gives.
+    nothing: Input,
+}
+
+/// What a run says to the thread that waits for it.
+#[derive(Debug)]
+pub enum Said {
+    /// Its program calls the host function. The id of the call.
+    Call(u32),
+    Ended(Vec<u8>),
 }
 
 /// Gone when nothing of the run is left, its isolate included.
-pub struct End(pub mpsc::Sender<Vec<u8>>);
+pub struct End(pub mpsc::Sender<Said>);
 
 impl Outlet for End {
-    fn call(&self, _: u32, _: &mut Vec<u8>) {
-        unreachable!("no scenario has host functions");
+    fn call(&self, call: u32, _: &mut Vec<u8>) {
+        self.0.send(Said::Call(call)).expect("`run` waits");
     }
     fn leaving(&self, why: Lost) {
         // A panic would end only the thread that reports, and `run` would wait for ever.
@@ -35,10 +45,10 @@ impl Outlet for End {
         std::process::abort();
     }
     fn ended(&self, body: Vec<u8>) {
-        self.0.send(body).expect("`run` waits");
+        self.0.send(Said::Ended(body)).expect("`run` waits");
     }
     fn broken(&self, violation: Violation) -> ! {
-        panic!("no scenario has an input: {violation}");
+        panic!("the input or an answer: {violation}");
     }
 }
 
@@ -55,7 +65,13 @@ impl Side for IsotapeCore {
         let snapshot = scenario.snapshot.as_ref().map(|source| prepare(source));
         let shared =
             scenario.each_shared(|bytes| SharedBytes::new(bytes).expect("the bytes can be shared"));
-        Self { snapshot, shared }
+        const UNDEFINED: u8 = 0;
+        let nothing = Input::in_message(&Arc::new(vec![UNDEFINED]), 0);
+        Self {
+            snapshot,
+            shared,
+            nothing,
+        }
     }
 
     /// Shared bytes come as its input.
@@ -75,6 +91,7 @@ impl Side for IsotapeCore {
             }
             array_of_shared(program.shared).shared_bytes(&by_id)
         });
+        let calls_host = scenario.calls_host;
         let of = move |code: KeptText| {
             let mut program = Program::new(code).limits(limits.clone());
             if let Some(snapshot) = &snapshot {
@@ -82,6 +99,9 @@ impl Side for IsotapeCore {
             }
             if let Some(input) = &input {
                 program = program.input(input.clone());
+            }
+            if calls_host {
+                program = program.host_function("nothing");
             }
             program
         };
@@ -97,8 +117,14 @@ impl Side for IsotapeCore {
 
     fn run(&mut self, program: &Self::Program) -> (Option<String>, Option<Duration>) {
         let (end, ended) = mpsc::channel();
-        drop(isotape_core::start(program(), End(end)).expect("the program can start"));
-        let body = ended.recv().expect("every run has an end");
+        let run = isotape_core::start(program(), End(end)).expect("the program can start");
+        let body = loop {
+            match ended.recv().expect("every run has an end") {
+                Said::Call(call) => run.answer(call, Answer::Value(self.nothing.clone())),
+                Said::Ended(body) => break body,
+            }
+        };
+        drop(run);
         // The end comes before the isolate goes, and that counts too.
         ended.recv().expect_err("a run has one end");
         (json(&body), None)
@@ -106,10 +132,12 @@ impl Side for IsotapeCore {
 }
 
 /// Takes the state from the message `ended` and hands it back in, as the service does.
-fn prepare(source: &str) -> Snapshot {
+pub fn prepare(source: &str) -> Snapshot {
     let (end, ended) = mpsc::channel();
     drop(isotape_core::prepare(Setup::new(source), End(end)).expect("the setup can start"));
-    let body = ended.recv().expect("every setup has an end");
+    let Ok(Said::Ended(body)) = ended.recv() else {
+        panic!("a setup calls nothing and has an end");
+    };
     let [6, rest @ ..] = &body[..] else {
         panic!("the setup failed: {}", body.escape_ascii());
     };

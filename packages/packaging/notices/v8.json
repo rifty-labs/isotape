@@ -75,6 +75,7 @@
   ],
   "outside": {
     "v8/third_party/valgrind": "a header whose macros are empty in a release build (NVALGRIND)",
+    "v8/third_party/colorama": "a Python module for V8's own scripts, and here only its build files",
     "v8/third_party/jsoncpp": "V8's own tests",
     "v8/third_party/re2": "nothing we build uses it, and the crate has only its build files",
     "v8/third_party/vtune": "only in builds with v8_enable_vtunejit or v8_enable_vtunetracemark, both off",

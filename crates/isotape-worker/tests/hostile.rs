@@ -15,7 +15,7 @@ use std::thread;
 
 use service::hostile::{
     ARRAY_TOO_LONG, DID_NOT_STOP, FULL_OR_LATE, OUT_OF_MEMORY, STACK_FULL, announce, assert_lost,
-    hostile, hostile_job, lost, lost_job,
+    hostile, hostile_job, lost, lost_beside, lost_job,
 };
 use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
 
@@ -209,6 +209,9 @@ fn compiles_and_holds(arrays: u32) -> String {
     )
 }
 
+/// V8 asks for 512 MiB at once.
+const ONE_PIECE: &str = "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length";
+
 /// These fill the heap inside one call of V8's own code, with a single large piece or with
 /// many small ones. V8 stops programs only between calls and cannot throw there, so it gives
 /// up on the isolate, and nothing lets us avoid that: the thread is lost. The process and
@@ -220,12 +223,16 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
         "Array.from({ length: 2 ** 30 })",
         "JSON.parse('[' + '[],'.repeat(1e7) + '0]').length",
         "Array(2 ** 26).join('abcd').split('b').length",
+        ONE_PIECE,
     ] {
         lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
     }
-    // A single piece that does not fit.
-    let source = "'a'.repeat(2 ** 28).replace(/a/g, 'bb').length";
-    lost(LONG, source, OUT_OF_MEMORY).assert_limit("memory");
+    // The runs beside it leave no room for the piece.
+    let job = Job {
+        wall_ms: LONG,
+        ..Job::script(ONE_PIECE)
+    };
+    lost_beside(&[2048, 1024, 128], &job, OUT_OF_MEMORY).assert_limit("memory");
 }
 
 #[test]
@@ -239,20 +246,35 @@ fn a_leaked_program_keeps_what_it_wrote() {
     assert_eq!(report.stdout, b"before");
 }
 
-/// Flattening the string needs heap, so V8 runs out of it in the middle of the write. The
-/// handler for that takes the output too: a lock held by the write would hang the caller.
+/// Flattening the string needs 256 MiB of heap in the middle of the write.
+const WRITE_TOO_LONG: &str = "isotape.write('stdout', 'before');
+    const long = 'ab'.repeat(2 ** 27), a = [];
+    for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
+    isotape.write('stdout', long)";
+
+/// The runs beside it leave no room for the string, so V8 runs out of heap inside the write. The handler
+/// for that takes the output too: a lock held by the write would hang the caller.
 #[test]
 fn running_out_of_heap_inside_a_write_ends_the_run() {
-    let report = lost(
-        LONG,
-        "isotape.write('stdout', 'before');
-         const long = 'ab'.repeat(2 ** 27), a = [];
-         for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
-         isotape.write('stdout', long)",
+    let report = lost_beside(
+        &[2048, 1024, 128],
+        &Job {
+            wall_ms: LONG,
+            ..Job::script(WRITE_TOO_LONG)
+        },
         OUT_OF_MEMORY,
     );
     report.assert_limit("memory");
     assert_eq!(report.stdout, b"before");
+}
+
+/// With room for the string, V8 makes it and stops the program after the write.
+#[cfg(feature = "ptrcomp")]
+#[test]
+fn reaching_the_heap_limit_inside_a_write_stops_the_program_alone() {
+    let report = hostile(LONG, WRITE_TOO_LONG);
+    report.assert_limit("memory");
+    assert!(report.stdout.starts_with(b"beforeabab"));
 }
 
 /// V8 wants to end the process here, and asks nobody. We hear of it because it prints first, see
@@ -1264,7 +1286,7 @@ fn console_runs_no_guest_code() {
              [Error: <an error whose message cannot be read without running its code>] \
              { message: [Getter/Setter] } ]",
         ),
-        // Ours are native, and V8 enters native functions also where it stops JavaScript.
+        // Ours are native, and V8 15.8.62.23 entered native functions also where it stops JavaScript.
         (
             "log(Object.defineProperty({}, 'a', { get: console.error.bind(null, 'ran'), enumerable: true }))",
             "{ a: [Getter/Setter] }",
@@ -1655,7 +1677,8 @@ fn limits_go_on_after_an_exception_that_left_a_job() {
     let ended = Service::new().run(&Job {
         heap_mib: 16,
         ..Job::script(&format!(
-            "{LEFT} queueMicrotask(JSON.parse.bind(null, '[' + '[],'.repeat(2 ** 21) + '0]'))"
+            // Twice as long, and not to be stopped half way. (`JSON.parse` will not do: V8 looks before each call of it.)
+            "{LEFT} queueMicrotask(''.toUpperCase.bind('ß'.repeat(2 ** 23)))"
         ))
     });
     ended.assert_limit("memory");

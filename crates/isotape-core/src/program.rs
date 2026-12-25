@@ -90,8 +90,9 @@ impl Input {
     /// ends a process that reads behind the end. So do not wait for the end of the run with that: its thread may be late.
     ///
     /// Nobody writes to such a place until [`Outlet::ended`](crate::Outlet::ended) was called for the run that has the
-    /// value. If that message says that the thread goes on, nobody does until [`Outlet::back`](crate::Outlet::back)
-    /// either: the thread may still read there. For a run that is lost that never comes.
+    /// value. If that message says that the program did not stop, nobody does until [`Outlet::back`](crate::Outlet::back)
+    /// either: the thread may still read there. For a run that is lost that never comes. A thread that only makes compiled forms
+    /// reads nothing there any more.
     pub unsafe fn file(mut self, file: &BytesFile) -> Self {
         self.file = Some(file.clone());
         self
@@ -219,6 +220,8 @@ impl Program {
     ///   stop is lost, and the process has to end: see [`Outlet::leaving`](crate::Outlet::leaving).
     /// - The thread of the program gives back the memory that it has kept before it takes another program. Else that
     ///   stays for the next one, or for a second.
+    /// - V8 gets the memory for an `ArrayBuffer` filled with zeros, also where it is about to fill it itself. If it ever
+    ///   left a gap there, the program would read what another had in this memory.
     ///
     /// ```
     /// # use isotape_core::Program;

@@ -1,16 +1,17 @@
-//! An isolate that is made before there is a run for it. That it goes when a run needs the room is in `heap_range.rs`. The counts are of the whole process, so each scene has a
-//! process of its own.
+//! An isolate that is made before there is a run for it. That it goes when a run needs the room is in `heap_range.rs`.
+//! The counts are of the whole process, so each scene has a process of its own.
 
 mod common;
 
 use std::process::Command;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use common::{Ended, Outcome, program, small, state};
 use isotape_core::{
-    Counts, KeptText, Limits, Lost, Outlet, Program, Run, counts, has_spare, keep_a_spare,
-    keep_a_spare_beside,
+    Answer, Counts, KeptText, Limits, Lost, Outlet, Program, Run, Setup, Snapshot, counts,
+    has_spare, is_looking_after_kept_pages, is_making_a_spare, keep_a_spare, keep_a_spare_beside,
+    look_after_kept_pages_every, look_after_the_spare,
 };
 use isotape_protocol::Violation;
 
@@ -23,7 +24,8 @@ fn alone(name: &str, scene: fn()) {
         // Its clock must not decide what a scene finds.
         #[cfg(feature = "ptrcomp")]
         v8::V8::set_flags_from_string("--memory-pool-timeout=3600");
-        keep_a_spare();
+        look_after_kept_pages_every(Duration::MAX);
+        keep_a_spare(|_| std::process::abort());
         return scene();
     }
     let ended = Command::new(std::env::current_exe().unwrap())
@@ -83,6 +85,25 @@ fn warm() {
 }
 
 scenes! {
+    /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
+    fn a_run_that_works_with_json_finds_the_functions_made() {
+        warm();
+        // The text was compiled once, for the form. Both functions of the isolate that waits are out of it.
+        let Counts { own_forms_made, own_forms_used, .. } = counts();
+        assert_eq!((own_forms_made, own_forms_used), (1, 2));
+        // What a run and the isolate that is made after it take: the same whether the program uses the two or not. They are made
+        // for the next run each time, and not once more in this one.
+        for code in ["export default '[1]'", "export default JSON.stringify(JSON.parse('[1]'))"] {
+            let before = counts();
+            let (ended, cost, has_one) = cost(program(code));
+            ended.assert_value(r#""[1]""#);
+            assert_eq!((cost, has_one), (FOUND_ONE, true));
+            let after = counts();
+            assert_eq!(after.compiles - before.compiles, 2, "{code}");
+            assert_eq!(after.own_forms_used - before.own_forms_used, 2, "{code}");
+        }
+    }
+
     fn a_run_makes_no_isolate_if_two_before_it_had_the_same_limits() {
         warm();
         let before = counts();
@@ -97,6 +118,9 @@ scenes! {
         assert_eq!(after.contexts - before.contexts, 3);
         // Our script too, and each program.
         assert_eq!(after.compiles - before.compiles, 6);
+        // The functions around `JSON.parse` and `JSON.stringify` were compiled once, for the first that was made ahead.
+        assert_eq!(after.own_forms_made, 1);
+        assert_eq!(after.own_forms_used - before.own_forms_used, 3 * 2);
     }
 
     /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.
@@ -166,17 +190,420 @@ scenes! {
         assert!(ended.truncated);
     }
 
-    fn a_run_from_a_state_neither_gets_one_nor_changes_anything() {
+    fn a_run_finds_its_state_loaded_if_two_before_it_started_from_it() {
+        let state = state("globalThis.one = 1");
+        let run = || program("export default one").snapshot(&state);
+        let start = counts();
+        for is_spare in [false, true] {
+            let (ended, cost, has_one) = cost(run());
+            ended.assert_value("1");
+            assert_eq!((cost, has_one), (MADE_ITS_OWN, is_spare));
+        }
+        let before = counts();
+        assert_eq!(before.contexts_from_a_state - start.contexts_from_a_state, 3);
+        for _ in 0..3 {
+            let (ended, cost, has_one) = cost(run());
+            ended.assert_value("1");
+            assert_eq!((cost, has_one), (FOUND_ONE, true));
+        }
+        // As many as without: the state is loaded once for each run, only earlier.
+        let after = counts();
+        assert_eq!(after.isolates_from_a_state - before.isolates_from_a_state, 3);
+        assert_eq!(after.contexts_from_a_state - before.contexts_from_a_state, 3);
+        assert_eq!(after.isolates - before.isolates, 3);
+        assert_eq!(after.contexts - before.contexts, 3);
+        assert_eq!(after.compiles - before.compiles, 3);
+    }
+
+    /// The bytes of the last two are the same, and still the second one's program must not start from the first one: whoever
+    /// releases one of them releases that one.
+    fn it_is_for_the_state_it_was_made_from() {
+        let one = state("globalThis.one = 1");
+        let bytes = bytes_of("globalThis.one = 2");
+        let [two, too] = [(); 2].map(|()| from_bytes(&bytes));
+        let all = [None, Some(&one), Some(&two), Some(&too)];
+        let run = |state: Option<&Snapshot>| {
+            let program = program("export default typeof one === 'number' ? one : 0");
+            cost(match state {
+                Some(state) => program.snapshot(state),
+                None => program,
+            })
+        };
+        for (made_for, value) in all.into_iter().zip(["0", "1", "2", "2"]) {
+            for (other, others) in all.into_iter().zip(["0", "1", "2", "2"]) {
+                until_there_is_one(|| run(made_for).2);
+                let is_same = match (made_for, other) {
+                    (None, None) => true,
+                    (Some(one), Some(other)) => std::ptr::eq(one, other),
+                    _ => false,
+                };
+                let (ended, cost, _) = run(other);
+                ended.assert_value(others);
+                assert_eq!(cost, if is_same { FOUND_ONE } else { MADE_ITS_OWN });
+                // It is still there, or there is one again.
+                let (ended, cost, _) = run(made_for);
+                ended.assert_value(value);
+                assert_eq!(cost, FOUND_ONE);
+            }
+        }
+    }
+
+    /// A thread has only the state of its own run. If the last two runs had another one, it must make none, and above all not one
+    /// with its own state for them.
+    fn a_thread_makes_none_from_the_state_of_another_run() {
+        let [one, other] = ["globalThis.one = 1", "globalThis.one = 2"].map(state);
+        let run = || program("export default one").snapshot(&other);
+        // It has its isolate then, and the place for the next one is empty.
+        let waits = |state: &Snapshot| {
+            let (run, called) = waits(program("export default (_, { go }) => go()").snapshot(state));
+            let call = called.recv().unwrap();
+            (run, called, call)
+        };
+        let end = |(run, called, call): (Run, mpsc::Receiver<u32>, u32)| {
+            run.answer(call, Answer::Value(common::input(&common::string("go"))));
+            drop(run);
+            assert!(called.recv().is_err());
+        };
+        let first = waits(&one);
+        until_there_is_one(|| cost(run()).2);
+        let has_it = waits(&other);
+        let before = counts();
+        end(first);
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, before.isolates_ahead);
+        end(has_it);
+        assert!(has_spare());
+        let (ended, cost, _) = cost(run());
+        ended.assert_value("2");
+        assert_eq!(cost, FOUND_ONE);
+    }
+
+    /// Whoever drops what is there for the other kind each time pays for a load each time, and nobody has it.
+    fn runs_with_and_without_a_state_that_take_turns_waste_nothing() {
+        let state = state("globalThis.one = 1");
+        let both = || {
+            let plain = cost(program("export default 1")).1;
+            [plain, cost(program("export default one").snapshot(&state)).1]
+        };
+        (0..3).for_each(|_| _ = both());
+        for _ in 0..5 {
+            // One of the two finds its isolate each time.
+            let costs = both();
+            assert!(costs.contains(&FOUND_ONE) && costs.contains(&MADE_ITS_OWN), "{costs:?}");
+        }
+        assert_eq!(counts().spares_dropped, 0);
+        // When only the other kind is left, it gets one.
+        for _ in 0..2 {
+            let run = || cost(program("export default one").snapshot(&state));
+            until_there_is_one(|| run().2);
+            assert_eq!(run().1, FOUND_ONE);
+            let run = || cost(program("export default 1"));
+            until_there_is_one(|| run().2);
+            assert_eq!(run().1, FOUND_ONE);
+        }
+    }
+
+    /// Nothing is left of a state that no run can start from.
+    fn it_goes_when_its_state_is_released() {
+        let (state, bytes) = watched("globalThis.one = 1");
+        let other = state.clone();
+        let run = |state: &Snapshot| cost(program("export default one").snapshot(state));
+        run(&state);
+        assert!(run(&state).2);
+        drop(state);
+        assert!(has_spare(), "there is another clone");
+        drop(other);
+        assert!(!has_spare());
+        assert_eq!(counts().spares_dropped, 1);
+        assert!(bytes.upgrade().is_none());
+        // And nothing is remembered of it.
+        assert!(!look_after_the_spare());
+    }
+
+    /// While the last run from it goes on, that one still has the state. It must not be loaded for nobody after that.
+    fn none_is_made_from_a_state_that_was_released_meanwhile() {
+        let (state, bytes) = watched("globalThis.one = 1");
+        let run = |state: &Snapshot| cost(program("export default one").snapshot(state));
+        run(&state);
+        let (first, called) = waits(program("export default (_, { go }) => go()").snapshot(&state));
+        drop(state);
+        assert!(bytes.upgrade().is_some());
+        first.answer(called.recv().unwrap(), Answer::Value(common::input(&common::string("go"))));
+        drop(first);
+        assert!(called.recv().is_err());
+        assert!(!has_spare());
+        assert_eq!((counts().isolates_ahead, counts().spares_dropped), (0, 0));
+        assert!(bytes.upgrade().is_none());
+    }
+
+    /// Loading cannot be broken off. The isolate goes as soon as it is there.
+    fn a_state_can_be_released_while_it_is_loaded() {
+        let source = "globalThis.all = Array.from({ length: 100_000 }, (_, i) => ({ i, text: 'text ' + i }))";
+        let bytes = bytes_from(roomy(source));
+        for _ in 0..5 {
+            let state = Arc::new(bytes.clone());
+            let kept = Arc::downgrade(&state);
+            // SAFETY: this process has just stored it.
+            let state = unsafe { Snapshot::from_state(state) }.unwrap();
+            let run = || {
+                let run = program("export default all.length").snapshot(&state).limits(large());
+                let run = common::start(run).unwrap();
+                run.end().assert_value("100000");
+                run.gone();
+            };
+            run();
+            let before = counts();
+            run();
+            while counts().isolates_ahead == before.isolates_ahead {
+                std::hint::spin_loop();
+            }
+            drop(state);
+            assert!(!has_spare());
+            assert_eq!(counts().spares_dropped, before.spares_dropped + 1);
+            assert!(kept.upgrade().is_none());
+        }
+    }
+
+    fn none_is_made_from_a_large_state() {
+        let of = |mib: usize| state(&format!("globalThis.all = new Uint8Array({mib} * 2 ** 20).fill(7)"));
+        let run = |state: &Snapshot| cost(program("export default all[1]").snapshot(state));
+        let large = of(33);
+        for _ in 0..3 {
+            let (ended, cost, has_one) = run(&large);
+            ended.assert_value("7");
+            assert_eq!((cost, has_one), (MADE_ITS_OWN, false));
+        }
+        let less = of(31);
+        run(&less);
+        assert!(run(&less).2);
+        // A run from the large one changes nothing.
+        run(&large);
+        run(&large);
+        assert_eq!(run(&less).1, FOUND_ONE);
+    }
+
+    /// V8 stores a row of the same value as one number.
+    fn none_is_made_from_a_state_that_is_large_only_when_it_is_loaded() {
+        let of = |rows: usize| {
+            let state = bytes_from(roomy(&format!(
+                "globalThis.all = Array.from({{ length: {rows} }}, () => new Array(4 << 20).fill(null))"
+            )));
+            assert!(state.len() < MIB);
+            from_bytes(&state)
+        };
+        let has_one = |state: &Snapshot| {
+            (0..2).any(|_| {
+                let program = program("export default all.length").limits(large());
+                cost(program.snapshot(state)).2
+            })
+        };
+        assert!(!has_one(&of(4)));
+        assert!(has_one(&of(3)));
+        // What its buffers hold counts too: these have 48 MiB, and 20 or 10 more.
+        let with_buffer = |mib: usize| {
+            common::state_of(roomy(&format!(
+                "globalThis.all = Array.from({{ length: 3 }}, () => new Array(4 << 20).fill(null));
+                globalThis.buffer = new ArrayBuffer({mib} << 20)"
+            )))
+        };
+        assert!(!has_one(&with_buffer(20)));
+        assert!(has_one(&with_buffer(10)));
+    }
+
+    /// V8 ends the process if the limits leave no room for a state. The runs that ask for that are refused, and must not
+    /// decide what is made on the thread of another one.
+    fn limits_that_are_too_small_for_the_state_make_none() {
+        let source = "globalThis.all = Array.from({ length: 300_000 }, (_, i) => ({ i }))";
+        let state = common::state_of(roomy(source));
+        let run = |heap_bytes: usize| {
+            program("export default (_, { go }) => go()")
+                .snapshot(&state)
+                .limits(Limits { heap_bytes, ..large() })
+        };
+        let good = || {
+            let (first, called) = waits(run(64 * MIB));
+            let call = called.recv().unwrap();
+            for _ in 0..2 {
+                let ended = common::try_run(run(Limits::MIN_HEAP_BYTES)).unwrap();
+                assert!(matches!(ended.outcome, Outcome::LimitsTooSmall { .. }), "{ended:?}");
+            }
+            first.answer(call, Answer::Value(common::input(&common::string("go"))));
+            drop(first);
+            assert!(called.recv().is_err());
+            has_spare()
+        };
+        assert!(!good());
+        // They do not count at all: these are two in a row.
+        assert!(good());
+    }
+
+    /// Its memory does not stay for a tenant that has a run now and then, and such a one pays for no loads.
+    fn it_goes_when_no_run_has_come_for_a_while() {
+        let (state, bytes) = watched("globalThis.one = 1");
+        let run = || cost(program("export default one").snapshot(&state));
+        assert!(!look_after_the_spare(), "there is nothing to look for");
+        // Slow: each comes after the one before it is forgotten.
+        for _ in 0..3 {
+            assert_eq!((run().1, has_spare()), (MADE_ITS_OWN, false));
+            assert!(look_after_the_spare());
+            assert!(!look_after_the_spare());
+        }
+        assert_eq!(counts().isolates_ahead, 0);
+        // Quick: one look between them forgets nothing.
+        run();
+        look_after_the_spare();
+        assert!(run().2);
+        look_after_the_spare();
+        assert!(has_spare());
+        assert_eq!(run().1, FOUND_ONE);
+        look_after_the_spare();
+        assert!(has_spare(), "this is another one");
+        look_after_the_spare();
+        assert!(!has_spare());
+        assert_eq!(counts().spares_dropped, 1);
+        // Two in a row again.
+        assert_eq!((run().1, has_spare()), (MADE_ITS_OWN, false));
+        assert!(run().2);
+        // One without a state is small, and stays.
+        drop(state);
+        assert!(!has_spare());
+        assert!(bytes.upgrade().is_none());
+        warm();
+        (0..3).for_each(|_| _ = look_after_the_spare());
+        assert!(has_spare());
+    }
+
+    /// Nothing will be made for such a run, so what is there for those without a state stays.
+    fn a_run_from_a_state_now_and_then_does_not_drop_a_plain_one() {
         let state = state("globalThis.one = 1");
         warm();
-        for _ in 0..2 {
-            let (ended, cost, has_one) = cost(program("export default one").snapshot(&state));
-            ended.assert_value("1");
-            assert_eq!((cost, has_one), (MADE_ITS_OWN, true));
+        for _ in 0..3 {
+            cost(program("export default one").snapshot(&state));
+            assert!(has_spare());
+            look_after_the_spare();
+            look_after_the_spare();
         }
-        let (ended, cost, _) = cost(program("export default typeof one"));
-        ended.assert_value("\"undefined\"");
+        assert_eq!(counts().spares_dropped, 0);
+    }
+
+    /// Runs of others do not keep it, whatever they are.
+    fn runs_from_other_states_do_not_keep_it() {
+        let [one, other] = ["globalThis.one = 1", "globalThis.one = 2"].map(state);
+        let run = |state: &Snapshot| cost(program("export default one").snapshot(state));
+        run(&one);
+        assert!(run(&one).2);
+        let ahead = counts().isolates_ahead;
+        for _ in 0..2 {
+            look_after_the_spare();
+            run(&other);
+            cost(program("export default 1"));
+        }
+        assert_eq!(counts().spares_dropped, 1);
+        assert_eq!(run(&one).1, MADE_ITS_OWN);
+        assert!(counts().isolates_ahead > ahead, "the others got theirs");
+    }
+
+    /// There is a thread that looks, also if programs have left next to nothing. And it goes back to sleep.
+    fn a_thread_sees_to_it() {
+        look_after_kept_pages_every(Duration::from_secs(1));
+        let state = state("globalThis.one = 1");
+        for _ in 0..2 {
+            // On a slow machine it may be forgotten between two runs.
+            while !cost(program("export default one").snapshot(&state)).2 {}
+            while has_spare() || is_looking_after_kept_pages() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// The load of one tenant takes a while, and is work for nobody yet. Another one's runs begin and end meanwhile: they wait
+    /// neither for its thread nor for a lock of V8's or ours.
+    fn a_tenant_does_not_wait_for_the_load_of_another() {
+        keep_a_spare_beside(64);
+        let source = "globalThis.all = Array.from({ length: 300_000 }, (_, i) => ({ i, text: 'text ' + i }))";
+        let state = common::state_of(roomy(source));
+        let load = || program("export default all.length").snapshot(&state).limits(large()).tenant(1);
+        // The first one makes none.
+        cost(load());
+        let was_beside = || {
+            has_spare();
+            let before = counts();
+            let run = common::start(load()).unwrap();
+            run.end().assert_value("300000");
+            run.gone();
+            while counts().isolates_ahead == before.isolates_ahead {
+                std::hint::spin_loop();
+            }
+            // It is being loaded.
+            common::try_run(program("export default 1").tenant(2)).unwrap().assert_value("1");
+            is_making_a_spare()
+        };
+        // Not each time: on a slow machine the load may be quicker.
+        let often = (0..400).filter(|_| was_beside()).take(10).count();
+        assert_eq!(often, 10, "runs of the other one do not end before the load does");
+    }
+
+    /// What a program finds, and what holds for it, is the same as if the state had been loaded for it.
+    fn a_program_cannot_tell_that_its_state_was_there() {
+        let state = state("globalThis.one = { held: new Uint8Array(20 * 2 ** 20).fill(7) };
+            globalThis.random = Math.random();");
+        let run = |code: &str, limits: Limits| cost(program(code).snapshot(&state).limits(limits));
+        let for_two = |code: &str| {
+            [(); 2].map(|()| {
+                until_there_is_one(|| run("export default 1", small()).2);
+                let (ended, cost, _) = run(code, small());
+                assert_eq!(cost, FOUND_ONE);
+                ended
+            })
+        };
+        let [one, two] = for_two("export default [1, 2, 3, 4].map(() => Math.random())");
+        assert!(matches!(one.outcome, Outcome::Ok(_)));
+        assert_ne!(one.outcome, two.outcome);
+        // Nothing of the run before is left.
+        let marks = "const had = [globalThis.mark, one.mark, Array.prototype.mark, one.held[5]];
+            globalThis.mark = one.mark = Array.prototype.mark = 1;
+            one.held[5] = 8;
+            console.log('said');
+            export default had.join()";
+        for ended in for_two(marks) {
+            ended.assert_value("\",,,7\"");
+            assert_eq!(ended.stdout, b"said\n");
+        }
+        let names = "export default Object.getOwnPropertyNames(globalThis).sort().join()";
+        let own = Limits { heap_bytes: 21 * MIB, ..small() };
+        let (without, cost_, _) = run(names, own);
+        assert_eq!(cost_, MADE_ITS_OWN);
+        for ended in for_two(names) {
+            assert_eq!(ended.outcome, without.outcome);
+        }
+        // The buffers of the state count.
+        for ended in for_two(
+            "let held = 0; const all = [];
+             try { while (true) { all.push(new Uint8Array(2 ** 20)); held++; } } catch {}
+             export default held",
+        ) {
+            ended.assert_value("108");
+        }
+        for ended in for_two("const all = []; while (true) all.push({ all: [1, 2, 3] })") {
+            ended.assert_limit("memory");
+        }
+        let modules = "const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+            let made = 0;
+            try { while (true) { new WebAssembly.Module(bytes); made++; } } catch {}
+            export default made";
+        for ended in for_two(modules) {
+            ended.assert_value("256");
+        }
+        // The time is that of the program, not of the isolate.
+        until_there_is_one(|| run("export default 1", small()).2);
+        std::thread::sleep(Duration::from_millis(300));
+        let begins = Instant::now();
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let (ended, cost, _) = run(&format!("export default Date.now() > {}", since.as_millis() - 100), small());
+        let took = begins.elapsed().as_secs_f64() * 1000.0;
+        ended.assert_value("true");
         assert_eq!(cost, FOUND_ONE);
+        assert!(ended.waited_ms + ended.wall_ms <= took, "{ended:?} in {took}");
     }
 
     /// Whoever waits for anything of a run must not wait for the next one's isolate.
@@ -267,28 +694,10 @@ scenes! {
 
     /// It would take a processor from the programs that are at work. One that waits for its host needs none.
     fn none_is_made_while_programs_need_all_processors() {
-        struct Calls(mpsc::Sender<u32>);
-        impl Outlet for Calls {
-            fn call(&self, call: u32, _: &mut Vec<u8>) {
-                self.0.send(call).unwrap();
-            }
-            fn leaving(&self, _: Lost) {
-                std::process::abort();
-            }
-            fn worn_out(&self, _: u32) {
-                std::process::abort();
-            }
-            fn ended(&self, _: Vec<u8>) {}
-            fn broken(&self, violation: Violation) -> ! {
-                panic!("{violation}")
-            }
-        }
         let beside = |code: &str| {
-            let (calls, called) = mpsc::channel();
             let long = Duration::from_secs(120);
             let limits = Limits { wall_time: long, cpu_time: long, ..small() };
-            let program = program(code).host_function("go").limits(limits);
-            let run = isotape_core::start(program, Calls(calls)).unwrap();
+            let (run, called) = waits(program(code).limits(limits));
             called.recv().unwrap();
             (run, called)
         };
@@ -412,6 +821,77 @@ scenes! {
         let Counts { forms_used, .. } = counts();
         assert_eq!(forms_used, before.forms_used);
     }
+}
+
+/// Twice, so that one for other runs goes. While that is going, none is made.
+fn until_there_is_one(mut makes_one: impl FnMut() -> bool) {
+    makes_one();
+    while !makes_one() {}
+}
+
+/// Its program calls `go`, and waits for the answer.
+fn waits(program: Program) -> (Run, mpsc::Receiver<u32>) {
+    struct Calls(mpsc::Sender<u32>);
+    impl Outlet for Calls {
+        fn call(&self, call: u32, _: &mut Vec<u8>) {
+            self.0.send(call).unwrap();
+        }
+        fn leaving(&self, _: Lost) {
+            std::process::abort();
+        }
+        fn worn_out(&self, _: u32) {
+            std::process::abort();
+        }
+        fn ended(&self, _: Vec<u8>) {}
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+    let (calls, called) = mpsc::channel();
+    let run = isotape_core::start(program.host_function("go"), Calls(calls)).unwrap();
+    (run, called)
+}
+
+/// For states of some MiB.
+fn large() -> Limits {
+    Limits {
+        heap_bytes: 128 * MIB,
+        ..Limits::default()
+    }
+}
+
+fn roomy(source: &str) -> Setup {
+    let long = Duration::from_secs(60);
+    Setup::new(source).limits(Limits {
+        wall_time: long,
+        cpu_time: long,
+        ..large()
+    })
+}
+
+/// What a setup with this code leaves, as it is stored.
+fn bytes_of(code: &str) -> Vec<u8> {
+    bytes_from(Setup::new(code).limits(small()))
+}
+
+fn bytes_from(setup: Setup) -> Vec<u8> {
+    match common::prepare(setup).outcome {
+        Outcome::Environment(state) => state,
+        other => panic!("no state: {other:?}"),
+    }
+}
+
+fn from_bytes(bytes: &[u8]) -> Snapshot {
+    // SAFETY: this process has just stored it.
+    unsafe { Snapshot::from_state(Arc::new(bytes.to_vec())) }.unwrap()
+}
+
+/// A state, and what tells whether it is still in memory.
+fn watched(code: &str) -> (Snapshot, Weak<Vec<u8>>) {
+    let bytes = Arc::new(bytes_of(code));
+    let watch = Arc::downgrade(&bytes);
+    // SAFETY: as above.
+    (unsafe { Snapshot::from_state(bytes) }.unwrap(), watch)
 }
 
 /// Until there is one for [`small`] limits.

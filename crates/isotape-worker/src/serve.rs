@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::iter;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ use crate::outbox::Outbox;
 /// How long the other runs may go on after a program that did not stop. docs/protocol.md has it too.
 const LEAVE_WITHIN: Duration = Duration::from_secs(10);
 
-/// A program is lost: `Worker::leave` ends the process [`LEAVE_WITHIN`] after this.
+/// A thread is lost: `Worker::leave` ends the process [`LEAVE_WITHIN`] after this.
 static LEAVES: AtomicBool = AtomicBool::new(false);
 
 /// `Worker::leave` runs. A thread allocates while it starts, and a lost program can make that
@@ -66,6 +66,21 @@ impl Worker {
     pub fn lock(&self) -> MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// V8 cannot go on with one of its threads: the process ends [`LEAVE_WITHIN`] after this.
+    fn leave(&self, why: Lost) {
+        // First of all, and without a lock: the lost thread may hold one of V8's, and others may
+        // wait for it with one of ours. In a build that does not count, it may also hold
+        // the one of `malloc`, so nothing up to here may allocate. Starting a thread would.
+        LEAVES.store(true, Ordering::Release);
+        self.leave.unpark();
+        // Before the first lock that another one may keep for ever: then this line is all the service hears.
+        say_lost(why);
+        let mut open = self.lock();
+        if open.session.leave() {
+            self.outbox.send_first(Kind::Leaving, 0, Vec::new());
+        }
+    }
 }
 
 /// The way of one run to the service.
@@ -85,20 +100,7 @@ impl Outlet for Line {
     }
 
     fn leaving(&self, why: Lost) {
-        // First of all, and without a lock: the lost thread may hold one of V8's, and others may
-        // wait for it with one of ours. In a build that does not count, it may also hold
-        // the one of `malloc`, so nothing up to here may allocate. Starting a thread would.
-        LEAVES.store(true, Ordering::Release);
-        self.0.worker.leave.unpark();
-        // Before the first lock that another one may keep for ever: then this line is all the service hears.
-        say_lost(why);
-        let mut open = self.0.worker.lock();
-        if open.session.leave() {
-            self.0
-                .worker
-                .outbox
-                .send_first(Kind::Leaving, 0, Vec::new());
-        }
+        self.0.worker.leave(why);
     }
 
     fn worn_out(&self, by: u32) {
@@ -188,14 +190,21 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
     // It reads how many processors there are, and the lock forbids to open files.
-    isotape_core::keep_a_spare();
+    static WORKER: OnceLock<&'static Worker> = OnceLock::new();
+    isotape_core::keep_a_spare(|why| {
+        // It is there before anything makes an isolate.
+        if let Some(worker) = WORKER.get() {
+            worker.leave(why);
+        }
+    });
     // The lock forbids this change later.
     if let Err(error) = do_not_wait(&output) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
-    // SAFETY: the process uses no environment from here on. V8's threads and one of the core are the
-    // only others, and they do not either. Nothing here uses a socket but the kept descriptors, which stay
-    // open. Nothing made an io_uring, a thread with descriptors of its own or a shared
+    // SAFETY: the process uses no environment from here on. The only other threads are V8's and one of the core, and all of
+    // them wait: there has been no isolate yet, so nobody gave them work. V8 looks at variables only for what a program
+    // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
+    // descriptors, which stay open. Nothing made an io_uring, a thread with descriptors of its own or a shared
     // mapping of a file that was opened for writing: `BytesFile::map` refuses such a one.
     let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
     let leave = thread::Builder::new()
@@ -215,11 +224,11 @@ pub fn serve(Task { whom, has_file }: Task) -> ! {
         leave.thread().clone(),
         Outbox::new(output),
     )));
+    WORKER.get_or_init(|| worker);
     if let Err(unavailable) = locked {
         let why = unavailable.to_string();
         let mut body = write_unavailable(Unavailable::Sandbox, &why);
-        // The service needs the greeting first to know who says it.
-        worker.outbox.send(Kind::Hello, 0, &mut write_hello());
+        // Instead of the greeting, which says that programs can run here.
         worker.outbox.send(Kind::Unavailable, 0, &mut body);
         end(&why);
     }
@@ -519,8 +528,9 @@ impl Objects {
         let value = Input::in_message(body, at).shared_bytes(&self.shared_bytes);
         match &self.file {
             // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
-            // again after it has read the end of the run, and `back` too if that says that the thread goes on. The worker
-            // says these after `Outlet::ended` and `Outlet::back` were called. All this is in docs/protocol.md, "The
+            // again after it has read the end of the run, and `back` too if that says that the program did not stop. The worker
+            // says these after `Outlet::ended` and `Outlet::back` were called. A program that came to its result reads no value
+            // any more, also while its thread makes forms. All this is in docs/protocol.md, "The
             // file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
             // other processes of the service's user are trusted not to.
             Some(file) => unsafe { value.file(file) },

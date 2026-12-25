@@ -42,6 +42,9 @@ export const CALL_ROOM = 10;
 /** The most a `taken` holds. */
 export const TAKEN_ROOM = 5;
 
+/** The most a `worn-out` holds. */
+export const WORN_OUT_ROOM = 5;
+
 /**
  * A run gets no more answers while so many bytes of them are on their way to its worker or wait there: a program that
  * computes takes none, and no limit of the run counts them.
@@ -120,7 +123,8 @@ export type Outcome =
   /** Of a preparation: the setup left something that cannot be stored. */
   | { readonly type: "cannot-be-kept"; readonly message: string }
   /** Nothing of it has begun, and nothing will: the process is leaving, or too worn out for one more. Give it to another. */
-  | { readonly type: "not-begun" };
+  | { readonly type: "not-begun" }
+  | { readonly type: "no-room" };
 
 export interface Ended {
   readonly outcome: Outcome;
@@ -129,6 +133,8 @@ export interface Ended {
   readonly truncated: boolean;
   /** The program did not stop, and its thread goes on. */
   readonly stays: boolean;
+  /** The program has finished, and its thread makes the compiled forms for the next runs. `back` comes when that is done. */
+  readonly makesForms: boolean;
   /** In the process, until its code began to run or was given up. */
   readonly waitedMs: number;
   readonly wallMs: number;
@@ -281,12 +287,12 @@ export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ende
   const stdout = reader.bytes();
   const stderr = reader.bytes();
   const flags = reader.u8();
-  // The sum of 1, 2 and 4, and 2 and 4 exclude each other.
-  if (flags > 5) throw new ProtocolError("bad-field");
+  const stays = (flags & 2) !== 0;
+  // The sum of 1, 2, 4 and 8, and 2 excludes 4 and 8.
+  if (flags > 13 || (stays && flags > 3)) throw new ProtocolError("bad-field");
   const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
-  const stays = (flags & 2) !== 0;
   let callsNotSent = stays ? undefined : 0;
   if ((flags & 4) !== 0) {
     callsNotSent = reader.varint();
@@ -294,7 +300,10 @@ export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ende
   }
   reader.end();
   const truncated = (flags & 1) !== 0;
-  return { outcome, stdout, stderr, truncated, stays, waitedMs, wallMs, cpuMs, callsNotSent };
+  const makesForms = (flags & 8) !== 0;
+  // Only of a program that came to its result.
+  if (makesForms && outcome.type !== "ok") throw new ProtocolError("bad-field");
+  return { outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {
@@ -320,6 +329,8 @@ function readOutcome(reader: Reader, valueBytes: number): Outcome {
       return { type: "cannot-be-kept", message: readErrorText(reader) };
     case 8:
       return { type: "not-begun" };
+    case 9:
+      return { type: "no-room" };
     default:
       throw new ProtocolError("bad-field");
   }
