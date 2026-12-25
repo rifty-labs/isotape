@@ -830,7 +830,12 @@ impl Share {
         self.known_bytes.get() + self.known_code.get()
     }
 
-    /// The same, and what V8 has opened since. The pages it has taken from those it keeps are missing.
+    /// The same as V8 counts it against a limit: of large objects only their bytes. With pages of 16 KiB it can be an eighth less.
+    fn known_against_the_limit(&self) -> usize {
+        self.known() - self.known_rests.get()
+    }
+
+    /// What is [known](Self::known), and what V8 has opened since. The pages it has taken from those it keeps are missing.
     pub(crate) fn counted(&self) -> usize {
         self.known() + self.since.get()
     }
@@ -1060,11 +1065,11 @@ impl Share {
         is_last
     }
 
-    /// Whether the program has all but a step of `limit`, which V8 has for the old objects and machine code. It does not count what there is
-    /// for new objects, and of large objects only their bytes.
+    /// Whether the program has all but a step of `limit`, which V8 has for the old objects and machine code. What there is for new objects is
+    /// no part of that.
     fn has_filled(&self, limit: usize) -> bool {
-        let old = self.counted() - self.known_new.get() - self.known_rests.get();
-        old + PIECE >= limit
+        let old = self.known_against_the_limit() - self.known_new.get();
+        old + self.since.get() + PIECE >= limit
     }
 
     /// V8 cannot make an object and is about to collect garbage for it a last time. Whether that is because the
@@ -1172,9 +1177,14 @@ impl Share {
     fn is_within_limit(&self, len: usize) -> bool {
         let more = self.since.get() + len;
         // V8 keeps its own limit for pages, but not for the request it has come to that for, and never for a large object.
-        if self.known() + more > self.heap_bytes + HEAP_CUSHION {
+        let has = if self.account.is_over() {
+            // It has its machine code already, and would have fewer pages to stop in for that.
+            self.known_bytes.get()
+        } else {
+            self.known_against_the_limit()
+        };
+        if has + more > self.heap_bytes + HEAP_CUSHION {
             if self.account.is_over() {
-                // Without its machine code: it has that already, and would be refused everything for it.
                 if len <= PIECE {
                     self.pages_after_stop.set(self.pages_after_stop.get() + len);
                 }
@@ -1419,7 +1429,7 @@ impl Share {
             return true;
         }
         let held = self.measure(isolate);
-        let bytes = held.bytes + self.known_code.get();
+        let bytes = self.known_against_the_limit();
         // Machine code is not asked for, and V8 opens many pages while it collects. So this is where both are seen
         // once V8 has come to its limit. Some of it may be garbage until all of that is collected.
         let most = self.heap_bytes + if is_full { 0 } else { HEAP_CUSHION };
@@ -4265,9 +4275,39 @@ pub(crate) mod tests {
         assert!(!program.is_full(usize::MAX));
         assert!(program.may_open(PIECE));
         assert!(program.account.is_over());
-        // What it had before its stop costs it none of the pages that it needs to stop.
-        program.known_code.set(2 * LARGE_AFTER_STOP);
-        assert!(program.may_open(PIECE));
+    }
+
+    /// Of large objects V8 counts the bytes, and what their pages have beside them is not held against the program.
+    #[test]
+    fn a_piece_is_past_the_limit_by_the_bytes_of_large_objects() {
+        if !is_alone("heap::tests::a_piece_is_past_the_limit_by_the_bytes_of_large_objects") {
+            return;
+        }
+        let program = program();
+        program.known_bytes.set(64 * MIB + HEAP_CUSHION);
+        assert!(!program.may_open(PIECE));
+        program.known_rests.set(8 * MIB);
+        assert!(program.may_open(8 * MIB));
+        assert!(!program.may_open(PIECE));
+    }
+
+    /// What it had before costs it none of the pages that it needs to stop.
+    #[test]
+    fn a_stopped_program_has_as_many_pages_left_with_machine_code() {
+        if !is_alone("heap::tests::a_stopped_program_has_as_many_pages_left_with_machine_code") {
+            return;
+        }
+        let pages = |code| {
+            let program = program();
+            program.known_code.set(code);
+            program.account.stop();
+            (0..1000).take_while(|_| program.may_open(PIECE)).count()
+        };
+        let without = pages(0);
+        assert!((1..1000).contains(&without), "{without}");
+        for code in [80 * MIB, 2 * LARGE_AFTER_STOP] {
+            assert_eq!(pages(code), without);
+        }
     }
 
     /// As if a count had found that the program has so much.
