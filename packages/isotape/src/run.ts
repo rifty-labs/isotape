@@ -110,6 +110,10 @@ export class Run {
   handed = 0;
   /** How many of them were spare ones that never were up. */
   neverUp = 0;
+  /** Whether one of them had no room for it. */
+  foundNoRoom = false;
+  /** Which it is of all that its process was given. */
+  nth = 0;
   startedAt = 0;
   /** When it was cancelled or settled. Its process ends it soon after that. */
   stoppedAt = Infinity;

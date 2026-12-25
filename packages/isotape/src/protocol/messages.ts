@@ -123,7 +123,8 @@ export type Outcome =
   /** Of a preparation: the setup left something that cannot be stored. */
   | { readonly type: "cannot-be-kept"; readonly message: string }
   /** Nothing of it has begun, and nothing will: the process is leaving, or too worn out for one more. Give it to another. */
-  | { readonly type: "not-begun" };
+  | { readonly type: "not-begun" }
+  | { readonly type: "no-room" };
 
 export interface Ended {
   readonly outcome: Outcome;
@@ -328,6 +329,8 @@ function readOutcome(reader: Reader, valueBytes: number): Outcome {
       return { type: "cannot-be-kept", message: readErrorText(reader) };
     case 8:
       return { type: "not-begun" };
+    case 9:
+      return { type: "no-room" };
     default:
       throw new ProtocolError("bad-field");
   }

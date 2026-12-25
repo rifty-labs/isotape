@@ -213,6 +213,7 @@ fn write(message: &Json) -> Vec<u8> {
                     Ended::other(to, Outcome::CannotBeKept(&str(&outcome["message"])))
                 }
                 "not-begun" => Ended::other(to, Outcome::NotBegun),
+                "no-room" => Ended::other(to, Outcome::NoRoom),
                 other => panic!("{other} is no outcome"),
             };
             let ended = match message["stays"].as_bool() {

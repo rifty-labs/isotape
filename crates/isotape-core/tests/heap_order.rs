@@ -65,22 +65,17 @@ fn ended_with_its_heap() -> mpsc::Sender<()> {
     go_on
 }
 
-/// Else small runs that come one after the other could keep a large one waiting for ever.
+/// A run that waits has its share for sure once that isolate is gone, so it holds back nobody for whom there is room now.
 #[test]
-fn a_run_does_not_take_the_heap_that_an_earlier_one_waits_for() {
+fn a_run_begins_beside_one_that_waits_for_heap() {
     let _alone = alone();
     let go_on = ended_with_its_heap();
     let (_, large) = begin(2048, None);
-    // There is room for this one now, but then not for the one before it.
     let (_, small) = begin(1000, None);
-    // Time for it to end, if it could begin.
-    for _ in 0..200_000 {
-        thread::yield_now();
-    }
-    assert_eq!(small.try_recv().err(), Some(mpsc::TryRecvError::Empty));
+    small.recv().unwrap().assert_value("\"done\"");
+    assert_eq!(large.try_recv().err(), Some(mpsc::TryRecvError::Empty));
     go_on.send(()).unwrap();
     large.recv().unwrap().assert_value("\"done\"");
-    small.recv().unwrap().assert_value("\"done\"");
 }
 
 /// Else nobody could tell why it took so long: its own time does not begin before.
@@ -88,8 +83,9 @@ fn a_run_does_not_take_the_heap_that_an_earlier_one_waits_for() {
 fn a_run_says_how_long_it_waited_for_heap() {
     let _alone = alone();
     let go_on = ended_with_its_heap();
-    let (_, waits) = begin(2048, None);
-    let (cancelled, never_begins) = begin(1000, None);
+    // There is room for both together, but for neither beside the one that has ended.
+    let (_, waits) = begin(1700, None);
+    let (cancelled, never_begins) = begin(1700, None);
     let accepted = Instant::now();
     for _ in 0..200_000 {
         thread::yield_now();
@@ -103,17 +99,18 @@ fn a_run_says_how_long_it_waited_for_heap() {
     }
 }
 
-/// And the run behind it takes its place.
+/// What it would have had is free again.
 #[test]
 fn a_run_that_waits_for_heap_can_be_cancelled() {
     let _alone = alone();
     let go_on = ended_with_its_heap();
     let (waits, large) = begin(2048, None);
-    let (_, small) = begin(1000, None);
     waits.cancel();
     let ended = large.recv().unwrap();
     assert_eq!(ended.outcome, Outcome::Cancelled);
     assert_eq!((ended.wall_ms, ended.cpu_ms), (0.0, 0.0));
-    small.recv().unwrap().assert_value("\"done\"");
+    // Refused if the other one still counted.
+    let (_, next) = begin(2048, None);
     go_on.send(()).unwrap();
+    next.recv().unwrap().assert_value("\"done\"");
 }
