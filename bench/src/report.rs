@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::MOST_THROWN_AWAY;
 use crate::driver::Plan;
 use crate::engine::Identity;
-use crate::machine::{LOAD_LIMIT, Load, Machine, OTHERS_LIMIT, Others};
+use crate::machine::{Load, Machine, OTHERS_LIMIT, Others};
 use crate::stats::{Comparison, median};
+use crate::sys;
 
 /// One file in `bench/results`. The overheads are not in it: they follow from the samples.
-/// Files stay readable: `format-3.json` is one with invented numbers, and a test fails when the
+/// Files stay readable: `format-4.json` is one with invented numbers, and a test fails when the
 /// fields no longer fit it.
 #[derive(Serialize, Deserialize)]
 pub struct Report {
@@ -43,7 +44,8 @@ pub struct Report {
 #[derive(Serialize, Deserialize)]
 pub struct Limits {
     pub others_processors: f64,
-    pub load_average: f64,
+    /// None where the load average does not decide, see [`sys::LOAD_LIMIT`].
+    pub load_average: Option<f64>,
     /// One more ends a run without a result.
     pub launches_thrown_away: usize,
 }
@@ -52,7 +54,7 @@ impl Limits {
     pub fn now() -> Self {
         Self {
             others_processors: OTHERS_LIMIT,
-            load_average: LOAD_LIMIT,
+            load_average: sys::LOAD_LIMIT,
             launches_thrown_away: MOST_THROWN_AWAY,
         }
     }
@@ -97,7 +99,7 @@ pub struct Side {
     pub launches: Vec<f64>,
 }
 
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 impl Report {
     /// Reads a file that was written before, or says why it cannot be shown.
@@ -165,6 +167,12 @@ impl fmt::Display for Report {
              thrown away: {}",
             self.load.average, self.load.others, self.others_at_most, self.launches_thrown_away
         )?;
+        if self.limits.load_average.is_none() {
+            writeln!(
+                f,
+                "the load average decides nothing here: on macOS it can stay above 1 while the processors are idle"
+            )?;
+        }
         for reason in &self.not_valid_because {
             writeln!(f, "NOT VALID: {reason}")?;
         }
@@ -400,7 +408,7 @@ mod tests {
         assert!(lines[4].contains("overhead +2.000 ms (1.50x)"), "{text}");
     }
 
-    const EXAMPLE: &str = include_str!("format-3.json");
+    const EXAMPLE: &str = include_str!("format-4.json");
 
     #[test]
     fn the_format_has_the_fields_its_number_stands_for() {
@@ -414,6 +422,21 @@ mod tests {
             EXAMPLE
         );
         assert!(report.to_string().contains("overhead +1.000 ms (1.20x)"));
+    }
+
+    #[test]
+    fn a_result_says_when_the_load_average_did_not_decide() {
+        let sentence = "the load average decides nothing here";
+        let mut report = Report::parse(EXAMPLE).unwrap();
+        assert!(!report.to_string().contains(sentence));
+        report.limits.load_average = None;
+        let text = serde_json::to_string(&report).unwrap();
+        let shown = Report::parse(&text).unwrap().to_string();
+        assert!(
+            shown.contains("before the run: load average 0.50"),
+            "{shown}"
+        );
+        assert!(shown.contains(sentence), "{shown}");
     }
 
     #[test]

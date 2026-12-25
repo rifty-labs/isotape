@@ -16,10 +16,8 @@ use crate::sys;
 /// How much processor time everything but the harness may take, in processors: 0.25 is a
 /// quarter of one. Checked before a run and for every launch.
 pub const OTHERS_LIMIT: f64 = 0.25;
-/// The one-minute load average before a run. It sees what waits for a disk, too.
-pub const LOAD_LIMIT: f64 = 1.0;
 
-/// The load average falls slowly after our own build.
+/// Our own build may still echo, and the load average falls slowly after it.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
 const LOOK: Duration = Duration::from_secs(5);
 
@@ -132,15 +130,25 @@ impl Load {
 
     /// Why this is not a quiet machine, if it is not.
     pub fn complaint(&self) -> Option<String> {
+        self.complaint_with(sys::LOAD_LIMIT)
+    }
+
+    fn complaint_with(&self, load_limit: Option<f64>) -> Option<String> {
         if self.heat.is_some() {
             return self.heat.clone();
         }
-        (self.others.is_too_much() || self.average > LOAD_LIMIT).then(|| {
+        let is_over = load_limit.is_some_and(|limit| self.average > limit);
+        (self.others.is_too_much() || is_over).then(|| {
+            let average = load_limit.map_or(String::new(), |limit| {
+                format!(
+                    " and the load average is {:.2} (at most {limit})",
+                    self.average
+                )
+            });
             format!(
                 "the machine is not quiet: others take {} (at most {OTHERS_LIMIT} \
-                 allowed) and the load average is {:.2} (at most {LOAD_LIMIT}); `top` shows \
-                 what runs",
-                self.others, self.average
+                 allowed){average}; `top` shows what runs",
+                self.others
             )
         })
     }
@@ -303,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_machine_is_quiet_only_if_every_number_is_low() {
-        let complaint = |average, busy, stolen| {
+        let complaint = |average, busy, stolen, limit| {
             let others = Others { busy, stolen };
             let heat = None;
             Load {
@@ -311,12 +319,32 @@ mod tests {
                 others,
                 heat,
             }
-            .complaint()
+            .complaint_with(limit)
         };
-        assert!(complaint(0.5, 0.1, 0.0).is_none());
-        assert!(complaint(0.5, 0.3, 0.0).is_some());
-        assert!(complaint(1.5, 0.1, 0.0).is_some());
-        assert!(complaint(0.5, 0.1, 0.3).is_some());
+        for limit in [Some(1.0), None] {
+            assert!(complaint(0.5, 0.1, 0.0, limit).is_none());
+            assert!(complaint(0.5, 0.3, 0.0, limit).is_some());
+            assert!(complaint(0.5, 0.1, 0.3, limit).is_some());
+        }
+        let over = complaint(1.5, 0.1, 0.0, Some(1.0)).unwrap();
+        assert!(
+            over.contains("the load average is 1.50 (at most 1)"),
+            "{over}"
+        );
+        // Where it does not decide, it is no reason, and is not named as one.
+        assert_eq!(complaint(1.5, 0.1, 0.0, None), None);
+        let others = complaint(1.5, 0.3, 0.0, None).unwrap();
+        assert!(!others.contains("load average"), "{others}");
+    }
+
+    #[test]
+    fn the_load_average_decides_on_linux_and_not_on_macos() {
+        let load = Load {
+            average: 1.5,
+            others: Others::default(),
+            heat: None,
+        };
+        assert_eq!(load.complaint().is_none(), cfg!(target_os = "macos"));
     }
 
     #[test]
