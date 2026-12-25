@@ -116,7 +116,8 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` of the new version, and in what reads it.
 - [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
-      version of V8, also if only the last of its four numbers is another, and at a V8 we have built ourselves. The next
+      version of V8, also if only the last of its four numbers is another. At a V8 we have built ourselves it stops only if that
+      has other numbers and comes with its `src_binding_….rs`: with one commit put onto the same V8, compare by hand. The next
       three points say what to compare. Each file has the numbers itself: change them there when you have looked. `views.rs` and
       `snapshot.rs` stop the build in the same way, see below.
 - [ ] **`classes.rs`** reads four words of an object and of its hidden class in V8's memory. Compare them with the sources of
@@ -130,6 +131,7 @@ Nothing to do if they are green. If one is red, begin here.
       | `ELEMENTS` 8 | `JSObject::elements_` in `src/objects/js-objects.h`, behind the class and the properties, 4 bytes each |
       | `BITS` 12 | `Map::bit_field3_` in `src/objects/map.h` |
       | `IS_TABLE` bit 21 | `Map::Bits3::IsDictionaryMapBit` there |
+      | `address` | `Local` is a pointer to a handle: V8 is built without `V8_ENABLE_DIRECT_HANDLE` |
 
       Then go through the list at the head of `classes.rs`: what V8 changes in a hidden class without making a new one. If
       that is a name, the order, an attribute or the prototype, objects can no longer be read this way. `git diff` between the
