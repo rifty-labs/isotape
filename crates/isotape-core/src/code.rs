@@ -791,6 +791,7 @@ pub(crate) mod tests {
     use crate::allocator::Budget;
     use crate::control::Stop;
     use crate::heap::Hold;
+    use crate::lost::Lost;
     use crate::outcome::GuestError;
     use crate::run::tests::{is_alone, running};
 
@@ -867,7 +868,9 @@ pub(crate) mod tests {
 
     /// A program of `tenant` with `heap` MiB on its heap that has opened `mib` of a range that is made up, from `from` on.
     fn with_code(tenant: u32, heap: usize, from: usize, mib: usize) -> Arc<Running> {
-        let (run, _) = running(tenant);
+        let (run, hears) = running(tenant);
+        // Whoever gives it up tells somebody.
+        std::mem::forget(hears);
         let control = &run.control;
         control.garbage.begin(0, &Budget::new(usize::MAX));
         control.garbage.grown(heap * MIB);
@@ -1251,7 +1254,7 @@ pub(crate) mod tests {
         }
         a_tenant_pays_for(|run| {
             let code = code_of(run);
-            code.lose();
+            run.lose(Lost::DidNotStop);
             // It can still open more.
             let slot = code.slot.load(Ordering::Relaxed);
             assert!(opened(

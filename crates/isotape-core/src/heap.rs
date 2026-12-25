@@ -1050,9 +1050,7 @@ impl Share {
             self.refusal.granted();
             self.since.set(self.since.get() + len);
             self.charge(self.known_addresses.get() + self.since.get());
-            if (self.has_just_collected.get() || self.waits_for_code.get().is_some())
-                && !self.is_collecting.get()
-            {
+            if self.has_just_collected.get() || self.waits_for_code.get().is_some() {
                 // So it was for this, and what V8 does with it can take long.
                 self.needs_no_room_for_code();
             }
@@ -4372,13 +4370,15 @@ pub(crate) mod tests {
         let program = program();
         let has_its_turn = || code::tests::takes() == Some(program.slot);
         let _inside = program.enter();
+        program.has_begun.set(true);
         // V8 collects twice.
         program.has_just_collected.set(true);
         program.collected_once_more(|| ());
         for i in 0..2 {
             program.collecting();
             assert!(code_opened(start + i * PIECE, PIECE));
-            assert!(program.may_open(PIECE));
+            let page = RANGE_BYTES + i * PIECE;
+            assert_eq!(may_open(page, PIECE), Some(true));
             assert_eq!(has_its_turn(), i > 0);
             program.is_collecting.set(false);
             program.wait_for_room_for_code();
@@ -4442,6 +4442,9 @@ pub(crate) mod tests {
         program.waits_for_code.set(Some(Duration::from_millis(1)));
         program.wait_for_room_for_code();
         program.collected_once_more(over);
+        assert_eq!(program.waits_for_code.get(), Some(Duration::ZERO));
+        // Nor does it have more for the last ones.
+        program.may_need_room_for_code();
         assert_eq!(program.waits_for_code.get(), Some(Duration::ZERO));
         program.lowered();
         assert_eq!(program.waits_for_code.get(), None);

@@ -2472,11 +2472,14 @@ pub(crate) mod tests {
         collects_in(|scope, _| {
             other.control.memory.javascript.fill_for_tests();
             assert!(code::open() > code::reserved_bytes() / 8 * 7);
-            evaluate(
-                scope,
-                "let is_refused = false; try { new ArrayBuffer(2 ** 32) } catch { is_refused = true }
-                if (!is_refused) throw 0",
-            );
+            for before in ["0", A_MODULE] {
+                evaluate(scope, before);
+                evaluate(
+                    scope,
+                    "{ let is_refused = false; try { new ArrayBuffer(2 ** 32) } catch { is_refused = true }
+                    if (!is_refused) throw 0 }",
+                );
+            }
             assert_eq!(WAITS.get(), 0);
         });
     }
