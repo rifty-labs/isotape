@@ -88,17 +88,18 @@ function watch(t: TestContext) {
 /**
  * What a run costs after which the worker makes the compiled form of its text: a message more, which says that this is done.
  * The runs after it find the form. A text has to have come before, so there was one run of it already. The worker notes that
- * only when it has said the end of that run. On a busy machine the next one can be over sooner, and then the one after it is
- * the first that makes the form. So `again` runs the text until one does. Those before it cost the same without that message.
+ * only when it has said the end of that run. On a busy machine the next one can be over sooner, and then a later one makes
+ * the form. So `again` runs the text until one does. Those before it cost the same without that message, and `writes` is the
+ * most that one of them took.
  */
 async function takeWithForm(take: ReturnType<typeof watch>, again: () => Promise<unknown>): Promise<ReturnType<typeof take>> {
-  const before: string[][][] = [];
+  const before: ReturnType<typeof take>[] = [];
   for (;;) {
     await again();
     const all = take();
     if (!take.makesForm()) {
-      before.push([all.sent, all.received]);
-      assert.ok(before.length < 13, "no run makes the form");
+      before.push(all);
+      assert.ok(before.length < 13, `no run makes the form, and the last one cost ${JSON.stringify(all)}`);
       // The thread of the last run may need a moment to get there: twice as long each time, 4 seconds in all.
       await sleep(2 ** (before.length - 1));
       continue;
@@ -110,7 +111,12 @@ async function takeWithForm(take: ReturnType<typeof watch>, again: () => Promise
       all.writes += writes;
       return all.received.includes("back");
     });
-    for (const one of before) assert.deepEqual(one, [all.sent, all.received.filter((kind) => kind !== "back")]);
+    const received = all.received.filter((kind) => kind !== "back");
+    // Answers to calls may go out in more writes or fewer.
+    for (const { writes, ...one } of before) {
+      assert.deepEqual(one, { sent: all.sent, received, tenants: all.tenants });
+      all.writes = Math.max(all.writes, writes);
+    }
     return all;
   }
 }
