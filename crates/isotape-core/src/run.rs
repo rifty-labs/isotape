@@ -98,6 +98,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
+    /// With [`Lost::UnknownOwner`] no program is lost. Then it comes instead of [`worn_out`](Self::worn_out), which would have
+    /// nobody to name, and the process has to end all the same.
+    ///
     /// The lost thread may hold a lock of V8's for good. So see to it that the process ends before
     /// anything else here, and on a thread that neither uses V8 nor waits for one that does. In a
     /// build that does not count what V8 takes from `malloc`, it may hold the lock of that too: do not
@@ -116,7 +119,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// is too much of more than one kind.
     ///
     /// `by`: the [`tenant`](Program::tenant) whose programs have left the most of that kind, all together. Not always
-    /// that of the last program: a tenant can see to it that somebody else brings the last bit.
+    /// that of the last program: a tenant can see to it that somebody else brings the last bit. If the most is from a time
+    /// when no program ran, `leaving` comes instead.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -497,7 +501,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         let (mut isolate, start) = match spare {
             Some(spare) => {
                 let (context, blank) = spare.give_to(&share);
-                let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
+                let isolate =
+                    RunIsolate::from_blank(blank, &program, running.clone(), share.clone());
                 (isolate, Start::Open(context))
             }
             None => {
@@ -521,17 +526,21 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     });
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
-    // tenant could have the run of another handed back by one process after the other.
+    // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
     let by = if malloc::too_much_left() {
-        Some(malloc::who_left_the_most())
+        Some(malloc::who_left_the_most().map(Some))
     } else if pages::too_much_code_left() {
         Some(pages::who_left_the_most_code())
     } else {
         None
     };
     if let Some(by) = by {
-        // If nobody is found, it has been given back meanwhile.
-        running.outlet.worn_out(by.unwrap_or(running.tenant()));
+        // If nothing is found, it has been given back meanwhile.
+        match by.unwrap_or(Some(running.tenant())) {
+            Some(by) => running.outlet.worn_out(by),
+            // The service ends a process that names a tenant it was never sent, and any number could be one.
+            None => running.leave(Lost::UnknownOwner),
+        }
         spare::keep_none();
     }
     let snapshot = program.snapshot.take();
@@ -693,7 +702,8 @@ fn in_isolate(
             running.complete_without_value(&mut body, outcome, &finish);
         }
         Err(End::Stopped) => {
-            unreachable!("whoever stops a program says why first")
+            let error = nobody_stopped_it();
+            running.complete_without_value(&mut body, Outcome::Error(error.as_text()), &finish);
         }
     }
     Some(body)
@@ -712,8 +722,18 @@ pub(crate) enum End {
     Error(GuestError),
     /// The result takes more than the limit for values.
     TooLarge,
-    /// The program was told to stop; `Control` knows why.
+    /// The program was told to stop; `Control` knows why, or has the exception that left a job.
+    ///
+    /// V8 says it only then. It stops a program by itself only for its debugger, and we start none. When it gives nothing
+    /// back and there is no exception, it was stopping before. If that is ever wrong: [`nobody_stopped_it`].
     Stopped,
+}
+
+/// The error of a run that V8 ended as if it had been told to. That is a fault of ours, or a new one of V8. It costs this
+/// run and no other. Only the run says so: whoever started this process may end it if it writes much to its error output.
+pub(crate) fn nobody_stopped_it() -> GuestError {
+    let what = "V8 stopped the program, but nobody had asked for it. This is a bug in isotape, please report it.";
+    GuestError::ours("Error", what.into())
 }
 
 impl End {
@@ -952,16 +972,12 @@ pub(crate) fn why(caught: &mut v8::PinnedRef<'_, v8::TryCatch<v8::HandleScope>>)
     if caught.has_terminated() {
         return End::Stopped;
     }
-    match (caught.exception(), caught.message()) {
-        (Some(thrown), Some(message)) => {
-            // V8 caught it at the last `throw`. An error itself knows where it was made.
-            let message = match thrown.is_native_error() {
-                true => v8::Exception::create_message(caught, thrown),
-                false => message,
-            };
-            End::Error(guest_error::read(caught, thrown, message))
+    match caught.exception() {
+        Some(thrown) => {
+            let last = caught.message();
+            End::Error(guest_error::read(caught, thrown, last))
         }
-        _ => End::Stopped,
+        None => End::Stopped,
     }
 }
 
@@ -971,8 +987,7 @@ fn rejection(scope: &v8::PinScope<'_, '_>, promise: v8::Local<v8::Promise>) -> E
 
 /// What the service hears of an exception that nobody caught, when the call it left is over.
 pub(crate) fn uncaught(scope: &v8::PinScope<'_, '_>, thrown: v8::Local<v8::Value>) -> GuestError {
-    let message = v8::Exception::create_message(scope, thrown);
-    guest_error::read(scope, thrown, message)
+    guest_error::read(scope, thrown, None)
 }
 
 #[cfg(test)]
@@ -1570,6 +1585,49 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok("leaving"));
         wait_for_the_report(&ours);
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// We know of no way for that to happen, so the test does it. The process lives, and a setup is not taken for done.
+    #[test]
+    fn a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours() {
+        struct Ends(mpsc::Sender<Vec<u8>>);
+        impl Outlet for Ends {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("no host functions");
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {
+                panic!("nothing was left behind");
+            }
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours") {
+            return;
+        }
+        const ENDLESS: &str = "while (true) {}";
+        let (says, hears) = mpsc::channel();
+        let outlet = || Ends(says.clone());
+        let program = || start(Program::new(ENDLESS), outlet()).unwrap();
+        let setup = || crate::prepare(crate::Setup::new(ENDLESS), outlet()).unwrap();
+        for run in [program(), setup()] {
+            let body = loop {
+                match hears.try_recv() {
+                    Ok(body) => break body,
+                    Err(_) => run.0.control.terminate_unseen(),
+                }
+            };
+            // The number of an error in docs/protocol.md.
+            assert_eq!(body[0], 1, "{body:?}");
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("nobody had asked for it"), "{text}");
+        }
     }
 
     /// So long that no test gets there.

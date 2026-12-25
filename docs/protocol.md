@@ -165,6 +165,7 @@ The worker can also say `leaving` without a program that is lost: V8 can run out
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+| `unknown-owner` | nothing: V8 keeps too much code for calls from WebAssembly to JavaScript, and most of it was made when no program ran, so there is no tenant that `worn-out` could name. That is a mistake in isotape, and none is known |
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, and working memory.
@@ -172,7 +173,8 @@ Then the worker says `worn-out`, maybe when no program runs any more: give me no
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
 for no more. The service ends the process as soon as nothing is left in it. If a program is lost
-later, `leaving` still comes, and the 10 seconds begin then.
+later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
+comes instead, with the reason `unknown-owner`: there is nobody to name.
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. Where the process is for all
