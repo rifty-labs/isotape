@@ -689,16 +689,34 @@ pub(crate) fn is_in_atomics_wait() -> bool {
     of_us.state == ATOMICS_WAIT
 }
 
-/// The address of the function in C++, V8's or ours, that the program on this thread is calling with `new` now. 0 if it is in
-/// code of its own, also in such code that the function has called, or if V8 is at work on the heap. For a call without `new`
-/// it can be 0 too.
-///
+/// What the thread of a program does.
+pub(crate) enum AtWork {
+    /// V8 collects garbage, or does something else on the heap.
+    Collecting,
+    /// The address of the function in C++, V8's or ours, that the program is calling with `new` now. 0 if it is in code of its own,
+    /// also in such code that the function has called. For a call without `new` it can be 0 too.
+    Calling(usize),
+}
+
 /// Can be called inside `malloc` too.
-pub(crate) fn called_here() -> usize {
+pub(crate) fn at_work_here() -> AtWork {
+    /// Of `v8::StateTag`.
+    const GC: u16 = 1;
     let mut of_us = Sample::default();
     // SAFETY: as above.
     unsafe { sample_this_thread(&mut of_us) };
-    of_us.called
+    if of_us.state == GC {
+        return AtWork::Collecting;
+    }
+    AtWork::Calling(of_us.called)
+}
+
+/// The address in [`AtWork::Calling`], or 0.
+pub(crate) fn called_here() -> usize {
+    match at_work_here() {
+        AtWork::Collecting => 0,
+        AtWork::Calling(called) => called,
+    }
 }
 
 /// `v8::SampleInfo`. V8 writes as much as its own has, whatever the size of this one is.

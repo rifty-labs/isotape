@@ -101,7 +101,7 @@ export interface IsotapeOptions {
   |---|---|---|---|---|
   | Heaps | `heapMiB` + 48 MiB for each run at once | 0.2 GiB | 1.4 GiB | 3.4 GiB |
   | Buffers | `buffersMiB` for each run at once | 0.1 GiB | 1 GiB | 2.5 GiB |
-  | [Working memory of V8](#limits) | 576 MiB for each run at once, and 3 GiB at most | 0.6 GiB | 3 GiB | 3 GiB |
+  | [Working memory of V8](#limits) | 576 MiB for each run at once, and 3 GiB at most, with [one exception](#limits) | 0.6 GiB | 3 GiB | 3 GiB |
   | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB | 0.5 GiB |
   | [Small blocks that threads keep](#placement), with the memory around them | 31 MiB for each run at once, and 109 MiB for V8's own threads, on a Mac with an Apple chip 116 | 0.1 GiB | 0.3 GiB | 0.7 GiB |
   | All else: gaps that freed buffers leave, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB | 0.5 GiB |
@@ -113,7 +113,7 @@ export interface IsotapeOptions {
   said, and longer if it [does not stop](#limits) or its [compiled form](#calling-the-same-function-many-times) is being made. Only the sum
   counts, not each line: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the process: by a very long string or array, or by
   [many large ones](#limits). Two lines have a bound of their own besides. Of working memory programs are stopped at 2 GiB, and past 3 the
-  process [ends](#limits) as soon as one of those asks for more. For machine code they are stopped when [little of its room](#limits) is free.
+  process [ends](#limits) as soon as one of those asks for more, unless V8 is at something that it cannot stop. For machine code they are stopped when [little of its room](#limits) is free.
 
   To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared bytes, in full for each run that gets them, and the environment that it keeps
   [loaded for the next run](#what-a-run-costs), with its `ArrayBuffer`s: none with [`keepReady: 'nothing'`](#isotape), at most 64 MiB with `'auto'`, and with `'everything'` up to 360 MiB and the `ArrayBuffer`s. The bound grows by as much,
@@ -938,13 +938,14 @@ Whole numbers:
 - **Past 3 GiB in all, a program that was told to stop cannot go on** if it asks for more, and the process ends
   as above (64 MiB later if it asks for small pieces). Here everything counts that is still held. It does not matter
   why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
-  There is one exception: V8 cannot stop while it makes a WebAssembly module or instance. A program that had begun one before it was told
-  may finish that call, and hold up to 512 MiB for it (576 in small pieces). So with many such programs at once all together can have more than 3 GiB. That counts
+  There is one exception: V8 cannot stop while it collects garbage, or makes a WebAssembly module or instance. A program that was in the middle of that when it
+  was told may finish it, as long as it holds no more than 576 MiB in all, and for a module only what isotape has foreseen for it and
+  64 MiB. So with many such programs at once all together can have more than 3 GiB. That counts
   toward [the bound of the whole process](#limits), which has no room of its own for it and ends them if it is too much. After it was told, a program can make no new
   module, instance or tag: it gets a `RangeError`.
   Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as `'lost'`.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory
-  (576 if it does so in small pieces) inside one of them cannot go on. Its run reports `'memory'`, unless it had
+  (576 if it does so in small pieces, or for a collection or a module or instance of WebAssembly) inside one of them cannot go on. Its run reports `'memory'`, unless it had
   been stopped for another reason before, and its process ends as above in any case.
 - **`buffersMiB` counts buffers that are in use, not the gaps that freed ones leave.** A program that frees
   most of its buffers but keeps a few of each size keeps the memory between them too, until it ends. Only the system knows of

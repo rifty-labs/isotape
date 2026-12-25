@@ -27,29 +27,97 @@ use crate::own_script::OwnScript;
 use crate::run::Running;
 use crate::{malloc, wasm_size};
 
-/// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument counts a tag.
+/// Gives a function that puts ours in place of V8's on `WebAssembly`. Its argument is [`count_tag_or_ask`].
 ///
 /// V8's `compile` and `instantiate` go on in tasks of V8's own, which nobody runs here, and `validate` adds
 /// types and asks nobody. Ours compile at once, on the program's thread, and are async only in how they
-/// answer. What this holds on to is what any program can reach, but for V8's constructor of tags: that
-/// one adds a type and asks nobody either, so it gets a Proxy in front of it. Every way to it
-/// (`constructor`, subclasses, `Reflect.construct`) leads to the Proxy.
+/// answer. What this holds on to is what any program can reach, but for V8's constructors of modules, instances and tags: they
+/// get a Proxy in front of them. Every way to them (`constructor`, subclasses, `Reflect.construct`) leads to the Proxy.
+///
+/// That of tags adds a type and asks nobody either. The other two cannot be stopped once they have begun, and ask the program for
+/// options and imports before they take their memory. What it does then could be to make the next one, and so on, until all of
+/// them go on with too much. So the Proxy of modules asks for the options first. For instances that would cost too much: `Module.imports`
+/// takes longer than a small instance. Theirs goes on only once the program need not stop, if another one has begun.
 ///
 /// Strict mode: `Error.prepareStackTrace` hands out `this` and the function of every sloppy frame,
 /// and `this` in a trap is the handler. No prototype: a program may add `get` to `Object.prototype`.
 /// Frozen in case there is one more way.
 ///
-/// The brackets around the function it gives make V8 compile that at once, so that it is in the form of the script.
+/// The brackets around functions make V8 compile them at once, so that they are in the form of the script.
 static OPENER: OwnScript = OwnScript::new(
     "isotape",
     r#"
 (() => {
   "use strict";
   const global = globalThis;
-  const { Error, Object, Proxy, TypeError } = global;
-  const { construct, defineProperty, getPrototypeOf } = Reflect;
+  const { ArrayBuffer, Error, Object, Proxy, TypeError, Uint8Array } = global;
+  const { apply, construct, defineProperty, getOwnPropertyDescriptor, getPrototypeOf } = Reflect;
   const { freeze } = Object;
-  let Module, Instance, compileError, customSections;
+  const { floor } = Math;
+  const { get: byteLength } = getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength");
+  const { get: kindOfArray } = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag);
+  let Module, Instance, Tag, compileError, customSections, countTagOrAsk;
+
+  const isBytes = (value) => {
+    if (apply(kindOfArray, value, []) !== undefined) return true;
+    try {
+      apply(byteLength, value, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Whatever V8 has something to say about goes to V8 as it is, or as nothing.
+  const readOptions = (bytes, options) => {
+    if (Object(options) !== options || !isBytes(bytes)) return;
+    const read = { __proto__: null };
+    const { builtins } = options;
+    if (Object(builtins) === builtins) {
+      const texts = read.builtins = { __proto__: null, length: 0 };
+      const length = floor(+builtins.length);
+      for (let i = 0; i < length; i++) {
+        const text = i in builtins ? builtins[i] : undefined;
+        if (typeof text === "string") texts[texts.length++] = text;
+      }
+    }
+    if ("importedStringConstants" in options) {
+      const from = options.importedStringConstants;
+      if (typeof from === "string") read.importedStringConstants = from;
+    }
+    return read;
+  };
+  // How many instances have begun and are not made yet.
+  let begun = 0;
+  // The end of one that began inside another: V8 goes on with that, unless the program has to stop. Then somebody is about to
+  // end it, and it stays here until then.
+  const goOn = () => {
+    while (countTagOrAsk(false));
+  };
+  const makeModule = ((args, newTarget) => {
+    if (args.length > 1) args[1] = readOptions(args[0], args[1]);
+    try {
+      return construct(Module, args, newTarget);
+    } finally {
+      if (begun > 0) goOn();
+    }
+  });
+  const makeInstance = ((args, newTarget) => {
+    begun++;
+    try {
+      return construct(Instance, args, newTarget);
+    } finally {
+      if (--begun > 0) goOn();
+    }
+  });
+  const inFront = freeze({
+    __proto__: null,
+    construct: ((target, args, newTarget) => {
+      if (target === Instance) return makeInstance(args, newTarget);
+      if (target === Module) return makeModule(args, newTarget);
+      countTagOrAsk(true);
+      return construct(Tag, args, newTarget);
+    }),
+  });
 
   // V8 looks whether it has a module before it asks for the text of a name. So it never comes to copying
   // sections, for which there may be no room.
@@ -63,36 +131,29 @@ static OPENER: OwnScript = OwnScript::new(
   };
   const functions = {
     async compile(bytes, options = undefined) {
-      return new Module(bytes, options);
+      return makeModule([bytes, options], Module);
     },
     async instantiate(source, imports = undefined, options = undefined) {
       if (imports !== undefined && Object(imports) !== imports) {
         throw new TypeError("WebAssembly.instantiate(): Argument 1 must be an object");
       }
-      if (isModule(source)) return new Instance(source, imports);
-      const module = new Module(source, options);
+      if (isModule(source)) return makeInstance([source, imports], Instance);
+      const module = makeModule([source, options], Module);
       await undefined;
-      return { module, instance: new Instance(module, imports) };
+      return { module, instance: makeInstance([module, imports], Instance) };
     },
     validate(bytes, options = undefined) {
-      // V8 asks for the options once it has taken the bytes. From then on whatever goes wrong is `false`.
-      let isTaken = false;
-      const isObject = Object(options) === options;
-      const watched = {
-        __proto__: null,
-        get builtins() {
-          isTaken = true;
-          return isObject ? options.builtins : undefined;
-        },
-        get importedStringConstants() {
-          if (isObject && "importedStringConstants" in options) return options.importedStringConstants;
-        },
-      };
+      let read;
       try {
-        new Module(bytes, watched);
+        read = readOptions(bytes, options);
+      } catch {
+        return false;
+      }
+      try {
+        makeModule([bytes, read], Module);
         return true;
       } catch (error) {
-        if (isTaken || getPrototypeOf(error) === compileError) return false;
+        if (getPrototypeOf(error) === compileError) return false;
         throw error;
       }
     },
@@ -105,25 +166,22 @@ static OPENER: OwnScript = OwnScript::new(
   const promising = missing("promising");
   const Suspending = missing("Suspending");
 
-  return ((countTag) => {
+  return ((ofOurs) => {
     const { WebAssembly } = global;
-    ({ Module, Instance, CompileError: { prototype: compileError } } = WebAssembly);
+    countTagOrAsk = ofOurs;
+    ({ Module, Instance, Tag, CompileError: { prototype: compileError } } = WebAssembly);
     ({ customSections } = Module);
     WebAssembly.compile = functions.compile;
     WebAssembly.instantiate = functions.instantiate;
     WebAssembly.validate = functions.validate;
     WebAssembly.promising = promising;
     WebAssembly.Suspending = Suspending;
-    const { Tag } = WebAssembly;
-    const guarded = new Proxy(Tag, freeze({
-      __proto__: null,
-      construct(_, args, newTarget) {
-        countTag();
-        return construct(Tag, args, newTarget);
-      },
-    }));
-    WebAssembly.Tag = guarded;
-    return defineProperty(Tag.prototype, "constructor", { __proto__: null, value: guarded });
+    const guard = ((theirs) => {
+      const value = new Proxy(theirs, inFront);
+      return defineProperty(theirs.prototype, "constructor", { __proto__: null, value }) && value;
+    });
+    return !!((WebAssembly.Tag = guard(Tag)) && (WebAssembly.Module = guard(Module))
+      && (WebAssembly.Instance = guard(Instance)));
   });
 })()
 "#,
@@ -162,10 +220,10 @@ const OPENER_INDEX: usize = 0;
 
 fn call(scope: &mut v8::PinScope<'_, '_>, opener: v8::Local<v8::Function>) -> Option<()> {
     let undefined = v8::undefined(scope);
-    let count_tag = v8::Function::builder(count_tag)
+    let ours = v8::Function::builder(count_tag_or_ask)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)?;
-    let opened = opener.call(scope, undefined.into(), &[count_tag.into()])?;
+    let opened = opener.call(scope, undefined.into(), &[ours.into()])?;
     opened.is_true().then_some(())
 }
 
@@ -278,7 +336,7 @@ unsafe extern "C" fn count_instance(
             gate.instances.set(gate.instances.get() + 1);
             // What it needs depends on the functions it is given. It is less than from here to the bound of the program: see the
             // test `the_most_expensive_instance_we_know_fits`.
-            gate.running.control.memory.lets_begin(None);
+            gate.running.control.memory.lets_begin_an_instance();
             Ok(())
         })
     }
@@ -354,7 +412,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     }
     let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
     gate.paid.set(true);
-    (gate.running.control.memory).lets_begin(Some(size.kept));
+    (gate.running.control.memory).lets_begin_a_module(size.kept);
     Ok(())
 }
 
@@ -367,12 +425,18 @@ unsafe extern "C" fn has_paid(context: v8::Local<v8::Context>, _: v8::Local<v8::
         .is_some_and(|gate| gate.paid.replace(false))
 }
 
-fn count_tag(
+/// With `true` it counts a tag, or throws. With `false` it says whether the program has to stop. One function for both: each run
+/// has to make it.
+fn count_tag_or_ask(
     scope: &mut v8::PinScope<'_, '_>,
-    _: v8::FunctionCallbackArguments,
-    _: v8::ReturnValue,
+    arguments: v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
 ) {
+    let counts = arguments.get(0).is_true();
     let counted = match scope.get_slot::<Gate>() {
+        Some(gate) if !counts => {
+            return result.set_bool(gate.running.control.memory.is_over());
+        }
         Some(gate) => (gate.refuse_if_over()).and_then(|()| gate.count_types(TAG, None)),
         None => Err("no program runs here".into()),
     };

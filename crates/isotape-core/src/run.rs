@@ -2589,7 +2589,8 @@ pub(crate) mod tests {
     }
 
     /// As [`in_an_isolate`], with WebAssembly and what the tests about it use. `stop()`: all together have too much, and this
-    /// program has to go. `hasRoom()`: whether it could still have a large block then.
+    /// program has to go. `hasRoom()`: whether it could still have a large block then. `V8sModule`: the constructor without ours in
+    /// front of it.
     #[cfg(feature = "ptrcomp")]
     fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
         fn stop(
@@ -2615,6 +2616,7 @@ pub(crate) mod tests {
         let (running, _hears) = running(1);
         OF_THIS_THREAD.set(Some(running.clone()));
         in_an_isolate(&running, |scope| {
+            evaluate(scope, "const V8sModule = WebAssembly.Module; 0");
             open(scope).unwrap();
             let global = scope.get_current_context().global(scope);
             let functions = [
@@ -2678,7 +2680,12 @@ pub(crate) mod tests {
             memory.mark();
             evaluate(
                 scope,
-                "all.forEach((make, i) => check(i, isRefused(make))); 0",
+                "all.forEach((make, i) => check(i, isRefused(make)));
+                 // What the program does for its options comes before V8 begins, so that it cannot begin another meanwhile.
+                 let isAsked = false;
+                 const options = { get builtins() { isAsked = true; } };
+                 check('with options', isRefused(() => new WebAssembly.Module(bytes, options)));
+                 check('asked first', isAsked); 0",
             );
         });
     }
@@ -2704,11 +2711,11 @@ pub(crate) mod tests {
                     return;
                 }
                 assert!(!has_room(1));
-                memory.lets_begin(Some(100 << 20));
+                memory.lets_begin_a_module(100 << 20);
                 assert!(has_room(164) && !has_room(165));
-                memory.lets_begin(None);
+                memory.lets_begin_an_instance();
                 // It has little itself.
-                assert!(has_room(490) && !has_room(513));
+                assert!(has_room(560) && !has_room(577));
             });
         }
         with_webassembly(|scope, _| {
@@ -2766,7 +2773,11 @@ pub(crate) mod tests {
                 "{large}, {small}"
             );
             // What is between the mark at which a program has to stop and its bound.
-            assert!(most < 256 << 20, "{large}, {small}: {} MiB", most >> 20);
+            assert!(
+                most < (576 - 256) << 20,
+                "{large}, {small}: {} MiB",
+                most >> 20
+            );
         });
     }
 
@@ -2778,9 +2789,19 @@ pub(crate) mod tests {
             return;
         }
         for code in [
-            // V8 asks the program for each import, and for the options of a module.
+            // V8 asks the program for each import.
             "new WebAssembly.Instance(module, { '': { get 0() { stopOnce(); return none; }, '': none } })",
-            "new WebAssembly.Module(large, { get builtins() { stopOnce(); } })",
+            // For that it can make others, whole or not.
+            "new WebAssembly.Instance(module, { '': { get 0() {
+                 if (isStopped) return none;
+                 new WebAssembly.Module(withImports(1, 1, 8));
+                 new WebAssembly.Instance(module, { '': { 0: none, '': none } });
+                 try { WebAssembly.Instance(module, {}); } catch {}
+                 stopOnce();
+                 return none;
+             }, '': none } })",
+            // Ours asks for the options of a module before V8 begins, so there nobody could stop it just in the middle.
+            "new V8sModule(large, { get builtins() { stopOnce(); } })",
         ] {
             std::thread::spawn(move || {
                 with_webassembly(|scope, memory| {
@@ -2797,7 +2818,8 @@ pub(crate) mod tests {
                              hadRoom = hasRoom();
                          }};
                          check('at first', hasRoom());
-                         // One that fails first: nothing of it may stay.
+                         // Two that fail first: nothing of them may stay.
+                         try {{ WebAssembly.Module(large); }} catch {{}}
                          try {{
                              new WebAssembly.Instance(module, {{ '': {{ get 0() {{ throw 0; }} }} }});
                          }} catch {{}}
@@ -2815,6 +2837,39 @@ pub(crate) mod tests {
             .join()
             .unwrap();
         }
+    }
+
+    /// Nor does V8 stop a collection, and it holds such a lock there too.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_collection_that_has_begun_comes_to_its_end() {
+        if !is_alone("run::tests::a_collection_that_has_begun_comes_to_its_end") {
+            return;
+        }
+        unsafe extern "C" fn stops(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            OF_THIS_THREAD.with_borrow(|running| {
+                let memory = &running.as_ref().unwrap().control.memory;
+                memory.stop_for_all();
+                malloc::pretend_left(malloc::MOST_WORKING_MEMORY[1]);
+                assert!(!memory.has_room(1 << 20));
+            });
+        }
+        with_webassembly(|scope, memory| {
+            // V8 needs large blocks to keep the pages of so much garbage.
+            evaluate(
+                scope,
+                "let all = Array.from({ length: 1e6 }, () => Array(20).fill(0)); all = null; 0",
+            );
+            let all = v8::GCType::kGCTypeMarkSweepCompact;
+            scope.add_gc_prologue_callback(stops, std::ptr::null_mut(), all);
+            scope.low_memory_notification();
+            assert!(memory.is_over() && !memory.has_room(1 << 20));
+        });
     }
 
     /// With 3550 it takes V8 more than 20 MiB in one piece. V8 drops the code of an expression that is not used, and equal ones have

@@ -37,7 +37,7 @@
 //!
 //! Everything here runs inside `malloc` and `free`, on any thread and under any lock of V8. So
 //! it takes no memory and holds a lock of ours for a few steps only. Of V8 it calls one function that is
-//! made to be called anywhere, for a program past a bound: see [`isolate::is_in_atomics_wait`] and [`isolate::called_here`].
+//! made to be called anywhere, for a program past a bound: see [`isolate::is_in_atomics_wait`] and [`isolate::at_work_here`].
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 use crate::allocator::Budget;
 use crate::choose::{self, Holds};
 use crate::code::Code;
+use crate::isolate::AtWork;
 use crate::outcome::Limit;
 use crate::{counts, engine, isolate, process, watchdog};
 
@@ -76,14 +77,14 @@ const MIB: usize = 1024 * 1024;
 /// bytecode with 500 variables, and 600 for 46.
 const STOP_AT: usize = 256 * MIB;
 
-/// A program that asks for a block of [`LARGE`] bytes past this is lost, and the process with it.
-/// The distance to `STOP_AT` lets a compilation end that is nearly done.
+/// A program that asks for a block of [`LARGE`] bytes past this is lost, and the process with it. In what V8 cannot stop it is
+/// [`SMALL_MORE`] later: see [`Account::may_go_on`]. The distance to `STOP_AT` lets a compilation end that is nearly done.
 const LOSE_AT: usize = 512 * MIB;
 
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
 ///
-/// V8 can take a large one under such a lock too: see [`Account::lets_begin`]. A limit that stays: past [`PROCESS_LOSE_AT`] it can
+/// V8 can take a large one under such a lock too: see [`Account::may_go_on`]. A limit that stays: past [`PROCESS_LOSE_AT`] it can
 /// happen that the others of the process do not get the time to finish that they have when a thread is lost.
 const LARGE: usize = 8 * 1024;
 
@@ -201,9 +202,11 @@ pub(crate) struct Account {
     buffers: OnceLock<Arc<Budget>>,
     /// The programs of the process may be of several tenants.
     is_among_strangers: bool,
-    /// See [`lets_begin`](Self::lets_begin): the function of V8, and how much the program may hold in it.
-    call: AtomicUsize,
-    call_up_to: AtomicUsize,
+    /// See [`lets_begin_a_module`](Self::lets_begin_a_module): the function of V8, and how much the program may hold in it.
+    module: AtomicUsize,
+    module_up_to: AtomicUsize,
+    /// See [`lets_begin_an_instance`](Self::lets_begin_an_instance): the function of V8.
+    instance: AtomicUsize,
 }
 
 /// Its isolate is there.
@@ -220,7 +223,8 @@ const OVER_TOGETHER: u8 = 2;
 /// All together had too much, nobody knows whose doing it is, and so all have to.
 const OVER_WITH_ALL: u8 = 3;
 
-// The numbers guard no other memory, so relaxed ordering is enough for all of them.
+// The numbers guard no other memory, so relaxed ordering is enough for all of them but `LEFT_CHANGES`: whoever sees its new value
+// has to see what has changed.
 impl Account {
     pub(crate) fn of(tenant: u32) -> Self {
         Self {
@@ -350,7 +354,7 @@ impl Account {
             TOTAL.fetch_sub(bytes, Ordering::Relaxed);
         } else {
             LEFT.fetch_sub(bytes.cast_signed(), Ordering::Relaxed);
-            LEFT_CHANGES.fetch_add(1, Ordering::Relaxed);
+            LEFT_CHANGES.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -363,7 +367,7 @@ impl Account {
         let left = before / 2 - self.code.load(Ordering::Relaxed);
         LEFT.fetch_add(left.cast_signed(), Ordering::Relaxed);
         if left > 0 {
-            LEFT_CHANGES.fetch_add(1, Ordering::Relaxed);
+            LEFT_CHANGES.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -372,35 +376,47 @@ impl Account {
         let more = if size < LARGE { SMALL_MORE } else { 0 };
         let holds = self.held().saturating_add(size);
         let all = || held_and_left().saturating_add(size);
-        holds <= LOSE_AT + more
-            && (!self.is_over() || all() <= PROCESS_LOSE_AT + more || self.may_end_its_call(holds))
+        holds <= LOSE_AT + more && (!self.is_over() || all() <= PROCESS_LOSE_AT + more)
+            || holds <= LOSE_AT + SMALL_MORE && self.may_go_on(holds)
     }
 
     /// The function of V8 that the program is calling now cannot be stopped before its end, and holds a lock of the whole
     /// process now and then. So the program is not lost in it for what all programs hold together before it has taken what the
-    /// call `needs`, and a little more. If nobody can say what that is, only its own bound holds.
+    /// call `needs`, and a little more.
     ///
-    /// It ends with this one call, however that ends. A function of the program that V8 calls meanwhile is not in it, nor is what
-    /// V8 does on the heap: it cannot hold such a lock there. While a program is [over](Self::is_over) none may begin, so nobody can have
-    /// one after the other.
+    /// It ends with this one call, however that ends. A function of the program that V8 calls meanwhile is not in it. While a
+    /// program is [over](Self::is_over) none may begin, so nobody can have one after the other.
     ///
-    /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time: each up to its own bound, of
-    /// which we know no way to more than about 220 MiB in the call. For that there is the bound of the [process](crate::process), as for
-    /// programs that are not over yet.
-    pub(crate) fn lets_begin(&self, needs: Option<usize>) {
-        let up_to = needs.map_or(LOSE_AT + SMALL_MORE, |needs| {
-            self.held().saturating_add(needs).saturating_add(SMALL_MORE)
-        });
-        self.call_up_to.store(up_to, Ordering::Relaxed);
-        self.call.store(isolate::called_here(), Ordering::Relaxed);
+    /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time, or in a collection: each up
+    /// to its own bound, of which we know no way to more than about 220 MiB in the call, and 290 on ARM. For that there is the bound of the
+    /// [process](crate::process), as for programs that are not over yet.
+    pub(crate) fn lets_begin_a_module(&self, needs: usize) {
+        let up_to = self.held().saturating_add(needs).saturating_add(SMALL_MORE);
+        self.module_up_to.store(up_to, Ordering::Relaxed);
+        self.module.store(isolate::called_here(), Ordering::Relaxed);
     }
 
-    /// Can be called inside `malloc`.
-    fn may_end_its_call(&self, holds: usize) -> bool {
-        let call = self.call.load(Ordering::Relaxed);
-        call != 0
-            && holds <= self.call_up_to.load(Ordering::Relaxed)
-            && call == isolate::called_here()
+    /// The same, but nobody can say what it needs, so only the program's own bound holds, that for small blocks. V8 asks the program for the imports
+    /// in the middle of this one, and for that it can make modules and more instances. Neither may end what the first one has.
+    pub(crate) fn lets_begin_an_instance(&self) {
+        let called = isolate::called_here();
+        // V8 refuses a call without `new`, and one from before may still be on.
+        if called != 0 {
+            self.instance.store(called, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether V8 may hold a lock of the whole process here, and comes to an end by itself. Can be called inside `malloc`.
+    fn may_go_on(&self, holds: usize) -> bool {
+        match isolate::at_work_here() {
+            AtWork::Collecting => true,
+            AtWork::Calling(0) => false,
+            AtWork::Calling(called) => {
+                called == self.instance.load(Ordering::Relaxed)
+                    || called == self.module.load(Ordering::Relaxed)
+                        && holds <= self.module_up_to.load(Ordering::Relaxed)
+            }
+        }
     }
 }
 
@@ -490,7 +506,7 @@ impl LeftBy {
             }
         }
         if self.found.is_none() && held_and_left() > PROCESS_STOP_AT {
-            let changes = LEFT_CHANGES.load(Ordering::Relaxed);
+            let changes = LEFT_CHANGES.load(Ordering::Acquire);
             let by_tenant = left_by_tenant();
             self.found = Some(Found {
                 at: Instant::now(),
@@ -504,7 +520,7 @@ impl LeftBy {
 
 impl Found {
     fn is_so_no_more(&self) -> bool {
-        self.changes != LEFT_CHANGES.load(Ordering::Relaxed)
+        self.changes != LEFT_CHANGES.load(Ordering::Acquire)
     }
 }
 
@@ -1755,6 +1771,25 @@ mod tests {
         drop(goes);
         looks_until_somebody_stops(&running, &mut left);
         assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 1]);
+        tenants.into_iter().for_each(end);
+
+        // With what was found nobody would have to go. After a while that is looked at again, though nobody asked for it.
+        let tenants =
+            [(2, 5, 200), (3, 4, 225)].map(|(tenant, count, mib)| programs(tenant, count, mib));
+        let owner = Owner::enter(Arc::new(Account::of(1)));
+        let stays = block(250);
+        let running: Vec<&Account> = tenants.iter().flatten().collect();
+        let mut left = LeftBy::default();
+        left.look();
+        drop(owner);
+        left.look();
+        stop_largest(&running, &left);
+        assert_eq!(tenants.each_ref().map(|it| over(it)), [0, 0]);
+        left.found.as_mut().unwrap().at -= Duration::from_secs(1);
+        left.look();
+        stop_largest(&running, &left);
+        assert_eq!(tenants.each_ref().map(|it| over(it)), [1, 0]);
+        drop(stays);
         tenants.into_iter().for_each(end);
 
         // The watchdog still has one in its list whose end it has not seen. What that has left counts once.

@@ -406,11 +406,105 @@ fn a_program_can_make_only_so_many_modules_and_instances() {
     );
 }
 
+/// V8 cannot be stopped while it makes one of these. If the first import of each came from a function that makes the next one,
+/// they would all have begun before the first has taken its memory.
+#[test]
+fn instances_that_make_each_other_are_stopped_at_the_limit() {
+    let source = "
+        const T = 20000, A = 20, kinds = [0x7f, 0x7e, 0x7d, 0x7c];
+        const types = new Uint8Array(T * 11), imports = [];
+        for (let i = 0; i < T; i++) types.set([0x60, 8, ...[0, 1, 2, 3, 4, 5, 6, 7].map((k) => kinds[i >> 2 * k & 3]), 0], i * 11);
+        for (let a = 0; a < A; a++) {
+          const some = new Uint8Array(T * 7);
+          for (let i = 0; i < T; i++) some.set([0, 1, 65 + a, 0, i & 127 | 128, i >> 7 & 127 | 128, i >> 14], i * 7);
+          imports.push(some);
+        }
+        const module = new WebAssembly.Module(wasm(section(1, leb(T), types),
+          section(2, leb(T * A + 1), [0, 1, 0x67, 0, 0], ...imports)));
+        const taking = (n) => new Function(...Array.from({ length: n }, (_, i) => 'a' + i), '');
+        const all = [];
+        for (let depth = 0; depth < 12; depth++) {
+          const from = {};
+          for (let a = 0; a < A; a++) from[String.fromCharCode(65 + a)] = taking(9 + depth * A + a);
+          all.push(from);
+        }
+        const make = (depth) => {
+          Object.defineProperty(all[depth], 'g', { get() { if (depth < 11) make(depth + 1); return () => {} } });
+          return new WebAssembly.Instance(module, { '': all[depth] });
+        };
+        make(0)";
+    let ended = hostile_job(&Job {
+        heap_mib: 256,
+        ..job(source)
+    });
+    assert_eq!(ended.outcome, Outcome::Limit("memory"));
+}
+
+/// One function `f` that calls the first import, `a.b`, and runs at once if `starts`.
+const CALLS_AN_IMPORT: &str = "
+    const callsAnImport = (starts) => wasm(T0, section(2, [1, 1, 97, 1, 98, 0, 0]), F0, section(7, [1, 1, 102, 0, 1]),
+      ...starts ? [section(8, [1])] : [], section(10, [1, 4, 0, 0x10, 0, 0x0b]));
+    ";
+
+/// Each of these is honest: V8 asks for an import or an option, or calls one, and the program makes something for that.
+#[test]
+fn a_program_can_make_one_while_it_is_asked_for_another() {
+    run(&format!(
+        "{CALLS_AN_IMPORT}
+         const {{ Module, Instance }} = WebAssembly, seen = [];
+         const inner = () => new Instance(new Module(empty)).exports.f;
+         const options = (what) => ({{ get builtins() {{ seen.push(what); inner(); return ['js-string'] }} }});
+         const imports = (what) => ({{ get a() {{ inner(); return {{ get b() {{ return () => {{ inner()(); seen.push(what) }} }} }} }} }});
+         new Instance(new Module(callsAnImport(false), options('option')), imports('import')).exports.f();
+         new Instance(new Module(callsAnImport(true)), imports('start'));
+         class Mine extends Instance {{}}
+         const mine = new Mine(new Module(callsAnImport(false)), imports('mine'));
+         mine.exports.f();
+         [seen, mine instanceof Mine, mine instanceof Instance, Reflect.construct(Module, [empty], Array) instanceof Array]"
+    ))
+    .assert_value(r#"[["option","import","start","mine"],true,true,true]"#);
+}
+
+#[test]
+fn imports_and_options_are_read_as_v8_reads_them() {
+    run("const { Module, Instance } = WebAssembly;
+         // Two functions from `a.b`, one from `a.c`, a global from `__proto__.0`.
+         const bytes = wasm(T0, section(2, [4, 1, 97, 1, 98, 0, 0, 1, 97, 1, 98, 0, 0, 1, 97, 1, 99, 0, 0,
+           9, ...Array.from('__proto__', (c) => c.charCodeAt(0)), 1, 48, 3, 0x7f, 0]));
+         const module = new Module(bytes), seen = [];
+         const watched = (name, it) => new Proxy(it, { get(target, key) { seen.push(name + String(key)); return target[key] } });
+         const f = () => {};
+         new Instance(module, watched('', { a: watched('a.', { b: f, c: f }), ['__proto__']: [5] }));
+         const fails = (imports, of = module) => attempt(() => { new Instance(of, imports); return 'fine' });
+         const never = { get a() { seen.push('never') } };
+         const all = [
+           fails(), fails(null), fails(1), fails({}), fails({ a: 1 }), fails({ a: { b: 1 } }), fails({ a: { b: f, c: f } }),
+           fails({ get a() { throw 'mine' } }), fails({ a: { get b() { throw 'mine' } } }), fails(never, {}), fails(never, empty),
+           attempt(() => new Instance()), attempt(() => Instance(module, never)), attempt(() => Module(empty)),
+           attempt(() => new Module()), attempt(() => new Module(5, { get builtins() { seen.push('never') } })),
+           attempt(() => new Module(new Uint8Array(0))), attempt(() => new Module(empty, { get builtins() { throw 'mine' } })),
+           fails(undefined, new Module(empty)),
+           Module.length, Instance.length, Module.name, Instance.name,
+           module.constructor === Module, new Instance(new Module(empty)).constructor === Instance,
+         ];
+         // A function that V8 brings along, and a text: nobody is asked for those.
+         const T1 = section(1, [1, 0x60, 1, 0x6f, 1, 0x7f]);
+         const text = (it) => [it.length, ...Array.from(it, (c) => c.charCodeAt(0))];
+         const brought = new Module(wasm(T1, section(2, [2, ...text('wasm:js-string'), ...text('length'), 0, 0,
+           ...text('#'), ...text('hello'), 3, 0x64, 0x6f, 0]), section(7, [1, 1, 102, 0, 0])),
+           { builtins: { length: 1.9, 0: 'js-string', get 1() { seen.push('never') } }, importedStringConstants: '#' });
+         all.push(new Instance(brought).exports.f('four'), new Instance(brought, new Proxy({}, { get() { seen.push('never') } })).exports.f('123'));
+         [seen, all]")
+    .assert_value(
+        r##"[["a","a.b","a","a.b","a","a.c","__proto__"],["TypeError: WebAssembly.Instance(): Imports argument must be present and must be an object","TypeError: WebAssembly.Instance(): Argument 1 must be an object","TypeError: WebAssembly.Instance(): Argument 1 must be an object","TypeError: WebAssembly.Instance(): Import #0 \"a\": module is not an object or function","TypeError: WebAssembly.Instance(): Import #0 \"a\": module is not an object or function","LinkError: WebAssembly.Instance(): Import #0 \"a\" \"b\": function import requires a callable","LinkError: WebAssembly.Instance(): Import #3 \"__proto__\" \"0\": global import must be a number, valid Wasm reference, or WebAssembly.Global object","mine","mine","TypeError: WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module","TypeError: WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module","TypeError: WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module","TypeError: WebAssembly.Instance(): WebAssembly.Instance must be invoked with 'new'","TypeError: WebAssembly.Module(): WebAssembly.Module must be invoked with 'new'","TypeError: WebAssembly.Module(): Argument 0 must be a buffer source","TypeError: WebAssembly.Module(): Argument 0 must be a buffer source","CompileError: WebAssembly.Module(): BufferSource argument is empty","mine","fine",1,1,"Module","Instance",true,true,4,3]]"##,
+    );
+}
+
 /// `this` and the functions in the frames of ours would lead to what V8 had there before, and so would
 /// the first argument of a trap.
 #[test]
 fn nothing_leads_to_what_isotape_replaced() {
-    run("const seen = [];
+    run(&format!("{CALLS_AN_IMPORT}{}", "const seen = [];
          Error.prepareStackTrace = (_, frames) => {
            for (const f of frames) seen.push(f.getThis(), f.getFunction());
            return '';
@@ -427,12 +521,24 @@ fn nothing_leads_to_what_isotape_replaced() {
          attempt(() => Tag());
          attempt(() => WebAssembly.validate({ get buffer() { new Error().stack } }));
          attempt(() => WebAssembly.validate(empty, { get builtins() { new Error().stack } }));
+         const { Module, Instance } = WebAssembly;
+         const text = Object.defineProperty({}, 'builtins', { get() { new Error().stack; return [] } });
+         const starts = new Module(callsAnImport(true), text);
+         // Runs in the middle of V8's constructor, too.
+         const imports = { get a() { new Error().stack; return { b() { new Error().stack } } } };
+         const made = new Instance(starts, imports);
+         class MyInstance extends Instance {}
+         new MyInstance(starts, imports);
+         class MyModule extends Module {}
+         new MyModule(empty, text);
+         attempt(() => Module()); attempt(() => Instance());
+         Module.name; Instance.name; Module.poison = Instance.poison = 1; Object.keys(Module); Object.keys(Instance);
          Tag.name; Tag.poison = 1; Object.getPrototypeOf(Tag); Object.keys(Tag);
-         const known = [globalThis, parameters, tag, Tag, Mine, undefined];
+         const known = [globalThis, parameters, tag, Tag, Mine, undefined, Module, Instance, starts, made, MyInstance, MyModule];
          [seen.length > 6, seen.filter((x) => typeof x === 'function' && /native code/.test(Function.prototype.toString.call(x))
              && !known.includes(x)).length,
-          tag.constructor === Tag]")
-    .assert_value("[true,0,true]");
+          tag.constructor === Tag, starts.constructor === Module, made.constructor === Instance]"))
+    .assert_value("[true,0,true,true,true]");
 }
 
 /// While V8 reads types it holds a lock that every isolate needs, and it reads a million of them in
