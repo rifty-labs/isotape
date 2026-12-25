@@ -144,6 +144,7 @@ export class WorkerProcess implements ChildOwner, Place {
 
   /** Whether its first runs, those that came before it was idle for the first time, still go on. */
   isNew = true;
+  /** See `givenNow`. */
   isJustGiven = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
@@ -197,6 +198,12 @@ export class WorkerProcess implements ChildOwner, Place {
 
   launch(): void {
     this.#child.launch();
+  }
+
+  /** It was up when its tenant got it. What the service asks for in this turn of the event loop begins with the first run. */
+  givenNow(): void {
+    this.isJustGiven = true;
+    setImmediate(() => (this.isJustGiven = false));
   }
 
   /** For the tests: test/holds.ts has what must be true of it after every step. */

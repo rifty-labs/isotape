@@ -399,6 +399,29 @@ test("the runs that wait for a process begin together in the spare one, also if 
   assert.equal((await first.result).status, "ok");
 });
 
+test("runs that come in the same turn of the event loop as the one that gets the spare one begin with it, later ones do not", time, async (t) => {
+  const { pool, run, held, spare } = open(t, { maxProcesses: 1, maxRunsPerTenant: 8 });
+  await run("a");
+  await spare();
+  await until(() => pool.state.spare!.isReady);
+  const those: ReturnType<typeof held>[] = [];
+  const others: ReturnType<typeof run>[] = [];
+  for (let i = 0; i < 3; i++) {
+    those.push(held("b"));
+    others.push(run("a"));
+  }
+  const own = [...pool.state.processes].find(({ domain }) => domain === "b")!;
+  assert.equal(own.state.runs.size, 3);
+  await quiet();
+  others.push(run("b"));
+  assert.equal(own.state.runs.size, 3, "or `a` could wait for ever");
+  for (const { end, result } of await Promise.all(those)) {
+    end();
+    assert.equal((await result).status, "ok");
+  }
+  assert.ok((await Promise.all(others)).every(({ status }) => status === "ok"));
+});
+
 test("one that was up and had a tenant holds its place until it is gone, like any other", time, async (t) => {
   const { pass } = clock(t);
   const { run, started, spare } = open(t, { maxProcesses: 2, idleProcessMs: 300 });

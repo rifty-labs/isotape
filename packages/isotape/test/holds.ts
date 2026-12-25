@@ -58,7 +58,6 @@ export function broken(pool: Pool): string[] {
   for (const process of processes) {
     const { predecessor, successor, isLaunched, isLeaving, idle, taken } = process;
     must(!process.isBeside || successor === undefined, "a process waits for a spare one that never was up");
-    must(!process.isJustGiven, "a spare process still counts as one that was given away only now");
     must(isLaunched === (predecessor === undefined), "a process waits to be launched and for nothing, or the reverse");
     if (predecessor !== undefined) {
       must(state.processes.has(predecessor), "a process waits for one that is gone");
