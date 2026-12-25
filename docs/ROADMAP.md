@@ -23,7 +23,7 @@ Stages 1 to 6 overlap; 0 comes first, 8 needs 2 to 5.
   figures were not re-run since. Built snapshots, binaries and rifty's `guest.js` bundles
   were left out; `REPORT.md` §5 says how each was made.
 - `v8` crate 158.1.0 (2026-12-08). By the crate's versioning rule that is V8 15.8, not the
-  14.x the report names.
+  14.x the report names. The V8 in it is our own build of the same line since 2026-12-25: `docs/v8-bump.md`.
 - Prebuilt V8 with pointer compression exists for linux-x64 (glibc) and macOS only. Not for
   linux-arm64, musl or Windows; those have prebuilt V8 without it.
 - No prebuilt V8 with the V8 Sandbox; it needs a source build. Per the report it also rules

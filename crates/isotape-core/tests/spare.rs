@@ -451,6 +451,19 @@ scenes! {
         assert!(has_spare());
     }
 
+    /// Nothing will be made for such a run, so what is there for those without a state stays.
+    fn a_run_from_a_state_now_and_then_does_not_drop_a_plain_one() {
+        let state = state("globalThis.one = 1");
+        warm();
+        for _ in 0..3 {
+            cost(program("export default one").snapshot(&state));
+            assert!(has_spare());
+            look_after_the_spare();
+            look_after_the_spare();
+        }
+        assert_eq!(counts().spares_dropped, 0);
+    }
+
     /// Runs of others do not keep it, whatever they are.
     fn runs_from_other_states_do_not_keep_it() {
         let [one, other] = ["globalThis.one = 1", "globalThis.one = 2"].map(state);

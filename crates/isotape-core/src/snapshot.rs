@@ -66,9 +66,11 @@ struct Needs {
 
 impl Needs {
     fn least_limits(&self) -> LeastLimits {
+        // What a state says need not be true. No heap limit is as high as the most that fits here.
+        let mib = |bytes: usize| u32::try_from(bytes.div_ceil(MIB)).unwrap_or(u32::MAX);
         LeastLimits {
-            heap_mib: Limits::heap_bytes_for_old(self.heap_bytes).div_ceil(MIB) as u32,
-            buffers_mib: self.array_buffer_bytes.div_ceil(MIB) as u32,
+            heap_mib: mib(Limits::heap_bytes_for_old(self.heap_bytes)),
+            buffers_mib: mib(self.array_buffer_bytes),
         }
     }
 }
@@ -109,7 +111,7 @@ impl Snapshot {
     /// What an isolate has open for it, in bytes, without the working memory of V8.
     pub(crate) fn takes(&self) -> usize {
         let needs = self.needs();
-        needs.held.addresses + needs.array_buffer_bytes
+        (needs.held.addresses).saturating_add(needs.array_buffer_bytes)
     }
 
     /// What is stored, in bytes.
@@ -269,7 +271,8 @@ impl Snapshot {
         let share = Claim::new(Limits::MIN_HEAP_BYTES, Held::default())
             .map_err(|error| error.to_string())?
             .take(&account, || false, || ())
-            .ok_or("The process is about to end.")?;
+            // It is alone in its process.
+            .map_err(|_| "The process is about to end.")?;
         let _inside = share.enter();
         let mut isolate = counts::isolate_from_a_state(params);
         // Only now, as for a run. The buffers come with the context.
@@ -337,8 +340,8 @@ const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not s
 /// telling the two apart would take V8's own reader, and a mistake there would end the processes of programs.
 fn has_lost_contents(blob: &[u8]) -> bool {
     const _: () = assert!(
-        engine::is_v8([15, 8, 62, 23]),
-        "another V8: look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
+        engine::is_v8([15, 8, 62, 113]),
+        "another V8. If you did not want one, docs/v8-bump.md says under `A build has another V8` where it can come from. Else look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
     );
     const SHELL: [u8; 9] = [0x01, 0x07, 0x39, 0x10, 0x60, 0, 0, 0, 0];
     // SAFETY: both ranges are what the slices say, and nothing is written.
@@ -485,6 +488,30 @@ pub(crate) mod tests {
         let state = Arc::new(ended[at..at + length].to_vec());
         // SAFETY: this process has just stored it.
         unsafe { Snapshot::from_state(state) }.unwrap()
+    }
+
+    /// They need not be true, so no sum of them may wrap around to a small one.
+    #[test]
+    fn a_state_that_says_it_needs_more_than_there_can_be_fits_nowhere() {
+        let mut snapshot = large();
+        let honest = snapshot.needs();
+        let limits = Limits {
+            heap_bytes: Limits::MAX_HEAP_BYTES,
+            array_buffer_bytes: Limits::MAX_HEAP_BYTES,
+            ..Limits::default()
+        };
+        assert!(snapshot.least_limits().fit(&limits));
+        for says in [usize::MAX, 1 << 52] {
+            let mut needs = honest;
+            needs.heap_bytes = says;
+            snapshot.set_needs(needs);
+            assert!(!snapshot.least_limits().fit(&limits));
+            let mut needs = honest;
+            needs.array_buffer_bytes = says;
+            snapshot.set_needs(needs);
+            assert!(!snapshot.least_limits().fit(&limits));
+            assert!(snapshot.takes() >= says);
+        }
     }
 
     /// The first guess is enough for every state tried, so this test makes it smaller.

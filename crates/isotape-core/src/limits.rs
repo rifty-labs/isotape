@@ -48,8 +48,9 @@ pub struct Limits {
     /// [`Outlet::leaving`](crate::Outlet::leaving).
     ///
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
-    /// 128 KiB has steps to itself. So a program can take up to twice its limit of them. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may wait.
+    /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
+    /// that it makes shorter: the last step of each stays. It is stopped for that if
+    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
@@ -67,7 +68,7 @@ pub struct Limits {
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
     /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state
-    /// while it loads, and 2.1 times, for another one, that stayed. Nor is storing one counted, after the code of the
+    /// while it loads, and 2.8 times, for another one, that stayed. Nor is storing one counted, after the code of the
     /// [setup](crate::Setup) has run; that code itself has the same bounds as a program.
     ///
     /// Some of what is counted outlives the program, and is counted for nobody then. V8 keeps what
@@ -181,8 +182,9 @@ impl Limits {
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
     pub(crate) fn heap_bytes_for_old(old: usize) -> usize {
-        (old + old.saturating_sub(1) / 7)
-            .min(old + 16 * MIB)
+        // A state says how many, and that need not be true.
+        old.saturating_add(old.saturating_sub(1) / 7)
+            .min(old.saturating_add(16 * MIB))
             .max(Self::MIN_HEAP_BYTES)
     }
 }

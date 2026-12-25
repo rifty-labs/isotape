@@ -571,7 +571,7 @@ scenes! {
 
     /// There is room enough in all. But in a range full of holes the isolate would sooner or later be in the only place for
     /// what a run needs, and V8 does not always ask before it gives up. So there is none.
-    fn a_spare_isolate_has_no_part_in_holes() {
+    fn there_is_no_spare_isolate_in_a_range_full_of_holes() {
         let text = |mib: usize| {
             state_of(&format!("globalThis.text = 'ab'.repeat({mib} << 19); text.indexOf('c')"))
         };
@@ -711,6 +711,26 @@ scenes! {
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("110"));
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// 846 MiB each, and 1650 MiB of addresses, within their limits. Whoever has no room beside them has to go elsewhere, and
+    /// not wait for as long as they live.
+    fn a_run_is_sent_away_from_programs_that_waste_addresses() {
+        let wasteful = "const all = [];
+            for (let i = 0; i < 6600; i++) all.push(new Array(16_800).fill(1.5));
+            await host.go(); return all.length";
+        let wasteful = [(); 2].map(|()| Actor::start(1100 * MIB, wasteful));
+        let calls = wasteful.each_ref().map(|program| program.waits().unwrap());
+        let large = || Actor::start(500 * MIB, "return 1").end();
+        assert_eq!(large(), ended("NoRoom"));
+        assert_eq!(Actor::start(100 * MIB, "return 1").end(), ended("1"));
+        // It was seen at once that no wait would help.
+        assert_eq!(isotape_core::counts().waits_in_vain, 0);
+        wasteful[0].go(calls[0]);
+        assert_eq!(wasteful[0].end(), ended("6600"));
+        assert_eq!(large(), ended("1"));
+        wasteful[1].go(calls[1]);
+        assert_eq!(wasteful[1].end(), ended("6600"));
     }
 
     /// V8 gives back the memory of an array that is cut short, and keeps its 256 KiB of addresses. Then 4 KiB count
@@ -1240,6 +1260,20 @@ scenes! {
         assert!(matches!(with_held(&state, 0, 3000 * MIB), Err(Error::ForeignState)));
     }
 
+    /// Nor is it loaded ahead.
+    fn a_state_that_says_too_much_is_not_loaded_ahead() {
+        let state = bytes_of("globalThis.buffer = new ArrayBuffer(1 << 20)");
+        let state = with_held(&state, usize::MAX, usize::MAX).unwrap();
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        for _ in 0..2 {
+            let run = program(120 * MIB, "return buffer.byteLength").snapshot(&state);
+            let run = Actor::of(run);
+            assert_eq!(run.end(), ended("1048576"));
+            run.gone();
+        }
+        assert!(!isotape_core::has_spare());
+    }
+
     /// Both states have 1000 MiB of addresses and say none. When the second is there the range is short, and what
     /// each has must be found out although neither collects garbage. There is room for one of them.
     ///
@@ -1283,10 +1317,16 @@ scenes! {
         while isotape_core::heap_range().1 < 700 * MIB {
             std::thread::yield_now();
         }
-        let second = Actor::start(620 * MIB, "return 2");
-        assert_eq!(second.end(), ended("2"));
+        // It is sent away if the first one needs longer than a moment to load and to be counted.
+        let second = loop {
+            let end = Actor::start(620 * MIB, "return 2").end();
+            if end != ended("NoRoom") {
+                break end;
+            }
+        };
+        assert_eq!(second, ended("2"));
         // The first one has to end if the second one needs its room, and may go on if that was quicker. If it has come
-        // to its time limit, the second one has waited for that.
+        // to its time limit, nobody has counted it.
         first.run.cancel();
         assert_ne!(first.end().outcome, "wall");
         neighbour.go(call);

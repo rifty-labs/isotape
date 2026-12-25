@@ -128,10 +128,11 @@
 //! well without: `clone3` (the C library then uses `clone`), the question whether a descriptor
 //! is a terminal, and opening one of the few files listed in `src/linux/report.rs`, such as the
 //! number of processors. And two get their answer: `fstat`, which the C library in versions 2.33
-//! to 2.36 asks for by a call that could also look at any file; and threads that wait for each other in a way
-//! (`futex` without the private flag) that would also reach other processes. The answer to these goes no further than this
-//! process. Joining a thread waits like that, and so notices its end up to a millisecond late. A signal may come as late.
-//! A thread that has begun to wait like that before the lock is not woken by another one after it: let none do so.
+//! to 2.36 asks for by a call that could also look at any file; and threads that wait for each other without a time
+//! limit, or wake each other, in a way (`futex` without the private flag) that would also reach other processes.
+//! The answer to these goes no further than this process. Joining a thread waits like that, and so notices its end up
+//! to a millisecond late. A signal may come as late. A thread that has begun to wait like that before the lock is not
+//! woken by another one after it: let none do so.
 //!
 //! The C library blocks all signals while it starts a program or a thread. A forbidden call in
 //! there ends the process without the line. So does one of the exceptions, but for `clone3`.
@@ -171,6 +172,8 @@
 //! - **It can outlive the process that started it.** Nothing on macOS ties the two. So whoever starts it has to
 //!   end it: isotape's starter does, as long as nobody kills that one too.
 //! - It can load libraries of the system, whose code every process has in memory anyway.
+//! - It can wait at an address of a file that another process has in memory too, such as a library of the system, and
+//!   be woken by that one. The rules cannot refuse it. So two owned processes can signal to each other.
 //! - It can list the groups of processes of the whole system (coalitions): a number, a kind and how many
 //!   processes are in each. The kernel does not ask the rules about this.
 //!
