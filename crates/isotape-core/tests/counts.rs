@@ -76,6 +76,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         answers_handed: after.answers_handed - before.answers_handed,
         long_copies: after.long_copies - before.long_copies,
         known_names: after.known_names - before.known_names,
+        collected_when_asked: after.collected_when_asked - before.collected_when_asked,
         objects_at_once: after.objects_at_once - before.objects_at_once,
     };
     (cost, pieces)
