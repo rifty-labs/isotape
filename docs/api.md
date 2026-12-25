@@ -808,7 +808,7 @@ Whole numbers:
   to twice what it takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
   Its `heapMiB` and 48 MiB more of these addresses are its own, whatever the others need. When it is stopped, V8 often needs
   a few pieces more until the program sees that. For these it gets a tenth of that on top, once and at most 16 MiB, **but
-  only if that much is free**, with 48 MiB to spare: isotape keeps nothing back for it. If it is not free, or the program needs
+  only if that much is free**, with 64 MiB to spare: isotape keeps nothing back for it. If it is not free, or the program needs
   more, V8 may not be able to go on, and then the program can only be stopped together with its process, which ends as above.
   The more of the 4 GiB the other programs have, the likelier that is. An array or a `Map` that grows without end can need
   more at any time, because its next size is one piece, which can be larger than all the program may have.
