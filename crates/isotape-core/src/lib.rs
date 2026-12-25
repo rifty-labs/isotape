@@ -176,9 +176,9 @@ pub use run::{Outlet, Run, start, warm_up};
 pub use setup::{Setup, prepare};
 pub use shared_bytes::{SharedBytes, SharedBytesById, SharedBytesInParts};
 pub use snapshot::Snapshot;
-pub use spare::keep_a_spare;
 #[doc(hidden)]
 pub use spare::{has_spare, is_making_a_spare, keep_a_spare_beside};
+pub use spare::{keep_a_spare, load_ahead};
 pub use text::Text;
 #[doc(hidden)]
 pub use watchdog::looks;

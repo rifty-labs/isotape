@@ -735,19 +735,29 @@ scenes! {
     /// be over before it comes to that.
     fn whoever_fills_its_heap_while_others_fill_the_range_for_code_keeps_its_thread() {
         let mark = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB / 8 * 7;
-        // Each can be asked to collect, and does not hear it. The last one passes the mark.
-        let deaf = format!("{}; await host.go(); {ENDLESS}", hold(mark / 4 / STEP + 4));
-        let deaf: Vec<_> = (0..3).map(|_| with_code_and_heap(1, 256, &deaf)).collect();
-        for call in deaf.iter().map(|it| it.waits().unwrap()).collect::<Vec<_>>().iter().zip(&deaf) {
-            call.1.go(*call.0);
+        // Nothing begins any more in a process that has lost a thread.
+        let fills = "await host.go(); const all = []; for (;;) all.push(new Array(1000).fill(1.5))";
+        let neighbour = Actor::of(program(16 * MIB, fills).tenant(2).among_strangers());
+        let call = neighbour.waits().unwrap();
+        // Up to the mark nobody is asked or stopped. Beyond it these can be, and do not hear it: each says so from inside a call
+        // of V8's own code that does not end. So all they have stays.
+        let endless = "[].indexOf.call({ length: 2 ** 53 - 1, get 0() { host.go() } }, 1)";
+        let deaf = format!("{}; {endless}", hold((mark / 3 - 2 * MIB) / STEP));
+        let deaf: Vec<_> = (0..3).map(|_| with_code_and_heap(1, 512, &deaf)).collect();
+        for it in &deaf {
+            it.waits().unwrap();
         }
-        let rest = (mark + 6 * MIB - isotape_core::javascript_code()) / STEP;
-        let last = with_code_and_heap(1, 256, &format!("{}; await host.go()", hold(rest)));
+        assert!(isotape_core::javascript_code() < mark);
+        // This one passes the mark, but not its own part. So it is never stopped, however slow it is.
+        let last = with_code_and_heap(1, 256, "for (;;) { await host.go(); all.push(make(all.length)); all.forEach(use) }");
+        while isotape_core::javascript_code() <= mark {
+            last.go(last.waits().unwrap());
+        }
         last.waits().unwrap();
-        assert!(isotape_core::javascript_code() > mark);
-        let fills = program(16 * MIB, "const all = []; for (;;) all.push(new Array(1000).fill(1.5))");
-        let neighbour = Actor::of(fills.tenant(2).among_strangers());
+        let waits = isotape_core::counts().waits_for_code;
+        neighbour.go(call);
         assert_eq!(neighbour.end_for_good(), ended("memory"));
+        assert_eq!(isotape_core::counts().waits_for_code, waits);
         assert!(isotape_core::javascript_code() > mark);
         for it in &deaf {
             it.run.cancel();

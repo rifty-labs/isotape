@@ -1,5 +1,5 @@
 import { IsotapeError } from "./errors.ts";
-import type { ObjectIds, WorkerProcess } from "./process.ts";
+import type { ObjectIds } from "./process.ts";
 import type { Frame, Session } from "./protocol/index.ts";
 
 /** The pool something belongs to, and the only one whose processes may get it. */
@@ -9,6 +9,12 @@ export interface HeldOwner {
   released(held: Held): void;
 }
 
+/** A process that has something of it. */
+export interface Holder {
+  /** It is to be forgotten there. No message that names it is on its way. */
+  release(held: Held): void;
+}
+
 /**
  * Bytes that go to a process once, before the first run there that needs them, and stay until the service releases
  * them and no run needs them any more.
@@ -16,7 +22,7 @@ export interface HeldOwner {
 export abstract class Held {
   readonly id: number;
   /** Processes that have it. */
-  readonly holders = new Set<WorkerProcess>();
+  readonly holders = new Set<Holder>();
   readonly #owner: HeldOwner;
   #bytes: Uint8Array | undefined;
   /** Runs accepted with it, or given it by a host function, that may still name it to their process. */
@@ -45,6 +51,10 @@ export abstract class Held {
   check(owner: HeldOwner): void {
     if (this.#owner !== owner) throw this.refusal("foreign");
     if (this.#released) throw this.refusal("released");
+  }
+
+  get isReleased(): boolean {
+    return this.#released;
   }
 
   use(): void {

@@ -11,7 +11,7 @@ import { type Link, Run } from "./run.ts";
 import { domainOf, handedBack, MOST_HANDED_BACK, nextStep, type Step, Turns } from "./schedule.ts";
 import { cancelled, type Prepared, Setup } from "./setup.ts";
 import { makeSharedBytes, Shared, type SharedBytes } from "./shared-bytes.ts";
-import { Spare } from "./spare.ts";
+import { type Ahead, Spare } from "./spare.ts";
 import type { Starter } from "./starter.ts";
 import type { Counts, RunResult } from "./types.ts";
 import { numberOf } from "./tenant-number.ts";
@@ -48,6 +48,11 @@ export class Pool implements Owner, HeldOwner {
    */
   readonly #owed = new Set<Run>();
   #spareSoon: NodeJS.Immediate | undefined;
+  /**
+   * What the last tenant that got a new process began with, if that is an environment that is kept ready for new tenants. The next
+   * spare process loads it.
+   */
+  #ahead: Ahead | undefined;
   /** When a run was last given to a process. */
   #lastStart = -Infinity;
   /** Accepted and not settled. */
@@ -154,6 +159,7 @@ export class Pool implements Owner, HeldOwner {
 
   /** The service has released it. Runs accepted with it keep it. */
   released(held: Held): void {
+    if (held === this.#ahead?.state) this.#ahead = undefined;
     this.#ask(() => held.letGo());
     this.update();
   }
@@ -166,6 +172,7 @@ export class Pool implements Owner, HeldOwner {
   close(cancelRuns: boolean): Promise<void> {
     const closing = Promise.withResolvers<void>();
     this.#closing ??= closing;
+    this.#ahead = undefined;
     if (cancelRuns) {
       this.#isCancelled = true;
       this.#keeper?.cancel();
@@ -399,11 +406,15 @@ export class Pool implements Owner, HeldOwner {
     // Node calls hooks of the service on the way.
     if (this.#wantsSpare()) {
       this.step(() => {
-        const spare = new Spare(this.#starter, (broke) => {
+        const spare = new Spare(this.#starter, (broke, had) => {
           this.#spare = undefined;
-          if (broke) this.#spareBrokeAt = performance.now();
+          if (broke) {
+            this.#spareBrokeAt = performance.now();
+            // That environment may be why, and would be loaded again each time. So it waits for another tenant to begin from it.
+            if (had !== undefined && this.#ahead?.state === had) this.#ahead = undefined;
+          }
           this.update();
-        });
+        }, () => this.#ahead);
         this.#spare = spare;
         this.#launch(spare);
       });
@@ -428,12 +439,12 @@ export class Pool implements Owner, HeldOwner {
   }
 
   /**
-   * The spare one, if a run may have it. For a run that is to be alone only if it is up: such a run has been handed back
+   * The spare one, if the first run of a tenant may have it. For a run that is to be alone only if it is up: such a run has been handed back
    * again and again already, and could wait there for one that hangs.
    */
-  #spareFor(isAlone: boolean): Spare | undefined {
+  #spareFor({ request: { environment } }: Run, isAlone: boolean): Spare | undefined {
     const spare = this.#spare;
-    return spare?.isFree && (!isAlone || spare.isReady) ? spare : undefined;
+    return spare?.isFor(environment) && (!isAlone || spare.isReady) ? spare : undefined;
   }
 
   get counts(): Counts {
@@ -491,7 +502,7 @@ export class Pool implements Owner, HeldOwner {
     const isNew = process === undefined;
     if (process === undefined) {
       const domain = domainOf(run.request.tenant, this.#options);
-      const spare = this.#spareFor(isAlone);
+      const spare = this.#spareFor(run, isAlone);
       const { shared, mostTenants, textRoom } = this.#options;
       process = new WorkerProcess(this.#starter, shared, domain, this, spare, isAlone, mostTenants, textRoom);
       if (spare !== undefined) this.#spare = undefined;
@@ -509,6 +520,7 @@ export class Pool implements Owner, HeldOwner {
       run.process = process;
       this.#owed.delete(run);
       this.#turns.started(run);
+      this.#noteAhead(process);
     } catch (error) {
       // Such as a message that is too large. The process has been sent nothing of the run but its
       // state and shared bytes, which stay for the next one. It costs the tenant no turn.
@@ -530,7 +542,27 @@ export class Pool implements Owner, HeldOwner {
   #launch(process: WorkerProcess | Spare): void {
     process.launch();
     // Not if it was ended before it began.
-    if (process.isLaunched) this.#started++;
+    if (!process.isLaunched) return;
+    this.#started++;
+    if (process instanceof Spare) return;
+    // Only now: a run that cannot be sent, or is cancelled while its process waits for a place, drives out nobody.
+    this.#spare?.passOver();
+    this.#noteAhead(process);
+  }
+
+  /**
+   * The next spare one loads what the first run in this process began with. Called whenever that may be known: it is as soon as the
+   * process is launched and has a run. Those that were cancelled before that, or could not be sent, are not among its runs and say nothing.
+   */
+  #noteAhead(process: WorkerProcess): void {
+    if (process.isNoted || !process.isLaunched) return;
+    const [first] = process.runs;
+    if (first === undefined) return;
+    process.isNoted = true;
+    const { environment: state, limits } = first.request;
+    // One that was released serves the runs called before that, and nobody new.
+    const isForNext = state?.isForNewTenants && !state.isReleased && this.#closing === undefined;
+    this.#ahead = isForNext ? { state, limits } : undefined;
   }
 
   /** What becomes of a process that has nothing to do. */
