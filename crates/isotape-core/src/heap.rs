@@ -4378,6 +4378,7 @@ pub(crate) mod tests {
         for i in 0..2 {
             program.collecting();
             assert!(code_opened(start + i * PIECE, PIECE));
+            assert!(program.may_open(PIECE));
             assert_eq!(has_its_turn(), i > 0);
             program.is_collecting.set(false);
             program.wait_for_room_for_code();
@@ -4480,6 +4481,13 @@ pub(crate) mod tests {
         program.collected_once_more(over);
         program.refusal.refused();
         program.collecting();
+        program.collected_once_more(over);
+        assert_eq!(program.waits_for_code.get(), None);
+        over();
+        // Nor are these two in a row: V8 has opened something in between.
+        program.is_collecting.set(false);
+        program.collected_once_more(over);
+        assert!(program.may_open(PIECE));
         program.collected_once_more(over);
         assert_eq!(program.waits_for_code.get(), None);
         over();

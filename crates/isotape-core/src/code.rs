@@ -516,11 +516,8 @@ impl Code {
             place
                 .counts
                 .store(open.saturating_sub(guaranteed), Ordering::Relaxed);
-            let what = if open == 0 {
-                0
-            } else {
-                since | (open / PIECE) as u64
-            };
+            // Nothing at all if it is gone: `since` is 0 whenever another thread can say this.
+            let what = since | (open / PIECE) as u64;
             place.what.store(what, Ordering::SeqCst);
             let now = self.open.load(Ordering::SeqCst);
             if now == open {
