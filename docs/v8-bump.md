@@ -58,8 +58,9 @@ from the libraries to the settings, is that of rusty_v8 at the tag of our crate.
 - `fetch-tools.py` compares every tool with a hash: compiler, libclang and Rust with those in V8's `DEPS`, gn and ninja with
   those in `tools.json`. rusty_v8 itself does not look at them.
 - The build has no network. The libraries come by the commits that rusty_v8 names, its crates by its `Cargo.lock`.
-- Everything is built twice, on two machines, and one byte that differs stops the release. Each of the two writes the hashes of
-  its files into its own log, which no other job can change.
+- Each build is made twice, on two machines, and one byte that differs stops the release. Each of the two writes the hashes of
+  its files into its own log, which no other job can change. The archive of V8's sources is packed once, after the builds, and
+  its tree is compared.
 - Only the last job may write. It is started by hand on `main`, and runs nothing that was built or checked out.
 - GitHub signs which workflow, branch and commit made each file. With `gh` 2.97 or newer, this says whether a file is from that
   workflow on `main`. It looks at the bytes only: a file of an earlier build, or one with the name of another, passes too.
@@ -72,8 +73,8 @@ from the libraries to the settings, is that of rusty_v8 at the tag of our crate.
 
 **What nothing makes sure of**
 
-- Both twins start from the same image of GitHub: what is wrong there is wrong in both. Every program and header that is not named
-  above comes from it, such as Python, the linker, the headers of Linux's C library and, on a Mac, Apple's SDK.
+- Both twins start from the same image of GitHub: what is wrong there is wrong in both. Every program and header that this section
+  does not name comes from it, such as Python, the linker, the headers of Linux's C library and, on a Mac, Apple's SDK.
 - Two things are taken by name or version while the job runs: rustup gets the Rust compiler for rusty_v8's own build script, and
   `apt-get` gets `libglib2.0-dev` with what it needs, which V8's scripts ask for.
 - Between the builds and the release. A job can replace what another job of the same run has uploaded, its twin's files too, and
@@ -89,7 +90,7 @@ In each case the hashes that isotape asks for do not change by themselves.
 1. The newest commit of the branch `<line>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), with the
    line of our crate, such as 15.8. Below Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
    In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`. If our crate is another one
-   than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. Nothing notices an old one.
+   than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. Nothing notices if both are old.
 2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
    than build and portability is a question for the owner of the project.
 3. If `DEPS` is another one than before, V8 may want other libraries than rusty_v8 has: then wait for rusty_v8. If only gn or
@@ -98,7 +99,8 @@ In each case the hashes that isotape asks for do not change by themselves.
 5. After the merge, start the workflow `V8` on `main`. It builds once more and makes the release.
 6. Take the hashes for isotape only from files that the `gh attestation verify` above says yes to, and only if both builds of a
    file wrote its name with the same hash into their logs, in the run that you started in step 5:
-   `gh run view <run> -R rifty-labs/isotape --log | grep ' out/'`.
+   `gh run view <run> -R rifty-labs/isotape --log | grep '  out/'`, with two spaces. GitHub keeps these logs for 90 days. The
+   sources are not in them: `take-source.sh` gets the same ones again.
 
 ### What stays open
 

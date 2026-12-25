@@ -31,6 +31,6 @@ git -C "$work/unpacked" add --all --force
 [ "$(git -C "$work/unpacked" write-tree)" = "$V8_TREE" ] || { echo "the packed sources are not the tree of source.env" >&2; exit 1; }
 rm -rf "${work:?}"
 
-(cd "$release" && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .)
+(cd "$release" && sha256sum -- * > SHA256SUMS)
 cat "$release/SHA256SUMS"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "tag=$TAG" >> "$GITHUB_OUTPUT"; fi

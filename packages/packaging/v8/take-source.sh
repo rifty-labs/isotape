@@ -16,5 +16,3 @@ is() { # what, found, expected
 is "the commit of V8's tag $V8" "$(git rev-parse HEAD)" "$V8_COMMIT"
 git apply --index "$here"/patches/*.patch
 is "the tree of V8 with the patches" "$(git write-tree)" "$V8_TREE"
-number=$(awk '/#define V8_(MAJOR_VERSION|MINOR_VERSION|BUILD_NUMBER|PATCH_LEVEL) /{printf "%s%s", dot, $3; dot = "."}' include/v8-version.h)
-is "the number in v8-version.h" "$number" "$V8"

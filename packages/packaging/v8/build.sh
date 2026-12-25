@@ -28,8 +28,11 @@ name=${name}_release_$target
 rusty=$work/rusty_v8
 git init -q "$rusty"
 cd "$rusty"
-git fetch -q --depth 1 https://github.com/denoland/rusty_v8.git "$RUSTY_V8"
+# By its tag: for a hash GitHub also gives commits that are only in somebody's fork.
+git fetch -q --depth 1 https://github.com/denoland/rusty_v8.git "refs/tags/v$CRATE"
 git checkout -q --detach FETCH_HEAD
+found=$(git rev-parse HEAD)
+[ "$found" = "$RUSTY_V8" ] || { echo "the commit of rusty_v8's tag v$CRATE is $found, and source.env has $RUSTY_V8" >&2; exit 1; }
 # The commit of each library is in the one of rusty_v8. Only V8 is another one.
 git config submodule.v8.update none
 ./tools/clone_submodules.sh

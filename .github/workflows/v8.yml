@@ -10,7 +10,7 @@ on:
   # So that a change of the build is tried before it is merged. Nothing is released then. Only branches with this in their
   # name: every other one would build V8 too as soon as it takes in a `main` with a new V8.
   push:
-    branches: ["*v8-build*"]
+    branches: ["**v8-build**"]
     paths:
       - ".github/workflows/v8.yml"
       - "packages/packaging/v8/**"
@@ -106,7 +106,7 @@ jobs:
         run: |
           tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
           if grep -qxF "refs/tags/$TAG" <<< "$tags"; then
-            echo "::error::There is a tag $TAG already. Another build of the same V8 needs another TAG in source.env."
+            echo "::error::There is a tag $TAG already. If an earlier run has published it and stopped then, look at that release as step 6 of docs/v8-bump.md says. Another build of the same V8 needs another TAG in source.env."
             exit 1
           fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -124,8 +124,8 @@ jobs:
           A build of V8 for isotape. **This is no release of isotape**, and nothing here is meant for others to use.
 
           V8's own sources and four small patches of Deno, none of ours, built by `.github/workflows/v8.yml` at the commit
-          named below. Everything was built twice, on two machines, with the same bytes as the result. The files `sources_….txt`
-          name the commit of each library. More in `docs/v8-bump.md`. Whether a file is from that workflow on `main`:
+          named below. Each build was made twice, on two machines, with the same bytes as the result; the sources of V8 were
+          packed once, and compared with its tree. The files `sources_….txt` name the commit of each library. More in `docs/v8-bump.md`. Whether a file is from that workflow on `main`:
 
           ```
           gh attestation verify <file> -R rifty-labs/isotape --signer-workflow rifty-labs/isotape/.github/workflows/v8.yml --source-ref refs/heads/main
