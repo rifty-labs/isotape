@@ -899,6 +899,70 @@ scenes! {
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
+    /// Texts of 135,000 characters fill half of their pieces, and those of 4000 move to new pages. Each program makes both in
+    /// turn and drops them, inside of one call that does not end when it is told to.
+    fn stopped_programs_that_take_in_their_shares_again_and_again_leave_a_neighbour_its_room() {
+        let fill = |mib: usize| format!("for (let i = 0; i < {mib} * 32; i++) {{
+            const some = new Array(1000);
+            for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+            all.push(some);
+        }}");
+        let neighbour = Actor::start(144 * MIB, &format!("const all = []; {}
+            for (let round = 0; await host.go(); round++) {{
+                for (let i = 0; i < 500; i++) {{
+                    const some = new Array(1000);
+                    for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                    all[(round * 500 + i) % all.length] = some;
+                }}
+            }}", fill(100)));
+        let mut call = neighbour.waits().unwrap();
+        let code = format!("const all = []; {}
+            const text = (size, count) => {{
+                const it = '[' + (JSON.stringify('a'.repeat(size)) + ',').repeat(count) + '0]';
+                it.indexOf('~');
+                return it;
+            }};
+            const both = [text(135_000, 300), text(4000, 9000)];
+            const texts = Array.from({{ length: 1_000_000 }}, (_, i) => both[i % 2]);
+            await host.go(); return texts.forEach(JSON.parse)", fill(30));
+        let hostile: Vec<_> = (0..19).map(|_| Actor::start(128 * MIB, &code)).collect();
+        let calls: Vec<_> = hostile.iter().map(|it| it.waits().unwrap()).collect();
+        let open = isotape_core::heap_range().1;
+        for (program, call) in hostile.iter().zip(calls) {
+            program.go(call);
+        }
+        // Until they are inside of that call.
+        while isotape_core::heap_range().1 < open + 19 * 20 * MIB {
+            std::thread::yield_now();
+        }
+        for program in &hostile {
+            program.run.cancel();
+        }
+        let mut hostile: Vec<_> = hostile.into_iter().map(|it| (Some(it.run), it.says)).collect();
+        // A thread that is said to be lost may still be at work.
+        let (mut lost, mut rounds_after) = (0, 0);
+        while rounds_after < 100 {
+            neighbour.go(call);
+            call = neighbour.waits().unwrap();
+            hostile.retain_mut(|(run, says)| loop {
+                match says.try_recv() {
+                    Ok(Said::Ended(_)) => *run = None,
+                    Ok(Said::Call(_)) => panic!("it waits for the test"),
+                    Ok(Said::Leaving(_)) => {
+                        lost += 1;
+                        return false;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return false,
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                }
+            });
+            if hostile.is_empty() {
+                rounds_after += 1;
+            }
+        }
+        assert_eq!(lost, 19, "none of them has stopped");
+    }
+
     /// V8 makes these pairs without a look at the order to stop. They are new objects first, in pages it has. It opens
     /// the pages they move to while it collects garbage, and that cannot be refused.
     fn what_moves_to_new_pages_after_the_stop_is_bounded() {

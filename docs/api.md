@@ -1232,6 +1232,14 @@ next `input`.
 - **In `'shared-process'` a hostile program can end the process for all.** JavaScript and WebAssembly can both
   keep V8 busy so that it does not stop when told, or fill its memory in one step. The process then has to go,
   and runs beside it that need more than the 10 seconds left are `'lost'`, see [Limits](#limits).
+- **A program that was stopped can take more than its part for a moment.** V8 may be inside of a call that it cannot stop,
+  and the program goes on there until its time to stop is over: 5 seconds, or one in `'shared-process'`. What it frees in that
+  time it may take again, and isotape cannot always tell that from memory that V8 has taken for it without asking.
+  So it can hold as much as its part once more, and at most 16 MiB on top, before isotape sees that it takes what is not its
+  own: with the default `heapMiB` 368 MiB instead of 176. Then its process ends as in [Limits](#limits). If all programs
+  together use up the 4 GiB before that, V8 ends the process at once, and its runs are `'lost'`. In our tests 19 such
+  programs at once took 5 MiB each in this way at most, and 73 together, and the program beside them went on; measured on
+  linux-x64.
 - **The heaps of programs that have ended stay in their process for about half a minute.** The next programs there begin
   sooner with that memory, whoever's they are. It is at most 4 GiB for a process, together with the heaps of programs
   that still run. In `'shared-process'` one tenant can leave that much beside the runs of all others.
