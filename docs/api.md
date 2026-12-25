@@ -698,6 +698,10 @@ Whole numbers:
 - The arguments of all host calls in flight together stay under `valueBytes` too; a call that would pass it
   waits, as with `hostCalls`. **It does not bound the sum over a run:** a program that sends one value after
   another keeps your event loop busy until it reaches its processor time, and other runs feel it.
+- **Your service reads one value in one go, so a high `valueBytes` lets one program hold your event loop for that long,**
+  and every tenant waits, in both placements. As a hint: on GitHub's runners the slowest kinds, such as objects whose
+  names are all different, took 2 to 4 ms for each MiB of `valueBytes`. That is up to about 30 ms with the
+  default, and seconds with 1 GiB. The output of a program becomes text in one go too, up to `outputBytes`.
 - `valueBytes` does not apply to `input` or to what your functions return; those only have to fit the
   program's memory, and each into one message of at most 2032 MiB. A larger one counts as a value that
   cannot cross; send such data with `shareBytes`, in parts. Keep a single array or object below 16 million
