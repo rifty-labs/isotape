@@ -152,8 +152,8 @@ export interface IsotapeOptions {
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
   work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, also while it is idle, and
-  [an eighth of the heap of your service](#placement) for all processes; and for a moment as
-  much again, of texts that had to leave while the process was still reading them; and the answers of
+  [an eighth of the heap of your service](#placement) for all processes; for a moment, outside of that heap, up to 8 MiB more for each process, or 64 MiB
+  with `'shared-process'`, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
   [large bytes](#large-bytes) for each run lie in a file instead, and do not wait for the program. An answer is
@@ -1529,12 +1529,15 @@ next `input`.
   one with the most gives way first, with its texts not used for the longest time. So a tenant with ever new texts takes at most an eighth
   from the others, and then pushes out its own. If nobody has more than an eighth, the texts not used for the longest time leave, whoever they belong to.
   No run fails for it: a text that has left is sent and compiled again. Texts of runs on their way to a process come on top here too.
-- **One customer with many tenant names** can push out more than an eighth, since isotape does not know that they belong together. To push out the text
-  of an active tenant with at most an eighth, it has to bring as much as the whole room holds between two runs of that tenant, and again before each
-  further one. That run then takes longer by the time to send and compile its program, some milliseconds for 50 KB and more for a larger one. No run
-  is lost. The same goes for the 64 MiB of one shared process. A larger heap for Node makes the room larger, and a bound
-  on `code` and `modules` in your service makes it more work to fill. If you give one customer many names, bound how many.
-  With a process for each tenant, idle ones end after `idleProcessMs`, and their texts leave the room with them.
+- **One customer with many tenant names** can push out more than an eighth, since isotape does not know that they belong together. The text of an active
+  tenant with at most an eighth leaves only if others use as much text as the whole room holds between two of its runs. That is less work than it
+  sounds: the texts need not be new, and runs of programs that are kept already count as use, so about eight names with an eighth each are enough.
+  And each module counts 4 KiB, however small it is. A customer that goes on like that makes the other tenant's program be sent
+  and compiled again at each run. That takes some milliseconds for 50 KB and more for a larger one, and counts toward `cpuMs` and `wallMs`. The same goes
+  for the 64 MiB of one shared process. With a process for each tenant, a customer who keeps as many names busy as there are places can also take the
+  [place of an idle process](#is-maxprocesses-too-small), and the next run of that tenant waits for a new one.
+  **What helps:** bound how many names one customer has, and for each program the size of `code` and `modules` and the number of modules. A larger heap for Node makes the room
+  larger. With a process for each tenant, idle ones end after `idleProcessMs`, and their texts leave the room with them.
 - What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
   but not what. To somebody who knows how large a program is, the size can be a hint. With the default placement it can
   notice this only of the room for all processes, when that is full.
