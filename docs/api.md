@@ -149,7 +149,8 @@ export interface IsotapeOptions {
 - **Memory of your service.** At most about `maxRuns × 2 × (valueBytes + outputBytes)` for what programs
   send: arguments of calls in flight, results and output. With the defaults that is 576 MiB. On top come your
   own data on the way to programs: inputs, `code` and `modules` of each run that waits or is at
-  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process, and for a moment as
+  work, up to 8 MiB of source texts for each tenant of each process, at most 64 MiB for a process and
+  [an eighth of the heap of your service](#placement) for all processes, and for a moment as
   much again, of texts that had to leave while the process was still reading them; and the answers of
   at most `hostCalls` calls for each run, some until the run ends. A program that computes takes no answers, and isotape gives its process
   only the first 4 MiB and the answer that passes them. The others wait in your service, and count as calls in flight. Up to 64 MiB of
@@ -1198,6 +1199,7 @@ gets it once and keeps the compiled form for that tenant. There is no separate "
 nothing to free: the store has a fixed size, 8 MiB of source texts for each tenant in each process, and texts not used
 for the longest time leave it first. One that comes back is sent and compiled again. A text counts more than its
 size: by 4 KiB, or by twice the length of the tenant's name if that is more. For `'shared-process'` see also [there](#placement).
+There is also [one bound for all processes together](#placement), because your service keeps a copy of each text.
 
 The compiled form is made after the second run of a text in a process, when you have the result already. It holds the
 functions that run had called; V8 compiles others when they are first called, in each run. For a program that runs once
@@ -1432,8 +1434,17 @@ next `input`.
 - Texts do not count there while a run that names them is on its way to the process. They come on top, at most those of
   `maxRuns` runs, and push out no other tenant's; in the 8 MiB of their own tenant they do count. isotape does not limit
   how large `code` and `modules` are, so check that before you call `run`.
+- **All processes together, with either placement:** your service keeps a copy of each text that a process has, to recognize it when it comes
+  again. These copies have room for an eighth of the heap that Node allows your service, in all `Isotape` objects of a
+  thread together. With 4 GiB of heap that is 512 MiB; `v8.getHeapStatistics().heap_size_limit` says how much heap there is, and
+  `node --max-old-space-size` changes it. A character takes one byte, or two if the text has one beyond U+00FF, and each text counts 4 KiB
+  more, or twice the length of the tenant's name. When the room is full, texts of the tenant that has the most in all processes
+  leave first, those not used for the longest time before its others. So a tenant with ever new texts pushes out its own and not those of tenants that have
+  less. No run fails for it: a text that has left is sent and compiled again, which takes time. If all
+  others have little and the room is still full, that happens at each run of the one with the most. Texts of runs on their way to a process come on top here too.
 - What a tenant can still notice: that its own texts have left, and from that about how much the others have brought,
-  but not what. To somebody who knows how large a program is, the size can be a hint.
+  but not what. To somebody who knows how large a program is, the size can be a hint. With the default placement it can
+  notice this only of the room for all processes, when that is full.
 - A [prepared environment](#prepared-environment) and [shared bytes](#shared-bytes) go to a process once for all tenants.
   Whoever gets the same handle as another may notice that it was used there before. If that must not be, give each
   tenant a handle of its own.

@@ -13,6 +13,7 @@ import { Session } from "../src/protocol/index.ts";
 import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 import { numberOf } from "../src/tenant-number.ts";
+import type { TextRoom } from "../src/text-room.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -55,6 +56,10 @@ export function broken(pool: Pool): string[] {
     must(child.outbox.waiting.length <= 1, "the spare process is sent something");
     must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepsReady, "there is a spare process where there may be none");
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
+  }
+  const keptIn = new Map<unknown, number>();
+  for (const room of new Set(processes.map((process) => process.state.room))) {
+    must(isInOrder(room, keptIn), "the service counts its texts wrong, or has more than its room");
   }
   for (const process of processes) {
     const { predecessor, successor, isLaunched, isLeaving, idle, taken } = process;
@@ -288,6 +293,7 @@ export function broken(pool: Pool): string[] {
     }
     must(named.size === 0, "a run waits to be sent, and its text is not there");
     must(kept === texts.size, "a text is in the store, and its tenant does not have it");
+    must((keptIn.get(process) ?? 0) === kept, "the service counts other texts of a process than that keeps");
     must(bytes === textBytes, "the texts have another size than is counted");
     must(bytes <= TEXT_BYTES, "texts stay beyond the store");
     const heldIds = new Set([...held.keys()].map(({ id }) => id));
@@ -326,6 +332,21 @@ export function broken(pool: Pool): string[] {
   must(taking > 0 || placed.size >= maxRuns || !isAsked, "all processes take no more runs, and one waits for them");
   must(processes.length + state.setups.size + spares === 0 || state.isLooking, "nothing looks for processes that are late");
   return wrong;
+}
+
+/** Whether its sums are right and whoever has the most is found first. Notes in `keptIn` how many texts each process has. */
+function isInOrder({ most, state: { bytes, shares, heap } }: TextRoom, keptIn: Map<unknown, number>): boolean {
+  let sum = 0;
+  for (const { texts } of shares.values()) {
+    for (const [{ size }, process] of texts) {
+      sum += size;
+      keptIn.set(process, (keptIn.get(process) ?? 0) + 1);
+    }
+  }
+  const isRight = ({ tenant, texts, bytes, rank, place }: (typeof heap)[number], i: number) =>
+    shares.get(tenant) === heap[i] && place === i && [...texts.keys()].reduce((sum, { size }) => sum + size, 0) === bytes &&
+    rank >= bytes && (i === 0 || heap[(i - 1) >> 1]!.rank >= rank);
+  return sum === bytes && bytes <= most && heap.length === shares.size && heap.every(isRight);
 }
 
 /** So many processes, and one more where one may stand ready: that one, or the one that ends because it was given away. */
