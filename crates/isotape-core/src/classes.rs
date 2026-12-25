@@ -467,6 +467,12 @@ mod tests {
         in_a_run(
             || {},
             |scope, control| {
+                // The pages that V8 fills before a program starts never move, and have room left. This takes it: each prototype
+                // has a class of its own, and so has what inherits from it.
+                run(
+                    scope,
+                    "globalThis.kept = Array.from({ length: 5000 }, () => Object.create({}))",
+                );
                 // Two kinds in turn, with the same names in another order.
                 let program = "Array.from({ length: 24 }, (_, i) => (i % 2 ? { a: i, b: 'x' } : { b: i, a: 'x' }))";
                 let list = run(scope, program);
@@ -487,13 +493,21 @@ mod tests {
                 assert!(message == usual);
                 // The list, 24 objects, and the two names of each kind.
                 assert_eq!((known, places), (24 - 2 * 5, 25 + 2 * 2));
-                for at in 0..places {
+                // The first is the list. Its class has been there since before the program.
+                let mut stayed = Vec::new();
+                for at in 1..places {
                     let (message, (known, _, has_moved)) = read(0, Some(at));
                     assert!(message == usual, "{at}");
-                    assert!(has_moved, "{at}");
                     // What has moved is not found again, and learned once more.
                     assert!(known >= 4, "{at}: {known}");
+                    if !has_moved {
+                        stayed.push(at);
+                    }
                 }
+                assert!(
+                    stayed.is_empty(),
+                    "no class moved at {stayed:?} of {places}"
+                );
             },
         );
     }
