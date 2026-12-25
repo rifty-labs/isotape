@@ -8,6 +8,9 @@ const pick = (all) => all[below(all.length)];
 let calls = 0;
 const runs = () => ++calls;
 
+// V8's own, no code of a program.
+const ofStack = Object.getOwnPropertyDescriptor(new Error(), "stack").get;
+
 const names = ["a", "b", "id", "name", "price", "__proto__", "constructor", "toString", "", "é", "я", "\ud800", "01", "-1", "n".repeat(70)];
 const plain = [
   () => below(100),
@@ -65,6 +68,9 @@ const refused = [
   (it) => (it[Symbol()] = 1),
   (it) => define(it, 0, { get: runs }),
   (it) => Error.captureStackTrace(it),
+  (it) => { Error.captureStackTrace(it); define(it, "stack", {}); },
+  (it, key) => { Error.captureStackTrace(it); delete it.stack; define(it, key, { get: ofStack }); },
+  (it, key) => { it[key] = [1, 2]; Error.captureStackTrace(it[key]); define(it[key], 1, { get: ofStack }); },
   (it) => Object.setPrototypeOf(it, {}),
   (it, key) => (it[key] = runs),
   (it, key) => (it[key] = Symbol()),
@@ -113,7 +119,8 @@ const ways = [
 ];
 const change = (all, it) => {
   if (Object(it) !== it) return;
-  const keys = Reflect.ownKeys(it).filter((key) => typeof key === "string");
+  // Of the global object no name that this script needs itself.
+  const keys = it === globalThis ? [] : Reflect.ownKeys(it).filter((key) => typeof key === "string");
   try {
     pick(all)(it, keys.length ? pick(keys) : "a");
   } catch {
@@ -124,7 +131,8 @@ const change = (all, it) => {
 // Objects made alike, each inside the next. The innermost is read when none of the others has been read to its end.
 const chain = () => {
   const spoil = pick(pick([odd, refused]));
-  const key = pick(["last", "last", "inner"]);
+  // Of many names: only the first getter or setter under a name leads to a class that objects share.
+  const key = pick(["last" + below(30), "last" + below(30), "inner"]);
   let it = null;
   for (let i = 4 + below(9); i > 0; i--) {
     it = { a: 1, inner: it };
