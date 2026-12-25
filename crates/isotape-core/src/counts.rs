@@ -286,8 +286,12 @@ fn is_taken(source: &v8::script_compiler::Source, used: &AtomicU32, refused: &At
 pub(crate) fn script_form(
     script: &v8::UnboundScript,
 ) -> Option<v8::UniqueRef<v8::CachedData<'static>>> {
-    OWN_FORMS_MADE.fetch_add(1, Relaxed);
     script.create_code_cache()
+}
+
+/// It is there for the other isolates.
+pub(crate) fn own_form_made() {
+    OWN_FORMS_MADE.fetch_add(1, Relaxed);
 }
 
 /// What V8 has compiled of the module of `script` until now.

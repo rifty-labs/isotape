@@ -95,7 +95,7 @@ fn json_can_be_replaced_frozen_and_looked_at_like_the_rest() {
         // A function is no value that can leave a program.
         let code =
             "Object.defineProperty(JSON, 'parse', { enumerable: true }); export default JSON";
-        run(&format!("{first} {code}")).assert_error("TypeError: ");
+        run(&format!("{first} {code}")).assert_error("TypeError: `parse` is a function.");
     }
 }
 

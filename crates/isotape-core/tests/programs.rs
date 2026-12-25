@@ -301,6 +301,24 @@ fn a_call_whose_place_v8_does_not_know_has_none() {
         assert_eq!(lines.next(), Some(&*format!("at {name} ({script})")), "{stack}");
         assert!(!stack.contains(":1:1)"), "{stack}");
     }
+    // The stack ends in a function of ours, and the line of that is left out.
+    for (source, name) in [
+        (
+            "// one\nclass A { toJSON() { return JSON.stringify(this) } }\nexport default JSON.stringify(new A())",
+            "toJSON",
+        ),
+        (
+            "// one\nconst again = () => JSON.parse('1', again);\nexport default again()",
+            "again",
+        ),
+    ] {
+        let stack = stack(source);
+        assert!(
+            stack.starts_with(&format!("at {name} (main.js)\n")),
+            "{stack}"
+        );
+        assert!(!stack.contains("isotape/"), "{stack}");
+    }
     // Printed while the stack is still full. The first of these calls have no room for `console.log` itself.
     for printed in ["error", "new Error('mine')"] {
         let ended = run(&format!(

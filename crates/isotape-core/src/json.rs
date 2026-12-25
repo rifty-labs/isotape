@@ -98,6 +98,7 @@ pub(crate) fn make_form(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
     let form = counts::script_form(&script)?;
     // Another isolate may have been faster.
     let _ = FORM.set(form.to_vec());
+    counts::own_form_made();
     Some(())
 }
 

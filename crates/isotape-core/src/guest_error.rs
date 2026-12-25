@@ -195,6 +195,8 @@ fn stack(
         // V8 found no room for this one either.
         && !(place.position == Some((1, 1))
             && calls.first().is_some_and(|first| first.position.is_none()))
+        // The stack was full in a function of ours.
+        && !(place.is_ours(scope) && calls.first().is_some_and(|first| first.is_ours(scope)))
     {
         place.append_to(&mut stack, scope);
     }
