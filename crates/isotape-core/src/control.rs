@@ -505,6 +505,7 @@ impl Control {
 
     /// Ends the run, on its own thread. From here on nothing can stop it.
     pub(crate) fn finish(&self) -> Result<Finish, Late> {
+        self.memory.javascript.goes();
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
         let mut state = self.lock();

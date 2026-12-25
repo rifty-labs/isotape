@@ -747,9 +747,15 @@ fn in_isolate(
                 None => ended,
             };
             running.complete(ended, &finish);
+            let code = &control.memory.javascript;
+            if forms.is_some() {
+                // That takes a while.
+                code.stays();
+            }
             running.say_end(body);
             if let Some(forms) = forms {
                 forms.make(scope);
+                code.goes();
                 malloc::uncounted(|| running.outlet.back());
             } else {
                 modules::texts_came(scope);

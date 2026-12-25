@@ -1603,7 +1603,7 @@ next `input`.
   of the others do not fit together, or if what is free is in pieces too small for a long function, a program can end with
   `'memory'` within its part, and its process ends as after any program that cannot be stopped.
   The same can happen to a program that finds no room while it is within 16 MiB of its own `heapMiB`: it is told to stop and does not wait. And
-  it can happen if several programs compile regular expressions with many MiB of machine code at the same moment, since V8 does not
+  it can happen if a program compiles a regular expression with many MiB of machine code, or several do at the same moment: one can need more than 80 MiB in one piece, and V8 does not
   hear while it compiles one. Each time that a program finds no room, now and then also for something else on its heap, it waits up to half a second for those that were told to stop, or for one that
   takes its room first, also for another tenant's. That counts for its own `wallMs`.
   And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count with

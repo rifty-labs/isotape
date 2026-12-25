@@ -719,6 +719,44 @@ mod tests {
         run(&other, 2);
     }
 
+    /// That can take longer than others can wait for the room. The watchdog does not know the program any more, so it has to
+    /// know that this does not go yet.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn machine_code_does_not_go_before_the_form_is_made() {
+        if !is_alone("modules::tests::machine_code_does_not_go_before_the_form_is_made") {
+            return;
+        }
+        /// Says how much is about to go.
+        struct Goes(mpsc::Sender<(&'static str, bool)>);
+        impl Outlet for Goes {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                self.0.send(("ended", code::tests::going() > 0)).unwrap();
+            }
+            fn back(&self) {
+                self.0.send(("back", code::tests::going() > 0)).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        // V8 makes machine code for an expression when it is used once more.
+        let text = KeptText::from(
+            "const it = /a+b/; for (let i = 0; i < 9; i++) it.test('aab'); export default 7",
+        );
+        let says = || {
+            let (says, hears) = mpsc::channel();
+            crate::start(Program::new(text.clone()), Goes(says)).unwrap();
+            hears.iter().collect::<Vec<_>>()
+        };
+        assert_eq!(says(), [("ended", true)]);
+        assert_eq!(says(), [("ended", false), ("back", true)]);
+        assert_eq!(says(), [("ended", true)]);
+    }
+
     /// Its isolate would keep what it has of that until the form is made, and nobody could stop it.
     #[test]
     #[cfg(feature = "ptrcomp")]

@@ -23,8 +23,9 @@
 //! own functions, which it copies there once. Of the range V8 itself leaves up to 16 MiB empty if there is a multiple of 4 GiB
 //! in it, and on arm64 the few at its end that its jumps do not reach.
 //!
-//! One regular expression can need 25 MiB in one piece, and more takes V8 too much working memory. It hears nothing while it
-//! compiles one. So a few programs that do so at the same moment can fill the reserve, also after they were told to stop.
+//! One regular expression can need more than 80 MiB in one piece, which is more than the reserve, and most need far less. V8 hears
+//! nothing while it compiles one. So a few programs that do so at the same moment, or a single one, can fill the reserve, also after they
+//! were told to stop.
 //!
 //! **It is addresses that run out, not bytes.** V8 gives a function its own steps of [`PIECE`] if it is longer than half
 //! of one, and leaves the rest of the last step empty. V8 tells us the bytes of all such functions of a program
@@ -37,7 +38,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
@@ -118,8 +119,9 @@ pub(crate) struct Code {
     open: AtomicUsize,
     guaranteed: AtomicUsize,
     asked: AtomicU8,
-    /// Its part of [`LOST`], or [`GONE`].
-    lost: AtomicUsize,
+    is_lost: AtomicBool,
+    /// Its part of [`GOING`].
+    going: AtomicUsize,
 }
 
 /// Not since there was room.
@@ -134,12 +136,9 @@ const CANNOT_COLLECT: u8 = 3;
 /// What all programs have, in bytes of addresses, and above that a number: see [`ROOM`].
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
-/// What programs have of that whose threads are lost. The watchdog no longer knows them, and nothing can be done about it
-/// before the process ends. For a moment it is less than nothing if one comes back while it is counted here.
-static LOST: AtomicIsize = AtomicIsize::new(0);
-
-/// The isolate is gone, so the thread came back. It is not lost any more, whoever is about to say so.
-const GONE: usize = usize::MAX;
+/// What programs have of that which have come to their end, and whose isolates are about to go. All else stays for now, whether the
+/// watchdog knows the program or not.
+static GOING: AtomicUsize = AtomicUsize::new(0);
 
 /// Where the first whole step of the range starts. 0 until V8 has reserved it.
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -196,7 +195,8 @@ fn steps(start: usize, len: usize) -> Option<std::ops::Range<usize>> {
     let from = start
         .checked_sub(range)
         .filter(|_| range != 0 && start < END.load(Ordering::Relaxed))?;
-    Some(from / PIECE..(from + len).div_ceil(PIECE).min(OWNERS.len()))
+    let all = (END.load(Ordering::Relaxed) - range) / PIECE;
+    Some(from / PIECE..(from + len).div_ceil(PIECE).min(all))
 }
 
 /// V8 takes `len` bytes from `start`, for `program` if there is one on this thread. Whether they are in the range.
@@ -433,29 +433,34 @@ impl Code {
                 .compare_exchange(ASKED, HAS_COLLECTED, Ordering::Release, Ordering::Relaxed);
     }
 
-    /// Its thread is lost, and most likely never gives back what it has. Can be called more than once.
+    /// Its thread is lost, and most likely never gives back what it has. It can even open more. Can be called more than once.
     pub(crate) fn lose(&self) {
-        self.lose_with(self.open.load(Ordering::Relaxed));
+        self.is_lost.store(true, Ordering::Relaxed);
+        self.stays();
     }
 
-    fn lose_with(&self, open: usize) {
-        let is_first = self
-            .lost
-            .compare_exchange(0, open, Ordering::Relaxed, Ordering::Relaxed);
-        if is_first.is_ok() {
-            // In this order: whoever sees it here counts it nowhere else.
-            LOST.fetch_add(open as isize, Ordering::Release);
+    /// The program has come to its end, and its isolate goes next. Not if its thread is lost: then another one says the end.
+    pub(crate) fn goes(&self) {
+        if self.is_lost.load(Ordering::Relaxed) {
+            return;
         }
+        let open = self.open.load(Ordering::Relaxed);
+        // In this order: whoever takes it back finds it there.
+        GOING.fetch_add(open, Ordering::Relaxed);
+        let before = self.going.swap(open, Ordering::Release);
+        GOING.fetch_sub(before, Ordering::Relaxed);
+    }
+
+    /// Its isolate does not go yet.
+    pub(crate) fn stays(&self) {
+        GOING.fetch_sub(self.going.swap(0, Ordering::Relaxed), Ordering::Release);
     }
 
     /// Its isolate is gone, and its pages with it.
     pub(crate) fn end(&self, slot: usize) {
-        let lost = self.lost.swap(GONE, Ordering::Relaxed);
-        if lost != 0 && lost != GONE {
-            // Before its room is there for others: see `look`.
-            LOST.fetch_sub(lost as isize, Ordering::Relaxed);
-        }
+        // In this order: see `look`.
         self.set(0);
+        self.stays();
         has_taken(slot);
         if MARKED[slot].load(Ordering::Relaxed) == 0 {
             return;
@@ -482,7 +487,7 @@ fn take_off(owner: &AtomicU8, mark: u8) {
 /// The system fills closed ones with zeros on Linux, and V8 never leaves the first two words of a piece at zero: there are its
 /// flags and its number. macOS may leave them as they were for a while. Then the count stays the most it can be.
 fn large_steps(slot: usize) -> usize {
-    let start = START.load(Ordering::Relaxed);
+    let start = START.load(Ordering::Acquire);
     let (mut is_closed, mut is_large, mut found) = (false, false, 0);
     for (step, owner) in OWNERS.iter().enumerate() {
         let mark = owner.load(Ordering::Relaxed);
@@ -552,83 +557,73 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
     } else {
         PATIENCE_WITHOUT_ROOM
     };
-    // Neither lost, which is counted in `LOST`, nor about to go.
-    let stays = |run: &Running| {
-        run.control.memory.javascript.lost.load(Ordering::Relaxed) == 0
-            && !run.control.leaves_soon(now, patience)
-    };
-    loop {
-        // In this order: whoever is lost by then is not counted among the others too.
-        let lost = LOST.load(Ordering::Acquire);
-        // Those that stay, with what each has. Read once for all that follows.
-        let codes: Vec<_> = (runs.iter().zip(&asked))
-            .filter(|(run, _)| stays(run))
-            .map(|(run, asked)| {
-                let code = &run.control.memory.javascript;
-                (run, code, *asked, code.open.load(Ordering::Acquire))
-            })
-            .collect();
-        let all: usize = codes.iter().map(|(.., has)| has).sum();
-        if all.saturating_add_signed(lost) <= MARK {
-            return again;
-        }
-        // Of these, whoever can be stopped. One that an exception has ended hears no order any more.
-        let (running, holds): (Vec<_>, Vec<_>) = (codes.iter())
-            .filter(|(run, ..)| !run.control.is_stopped())
-            .map(|&(run, code, asked, has)| {
-                let holds = Holds {
+    // Those that have more than their part, the first to go first. Nobody if there is enough without those that go anyway.
+    let in_turn = || {
+        let (mut running, mut holds) = (Vec::new(), Vec::new());
+        let mut goes = 0;
+        for (run, asked) in runs.iter().zip(&asked) {
+            let code = &run.control.memory.javascript;
+            // A lost one stays, and nothing can be done about it. One that goes is in `GOING`.
+            if code.is_lost.load(Ordering::Relaxed) || code.going.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            let has = code.open.load(Ordering::Acquire);
+            if run.control.leaves_soon(now, patience) {
+                goes += has;
+            } else if !run.control.is_stopped() {
+                // One that an exception has ended hears no order any more.
+                holds.push(Holds {
                     tenant: run.control.memory.tenant(),
                     counts: has.saturating_sub(code.guaranteed.load(Ordering::Relaxed)),
                     gains: has,
-                };
-                ((run, code, asked), holds)
-            })
-            .unzip();
+                });
+                running.push((run, code, *asked));
+            }
+        }
+        // In this order: what is gone meanwhile is taken off twice, and not left in.
+        goes += GOING.load(Ordering::Acquire);
+        if self::open().saturating_sub(goes) <= MARK {
+            return Vec::new();
+        }
+        let in_turn = choose::largest(&holds, usize::MAX);
+        in_turn.into_iter().map(|at| running[at]).collect()
+    };
+    loop {
+        let before = in_turn();
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::has_measured();
-        // These were read one after the other. If nobody has come back, all of them still stay and each has what it had, they had
-        // that at the same moment. And if there was much room, who has been asked is asked again before anybody is stopped.
-        // Those that are lost first: whoever is lost instead of one that has come back does not stay.
-        let has_changed = |&(run, code, _, has): &(&Arc<Running>, &Code, _, usize)| {
-            !stays(run) || code.open.load(Ordering::Acquire) != has
+        // The programs are read one after the other, and go on meanwhile. So one that has less than another could seem to have the
+        // most, or one could be stopped for what is gone. Whoever goes first both times has to. The numbers may change: others
+        // open something all the time. And if there was much room, who has been asked is asked again before anybody is stopped.
+        let in_turn = in_turn();
+        let [before, first] = [&before, &in_turn].map(|them| them.first().copied());
+        let Some((first, _, first_asked)) = first else {
+            return again;
         };
-        if LOST.load(Ordering::Acquire) < lost
-            || codes.iter().any(has_changed)
-            || rooms() != had_room
-        {
+        if before.is_none_or(|(run, ..)| !Arc::ptr_eq(run, first)) || rooms() != had_room {
             return again;
         }
-        let has_time_to_ask = open <= WAIT_BELOW && !is_in_a_hurry;
-        // All that have more than their part.
-        let in_turn = choose::largest(&holds, usize::MAX);
-        let Some(&first) = in_turn.first() else {
-            return again;
-        };
-        let (first, _, first_asked) = running[first];
-        if has_time_to_ask {
+        if open <= WAIT_BELOW && !is_in_a_hurry {
             // Whoever was asked before has its time first.
             let has_time = |run: &Running| {
                 let at = run.control.asked_at();
                 // If that is not known, it was collecting for another reason when it was asked, and now does so for this.
                 at.is_none_or(|at| now < at + TO_COLLECT)
             };
-            if (running.iter()).any(|(run, _, asked)| *asked == ASKED && has_time(run)) {
+            if (in_turn.iter()).any(|(run, _, asked)| *asked == ASKED && has_time(run)) {
                 return again;
             }
             // Told to stop while it collects, a program with a large heap could be lost, and among strangers the process with
             // it. So somebody else is asked.
-            let next = in_turn
-                .iter()
-                .map(|&at| running[at])
-                .find(|(run, _, asked)| {
-                    *asked == NOT_ASKED && !run.control.garbage.may_take_long()
-                });
+            let next = in_turn.iter().find(|(run, _, asked)| {
+                *asked == NOT_ASKED && !run.control.garbage.may_take_long()
+            });
             if first_asked != HAS_COLLECTED
                 && let Some((run, code, _)) = next
             {
                 code.ask();
                 return Look {
-                    asks: Some(run.clone()),
+                    asks: Some(Arc::clone(run)),
                     ..again
                 };
             }
@@ -686,6 +681,11 @@ pub(crate) mod tests {
         reserved(START, RANGE_BYTES);
         Code::default().set(MARK - 8 * PIECE);
         at(0)
+    }
+
+    /// How many steps are about to go.
+    pub(crate) fn going() -> usize {
+        GOING.load(Ordering::Relaxed) / PIECE
     }
 
     /// The slot of the program that takes room now.
@@ -1288,22 +1288,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_a_lost_thread_has_counts_once_and_until_its_isolate_is_gone() {
+    fn what_a_program_has_counts_as_going_from_its_end_until_its_isolate_is_gone() {
         if !is_alone(
-            "code::tests::what_a_lost_thread_has_counts_once_and_until_its_isolate_is_gone",
+            "code::tests::what_a_program_has_counts_as_going_from_its_end_until_its_isolate_is_gone",
         ) {
             return;
         }
         let code = Code::default();
         code.set(3 * PIECE);
+        code.goes();
+        code.goes();
+        assert_eq!(going(), 3);
+        // A compiled form is made first.
+        code.stays();
+        assert_eq!(going(), 0);
+        code.goes();
+        assert_eq!(going(), 3);
+        // Its thread does not come so far.
         code.lose();
-        code.lose();
-        assert_eq!(LOST.load(Ordering::Relaxed), 3 * PIECE as isize);
+        assert_eq!(going(), 0);
+        // Another one says its end.
+        code.goes();
+        assert_eq!(going(), 0);
         code.end(1);
-        assert_eq!((LOST.load(Ordering::Relaxed), open()), (0, 0));
-        // It came back while the watchdog gave it up, and that had read what it had.
-        code.lose_with(3 * PIECE);
-        assert_eq!(LOST.load(Ordering::Relaxed), 0);
+        assert_eq!((going(), open()), (0, 0));
+        let code = Code::default();
+        code.set(3 * PIECE);
+        code.goes();
+        code.end(1);
+        assert_eq!((going(), open()), (0, 0));
     }
 
     /// Not much has to be free for that.
@@ -1416,26 +1429,6 @@ pub(crate) mod tests {
         assert!(!are_over[0] && are_over[1] != are_over[2], "{are_over:?}");
     }
 
-    /// Another thread says that it is lost, and it comes back at the same moment.
-    #[test]
-    fn what_comes_back_before_it_is_counted_as_lost_does_no_harm() {
-        if !is_alone("code::tests::what_comes_back_before_it_is_counted_as_lost_does_no_harm") {
-            return;
-        }
-        reserved(START, RANGE_BYTES);
-        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
-        code_of(&runs[0]).ask();
-        code_of(&runs[0]).has_collected();
-        let lost = Code::default();
-        lost.lost.store(8 * MIB, Ordering::Relaxed);
-        lost.end(3);
-        look(&runs, Instant::now());
-        assert_eq!(are_over(&runs), [false]);
-        LOST.fetch_add(8 * MIB as isize, Ordering::Relaxed);
-        look(&runs, Instant::now());
-        assert_eq!(are_over(&runs), [true]);
-    }
-
     /// Also if another one takes all that at once.
     #[test]
     fn whoever_gives_back_its_code_while_the_watchdog_looks_is_not_stopped_for_it() {
@@ -1484,6 +1477,43 @@ pub(crate) mod tests {
         assert_eq!(are_over(&runs), [false, false]);
         look(&runs, Instant::now());
         assert_eq!(are_over(&runs), [false, true]);
+    }
+
+    /// They could open something each time that it looks, and it would never come to stop one.
+    #[test]
+    fn whoever_goes_first_goes_also_if_others_have_more_by_then() {
+        if !is_alone("code::tests::whoever_goes_first_goes_also_if_others_have_more_by_then") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [
+            with_code(1, 1, 0, MARK / MIB),
+            with_code(2, 1, MARK / MIB, 1),
+        ];
+        have_collected(&runs);
+        let grows = runs[1].clone();
+        ONCE_MEASURED.set(Some(Box::new(move || code_of(&grows).set(2 * MIB))));
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [true, false]);
+    }
+
+    /// Its thread is still in one long call of V8. The watchdog does not have it among its programs any more.
+    #[test]
+    fn what_a_lost_program_opens_after_that_counts_too() {
+        if !is_alone("code::tests::what_a_lost_program_opens_after_that_counts_too") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let runs = [with_code(1, 1, 0, half), with_code(2, 1, half, half - 4)];
+        have_collected(&runs);
+        let lost = with_code(3, 1, 2 * half - 4, 1);
+        code_of(&lost).lose();
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [false, false]);
+        code_of(&lost).set(8 * MIB);
+        look(&runs, Instant::now());
+        assert_eq!(are_over(&runs), [true, false]);
     }
 
     /// What it had before it collected is no reason to stop it.
