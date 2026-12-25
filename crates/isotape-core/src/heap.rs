@@ -346,8 +346,9 @@ impl Claim {
         let mut let_go = Some(let_go);
         // What was nobody's when the run had tried all it can to make that less, and `GIVEN_UP` before it did. `None` also if
         // it may have tried too early.
-        // Known gap, for which there is no test: a program gets pages from V8's store and gives them back before it was
-        // counted. Both numbers are the same then, though the store is not empty. It waits until one of them changes.
+        // Known gap, for which there is no test: both numbers can be the same though the store is not empty. A program gets
+        // pages from it and gives them back before it was counted. Or V8 opens as much for a collection of garbage as it leaves
+        // after it, and the program is charged for the same as before. The run waits until one of the numbers changes.
         let mut tried = None;
         let mut heap = lock();
         loop {
@@ -1630,15 +1631,17 @@ mod tests {
         assert_eq!(crate::counts().isolates - before, 2);
     }
 
+    /// Says so to another thread of the test, also if the test fails on the way. Else that one would go on for ever.
+    struct Over<'a>(&'a AtomicBool);
+
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Whether it begins before it has to be woken. If it goes to sleep, it is cancelled.
     fn begins_without_sleep(run: &Claim) -> bool {
-        /// Also if the test fails on the way. Else the other thread would go on for ever.
-        struct Over<'a>(&'a AtomicBool);
-        impl Drop for Over<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
         let (is_over, sleeps) = (AtomicBool::new(false), AtomicBool::new(false));
         thread::scope(|threads| {
             let _over = Over(&is_over);
@@ -1750,6 +1753,7 @@ mod tests {
         let (looks, has_let_go) = (AtomicUsize::new(0), AtomicBool::new(false));
         let is_over = AtomicBool::new(false);
         thread::scope(|threads| {
+            let _over = Over(&is_over);
             // It cannot begin. The third time it looks it is cancelled.
             threads.spawn(|| {
                 while !is_over.load(Ordering::Relaxed) {
@@ -1759,9 +1763,7 @@ mod tests {
             });
             let is_cancelled = || looks.fetch_add(1, Ordering::Relaxed) == 2;
             let let_go = || has_let_go.store(true, Ordering::Relaxed);
-            let share = run.take(&Arc::default(), is_cancelled, let_go);
-            is_over.store(true, Ordering::Relaxed);
-            assert!(share.is_none());
+            assert!(run.take(&Arc::default(), is_cancelled, let_go).is_none());
         });
         assert!(has_let_go.into_inner());
     }
