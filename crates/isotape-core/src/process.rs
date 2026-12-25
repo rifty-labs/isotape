@@ -1016,6 +1016,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_a_new_run_takes_of_its_part_is_nothing_on_top() {
+        let (mut bound, now) = (bound(), Instant::now());
+        for runs in 1..20 {
+            let found = Found {
+                excess: 1,
+                held: runs * 2 * MEANWHILE,
+            };
+            let step = bound.step(found, Stopped, false, now).0;
+            assert_eq!(step, Step::Nothing, "{runs}");
+        }
+    }
+
     /// The memory of a run goes a little later than its part of the bound. Nobody goes for that, and the process is not replaced
     /// for it. Then two looks have to find it.
     #[test]
