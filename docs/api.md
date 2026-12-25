@@ -726,8 +726,9 @@ Whole numbers:
   may leave gaps where it had buffers, as a cache does that becomes small, and pays nothing for it. If there is more,
   programs end with `'process-memory'`, one after the other until it fits: first those of the tenant whose buffers and
   gaps are the most above the `buffersMiB` of its runs, and of these the one that keeps the most. A gap counts for the tenant
-  whose blocks keep it, also if the program that made it has ended. When the last of these blocks goes, so does the gap, and nobody pays for it any more. If no tenant is above its part, it is
-  the one with the largest gaps. isotape looks twice before each. While a program is on its way out, for whatever reason, and still
+  that has let go of buffers at this place in memory and still has some there, also if the program that let go has ended. So it does
+  not matter how much a program has taken and given back: memory that is empty goes back to the system, and nobody pays for it. If no tenant is
+  above its part, it is the one that has let go the most between buffers in use, whoever's they are. isotape looks twice before each. While a program is on its way out, for whatever reason, and still
   has its memory, isotape waits before it ends another one, but not if the process takes much more meanwhile. If eight have ended for this and it is still too much, or if nobody has large gaps, all runs
   of the process end so, and the next ones get a new process.
   - While a program that was told to stop does not hear it, the others go on, for the seconds that
@@ -1272,7 +1273,9 @@ next `input`.
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
   of their limits. It holds nobody's place, so nobody's run is ended for it. A run that was on its way to it begins there,
   or goes back to the queue. A process whose runs had to end [all together](#limits) for its memory counts as worn out too.
-- **A tenant can keep a process above [its bound](#limits), by less than 1 GiB:** while one of its programs is on its way out,
+- **A tenant can keep a process above [its bound](#limits), by less than 1 GiB:** counted from the bound at the time when the process
+  passed it, so with the `buffersMiB` of runs that have ended since. More than the sum under
+  [Memory to plan for](#isotape) and this 1 GiB it is never. While one of its programs is on its way out,
   isotape waits before it ends another one for the memory of the process. By ending programs again and again it can have that for as long as you let it run.
   When the process gets 256 MiB more meanwhile, one of its programs is stopped, then another one for the next 256 MiB, and one for each 64 MiB after
   that. After eight of them all runs of the process have to end. If its programs do not hear

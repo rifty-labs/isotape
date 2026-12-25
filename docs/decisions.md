@@ -116,8 +116,9 @@ it has, and stops programs when more than 512 MiB and their `buffersMiB` cannot 
 wrong: twenty honest caches that had become small left 2 GiB between their blocks. So a program may use its own share for
 gaps, and the sum that users plan with stays the same. What threads can keep of freed blocks (#227) is in the sum and has a bound
 of its own, so nobody is stopped for it: whoever filled those blocks may be gone, and a neighbour would pay. Who has to go is decided by tenant, by what it is above its share, and not by
-who has asked last, which a hostile tenant could turn against a neighbour. A gap counts for those whose blocks keep it now, and
-not for who filled the pages once: an honest tenant with much work would else pay for memory that went back long ago. The price: if a hostile tenant takes and lets go,
+who has asked last, which a hostile tenant could turn against a neighbour. A gap counts for those
+who have let go at that place in memory and have a block there now. Counting what a program has let go, by the size of its
+blocks, was tried first: an honest one with much work paid for memory that went back long ago, and one that kept a block between those of others for theirs. The price: if a hostile tenant takes and lets go,
 and a program of another one keeps a few blocks between, maybe without knowing, both are within their share, and then all runs of the process go. That a locked worker may ask costs one descriptor on Linux,
 of its own `/proc/self/status`, opened before the lock, and `pread64` for that alone. On macOS a process may ask for its own footprint (#57).
 

@@ -143,7 +143,7 @@ impl Place {
     }
 }
 
-/// What the programs of a tenant have let go in each place that are gone: at most [`RUN`], however many they were.
+/// What the programs of a tenant have let go in each place that are gone, all together.
 #[derive(Default)]
 pub(crate) struct Past(Table<AtomicU32>);
 
@@ -155,9 +155,9 @@ impl Past {
             for (at, place) in places {
                 let (_, let_go) = place.read();
                 if let_go > 0.0 {
-                    let before = self.0.get_or_make(piece * PIECE + at);
-                    let sum = f64::from(before.load(Ordering::Relaxed)) + let_go;
-                    before.store(sum.min(RUN as f64) as u32, Ordering::Relaxed);
+                    let sum = self.0.get_or_make(piece * PIECE + at);
+                    let before = sum.load(Ordering::Relaxed);
+                    sum.store(before.saturating_add(let_go as u32), Ordering::Relaxed);
                 }
             }
         }
@@ -588,6 +588,15 @@ mod tests {
         let picture = draw(&[&keeps, &idles], &past);
         assert_eq!(of_tenant(&picture, 1), (63, 63));
         assert_eq!(of(&picture, &keeps), (63, 0));
+
+        // Nor does it count for more beside another tenant that has filled the same places once.
+        let other = program(2);
+        take(&other, all.clone());
+        free(&other, all);
+        take(&other, one_in_each(2000, 1000, 64 * MIB));
+        let picture = draw(&[&keeps, &other], &past);
+        let [ours, others] = [1, 2].map(|tenant| picture.of_tenant(tenant).keeps);
+        assert!((ours / others - 1.0).abs() < 0.05, "{ours} {others}");
 
         // And no more when that one has let go too.
         free(&keeps, one_in_each(0, 1000, 64 * MIB));
