@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
@@ -101,6 +102,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// Just below the heap limit very short ones can be enough, such as `new Array(3000).fill(1.5)`:
     /// V8 collects garbage so often there. Such a thread may be busy for minutes, and may end.
     ///
+    /// It also comes for a run that has not begun, if V8 finds no room for its isolate. That run ends as "not begun", or
+    /// as "input too large" if its [`Snapshot`] was being loaded.
     /// With [`Lost::UnknownOwner`] no program is lost. Then it comes instead of [`worn_out`](Self::worn_out), which would have
     /// nobody to name, and the process has to end all the same.
     ///
@@ -240,7 +243,7 @@ fn held_by(program: &Program) -> Held {
 /// ```
 pub fn warm_up() -> Result<(), Error> {
     start_engine()?;
-    threads::run(Box::new(|| {
+    let make = || {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
         {
@@ -251,8 +254,9 @@ pub fn warm_up() -> Result<(), Error> {
             let _ = json::make_form(scope);
         }
         heap::give_up(isolate);
-    }))
-    .map_err(|error| Error::System("a thread", error))
+    };
+    threads::run(Box::new(move || isolate::for_no_run(make)))
+        .map_err(|error| Error::System("a thread", error))
 }
 
 /// V8 and the two threads that every run needs. Does nothing if they are there.
@@ -276,6 +280,9 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Box<dyn Outlet>,
     is_setup: bool,
+    /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
+    /// lost then, another process can take the run.
+    is_at_work: AtomicBool,
 }
 
 impl Running {
@@ -296,24 +303,40 @@ impl Running {
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Box::new(outlet),
             is_setup,
+            is_at_work: AtomicBool::new(false),
         }))
     }
 
     /// Its share of the heap. If programs that go on have too much of it, or the process is about to end, nothing may
     /// begin, and nothing need begin that was cancelled: that is reported then.
-    pub(crate) fn share(&self) -> Option<Rc<Share>> {
+    pub(crate) fn share(self: &Arc<Self>) -> Option<Rc<Share>> {
         self.share_or(|| ())
     }
 
     /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
-    fn share_or(&self, let_go: impl FnOnce()) -> Option<Rc<Share>> {
+    fn share_or(self: &Arc<Self>, let_go: impl FnOnce()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        match self.claim.take(&self.control.memory, is_cancelled, let_go) {
+        // It may make an isolate, so that V8 gives back memory.
+        let take = || self.claim.take(&self.control.memory, is_cancelled, let_go);
+        match isolate::guarded(self, take) {
             Ok(share) => return Some(share),
             Err(Refused::NotBegun) => self.end_unstarted(Outcome::NotBegun),
             Err(Refused::NoRoom) => self.end_unstarted(Outcome::NoRoom),
         }
         None
+    }
+
+    /// From here on no other process can take it.
+    pub(crate) fn begins(&self) {
+        self.is_at_work.store(true, Ordering::Relaxed);
+    }
+
+    /// `body` loads its state. If that finds no place here, it may find none in another process either.
+    fn loads_state<R>(&self, body: impl FnOnce() -> R) -> R {
+        self.is_at_work.store(true, Ordering::Relaxed);
+        let result = body();
+        self.is_at_work.store(false, Ordering::Relaxed);
+        result
     }
 
     /// Nothing of it has run, for the reason `outcome`, unless it was stopped before.
@@ -368,13 +391,23 @@ impl Running {
         // First: whoever has a lock of ours may wait for one of V8's that this thread keeps.
         // Also if the end was reported before: what the thread holds is lost all the same.
         self.leave(why);
+        if !self.is_at_work.load(Ordering::Relaxed) {
+            return self.end_unstarted(Outcome::NotBegun);
+        }
         if let GivenUp::Now(finish) = self.control.give_up() {
             self.end(&finish);
         }
     }
 
     fn leave(&self, why: Lost) {
-        heap::leave(|| self.outlet.leaving(why));
+        let say = || self.outlet.leaving(why);
+        match why {
+            // Its thread may come back, or there is none.
+            Lost::DidNotStop | Lost::UnknownOwner => heap::leave(say),
+            Lost::OutOfMemory | Lost::ArrayTooLong | Lost::StackFull => {
+                heap::leave_with_a_lost_thread(say)
+            }
+        }
     }
 
     /// The program goes on, and nothing begins any more in this process: V8 has room for what those add that run, and
@@ -512,7 +545,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     };
     // Not for one that still waits: there can be many of them, and none has done anything.
     malloc::may_fill_its_cache();
-    isolate::guarded(&running, || {
+    let has_isolate = isolate::guarded(&running, || {
         let (mut isolate, start) = match spare {
             Some(spare) => {
                 let (context, blank) = spare.give_to(&share);
@@ -521,15 +554,26 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 (isolate, Start::Open(context))
             }
             None => {
+                let is_cancelled = || running.control.is_stopped();
+                // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
+                // be about to close what the isolate made ahead had in it. That is little, and leaves enough on one side of it.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
+                    && !spare::wait_until_it_is_gone()
                 {
-                    // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
-                    // be about to close what that isolate had in it. That is little, and leaves enough on one side of it.
-                    spare::wait_until_it_is_gone();
+                    heap::wait_until_it_is_said(is_cancelled);
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
                 }
-                let room = Room::make(&share);
-                let isolate = RunIsolate::new(&program, running.clone(), share.clone());
+                let Some(room) = Room::make(&share, is_cancelled) else {
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
+                };
+                let make = || RunIsolate::new(&program, running.clone(), share.clone());
+                let isolate = match program.snapshot {
+                    None => make(),
+                    Some(_) => running.loads_state(make),
+                };
                 (isolate, Start::Made(room))
             }
         };
@@ -538,7 +582,11 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         if let Some(body) = ended {
             running.say_end(body);
         }
+        true
     });
+    if !has_isolate {
+        return None;
+    }
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
     // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
@@ -602,8 +650,9 @@ fn in_isolate(
     let is_open = matches!(start, Start::Open(_));
     let context = match (&start, &program.snapshot) {
         (Start::Open(context), _) => v8::Local::new(scope, context),
-        (Start::Made(_), Some(_)) => malloc::uncounted(|| {
-            counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
+        (Start::Made(_), Some(_)) => running.loads_state(|| {
+            malloc::uncounted(|| counts::context_from_a_state(scope))
+                .expect("a snapshot has a context at index 0")
         }),
         (Start::Made(_), None) => counts::context(scope),
     };
@@ -629,6 +678,7 @@ fn in_isolate(
     scope.set_slot(Modules::new(&program.modules, Some(base)));
     scope.set_slot(Rc::new(Shapes::default()));
     let mut body = Vec::with_capacity(SMALL);
+    running.begins();
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
     let input = match input {
@@ -1066,6 +1116,7 @@ pub(crate) mod tests {
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
             outlet: Box::new(Line(said)),
             is_setup: false,
+            is_at_work: AtomicBool::new(true),
         });
         (running, hears)
     }
@@ -1276,12 +1327,28 @@ pub(crate) mod tests {
         assert!(began && matches!(outcome, Outcome::Limit(isotape_protocol::Limit::Memory)));
     }
 
+    /// The others wait for a thread that may come back, as for any other.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_that_did_not_stop_is_no_lost_thread() {
+        if !is_alone("run::tests::a_program_that_did_not_stop_is_no_lost_thread") {
+            return;
+        }
+        let (running, _hears) = running(0);
+        for (why, is_lost) in [
+            (Lost::DidNotStop, false),
+            (Lost::UnknownOwner, false),
+            (Lost::StackFull, true),
+        ] {
+            running.leave(why);
+            assert_eq!(heap::tests::has_lost_a_thread(), is_lost, "{why:?}");
+        }
+    }
+
     /// A setup has no input, and the service takes no such answer for one.
     #[test]
-    fn what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup() {
-        if !is_alone(
-            "run::tests::what_is_lost_before_it_began_had_an_input_too_large_or_was_a_setup",
-        ) {
+    fn what_is_lost_before_its_program_begins_says_how_far_it_was() {
+        if !is_alone("run::tests::what_is_lost_before_its_program_begins_says_how_far_it_was") {
             return;
         }
         struct End(mpsc::Sender<Vec<u8>>);
@@ -1296,11 +1363,15 @@ pub(crate) mod tests {
                 unreachable!()
             }
         }
-        // As on the wire: the limit `memory`, and an input that is too large.
-        for (is_setup, outcome) in [(true, &[2, 0][..]), (false, &[4])] {
+        // As on the wire: the limit `memory`, an input that is too large, and not begun.
+        for (is_setup, is_at_work, outcome) in [
+            (true, true, &[2, 0][..]),
+            (false, true, &[4]),
+            (false, false, &[8]),
+        ] {
             let (says_end, end) = mpsc::channel();
             let limits = Limits::default();
-            Running::accept(
+            let running = Running::accept(
                 &limits,
                 Held::default(),
                 Account::default(),
@@ -1308,9 +1379,12 @@ pub(crate) mod tests {
                 End(says_end),
                 Grace::USUAL,
             )
-            .unwrap()
-            .lose(Lost::OutOfMemory);
-            assert!(end.recv().unwrap().starts_with(outcome), "{is_setup}");
+            .unwrap();
+            if is_at_work {
+                running.begins();
+            }
+            running.lose(Lost::OutOfMemory);
+            assert!(end.recv().unwrap().starts_with(outcome), "{outcome:?}");
         }
     }
 
@@ -1473,6 +1547,11 @@ pub(crate) mod tests {
     /// tests of this one want to run programs.
     pub(crate) fn is_alone(name: &str) -> bool {
         is_alone_with(name, engine::abort, || ())
+    }
+
+    /// The same with another end of the process than to abort.
+    pub(crate) fn is_alone_and_dies_by(name: &str, die: fn(&str) -> !) -> bool {
+        is_alone_with(name, die, || ())
     }
 
     /// The same, with a flag of V8 that ours do not have.

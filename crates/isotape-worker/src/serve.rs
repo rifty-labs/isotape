@@ -208,7 +208,7 @@ pub fn serve(
     // It reads how many processors there are, and the lock forbids to open files.
     static WORKER: OnceLock<&'static Worker> = OnceLock::new();
     isotape_core::keep_a_spare(|why| {
-        // It is there before the first run, and so before the first isolate made ahead.
+        // It is there before anything makes an isolate.
         if let Some(worker) = WORKER.get() {
             worker.leave(why);
         }

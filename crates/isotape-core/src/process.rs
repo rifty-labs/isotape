@@ -140,6 +140,11 @@ static HERE: Mutex<Here> = Mutex::new(Here {
     allowed: 0,
 });
 
+/// See [`heap::get_ready`]: the end of a run whose thread is lost takes this lock.
+pub(crate) fn get_ready() {
+    drop(lock(&HERE));
+}
+
 fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
