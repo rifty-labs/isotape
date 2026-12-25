@@ -133,8 +133,8 @@ for that program. The worker begins each run whose share is free, whichever came
 - It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
 - If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
 - V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
-  waits 250 ms and then ends as "no room". The isolate made ahead of the next run is let go for that too. Until it is gone those 250 ms do
-  not begin: if a state is just being loaded into it, that has to end first. If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+  waits 250 ms and then ends as "no room". The isolate made ahead of the next run goes for
+  that too, and is waited for in the same way, also if a state is still being loaded into it. If no program goes on, nobody else could have the pages, and it waits for them without that bound.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do

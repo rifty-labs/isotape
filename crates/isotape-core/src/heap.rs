@@ -211,7 +211,8 @@ static CHANGED: Condvar = Condvar::new();
 static ENOUGH_BELOW: AtomicUsize = AtomicUsize::new(0);
 
 /// For how long a run waits beside programs that go on, for memory that nobody needs any more: pages that V8 has yet to
-/// close, or isolates of runs that have ended meanwhile. Far more than either takes. If it is not there by then, a
+/// close, isolates of runs that have ended meanwhile, or the one that no run waits for. More than any of them takes: the last
+/// has to be loaded first if that is under way, and the slowest state we built took 0.18 seconds. If it is not there by then, a
 /// program may have it, which can last as long as that one. [`waits_in_vain`](crate::Counts::waits_in_vain) says how often
 /// that was so. No test of this module depends on how long that is: there it is
 /// over in a moment, and a wait that lost its bound would never be.
@@ -380,7 +381,6 @@ impl Claim {
     ///
     /// - while a [`Hold`] is there that is older;
     /// - for the isolates of runs that had ended before this one was accepted;
-    /// - for the isolate that no run waits for, if the room is short: it has to go then;
     /// - for V8 to close pages that nobody needs, if no program goes on that could have them instead;
     /// - for those pages, and for isolates of runs that ended later, for [`FREED_WITHIN`] at most.
     ///
@@ -429,21 +429,14 @@ impl Claim {
                     self.is_no_longer_awaited(&mut heap);
                     return Err(Refused::NoRoom);
                 }
-                if spare::is_on_its_way() {
-                    // A load that is under way can take longer than that moment, and no program has the room it is in.
-                    // So the moment begins when that isolate is gone.
-                    until = None;
-                    at_most = Some(FREED_WITHIN);
-                } else {
-                    let now = Instant::now();
-                    let until = *until.get_or_insert(now + FREED_WITHIN);
-                    if until <= now {
-                        self.is_no_longer_awaited(&mut heap);
-                        counts::waited_in_vain();
-                        return Err(Refused::NoRoom);
-                    }
-                    at_most = Some(until - now);
+                let now = Instant::now();
+                let until = *until.get_or_insert(now + FREED_WITHIN);
+                if until <= now {
+                    self.is_no_longer_awaited(&mut heap);
+                    counts::waited_in_vain();
+                    return Err(Refused::NoRoom);
                 }
+                at_most = Some(until - now);
             }
             if may_begin {
                 let given_up = GIVEN_UP.load(Ordering::Relaxed);
@@ -2181,51 +2174,19 @@ pub(crate) mod tests {
         assert_eq!((heap.awaited, heap.taken, heap.claimed), (0, 0, 0));
     }
 
-    /// That isolate is no program that goes on, so nobody is sent away for it, however long it takes to go.
+    /// A state that another tenant chose may still be loading into it, and that takes as long as the machine makes it.
     #[test]
-    fn a_run_waits_until_a_spare_isolate_that_has_its_room_is_gone() {
-        if !is_alone("heap::tests::a_run_waits_until_a_spare_isolate_that_has_its_room_is_gone") {
+    fn a_run_waits_for_a_spare_isolate_for_a_moment_only() {
+        if !is_alone("heap::tests::a_run_waits_for_a_spare_isolate_for_a_moment_only") {
             return;
         }
         let (_claim, program) = running(64 * MIB);
         let kept = ROOM - program.addresses - 1024 * MIB;
         assert_eq!(may_open(RANGE_BYTES, kept), Some(true));
-        let waits = accepted(1024 * MIB + PIECE);
         spare::tests::pretend_one();
-        let is_cancelled = AtomicBool::new(false);
-        let looks = AtomicUsize::new(0);
-        let take = |waits: &Claim| {
-            let is_cancelled = || {
-                looks.fetch_add(1, Ordering::Relaxed);
-                is_cancelled.load(Ordering::Relaxed)
-            };
-            waits.take(&Arc::default(), is_cancelled, || ()).map(drop)
-        };
-        // It looks again each time that a run would be sent away.
-        let has_waited = |run: &thread::ScopedJoinHandle<_>| {
-            looks.store(0, Ordering::Relaxed);
-            while looks.load(Ordering::Relaxed) < 10 {
-                assert!(!run.is_finished(), "it did not wait");
-                thread::yield_now();
-            }
-        };
-        thread::scope(|threads| {
-            let run = threads.spawn(|| take(&waits));
-            has_waited(&run);
-            assert!(spare::tests::has_to_go());
-            // Who no longer needs it does not wait for the load.
-            is_cancelled.store(true, Ordering::Relaxed);
-            assert_eq!(run.join().unwrap(), Err(Refused::NotBegun));
-            is_cancelled.store(false, Ordering::Relaxed);
-
-            let waits = accepted(1024 * MIB + PIECE);
-            let run = threads.spawn(move || take(&waits));
-            has_waited(&run);
-            STEPS.fetch_sub(1, Ordering::Relaxed);
-            spare::tests::pretend_none();
-            assert_eq!(run.join().unwrap(), Ok(()));
-        });
-        assert_eq!(counts::counts().waits_in_vain, 0);
+        assert_eq!(begins(&accepted(1024 * MIB + PIECE)), Err(Refused::NoRoom));
+        assert!(spare::tests::has_to_go());
+        assert_eq!(counts::counts().waits_in_vain, 1);
     }
 
     /// Pages are open that belong to nobody, as far as we know. V8 may close them, or a program has them.
