@@ -532,3 +532,40 @@ fn proves_itself() -> bool {
     }
     seen
 }
+
+#[cfg(test)]
+mod tests {
+    use std::mem::MaybeUninit;
+
+    use super::*;
+    use crate::run::tests::is_alone;
+
+    /// V8's allocator writes `next` where its own header has it. If this fails after an update of V8, compare `Dispatch`
+    /// with `allocator_dispatch.h`.
+    #[test]
+    fn a_table_ends_for_v8_where_it_ends_for_us() {
+        if !is_alone("malloc::source::tests::a_table_ends_for_v8_where_it_ends_for_us") {
+            return;
+        }
+        /// A table with memory behind it that nobody has a reason to write to. It is empty, as V8 fills only empty places.
+        #[repr(C)]
+        struct InFront {
+            table: Dispatch,
+            behind: [usize; 32],
+        }
+        let in_front = Box::into_raw(Box::new(InFront {
+            // SAFETY: zeros are null pointers and `None`.
+            table: unsafe { MaybeUninit::zeroed().assume_init() },
+            behind: [0; 32],
+        }));
+        // SAFETY: returns the first table, which is never null and never freed.
+        let first = unsafe { first_dispatch() };
+        // SAFETY: a table is the first in there, and stays for ever. The pointer is one to all of it, so that what V8 may
+        // write behind the table is still ours. An empty place gets the function of the table that was first until now.
+        unsafe { insert_dispatch(in_front.cast()) };
+        // SAFETY: V8 writes to a table only while it puts it in, and this one is in.
+        let InFront { table, behind } = unsafe { &*in_front };
+        assert_eq!(table.next, first);
+        assert_eq!(*behind, [0; 32]);
+    }
+}
