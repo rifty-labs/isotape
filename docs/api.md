@@ -127,8 +127,8 @@ export interface IsotapeOptions {
   and give the service a memory limit of its own, such as that of a container.
 - **Processes and threads.** The system allows a user, or a container, only so many together (`ulimit -u`, `TasksMax=` of systemd,
   `pids.max` of a container, `--pids-limit` of Docker). When they are used up, no new worker process starts, and no other
-  program of that user either. An honest worker process has up to 23 threads, one for each run that it may have at a time, and for a moment up to 64 more for
-  programs that have just ended. As a rule it is far fewer. A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks at least four times a second, at moments that a program cannot foresee, and ends a worker process with more than
+  program of that user either. An honest worker process has up to 23 threads, one for each run that it may have at a time, and up to 64 more on
+  which programs that are over are taken down. Those for runs stay for the next ones. As a rule it is far fewer. A program that has broken out of V8 can start more. So the [starter](#life-cycle) looks at least four times a second, at moments that a program cannot foresee, and ends a worker process with more than
   128 threads and 4 for each run: more than 160 with the defaults, or 256 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
   **What stays open:** between two looks such a program can start as many as the system allows. A start of a process that is refused then is
   tried again for one to two seconds, so as a rule it only takes longer. But if another worker process needs a new thread in that

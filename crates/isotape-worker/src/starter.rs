@@ -342,7 +342,8 @@ impl Starter {
             .err()
             .map(|error| io::Error::other(error.to_string()));
         for (&number, worker) in &mut self.workers {
-            if self.out_of_control.contains_key(&number) {
+            // It is on its way out, and the reason for that is known.
+            if self.killed_here.contains(&number) {
                 continue;
             }
             let system::Held { bytes, threads } = match system::held_by(worker.id()) {

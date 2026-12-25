@@ -1167,6 +1167,29 @@ ctypes.CDLL(None).syscall(SYS_exit, 0)
     fs::remove_file(script).unwrap();
 }
 
+/// Each of its threads starts the next one and ends. So whoever goes through a list of them finds that all have ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_whose_threads_take_turns_does_not_pass_for_one_that_ends() {
+    let relay = r#"exec /usr/bin/python3 -I -c '
+import _thread, ctypes
+def turn():
+    _thread.start_new_thread(turn, ())
+turn()
+ctypes.CDLL(None).syscall(SYS_exit, 0)
+'"#
+    .replace("SYS_exit", &libc::SYS_exit.to_string());
+    let script = script("threads-in-turn", &relay);
+    let mut starter = Starter::new(&script);
+    for number in 1..=8 {
+        let _worker = starter.start(number);
+        let ended = starter.line();
+        let headless = format!(r#"{{"ended":{number},"code":null,"signal":9,"headless":"#);
+        assert!(ended.starts_with(&headless), "{ended}");
+    }
+    fs::remove_file(script).unwrap();
+}
+
 /// On Linux one that has ended has no memory any more. So it has to end between the look and the answer.
 #[cfg(target_os = "linux")]
 #[test]

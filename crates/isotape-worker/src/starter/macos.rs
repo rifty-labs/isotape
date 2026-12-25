@@ -94,8 +94,9 @@ fn threads_of(process: u32) -> io::Result<u64> {
         let mut about: libc::proc_taskinfo = std::mem::zeroed();
         let into = (&raw mut about).cast();
         match libc::proc_pidinfo(process as c_int, libc::PROC_PIDTASKINFO, 0, into, SIZE) {
-            SIZE => Ok(about.pti_threadnum as u64),
-            _ => Err(io::Error::last_os_error()),
+            SIZE => u64::try_from(about.pti_threadnum).map_err(io::Error::other),
+            ..=0 => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("what it has of threads has another size")),
         }
     }
 }

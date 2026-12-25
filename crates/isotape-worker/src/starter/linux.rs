@@ -1,5 +1,6 @@
 //! What the starter asks this system about a worker, and what it says to it about its memory.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -164,14 +165,27 @@ fn held_in(folder: &Path) -> io::Result<Held> {
 /// after that has begun, and can be waited for only a moment later.
 ///
 /// Its first thread alone may have ended, while others go on in one that a program has taken over. The pipes close with the
-/// last one.
+/// last one. And each of the others may start the next one and end, before it is its turn here. But no thread can start
+/// one in a process that is to end. So if none is new after all were seen to end, none goes on.
 pub fn is_ending(process: u32) -> bool {
     let folder = PathBuf::from(format!("/proc/{process}"));
-    let threads = || fs::read_dir(folder.join("task")).into_iter().flatten();
-    is_thread_ending(&folder) == Some(true)
-        && threads()
-            .flatten()
-            .all(|thread| is_thread_ending(&thread.path()) != Some(false))
+    if is_thread_ending(&folder) != Some(true) {
+        return false;
+    }
+    let Ok(threads) = threads_in(&folder) else {
+        return false;
+    };
+    let all_end = (threads.iter()).all(|thread| is_thread_ending(thread) != Some(false));
+    all_end && threads_in(&folder).is_ok_and(|now| now.is_subset(&threads))
+}
+
+/// None if the process is gone.
+fn threads_in(folder: &Path) -> io::Result<HashSet<PathBuf>> {
+    let threads = match fs::read_dir(folder.join("task")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        threads => threads?,
+    };
+    threads.map(|thread| Ok(thread?.path())).collect()
 }
 
 /// None if it is gone. When a whole process is to end, each of its threads is sent a SIGKILL, and it can take a while before
