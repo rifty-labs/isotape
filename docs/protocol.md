@@ -85,7 +85,7 @@ string, or `2` and a double. The outcomes:
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
-| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs | run, if there was another one in the process while it was |
+| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs, or have left it in pieces that are too small | run, if there was another one in the process while it was |
 
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
@@ -128,16 +128,19 @@ So a `start` that fits once those are back waits for them, and its times start a
 `start` that does not fit even then is a bug of the service, and the worker ends loudly.
 
 A program can take more of the 4 GiB than its share while nobody needs that, and only the worker sees it. A run never waits
-for that program. The worker begins each run whose share is free, whichever came first, and otherwise:
+for that program. The worker begins each run whose share is free and that finds a large enough piece, whichever came first, and otherwise:
 
 - It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
 - If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
 - V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
   waits 250 ms and then ends as "no room". The isolate made ahead of the next run goes for
   that too, and is waited for in the same way, also if a state is still being loaded into it. If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+- If there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more, the run
+  ends as "no room" at once. It waits for that only while the isolate made ahead is on its way out, 250 ms at most, and for the isolates of runs that had ended before, as above. Once no other isolate of a run is
+  there it begins all the same.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
-another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
+another process, see `docs/api.md`, "Placement". As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
 not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
 is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
 process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.
