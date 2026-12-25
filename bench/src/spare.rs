@@ -11,7 +11,7 @@ use std::time::Duration;
 use isotape_core::{Counts, KeptText, Limits, Program, Text, counts, has_spare};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::End;
+use crate::engine::{End, Said};
 use crate::machine::command;
 use crate::scenarios;
 use crate::stats::median;
@@ -183,7 +183,9 @@ pub fn serve(id: &str, on: &str, callers: &str, pauses: &str) -> Result<(), Stri
         let program = program();
         let started = sys::now();
         drop(isotape_core::start(program, End(end)).expect("the program can start"));
-        let body = ended.recv().expect("every run has an end");
+        let Ok(Said::Ended(body)) = ended.recv() else {
+            panic!("the program calls nothing, and every run has an end");
+        };
         let took = sys::now() - started;
         assert_eq!(
             body[0],

@@ -368,6 +368,34 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     ended(1, ok);
   },
+  /** Has no room for any run, not even for one that is alone. */
+  "no room": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => ended(run, Uint8Array.of(9)));
+  },
+  /** Never ends its first run, and has no room for any other. */
+  "no room beside": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run > 1 && ended(run, Uint8Array.of(9)));
+  },
+  /** Has no room for a run of which it has called a function. */
+  "no room after a call": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) return;
+      call(run, 1);
+      ended(run, Uint8Array.of(9));
+    });
+  },
+  /** Has no room for the second run, and for no other once the first has ended, which is when the third is cancelled. */
+  "no room after an end": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 2 && ended(run, Uint8Array.of(9)));
+    on(Kind.cancel, (run) => {
+      ended(1, ok);
+      ended(run, Uint8Array.of(9));
+    });
+  },
   /** Hands back every run. */
   "leaves": () => {
     send(Kind.hello, 0, writeHello);

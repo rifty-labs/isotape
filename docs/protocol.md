@@ -85,6 +85,7 @@ string, or `2` and a double. The outcomes:
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
+| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs | run, if there was another one in the process while it was |
 
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
@@ -123,13 +124,22 @@ difference is wasted, and nothing if it is negative. The worker refuses a state 
 until `ended` has arrived and the answers under way to the run are written, and gives a process no run that does not fit. In the worker a share comes back when the isolate
 is gone. That is a little after `ended` was written. If the program did not stop when told, it is a little after its
 thread is back, and if that is lost, only the end of the process gives the share back: see "Leaving".
-So a `start` that fits once those are back waits for them, and its times start after that. Shares are given in
-the order in which the worker has read each `start` whole, so a run waits only for runs whose `start` was there before its
-own. A long `start` can be overtaken on its way, so those can also be runs that were sent later. Mostly they have ended
-by then. But a program can take more of the 4 GiB than its share while nobody needs that. The service does not know of that, so a run can wait until the
-last of those before it is gone. The worker does not say so: the service gives a run its time from then on before it calls
-the process late. A `cancel` ends the wait at once. A `start` that does not fit even then is a bug of the service, and the worker
-ends loudly.
+So a `start` that fits once those are back waits for them, and its times start after that. A `cancel` ends the wait at once. A
+`start` that does not fit even then is a bug of the service, and the worker ends loudly.
+
+A program can take more of the 4 GiB than its share while nobody needs that, and only the worker sees it. A run never waits
+for that program. The worker begins each run whose share is free, whichever came first, and otherwise:
+
+- It waits for the isolates of runs that had ended before the worker read the last of this `start`, as above.
+- If programs that go on have more than their shares, and nothing else is about to come back, the run ends as "no room" at once.
+- V8 closes pages late that nobody needs any more, and an isolate of a run that ended later may be on its way out. For these a run
+  waits 250 ms and then ends as "no room". If no program goes on, nobody else could have the pages, and it waits for them without that bound.
+
+Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
+another process, see `docs/api.md`, "Placement". Later runs go to the one that said "no room" only if there is no other, but they do
+not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
+is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
+process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
 limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
@@ -162,6 +172,7 @@ moment, for either.
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
+| `unknown-owner` | nothing: V8 keeps too much code for calls from WebAssembly to JavaScript, and most of it was made when no program ran, so there is no tenant that `worn-out` could name. That is a mistake in isotape, and none is known |
 
 **Worn out.** Programs that are gone can leave too much in V8 that it never gives back. So far that is the types
 that WebAssembly modules define, the code V8 makes for calls from WebAssembly to JavaScript, working memory, and gaps between its blocks that no other program can
@@ -170,7 +181,8 @@ Then the worker says `worn-out`, maybe when no program runs any more: give me no
 and the worker has no deadline: the runs that have begun have all the time of their limits. What was under way
 begins too, or ends as "not begun" if the types are used up: V8 has room for those of the programs that run, and
 for no more. The service ends the process as soon as nothing is left in it. If a program is lost
-later, `leaving` still comes, and the 10 seconds begin then.
+later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
+comes instead, with the reason `unknown-owner`: there is nobody to name.
 
 The worker also sends `worn-out` just before it stops all its runs because the whole process has too much memory: no
 program is left whose end would help, or eight have ended one by one and it was not enough. See `docs/api.md`, "Limits".
@@ -260,7 +272,7 @@ What each side holds the other to, before it acts on a message:
 | `unknown-tenant` | `worn-out` names a tenant of which the process was sent no run (`WorkerProcess` in `process.ts` checks this) |
 | `call-in-use`, `too-many-calls` | the call's id still waits for an answer; more than `hostCalls` wait. A call waits until the pipe has been given its whole answer: so answers nobody reads or takes cannot pile up |
 | `too-large` | the arguments of all calls that wait take more than `valueBytes` together; so does the result, or output more than `outputBytes`; `leaving` or `back` has a body; a stored state is larger than the setup's `heapMiB` and `buffersMiB` together |
-| `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
+| `out-of-order` | `hello` or `unavailable` after either; `hello`, `leaving` or `worn-out` in the middle of a message that cannot come any more after it; `ended` in the middle of a `call` or a `taken` of the same run, and any of the three in the middle of an `ended`; an outcome of the wrong kind; a thread that goes on after another outcome than 2, 3 or 4; `cancelled` without `cancel`; "nothing ran" (4, 5, 8, 9) after a `call`; calls that were not sent without a `call` before, since the first always has room; "not begun" without `leaving` or `worn-out`; "no room" for a run that was alone there all the time; a second `leaving`; `worn-out` after either; `taken` about a `prepare`, or of more than the answers the pipe was given whole; "limits too small" for a run without an environment, or with needs that its limits meet; anything after `unavailable` |
 
 | The worker (`Session` in `session.rs`; for `prepare`, `read` in `serve.rs`) | |
 |---|---|

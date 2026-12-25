@@ -147,3 +147,14 @@ without room, as with Docker's 64 MiB, bytes go by the pipe as before. macOS has
 The file never gets shorter while its worker lives: a thread that is late would end the process, and the runs of others with
 it. And a place in it is used again only when no thread reads there any more, so the bytes of a program that does not stop
 stay until its thread is back or its process has ended. To give programs the file itself and copy nothing is a step of its own.
+
+## 2026-12-24 The worker says "no room" and never lets a run wait for a program that goes on
+
+Manager, with the same proposal (#161). V8 counts bytes and not addresses, so a program can hold twice its share of the 4 GiB within its limits, and nearly all of it with arrays that it has made shorter, and the
+service cannot know. Runs used to wait in the worker for such a neighbour, one after the other, each for as long as those before
+it. Only the service knows of other processes, so the worker now hands the run back, and it goes on in another one. Refusing the
+neighbour its extra addresses instead would end honest programs with `memory` that have the process nearly to themselves. That a process
+had no room is only a hint for the service: nobody tells it when the program needs the room no more, so a run that can go
+nowhere else asks there again and never waits. Cost: for a run that meets such neighbours up to two vain ways and the start of
+up to two processes, and one more outcome in the protocol. For pages that V8 frees late a run still waits a quarter of a second, a
+guess: our tests count how often that was not enough (`waits_in_vain`), and a service does not see it.

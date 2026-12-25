@@ -34,6 +34,8 @@ pub(crate) struct Budget {
     /// yet. See `pages`, which changes these two under a lock.
     pub(crate) code: AtomicUsize,
     pub(crate) is_gone: AtomicBool,
+    /// Whether V8 gets zeros also where it does not ask for them. Only the isolate's own thread changes it.
+    gives_zeros: AtomicBool,
 }
 
 /// How far V8 is with a request for memory that was refused, one of the values below. Only the
@@ -108,6 +110,7 @@ impl Budget {
             had_paged_buffer: AtomicBool::new(false),
             code: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
+            gives_zeros: AtomicBool::new(true),
         })
     }
 
@@ -117,6 +120,22 @@ impl Budget {
         assert_eq!(self.used(), 0, "a buffer that is no program's");
         self.account.get_or_init(|| account.clone());
         account.has_buffers(self);
+    }
+
+    /// For a program that is not [among strangers](crate::Program::among_strangers): all that was in this process before
+    /// is of its own tenant, or of the worker itself. So V8 may get memory as it is where it asks for some that it fills.
+    pub(crate) fn leave_out_zeros(&self) {
+        self.gives_zeros.store(false, Ordering::Relaxed);
+    }
+
+    /// For memory that `body` asks V8 for and that we fill, or give back unread. No code of the program may run in
+    /// `body`: what V8 asks for there has no zeros either.
+    pub(crate) fn without_zeros<R>(&self, body: impl FnOnce() -> R) -> R {
+        let before = self.gives_zeros.load(Ordering::Relaxed);
+        self.gives_zeros.store(false, Ordering::Relaxed);
+        let result = body();
+        self.gives_zeros.store(before, Ordering::Relaxed);
+        result
     }
 
     /// See [`Refusal::is_last_try`].
@@ -262,8 +281,15 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
         budget.allocate(len, |size| unsafe { libc::calloc(size, 1) })
     }
     unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut c_void {
-        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. V8 calls this only for
-        // buffers it fills itself before the program can read them.
+        // V8 fills these itself before the program can read them, and we have found no place where it leaves a gap. If a
+        // later one does, a program would read there what the process had in this memory before. That is its own
+        // tenant's, unless tenants share the process: then the zeros are worth their time.
+        if budget.gives_zeros.load(Ordering::Relaxed) {
+            // SAFETY: as in `allocate`, whose requirements are the same.
+            return unsafe { allocate(budget, len) };
+        }
+        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. Whoever asked fills it before anybody reads it,
+        // or gives it back unread.
         budget.allocate(len, |size| unsafe { libc::malloc(size) })
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
@@ -294,7 +320,88 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::counts;
+    use crate::engine;
     use crate::holes::{self, Picture};
+    use crate::isolate::{Blank, RunIsolate, watched};
+    use crate::program::Program;
+    use crate::run::tests::on_a_thread;
+    use std::sync::mpsc;
+
+    /// Whether V8 gets bytes that were in a buffer before, where it asks for one that it means to fill: a small one, and
+    /// one of many pages. For far larger ones the system is asked each time, so there is nothing to find.
+    fn has_old_bytes(scope: &mut v8::PinScope<'_, '_>) -> [bool; 2] {
+        [64, 100_000].map(|len| {
+            let fill = |_| {
+                let store = v8::ArrayBuffer::new_backing_store(scope, len);
+                store.iter().for_each(|byte| byte.set(0xaa));
+                store
+            };
+            let mut filled: Vec<_> = (0..9).map(fill).collect();
+            // It stays, else the memory of the others could go back to the system.
+            let _last = filled.pop();
+            drop(filled);
+            let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
+            // SAFETY: only `memcmp` below reads them. For C a byte that nobody has written has some value.
+            let again = |_| unsafe {
+                v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none).unwrap()
+            };
+            let stores: Vec<_> = (0..8).map(again).collect();
+            let zeros = vec![0_u8; len];
+            stores.iter().any(|store| {
+                let data = store.data().unwrap().as_ptr();
+                // SAFETY: both have `len` bytes.
+                unsafe { libc::memcmp(data, zeros.as_ptr().cast(), len) != 0 }
+            })
+        })
+    }
+
+    /// If V8 ever left a gap in a buffer it means to fill, its program would read there what a neighbour had.
+    #[test]
+    fn v8_gets_old_bytes_only_for_a_program_alone_in_its_process() {
+        engine::start(engine::abort);
+        for (is_ahead, is_shared) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (says, said) = mpsc::channel();
+            on_a_thread(move |running| {
+                let mut program = Program::new("");
+                if is_shared {
+                    program = program.among_strangers();
+                }
+                let share = running.share().unwrap();
+                let mut isolate = if is_ahead {
+                    let limits = &program.limits;
+                    let blank = Blank::ahead(limits.heap_bytes, limits.array_buffer_bytes);
+                    RunIsolate::from_blank(blank, &program, running.clone(), share)
+                } else {
+                    RunIsolate::new(&program, running.clone(), share)
+                };
+                v8::scope!(let scope, &mut isolate.isolate);
+                let context = counts::context(scope);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let budget = watched(scope).array_buffers.clone();
+                let before = has_old_bytes(scope);
+                let ours = budget.without_zeros(|| has_old_bytes(scope));
+                says.send([before, ours, has_old_bytes(scope)]).unwrap();
+            });
+            let [before, ours, after] = said.recv().unwrap();
+            // The system's `malloc` on macOS may clear what it gets back, so there one of the two is enough.
+            let is_old = |found: [bool; 2]| {
+                found == [true; 2] || cfg!(target_os = "macos") && found[0] | found[1]
+            };
+            assert!(is_old(ours), "else this test would see none anyway");
+            for found in [before, after] {
+                let is_right = if is_shared {
+                    found == [false; 2]
+                } else {
+                    is_old(found)
+                };
+                assert!(
+                    is_right,
+                    "ahead: {is_ahead}, shared: {is_shared}, {found:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_request_over_the_limit_is_refused_and_not_counted() {

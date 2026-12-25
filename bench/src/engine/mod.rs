@@ -13,7 +13,7 @@
 mod bare;
 mod isotape_core;
 
-pub use isotape_core::End;
+pub use isotape_core::{End, Said};
 
 use std::hint::black_box;
 use std::io::{self, BufRead, Write};

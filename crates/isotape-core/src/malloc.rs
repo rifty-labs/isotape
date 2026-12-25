@@ -183,17 +183,17 @@ pub(crate) fn each_block(show: &mut dyn FnMut(Block)) {
 }
 
 /// Who has the most of it. Of two with the same the one with the higher number, so that it does not depend on chance.
-pub(crate) fn most(tenants: impl IntoIterator<Item = (u32, usize)>) -> Option<u32> {
+pub(crate) fn most<T: Copy + Ord>(tenants: impl IntoIterator<Item = (T, usize)>) -> Option<T> {
     let most = tenants
         .into_iter()
         .max_by_key(|&(tenant, amount)| (amount, tenant));
     most.map(|(tenant, _)| tenant)
 }
 
-/// Whose program runs on this thread. 0 if none does.
-pub(crate) fn tenant() -> u32 {
+/// Whose program runs on this thread. `None` if none does, or if what it does now is [`uncounted`].
+pub(crate) fn tenant() -> Option<u32> {
     // SAFETY: `Owner` keeps the account alive while the pointer is set, and only this thread sets it.
-    unsafe { owner::get().as_ref() }.map_or(0, Account::tenant)
+    unsafe { owner::get().as_ref() }.map(Account::tenant)
 }
 
 /// What one program holds.
@@ -1774,6 +1774,7 @@ mod tests {
         // More of them in two of the places than their number can tell.
         for (place, blocks) in [(0, 200), (1, 200), (2, 500), (3, 500)] {
             let addresses: Vec<usize> = addresses(place).take(blocks).collect();
+            assert_eq!(addresses.len(), blocks);
             let filter = &table.filter[3][place];
             let mut is_in = vec![false; addresses.len()];
             let mut was_full = false;
@@ -1802,7 +1803,7 @@ mod tests {
                     step(at, &mut is_in);
                 }
             }
-            assert_eq!(was_full, place >= 2, "{} blocks", addresses.len());
+            assert_eq!(was_full, place >= 2, "{blocks} blocks");
         }
     }
 
@@ -1813,6 +1814,7 @@ mod tests {
         // SAFETY: as above.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
         let addresses: Vec<usize> = addresses(5).take(4).collect();
+        assert_eq!(addresses.len(), 4);
         let together = std::sync::Barrier::new(addresses.len());
         let (table, together) = (&table, &together);
         thread::scope(|scope| {
@@ -1842,9 +1844,10 @@ mod tests {
         let undo_secret = undo(SECRET.load(Ordering::Relaxed));
         let undo_step = undo(STEP);
         let of_place = 3 << 40 | ((place * (SLOTS / PLACES)) as u64) << 20;
-        (0..1u64 << 16)
+        // The bits below those of the place, which nothing reads.
+        (0..1u64 << 20)
             .map(move |other| {
-                let scaled = (other << 48 | of_place).wrapping_mul(undo_step);
+                let scaled = (of_place | other).wrapping_mul(undo_step);
                 // The upper half is as it was, so this undoes itself.
                 (scaled ^ scaled >> 32).wrapping_mul(undo_secret)
             })

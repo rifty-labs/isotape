@@ -48,7 +48,7 @@ fn run(program: Program) -> Vec<Said> {
 }
 
 /// V8 remembers each pair of a signature that is imported and a number of parameters of the function that is
-/// given for it, once for the process, and never forgets one. This makes 1.2 million of them, 100 MiB and more,
+/// given for it, once for the process, and never forgets one. This makes 0.6 million of them, some 60 MB,
 /// others for each `round`. The types are always the same.
 fn pairs(round: usize) -> String {
     format!(
@@ -62,7 +62,7 @@ fn pairs(round: usize) -> String {
          }}
          const module = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
            1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports]));
-         for (let n = {round} * 60; n < {round} * 60 + 60; n++) {{
+         for (let n = {round} * 30; n < {round} * 30 + 30; n++) {{
            const f = new Function(...Array.from({{ length: n }}, (_, i) => 'a' + i), '');
            new WebAssembly.Instance(module, {{ '': {{ '': f }} }});
          }}
@@ -89,11 +89,12 @@ fn what_programs_leave_behind_wears_the_process_out() {
                  for (let i = 0; i < 1000; i++) all.push(new Intl.NumberFormat(['de', 'en', 'fr'][i % 3]));
                  await new Promise(() => setTimeout(() => {}, 60_000))";
     let holds = isotape_core::start(program(holds).limits(limits()).tenant(1), Line(said)).unwrap();
-    // The second one leaves twice as much as those after it, who bring the rest.
-    let mut tenants = [2, 2, 3, 4, 5].into_iter();
+    // The second one leaves three times as much as those after it, who bring the rest. All it leaves is still far below
+    // the mark: what is left is for the most part estimated from some of the small blocks, a little differently in each process.
+    let mut tenants = [2, 2, 2, 3, 4, 5].into_iter();
     let mut rounds = 0;
     loop {
-        assert!(rounds < 5, "the process goes on");
+        assert!(rounds < 6, "the process goes on");
         let tenant = tenants.next().unwrap();
         let said = run(program(&pairs(rounds)).limits(limits()).tenant(tenant));
         rounds += 1;
