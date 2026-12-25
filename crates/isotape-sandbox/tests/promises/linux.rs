@@ -27,6 +27,7 @@ pub fn main() -> ExitCode {
             readable,
             middle,
             orphan,
+            wakes,
             early_thread,
             late_thread,
             reading_threads,
@@ -62,6 +63,7 @@ pub fn main() -> ExitCode {
             others_cannot_read_it,
             it_leaves_no_core_dump,
             it_ends_with_its_parent,
+            it_cannot_wake_others,
             threads_may_read_files_during_the_lock,
             a_file_open_during_the_lock_shares_its_number_with_nobody,
             threads_from_before_and_after_are_locked,
@@ -697,6 +699,58 @@ fn it_ends_with_its_parent() {
     }
 }
 
+/// Lies in the program file, so for the kernel it is one place in all processes that run this program.
+static IN_THE_FILE: u32 = 7;
+
+/// Wakes one thread that waits there, in whichever process. Says how many it were.
+fn wake_shared() -> c_long {
+    let place = &raw const IN_THE_FILE as u64;
+    let wake = libc::FUTEX_WAKE as u64;
+    call(libc::SYS_futex, [place, wake, 1, 0, 0, 0]).unwrap()
+}
+
+fn wakes(args: &[String]) {
+    if args[0] == "locked" {
+        lock(&[]);
+    }
+    say(&wake_shared().to_string());
+}
+
+/// Nor could it wait for them: `arguments` has it that no such call goes through. By both together two workers could
+/// tell each other anything.
+fn it_cannot_wake_others() {
+    // Waits until it is woken.
+    let wait = || {
+        let (send, receive) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            // SAFETY: has no requirement.
+            send.send(unsafe { libc::gettid() }).unwrap();
+            let place = &raw const IN_THE_FILE as u64;
+            let wait = libc::FUTEX_WAIT as u64;
+            while call(libc::SYS_futex, [place, wait, 7, 0, 0, 0]).is_err() {}
+        });
+        // The call it sleeps in, with its arguments. While it runs, the kernel says only that.
+        let file = format!("/proc/self/task/{}/syscall", receive.recv().unwrap());
+        let place = &raw const IN_THE_FILE as u64;
+        let sleeps = format!(
+            "{} {place:#x} {:#x} 0x7 ",
+            libc::SYS_futex,
+            libc::FUTEX_WAIT
+        );
+        while !std::fs::read_to_string(&file).unwrap().starts_with(&sleeps) {
+            thread::yield_now();
+        }
+        thread
+    };
+    let thread = wait();
+    run("wakes", &["free"]).assert_ok("1\n");
+    thread.join().unwrap();
+    let thread = wait();
+    run("wakes", &["locked"]).assert_ok("0\n");
+    assert_eq!(wake_shared(), 1, "it still waited");
+    thread.join().unwrap();
+}
+
 // All threads.
 
 fn early_thread(_: &[String]) {
@@ -812,7 +866,6 @@ const OPEN: &[c_long] = &[
     libc::SYS_close,
     libc::SYS_fstat,
     libc::SYS_poll,
-    libc::SYS_mmap,
     libc::SYS_mprotect,
     libc::SYS_munmap,
     libc::SYS_brk,
@@ -979,6 +1032,7 @@ fn arguments(_: &[String]) {
         (libc::SYS_tgkill, [parent, parent, 0, 0, 0, 0]),
         (libc::SYS_tgkill, [none, 1, 0, 0, 0, 0]),
         (libc::SYS_tgkill, [0, 1, 0, 0, 0, 0]),
+        (libc::SYS_tgkill, [parent, parent, 6, 0, 0, 0]),
         // Limits: another process, and setting one's own.
         (libc::SYS_prlimit64, [parent, 7, 0, 0, 0, 0]),
         (libc::SYS_prlimit64, [0, 7, 1, 0, 0, 0]),
@@ -994,12 +1048,10 @@ fn arguments(_: &[String]) {
         (libc::SYS_prctl, [0x5356_4d41, 0, 0, 0, 0, 0]),
         // The kernel ignores the upper half of an `int`, and so must the filter.
         (libc::SYS_prctl, [HIGH | 15, none, 0, 0, 0, 0]),
-        (libc::SYS_futex, [1, 0, 0, 0, 0, 0]),
         (libc::SYS_futex, [0, 1 | 128, 0, 0, 0, 0]),
         (libc::SYS_futex, [0, 9 | 128 | 256, 0, 0, 0, 0]),
         (libc::SYS_clock_gettime, [1, none, 0, 0, 0, 0]),
         (libc::SYS_clock_gettime, [thread_clock, none, 0, 0, 0, 0]),
-        (libc::SYS_tgkill, [own, own, 0, 0, 0, 0]),
         (libc::SYS_prlimit64, [0, 7, 0, 0, 0, 0]),
         (libc::SYS_memfd_create, [none, 11, 0, 0, 0, 0]),
     ];
@@ -1018,10 +1070,30 @@ fn arguments(_: &[String]) {
     // FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET. Not those that pass on priority: the owner of
     // such a lock may be a thread of any process.
     exactly(&[0, 1, 9], 0..64, |operation| {
-        (libc::SYS_futex, [0, operation, 0, 0, 0, 0])
+        (libc::SYS_futex, [0, 0x80 | operation, 0, 0, 0, 0])
+    });
+    // With FUTEX_CLOCK_REALTIME or without. Never without FUTEX_PRIVATE_FLAG: in a file that several processes have in
+    // memory they would find each other.
+    exactly(&[0x80, 0x180], (0..64).map(|bits| bits << 6), |flags| {
+        (libc::SYS_futex, [0, flags, 0, 0, 0, 0])
     });
     exactly(&[0x80, 0x100], (6..32).map(|bit| 1 << bit), |flag| {
-        (libc::SYS_futex, [0, flag, 0, 0, 0, 0])
+        (libc::SYS_futex, [0, 0x80 | flag, 0, 0, 0, 0])
+    });
+    // MAP_FIXED, MAP_ANONYMOUS, MAP_NORESERVE, MAP_STACK, and always MAP_PRIVATE. Not MAP_LOCKED (0x2000), nor MAP_HUGETLB
+    // (0x40000): the pool of huge pages is one for the machine, and no number of a process has them. No length, so
+    // nothing is mapped.
+    exactly(
+        &[0, 0x10, 0x20, 0x4000, 0x20000],
+        (4..32).map(|bit| 1 << bit).chain([0]),
+        |flag| (libc::SYS_mmap, [0, 0, 0, 2 | flag, none, 0]),
+    );
+    exactly(&[2], 0..16, |kind| {
+        (libc::SYS_mmap, [0, 0, 0, 0x20 | kind, none, 0])
+    });
+    // SIGABRT. There is no thread 0.
+    exactly(&[6], 0..65, |signal| {
+        (libc::SYS_tgkill, [own, 0, signal, 0, 0, 0])
     });
     // The clocks of the system.
     let clocks: Vec<u64> = (0..16).collect();
@@ -1124,7 +1196,7 @@ fn kept_socket(_: &[String]) {
     let file = receive_descriptor(&socket);
     // SAFETY: a new mapping; the file has 8 bytes and the test does not change it.
     let value = unsafe {
-        let (prot, flags) = (libc::PROT_READ, libc::MAP_SHARED);
+        let (prot, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
         let start = libc::mmap(ptr::null_mut(), 8, prot, flags, file.as_raw_fd(), 0);
         assert_ne!(start, libc::MAP_FAILED);
         *start.cast::<u64>()

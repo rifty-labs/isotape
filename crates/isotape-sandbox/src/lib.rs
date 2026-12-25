@@ -105,6 +105,8 @@
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
 //!   number that a filter cannot tell from another one.
+//! - Wake a thread of another process that waits at an address of a file both have in memory, by the end of a thread of
+//!   its own. It cannot wait there itself, so two locked processes hear nothing of each other by this.
 //! - Attack the kernel through the calls that are left, and use processor side channels.
 //!
 //! # What a forbidden call does
@@ -124,8 +126,10 @@
 //! There are three exceptions. They get an error code, because an honest library asks and does
 //! well without: `clone3` (the C library then uses `clone`), the question whether a descriptor
 //! is a terminal, and opening one of the few files listed in `src/linux/report.rs`, such as the
-//! number of processors. And one gets its answer: `fstat`, which the C library in versions 2.33
-//! to 2.36 asks for by a call that could also look at any file.
+//! number of processors. And two get their answer: `fstat`, which the C library in versions 2.33
+//! to 2.36 asks for by a call that could also look at any file; and threads that wait for each other in a way
+//! (`futex` without the private flag) that would also reach other processes. The answer to these goes no further than this
+//! process. Joining a thread waits like that, and so notices its end up to a millisecond late.
 //!
 //! The C library blocks all signals while it starts a program or a thread. A forbidden call in
 //! there ends the process without the line. So does one of the exceptions, but for `clone3`.

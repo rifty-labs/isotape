@@ -119,6 +119,11 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
         if call == libc::SYS_ioctl && matches!(arguments[1], libc::TCGETS | TCGETS2) {
             return arch::answer(context, -libc::ENOTTY);
         }
+        if call == libc::SYS_futex
+            && let Some(result) = futex_within_the_process(arguments)
+        {
+            return arch::answer(context, result);
+        }
         line.text(b"it made the system call ");
         line.text(
             names::name(call)
@@ -141,6 +146,42 @@ extern "C" fn on_refused(_: c_int, info: *mut libc::siginfo_t, context: *mut c_v
     }
     line.end();
     die()
+}
+
+/// Waiting and waking without the flag that says "within this process", which the filter wants. Two do so for whom that
+/// makes no difference: the C++ library of V8, where threads wait for the first one to make what all of them use
+/// (`__cxa_guard_acquire`), and `pthread_join`.
+///
+/// So this does the same with the flag. But the kernel wakes `pthread_join` without it, when the thread has ended, and
+/// that does not come here. So nobody sleeps for long: whoever waits this way has to look again after each time, since
+/// it may always be woken for nothing. A wait with a time limit is not among them, and is not done.
+///
+/// None if it is another one, or with a limit.
+fn futex_within_the_process(arguments: [u64; 6]) -> Option<c_int> {
+    let [place, operation, number, limit, ..] = arguments;
+    let moment = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    let (operation, limit) = match operation as c_int & !libc::FUTEX_CLOCK_REALTIME {
+        libc::FUTEX_WAKE => (libc::FUTEX_WAKE, std::ptr::null()),
+        // Without a limit both wait for the same, and are woken by the same.
+        libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET if limit == 0 => {
+            (libc::FUTEX_WAIT, &raw const moment)
+        }
+        _ => return None,
+    };
+    let operation = operation | libc::FUTEX_PRIVATE_FLAG;
+    // SAFETY: the kernel checks `place`, and `moment` lives until the call is over.
+    let result = unsafe { libc::syscall(libc::SYS_futex, place, operation, number, limit) };
+    if result >= 0 {
+        return Some(result as c_int);
+    }
+    // SAFETY: has no requirement.
+    match unsafe { *libc::__errno_location() } {
+        libc::ETIMEDOUT => Some(0),
+        error => Some(-error),
+    }
 }
 
 const TCGETS2: u64 = 0x802c_542a;
