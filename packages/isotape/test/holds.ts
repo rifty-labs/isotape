@@ -13,6 +13,7 @@ import { Session } from "../src/protocol/index.ts";
 import { ANSWER_WINDOW, CALL_ROOM, ENDED_ROOM, Kind, TAKEN_ROOM, WORN_OUT_ROOM } from "../src/protocol/messages.ts";
 import type { Run } from "../src/run.ts";
 import { numberOf } from "../src/tenant-number.ts";
+import type { TextRoom } from "../src/text-room.ts";
 
 const HEAP_MIB = 3584;
 const HEAP_MARGIN_MIB = 48;
@@ -53,8 +54,12 @@ export function broken(pool: Pool): string[] {
     must(child.session.state.runs.length === 0, "the spare process has a run");
     // The greeting may still wait for the pipe.
     must(child.outbox.waiting.length <= 1, "the spare process is sent something");
-    must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepsReady, "there is a spare process where there may be none");
+    must(!state.options.shared && state.options.idleProcessMs > 0 && state.options.keepReady !== "nothing", "there is a spare process where there may be none");
     must(!state.isClosing || !spare.isFree, "the pool closes and keeps a spare process");
+  }
+  const keptIn = new Map<unknown, number>();
+  for (const room of new Set(processes.map((process) => process.state.room))) {
+    must(isInOrder(room, keptIn), "the service counts its texts wrong, or has more than its room");
   }
   for (const process of processes) {
     const { predecessor, successor, isLaunched, isLeaving, idle, taken } = process;
@@ -278,16 +283,20 @@ export function broken(pool: Pool): string[] {
         bytesOf += text.size;
         must(text.key === key && text.tenant === tenant, "a tenant has a text of another, or by another name");
         must(text.unsent === (named.get(text) ?? 0), "a text is kept for a run that is not there, or not for one that is");
-        must(texts.has(text) === (text.unsent === 0), "a text is in the store and on its way, or neither");
+        const isKept = texts.get(text.turn) === text;
+        must(isKept === (text.unsent === 0), "a text is in the store and on its way, or neither");
+        must((tenant.kept.get(text.turn) === text) === isKept, "a tenant has other texts to give up than the store");
         named.delete(text);
         if (text.unsent === 0) [keptOf, kept] = [keptOf + text.size, kept + 1];
       }
       bytes += keptOf;
+      must([...tenant.kept.values()].every((text) => tenant.texts.get(text.key) === text), "a tenant is to give up a text it does not have");
       must(bytesOf === tenant.textBytes, "the texts of a tenant have another size than is counted");
       must(keptOf <= TENANT_TEXT_BYTES, "a tenant has more than its part of the store");
     }
     must(named.size === 0, "a run waits to be sent, and its text is not there");
     must(kept === texts.size, "a text is in the store, and its tenant does not have it");
+    must((keptIn.get(process) ?? 0) === kept, "the service counts other texts of a process than that keeps");
     must(bytes === textBytes, "the texts have another size than is counted");
     must(bytes <= TEXT_BYTES, "texts stay beyond the store");
     const heldIds = new Set([...held.keys()].map(({ id }) => id));
@@ -328,9 +337,26 @@ export function broken(pool: Pool): string[] {
   return wrong;
 }
 
+/** Whether its sums are right, and it knows who has more than a part. Notes in `keptIn` how many texts each process has. */
+function isInOrder({ most, part, state: { bytes, shares, large, texts } }: TextRoom, keptIn: Map<unknown, number>): boolean {
+  let [sum, count] = [0, 0];
+  for (const share of shares.values()) {
+    let own = 0;
+    for (const [turn, text] of share.texts) {
+      if (text.turn !== turn || texts.get(turn) !== text) return false;
+      own += text.size;
+      count++;
+      keptIn.set(text.keeper, (keptIn.get(text.keeper) ?? 0) + 1);
+    }
+    if (own !== share.bytes || large.has(share) !== own > part) return false;
+    sum += own;
+  }
+  return sum === bytes && bytes <= most && count === texts.size && [...large].every((share) => shares.get(share.tenant) === share);
+}
+
 /** So many processes, and one more where one may stand ready: that one, or the one that ends because it was given away. */
-export function mostWithSpare({ shared, keepsReady, idleProcessMs }: PoolOptions, processes: number): number {
-  return processes + (keepsReady && !shared && idleProcessMs > 0 ? 1 : 0);
+export function mostWithSpare({ shared, keepReady, idleProcessMs }: PoolOptions, processes: number): number {
+  return processes + (keepReady !== "nothing" && !shared && idleProcessMs > 0 ? 1 : 0);
 }
 
 /** docs/protocol.md, "Heap". */

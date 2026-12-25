@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { after, test, type TestContext } from "node:test";
+import type { RunOptions } from "isotape";
 import { setTimeout as sleep } from "node:timers/promises";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { type FromWorker, Session } from "../src/protocol/index.ts";
@@ -17,6 +18,7 @@ import { Spare } from "../src/spare.ts";
 import { numberOf } from "../src/tenant-number.ts";
 import { collect, left } from "./garbage.ts";
 import { open } from "./open.ts";
+import { countWalks } from "./walks.ts";
 import { sameNumber } from "./tenants.ts";
 import { until, workers } from "./processes.ts";
 
@@ -470,18 +472,38 @@ test("a tenant has one number, also when all its texts have left and when it was
   assert.deepEqual(take().tenants, [numberOf("a")]);
 });
 
-test("very many tenants with tiny texts do not stay, nor do those with long names", { timeout: 120_000 }, async (t) => {
-  // The least one counts: 4 KiB, or its name, two bytes a letter, if that is more.
-  for (const [name, least] of [["", 4096], ["x".repeat(1 << 20), 2 << 20]] as const) {
-    // One store: 32 runs at once have the heap of more than one process.
-    const { run } = open(t, { placement: "shared-process", maxProcesses: 1 });
-    const most = (64 << 20) / least;
-    const take = watch(t);
-    await Promise.all(Array.from({ length: most + 100 }, (_, i) => run(`${i}${name}`, { code: "export default 1" })));
-    const left = take().sent.filter((kind) => kind === "release").length;
-    assert.ok(left >= 100 && left < 100 + most / 10, `${left}`);
-    t.mock.restoreAll();
-  }
+test("very many tenants with tiny texts do not stay, nor do those with the longest names", { timeout: 120_000 }, async (t) => {
+  // One store: 32 runs at once have the heap of more than one process.
+  const { run } = open(t, { placement: "shared-process", maxProcesses: 1 });
+  // Each counts for at least 4 KiB, which is more than its name takes.
+  const most = (64 << 20) / 4096;
+  const take = watch(t);
+  await Promise.all(Array.from({ length: most + 100 }, (_, i) => run(`${i}`.padEnd(1000, "x"), { code: "export default 1" })));
+  const left = take().sent.filter((kind) => kind === "release").length;
+  assert.ok(left >= 100 && left < 100 + most / 10, `${left}`);
+});
+
+test("a run costs the service the same however many texts of its tenant are on their way", time, async (t) => {
+  const steps = [3000, 12_000].map((count) => {
+    const { isotape } = open(t, { maxProcesses: 1, keepReady: "nothing" });
+    const modules = Object.fromEntries(Array.from({ length: count }, (_, i) => [`m${i}`, `//${i}`]));
+    const run = (options: Partial<RunOptions>) => {
+      const controller = new AbortController();
+      const result = isotape.run({ tenant: "a", code: "export default 1", signal: controller.signal, ...options });
+      return { result, cancel: () => controller.abort() };
+    };
+    // Its process is not up before this turn of the event loop is over, so all of it is on its way.
+    const many = run({ modules });
+    void many.result;
+    const few = countWalks(() => {
+      for (let i = 0; i < 20; i++) run({ code: `export default ${i}` }).cancel();
+    });
+    // What one run brings costs so much for each of it, and not more the more it brings.
+    const all = countWalks(() => many.cancel());
+    assert.ok(all < 30 * count, `${all} steps to take back ${count} modules`);
+    return few;
+  });
+  assert.equal(steps[1], steps[0]);
 });
 
 test("a list of modules with one text under very many names is not kept", time, async (t) => {

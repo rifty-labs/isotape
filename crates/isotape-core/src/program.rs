@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use isotape_protocol::{Code, DecodeError, EncodedValue};
+use isotape_protocol::{Code, DecodeError, EncodedValue, KeepReady};
 
 use crate::codec::{Maker, NoRoom};
 use crate::control::Control;
@@ -25,6 +25,7 @@ pub struct Program {
     pub(crate) limits: Limits,
     pub(crate) tenant: u32,
     pub(crate) snapshot: Option<Snapshot>,
+    pub(crate) keep_ready: KeepReady,
     pub(crate) among_strangers: bool,
 }
 
@@ -161,6 +162,7 @@ impl Program {
             limits: Limits::default(),
             tenant: 0,
             snapshot: None,
+            keep_ready: KeepReady::Auto,
             among_strangers: false,
         }
     }
@@ -209,6 +211,21 @@ impl Program {
     /// Start from this state instead of an empty context.
     pub fn snapshot(mut self, snapshot: &Snapshot) -> Self {
         self.snapshot = Some(snapshot.clone());
+        self
+    }
+
+    /// What may be made ahead for the next program like this one, if [`keep_a_spare`](crate::keep_a_spare) was called. The same for
+    /// all programs from one [`Snapshot`]: one that asks for something else does not get what was made for the others.
+    ///
+    /// ```
+    /// # use isotape_core::Program;
+    /// use isotape_protocol::KeepReady;
+    ///
+    /// // It uses no memory after its end.
+    /// let program = Program::new("export default 1").keep_ready(KeepReady::Nothing);
+    /// ```
+    pub fn keep_ready(mut self, what: KeepReady) -> Self {
+        self.keep_ready = what;
         self
     }
 

@@ -190,8 +190,8 @@ impl Run {
 /// limit of time, but little to do, see [`KeptText`](crate::KeptText).
 ///
 /// It never waits for a program that goes on. Some hold more than their limits because they waste addresses, see
-/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). If they leave too little, the new one ends as "no room", with
-/// nothing of it begun. It is given a moment before that, a quarter of a second, if some of what is taken may be memory
+/// [`Limits::heap_bytes`](crate::Limits::heap_bytes). If they leave too little, or no free piece as large as
+/// the limit of the new one (1 GiB if that is less) and 256 KiB more, that one ends as "no room", with nothing of it begun. It is given a moment before that, a quarter of a second, if some of what is taken may be memory
 /// that V8 has yet to give back.
 ///
 /// It does not wait for limits either: if those of the programs that run leave too little for its own, that is
@@ -538,7 +538,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         });
         return None;
     }
-    // If it has to wait, or the range is short, the isolate that is here goes first. The run makes one when there is room.
+    // If it has to wait, or the range is short, the isolate that is here goes first, unless the process is leaving. The run makes one when there is room.
     let share = running.share_or(|| {
         if let Some(spare) = spare.take() {
             counts::spare_dropped();
@@ -569,9 +569,11 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                 let is_cancelled = || running.control.is_stopped();
                 // V8 gives up at once if it finds no place for a large object of the state. If there is one, V8 may still
                 // be about to close what the isolate made ahead had in it. That is little, and leaves enough on one side of it.
+                // A thread can be lost while it waits, and mostly that isolate goes for just that reason: see `heap::For`.
                 if let Some(state) = &program.snapshot
                     && !heap::has_a_place(state.held().addresses)
-                    && !spare::wait_until_it_is_gone()
+                    && (!heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin)
+                        || heap::is_leaving())
                 {
                     heap::wait_until_it_is_said(is_cancelled);
                     running.end_unstarted(Outcome::NotBegun);

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::{Ended, Outcome, show, string};
 use isotape_core::{Answer, Error, Limits, Lost, Outlet, Program, Run, Setup, Snapshot};
-use isotape_protocol::Violation;
+use isotape_protocol::{KeepReady, Violation};
 
 const MIB: usize = 1 << 20;
 
@@ -341,11 +341,17 @@ fn fill_with_pages_of_ended_programs() {
 
 /// They leave their pages. With [`with_v8s_timer`] V8 may have closed some already, if this took long.
 fn end_large_programs() {
+    end_programs_with("118", THIRD);
+}
+
+/// Three, with so many lists of [`IN_PAGES`] in each.
+fn end_programs_with(lists: &str, heap_bytes: usize) {
+    let code = IN_PAGES.replace("118", lists);
     let programs: Vec<_> = (0..3)
         .map(|_| {
             Actor::start(
-                THIRD,
-                &format!("{IN_PAGES} await host.go(); return all.length"),
+                heap_bytes,
+                &format!("{code} await host.go(); return all.length"),
             )
         })
         .collect();
@@ -353,11 +359,30 @@ fn end_large_programs() {
     let calls: Vec<_> = programs.iter().map(|it| it.waits().unwrap()).collect();
     for (program, call) in programs.iter().zip(calls) {
         program.go(call);
-        assert_eq!(program.end(), ended("118"));
+        assert_eq!(program.end(), ended(lists));
     }
     for program in programs {
         program.gone();
     }
+}
+
+/// After two runs from it, as always. `leave_pages`: programs of others have ended before.
+fn a_large_state_is_loaded_ahead(leave_pages: fn()) {
+    let state = state_of(
+        "globalThis.all = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))",
+    );
+    leave_pages();
+    assert!(isotape_core::heap_range().1 > 2500 * MIB);
+    isotape_core::keep_a_spare(|_| std::process::abort());
+    let run = || {
+        let run = program(600 * MIB, "return all.length").snapshot(&state);
+        let run = Actor::of(run.keep_ready(KeepReady::Everything));
+        assert_eq!(run.end(), ended("19"));
+        run.gone();
+        isotape_core::has_spare()
+    };
+    run();
+    assert!(run());
 }
 
 /// V8 looks for pages to close every second, and starts its task again after 5. Before the first program.
@@ -585,15 +610,16 @@ scenes! {
         let text = |mib: usize| {
             state_of(&format!("globalThis.text = 'ab'.repeat({mib} << 19); text.indexOf('c')"))
         };
-        let (state, other) = (text(28), text(40));
+        let (state, other) = (text(30), text(40));
         isotape_core::keep_a_spare(|_| std::process::abort());
         let run = |state: &Snapshot, mib: usize| {
-            let run = Actor::of(program(128 * MIB, "return text.length").snapshot(state));
+            let run = Actor::of(program(64 * MIB, "return text.length").snapshot(state));
             assert_eq!(run.end(), ended(&(mib * MIB).to_string()));
             run.gone();
             isotape_core::has_spare()
         };
-        let place = Actor::start(200 * MIB, "const it = new Array(56 * 262144 - 1000); await host.go()");
+        // One piece that a run can begin in: it is as large as its limit. Two states do not fit into it.
+        let place = Actor::start(200 * MIB, "const it = new Array(66 * 262144 - 1000); await host.go()");
         let leave = place.waits().unwrap();
         let pins = Actor::start(600 * MIB, "const pins = [];
             for (;;) {
@@ -603,8 +629,8 @@ scenes! {
                 pins.push(it);
             }");
         let mut call = pins.waits().unwrap();
-        run(&state, 28);
-        assert!(run(&state, 28));
+        run(&state, 30);
+        assert!(run(&state, 30));
         // Each large array is cut short, and what stays of it pins its place. V8 gives back the rest when it collects
         // garbage.
         while largest_hole() >= 25 * MIB {
@@ -616,10 +642,10 @@ scenes! {
         place.go(leave);
         place.end();
         place.gone();
-        assert!(largest_hole() >= 50 * MIB);
+        assert!(largest_hole() >= 65 * MIB);
         // One after the other, and then one that would not fit beside an isolate with the first state.
         for _ in 0..4 {
-            assert!(!run(&state, 28));
+            assert!(!run(&state, 30));
         }
         assert!(!run(&other, 40));
         assert_eq!(isotape_core::counts().isolates_ahead, 1);
@@ -627,8 +653,8 @@ scenes! {
         pins.run.cancel();
         pins.end();
         pins.gone();
-        run(&state, 28);
-        assert!(run(&state, 28));
+        run(&state, 30);
+        assert!(run(&state, 30));
     }
 
     /// Else its pages would stay nobody's, and keep others from beginning, until the program collects garbage.
@@ -673,30 +699,31 @@ scenes! {
     /// V8 gives pages that one program has left to any that needs some, and asks nobody. So a program could take them
     /// on top of its share, and the one they were meant for would miss them. Whoever begins finds its share free.
     fn pages_v8_hands_on_are_no_neighbours_loss() {
-        // 700 MiB in 1325 MiB of addresses, and the share has 1400.
+        // 700 MiB in 1325 MiB of addresses, and the share has 1418.
         let wasteful = "const all = [];
             for (let i = 0; i < 5300; i++) all.push(new Array(16_800).fill(1.5));
             await host.go();
             for (let i = 0; i < 300_000; i++) all.push(new Array(1000).fill(1.5));
             return all.length";
-        let wasteful = [(); 2].map(|()| Actor::start(1352 * MIB, wasteful));
+        let wasteful = [(); 2].map(|()| Actor::start(1370 * MIB, wasteful));
         let calls = wasteful.each_ref().map(|program| program.waits().unwrap());
-        // With the next one no address is left beyond the shares.
+        // With the next one no address is left beyond the shares. Its limit is less than half of what is free beside these two, or it
+        // would not begin: V8 keeps some pages of the one before, and they can lie in the middle of that.
         let fill = "const all = [];
-            for (let i = 0; i < 88_000; i++) all.push(new Array(1000).fill(1.5));
+            for (let i = 0; i < 83_600; i++) all.push(new Array(1000).fill(1.5));
             return all.length";
-        let before = Actor::start(736 * MIB, fill);
-        assert_eq!(before.end(), ended("88000"));
+        let before = Actor::start(700 * MIB, fill);
+        assert_eq!(before.end(), ended("83600"));
         before.gone();
-        let next = Actor::start(736 * MIB, &format!("await host.go(); {fill}"));
+        let next = Actor::start(700 * MIB, &format!("await host.go(); {fill}"));
         let go = next.waits().unwrap();
         let open = isotape_core::heap_range().1;
-        assert!(open + 736 * MIB <= 3968 * MIB, "{open} open");
+        assert!(open + 700 * MIB <= 3968 * MIB, "{open} open");
         for (program, call) in wasteful.iter().zip(calls) {
             program.go(call);
         }
         next.go(go);
-        assert_eq!(next.end(), ended("88000"));
+        assert_eq!(next.end(), ended("83600"));
         // The first may have what the other one gives back.
         for program in wasteful {
             let end = program.end();
@@ -1284,6 +1311,113 @@ scenes! {
         assert!(!isotape_core::has_spare());
     }
 
+    /// Every run that can still be accepted has room beside it: all together have 3584 of 3968 MiB. An isolate
+    /// has 8 of its own, and V8 up to 16 that are nobody's.
+    fn the_largest_state_that_is_loaded_ahead_leaves_room_for_all_runs() {
+        let state = bytes_of("globalThis.one = 1");
+        let that_takes = |addresses| with_held(&state, usize::MAX, addresses).unwrap();
+        let largest = that_takes(360 * MIB);
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        let run = |state: &Snapshot| {
+            let run = program(120 * MIB, "return one").snapshot(state);
+            let run = Actor::of(run.keep_ready(KeepReady::Everything));
+            assert_eq!(run.end(), ended("1"));
+            run.gone();
+            isotape_core::has_spare()
+        };
+        // They change nothing for others either.
+        for too_much in [360 * MIB + 1, usize::MAX].map(that_takes) {
+            assert!(!run(&too_much));
+            assert!(!run(&too_much));
+        }
+        run(&largest);
+        assert!(run(&largest));
+        for too_much in [360 * MIB + 1, usize::MAX].map(that_takes) {
+            assert!(run(&too_much));
+            assert!(run(&too_much));
+        }
+        assert_eq!(isotape_core::counts().spares_dropped, 0);
+    }
+
+    /// V8 keeps the pages of a run that has ended for the next one. Two such states do not fit beside all runs.
+    fn a_large_state_is_loaded_ahead_although_v8_keeps_the_pages_of_the_run_before() {
+        // 1024 lists of 1000 numbers for each of these, in pages for small objects.
+        let state = state_of("globalThis.all = Array.from({ length: 28 }, () =>
+            Array.from({ length: 1024 }, () => new Array(1000).fill(1.5)));");
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        let run = |what| {
+            let run = program(600 * MIB, "return all.length").snapshot(&state);
+            let run = Actor::of(run.keep_ready(what));
+            assert_eq!(run.end(), ended("28"));
+            run.gone();
+            isotape_core::has_spare()
+        };
+        run(KeepReady::Everything);
+        for _ in 0..3 {
+            assert!(run(KeepReady::Everything));
+        }
+        assert!(isotape_core::heap_range().1 > 200 * MIB);
+    }
+
+    /// There is room for it in all, but no piece that is large enough.
+    fn a_large_state_is_loaded_ahead_although_v8_keeps_the_pages_of_others() {
+        a_large_state_is_loaded_ahead(|| {
+            end_large_programs();
+            assert!(largest_hole() > 1100 * MIB);
+        });
+    }
+
+    /// Nor a piece for any isolate made ahead. The one that has V8 close the pages takes a new place before it does.
+    fn a_large_state_is_loaded_ahead_although_the_pages_of_others_leave_no_place() {
+        a_large_state_is_loaded_ahead(|| {
+            end_programs_with("131", 1146 * MIB);
+            assert!(largest_hole() < 1000 * MIB);
+        });
+    }
+
+    /// One tenant's runs have 300 MiB loaded ahead, which stay also if no run comes. The programs of others then have
+    /// all shares that there are, and fill them, once while it is being loaded and once when it is there. None is lost for it.
+    fn a_large_state_that_is_kept_costs_no_neighbour_its_run() {
+        let long = Duration::from_secs(120);
+        let limits = Limits { heap_bytes: 600 * MIB, wall_time: long, cpu_time: long, ..Limits::default() };
+        let code = "globalThis.all = Array.from({ length: 19 }, () => new Array(4 << 20).fill(null))";
+        let state = common::state_of(Setup::new(code).limits(limits));
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        // 1024 MiB of 1146: with all three there is no piece of 1 GiB left. None would begin then, so all begin before.
+        let more = "await host.go(); const all = [];
+            for (let i = 0; i < 128; i++) all.push(new Array(1 << 20).fill(1.5));";
+        for is_loading in [true, false] {
+            for _ in 0..2 {
+                let run = program(600 * MIB, "return all.length").snapshot(&state).tenant(1);
+                let run = Actor::of(run.keep_ready(KeepReady::Everything));
+                assert_eq!(run.end(), ended("19"));
+                run.gone();
+            }
+            if !is_loading {
+                assert!(isotape_core::has_spare());
+            }
+            let before = isotape_core::counts();
+            // Nothing is made for more of them, or that would be there in the end.
+            let others = [(); 3].map(|()| {
+                Actor::of(program(1146 * MIB, &format!("{more} await host.go(); return all.length")).tenant(2).keep_ready(KeepReady::Nothing))
+            });
+            let calls = others.each_ref().map(|other| other.waits().unwrap());
+            for (other, call) in others.iter().zip(calls) {
+                other.go(call);
+            }
+            let calls = others.each_ref().map(|other| other.waits().unwrap());
+            for (other, call) in others.into_iter().zip(calls) {
+                other.go(call);
+                assert_eq!(other.end(), ended("128"));
+                other.gone();
+            }
+            assert!(!isotape_core::has_spare());
+            if !is_loading {
+                assert_eq!(isotape_core::counts().spares_dropped, before.spares_dropped + 1);
+            }
+        }
+    }
+
     /// Both states have 1000 MiB of addresses and say none. When the second is there the range is short, and what
     /// each has must be found out although neither collects garbage. There is room for one of them.
     ///
@@ -1343,9 +1477,9 @@ scenes! {
         assert_eq!(neighbour.end(), ended("1"));
     }
 
-    /// V8 finds no place for a long text of the state while it makes the isolate, and stumbles over that before
-    /// anybody can tell it what to do then. That costs the run and not the process.
-    fn a_state_that_finds_no_place_costs_one_run() {
+    /// V8 would find no place for a long text of the state while it makes the isolate, and stumble over that before
+    /// anybody can tell it what to do then. So the run is sent away, and costs nobody anything.
+    fn a_state_that_finds_no_place_goes_elsewhere() {
         let state = state_of("globalThis.text = 'ab'.repeat(240 << 20); text.indexOf('c')");
         let holes = "const pins = []; let all = [];
             const add = size => {
@@ -1375,10 +1509,10 @@ scenes! {
         while isotape_core::heap_range().1 > 2000 * MIB || largest_hole() > 440 * MIB {
             all_go_on();
         }
-        let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state)).end();
-        // Nothing of the program ran.
-        let lost = Some(Lost::OutOfMemory);
-        assert_eq!(run, End { outcome: "InputTooLarge".to_owned(), lost });
+        let run = Actor::of(program(560 * MIB, "return text.length").snapshot(&state).tenant(2)).end();
+        assert_eq!(run, ended("NoRoom"));
+        // This one has a place for all that it may need.
+        assert_eq!(Actor::start(8 * MIB, "return 1").end(), ended("1"));
         all_go_on();
         neighbour.go(call);
         assert_eq!(neighbour.end(), ended("\"still here\""));
@@ -1817,6 +1951,13 @@ fn check_the_count(least: usize) {
     let seen = std::iter::repeat_with(look).take(100);
     let mut wrong = seen.take_while(|seen| !is_right(*seen)).collect::<Vec<_>>();
     assert!(wrong.len() < 100, "open, counted: {:?}", wrong.pop());
+    // The same for the largest piece that is free.
+    let is_right = |largest| {
+        isotape_core::heap_has_a_piece(largest) && !isotape_core::heap_has_a_piece(largest + STEP)
+    };
+    let seen = std::iter::repeat_with(largest_hole).take(100);
+    let mut wrong = seen.take_while(|seen| !is_right(*seen)).collect::<Vec<_>>();
+    assert!(wrong.len() < 100, "the largest: {:?}", wrong.pop());
 }
 
 const STEP: usize = 256 << 10;
@@ -1836,11 +1977,12 @@ fn open_steps() -> BTreeSet<usize> {
 
 /// The largest piece that is free in one, in bytes.
 fn largest_hole() -> usize {
-    let mut free_from = 0;
+    // V8 keeps the first 16 MiB for itself, whether they are open or not.
+    let mut free_from = 16 * MIB / STEP;
     let mut largest = 0;
     for step in open_steps().into_iter().chain([(4 << 30) / STEP]) {
         largest = largest.max(step.saturating_sub(free_from));
-        free_from = step + 1;
+        free_from = free_from.max(step + 1);
     }
     largest * STEP
 }

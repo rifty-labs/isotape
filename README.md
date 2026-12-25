@@ -137,7 +137,7 @@ What your function throws stays with you, in `result.hostErrors`; the program on
 Do not repeat a `'lost'` run in a loop: a program that crashes its process does so every time.
 
 Call `run` with the same `code` as often as you like. Every call gets fresh memory and fresh globals; the
-compiled code is kept for that tenant.
+compiled code can be kept for that tenant.
 
 ## Run an agent, turn after turn
 

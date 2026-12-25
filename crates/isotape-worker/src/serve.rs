@@ -649,6 +649,7 @@ unsafe fn program(
     // The session has checked that these objects are there.
     let mut program = Program::new(objects.texts[&start.code].clone())
         .tenant(start.tenant)
+        .keep_ready(start.keep_ready)
         .limits(Limits {
             output_bytes: start.output_bytes as usize,
             value_bytes: start.value_bytes,
@@ -672,7 +673,7 @@ unsafe fn program(
 mod tests {
     use std::sync::{Weak, mpsc};
 
-    use isotape_protocol::Str;
+    use isotape_protocol::{KeepReady, Str};
 
     use super::*;
 
@@ -763,6 +764,7 @@ mod tests {
         let start = Start {
             tenant: 1,
             environment: None,
+            keep_ready: KeepReady::Auto,
             limits: SetupLimits {
                 heap_mib: 16,
                 buffers_mib: 1,
@@ -888,6 +890,7 @@ mod tests {
         let start = Start {
             tenant: 1,
             environment: None,
+            keep_ready: KeepReady::Auto,
             limits: SetupLimits {
                 heap_mib: 16,
                 buffers_mib: 16,
