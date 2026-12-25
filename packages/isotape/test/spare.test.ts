@@ -860,6 +860,19 @@ test("the long bytes of a run go with it from one that hung, as the caller gave 
   assert.equal(started.length, 3);
 });
 
+test("one that never was up and has no run any more is counted when it goes for another tenant", time, async (t) => {
+  const { pool, run, spare } = open(t, { maxProcesses: 1 }, ahead("silent"));
+  await run("a");
+  await spare();
+  const controller = new AbortController();
+  const result = run("b", { signal: controller.signal });
+  controller.abort();
+  assert.equal((await result).status, "cancelled");
+  assert.equal(pool.counts.processesEndedForOthers, 1, "that of `a`");
+  await run("c");
+  assert.equal(pool.counts.processesEndedForOthers, 2, "and that of `b`");
+});
+
 test("an input that cannot be read back from one that hung rejects its own run, and no other one", needsFile, async (t) => {
   const { pass } = clock(t);
   const { pool, run, spare } = open(t, {}, ahead("silent"));
