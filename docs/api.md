@@ -1282,7 +1282,8 @@ next `input`.
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
 - In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
   it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
-  have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are processors is enough. One that
+  have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are
+  processors is enough, or one if there is a single processor. One that
   sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
   themselves, as without it, and wait for nothing more.
 - **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
@@ -1746,8 +1747,8 @@ A new isolate loads the prepared state once.
 without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
 that isolate. `wallMs` and `cpuMs` begin with the program, as always.
 
-- It is made when a run has ended and its result is on its way, if the last two such runs that came to the process had the same `heapMiB` and
-  `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
+- It is made when a run without a prepared environment has ended and its result is on its way, if the last two of these that came to the
+  process had the same `heapMiB` and `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
   wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
