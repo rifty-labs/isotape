@@ -17,8 +17,8 @@ use crate::counts;
 // this does not link. What is inside `std::span` and `v8::Local` it does not say, nor what V8 takes for granted about the
 // names of the properties.
 const _: () = assert!(
-    crate::engine::IS_THE_V8_WE_KNOW,
-    "another V8: compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md"
+    crate::engine::is_v8([15, 8, 62, 23]),
+    "another V8: compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md, then change the numbers"
 );
 
 /// Objects with more properties are made the usual way.
