@@ -1704,18 +1704,14 @@ fn own(owner: &AtomicU16, mark: u16) {
     }
 }
 
-/// The step is that of the program with this slot now. Nothing if `mark` is no longer there, as in [`disown`].
+/// The step is that of the program with this slot now, and that is on this thread. Nothing if `mark` is no longer there, as in
+/// [`disown`].
 fn pass_on(owner: &AtomicU16, mark: u16, slot: usize) {
     let new = mark & 0xff00 | (slot as u16 + 1);
-    // First, or whoever closes the step could take it off before it is there.
-    MARKED[slot].fetch_add(weight(new), Ordering::Relaxed);
     let passed = owner.compare_exchange(mark, new, Ordering::Relaxed, Ordering::Relaxed);
-    let from = if passed.is_ok() {
-        slot_of(mark)
-    } else {
-        Some(slot)
-    };
-    if let Some(from) = from {
+    if let (Ok(_), Some(from)) = (passed, slot_of(mark)) {
+        // Whoever closes the step can have taken it off already. Only this thread reads that count, and not before this.
+        MARKED[slot].fetch_add(weight(new), Ordering::Relaxed);
         MARKED[from].fetch_sub(weight(mark), Ordering::Relaxed);
     }
 }
