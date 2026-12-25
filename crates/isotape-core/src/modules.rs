@@ -6,6 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use isotape_protocol::Str;
 
+use crate::code;
 use crate::codec;
 use crate::counts;
 use crate::guest_error;
@@ -333,10 +334,12 @@ fn may_make_forms(isolate: &mut v8::Isolate) -> bool {
 }
 
 /// No form is begun while a run waits for the heap of this one, or the next one could, if it is for the room in all. Nor if V8 could be refused memory
-/// for it: the thread is lost then, and the process goes with all runs in it.
+/// for it: the thread is lost then, and the process goes with all runs in it. Nor if the room for machine code gets short: the
+/// isolate has some, and nobody can stop it.
 fn is_room_for_a_form() -> bool {
     heap::is_half_free()
         && !heap::may_wait_for_a_piece()
+        && code::is_enough_for_all()
         && malloc::would_fit_after_the_end(MOST_FOR_A_FORM)
 }
 
@@ -714,6 +717,63 @@ mod tests {
         let other = KeptText::from("export default 8");
         other.keep(&own(2), Some(&form));
         run(&other, 2);
+    }
+
+    /// That can take longer than others can wait for the room. The watchdog does not know the program any more, so it has to
+    /// know that this does not go yet.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn machine_code_does_not_go_before_the_form_is_made() {
+        if !is_alone("modules::tests::machine_code_does_not_go_before_the_form_is_made") {
+            return;
+        }
+        /// Says how much is about to go.
+        struct Goes(mpsc::Sender<(&'static str, bool)>);
+        impl Outlet for Goes {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                self.0.send(("ended", code::tests::going() > 0)).unwrap();
+            }
+            fn back(&self) {
+                self.0.send(("back", code::tests::going() > 0)).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        // V8 makes machine code for an expression when it is used once more.
+        let text = KeptText::from(
+            "const it = /a+b/; for (let i = 0; i < 9; i++) it.test('aab'); export default 7",
+        );
+        let says = || {
+            let (says, hears) = mpsc::channel();
+            crate::start(Program::new(text.clone()), Goes(says)).unwrap();
+            hears.iter().collect::<Vec<_>>()
+        };
+        assert_eq!(says(), [("ended", true)]);
+        assert_eq!(says(), [("ended", false), ("back", true)]);
+        assert_eq!(says(), [("ended", true)]);
+    }
+
+    /// Its isolate would keep what it has of that until the form is made, and nobody could stop it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn no_form_is_made_while_the_room_for_machine_code_gets_short() {
+        if !is_alone("modules::tests::no_form_is_made_while_the_room_for_machine_code_gets_short") {
+            return;
+        }
+        let text = KeptText::from("export default 7");
+        let others = code::Code::default();
+        others.fill_for_tests();
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_none());
+        others.end(63);
+        run(&text, 1);
+        run(&text, 1);
+        assert!(text.form(&own(1)).is_some());
     }
 
     /// Or a run that needs one could wait for all forms of a program that has ended, and not only for the one that is being made.

@@ -419,7 +419,20 @@ impl Control {
     }
 
     pub(crate) fn has_collected(&self) {
+        #[cfg(test)]
+        tests::is_about_to_forget();
         self.lock().asked = None;
+    }
+
+    /// Whether what the program holds is about to be free: it was told to stop no longer than `patience` ago, or is told
+    /// now. Not if an exception has ended it: nobody knows since when, and it hears nothing any more.
+    pub(crate) fn leaves_soon(&self, now: Instant, patience: Duration) -> bool {
+        match self.lock().phase {
+            Phase::Running => self.memory.is_over(),
+            Phase::Stopped { told, .. } => now < told.at + patience,
+            Phase::Overdue(..) => false,
+            Phase::Finished => true,
+        }
     }
 
     /// `wait` is on the run's own thread, for something that is not the program's: an isolate that others left there. Its wall time
@@ -561,6 +574,7 @@ impl Control {
 
     /// Ends the run, on its own thread. From here on nothing can stop it.
     pub(crate) fn finish(&self) -> Result<Finish, Late> {
+        self.memory.javascript.goes();
         // Dropped after the lock. The thread is back, and others may begin.
         let _hold;
         self.memory.ends();
@@ -696,9 +710,22 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::program::Answer;
+
+    thread_local! {
+        /// What happens just before the program on this thread forgets the next time that it was asked to collect.
+        pub(crate) static BEFORE_IT_FORGETS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn is_about_to_forget() {
+        if let Some(happens) = BEFORE_IT_FORGETS.take() {
+            happens();
+        }
+    }
 
     fn endless() -> Control {
         Control::new(Duration::MAX, Duration::MAX, Account::default())

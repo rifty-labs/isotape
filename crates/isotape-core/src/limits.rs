@@ -165,7 +165,7 @@ impl Limits {
     /// assert_eq!(limits.young_heap_bytes(), 8 * 1024 * 1024);
     /// ```
     pub fn young_heap_bytes(&self) -> usize {
-        (self.heap_bytes / 8).clamp(MIB, 16 * MIB)
+        young_heap_of(self.heap_bytes)
     }
 
     /// The part of [`heap_bytes`](Self::heap_bytes) for objects that survived: all but
@@ -182,7 +182,7 @@ impl Limits {
     /// assert_eq!(limits.old_heap_bytes(), 56 * 1024 * 1024);
     /// ```
     pub fn old_heap_bytes(&self) -> usize {
-        self.heap_bytes.saturating_sub(self.young_heap_bytes())
+        old_heap_of(self.heap_bytes)
     }
 
     /// The least `heap_bytes` with room for `old` bytes that survived.
@@ -192,6 +192,16 @@ impl Limits {
             .min(old.saturating_add(16 * MIB))
             .max(Self::MIN_HEAP_BYTES)
     }
+}
+
+/// Of a heap of `heap_bytes`, the part for new objects. See [`Limits::young_heap_bytes`].
+fn young_heap_of(heap_bytes: usize) -> usize {
+    (heap_bytes / 8).clamp(MIB, 16 * MIB)
+}
+
+/// The rest of it, which is all that V8 lets the old objects have. See [`Limits::old_heap_bytes`].
+pub(crate) fn old_heap_of(heap_bytes: usize) -> usize {
+    heap_bytes.saturating_sub(young_heap_of(heap_bytes))
 }
 
 #[cfg(test)]

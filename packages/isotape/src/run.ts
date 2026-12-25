@@ -292,8 +292,8 @@ export class Run {
 /** As the service is to see it. */
 function limitOf(limit: Extract<Outcome, { readonly type: "limit" }>["limit"], alone: boolean): Pick<LimitResult, "limit" | "alone" | "reason"> {
   if (limit !== "process-memory" && limit !== "process-memory-of-all") return { limit };
-  let reason = "The programs of its worker process held too much memory together, and this one was chosen to stop.";
-  if (alone) reason = "Its worker process held too much memory, and no other program was ever in that process.";
+  let reason = "The programs of its worker process held too much together, of working memory, of machine code or of memory in all, and this one was chosen to stop.";
+  if (alone) reason = "Its worker process held too much working memory, machine code or memory in all, and no other program was ever in that process.";
   else if (limit === "process-memory-of-all") {
     reason =
       "The programs of its worker process, which tenants share, held too much memory together, and nobody can say whose doing it was. " +

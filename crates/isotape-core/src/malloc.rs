@@ -54,6 +54,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::allocator::Budget;
+use crate::choose::{self, Holds};
+use crate::code::Code;
 use crate::outcome::Limit;
 use crate::{counts, engine, isolate, process, watchdog};
 
@@ -181,8 +183,10 @@ pub(crate) struct Account {
     /// Bytes times 2, plus 1 once the account is closed. One number, so that a block is taken off
     /// `TOTAL` exactly once: when it is freed or when the account is closed.
     held: AtomicUsize,
-    /// The part of `held` that is machine code. Only the thread of the program uses it.
+    /// The part of `held` that is machine code of WebAssembly. Only the thread of the program uses it.
     code: AtomicUsize,
+    /// The machine code of its JavaScript, which is no part of `held`.
+    pub(crate) javascript: Code,
     /// Why its program has to stop, one of these. The first reason stays.
     over: AtomicU8,
     /// [`IS_HERE`] and [`HAS_ENDED`].
@@ -202,7 +206,7 @@ const HAS_ENDED: u8 = 2;
 const NOT_OVER: u8 = 0;
 /// It has passed `STOP_AT`, maybe only for a moment. Also if it was told to stop for a reason that is not ours.
 const OVER_ITS_OWN: u8 = 1;
-/// It was among those that held the most when all together had too much.
+/// It was among those that held the most when all together had too much, of this memory or of [machine code](crate::code).
 const OVER_TOGETHER: u8 = 2;
 /// All together had too much, nobody knows whose doing it is, and so all have to.
 const OVER_WITH_ALL: u8 = 3;
@@ -435,10 +439,7 @@ impl LeftBy {
 
 /// If the running programs hold too much together, with what ended ones have left, marks some as
 /// [over](Account::is_over), until the others are within bounds. Returns whether it is worth to look again soon.
-///
-/// It takes the tenant that has the most, all its programs together, and of those the largest. So a
-/// tenant who fills the process with many programs that each stay within bounds pays for that, and
-/// not a neighbour with one program that holds a little more than each of them.
+/// Whom: see [`choose::largest`].
 pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
     if held_and_left() <= PROCESS_STOP_AT {
         return false;
@@ -459,38 +460,44 @@ pub(crate) fn stop_largest(running: &[&Account], left: &LeftBy) -> bool {
 /// goes who does it. Tenants that have next to nothing do not make that part smaller: nobody else could use it.
 /// Past [`PROCESS_LOSE_AT`] that does not help any more, and all count.
 fn stop_until_the_rest_fits(running: &[&Account], left: &HashMap<u32, usize>) {
-    let mut rest: Vec<(usize, &Account)> = running
+    let running: Vec<&Account> = running
         .iter()
+        .copied()
         .filter(|account| !account.is_over())
-        .map(|account| (account.held(), *account))
         .collect();
     let mut tenants = left.clone();
-    for (held, account) in &rest {
+    let mut holds: Vec<Holds> = Vec::new();
+    for account in &running {
+        let held = account.held();
         *tenants.entry(account.tenant).or_default() += held;
+        holds.push(Holds {
+            tenant: account.tenant,
+            counts: held,
+            gains: held,
+            is_in_reach: true,
+        });
     }
+    // Never chosen, so all that are have their place in `running`.
+    holds.extend((left.iter()).map(|(tenant, bytes)| Holds::out_of_reach(*tenant, *bytes)));
     let share = tenants
         .values()
         .filter(|bytes| **bytes > PROCESS_STOP_AT / 100);
     let part = PROCESS_STOP_AT / share.count().max(1);
-    loop {
-        let all: usize = tenants.values().sum();
-        if all <= PROCESS_STOP_AT {
+    let mut all: usize = tenants.values().sum();
+    for at in choose::largest(&holds, all.saturating_sub(PROCESS_STOP_AT)) {
+        let Holds { tenant, gains, .. } = holds[at];
+        // The next ones are of tenants that have no more than this one.
+        if all <= PROCESS_LOSE_AT && tenants[&tenant] <= part {
             return;
         }
-        let may_go = |at: &usize| all > PROCESS_LOSE_AT || tenants[&rest[*at].1.tenant] > part;
-        let largest = (0..rest.len()).filter(may_go).max_by_key(|&at| {
-            let (held, account) = rest[at];
-            (tenants[&account.tenant], held)
-        });
-        let Some(at) = largest else { return };
-        let (held, largest) = rest.swap_remove(at);
+        all -= gains;
+        *tenants.entry(tenant).or_default() -= gains;
         // Its own thread may be between counting a block and saying so.
-        largest.set_over(if held > STOP_AT {
+        running[at].set_over(if holds[at].gains > STOP_AT {
             OVER_ITS_OWN
         } else {
             OVER_TOGETHER
         });
-        *tenants.entry(largest.tenant).or_default() -= held;
     }
 }
 

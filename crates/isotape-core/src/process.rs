@@ -35,16 +35,9 @@ use std::time::{Duration, Instant};
 
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc::{self, Account};
-use crate::{engine, kept_pages};
+use crate::{code, engine, kept_pages};
 
 const MIB: usize = 1024 * 1024;
-
-/// The machine code of JavaScript that the process can have.
-const MACHINE_CODE: usize = if cfg!(target_arch = "aarch64") {
-    256 * MIB
-} else {
-    512 * MIB
-};
 
 /// For what no line of the table is for: V8's own tables, stacks, what `malloc` keeps for the next block, and the gaps that
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
@@ -64,7 +57,7 @@ struct Table {
 }
 
 const TABLE: Table = Table {
-    for_all: (MACHINE_CODE + malloc::HELPERS_KEEP + REST).cast_signed(),
+    for_all: (code::RANGE_BYTES + malloc::HELPERS_KEEP + REST).cast_signed(),
     for_each: (HEAP_CUSHION + malloc::KEPT_BY_A_THREAD).cast_signed(),
     working: malloc::MOST_WORKING_MEMORY,
 };
@@ -190,8 +183,8 @@ fn lock<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
 }
 
 /// Bounds what the whole process takes. `held` says how much that is, in bytes: private memory, also what is in
-/// swap. It is asked a few times a second while programs run, on the thread that also ends programs whose time is over. So it
-/// must neither wait nor panic. If it fails, the process ends as
+/// swap. It is asked a few times a second while programs run, and up to a hundred times near the bound and for a while after the
+/// process was past it, on the thread that also ends programs whose time is over. So it must be fast, and neither wait nor panic. If it fails, the process ends as
 /// [`start_v8`](crate::start_v8) says.
 ///
 /// All programs together may then take what docs/api.md says under "Memory to plan for", for as many as run. If it is more,

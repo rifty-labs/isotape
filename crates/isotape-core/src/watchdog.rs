@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::code;
 use crate::control::Look;
 use crate::garbage;
 use crate::malloc::{self, Account, LeftBy};
@@ -156,6 +157,7 @@ fn watch() {
             stuck,
             overdue,
             worn_out,
+            for_code,
             mut next,
         } = found;
         // Reporting takes locks of others, who may be waiting for ours.
@@ -180,6 +182,9 @@ fn watch() {
             run.say_overdue();
         }
         // Without our lock: V8 allocates for an interrupt.
+        if let Some(run) = for_code {
+            run.control.ask_to_collect(Instant::now());
+        }
         if let Some(runs) = runs
             && let Some(until) = garbage::ask(runs, Instant::now())
         {
@@ -206,6 +211,8 @@ struct Found {
     overdue: Runs,
     /// Nothing may begin here any more. Any of the runs can say it.
     worn_out: Option<(Arc<Running>, WornOut)>,
+    /// It is to collect its garbage, for the room for machine code.
+    for_code: Option<Arc<Running>>,
     /// When to look again.
     next: Option<Instant>,
 }
@@ -215,7 +222,9 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let now = Instant::now();
     let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
-    let mut next = malloc::stop_largest(&counts, left).then_some(now + OFTEN);
+    let is_too_much = malloc::stop_largest(&counts, left);
+    let code = code::look(&watched.runs, now);
+    let mut next = (is_too_much || code.is_too_much).then_some(now + OFTEN);
     let (process, worn_out) = looked.map_or((None, None), |looked| {
         process::act(looked, &accounts, watched.began, now)
     });
@@ -249,6 +258,7 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
         stuck,
         overdue,
         worn_out,
+        for_code: code.asks,
         next,
     }
 }
@@ -256,6 +266,33 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ptrcomp")]
+    use crate::run::tests::{is_alone, running};
+
+    /// Whoever was asked may not hear it. If nobody opens anything then, nothing else would wake the thread.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn it_looks_again_soon_while_there_is_too_much_machine_code() {
+        if !is_alone("watchdog::tests::it_looks_again_soon_while_there_is_too_much_machine_code") {
+            return;
+        }
+        let (run, _hears) = running(1);
+        let looks_soon = || {
+            // It has no thread, so it is not kept there.
+            let mut watched = Watched {
+                runs: vec![run.clone()],
+                wakes: None,
+                began: None,
+            };
+            let found = look_at_all(&mut watched, None, &LeftBy::default());
+            let is_soon = (found.next).is_some_and(|next| next <= Instant::now() + OFTEN);
+            (is_soon, found.for_code.is_some())
+        };
+        assert_eq!(looks_soon(), (false, false));
+        run.control.memory.javascript.fill_for_tests();
+        assert_eq!(looks_soon(), (true, true));
+        assert_eq!(looks_soon(), (true, false));
+    }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.
     #[test]
