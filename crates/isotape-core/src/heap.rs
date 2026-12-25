@@ -365,7 +365,8 @@ impl Claim {
         // `BEYOND` alone can become less: then V8 keeps what a program had, and the sum is the same.
         // Known gap, for which there is no test: they can all be the same though the store is not empty. A program gets
         // pages from it and gives them back before it was counted. Or V8 opens as much for a collection of garbage as it leaves
-        // after it, and the program is charged for the same as before. The run waits until one of them changes.
+        // after it, and the program is charged for the same as before. Or one gives back as much as another is found to have more,
+        // before the run has looked. The run waits until one of them changes, or V8 closes the pages: see `kept_pages`.
         let mut tried = None;
         let mut heap = lock();
         loop {
