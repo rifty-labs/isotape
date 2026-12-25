@@ -71,8 +71,8 @@ of the crate, and the build stops with "another V8".
 
 - cargo was started outside this repository, and has not read `.cargo/config.toml`;
 - a variable `RUSTY_V8_…` or `V8_FROM_SOURCE` is set. It wins over `.cargo/config.toml`: take it away;
-- there is an archive from before in the target folder. `cargo clean -p v8` removes it, and for a release build
-  `cargo clean --release -p v8`.
+- there is an archive from before in the target folder. `cargo clean -p v8` makes cargo fetch ours again, and for a release
+  build `cargo clean --release -p v8`. With `CARGO_TARGET_DIR` as in the build, if that was set.
 
 The last one also mends another mix. The crate keeps the archive with pointer compression and the one without in the same place of
 a target folder. If you have built both there, and git has then written the files in `.cargo/v8` anew, such as after a visit to an
@@ -122,11 +122,12 @@ In each case the hashes that isotape asks for do not change by themselves.
 
 ### The next V8
 
-1. The newest commit of the branch `<line>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), with the
-   line of our crate, such as 15.8. Below Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
-   In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`. If our crate is another one
-   than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. Nothing
-   takes it yet, so isotape goes on with the V8 and the crate that `.cargo` names.
+1. The crate to build for is the one in `Cargo.lock`, or the new one that isotape is to take. The newest commit of the branch
+   `<line>-lkgr-denoland` of [denoland/v8](https://github.com/denoland/v8/branches), with the line of that crate, such as 15.8. Below
+   Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
+   In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`. For a new crate also `CRATE`,
+   and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. `Cargo.lock` and `.cargo` stay as they are until the second
+   pull request.
 2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
    than build and portability is a question for the owner of the project.
 3. `fetch-tools.py` stops the build if this V8 wants other libraries than rusty_v8 has: then wait for rusty_v8. It also stops if
