@@ -290,7 +290,7 @@ const RESIZABLE: &str = "The setup left a resizable `ArrayBuffer`. V8 does not s
 fn has_lost_contents(blob: &[u8]) -> bool {
     const _: () = assert!(
         engine::is_v8([15, 8, 62, 113]),
-        "another V8: look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
+        "another V8. If cargo runs outside the repository of isotape, it has not read `.cargo/config.toml`: see `How a build gets it` in docs/v8-bump.md. Else look whether it still writes `SHELL` for these, see docs/v8-bump.md, then change the numbers"
     );
     const SHELL: [u8; 9] = [0x01, 0x07, 0x39, 0x10, 0x60, 0, 0, 0, 0];
     // SAFETY: both ranges are what the slices say, and nothing is written.

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { OLDEST_NODE } from "../../isotape/src/node.ts";
 import { versionInLock } from "../src/new-v8.ts";
-import { hashesOfV8, sourceOfV8 } from "../src/own-v8.ts";
+import { hashesOfV8, sourceOfV8, v8InUse } from "../src/own-v8.ts";
 import { releaseVersion, REPOSITORY } from "../src/version.ts";
 
 const read = (file: string): string => readFileSync(join(REPOSITORY, file), "utf8");
@@ -24,7 +24,8 @@ const MACOS = "aarch64-apple-darwin";
 
 test("every build and every test takes the V8 of the one release that .cargo names", () => {
   const settings = read(".cargo/config.toml");
-  assert.equal(/^RUSTY_V8_MIRROR_TAG = "(.+)"$/m.exec(settings)?.[1], sourceOfV8("TAG"));
+  const { tag, version } = v8InUse();
+  assert.equal(tag.replace(/-\d+$/, ""), `v8-${version}`);
   const hash = (library: string, target: string) => hashesOfV8().get(`${library}_release_${target}.a.gz`) ?? assert.fail(library + target);
   const [linux, macos] = [LINUX, MACOS].map((target) => hash("librusty_v8_ptrcomp", target));
   const plain = hash("librusty_v8", LINUX);
@@ -46,9 +47,20 @@ test("the bindings are those of that release", () => {
   }
 });
 
+/** The crate that the V8 in use was built for. `source.env` does not say it while it is about the next one. */
+function crateOfOurV8(source = read("packages/packaging/v8/source.env")): string | undefined {
+  return sourceOfV8("TAG", source) === v8InUse().tag ? sourceOfV8("CRATE", source) : undefined;
+}
+
 test("our V8 was built with the sources of the `v8` crate we use", () => {
   // Another crate has other C++ around V8, and the two would not fit.
-  assert.equal(sourceOfV8("CRATE"), versionInLock());
+  assert.equal(crateOfOurV8() ?? versionInLock(), versionInLock());
+  assert.equal(crateOfOurV8(`CRATE=1.2.3\nTAG=${v8InUse().tag}\n`), "1.2.3");
+});
+
+test("the next V8 can be built from `main` before anything takes it", () => {
+  // Its release is made from `main` only, so `source.env` is there first: docs/v8-bump.md.
+  assert.equal(crateOfOurV8("CRATE=1.2.3\nTAG=v8-99.0.0.1\n"), undefined);
 });
 
 test("the oldest Node is the one CI runs and the documents name", () => {

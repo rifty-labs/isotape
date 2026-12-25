@@ -55,7 +55,7 @@ jobs:
           found=$(node packages/packaging/src/new-v8.ts standstill)
           if [ -n "$found" ]; then
             read -r v8 since <<< "$found"
-            open_once "No newer V8 than $v8 on crates.io for 30 days" "The newest \`v8\` crate has V8 $v8, and crates.io has had no newer one since $since. What Chrome has mended in V8 since then is not in isotape.
+            open_once "No newer V8 than $v8 on crates.io for 30 days" "The newest \`v8\` crate has V8 $v8, and crates.io has had no newer one since $since. What Chrome has mended since then only in newer lines of V8 is not in isotape: our own build has what came into the line of that crate.
 
           What one can do: \"No new crate for a long time\" in docs/v8-bump.md."
           else

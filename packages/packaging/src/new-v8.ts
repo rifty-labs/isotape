@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { sourceOfV8 } from "./own-v8.ts";
+import { v8InUse } from "./own-v8.ts";
 import { versionOfV8 } from "./sbom.ts";
 import { REPOSITORY } from "./version.ts";
 
@@ -17,8 +17,9 @@ interface Release {
 }
 
 function compare(a: string, b: string): number {
-  const [x, y] = [a, b].map((version) => version.split(".").map(Number));
-  return x!.map((part, i) => part - y![i]!).find((difference) => difference !== 0) ?? 0;
+  // V8 leaves out a last number of 0.
+  const [x, y] = [a, b].map((version) => [...version.split(".").map(Number), 0].slice(0, 4));
+  return x!.map((part, i) => part - (y![i] ?? 0)).find((difference) => difference !== 0) ?? 0;
 }
 
 /** Those that were not withdrawn and are no preview, the newest first. */
@@ -94,7 +95,7 @@ export function ahead(ours: string, header: string): string | undefined {
 }
 
 async function lookAtBranch(): Promise<void> {
-  const ours = sourceOfV8("V8");
+  const { version: ours } = v8InUse();
   const url = `https://raw.githubusercontent.com/denoland/v8/${branchOf(ours)}/include/v8-version.h`;
   const answer = await fetch(url);
   if (!answer.ok) throw new Error(`${url} answered ${answer.status}`);

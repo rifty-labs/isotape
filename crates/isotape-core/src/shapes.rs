@@ -18,7 +18,7 @@ use crate::counts;
 // names of the properties.
 const _: () = assert!(
     crate::engine::is_v8([15, 8, 62, 113]),
-    "another V8: compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md, then change the numbers"
+    "another V8. If cargo runs outside the repository of isotape, it has not read `.cargo/config.toml`: see `How a build gets it` in docs/v8-bump.md. Else compare `shapes.rs` with its `DictionaryTemplate`, see docs/v8-bump.md, then change the numbers"
 );
 
 /// Objects with more properties are made the usual way.

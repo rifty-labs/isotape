@@ -7,7 +7,7 @@ import { REPOSITORY } from "./version.ts";
 
 const read = (file: string): string => readFileSync(join(REPOSITORY, file), "utf8");
 
-/** What `source.env` says, such as `V8` and `TAG`. */
+/** What `source.env` says, such as `CRATE` and `TAG`: of the V8 to build next, which can be ahead of the one in use. */
 export function sourceOfV8(name: string, file = read("packages/packaging/v8/source.env")): string {
   const value = new RegExp(`^${name}=(\\S+)$`, "m").exec(file)?.[1];
   if (value === undefined) throw new Error(`source.env has no ${name}`);
@@ -19,21 +19,29 @@ export function hashesOfV8(sums = read(".cargo/v8/SHA256SUMS")): ReadonlyMap<str
   return new Map([...sums.matchAll(/^([0-9a-f]{64}) [ *](.+)$/gm)].map(([, hash, file]) => [file!, hash!]));
 }
 
+/** The V8 that every build takes now, by its release: `.cargo` names it. */
+export function v8InUse(settings = read(".cargo/config.toml"), hashes = hashesOfV8()): { readonly tag: string; readonly version: string } {
+  const tag = /^RUSTY_V8_MIRROR_TAG = "(.+)"$/m.exec(settings)?.[1];
+  const [version] = [...hashes.keys()].flatMap((file) => /^v8-([\d.]+)-sources\.tar\.gz$/.exec(file)?.[1] ?? []);
+  if (tag === undefined || version === undefined) throw new Error(".cargo does not say which V8 we take, or where its sources are");
+  return { tag, version };
+}
+
 /**
  * The folder with V8's sources, as our V8 is built from them. Those in the `v8` crate are older. Downloads them once, and takes
  * no others than those whose hash is in this repository.
  */
 export function sourcesOfV8(): string {
-  const file = `v8-${sourceOfV8("V8")}-sources.tar.gz`;
-  const hash = hashesOfV8().get(file);
-  if (hash === undefined) throw new Error(`.cargo/v8/SHA256SUMS has no ${file}`);
+  const { tag, version } = v8InUse();
+  const file = `v8-${version}-sources.tar.gz`;
+  const hash = hashesOfV8().get(file)!;
   const all = join(REPOSITORY, "target/v8-sources");
   const folder = join(all, hash);
   if (existsSync(folder)) return folder;
   mkdirSync(all, { recursive: true });
   const work = mkdtempSync(join(all, "new-"));
   try {
-    const url = `https://github.com/rifty-labs/isotape/releases/download/${sourceOfV8("TAG")}/${file}`;
+    const url = `https://github.com/rifty-labs/isotape/releases/download/${tag}/${file}`;
     const archive = join(work, file);
     execFileSync("curl", ["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output", archive, url]);
     const got = createHash("sha256").update(readFileSync(archive)).digest("hex");

@@ -67,6 +67,11 @@ Cargo reads these settings for every build inside this repository, also in the c
 bench. A program elsewhere that uses `isotape-core` as a library has to set the three variables itself. Without them it gets the V8
 of the crate, and the build stops with "another V8".
 
+The crate keeps the archive with pointer compression and the one without in the same place of a target folder. If you have built both
+there, and git has then written the files in `.cargo/v8` anew, such as after a visit to an older branch, cargo can link the one built last:
+`undefined symbol: partition_alloc::…`, or no error at all in a build without pointer compression. `cargo clean -p v8` mends it. A
+target folder for each, as the bench has, avoids it.
+
 **What it is made from.** The sources of V8 at one of V8's own tags, and four small patches of Deno, which the V8 of our crate has
 as well: they concern the build, a check on Macs and a processor we do not use. None is ours, and none will be. The rest,
 from the libraries to the settings, is that of rusty_v8 at the tag of our crate. `source.env` names each commit.
@@ -114,7 +119,7 @@ In each case the hashes that isotape asks for do not change by themselves.
    line of our crate, such as 15.8. Below Deno's own commits at the top is one that is called `Version …`: that is V8's tag.
    In `source.env`: `V8` and `V8_COMMIT` from there, `DENO` and `V8_TREE` from the top, and `TAG`. If our crate is another one
    than `CRATE` there, also `CRATE`, and `RUSTY_V8`: the commit of rusty_v8 at the tag of that crate. A test
-   fails if `CRATE` is not the version that isotape builds with.
+   fails if `CRATE` is not the version that isotape builds with, as soon as isotape takes this `TAG`.
 2. Deno's commits again into `patches/`, one file each: `https://github.com/denoland/v8/commit/<commit>.patch`. Read them. More
    than build and portability is a question for the owner of the project.
 3. `fetch-tools.py` stops the build if this V8 wants other libraries than rusty_v8 has: then wait for rusty_v8. It also stops if
@@ -157,7 +162,7 @@ Nothing to do if they are green. If one is red, begin here.
 | An object of a program begins with its hidden class, and its third word says whether it has properties whose names are numbers | `CLASS`, `ELEMENTS` in `classes.rs` | the check before the first class is read in a process, and `an_object_is_read_the_same_whatever_was_read_before` in `classes.rs` |
 | In a hidden class: the kind of its objects, and whether they are tables | `TYPE`, `PLAIN`, `BITS`, `IS_TABLE` in `classes.rs` | the same |
 | There too: whether the elements of an array are a table. Only then one of them can be a getter | `ELEMENTS_KIND`, `LAST_LIST` in `classes.rs` | the check before the first class is read in a process, and `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
-| The getters of V8's own that run while a value is read, that of an error's `stack` and those of WebAssembly's objects, look only at their `this`, and not at its prototypes | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs` |
+| The getters of V8's own that run while a value is read, that of an error's `stack` and those of WebAssembly's objects, look only at their `this`, and not at its prototypes. Since 15.8.62.113 V8 does not get to them: `Builtins::InvokeApiFunction` in `src/builtins/builtins-api.cc` throws first | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs`, which is green if one of the two holds |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
@@ -170,7 +175,8 @@ Nothing to do if they are green. If one is red, begin here.
 ## What to look at by hand
 
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
-      `src/flags/flag-definitions.h` of the new version, and in what reads it.
+      `src/flags/flag-definitions.h` and `src/flags/feature-flags.h` of the new version, and in what reads it. A feature that
+      moved in the second file is on now.
 - [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
       version of V8, also if only the last of its four numbers is another: a fix within the line can change this, too. It
       goes by the numbers of the bindings in `.cargo/v8`. If only the archive has other numbers, the build goes through and

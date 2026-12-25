@@ -73,7 +73,7 @@ unsafe fn read(view: &v8::ArrayBufferView, place: usize) -> *mut c_void {
 
 const _: () = assert!(
     engine::is_v8([15, 8, 62, 113]),
-    "another V8: compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
+    "another V8. If cargo runs outside the repository of isotape, it has not read `.cargo/config.toml`: see `How a build gets it` in docs/v8-bump.md. Else compare what `views.rs` has of it, see docs/v8-bump.md, then change the numbers"
 );
 
 /// V8's class `QueryObjectPredicate`, as C++ lays it out: a pointer to its table of methods, then our own data.

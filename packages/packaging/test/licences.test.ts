@@ -88,6 +88,9 @@ test("the branch we build our V8 from is ahead by number, and another line in it
   assert.equal(ahead("15.8.62.113", header(113)), undefined);
   assert.equal(ahead("15.8.62.99", header(113)), "15.8.62.113");
   assert.equal(ahead("15.8.62.113", header(99)), undefined);
+  // V8 leaves out a last number of 0.
+  assert.equal(ahead("15.8.62", header(1)), "15.8.62.1");
+  assert.equal(ahead("15.8.62.1", header(0)), undefined);
   assert.throws(() => ahead("15.8.62.113", header(1, 9)), /15\.8-lkgr-denoland has V8 15\.9\.62\.1/);
   assert.throws(() => ahead("15.8.62.113", "404"), /no V8_MAJOR_VERSION/);
 });

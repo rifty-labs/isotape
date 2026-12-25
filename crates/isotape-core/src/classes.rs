@@ -289,7 +289,7 @@ mod words {
     // Where the words are is in V8's sources. The first two are in `include/v8-internal.h` too, for whoever builds on V8.
     const _: () = assert!(
         crate::engine::is_v8([15, 8, 62, 113]),
-        "another V8: compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change the numbers"
+        "another V8. If cargo runs outside the repository of isotape, it has not read `.cargo/config.toml`: see `How a build gets it` in docs/v8-bump.md. Else compare `classes.rs` with its `Map` and `JSObject`, see docs/v8-bump.md, then change the numbers"
     );
 
     /// `kHeapObjectMapOffset`: the class of whatever lies on V8's heap.
@@ -420,7 +420,7 @@ fn check(scope: &mut v8::PinScope<'_, '_>) -> bool {
             if let Some(wrong) = wrong {
                 engine::die(format!(
                     "this build of V8 keeps its objects in another way than isotape reads them ({wrong}); build \
-                     isotape with the version of the crate `v8` that it asks for"
+                     isotape with the V8 that `.cargo/config.toml` in its repository names"
                 ));
             }
             CHECK.call_once(|| {});

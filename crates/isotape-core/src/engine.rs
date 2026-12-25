@@ -123,7 +123,7 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
     if !malloc::cache_per_thread() {
         die(
             "the `malloc` of this build of V8 makes all threads wait for each other, so programs would pay for \
-             what others do; build isotape with the version of the crate `v8` that it asks for",
+             what others do; build isotape with the V8 that `.cargo/config.toml` in its repository names",
         );
     }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
@@ -166,8 +166,8 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         if linked != v8::VERSION_STRING {
             die(&format!(
                 "isotape is linked with V8 {linked}, but was built for V8 {}, and would look in the wrong places of its \
-                 memory; build isotape with the version of the crate `v8` that it asks for, and if `RUSTY_V8_ARCHIVE` or \
-                 `RUSTY_V8_SRC_BINDING_PATH` is set, let both name files of one build of V8",
+                 memory; build isotape with the V8 that `.cargo/config.toml` in its repository names, and if a variable \
+                 `RUSTY_V8_…` is set, take it away or let the library and the bindings be of one build of V8",
                 v8::VERSION_STRING
             ));
         }
@@ -189,7 +189,7 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
-                 version of the crate `v8` that it asks for",
+                 V8 that `.cargo/config.toml` in its repository names",
             );
         }
         if let Err(error) = isolate::catch_overflows() {

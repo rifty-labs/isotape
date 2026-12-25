@@ -3,10 +3,13 @@
 //!
 //! Reading a value out runs no code of the program. Three things see to it: a Proxy is refused
 //! before anything is asked of it; the whole walk happens where V8 throws instead of entering
-//! JavaScript, so a getter does not run; and V8 enters native functions even there, so ours look
-//! at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
+//! JavaScript, so a getter does not run; and in an array that may have one each element is looked at
+//! before it is read.
+//!
+//! V8 before 15.8.62.113 entered native functions even there. Now it throws first, but this does not count on it: ours
+//! look at [`Walking`] and do nothing. V8 has some of its own that a program can put under any name: the getter of
 //! `stack` and those of WebAssembly's objects. They look at their `this` only and find nothing where that is
-//! [`Values::nobody`], and in an array that may have one each element is looked at before it is read.
+//! [`Values::nobody`]. No test sees whether these two still work, because V8 is before them.
 
 use std::cell::Cell;
 use std::io;
@@ -298,8 +301,7 @@ impl<'s> Values<'_, 's, '_> {
     }
 
     /// An empty object, the `this` of whatever is read from an object. For a value that changes nothing, and V8's
-    /// own getters find nothing there: that of `stack` gives `undefined`, which is then looked at as any other, and those of
-    /// WebAssembly throw.
+    /// own getters, should V8 enter them, find nothing there: that of `stack` gives `undefined`, and those of WebAssembly throw.
     fn nobody(&mut self) -> v8::Local<'s, v8::Object> {
         let scope = &*self.scope;
         *self.nobody.get_or_insert_with(|| v8::Object::new(scope))

@@ -30,7 +30,7 @@ export function faultsOfVersions(said: string, version: string, listedV8: string
   if (v8 === undefined || v8 !== listedV8) {
     wrong.push(
       `it says "${said}", and the list of its contents has ${listedV8 === undefined ? "no V8" : `V8 ${listedV8}`}. The list and the notices are made from the ` +
-        "sources that source.env names: this worker was built with another V8. See docs/v8-bump.md",
+        "sources of the V8 that .cargo names: this worker was built with another V8. See docs/v8-bump.md",
     );
   }
   return wrong;
