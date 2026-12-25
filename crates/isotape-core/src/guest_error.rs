@@ -6,6 +6,7 @@
 
 use isotape_protocol::Code;
 
+use crate::json;
 use crate::outcome::{GuestError, LONGEST_TEXT};
 
 const LONGEST_NAME: usize = 256;
@@ -185,6 +186,7 @@ fn stack(
             }
         }
     }
+    let is_shown = |line: &Line| !line.is_ours(scope);
     let mut stack = String::new();
     if let Some(place) = place(scope, thrown) {
         stack = place;
@@ -194,10 +196,11 @@ fn stack(
         // V8 found no room for this one either.
         && !(place.position == Some((1, 1))
             && calls.first().is_some_and(|first| first.position.is_none()))
+        && is_shown(&place)
     {
         place.append_to(&mut stack, scope);
     }
-    for call in calls {
+    for call in calls.into_iter().filter(is_shown) {
         if !call.append_to(&mut stack, scope) {
             break;
         }
@@ -213,6 +216,12 @@ struct Line<'s> {
 }
 
 impl Line<'_> {
+    /// In the function around `JSON.parse` or `JSON.stringify`. V8's own has no line either.
+    fn is_ours(&self, scope: &v8::PinScope<'_, '_>) -> bool {
+        self.script
+            .is_some_and(|script| cut(scope, script, json::SCRIPT.len() + 1) == json::SCRIPT)
+    }
+
     fn is_at(&self, other: &Self) -> bool {
         let is_same_script = match (self.script, other.script) {
             (Some(one), Some(other)) => one.strict_equals(other.into()),

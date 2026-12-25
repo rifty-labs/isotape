@@ -114,6 +114,19 @@ fn a_run_costs_what_is_written_here() {
     };
     assert_eq!(cost(with_module, "1"), (one_more, 0));
 
+    // `JSON.parse` and `JSON.stringify` are made when a program first asks for them, each once.
+    for (code, made) in [
+        ("export default JSON.parse('1')", 1),
+        ("export default JSON.parse('1') * JSON.parse('1')", 1),
+        ("export default JSON.parse(JSON.stringify(1))", 2),
+    ] {
+        let made = Counts {
+            compiles: 2 + made,
+            ..plain
+        };
+        assert_eq!(cost(program(code), "1"), (made, 0), "{code}");
+    }
+
     let state = state("globalThis.one = 1");
     let from_a_state = Counts {
         isolates: 1,
@@ -126,6 +139,9 @@ fn a_run_costs_what_is_written_here() {
         ..Counts::default()
     };
     let run = || program("export default one").snapshot(&state);
+    assert_eq!(cost(run(), "1"), (from_a_state, 0));
+    // Those of `JSON` too.
+    let run = || program("export default JSON.parse(JSON.stringify(one))").snapshot(&state);
     assert_eq!(cost(run(), "1"), (from_a_state, 0));
 
     // And once each time it sleeps.

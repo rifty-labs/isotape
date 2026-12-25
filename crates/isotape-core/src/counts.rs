@@ -211,6 +211,29 @@ pub(crate) fn script<'s>(
     v8::Script::compile(scope, source, Some(origin))
 }
 
+/// One whose form can be made, or that has none yet.
+pub(crate) fn unbound_script<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: &mut v8::script_compiler::Source,
+) -> Option<v8::Local<'s, v8::UnboundScript>> {
+    COMPILES.fetch_add(1, Relaxed);
+    let options = v8::script_compiler::CompileOptions::NoCompileOptions;
+    let reason = v8::script_compiler::NoCacheReason::NoReason;
+    v8::script_compiler::compile_unbound_script(scope, source, options, reason)
+}
+
+/// The same as [`module_from_a_form`] for a script of ours.
+pub(crate) fn script_from_a_form<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: &mut v8::script_compiler::Source,
+) -> Option<v8::Local<'s, v8::UnboundScript>> {
+    let options = v8::script_compiler::CompileOptions::ConsumeCodeCache;
+    let reason = v8::script_compiler::NoCacheReason::NoReason;
+    let script = v8::script_compiler::compile_unbound_script(scope, source, options, reason);
+    is_taken(source);
+    script
+}
+
 pub(crate) fn module<'s>(
     scope: &v8::PinScope<'s, '_>,
     source: &mut v8::script_compiler::Source,
@@ -228,6 +251,12 @@ pub(crate) fn module_from_a_form<'s>(
     let options = v8::script_compiler::CompileOptions::ConsumeCodeCache;
     let reason = v8::script_compiler::NoCacheReason::NoReason;
     let module = v8::script_compiler::compile_module2(scope, source, options, reason);
+    let is_taken = is_taken(source);
+    (module, is_taken)
+}
+
+/// Whether V8 took the form that `source` has.
+fn is_taken(source: &v8::script_compiler::Source) -> bool {
     let is_taken = source
         .get_cached_data()
         .is_some_and(|form| !form.rejected());
@@ -238,7 +267,15 @@ pub(crate) fn module_from_a_form<'s>(
             COMPILES.fetch_add(1, Relaxed)
         }
     };
-    (module, is_taken)
+    is_taken
+}
+
+/// What V8 has compiled of a script of ours until now.
+pub(crate) fn script_form(
+    script: &v8::UnboundScript,
+) -> Option<v8::UniqueRef<v8::CachedData<'static>>> {
+    FORMS_MADE.fetch_add(1, Relaxed);
+    script.create_code_cache()
 }
 
 /// What V8 has compiled of the module of `script` until now.

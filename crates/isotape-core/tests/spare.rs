@@ -85,6 +85,20 @@ fn warm() {
 }
 
 scenes! {
+    /// The functions around `JSON.parse` and `JSON.stringify` are made with it.
+    fn a_run_that_works_with_json_compiles_nothing_but_itself() {
+        warm();
+        let compiles = || {
+            let before = counts();
+            let (ended, cost, has_one) = cost(program("export default JSON.parse(JSON.stringify([1]))"));
+            ended.assert_value("[1]");
+            assert_eq!((cost, has_one), (FOUND_ONE, true));
+            counts().compiles - before.compiles
+        };
+        // The next one is made in this time too: our scripts, one for `WebAssembly` and these two.
+        assert_eq!([compiles(), compiles()], [1 + 3, 1 + 3]);
+    }
+
     fn a_run_makes_no_isolate_if_two_before_it_had_the_same_limits() {
         warm();
         let before = counts();
@@ -97,8 +111,9 @@ scenes! {
         let after = counts();
         assert_eq!(after.isolates - before.isolates, 3);
         assert_eq!(after.contexts - before.contexts, 3);
-        // Our script too, and each program.
-        assert_eq!(after.compiles - before.compiles, 6);
+        // Ours too, one for `WebAssembly` and two for `JSON`, and each program. In a process that was warmed up V8 need not
+        // compile the two again: see `warm_up.rs`.
+        assert_eq!(after.compiles - before.compiles, 3 * (1 + 2 + 1));
     }
 
     /// The thread can wait with it for ever, and would keep for as long what `malloc` has kept for it, with the pages around.

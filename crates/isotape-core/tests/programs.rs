@@ -390,6 +390,15 @@ fn errors_say_where_they_come_from() {
         error,
         "at <anonymous> (<anonymous>:1:4)\nat <anonymous> (main.js:1:6)"
     );
+    // Nor does it name the function of ours that is around V8's own.
+    for (code, expected) in [
+        ("JSON.stringify(1n)", "TypeError: "),
+        ("JSON.parse(Symbol())", "TypeError: "),
+    ] {
+        let error = run(code);
+        let stack = &error.assert_error(expected).stack;
+        assert_eq!(stack, "at <anonymous> (main.js:1:6)", "{code}");
+    }
     // Thrown again, by a function that we call.
     for (code, place) in [
         (
