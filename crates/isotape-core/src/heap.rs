@@ -908,12 +908,17 @@ impl Share {
 
     /// The garbage was collected as [`After::CollectAllNow`] says.
     pub(crate) fn collected_now(&self, isolate: &mut v8::Isolate) -> After {
+        // Set before: its thread was about to be lost. If not, this is to stop it.
+        let in_place_of_its_thread = self.is_collected_now.get();
         let after = self.collected(isolate, true);
-        if after == After::Stop {
+        if after == After::Stop || in_place_of_its_thread {
             // The call goes on, so the program gets nothing more while it may take from others. This also counts for
             // one that was stopped before and had more then: it could take that much again. The space for new objects is
             // at its smallest here, and to grow back to its size counts as taking more.
-            self.had_after_stop.set(Some(self.known_addresses.get()));
+            let has = self.known_addresses.get();
+            let had = self.had_after_stop.get().filter(|_| in_place_of_its_thread);
+            self.had_after_stop
+                .set(Some(had.map_or(has, |had| had.min(has))));
             self.is_collected_now.set(true);
         }
         after
@@ -4472,6 +4477,75 @@ pub(crate) mod tests {
         assert_eq!(program.collected(scope, false), After::Lose);
     }
 
+    /// What it had when it was stopped was garbage, and others may have that room now. So it may not have it again.
+    #[test]
+    fn what_was_collected_in_place_of_its_thread_a_stopped_program_does_not_get_back() {
+        if !is_alone(
+            "heap::tests::what_was_collected_in_place_of_its_thread_a_stopped_program_does_not_get_back",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let [has_enough, has_too_much] = [(); 2].map(|()| share(8 * MIB, Held::default()));
+        STEPS.fetch_add((RANGE_BYTES / PIECE) as u64, Ordering::Relaxed);
+        for (program, after) in [(&has_enough, After::Enough), (&has_too_much, After::Stop)] {
+            program.has_begun.set(true);
+            program.account.stop();
+            (0..3).for_each(|_| fill(scope));
+            program.collected(scope, false);
+            let had = program.had_after_stop.get().unwrap();
+            fill(scope);
+            assert_eq!(program.collected(scope, false), After::CollectAllNow);
+            run(
+                scope,
+                if after == After::Stop {
+                    "all.length = 8000;"
+                } else {
+                    "all = [];"
+                },
+            );
+            scope.low_memory_notification();
+            assert_eq!(program.collected_now(scope), after);
+            fill(scope);
+            assert!(program.held(scope).addresses < had);
+            assert_eq!(program.collected(scope, false), After::Lose);
+            run(scope, "all = [];");
+            scope.low_memory_notification();
+        }
+    }
+
+    /// Others have closed something meanwhile, so it takes nothing from them just then. It still has more than when it was stopped.
+    #[test]
+    fn a_stopped_program_may_not_keep_what_it_has_taken_since() {
+        if !is_alone("heap::tests::a_stopped_program_may_not_keep_what_it_has_taken_since") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let program = share(8 * MIB, Held::default());
+        let _rest = share(
+            SHARED_HEAP_BYTES - program.addresses - HEAP_CUSHION,
+            Held::default(),
+        );
+        program.has_begun.set(true);
+        let others = (RANGE_BYTES / PIECE) as u64;
+        STEPS.fetch_add(others, Ordering::Relaxed);
+        program.account.stop();
+        program.collected(scope, false);
+        fill(scope);
+        fill(scope);
+        assert_eq!(program.collected(scope, false), After::CollectAllNow);
+        STEPS.fetch_sub(others, Ordering::Relaxed);
+        assert_eq!(program.collected_now(scope), After::Stop);
+        STEPS.fetch_add(others, Ordering::Relaxed);
+        assert_eq!(program.collected(scope, false), After::Lose);
+    }
+
     /// All its garbage has just been collected, so what it has is what it takes.
     #[test]
     fn a_stopped_program_that_goes_on_taking_is_lost_after_a_full_collection() {
@@ -4493,6 +4567,7 @@ pub(crate) mod tests {
         }
         fill(scope);
         assert_eq!(asked.collected(scope, false), After::CollectAllNow);
+        scope.low_memory_notification();
         assert_eq!(asked.collected_now(scope), After::Lose);
         assert_eq!(by_itself.collected(scope, true), After::Lose);
     }
