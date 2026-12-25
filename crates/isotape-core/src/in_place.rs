@@ -77,10 +77,12 @@ impl Place<'_> {
         // refuses, all as if the bytes were copied. The buffer goes back at once. Nobody has written to it, so it
         // costs addresses and hardly any memory.
         // SAFETY: nobody reads it.
-        let room = unsafe {
-            let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
-            v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none)
-        };
+        let room = isolate::watched(scope)
+            .array_buffers
+            .without_zeros(|| unsafe {
+                let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
+                v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none)
+            });
         drop(room.ok_or(NoRoom::Buffers)?);
         // The room is still there: only this thread takes from the program's limit, and V8 is not called in between.
         let kept = Box::new(Kept {

@@ -33,7 +33,7 @@ use crate::watchdog;
 /// What the callbacks below need. They get a raw pointer to it.
 pub(crate) struct Watched {
     running: Arc<Running>,
-    array_buffers: Arc<Budget>,
+    pub(crate) array_buffers: Arc<Budget>,
     share: Rc<Share>,
     /// When the last full collection began.
     collects_since: Cell<Instant>,
@@ -240,6 +240,11 @@ impl RunIsolate {
             heap,
             memory,
         }
+    }
+
+    /// See [`Budget::is_of_one_tenant`].
+    pub(crate) fn is_of_one_tenant(&self) {
+        self.watched.array_buffers.is_of_one_tenant();
     }
 
     /// Objects on the heap, garbage included.

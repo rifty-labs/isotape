@@ -32,6 +32,8 @@ pub(crate) struct Budget {
     /// yet. See `pages`, which changes these two under a lock.
     pub(crate) code: AtomicUsize,
     pub(crate) is_gone: AtomicBool,
+    /// Whether V8 gets zeros also where it does not ask for them. Only the isolate's own thread changes it.
+    gives_zeros: AtomicBool,
 }
 
 /// How far V8 is with a request for memory that was refused, one of the values below. Only the
@@ -104,7 +106,22 @@ impl Budget {
             had_paged_buffer: AtomicBool::new(false),
             code: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
+            gives_zeros: AtomicBool::new(true),
         })
+    }
+
+    /// All that was in this process before is of the tenant whose program this is. So V8 may get memory as it is where
+    /// it asks for some that it fills.
+    pub(crate) fn is_of_one_tenant(&self) {
+        self.gives_zeros.store(false, Ordering::Relaxed);
+    }
+
+    /// For memory that `body` asks V8 for and that we fill, or give back unread.
+    pub(crate) fn without_zeros<R>(&self, body: impl FnOnce() -> R) -> R {
+        let before = self.gives_zeros.swap(false, Ordering::Relaxed);
+        let result = body();
+        self.gives_zeros.store(before, Ordering::Relaxed);
+        result
     }
 
     /// See [`Refusal::is_last_try`].
@@ -224,8 +241,14 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
         budget.allocate(len, |size| unsafe { libc::calloc(size, 1) })
     }
     unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut c_void {
-        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. V8 calls this only for
-        // buffers it fills itself before the program can read them.
+        // V8 fills these itself before the program can read them, and we have found no place where it leaves a gap. If a
+        // later one does, a program would read there what the process had in this memory before. That is its own
+        // tenant's, unless tenants share the process: then the zeros are worth their time.
+        if budget.gives_zeros.load(Ordering::Relaxed) {
+            // SAFETY: as in `allocate`, whose requirements are the same.
+            return unsafe { allocate(budget, len) };
+        }
+        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. Whoever asked fills it before anybody reads it.
         budget.allocate(len, |size| unsafe { libc::malloc(size) })
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
@@ -255,6 +278,49 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine;
+    use crate::isolate::watched;
+    use crate::run::tests::in_a_run;
+
+    /// Whether V8 gets a byte that was in a buffer before, where it asks for one that it means to fill.
+    fn has_old_bytes(scope: &mut v8::PinScope<'_, '_>) -> bool {
+        // A small one, one of many pages, and one for which the system is asked.
+        [64, 100_000, 3 << 20].into_iter().any(|len| {
+            let fill = |_| {
+                let store = v8::ArrayBuffer::new_backing_store(scope, len);
+                store.iter().for_each(|byte| byte.set(0xaa));
+                store
+            };
+            drop((0..8).map(fill).collect::<Vec<_>>());
+            let or_none = v8::BackingStoreOnFailureMode::ReturnNull;
+            // SAFETY: the memory was written to, by `calloc` or above.
+            let again = |_| unsafe {
+                v8::ArrayBuffer::new_backing_store_uninitialized(scope, len, or_none).unwrap()
+            };
+            let stores: Vec<_> = (0..8).map(again).collect();
+            stores
+                .iter()
+                .any(|store| store.iter().any(|byte| byte.get() != 0))
+        })
+    }
+
+    /// If V8 ever left a gap in a buffer it means to fill, its program would read there what a neighbour had.
+    #[test]
+    fn v8_gets_old_bytes_only_for_a_program_alone_in_its_process() {
+        engine::start(engine::abort);
+        in_a_run(
+            || (),
+            |scope, _| {
+                assert!(!has_old_bytes(scope));
+                let budget = watched(scope).array_buffers.clone();
+                // Those that we fill.
+                assert!(budget.without_zeros(|| has_old_bytes(scope)));
+                assert!(!has_old_bytes(scope));
+                budget.is_of_one_tenant();
+                assert!(has_old_bytes(scope), "else this test would see none anyway");
+            },
+        );
+    }
 
     #[test]
     fn a_request_over_the_limit_is_refused_and_not_counted() {
