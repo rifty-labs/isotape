@@ -50,7 +50,8 @@ pub struct Counts {
     /// How often a run waited for memory that nobody needed any more, until its time for that was up, and was sent
     /// away. V8 asks nobody then, it is only late.
     pub waits_in_vain: u32,
-    /// How often a program waited until others had left the range for machine code, see `wait_for_room` in `code.rs`.
+    /// How often a program began to wait for room for machine code, or for its turn to take some: see `wait_for_room` in
+    /// `code.rs`.
     pub waits_for_code: u32,
     /// Objects of programs that were read without asking V8 for their names: others made like them had been read before.
     pub known_names: u32,

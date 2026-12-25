@@ -739,8 +739,10 @@ scenes! {
         let fills = "await host.go(); const all = []; for (;;) all.push(new Array(1000).fill(1.5))";
         let neighbour = Actor::of(program(16 * MIB, fills).tenant(2).among_strangers());
         let call = neighbour.waits().unwrap();
-        // Up to the mark nobody is asked or stopped. Beyond it these can be, and do not hear it. So all they have stays.
-        let deaf = format!("{}; host.go(); {ENDLESS}", hold((mark / 3 - 2 * MIB) / STEP));
+        // Up to the mark nobody is asked or stopped. Beyond it these can be, and do not hear it: each says so from inside a call
+        // of V8's own code that does not end. So all they have stays.
+        let endless = "[].indexOf.call({ length: 2 ** 53 - 1, get 0() { host.go() } }, 1)";
+        let deaf = format!("{}; {endless}", hold((mark / 3 - 2 * MIB) / STEP));
         let deaf: Vec<_> = (0..3).map(|_| with_code_and_heap(1, 512, &deaf)).collect();
         for it in &deaf {
             it.waits().unwrap();
