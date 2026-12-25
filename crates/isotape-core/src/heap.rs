@@ -2033,7 +2033,7 @@ mod tests {
         first.charge(first.addresses);
         let other = program();
         let waits = accepted(1000 * MIB);
-        let room = ROOM - first.addresses - other.addresses - waits.place.needs;
+        let room = ROOM - first.addresses - other.addresses - waits.addresses;
         other.charge(other.addresses + room + PIECE);
         STEPS.store(
             ((other.addresses + room) / PIECE + 1) as u64,
@@ -2155,7 +2155,7 @@ mod tests {
                 }
             });
             let is_cancelled = || sleeps.load(Ordering::Relaxed);
-            run.take(&Arc::default(), is_cancelled, || ()).is_some()
+            run.take(&Arc::default(), is_cancelled, || ()).is_ok()
         })
     }
 
@@ -2263,7 +2263,8 @@ mod tests {
             });
             let is_cancelled = || looks.fetch_add(1, Ordering::Relaxed) == 2;
             let let_go = || has_let_go.store(true, Ordering::Relaxed);
-            assert!(run.take(&Arc::default(), is_cancelled, let_go).is_none());
+            let begun = run.take(&Arc::default(), is_cancelled, let_go).map(drop);
+            assert_eq!(begun, Err(Refused::NotBegun));
         });
         assert!(has_let_go.into_inner());
     }
