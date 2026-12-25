@@ -615,11 +615,16 @@ Whole numbers:
   of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After
   the wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of
   the prepared state.
-- **Memory limits are checked as memory is taken.** One very large allocation, such as a long array or a
-  `WebAssembly.Table` of ten million functions, can leave V8 no way to stop the program alone. The run still
+- **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as
+  `JSON.parse` of a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it
+  passes the limit and does not come to its end soon after, V8 has no way to stop the program alone. The run still
   reports `'memory'`, and its process ends as above. The same goes for
   modules that export names from one another in a chain of ten thousand and more: V8 follows such a chain
-  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`. How
+  until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.
+  Nobody waits the 5 seconds for a program that goes on taking memory after it was stopped, for whatever reason, if it has
+  more than its part and the others in the process could soon find less than their `heapMiB`: then the process takes no new
+  runs from that moment, and the others in it have 10 seconds to finish. The same happens to a program that was stopped
+  and goes on making large strings or arrays, once they come to 1 GiB over its limit, whoever needs the room. How
   far memory can pass the limit is not written here yet: it will be, as a measured bound, before the first
   release.
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a
@@ -629,8 +634,20 @@ Whole numbers:
   the program already holds ends the run with `'memory'`, also if the program would drop it at once. With the
   default `heapMiB` of 128 the largest text a program can keep has about 110 million characters, or 55 million if one
   of them is outside Latin-1. What grows is copied into a larger place, and needs the old one and the new one
-  at the same time: a `Map` of numbers has room for 4 million entries. If your programs need more, raise
-  `heapMiB`.
+  at the same time: a `Map` of numbers has room for 4 million entries. A program that goes on adding to an object,
+  an array or a `Map` ends with `'memory'` too, if not one of its time limits comes first, and its process keeps
+  running. Only if the other programs of the process need the room that the larger place takes, the process ends as above. With a large `heapMiB` a bound of V8's own
+  can come first, such as 16 million entries for a `Map`: that is a `RangeError`, and the run goes on. The end needs time:
+  V8 may collect all garbage of the full heap twice before the program sees that it is stopped, and if that takes
+  more than 5 seconds, the process ends. In `'shared-process'` it is one second, see [Placement](#placement). In our
+  tests, all with 5 seconds, no process was lost with a `heapMiB` of up to 1024 on a machine with nothing else to do, and
+  some were with 2048.
+- **With a small part of a processor, such as `cpu: 200m` in Kubernetes, a full heap can cost the process.** The 5
+  seconds above are real time, and collecting the garbage takes five times as long there. In our tests with a fifth of a
+  processor that happened to an object with number keys at the default `heapMiB`, and to more kinds of programs at 256
+  and 512. The run still ends with `'memory'`. The last line of the process says `did-not-stop`, and the next run gets
+  another process. In `'shared-process'` the time is one second, so it happens sooner, and the other runs in the process
+  have 10 seconds to finish. A larger part of a processor helps, and mostly a smaller `heapMiB`: there is less to collect.
 - **Large strings and arrays take more of the process than they have bytes.** The 4 GiB that the
   [heaps of a process](#placement) share are given out in steps of 256 KiB, and one of more than 128 KiB has steps to
   itself: 130 KiB take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one
@@ -1157,8 +1174,8 @@ next `input`.
   put it off by starting runs or making garbage, and half a minute is no guarantee. In 30 processes that did nothing more after
   a burst of runs, all of it was gone after 3 to 18 seconds; measured on linux-x64.
   Asking takes 8 MiB of the 4 GiB for a moment. If just these are missing for a run that begins, whoever's it is, that run waits for
-  this moment, at most once in 15 seconds. If the programs at work may still take all but these 8 MiB, isotape does not ask, and tries again
-  15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
+  this moment, at most once in 15 seconds. If the programs at work may still take all that is left of the 4 GiB but these 8 MiB, isotape does
+  not ask, and tries again 15 seconds later. That can go on for as long as those programs run, see `wallMs` in [Limits](#limits). If a new run needs the
   room, it goes back at once.
 - **A process can wear out.** Some of what V8 makes for programs stays in the process when they are gone, see
   [WebAssembly](#webassembly). When it is too much, the process gets no more runs, and those in it have all the time
@@ -1254,6 +1271,18 @@ next `input`.
   compiled code and `maxRunsPerTenant`.
 - Tenants in one process do not share source texts, even if they are the same: from the time of a first run one tenant
   could tell whether another runs that program. So a text that ten tenants use is sent and kept ten times.
+- In `'shared-process'` the [isolate made ahead](#what-a-run-costs) goes to the next run with the same `heapMiB` and `buffersMiB`, whoever's
+  it is. So a tenant can keep that gain from the others, for as long as it likes: if it always comes first, if its runs have other limits or
+  have to be stopped, or if its programs at work leave no processor for the next run: one fewer than there are processors is enough. One that
+  sleeps in `Atomics.wait` counts as at work, so that costs it next to nothing. The runs of the others then make their isolates
+  themselves, as without it, and wait for nothing more.
+- **In `'shared-process'` a tenant can learn from its own start times whether others are working.** Its next run begins sooner or later,
+  depending on what the runs of the others in that process did since its last one: whether they had the same two limits, whether one had to be
+  stopped, whether their programs are at work now, and whether the heaps are nearly full. If it can choose its limits, it can find out by
+  trying which `heapMiB` and `buffersMiB` theirs had. It cannot learn that way whose runs they were, nor their code, `input` or results.
+  With the default placement the isolate made ahead tells nothing of other tenants: whether there is one depends only on the process, and that has
+  one tenant. But all processes share the processors of the machine. While others keep these busy everything takes longer, the
+  start of a run too, and a tenant can measure that, with this isolate or without it.
 - All tenants of a process together have room for 64 MiB of texts, eight times the part of one. When it is full, those
   not used for the longest time leave, whoever they belong to, and a run whose text has left sends it again. A tenant
   with ever new texts takes at most 8 MiB of that room from the others, and then pushes out its own. Texts leave
@@ -1654,7 +1683,7 @@ Errors a program sees when a host call fails:
 Counts, not times. Tests hold the steps in V8, the messages and most of the copies as exact numbers, so a change that
 raises one has to say why.
 
-In V8, each run makes one isolate and one context in it, from V8's own startup snapshot or from the prepared state, and
+In V8, each run takes one isolate and one context in it, made from V8's own startup snapshot or from the prepared state, and
 nothing of them is used again. It compiles the program and each module it imports, unless their
 [compiled form](#calling-the-same-function-many-times) is there. A run without a prepared environment also compiles one
 short script of isotape's.
@@ -1684,7 +1713,25 @@ macOS it also opens `/dev/null` 11 times before a start and closes it again, the
 [macOS](#macos). Only the starter itself is a process your service starts. For the three pipes of a worker, Node reads
 three times and writes a short answer to each. A run in a process that is there costs none of this.
 
-A new isolate loads the prepared state once. isotape may do that ahead of time for the tenant's next run.
+A new isolate loads the prepared state once.
+
+**An isolate made ahead.** A worker process keeps one isolate ready, with its context and isotape's script, for the next run
+without a prepared environment. That run then makes none of these, and its program begins sooner. No program has run in
+that isolate. `wallMs` and `cpuMs` begin with the program, as always.
+
+- It is made when a run has ended and its result is on its way, if the last two such runs that came to the process had the same `heapMiB` and
+  `buffersMiB`. It serves one run with these two. So runs whose limits always change get none.
+- It is not made after a program that was stopped, and not if the heaps of the process are nearly full.
+- It is not made while the programs at work in the process need all processors it may use, the next run counted too. Those that
+  wait for a host function or a timer need none. If no other program is at work there, one is made even with a single processor.
+  Programs in other processes do not count there. So with a process per tenant one is made on a full machine too: in a test most runs
+  were still sooner then, but the slowest ones could take longer.
+- While it waits it takes 1 to 3 MB of memory and a thread. It counts for no run, and goes first when the heaps need the room.
+- A run that finds none, or one that is still being made, makes its own and does not wait for it.
+- **It helps a service with gaps between its runs, not a burst.** There is one in a process, and none is made while the programs of
+  that process keep the processors busy. So when many runs come to one process at once, nearly all make their own: 99 to 100 of 100 in a
+  test with as many at a time as there are processors, or four times as many. When one comes right after the other, about half do.
+- It makes the work earlier, not less. One that is made and then not used is work for nothing: at most one for each run.
 
 ### Large bytes
 

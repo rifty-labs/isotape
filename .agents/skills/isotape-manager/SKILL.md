@@ -15,8 +15,9 @@ gets: judge the product, not the records. Look often, keep your context small.
   a model. Its own worktree from `origin/main`.
 - Author thread: a draft PR with green CI, then it starts a separate `isotape-review` thread.
 - Review thread: owns the branch from there, fixes what it finds. Reviewers: Claude Opus 5.6
-  and Astra 6.3.
-- Your brief to it: the head SHA, the boundary, the surfaces to attack. Never the author's
+  and Astra 6.3, and Neon for safety; `isotape-review` says who takes what.
+- Your brief to it: the head SHA, the boundary, the surfaces to check, and the rules for
+  builds, tests and hostile input word for word, as it hands them on. Never the author's
   conclusions.
 - Merge: you squash-merge, and only a head the review left clean, on green CI. The PR is
   yours until it is on `main`.

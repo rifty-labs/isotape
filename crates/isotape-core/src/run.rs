@@ -22,7 +22,9 @@ use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
 use crate::program::{Answer, Answered, Program};
+use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
+use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
 use crate::{Error, counts, engine, guest_error, host, kept_pages, pages, threads, wasm, watchdog};
 
@@ -198,8 +200,10 @@ fn start_with(program: Program, outlet: impl Outlet, grace: Grace) -> Result<Run
         grace,
     )?;
     let run = Run(running.clone());
-    threads::run(Box::new(move || on_thread(running, program)))
-        .map_err(|error| Error::System("a thread", error))?;
+    if let Some(job) = spare::give(Job { program, running }) {
+        threads::run(Box::new(move || on_threads(job)))
+            .map_err(|error| Error::System("a thread", error))?;
+    }
     Ok(run)
 }
 
@@ -211,8 +215,8 @@ fn held_by(program: &Program) -> Held {
         .unwrap_or_default()
 }
 
-/// Does now what is done once in a process, so that the first run need not: starts V8 and a thread for
-/// runs, and makes an isolate, which is gone when this is done. Returns at once.
+/// Does now what is done once in a process, so that the first run need not: starts V8, the
+/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. Returns at once.
 ///
 /// For a process that is started before anybody needs it. No code runs in that isolate, and the next
 /// run gets one of its own as always. It is small and has no share of the heap, so runs that start
@@ -223,7 +227,7 @@ fn held_by(program: &Program) -> Held {
 /// # Ok::<(), isotape_core::Error>(())
 /// ```
 pub fn warm_up() -> Result<(), Error> {
-    engine::start(engine::abort);
+    start_engine()?;
     threads::run(Box::new(|| {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
@@ -231,6 +235,20 @@ pub fn warm_up() -> Result<(), Error> {
         counts::context(scope);
     }))
     .map_err(|error| Error::System("a thread", error))
+}
+
+/// V8 and the two threads that every run needs. Does nothing if they are there.
+fn start_engine() -> Result<(), Error> {
+    engine::start(engine::abort);
+    watchdog::start()
+        .and_then(|()| kept_pages::start())
+        .map_err(|error| Error::System("a thread", error))
+}
+
+/// Whether the threads that every run needs are there. For tests.
+#[doc(hidden)]
+pub fn has_its_threads() -> bool {
+    watchdog::is_started() && kept_pages::is_started()
 }
 
 /// What others than the run's own thread know of it.
@@ -253,10 +271,7 @@ impl Running {
         grace: Grace,
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
-        engine::start(engine::abort);
-        watchdog::start()
-            .and_then(|()| kept_pages::start())
-            .map_err(|error| Error::System("a thread", error))?;
+        start_engine()?;
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
@@ -269,8 +284,13 @@ impl Running {
     /// Its share of the heap. If programs that go on have too much of it, or the process is about to end, nothing may
     /// begin, and nothing need begin that was cancelled: that is reported then.
     pub(crate) fn share(&self) -> Option<Rc<Share>> {
+        self.share_or(|| ())
+    }
+
+    /// The same. `let_go`: see [`Claim::take`](heap::Claim::take).
+    fn share_or(&self, let_go: impl FnMut()) -> Option<Rc<Share>> {
         let is_cancelled = || self.control.is_stopped();
-        match self.claim.take(&self.control.memory, is_cancelled) {
+        match self.claim.take(&self.control.memory, is_cancelled, let_go) {
             Ok(share) => return Some(share),
             Err(Refused::NotBegun) => self.end_unstarted(Outcome::NotBegun),
             Err(Refused::NoRoom) => self.end_unstarted(Outcome::NoRoom),
@@ -409,24 +429,60 @@ impl Running {
 /// Room for the end of most runs, so that it is written without growing.
 pub(crate) const SMALL: usize = 512;
 
+/// The run, and those that come for the spare isolates that this thread makes after it.
+fn on_threads(job: Job) {
+    let mut next = Some((job, None));
+    while let Some((job, spare)) = next {
+        let reserved = on_thread(job, spare);
+        next = (reserved.and_then(Reserved::make)).map(|(job, spare)| (job, Some(spare)));
+    }
+}
+
 /// The whole life of a run. `program` goes before `running`, and with that the outlet: whoever sees the
-/// outlet go knows that nothing of the program is left.
-fn on_thread(running: Arc<Running>, mut program: Program) {
+/// outlet go knows that nothing of the program is left. `spare`: an isolate that fits it.
+///
+/// If a spare isolate is to be made here next, its place is reserved before the outlet goes.
+fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
+    let Job {
+        running,
+        mut program,
+    } = job;
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
-        return running.end_unstarted(Outcome::LimitsTooSmall {
+        running.end_unstarted(Outcome::LimitsTooSmall {
             heap_mib: least.heap_mib,
             buffers_mib: least.buffers_mib,
         });
+        return None;
     }
-    let Some(share) = running.share() else {
-        return;
+    // If the range is short, the isolate that is here goes first. The run makes one when there is room.
+    let share = running.share_or(|| {
+        if spare.take().is_some() {
+            counts::spare_dropped();
+        }
+    });
+    let Some(share) = share else {
+        // It goes after the outlet, for which others may wait.
+        if spare.is_some() {
+            counts::spare_dropped();
+        }
+        return None;
     };
     isolate::guarded(&running, || {
-        let room = Room::make(&share);
-        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
-        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, room);
+        let (mut isolate, start) = match spare {
+            Some(Spare { context, blank }) => {
+                share.has_isolate();
+                let isolate = RunIsolate::from_blank(blank, running.clone(), share.clone());
+                (isolate, Start::Open(context))
+            }
+            None => {
+                let room = Room::make(&share);
+                let isolate = RunIsolate::new(&program, running.clone(), share.clone());
+                (isolate, Start::Made(room))
+            }
+        };
+        let ended = in_isolate(&mut isolate.isolate, &mut program, &running, &share, start);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -445,8 +501,28 @@ fn on_thread(running: Arc<Running>, mut program: Program) {
     if let Some(by) = by {
         // If nobody is found, it has been given back meanwhile.
         running.outlet.worn_out(by.unwrap_or(running.tenant()));
+        spare::keep_none();
     }
     drop(share);
+    // Not on the thread of a program that had to be stopped, whatever for.
+    if program.snapshot.is_some() || !running.control.has_ended_by_itself() {
+        return None;
+    }
+    spare::reserve()
+}
+
+/// How far the isolate of a run is when it gets it.
+enum Start {
+    /// It has no context yet. There is room for one.
+    Made(Room),
+    /// This is its context, and [`open`] has been called.
+    Open(v8::Global<v8::Context>),
+}
+
+/// Our part of a context that did not come out of a snapshot.
+pub(crate) fn open(scope: &mut v8::PinScope<'_, '_>) -> Option<()> {
+    wasm::open(scope)?;
+    ops::install(scope)
 }
 
 /// The message `ended`, still to be sent. `None` if that was done: here, or meanwhile because the thread was
@@ -456,24 +532,27 @@ fn in_isolate(
     program: &mut Program,
     running: &Arc<Running>,
     share: &Share,
-    room: Room,
+    start: Start,
 ) -> Option<Vec<u8>> {
     let control = &running.control;
     let handle = isolate.thread_safe_handle();
     v8::scope!(let scope, isolate);
-    let context = match program.snapshot {
-        Some(_) => malloc::uncounted(|| {
+    let is_open = matches!(start, Start::Open(_));
+    let context = match (&start, &program.snapshot) {
+        (Start::Open(context), _) => v8::Local::new(scope, context),
+        (Start::Made(_), Some(_)) => malloc::uncounted(|| {
             counts::context_from_a_state(scope).expect("a snapshot has a context at index 0")
         }),
-        None => counts::context(scope),
+        (Start::Made(_), None) => counts::context(scope),
     };
-    drop(room);
+    drop(start);
     share.run(scope);
     let scope = &mut v8::ContextScope::new(scope, context);
     wasm::guard(scope, running.clone());
     match program.snapshot {
+        _ if is_open => Some(()),
         Some(_) => wasm::open_in_snapshot(scope),
-        None => wasm::open(scope).and_then(|()| ops::install(scope)),
+        None => open(scope),
     }
     .expect("no program has run in this context yet that could make this fail");
 
@@ -486,6 +565,7 @@ fn in_isolate(
     }
     let base = Base::of(program.tenant, program.snapshot.as_ref());
     scope.set_slot(Modules::new(&program.modules, Some(base)));
+    scope.set_slot(Rc::new(Shapes::default()));
     let mut body = Vec::with_capacity(SMALL);
     // Let go of here: it holds all shared bytes there were when it came.
     let input = program.input.take();
@@ -1034,14 +1114,14 @@ pub(crate) mod tests {
     }
 
     /// Runs `body` in an isolate whose account has 6 MiB left.
-    fn with_6_mib_left<R: Send + 'static>(
+    pub(crate) fn with_6_mib_left<R: Send + 'static>(
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
         in_a_run(|| take(250 << 20), body)
     }
 
     /// In the context of a run that has no program yet. `before` comes when it has its isolate.
-    fn in_a_run<R: Send + 'static>(
+    pub(crate) fn in_a_run<R: Send + 'static>(
         before: impl FnOnce() + Send + 'static,
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Control) -> R + Send + 'static,
     ) -> R {
@@ -1149,6 +1229,8 @@ pub(crate) mod tests {
                     shared_bytes,
                     in_place: None,
                     file: None,
+                    shapes: None,
+                    in_long_list: false,
                 };
                 value.read(&mut maker).is_ok() && !control.memory.is_over()
             }));
@@ -1158,6 +1240,32 @@ pub(crate) mod tests {
             scope.set_slot(Modules::new(&modules, None));
             !control.memory.is_over()
         }));
+    }
+
+    /// Templates for objects are V8's and lie on the program's heap. The names of their properties we keep ourselves.
+    #[test]
+    fn the_names_kept_for_templates_count_for_the_program() {
+        if !is_alone("run::tests::the_names_kept_for_templates_count_for_the_program") {
+            return;
+        }
+        let is_over = |sets: usize| {
+            with_6_mib_left(move |scope, control| {
+                let context = scope.get_current_context();
+                let sets: Vec<Shapes> = (0..sets).map(|_| Shapes::default()).collect();
+                for shapes in &sets {
+                    // More than often enough, for fewer names than there are places.
+                    for call in 0..40 * 40 {
+                        let name = format!("n{:01023}", call % 40);
+                        let names = [isotape_protocol::Str::OneByte(name.as_bytes())];
+                        v8::scope!(let scope, scope);
+                        let mut values = [Some(v8::null(scope).into())];
+                        shapes.object(scope, context, &names, &mut values);
+                    }
+                }
+                control.memory.is_over()
+            })
+        };
+        assert_eq!([is_over(1), is_over(250)], [false, true]);
     }
 
     /// What `pages` counts is tested there; here, that somebody looks at it when a program is gone, with what this

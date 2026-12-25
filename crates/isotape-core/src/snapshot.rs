@@ -220,7 +220,7 @@ impl Snapshot {
         // Only to see what is opened. It goes after the isolate.
         let share = Claim::new(Limits::MIN_HEAP_BYTES, Held::default())
             .map_err(|error| error.to_string())?
-            .take(&account, || false)
+            .take(&account, || false, || ())
             // It is alone in its process.
             .map_err(|_| "The process is about to end.")?;
         let _inside = share.enter();
