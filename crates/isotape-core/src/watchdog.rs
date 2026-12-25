@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::code;
 use crate::control::Look;
 use crate::garbage;
 use crate::malloc::{self, Account};
@@ -135,12 +136,12 @@ fn watch() {
         LOOKS.fetch_add(1, Ordering::Relaxed);
         // Before the look: what comes later wakes this thread again.
         let again = heard.hear(&NEWS, Instant::now());
-        let (stuck, overdue, mut next, runs) = {
+        let (stuck, overdue, mut next, for_code, runs) = {
             let mut watched = lock();
-            let (stuck, overdue, next) = look_at_all(&mut watched);
+            let (stuck, overdue, next, for_code) = look_at_all(&mut watched);
             let is_too_much = garbage::is_too_much(&watched.runs);
             let runs = is_too_much.then(|| watched.runs.clone());
-            (stuck, overdue, next, runs)
+            (stuck, overdue, next, for_code, runs)
         };
         // Reporting takes locks of others, who may be waiting for ours.
         // First: this may keep the process from one more run that would be handed back.
@@ -151,6 +152,9 @@ fn watch() {
             run.say_overdue();
         }
         // Without our lock: V8 allocates for an interrupt.
+        if let Some(run) = for_code {
+            run.control.ask_to_collect(Instant::now());
+        }
         if let Some(runs) = runs
             && let Some(until) = garbage::ask(runs, Instant::now())
         {
@@ -171,15 +175,17 @@ const OFTEN: Duration = Duration::from_millis(5);
 type Runs = Vec<Arc<Running>>;
 
 /// Stops the runs that have to. Returns those that do not stop, those whose end is to be said though their
-/// thread may come back, and when to look again.
-fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
+/// thread may come back, when to look again, and the one that is to collect its garbage for the room for machine code.
+fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>, Option<Arc<Running>>) {
     let now = Instant::now();
     let accounts: Vec<&Account> = watched
         .runs
         .iter()
         .map(|run| &*run.control.memory)
         .collect();
-    let mut next = malloc::stop_largest(&accounts).then_some(now + OFTEN);
+    let is_too_much = malloc::stop_largest(&accounts);
+    let code = code::look(&watched.runs, now);
+    let mut next = (is_too_much || code.is_too_much).then_some(now + OFTEN);
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
@@ -200,12 +206,38 @@ fn look_at_all(watched: &mut Watched) -> (Runs, Runs, Option<Instant>) {
         Look::Finished => false,
     });
     watched.wakes = next;
-    (stuck, overdue, next)
+    (stuck, overdue, next, code.asks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ptrcomp")]
+    use crate::run::tests::{is_alone, running};
+
+    /// Whoever was asked may not hear it. If nobody opens anything then, nothing else would wake the thread.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn it_looks_again_soon_while_there_is_too_much_machine_code() {
+        if !is_alone("watchdog::tests::it_looks_again_soon_while_there_is_too_much_machine_code") {
+            return;
+        }
+        let (run, _hears) = running(1);
+        let looks_soon = || {
+            // It has no thread, so it is not kept there.
+            let mut watched = Watched {
+                runs: vec![run.clone()],
+                wakes: None,
+            };
+            let (_, _, next, asks) = look_at_all(&mut watched);
+            let is_soon = next.is_some_and(|next| next <= Instant::now() + OFTEN);
+            (is_soon, asks.is_some())
+        };
+        assert_eq!(looks_soon(), (false, false));
+        run.control.memory.javascript.fill_for_tests();
+        assert_eq!(looks_soon(), (true, true));
+        assert_eq!(looks_soon(), (true, false));
+    }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.
     #[test]
