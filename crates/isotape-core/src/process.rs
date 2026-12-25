@@ -100,6 +100,10 @@ const MEANWHILE: isize = NOT_FAR;
 /// takes the process with it before that, or in a process of one tenant some seconds later.
 const PATIENCE: Duration = Duration::from_secs(12);
 
+/// What is used up of [`PATIENCE`] comes back so many times as slowly as it went. Else a tenant could have many programs there for a
+/// little less than half of the time, and be past the bound for the rest of it.
+const BACK: u32 = 4;
+
 type Ask = Box<dyn FnMut() -> io::Result<u64> + Send>;
 
 struct Bound {
@@ -113,7 +117,7 @@ struct Bound {
     steps: usize,
     /// The least that was found since then, and since the last of them had to stop.
     least: Option<[Found; 2]>,
-    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, as slowly as it went.
+    /// How much of [`PATIENCE`] is used up. It comes back while the process is within its bound, see [`BACK`].
     waited: Duration,
     /// When the last look was, and what it has found.
     last: Option<(Instant, Where)>,
@@ -455,7 +459,7 @@ impl Bound {
             self.waited += passed;
         } else {
             // Only what has passed between two looks that found it so: the bound is high for a moment if many programs come at once.
-            self.waited = self.waited.saturating_sub(passed);
+            self.waited = self.waited.saturating_sub(passed / BACK);
         }
         // The next run would only take the place of one that has just ended.
         let settles = leaves == Leaves::Ended && self.is_patient();
@@ -781,7 +785,14 @@ mod tests {
     #[test]
     fn nobody_is_far_from_the_bound_only_when_somebody_looks() {
         for are_strangers in [false, true] {
-            for (every, lasts) in [(250, 45), (250, 80), (125, 20), (50, 10), (50, 20), (20, 5)] {
+            for (every, lasts) in [
+                (250, 45),
+                (250, 120),
+                (125, 20),
+                (50, 10),
+                (50, 25),
+                (20, 5),
+            ] {
                 let (mut bound, start) = (bound(), Instant::now());
                 let (mut now, mut far) = (start, 0);
                 let goes = loop {
@@ -875,11 +886,11 @@ mod tests {
             });
             assert!(went < 2 * PATIENCE + 2 * EVERY, "{went:?}");
         }
-        // But whoever is far from it for as long as it was past it has all of it again.
+        // But whoever is far from it for four times as long as it was past it has all of it again.
         let (mut bound, start) = (bound(), Instant::now());
         let mut now = start;
-        while now < start + 6 * PATIENCE {
-            let is_far = (now - start).as_secs() / 10 % 2 == 1;
+        while now < start + 20 * PATIENCE {
+            let is_far = (now - start).as_secs() % 50 >= 10;
             let excess = if is_far { -NOT_FAR } else { 1 };
             let (step, next) = bound.step(at(excess), Ended, true, now);
             assert_eq!(step, Step::Nothing, "{:?}", now - start);
