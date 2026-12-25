@@ -217,10 +217,10 @@ impl State {
 /// [`heap_bytes`](crate::Limits::heap_bytes) and [`array_buffer_bytes`](crate::Limits::array_buffer_bytes), and both the same
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
-/// 1 to 3 MB and a thread. It goes when the heaps of the programs need the room, and no run is refused because of it: one that
+/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, and no run is refused because of it: one that
 /// finds no place for a large object waits until it is gone.
 ///
-/// **With a snapshot** it has the state loaded. So there is none for a state that takes more than 64 MiB then, or is stored
+/// **With a snapshot** it has the state loaded, and what V8 needs beside it. So there is none for a state that takes more than 64 MiB then, or is stored
 /// in more than 32, and it goes when no run has come for it for 15 to 30 seconds, or when the last clone of the snapshot goes.
 /// One that was made twice from the same bytes counts as two.
 ///

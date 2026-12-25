@@ -46,12 +46,12 @@ const LOADS: [Load; 4] = [
         pauses: false,
     },
     Load {
-        title: "as many callers as processors",
+        title: "a caller for each processor",
         callers_each: 1,
         pauses: false,
     },
     Load {
-        title: "four times as many",
+        title: "four callers for each processor, 60 at most",
         callers_each: 4,
         pauses: false,
     },
