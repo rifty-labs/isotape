@@ -57,7 +57,7 @@ jobs:
 
           $RESULTS
 
-          - **Rust or npm package**: a line with "the sandbox forbids" in the log of the run means that macOS or a
+          - **Rust or npm package**: a line with "the sandbox forbids" or "signal: Some(9)" in the log of the run means that macOS or a
             library in it makes a call the sandbox does not know. The step "What the sandbox refused" has its
             number, and sometimes its name, behind the number of the process. A job that ran out of time may not
             have that step: then start the workflow again by hand. The head of
