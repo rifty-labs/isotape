@@ -58,7 +58,7 @@ export type RunResult =
 
 export interface ResultBase {
   readonly output: Output;
-  /** Failures of your own host functions in this run until it ended or you cancelled it, the first 16. */
+  /** Failures of your own host functions that isotape knew of when the run ended or you cancelled it, the first 16. */
   readonly hostErrors: readonly HostError[];
   /**
    * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had

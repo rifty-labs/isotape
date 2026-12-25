@@ -570,7 +570,7 @@ export type RunResult =
 
 export interface ResultBase {
   readonly output: Output;
-  /** Failures of your own host functions in this run until it ended or you cancelled it, the first 16. */
+  /** Failures of your own host functions that isotape knew of when the run ended or you cancelled it, the first 16. */
   readonly hostErrors: readonly HostError[];
   /**
    * Host calls that never reached your functions: they still waited for room when the program ended, or came when you had
@@ -1133,8 +1133,9 @@ const result = await isotape.run({
   a handle from [`shareBytes`](#shared-bytes) that you made ahead of time.
 - **When the run ends**, the `signal` of every unfinished call is aborted, and what the function
   returns or throws later goes nowhere. isotape cannot stop your function; the signal is how it
-  learns. The same goes for a run that you have cancelled, from the abort on: a function that fails because its work was
-  cancelled with it is not in `hostErrors`.
+  learns. The same goes for a run that you have cancelled, from the abort on: no error is added to `hostErrors` then, whether
+  the cancel has caused it or not. An error thrown just before the abort can be missing too, because isotape hears of it
+  a moment later.
 - **Calls that come with the end of the run** are started before it settles, and nothing they do changes its result:
   not if a function throws at once, cancels the run or closes the `Isotape`. So an error it throws then is not in
   `hostErrors` either. Those that are left when you have cancelled the run are not started. A program gets at most `hostCalls`
