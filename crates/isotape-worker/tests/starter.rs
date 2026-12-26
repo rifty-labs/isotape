@@ -1496,6 +1496,7 @@ fn the_service_hears_that_programs_cannot_give_way_with_the_proc_of_another_proc
         .args(["--user", "--pid", "--fork", "true"])
         .status();
     if !can.is_ok_and(|status| status.success()) {
+        assert!(std::env::var_os("ISOTAPE_TEST_APART").is_none());
         println!("nobody may make a process namespace here");
         return;
     }

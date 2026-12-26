@@ -1174,6 +1174,7 @@ fn programs_do_not_give_way_where_proc_counts_threads_in_another_way() {
     const APART: [&str; 3] = ["--user", "--pid", "--fork"];
     let can = Command::new("unshare").args(APART).arg("true").status();
     if !can.is_ok_and(|status| status.success()) {
+        assert!(std::env::var_os("ISOTAPE_TEST_APART").is_none());
         println!("nobody may make a process namespace here");
         return;
     }
