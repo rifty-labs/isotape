@@ -838,6 +838,62 @@ test("a file that cannot be written does not keep the service from writing the n
   assert.equal(await get({ trustedCode: "two" }), "kept");
 });
 
+test("what another service is still writing does not go, however little room there is, and what it left does", async (t) => {
+  const { at, directory, get } = keeper(t, { mostBytes: bytes.length * 1.5 });
+  const { open } = files;
+  let writers = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (!String(path).endsWith(".new") || writers++ > 0) return handle;
+    const writeFile = handle.writeFile.bind(handle);
+    let writes = 0;
+    const slow: typeof writeFile = async (data) => {
+      // Two of its three pieces are written when another service writes a whole file.
+      if (++writes === 5) assert.equal(await get({ trustedCode: "two" }), "set up");
+      return writeFile(data);
+    };
+    return Object.assign(handle, { writeFile: slow });
+  });
+  const warnings = await warningsOf(async () => assert.equal(await get(), "set up"));
+  assert.deepEqual(warnings, []);
+  assert.equal(await get(), "kept");
+  // It counts all the same: what is whole makes room for the next one.
+  const unfinished = join(directory, `${"a".repeat(64)}.state.${crypto.randomUUID()}.new`);
+  writeFileSync(unfinished, bytes);
+  // Room for two.
+  await keeper(t, { at, mostBytes: bytes.length * 2.5 }).get({ trustedCode: "three" });
+  assert.equal(readdirSync(directory).length, 2);
+  assert.ok(existsSync(unfinished));
+  // Nobody has written there for a minute, or the clock was set back since.
+  for (const seconds of [-61, 3600]) {
+    writeFileSync(unfinished, bytes);
+    const then = Date.now() / 1000 + seconds;
+    utimesSync(unfinished, then, then);
+    await get({ trustedCode: `${seconds}` });
+    assert.ok(!existsSync(unfinished), `${seconds}`);
+  }
+  // It goes before any that is whole, also one that was not used for longer.
+  for (const file of readdirSync(directory)) rmSync(join(directory, file));
+  await get({ trustedCode: "whole" });
+  const [whole] = readdirSync(directory).map((file) => join(directory, file));
+  for (const seconds of [-120, 3600]) {
+    const now = Date.now() / 1000;
+    // As with a clock that began anew. Node takes a number below 0 for now.
+    const then = new Date(-10_000);
+    utimesSync(whole!, then, then);
+    writeFileSync(unfinished, bytes);
+    utimesSync(unfinished, now + seconds, now + seconds);
+    // Not while there is room: the clock of the file system may be another one, and somebody still write there.
+    await keeper(t, { at }).get({ trustedCode: `room ${seconds}` });
+    assert.ok(existsSync(unfinished), `${seconds}`);
+    rmSync(join(directory, readdirSync(directory).find((file) => ![whole, unfinished].includes(join(directory, file)))!));
+    const next = keeper(t, { at, mostBytes: bytes.length * 2.5 });
+    await next.get({ trustedCode: `after ${seconds}` });
+    assert.deepEqual([existsSync(whole!), existsSync(unfinished)], [true, false], `${seconds}`);
+    for (const file of readdirSync(directory)) if (join(directory, file) !== whole) rmSync(join(directory, file));
+  }
+});
+
 test("several that one service writes at once are not too many bytes either, and none loses its file while it is written", async (t) => {
   const { directory, start, get } = keeper(t, { mostBytes: bytes.length * 2.5 });
   const service = start();

@@ -1312,7 +1312,8 @@ const result = await isotape.run({
   setup runs, and its file takes the place of the old one.
 - **The files take up to 4 GiB together.** Those not used for the longest time go first. You may delete files at any
   time. Several services of the same user can share a directory. While they write at the same time, the files can be
-  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again.
+  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again, and for a minute also by
+  what a service left that was killed while it wrote.
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
