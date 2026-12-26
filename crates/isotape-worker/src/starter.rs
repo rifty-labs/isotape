@@ -61,6 +61,10 @@ const MOST_FILES: libc::rlim_t = 16_384;
 /// raise.
 const LOOKS_AT_LIMITS: Duration = Duration::from_secs(2);
 
+/// For people. When the service began there was a limit, or this starter came to groups that were in use.
+const UNLIMITED: &str = "Linux may move what is in them to swap now, or the memory limit around the service is gone. \
+    Switch the swap off again, or set the limit again";
+
 /// The ends of a worker's pipes, in the order the service gets them.
 const PIPES: [&str; 3] = ["stdin", "stdout", "stderr"];
 
@@ -80,7 +84,10 @@ const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 /// memory group of its own, if that can be done. `for_tests` stands in for what the system says: the MiB a worker may have while
 /// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
 pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str]) -> ! {
-    end_where_it_panics();
+    if in_groups {
+        // Also in the copies that this process makes of itself for them.
+        end_where_it_panics();
+    }
     let Ok(runs) = runs.parse::<u32>() else {
         end(&format!("{} is no number of runs", plain(runs)))
     };
@@ -474,9 +481,14 @@ impl Starter {
         {
             self.no_seat = false;
         }
-        match self.end_those_with_too_much() {
-            Ok(()) => Ok(()),
-            Err(error) => self.cannot_look(&error),
+        if let Err(error) = self.end_those_with_too_much() {
+            self.cannot_look(&error)?;
+        }
+        match &self.groups {
+            Some(groups) if groups.has_no_limit() => {
+                self.tell_gap("unlimited", &io::Error::other(UNLIMITED))
+            }
+            _ => Ok(()),
         }
     }
 

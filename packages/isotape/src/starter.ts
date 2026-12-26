@@ -67,7 +67,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -141,6 +141,7 @@ interface Entry {
 class StarterProcess {
   readonly #process: ChildProcess;
   readonly #program: string;
+  readonly #groups: boolean;
   readonly #askers = new Map<number, Entry>();
   #last = 0;
   /** When the orders were given that it has not answered, the oldest first. By the worker, one to kill it with a minus. */
@@ -158,6 +159,7 @@ class StarterProcess {
 
   constructor(binary: string, program: string, runs: number, groups: boolean) {
     this.#program = program;
+    this.#groups = groups;
     const child = (this.#process = launch(binary, ["start", program, String(runs), ...(groups ? ["--groups"] : [])], ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
@@ -242,13 +244,14 @@ class StarterProcess {
     } else if ("ended" in message) {
       const { ended, code, signal, unasked } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message), unasked);
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message, this.#groups), unasked);
       asker.failed(NO_ROOM, undefined);
     } else if ("total" in message) {
       goByMemory(message.total);
     } else if ("gap" in message) {
-      // Whole: it ends with what to do.
-      warn(message.gap, printable(message.why, MAX_ERROR_TEXT));
+      const { gap, why } = message;
+      // Of groups whole: it ends with what to do.
+      warn(gap, isOfGroups(gap) ? printable(why, MAX_ERROR_TEXT) : printable(why));
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
@@ -353,16 +356,20 @@ const noGroups = {
   groups:
     "isotape makes no memory groups for its worker processes here, so if memory runs out, the system may end your service or the runs of other tenants, " +
     "and not only the process that took too much",
+  unlimited:
+    "The memory groups of isotape's worker processes have no limit any more, so if memory runs out, the system may end your service or the runs of other tenants, " +
+    "and not only the process that took too much",
   group:
     "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",
 };
+const isOfGroups = (gap: keyof typeof gaps | keyof typeof noGroups): gap is keyof typeof noGroups => gap in noGroups;
 const warned = new Set<string>();
 
 /** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
 function warn(gap: keyof typeof gaps | keyof typeof noGroups, why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
-  if (gap === "groups" || gap === "group") {
+  if (isOfGroups(gap)) {
     process.emitWarning(`${noGroups[gap]}. Why: ${why}. What to change: docs/memory.md, "A memory group for each worker process".`, {
       code: "ISOTAPE_NO_MEMORY_GROUPS",
     });
@@ -373,25 +380,25 @@ function warn(gap: keyof typeof gaps | keyof typeof noGroups, why: string): void
 }
 
 /** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
-function shortOfMemory(bytes: number): string {
+function shortOfMemory(bytes: number, inGroups: boolean): string {
   const isMac = process.platform === "darwin";
   return (
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
-    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${isMac ? "" : ", or the most of all worker processes"}. ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${inGroups ? ", or the most of all worker processes" : ""}. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );
 }
 
-/** If the starter has ended it by itself. */
-function whyEnded({ memory, threads, headless, filled }: Extract<Message, { readonly ended: number }>): string | undefined {
+/** If the starter has ended it by itself. `inGroups`: whether it was told to give workers memory groups. */
+function whyEnded({ memory, threads, headless, filled }: Extract<Message, { readonly ended: number }>, inGroups: boolean): string | undefined {
   if (filled !== undefined) {
     return (
       `It wanted more memory than one process may have here now, ${Math.round(filled / 2 ** 20)} MiB, and Linux ended it. No other process was ended for that. ` +
       "Lower the limits, or `maxRunsPerTenant`, or give the machine or its container more memory: docs/memory.md, \"A memory group for each worker process\"."
     );
   }
-  if (memory !== undefined) return shortOfMemory(memory);
+  if (memory !== undefined) return shortOfMemory(memory, inGroups);
   const isStrange = "So a program in it has probably broken out of V8.";
   if (threads !== undefined) return `It had ${threads} threads, more than isotape ever starts there. ${isStrange}`;
   if (headless !== undefined) return `Its first thread had ended and others went on, which isotape never does. ${isStrange}`;

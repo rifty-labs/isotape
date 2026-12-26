@@ -348,6 +348,11 @@ impl WorkerGroups {
         done
     }
 
+    /// Whether no limit counts for the workers, by the last [`Self::bound`].
+    pub fn has_no_limit(&self) -> bool {
+        self.layout.counted.is_empty()
+    }
+
     /// Whether one worker has to end, by the last [`Self::bound`]. Those that take nothing more keep what they have, and the service
     /// would meet the limit of the machine or container.
     pub fn is_too_much(&self) -> bool {

@@ -60,6 +60,10 @@ impl WorkerGroups {
         match *self {}
     }
 
+    pub fn has_no_limit(&self) -> bool {
+        match *self {}
+    }
+
     pub fn is_too_much(&self) -> bool {
         match *self {}
     }

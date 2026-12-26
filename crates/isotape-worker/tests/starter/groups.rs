@@ -890,6 +890,11 @@ fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
     for of in [&workers, &group_of(worker.id), &own] {
         until(|| read(of.join("memory.max")) == "max");
     }
+    // Nothing protects the service then, so it hears that, once.
+    for starter in [&mut first, &mut second] {
+        let line = starter.line();
+        assert!(line.starts_with(r#"{"gap":"unlimited","#), "{line}");
+    }
     // Together more than the container has.
     let mut has = Vec::new();
     for _ in 0..50 {

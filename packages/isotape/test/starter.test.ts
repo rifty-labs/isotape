@@ -388,6 +388,8 @@ test("a worker with too much for a machine short of memory is ended with the run
         ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
         : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
     );
+    // Only with memory groups another one can be meant.
+    assert.match(result.reason, / MiB for this process, more than one may have then\. That need not /);
   }
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
 });
