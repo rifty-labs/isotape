@@ -467,7 +467,7 @@ mod pool {
     /// `kPoolMaxSize` in `partition_alloc_public_constants.h`.
     pub(crate) const POOL: usize = 16 << 30;
     /// `kSuperPageSize` in `partition_alloc_constants.h`.
-    const PIECE: usize = 2 << 20;
+    pub(crate) const PIECE: usize = 2 << 20;
     /// `kMaxBucketSize` in `bucket_lookup.h`, without the 8 bytes that PartitionAlloc has in each block for itself.
     pub(crate) const LARGEST_BLOCK: usize = 960 * 1024 - 8;
 
@@ -512,11 +512,20 @@ mod pool {
 
     /// How many bytes of the pool are taken, by whomever. No lock, and no call.
     pub(crate) fn used() -> usize {
+        read(sum)
+    }
+
+    /// The part of them that no block gives back.
+    pub(crate) fn kept() -> usize {
+        read(|[normal, _]| normal.load(Ordering::Relaxed))
+    }
+
+    fn read(what: impl FnOnce(&Totals) -> usize) -> usize {
         // SAFETY: null, or set by `finds` to numbers of a partition, which is never freed. Others only write to them as to atomics.
-        let used = unsafe { TOTALS.load(Ordering::Relaxed).as_ref() }.map_or(0, sum);
+        let read = unsafe { TOTALS.load(Ordering::Relaxed).as_ref() }.map_or(0, what);
         #[cfg(test)]
-        let used = used + super::super::PRETENDED_OF_POOL.load(Ordering::Relaxed);
-        used
+        let read = read + super::super::PRETENDED_OF_POOL.load(Ordering::Relaxed);
+        read
     }
 
     fn sum(totals: &Totals) -> usize {
@@ -560,8 +569,13 @@ mod pool {
             let ours = unsafe { sum(&*now) };
             ours > 0 && ours.wrapping_add(used_by_others()) == taken()
         };
-        // Another thread, if there is one, can take a piece between the two.
-        let finds = (0..100).any(|_| is_so());
+        // Another thread, if there is one, can take or give back a piece between the two. It gets the time to finish.
+        let finds = (0..100).any(|_| {
+            is_so() || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                false
+            }
+        });
         if finds {
             TOTALS.store(now, Ordering::Relaxed);
         }
@@ -579,7 +593,7 @@ mod pool {
     }
 }
 
-pub(crate) use pool::{LARGEST_BLOCK, POOL, used as pool_used};
+pub(crate) use pool::{LARGEST_BLOCK, PIECE, POOL, kept as pool_kept, used as pool_used};
 pub(super) use pool::{finds as finds_pool, unwritten_or_null, zeroed_or_null};
 #[cfg(test)]
 pub(crate) use pool::{taken as pool_taken, used_by_others as pool_used_by_others};

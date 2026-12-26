@@ -230,7 +230,8 @@ Nothing to do if they are green. If one is red, begin here.
       with one `bool` in it lies elsewhere than a `bool` on macOS, and nothing says so.
       `pool` there reads two numbers in the middle of `PartitionRoot`. Where they are, the machine code of
       `PartitionRoot::OutOfMemory` shows: it begins with reading the two. Look once on each system. Compare also
-      `kPoolMaxSize`, `kSuperPageSize` and `kMaxBucketSize`. A process does not start if the two numbers are not there.
+      `kPoolMaxSize`, `kSuperPageSize` and `kMaxBucketSize`, and what a block has for PartitionAlloc itself: 8 bytes, see
+      `extras_size` in `PartitionRoot::Init`. A process does not start if the two numbers are not there.
 - [ ] **`shapes.rs`** calls `v8::DictionaryTemplate::NewInstance` by the name it has in V8's archive, because `new_instance`
       of the crate allocates twice for each object. If it no longer does, use that. Look at
       `DictionaryTemplateInfo` in `src/objects/templates.cc`: for which names it ends the process (today an index of an array), what it takes for

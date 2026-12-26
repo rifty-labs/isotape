@@ -23,6 +23,7 @@ pub(crate) const HELPERS_KEEP: usize = 0;
 
 /// Nobody knows how the system arranges its blocks. It does not end the process when it has no more.
 pub(crate) const POOL: usize = usize::MAX;
+pub(crate) const PIECE: usize = 0;
 pub(crate) const LARGEST_BLOCK: usize = usize::MAX;
 
 pub(super) fn finds_pool() -> bool {
@@ -30,6 +31,10 @@ pub(super) fn finds_pool() -> bool {
 }
 
 pub(crate) fn pool_used() -> usize {
+    0
+}
+
+pub(crate) fn pool_kept() -> usize {
     0
 }
 

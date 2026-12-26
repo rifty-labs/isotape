@@ -21,19 +21,20 @@ use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use crate::malloc::{self, POOL};
-use crate::{process, watchdog};
+use crate::malloc::{self, PIECE, POOL};
+use crate::{engine, process, watchdog};
 
 const NO_MORE_RUNS: usize = POOL / 2;
 const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
-/// Between this and the end is as much as all programs together may have of V8's working memory before they are lost.
+/// Between this and the end is as much as all programs together may have of V8's working memory before they are lost. Blocks just over 960 KiB
+/// take twice as many addresses as they have bytes, and we know of nothing in V8 that takes thousands of those.
 const ALL_GO: usize = POOL / 16 * 13;
 
 /// What the buffers of one program have taken.
 #[derive(Default)]
 pub(crate) struct Taken {
-    /// Of the addresses of `malloc`, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts. A piece that V8 takes for itself on
-    /// another thread at the same moment can be in here, too.
+    /// Of the addresses that `malloc` keeps, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts. If V8 takes a piece for itself on
+    /// another thread at the same moment, that one can be in here, too.
     of_the_rest: AtomicUsize,
     /// Mappings that are there now.
     mappings: AtomicUsize,
@@ -78,14 +79,16 @@ fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mu
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     say_if_new();
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    let used = malloc::pool_used();
-    if used >= NO_MORE_BUFFERS || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest() {
+    if malloc::pool_used() >= NO_MORE_BUFFERS
+        || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest()
+    {
         return ptr::null_mut();
     }
+    let before = malloc::pool_kept();
     let block = get();
-    let more = malloc::pool_used().saturating_sub(used);
-    if more > 0 {
-        taken.of_the_rest.fetch_add(more, Ordering::Relaxed);
+    // A block of this size needs no more than one.
+    if malloc::pool_kept() > before {
+        taken.of_the_rest.fetch_add(PIECE, Ordering::Relaxed);
     }
     block
 }
@@ -125,6 +128,11 @@ pub(crate) fn news() -> Option<bool> {
     (stage > SAID.fetch_max(stage, Ordering::Relaxed)).then_some(stage == ALL_HAVE_TO_GO)
 }
 
+/// For a program that begins: whether [`news`] has already stopped all that were there.
+pub(crate) fn all_have_to_go() -> bool {
+    SAID.load(Ordering::Relaxed) == ALL_HAVE_TO_GO
+}
+
 // Mappings.
 
 static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
@@ -134,8 +142,8 @@ const PLENTY: usize = 4096;
 /// All together, but for the first [`FEW`] of each program. Past [`PLENTY`] each has an equal part of this. The system counts two for each: the
 /// memory, and the closed pages around it. That leaves room for `malloc` and the isolates: docs/memory.md has the sum.
 ///
-/// Measured with `malloc` filled to 12.5 GiB and eight programs at the most they can have of buffers and of memories: the process had 43,216 of
-/// the 65,530 that Linux often allows.
+/// Measured with `malloc` filled to 12 GiB and 16 programs at the most they can have of buffers, memories and modules: the process had 44,865
+/// of the 65,530 that Linux often allows.
 const MOST: usize = 8192;
 const FEW: usize = 64;
 
@@ -213,8 +221,12 @@ impl Mapping {
     unsafe fn give_back(self, data: *mut c_void) {
         let start = data.wrapping_byte_sub(self.page);
         // SAFETY: the caller's word: these are all pages that `take` got.
-        let done = unsafe { libc::munmap(start, self.all()) };
-        debug_assert_eq!(done, 0, "the system keeps the pages of a buffer");
+        if unsafe { libc::munmap(start, self.all()) } != 0 {
+            engine::die(format_args!(
+                "the system does not take back the memory of a buffer: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
 }
 
@@ -231,7 +243,6 @@ pub(crate) mod tests {
     use crate::run::tests::is_alone;
     use crate::{Limits, Lost, Outlet, Program};
 
-    const PIECE: usize = 2 << 20;
     const MIB: usize = 1 << 20;
 
     /// From now on `bytes` are taken, or a little more.
@@ -418,6 +429,76 @@ pub(crate) mod tests {
             "{}",
             counted / PIECE
         );
+
+        // What V8 has for itself at that moment, on another thread: a large block, which goes back, and pieces that stay.
+        let one = Taken::default();
+        let mut large = ptr::null_mut();
+        allocate_of_the_rest(&one, || {
+            large = malloc::block_or_null(100 * MIB, false);
+            ptr::dangling_mut()
+        });
+        assert!(!large.is_null());
+        // SAFETY: just taken.
+        unsafe { libc::free(large) };
+        assert_eq!(one.of_the_rest.load(Ordering::Relaxed), 0);
+        allocate_of_the_rest(&one, || {
+            PRETENDED_OF_POOL.fetch_add(5 * PIECE, Ordering::Relaxed);
+            ptr::dangling_mut()
+        });
+        assert_eq!(one.of_the_rest.load(Ordering::Relaxed), PIECE);
+
+        // The same block again, and what the first one wrote is gone.
+        let old = allocate(&one, 5000, false);
+        // SAFETY: 5000 bytes that are ours, freed once.
+        unsafe {
+            old.write_bytes(0xaa, 5000);
+            free(&one, old, 5000);
+        }
+        let data = allocate(&one, 5000, true);
+        assert_eq!(data, old);
+        // SAFETY: 5000 bytes that are ours, with zeros in them.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), 5000) };
+        assert!(bytes.iter().all(|byte| *byte == 0));
+        // SAFETY: from `allocate`, once.
+        unsafe { free(&one, data, 5000) };
+    }
+
+    #[test]
+    fn a_program_gets_as_many_mappings_as_it_may() {
+        if !is_alone("addresses::tests::a_program_gets_as_many_mappings_as_it_may") {
+            return;
+        }
+        let takes_all = |taken: &Taken| -> Vec<*mut c_void> {
+            (0..=MOST)
+                .map(|_| allocate(taken, MIB, true))
+                .take_while(|data| !data.is_null())
+                .collect()
+        };
+        let gives_back = |taken: &Taken, all: Vec<*mut c_void>| {
+            for data in all {
+                // SAFETY: from `takes_all` for the same one, once.
+                unsafe { free(taken, data, MIB) };
+            }
+        };
+        let [first, second, third] = <[Taken; 3]>::default();
+        let _place = Place::take(&Limits::default());
+        let all = takes_all(&first);
+        assert_eq!(all.len(), MOST);
+        // One that comes later has the few that are there for each.
+        let _another = Place::take(&Limits::default());
+        let few = takes_all(&second);
+        assert_eq!(few.len(), FEW);
+        gives_back(&first, all);
+        gives_back(&second, few);
+        let halves = [&first, &second].map(takes_all);
+        assert_eq!([halves[0].len(), halves[1].len()], [MOST / 2; 2]);
+        let few = takes_all(&third);
+        assert_eq!(few.len(), FEW);
+        let [half, other] = halves;
+        gives_back(&first, half);
+        gives_back(&second, other);
+        gives_back(&third, few);
+        assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
     }
 
     struct Says(mpsc::Sender<String>);
@@ -459,14 +540,31 @@ pub(crate) mod tests {
         while crate::watchdog::how_many_wait() == 0 {
             std::thread::yield_now();
         }
-        // When this is said the watchdog is through with its look, and sleeps after it.
+        // A buffer is enough, too. When this is said the watchdog is through with its look, and sleeps after it.
         pretend(NO_MORE_RUNS);
-        crate::watchdog::wake();
+        let taken = Taken::default();
+        let buffer = allocate(&taken, 10, true);
+        // SAFETY: just taken.
+        unsafe { free(&taken, buffer, 10) };
         assert_eq!(said.recv().unwrap(), "worn out by 0");
         pretend(ALL_GO);
         let account = Account::default();
         malloc::hold(&account, 1);
         assert_eq!(said.recv().unwrap(), "worn out by 0");
+        let end = said.recv().unwrap();
+        assert!(end.starts_with("ended: \u{2}\u{4}"), "{end}");
+    }
+
+    /// It was let in before, and its code begins only now.
+    #[test]
+    fn a_program_that_begins_after_all_had_to_go_goes_too() {
+        if !is_alone("addresses::tests::a_program_that_begins_after_all_had_to_go_goes_too") {
+            return;
+        }
+        SAID.store(ALL_HAVE_TO_GO, Ordering::Relaxed);
+        let (says, said) = mpsc::channel();
+        let code = "export default await new Promise((done) => setTimeout(done, 1000))";
+        let _run = crate::start(Program::new(code), Says(says)).unwrap();
         let end = said.recv().unwrap();
         assert!(end.starts_with("ended: \u{2}\u{4}"), "{end}");
     }

@@ -67,6 +67,11 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     }
     // Others wait for the lock.
     malloc::uncounted(|| watched.runs.push(run.clone()));
+    if addresses::all_have_to_go() {
+        run.control.memory.stop_with_all();
+        // It is told at the next look.
+        wake();
+    }
     let look = match run.control.look(now) {
         Look::Later(at) => Some(at),
         _ => None,

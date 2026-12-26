@@ -580,15 +580,18 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   process](api.md#a-whole-process-has-a-bound) does: it has 512 MiB for this and all else that no limit knows. If a
   program keeps very many of them, take one large buffer and cut it into parts.
 - **There are limits for the addresses they take, too.** An honest program reaches them only with a very high `buffersMiB`.
-  All buffers of up to 960 KiB in a process have 12 GiB of addresses together. Of larger ones a program can have 8,192 at a time, or its part of
-  that if others run in the same process and there are more than 4,096 in all. For one more it gets the same
-  `RangeError`. What that means [for neighbours](neighbours.md#by-the-addresses-for-buffers).
+  Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the buffers have taken 12 GiB of
+  addresses in a process, there is no new buffer of that size. What was taken stays taken, also when the buffers are gone.
+  Larger ones have addresses of their own and give them back. A program can have 8,192 of them at a time. If others run in the
+  same process and there are 4,096 in all, it can have its equal part of 8,192, and 64 in any case. For one more it gets the same
+  `RangeError`. What that means [for neighbours](neighbours.md#by-the-addresses-for-buffers). Resizable buffers and
+  WebAssembly memories do not count here.
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
 holds too: a run has about 300 of them, a larger buffer or a WebAssembly memory two, and `malloc` some 25,000 when it has
-taken all it gets. In our test eight programs that took all the buffers and memories they could came to 43,216 with that.
-By the same count twenty stay below the limit. With far more at once they could reach it, and then the process ends.
+taken all it gets. In our test 16 programs that took all the buffers, memories and modules they could came to 44,865 with
+that. By the same count thirty stay below the limit. With far more at once they could reach it, and then the process ends.
 
 ## What is working memory?
 
