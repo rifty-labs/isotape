@@ -366,7 +366,7 @@ const noGroups = {
 };
 const noPriority =
   "The programs of isotape have the same right to the processor as your service here, so while they compute your service may have to wait longer for its turn, about three times as long with many of them. " +
-  "Let the service and its processes make the system call `setpriority`: in a systemd unit it is part of `@resources` for `SystemCallFilter=`";
+  "Let the service and its processes make the system call `setpriority`: in a systemd unit it is part of `@resources` for `SystemCallFilter=`. In a process namespace of its own let the service have a `/proc` of its own too";
 const isOfGroups = (gap: string): gap is keyof typeof noGroups => gap in noGroups;
 const warned = new Set<string>();
 

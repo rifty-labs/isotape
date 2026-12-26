@@ -1166,6 +1166,33 @@ fn programs_do_not_give_way_if_the_worker_was_told_so() {
     service(&[], refused).end().assert_said(1, why);
 }
 
+/// Some start a service in a process namespace of its own and leave it the `/proc` of the outer one. V8's threads have other numbers
+/// there, and these could be those of other processes.
+#[test]
+#[cfg(target_os = "linux")]
+fn programs_do_not_give_way_where_proc_counts_threads_in_another_way() {
+    const APART: [&str; 3] = ["--user", "--pid", "--fork"];
+    let can = Command::new("unshare").args(APART).arg("true").status();
+    if !can.is_ok_and(|status| status.success()) {
+        println!("nobody may make a process namespace here");
+        return;
+    }
+    let service = |options: &[&str]| {
+        let mut command = Command::new("unshare");
+        command
+            .args(APART)
+            .arg(env!("CARGO_BIN_EXE_isotape-worker"));
+        command.arg("serve").args(options).env_clear();
+        Service::with(command)
+    };
+    let why = "programs cannot have their turn on a processor after the service: /proc is that of another process namespace";
+    service(&[]).end().assert_said(1, why);
+
+    let mut told = service(&["--same-turn"]);
+    told.run(&Job::new("export default 1")).assert_value("1");
+    told.close().assert_quiet();
+}
+
 /// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

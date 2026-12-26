@@ -297,7 +297,14 @@ pub(crate) fn set_nice_of(thread: u32, nice: i32) -> io::Result<()> {
     }
 }
 
-/// The ids of the threads of this process.
+/// The id of this thread.
+pub(crate) fn own_thread() -> u32 {
+    // Not `libc::gettid`: the C library has it only since glibc 2.30.
+    // SAFETY: takes nothing and cannot fail.
+    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+}
+
+/// The ids of the threads of this process, as whoever has mounted `/proc` counts them.
 pub(crate) fn threads() -> io::Result<Vec<u32>> {
     let number = |entry: io::Result<std::fs::DirEntry>| {
         let name = entry?.file_name();

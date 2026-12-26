@@ -34,7 +34,8 @@ static THEIRS: OnceLock<i32> = OnceLock::new();
 ///
 /// Call it before anything else of isotape, and start no threads during `start_v8`: they could be taken for V8's.
 ///
-/// An error says why the system does not let threads do that, and then nothing changes. Only on Linux threads can.
+/// An error says why the system does not let threads do that, and then nothing changes. Only on Linux threads can. It needs `/proc`. If the
+/// system changes its mind before `start_v8`, that calls its `die`.
 ///
 /// ```
 /// if let Err(why) = isotape_core::programs_give_way() {
@@ -48,7 +49,12 @@ pub fn programs_give_way() -> io::Result<()> {
         let own = sys::nice()?;
         // Changes nothing, and is what each thread for programs asks of the system later.
         sys::set_nice(own)?;
-        sys::threads()?;
+        if !sys::threads()?.contains(&sys::own_thread()) {
+            return Err(io::Error::other(
+                "/proc is that of another process namespace, and has other numbers for the threads of this process; \
+                 mount one of its own",
+            ));
+        }
         THEIRS.get_or_init(|| (own + MORE).min(MOST));
         Ok(())
     }

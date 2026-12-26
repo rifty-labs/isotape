@@ -830,14 +830,17 @@ impl Starter {
         }
     }
 
-    /// Tries once whether programs can have their turn on a processor after the service, and tells it if not. An error if the
-    /// system has no room for the process that tries it, as for any other: then the next call does.
+    /// Tries once whether programs can have their turn on a processor after the service, and tells it if not. An error if that did not
+    /// show, such as when the system has no room for the process that tries it: then the next call tries again.
     fn look_who_has_the_turn(&mut self) -> Result<io::Result<()>, String> {
         if self.same_turn.is_some() {
             return Ok(Ok(()));
         }
         let refused = match system::may_give_way() {
-            Err(error) if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::ENOMEM)) => {
+            Err(error)
+                if let Some(libc::EAGAIN | libc::ENOMEM | libc::EMFILE | libc::ENFILE) =
+                    error.raw_os_error() =>
+            {
                 return Ok(Err(error));
             }
             tried => tried.err(),

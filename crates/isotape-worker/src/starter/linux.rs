@@ -56,26 +56,31 @@ fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
 
 /// Whether the threads of programs may have their turn after the service, or why not. A child tries it, for the rules
 /// that a service was started under may end whoever makes the call. Workers inherit those, and all else that could refuse it.
+/// `EAGAIN` if it did not come to that.
 pub fn may_give_way() -> io::Result<()> {
+    /// The only error without a number of the system's. Those end far below.
+    const OTHER_PROC: i32 = 255;
     // SAFETY: this process has one thread, so nothing is in the middle of anything.
     let mut child = match unsafe { libc::fork() } {
         -1 => return Err(io::Error::last_os_error()),
         0 => crate::end::exit(match isotape_core::programs_give_way() {
             Ok(()) => 0,
-            Err(error) => error.raw_os_error().unwrap_or(libc::EIO),
+            Err(error) => error.raw_os_error().unwrap_or(OTHER_PROC),
         }),
         id => super::Process::new(id as u32),
     };
     child.wait()?;
     match child.ended.map(|status| (status.code(), status.signal())) {
         Some((Some(0), _)) => Ok(()),
+        Some((Some(OTHER_PROC), _)) => Err(io::Error::other(
+            "/proc is that of another process namespace, and has other numbers for the threads here",
+        )),
         Some((Some(number), _)) => Err(io::Error::from_raw_os_error(number)),
         Some((_, Some(libc::SIGSYS))) => Err(io::Error::other(
             "a rule for system calls ends each process that makes this one (SIGSYS)",
         )),
-        ended => Err(io::Error::other(format!(
-            "the process that tried it ended in another way: {ended:?}"
-        ))),
+        // Somebody has ended it, or the kernel when no memory was left. That says nothing of the call.
+        _ => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
     }
 }
 

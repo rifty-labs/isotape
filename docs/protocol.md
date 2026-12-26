@@ -908,7 +908,7 @@ They could not inherit it from a thread that starts V8 and has given way: where 
 that use it to come from the one that has started it.
 
 Before the first worker the starter tries the call in a child, because the rules that a service was started under may end whoever makes
-it. If it is refused, or the child ends for it, the service hears [`"priority"`](#the-starter), and all workers get `--same-turn`: they never make it.
+it. If it is refused, the child ends for it, or `/proc` does not show the threads of this process by the numbers they have here, the service hears [`"priority"`](#the-starter), and all workers get `--same-turn`: they never make it.
 
 ## The seam to V8
 

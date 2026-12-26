@@ -1074,7 +1074,8 @@ be back in time, and then its process ends. If that is how your service lives, d
 
 **A limit on processor time makes the gain smaller:** `limits.cpu` in Kubernetes, `--cpus` of Docker, `CPUQuota=` of systemd. When
 it is used up, all in the container stand still until the next tenth of a second, your service too. With a limit of 2 of the 4 processors and 32
-programs without end, half of the requests took at most 19 to 60 ms and not 64 to 93, but one in a hundred still 57 ms or more. If your service has to
+programs without end, half of the requests took at most 19 to 60 ms and not 64 to 93, but one in a hundred still 57 ms or more. On a machine with a
+free processor for each busy program there is no gain at all: nobody waits for a turn there, only for the limit. If your service has to
 answer quickly, give it a share (a request, or `CPUWeight=`) and no such limit.
 
 **Where Linux shares by session, neither side of the table holds.** Many systems do that for whatever is in no container and in no
@@ -1082,7 +1083,7 @@ systemd unit with a share of its own (`/proc/sys/kernel/sched_autogroup_enabled`
 own, and so is your service: all programs together get as much as your service, and the request above took 5 to 6 ms, with the nice
 value and without. Programs did not stand back behind other sessions either.
 
-If the system does not let threads change their nice value, as a `SystemCallFilter=` without `@resources` in a systemd unit, programs have the
+Some systems do not let threads change their nice value, for example a systemd unit with `SystemCallFilter=~@resources`. Then programs have the
 same turn as your service, and it hears the warning `ISOTAPE_NO_PRIORITY` once. It says what to change.
 
 On macOS all have the same turn. Of what the system offers there, the milder ways changed nothing, and the strong one had honest

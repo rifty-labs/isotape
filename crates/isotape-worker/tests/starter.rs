@@ -1424,6 +1424,33 @@ fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
     }
 }
 
+/// Threads have other numbers in that `/proc`, which could be those of other processes. So nobody goes by them.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_hears_that_programs_cannot_give_way_with_the_proc_of_another_process_namespace() {
+    let apart = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/apart.sh");
+    let can = Command::new("unshare")
+        .args(["--user", "--pid", "--fork", "true"])
+        .status();
+    if !can.is_ok_and(|status| status.success()) {
+        println!("nobody may make a process namespace here");
+        return;
+    }
+    let mut starter = Starter::of(apart, WORKER, &[]);
+    let line = loop {
+        // Others come first: it cannot look at its workers there either.
+        let line = starter.line();
+        if line.contains(r#""gap":"priority""#) {
+            break line;
+        }
+        assert!(line.contains(r#""gap":"#), "{line}");
+    };
+    assert!(
+        line.contains("/proc is that of another process namespace"),
+        "{line}"
+    );
+}
+
 /// Of a program that nobody may read, such as this copy, the system gives the files in `/proc` to root.
 #[cfg(target_os = "linux")]
 #[test]
