@@ -584,17 +584,35 @@ test("after a failed write, a waiting prepare uses the file another pool wrote",
   const warnings = await warningsOf(async () => {
     const initial = a.prepare(request);
     await writing.promise;
-    const { missed } = holdReads(t, 1);
+    const { missed } = holdReads(t, 2);
+    const { lstat } = files;
+    const checked = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    // One caller finishes the shared read. The other still awaits its own metadata.
+    replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+      try {
+        return await lstat(path, options);
+      } finally {
+        if (options?.bigint && path.endsWith(".state")) {
+          checked.resolve();
+          await resume.promise;
+        }
+      }
+    }) as unknown as typeof lstat);
     const waiting = a.prepare(request);
-    await missed;
+    const joining = a.prepare(request);
+    await Promise.all([missed, checked.promise]);
     const saved = await b.prepare(request);
     fail.resolve();
-    const [original, reused] = await Promise.all([initial, waiting]);
+    const original = await initial;
+    resume.resolve();
+    const [reused, alsoReused] = await Promise.all([waiting, joining]);
     const later = await b.prepare(request);
     assert.equal(starts.length, 2);
     assert.deepEqual(reused.output, saved.output);
+    assert.deepEqual(alsoReused.output, saved.output);
     assert.deepEqual(later.output, saved.output);
-    for (const environment of [original, reused, later, saved]) environment.release();
+    for (const environment of [original, reused, alsoReused, later, saved]) environment.release();
   });
   assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
 });

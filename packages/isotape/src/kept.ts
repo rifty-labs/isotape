@@ -59,7 +59,7 @@ export class Keeper {
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, { joined: boolean; retryFailure: boolean; result: ReturnType<typeof read> }>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
-  readonly #pending = new Map<string, { calls: number; changes: number; making?: Promise<string> }>();
+  readonly #pending = new Map<string, { calls: number; completed: number; making?: Promise<string> }>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -92,19 +92,19 @@ export class Keeper {
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
-    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, changes: 0 }));
+    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, completed: 0 }));
     pending.calls++;
     let ours: Promise<string> | undefined;
     let waited = false;
     let failed = false;
     try {
       for (;;) {
-        const { changes } = pending;
+        const { completed } = pending;
         const found = await this.#find(file, key, worker, !failed);
         if (found === "failed") failed = true;
         else if (found !== undefined) return found;
         // Read a replacement before waiting for a setup that might replace it again for another worker.
-        if (pending.changes !== changes) continue;
+        if (pending.completed !== completed) continue;
         // Writes can succeed while every read fails. Wait for only one setup of this worker.
         if (waited || pending.making === undefined) break;
         if ((await pending.making) !== worker) continue;
@@ -119,8 +119,12 @@ export class Keeper {
       pending.making = ours;
       return await made;
     } finally {
-      // Even if our write failed, a waiter needs a fresh look for another pool's file.
-      if (ours !== undefined && this.#reading.delete(file)) pending.changes++;
+      // A caller may still be checking metadata after the read ended. Even if our write failed,
+      // it needs a fresh look for another pool's file.
+      if (ours !== undefined) {
+        this.#reading.delete(file);
+        pending.completed++;
+      }
       if (--pending.calls === 0) this.#pending.delete(key);
       else if (ours !== undefined && pending.making === ours) delete pending.making;
     }
@@ -233,9 +237,6 @@ export class Keeper {
         await this.#makeRoom(directory, HEAD + text.length + state.length);
         if (this.#isCancelled) return;
         await write(file, text, state);
-        // A call waiting for this write must not join a read of the old file.
-        this.#reading.delete(file);
-        this.#pending.get(head.key)!.changes++;
       });
       this.#lastWrite = written.catch(() => {});
       return written;

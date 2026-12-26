@@ -19,8 +19,8 @@ another pool. The probe counted 0, 15 and 31 such checks respectively, up from z
 14 pieces in two buffers. After another identity change a caller reads independently. A shared read
 that fails can also check for the file and retry once. The original read checks its open handle as before, now with full-size file numbers.
 Each pool with a cache adds a map, each read a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
-Equal calls share one small record until the last one ends. It tracks writes and reads set aside
-when a setup ends so a late reader can check for a replacement, even one from another pool.
+Equal calls share one small record until the last one ends. It counts completed setups so a caller
+still checking the file can notice a replacement, even one from another pool after a failed write.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
