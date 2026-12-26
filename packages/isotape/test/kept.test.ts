@@ -298,7 +298,7 @@ test("only the same build of the worker gets it, wherever it lies", async (t) =>
 });
 
 /** Puts `instead` in the place of a function of `node:fs/promises`, until the test ends. */
-function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "lstat" | "readdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
+function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "lstat" | "readdir" | "rename">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
   const { [name]: before } = files;
   files[name] = instead;
   syncBuiltinESMExports();
@@ -715,6 +715,80 @@ function holdFirst(t: TestContext, file: string) {
     return handle;
   });
   return { opened: opened.promise, resume: resume.resolve, paths };
+}
+
+test("a delayed rename completion cannot supersede a newer verified file", time, (t) => lateSave(t, "rename"));
+
+test("a delayed repair scan cannot supersede a newer verified file", time, (t) => lateSave(t, "scan"));
+
+test("a third version cannot make a delayed reader return the first one", time, (t) => lateSave(t, "third"));
+
+test("removing a newer verified file cannot revive the older one", time, (t) => lateSave(t, "removed"));
+
+async function lateSave(t: TestContext, how: "rename" | "scan" | "third" | "removed") {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const saved = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { rename } = files;
+  let first = true;
+  if (how === "scan") {
+    (await b.prepare(request)).release();
+    // Both attempts to open the file fail. The scan before writing can recover it.
+    let errors = 0;
+    holdReads(t, 2, () => ++errors <= 2);
+  } else {
+    replaceInFiles(t, "rename", async (from, to) => {
+      await rename(from, to);
+      if (first) {
+        first = false;
+        saved.resolve();
+        await deliver.promise;
+      }
+    });
+  }
+  const openState = files.open;
+  let later = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await openState(path, ...more);
+    if (String(path).endsWith(".state") && (later || (how === "scan" && first))) {
+      const close = handle.close.bind(handle);
+      const scanning = !later;
+      first = false;
+      later = false;
+      handle.close = async () => {
+        await close();
+        (scanning ? saved : read).resolve();
+        await (scanning ? deliver : resume).promise;
+      };
+    }
+    return handle;
+  });
+  const initial = a.prepare(request);
+  const waiter = how === "scan" ? a.prepare(request) : undefined;
+  await saved.promise;
+  const file = fileIn(cacheDirectory);
+  rmSync(file);
+  const newer = await b.prepare(request);
+  later = true;
+  const during = a.prepare(request);
+  await read.promise;
+  deliver.resolve();
+  const original = await initial;
+  if (how === "third" || how === "removed") rmSync(file);
+  const latest = how === "third" ? await b.prepare(request) : undefined;
+  resume.resolve();
+  const delayed = await during;
+  const next = await a.prepare(request);
+  assert.deepEqual(delayed.output, newer.output);
+  if (how !== "removed") assert.deepEqual(next.output, (latest ?? newer).output);
+  (await waiter)?.release();
+  latest?.release();
+  for (const env of [original, newer, delayed, next]) env.release();
 }
 
 test("a joining caller keeps the newer file another pool saved after our write", time, (t) => newerFile(t, "join"));

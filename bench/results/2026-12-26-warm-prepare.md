@@ -261,14 +261,14 @@ An earlier caller can finish checking a hit after another copy of the worker
 has saved a repair. On `044172c5` that caller returned the old output even
 when both programs were identical. Here a hit that overlaps a completed
 local write compares the build in the checked file with the saved build.
-If they match, it takes the saved result with its own copy of the output.
+If they match and the repair is still there, it takes the saved result with its own copy of the output.
 There is no extra hash, open or copy of the state. With two callers, one
 failed program read and the next hit, both revisions made three state opens,
 two worker opens and one write. With three callers and two failed program
 opens, both made four state opens, three worker opens and one write.
 After an actual upgrade the earlier caller still got its original state
-in both cases. Removing the repair before the delayed caller resumed did
-not cost it a setup. The next call had to run one. Cancelling the delayed
+in both cases. Removing the repair before the delayed caller resumed left
+it with its verified state. The next call had to run setup. Cancelling the delayed
 caller still gave `ISOTAPE_CLOSED` and the next call used the repair.
 
 A replacement read can open another service's file after the local write.
@@ -278,15 +278,23 @@ hit, the joining caller and the queued open took three local state opens
 each, and the retry took four. Each case had two writes, one per service,
 on both revisions.
 
-To tell which write a read saw, each state open for a prepare looks up
-the pending file once and the result carries one number. If a local write
-finished while the open was outstanding, the reader checks the name against
-the handle once. That added one metadata check for the queued open. It
-added none to the other two cases or to ordinary warm and cold calls.
-If that name check fails with an I/O error, the link count helps choose
+On `f8c4b89d`, the local rename could finish before another service
+replaced the file, but report success after a reader opened the newer file.
+The reader got the older result. The same happened if a directory scan
+recovered one version while a reader opened the next.
+
+Here the pool checks the saved file's identity before using a repair in
+place of a verified hit. Both readers got the newer file, including when
+a third version appeared or the file was removed before the reader finished.
+The queued open, joining caller and retry above took one, two and two local
+name checks respectively, up from zero, one and one on `834faaf4`.
+Warm and cold counts stayed the same. A hit keeps its existing file metadata
+until the lookup finishes. A recovery scan records the path, device, inode
+and creation time of a file it accepts. A normal write already has that record.
+The read no longer looks up the pending file to track writes during the open.
+If the name check fails with an I/O error, the link count helps choose
 between otherwise valid states. A delayed handle for an unlinked old file
-still gave the repair. A queued open of the newer file still gave that file
-when the name check failed.
+still gave the repair. A queued open of the newer file still gave that file.
 
 A caller that saw a miss or shared a read failure still tries the saved file. If the
 open attempts fail, it can use the result of a write that overlapped the call, provided

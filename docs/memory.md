@@ -1039,9 +1039,11 @@ hashing at the start of your service, and a slower first start.
   reads the file again.
 - **When a write overlaps a read.** If other calls for the same setup are in progress when an `Isotape` saves
   the file, it keeps a reference to the state until those calls finish or another write replaces it.
-  A call still checking an older file can use the new state if the worker builds match, even when the
-  two calls saw different copies of the worker. If the call opens and verifies a newer file from
-  another service, it uses that file. A caller that saw a cache miss or shared a failed read before
+  A call still checking an older file can use the new state if the worker builds match and the file
+  just saved is still there. This works even when the two calls saw different copies of the worker.
+  If the file was replaced or removed, the caller keeps the state it verified. If the name check
+  fails, it keeps that state unless the open file already had no links.
+  A caller that saw a cache miss or shared a failed read before
   the write can use the saved result if the file has been evicted
   or a read fails, provided the worker build still matches. This also works after a failed metadata check
   or a failed retry of the shared read.

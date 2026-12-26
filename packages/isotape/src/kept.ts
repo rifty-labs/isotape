@@ -65,8 +65,10 @@ interface FailedRead {
 /** After a shared failure retry only a different file. */
 type Retry = "never" | "if shared" | "once" | FailedRead;
 type Reading = Promise<Awaited<ReturnType<typeof read>> | FailedRead>;
-/** A hint for retries only. A hit always checks the opened file. */
+/** A hint for ordering results and retries. A hit always checks the opened file. */
 type WrittenFile = Pick<BigIntStats, "dev" | "ino" | "birthtimeNs"> & { path: string };
+
+type SavedFile = Prepared & { file: WrittenFile };
 
 interface SharedRead {
   readonly previous?: WrittenFile;
@@ -77,8 +79,7 @@ interface SharedRead {
 }
 type StateIdentity = string | undefined | null;
 interface SavedState {
-  /** Local writes completed when this particular file was opened. */
-  readonly writes: number;
+  readonly info: BigIntStats;
   readonly head: Head;
   readonly state: Uint8Array;
   readonly digest: Buffer;
@@ -119,7 +120,7 @@ export class Keeper {
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
     /** Only calls already in progress can use this result after a failed read or a hit on the old file. */
-    saved?: Prepared & { worker: string; build: string; remaining: number; readFailedTwice: boolean };
+    saved?: SavedFile & { worker: string; build: string; remaining: number; readFailedTwice: boolean };
     making?: Promise<string>;
     earlier?: Set<Promise<string>>;
   }>();
@@ -211,11 +212,16 @@ export class Keeper {
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
         if (found && typeof found === "object" && !("failed" in found)) {
-          // A retry can open another service's newer file after our write.
-          // Only replace a hit that was open before we saved the repair.
-          const repair = pending.writes > found.writes ? pending.saved : undefined;
+          // A rename or a recovery scan can finish after another pool replaced
+          // the file again. Only prefer a repair that still owns the name.
+          const repair = pending.writes !== writes ? pending.saved : undefined;
           if (repair && repair.build === found.head.build && !this.#isCancelled) {
-            return { bytes: repair.bytes, output: { ...repair.output } };
+            const current = await stateInfo(file);
+            // If the check failed, prefer a verified hit unless it was already unlinked.
+            const useRepair = current === null ? found.info.nlink === 0n : current && sameFile(repair.file, file, current);
+            if (useRepair && pending.saved === repair && !this.#isCancelled) {
+              return { bytes: repair.bytes, output: { ...repair.output } };
+            }
           }
           return { bytes: found.state, output: { ...found.head.output } };
         }
@@ -311,7 +317,7 @@ export class Keeper {
     const current: SharedRead = {
       previous: this.#lastSaved,
       retry,
-      result: read(reads, worker, this.#pending)
+      result: read(reads, worker)
         // Retry only for the original callers. Later ones may already have a readable replacement.
         .finally(() => {
           if (reads.active === current) delete reads.active;
@@ -357,7 +363,7 @@ export class Keeper {
       return next ? this.#join(next, reads, worker, retry, false) : this.#startRead(reads, worker, retry).result;
     }
     try {
-      return await read(reads, worker, this.#pending);
+      return await read(reads, worker);
     } catch (error) {
       return this.#retry(reads, worker, retry, undefined, error);
     }
@@ -373,7 +379,7 @@ export class Keeper {
   ): Reading {
     const { file } = reads;
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
-    if (retry === "once") return read(reads, worker, this.#pending);
+    if (retry === "once") return read(reads, worker);
     if (retry === "if shared" && joinedAt === undefined) throw error;
     const pending = joinedAt === undefined ? undefined : this.#pending.get(file);
     if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
@@ -391,7 +397,7 @@ export class Keeper {
     }
     if (typeof retry === "object" && retry.identity === identity) return retry;
     try {
-      return await read(reads, worker, this.#pending);
+      return await read(reads, worker);
     } catch (again) {
       if (!isOfSystem(again) || this.#isCancelled) throw again;
       if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
@@ -401,7 +407,7 @@ export class Keeper {
       if (error instanceof ReadError) {
         const current = again instanceof ReadError ? again.identity : await stateIdentity(file);
         if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
-        if (!this.#isCancelled && current !== undefined && current !== identity) return read(reads, worker, this.#pending);
+        if (!this.#isCancelled && current !== undefined && current !== identity) return read(reads, worker);
       }
       return { failed: true, identity: again instanceof ReadError ? again.identity : identity };
     }
@@ -529,14 +535,16 @@ export class Keeper {
         // Before, so that services which are killed while they write do not leave more and more.
         const repair = await this.#makeRoom(directory, HEAD + text.length + state.length, recheck ? head : undefined);
         if (this.#isCancelled) return;
-        if (!repair) this.#lastSaved = await write(file, text, state);
+        const saved = repair?.file ?? await write(file, text, state);
+        if (!repair) this.#lastSaved = saved;
         const pending = this.#pending.get(file)!;
         pending.writes++;
         // Replace the previous result even when the worker changed between setups.
         // A single caller already has the result and needs no copy.
         if (pending.calls > 1) {
           pending.saved = {
-            worker: head.worker, build: head.build, remaining: pending.calls, readFailedTwice: repair === null,
+            file: saved, worker: head.worker, build: head.build,
+            remaining: pending.calls, readFailedTwice: repair === null,
             bytes: repair?.bytes ?? state, output: { ...(repair?.output ?? head.output) },
           };
         }
@@ -549,7 +557,7 @@ export class Keeper {
   }
 
   /** Returns a repair if found. Otherwise makes room, returning null if both attempts to read the file failed. */
-  async #makeRoom(directory: string, coming: number, recheck?: Head): Promise<Prepared | null | undefined> {
+  async #makeRoom(directory: string, coming: number, recheck?: Head): Promise<SavedFile | null | undefined> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
     const target = recheck && `${recheck.key}.state`;
     let readFailures = 0;
@@ -567,7 +575,10 @@ export class Keeper {
         while (readFailures < 2 && !this.#isCancelled) {
           try {
             const other = await read({ file: path, key: recheck.key }, worker);
-            if (other?.found && other.used) return { bytes: other.found.state, output: { ...other.found.head.output } };
+            if (other?.found && other.used) {
+              const { dev, ino, birthtimeNs } = other.found.info;
+              return { file: { path, dev, ino, birthtimeNs }, bytes: other.found.state, output: { ...other.found.head.output } };
+            }
             break;
           } catch (error) {
             if (!isOfSystem(error)) throw error;
@@ -642,28 +653,16 @@ class ReadError extends Error {
 }
 
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(reads: FileReads, worker: WorkerFile, pending?: ReadonlyMap<string, { writes: number }>) {
+async function read(reads: FileReads, worker: WorkerFile) {
   const { file: path, key } = reads;
-  const local = pending?.get(path);
-  const before = local?.writes ?? 0;
   const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
   let identity: string | undefined;
   try {
     try {
-      const opened = local?.writes ?? 0;
       const info = await file.stat({ bigint: true });
       identity = stateIdentityOf(info);
-      let writes = before;
-      if (opened !== before) {
-        // The write raced the open. The handle may already have been open
-        // when the name changed, or it may belong to an even newer file.
-        const current = await stateInfo(path);
-        // If the name check itself failed, prefer the verified file while
-        // it still has a link. This only orders otherwise valid results.
-        if (current === null ? info.nlink > 0n : current?.dev === info.dev && current.ino === info.ino) writes = opened;
-      }
-      const found = await contents(file, info, writes);
+      const found = await contents(file, info);
       if (!found || found.head.key !== key) return { identity };
       // A repair can finish hashing its worker while an old handle is open.
       // Leave the eviction time alone until the caller accepts those bytes.
@@ -696,7 +695,7 @@ function touch(file: FileHandle): Promise<void> {
   return file.utimes(now, now).catch(() => {});
 }
 
-async function contents(file: FileHandle, info: BigIntStats, writes: number): Promise<SavedState | undefined> {
+async function contents(file: FileHandle, info: BigIntStats): Promise<SavedState | undefined> {
   const size = Number(info.size);
   if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
   // What is checked are the bytes in memory, which V8 gets. The file may change.
@@ -713,7 +712,7 @@ async function contents(file: FileHandle, info: BigIntStats, writes: number): Pr
   if (!bytes.subarray(MARK.length, HASHED).equals(digest)) return undefined;
   const end = HEAD + bytes.readUInt32LE(HASHED);
   const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
-  return { head, state: bytes.subarray(end), digest, writes };
+  return { head, state: bytes.subarray(end), digest, info };
 }
 
 /** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
