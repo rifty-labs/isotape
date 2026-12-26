@@ -58,7 +58,9 @@ interface SharedRead {
   readonly result: Reading;
 }
 type StateIdentity = string | undefined | null;
-type Lookup = Prepared | StateIdentity | FailedRead;
+/** A shared read failed without establishing which file, if any, was there. */
+const SHARED_ERROR = Symbol("shared read error");
+type Lookup = Prepared | StateIdentity | FailedRead | typeof SHARED_ERROR;
 
 interface Head {
   /** Of the setup. Also the name of the file, which anyone who moves files about can change. */
@@ -169,6 +171,7 @@ export class Keeper {
         // An ordinary miss or a shared failure can wait for a local repair.
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
+        if (found === SHARED_ERROR) found = null;
         // A fresh caller can join the retry and turn a lone error into a
         // shared one. Either way, the original callers keep their setup.
         if (typeof found === "object") {
@@ -249,21 +252,21 @@ export class Keeper {
     return prepared;
   }
 
-  async #read(file: string, key: string, worker: WorkerBuild, retry: Retry, shareReplacement = true): Reading {
-    const reading = this.#reading.get(file);
-    if (reading === undefined) {
-      const current: SharedRead = {
-        retry,
-        result: read(file, key, worker)
-          // Retry only for the original callers. Later ones may already have a readable replacement.
-          .finally(() => {
-            if (this.#reading.get(file) === current) this.#reading.delete(file);
-          })
-          .catch((error): Reading => this.#retry(file, key, worker, current.retry, current.joinedAt, error)),
-      };
-      this.#reading.set(file, current);
-      return current.result;
-    }
+  #startRead(file: string, key: string, worker: WorkerBuild, retry: Retry): SharedRead {
+    const current: SharedRead = {
+      retry,
+      result: read(file, key, worker)
+        // Retry only for the original callers. Later ones may already have a readable replacement.
+        .finally(() => {
+          if (this.#reading.get(file) === current) this.#reading.delete(file);
+        })
+        .catch((error): Reading => this.#retry(file, key, worker, current.retry, current.joinedAt, error)),
+    };
+    this.#reading.set(file, current);
+    return current;
+  }
+
+  async #join(reading: SharedRead, file: string, key: string, worker: WorkerBuild, retry: Retry, shareReplacement = true): Reading {
     const pending = this.#pending.get(key)!;
     reading.joinedAt ??= pending.writes;
     // One fresh caller is enough to allow the group a retry.
@@ -281,7 +284,10 @@ export class Keeper {
     // This caller already joined a read. Keep its retry even if nobody joins the next one.
     if (retry === "if shared") retry = "once";
     // A touch for eviction can change the times for many callers at once. Share the next read too.
-    if (current !== null && shareReplacement) return this.#read(file, key, worker, retry, false);
+    if (current !== null && shareReplacement) {
+      const next = this.#reading.get(file);
+      return next ? this.#join(next, file, key, worker, retry, false) : this.#startRead(file, key, worker, retry).result;
+    }
     try {
       return await read(file, key, worker);
     } catch (error) {
@@ -323,12 +329,16 @@ export class Keeper {
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
   async #find(file: string, key: string, worker: WorkerBuild, retry: Retry): Promise<Lookup> {
     if (this.#isCancelled) return undefined;
+    // Keep the original group through all attempts, even when checking the
+    // name or reading a replacement also fails. Only a lone error is independent.
+    const active = this.#reading.get(file);
+    const group = active ?? this.#startRead(file, key, worker, retry);
     let source;
     try {
-      source = await this.#read(file, key, worker, retry);
+      source = await (active ? this.#join(active, file, key, worker, retry) : group.result);
     } catch (error) {
-      if (isOfSystem(error)) return null;
-      throw error;
+      if (!isOfSystem(error)) throw error;
+      return group.joinedAt === undefined ? null : SHARED_ERROR;
     }
     if (source && "failed" in source) return source;
     if (!source?.found) return source?.identity;

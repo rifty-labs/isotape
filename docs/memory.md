@@ -1039,8 +1039,9 @@ hashing at the start of your service, and a slower first start.
   reads the file again.
 - **When a saved file cannot be opened.** If other calls for the same setup are in progress when the pool saves
   the file, it keeps a reference to the state until those calls finish or another write replaces it. A caller that
-  saw a cache miss or shared a read failure can use that result if opening the saved file fails and the worker
-  build still matches. This adds no copy of the state. Later calls cannot use the reference or extend its life.
+  saw a cache miss or shared a failed read before the write can use that result if opening the saved file fails
+  and the worker build still matches. This holds even when a metadata check or a retry of the shared read failed.
+  The state is never copied for this. Later calls cannot use the reference or extend its life.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it
   deletes those that were not used for the longest time. A file is a little larger than its state, at most about 2 GiB.
   You may delete files at any time.

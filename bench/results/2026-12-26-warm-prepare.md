@@ -143,6 +143,15 @@ started eight setups. Now they start one and get the same result in eight separa
 objects. On both PR revisions this took three opens in total with no file or a truncated
 file and four with an unreadable file.
 
+A shared error can leave the file identity unknown. With eight callers, a denied open,
+a denied name check and two denied opens on the repair, the group used one setup
+instead of eight on `394e7aa8`. Both runs made three open attempts and 14 name checks.
+With seven callers joining after the first reader updated the timestamp, a replacement
+read and its retry both failed. Two more denied opens on the repair left one setup
+instead of seven, with five opens and 18 checks in both runs. In a separate control,
+16 independent open failures still led to 16 setups. Remembering the original group
+through recovery uses its existing read record and adds no check on a warm hit.
+
 With a link at the state path and two permission errors on the replacement, eight callers
 ran three setups in 15 opens on main and eight setups in three opens on `081a4238`.
 Counting the link as a shared miss gives one setup in three opens without following it.

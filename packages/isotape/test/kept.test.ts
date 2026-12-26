@@ -1474,6 +1474,63 @@ test("an old worker's write leaves the next setup available if its saved file ca
   assert.equal(await prepare(), "kept");
 });
 
+test("a shared failure to check the name still lets callers use the local repair", time, (t) => failedGroup(t, "metadata"));
+
+test("a shared replacement read that exhausts its retry still lets callers use the local repair", time, (t) => failedGroup(t, "retry"));
+
+async function failedGroup(t: TestContext, failure: "metadata" | "retry") {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
+  (await prepare()).release();
+  const file = fileIn(cacheDirectory);
+  utimesSync(file, 1, 1);
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let checks = 0;
+  let attempts = 0;
+  const denied = () => Object.assign(new Error("state unavailable"), { code: "EACCES" });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path !== file || !options?.bigint) return lstat(path, options);
+    if (++checks === 8 && failure === "metadata") throw denied();
+    const info = await lstat(path, options);
+    if (checks === 7) setImmediate(joined.resolve);
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return openFile(path, ...more);
+    if (++attempts > 1) throw denied();
+    if (failure === "metadata") {
+      held.resolve();
+      await resume.promise;
+      throw denied();
+    }
+    // Join after the first reader has changed the timestamp, forcing another read.
+    const handle = await openFile(path, ...more);
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      held.resolve();
+      await resume.promise;
+      await close();
+    };
+    return handle;
+  });
+  const first = prepare();
+  await held.promise;
+  const rest = Array.from({ length: 7 }, prepare);
+  await joined.promise;
+  resume.resolve();
+  const all = await Promise.all([first, ...rest]);
+  for (const env of all) env.release();
+  const repaired = failure === "metadata" ? all : all.slice(1);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(repaired.map((env) => env.output.stdout)).size, 1);
+  assert.equal(attempts, failure === "metadata" ? 3 : 5);
+}
+
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });
