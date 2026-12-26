@@ -141,6 +141,11 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
     /// that modules import.
     ///
+    /// One kind is no leftover of programs: V8's table of the functions of WebAssembly. Then one that runs has found no room there because of
+    /// others, and `by` is who has more of it than all others together: what its programs have, what is kept for what they are making, and what
+    /// they have opened beyond what they needed. Or V8 has far more of it open than programs need, and only the last of these counts. If nobody has
+    /// more than all others, `by` is 0.
+    ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
     ///
@@ -1270,6 +1275,8 @@ pub(crate) mod tests {
     use crate::control::tests::BEFORE_IT_FORGETS;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
+    #[cfg(feature = "ptrcomp")]
+    use crate::wasm_places::MAX_IMPORTS_AT_ONCE;
     use crate::{Limits, code, process, sys, wasm_size};
 
     struct Line(mpsc::Sender<&'static str>);
@@ -1863,6 +1870,7 @@ pub(crate) mod tests {
         if !is_alone("run::tests::a_note_for_an_import_stays") {
             return;
         }
+        /// From 40 instances, each with as many imports as one can have.
         const NOTES: usize = 60_000;
         /// Hands on how the run has ended.
         struct Outcomes(mpsc::Sender<u8>);
@@ -1883,13 +1891,14 @@ pub(crate) mod tests {
             let (ends, ended) = mpsc::channel();
             let code = format!(
                 "{MODULES}
-                 const module = new WebAssembly.Module(withImports(2000, {NOTES}, 8));
-                 const names = Array.from({{ length: 30 }}, (_, i) => 'a' + i);
+                 const module = new WebAssembly.Module(withImports(1500, 1500, 8));
+                 const names = Array.from({{ length: 40 }}, (_, i) => 'a' + i);
                  const all = names.map((_, i) => new Function(...names.slice(i), ''));
                  let count = 0;
-                 const next = () => all[Math.floor(count++ / 2000) % {functions}];
-                 export default new WebAssembly.Instance(module, {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }})
-                     instanceof WebAssembly.Instance;"
+                 const next = () => all[Math.floor(count++ / 1500) % {functions}];
+                 const from = {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }};
+                 for (const _ of names) new WebAssembly.Instance(module, from);
+                 export default true;"
             );
             start(Program::new(&*code), Outcomes(ends)).unwrap();
             assert_eq!(ended.iter().collect::<Vec<_>>(), [OK]);
@@ -1897,13 +1906,13 @@ pub(crate) mod tests {
         };
         let of_the_module = leaves(1);
         // The table has two places of 8 bytes for each note at the most, and that is no part of what stays of one.
-        let notes = leaves(30).saturating_sub(16 * NOTES);
+        let notes = leaves(40).saturating_sub(16 * NOTES);
         assert!(
-            notes > malloc::NOTE * (NOTES - 2000),
+            notes > malloc::NOTE * (NOTES - 1500),
             "{} for each, {of_the_module}",
             notes / NOTES
         );
-        let again = leaves(30);
+        let again = leaves(40);
         assert!(again < notes / 10, "{again} after {notes}");
     }
 
@@ -3243,7 +3252,7 @@ pub(crate) mod tests {
         script.run(scope).unwrap().cast()
     }
 
-    fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
+    pub(crate) fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
         assert!(comes_to_its_end(scope, code));
     }
 
@@ -3371,13 +3380,13 @@ pub(crate) mod tests {
     /// program has to go. `mark()`: it has to go, and there is room. `hasRoom()`: whether it could still have a large block then.
     /// `V8sModule`: the constructor without ours in front of it.
     #[cfg(feature = "ptrcomp")]
-    fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
+    pub(crate) fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
         let (running, _hears) = running(1);
         with_webassembly_in(&running, body);
     }
 
     #[cfg(feature = "ptrcomp")]
-    fn with_webassembly_in(
+    pub(crate) fn with_webassembly_in(
         running: &Arc<Running>,
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account),
     ) {
@@ -3670,12 +3679,12 @@ pub(crate) mod tests {
             evaluate(
                 scope,
                 "class None {}
-                 const small = new WebAssembly.Module(withImports(2000, 60000, 8));
+                 const small = new WebAssembly.Module(withImports(1500, 1500, 8));
                  const names = Array.from({ length: 30 }, (_, i) => 'a' + i);
                  const all = names.map((_, i) => new Function(...names.slice(i), ''));
                  let count = 0;
-                 const next = () => all[Math.floor(count++ / 2000)];
-                 for (let i = 0; i < 60000; i++) next();
+                 const next = () => all[Math.floor(count++ / 1500)];
+                 for (let i = 0; i < 45000; i++) next();
                  count = 0;
                  const one = { '': { get 0() { return next(); }, get ''() { return next(); } } };
                  let large = new WebAssembly.Module(withImports(1, 1, 9));
@@ -3691,7 +3700,10 @@ pub(crate) mod tests {
             };
             let (gate, import) = GATE_AND_IMPORT;
             // V8 keeps an entry for each type and number of parameters that an import really has.
-            let entry = takes(scope, "new WebAssembly.Instance(small, one); 0") / 60_000;
+            let entry = takes(
+                scope,
+                "for (const _ of names) new WebAssembly.Instance(small, one); 0",
+            ) / 45_000;
             // For a function that is not a usual one it also compiles a piece of machine code for each type.
             let mut most = (0, String::new());
             for (length, types) in LENGTHS {
@@ -3728,11 +3740,11 @@ pub(crate) mod tests {
                     global.set(scope, name.into(), bytes.into()).unwrap();
                     evaluate(scope, "large = new WebAssembly.Module(bytes); 0");
                     let all_types = takes(scope, "make(); 0");
-                    // As many types as the program may have, and as many imports as the gate lets it have beside them.
+                    // As many types as the program may have, and as many imports of one instance as the gate lets it have beside them.
                     let times = wasm::MAX_TYPES / (size.types / types);
                     let of_types = all_types / types * times;
                     let imports = gate.saturating_sub(size.kept / types * times) / import;
-                    let imports = imports.min(wasm::MAX_IMPORTS);
+                    let imports = imports.min(MAX_IMPORTS_AT_ONCE);
                     let of_a_program = of_types + imports * entry;
                     if of_a_program > most.0 {
                         most = (of_a_program, format!("{parameters:x?} -> {results:x?}"));
@@ -3833,7 +3845,7 @@ pub(crate) mod tests {
                 with_webassembly(|scope, memory| {
                     // One script: to compile the next one the program needs large blocks too, which it cannot have then.
                     let code = format!(
-                        "const module = new WebAssembly.Module(withImports(1000, 1000, 8));
+                        "const module = new WebAssembly.Module(withImports(800, 800, 8));
                          const large = withImports(9000, 1, 7);
                          const none = () => {{}};
                          let isStopped = false, hadRoom = false;

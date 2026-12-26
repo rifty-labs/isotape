@@ -55,6 +55,7 @@ use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
+use crate::wasm_places::Ahead;
 use crate::{Error, Limits, code, counts, kept_pages};
 
 const MIB: usize = 1024 * 1024;
@@ -2233,10 +2234,15 @@ pub(crate) fn count(isolate: &mut v8::Isolate, only_looks: bool) {
 ///
 /// A thread that is lost there keeps it. The programs beside it may go on until the process ends, and come here inside of V8,
 /// where nobody can stop them. So nobody waits any more then.
-struct Emptying(());
+///
+/// Programs wait here that make a module. So whoever has the turn never waits for those: see [`Ahead`].
+struct Emptying {
+    _ahead: Ahead,
+}
 
 impl Emptying {
     fn begin() -> Self {
+        let _ahead = Ahead::wait();
         let mut heap = lock();
         while heap.is_emptying && !heap.has_lost_a_thread {
             #[cfg(all(test, feature = "ptrcomp"))]
@@ -2244,7 +2250,7 @@ impl Emptying {
             heap = EMPTIED.wait(heap).unwrap_or_else(PoisonError::into_inner);
         }
         heap.is_emptying = true;
-        Self(())
+        Self { _ahead }
     }
 }
 
@@ -2264,11 +2270,16 @@ impl Drop for Emptying {
 ///
 /// Whoever is stopped has no more time to end for that. If it is over, the watchdog gives up the program, but its thread may still come back. So it keeps
 /// its place here, and what it has can be free again before the process ends.
-pub(crate) struct InPlace(());
+///
+/// Programs wait here that make a module. So whoever has the turn never waits for those: see [`Ahead`].
+pub(crate) struct InPlace {
+    _ahead: Ahead,
+}
 
 impl InPlace {
     /// `None` if there will be none for it.
     pub(crate) fn begin(in_place_of_its_thread: bool) -> Option<Self> {
+        let _ahead = Ahead::wait();
         let mut heap = lock();
         let is_in_vain = |heap: &Heap| in_place_of_its_thread && heap.has_lost_a_thread;
         while heap.is_collecting_in_place && !is_in_vain(&heap) {
@@ -2281,7 +2292,7 @@ impl InPlace {
         }
         heap.is_collecting_in_place = true;
         HAS_THE_TURN.set(true);
-        Some(Self(()))
+        Some(Self { _ahead })
     }
 }
 

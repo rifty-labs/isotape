@@ -403,18 +403,21 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     const LEAVES: &str = "export default async (round, host) => {
         await host.meet();
         const leb = (n) => { const out = []; do { const low = n % 128; n = Math.floor(n / 128); out.push(n ? low | 128 : low) } while (n); return out };
-        const N = 20000, types = leb(N), imports = leb(N), kinds = [0x7f, 0x7e, 0x7d, 0x7c];
-        for (let i = 0; i < N; i++) {
-          types.push(0x60, 8);
-          for (let k = 0, n = i; k < 8; k++, n >>= 2) types.push(kinds[n & 3]);
-          types.push(0);
-          imports.push(0, 0, 0, ...leb(i));
+        const N = 20000, kinds = [0x7f, 0x7e, 0x7d, 0x7c], modules = [];
+        for (let from = 0; from < N; from += 1000) {
+          const types = leb(1000), imports = leb(1000);
+          for (let i = 0; i < 1000; i++) {
+            types.push(0x60, 8);
+            for (let k = 0, n = from + i; k < 8; k++, n >>= 2) types.push(kinds[n & 3]);
+            types.push(0);
+            imports.push(0, 0, 0, ...leb(i));
+          }
+          modules.push(new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
+            1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports])));
         }
-        const module = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
-          1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports]));
         for (let n = round * 3; n < round * 3 + 3; n++) {
           const f = new Function(...Array.from({ length: n }, (_, i) => 'a' + i), '');
-          new WebAssembly.Instance(module, { '': { '': f } });
+          for (const module of modules) new WebAssembly.Instance(module, { '': { '': f } });
         }
         return 'done';
       }";

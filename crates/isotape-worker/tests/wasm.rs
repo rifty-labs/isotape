@@ -420,13 +420,14 @@ fn all_instances_of_a_program_have_only_so_many_imports() {
     run(&format!(
         "{IMPORTING}
          const {{ Module, Instance, instantiate }} = WebAssembly, one = new Module(importing(1)), none = new Module(empty);
-         const quarter = importing(16384), module = new Module(quarter);
+         const large = importing(1500), module = new Module(large);
          (async () => {{
            const more = async () => {{ try {{ await instantiate(one, from) }} catch (error) {{ return String(error) }} }};
-           new Instance(module, from);
+           for (let i = 0; i < 40; i++) new Instance(module, from);
            new (class extends Instance {{}})(module, from);
            await instantiate(module, from);
-           const {{ instance }} = await instantiate(quarter, from);
+           const {{ instance }} = await instantiate(large, from);
+           new Instance(new Module(importing(1036)), from);
            new Instance(none).exports.f();
            return [instance instanceof Instance, attempt(() => new Instance(one, from)), await more(),
              attempt(() => Reflect.construct(Instance, [one, from], Object))];
@@ -438,9 +439,23 @@ fn all_instances_of_a_program_have_only_so_many_imports() {
     run(&format!(
         "{IMPORTING}
          const make = (n) => attempt(() => new WebAssembly.Instance(new WebAssembly.Module(importing(n)), {{}})).slice(0, 10);
-         [make(65537), make(65535), make(2), make(1), make(1)]"
+         const all = new Set(Array.from({{ length: 43 }}, () => make(1500)));
+         [...all, make(1035), make(2), make(1), make(1)]"
     ))
-    .assert_value(r#"["RangeError","TypeError:","RangeError","TypeError:","RangeError"]"#);
+    .assert_value(r#"["TypeError:","TypeError:","RangeError","TypeError:","RangeError"]"#);
+}
+
+/// The largest module we know has 834. One that is refused does not count.
+#[test]
+fn an_instance_has_only_so_many_imports() {
+    run(&format!(
+        "{IMPORTING}
+         const make = (n) => new WebAssembly.Instance(new WebAssembly.Module(importing(n)), from) instanceof WebAssembly.Instance;
+         [...new Set(Array.from({{ length: 50 }}, () => attempt(() => make(1501)))), make(1500)]"
+    ))
+    .assert_value(
+        r#"["RangeError: too many WebAssembly imports: one instance can have 1500",true]"#,
+    );
 }
 
 /// V8 keeps something of each import for the whole process, in which other tenants have programs.
@@ -486,6 +501,147 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
     service.close().assert_quiet();
 }
 
+/// `claiming(n)`: a module that has a type for each of `n` functions and no code. V8 looks at it and refuses it. `having(n)`: one that
+/// has the code too, and exports the first as `f`.
+const CLAIMING: &str = "
+    const functions = (n) => section(3, leb(n), new Uint8Array(n));
+    const claiming = (n) => wasm(T0, functions(n));
+    const claim = (n) => attempt(() => new WebAssembly.Module(claiming(n)));
+    const having = (n) => wasm(T0, functions(n), E0, section(10, leb(n), times(n, [2, 0, 0x0b])));
+    ";
+
+const TOO_MANY_FUNCTIONS: &str = "RangeError: too many WebAssembly functions: all modules of a program together can have 1310720";
+
+/// Also those that fail, and those that are only checked. A module that is refused does not count, so a smaller one still fits.
+#[test]
+fn all_modules_of_a_program_have_only_so_many_functions() {
+    run(&format!(
+        "{CLAIMING}
+         const large = claim(1e6).startsWith('CompileError');
+         [large, claim(310721), WebAssembly.validate(claiming(310719)), claim(2),
+           new WebAssembly.Instance(new WebAssembly.Module(empty)).exports.f(),
+           claim(1), attempt(() => WebAssembly.validate(empty)) === claim(1)]"
+    ))
+    .assert_value(&format!(
+        r#"[true,"{TOO_MANY_FUNCTIONS}",false,"{TOO_MANY_FUNCTIONS}",undefined,"{TOO_MANY_FUNCTIONS}",true]"#
+    ));
+}
+
+/// V8 never sees one of these.
+#[test]
+fn the_functions_of_a_module_that_is_too_large_do_not_count() {
+    run(&format!(
+        "{CLAIMING}
+         const large = wasm(T0, section(3, leb(1e6), new Uint8Array(3e6)));
+         const all = [0, 1].map(() => attempt(() => new WebAssembly.Module(large)).slice(0, 47));
+         [...all, claim(1e6).slice(0, 12)]"
+    ))
+    .assert_value(
+        r#"["RangeError: the WebAssembly module is too large","RangeError: the WebAssembly module is too large","CompileError"]"#,
+    );
+}
+
+/// About as many as the module with the most we know has. That one is refused for its size, 270 MiB, and not for its functions.
+#[test]
+fn a_module_with_about_as_many_functions_as_the_largest_we_know_works() {
+    run(&format!(
+        "{CLAIMING}
+         const {{ f }} = new WebAssembly.Instance(new WebAssembly.Module(having(617490))).exports;
+         f()"
+    ))
+    .assert_value("undefined");
+}
+
+/// V8 can open a part of its table for each import of an instance, and has asked the program for all of them by then. So what has begun has
+/// to find room, however long the program takes over its imports.
+#[test]
+fn an_instance_that_has_begun_keeps_its_room_and_a_small_one_beside_it_still_begins() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let stays = script(&format!(
+        "{IMPORTING} (host) => new WebAssembly.Instance(new WebAssembly.Module(importing(1500)), {{ '': {{ get ''() {{ host.wait(); for (;;); }} }} }})"
+    ));
+    let holds = service.start(&Job {
+        tenant: 2,
+        host: &["wait"],
+        input: string(&stays),
+        ..Job::new("export default (script, host) => void (0, eval)(script)(host)")
+    });
+    service.call_of(holds);
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..job(&format!(
+            "{CLAIMING}{IMPORTING}
+             const make = (bytes, from) => new WebAssembly.Instance(new WebAssembly.Module(bytes), from);
+             [attempt(() => void make(importing(834), from)), make(importing(40), from) instanceof WebAssembly.Instance,
+               make(having(16384)).exports.f()]"
+        ))
+    });
+    service
+        .end_of(beside)
+        .assert_value(&format!(r#"["{NO_ROOM}",true,undefined]"#));
+    assert_eq!(service.worn_out(), 2);
+    service.cancel(holds);
+    service.end_of(holds);
+    service.close().assert_quiet();
+}
+
+/// It has got nothing, and the other one keeps the room.
+#[test]
+fn who_asks_for_much_beside_one_that_stays_is_not_named() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let stays = script(&format!(
+        "{IMPORTING} (host) => new WebAssembly.Instance(new WebAssembly.Module(importing(300)), {{ '': {{ get ''() {{ host.wait(); for (;;); }} }} }})"
+    ));
+    let holds = service.start(&Job {
+        tenant: 2,
+        host: &["wait"],
+        input: string(&stays),
+        ..Job::new("export default (script, host) => void (0, eval)(script)(host)")
+    });
+    service.call_of(holds);
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..job(&format!(
+            "{IMPORTING} attempt(() => void new WebAssembly.Instance(new WebAssembly.Module(importing(1500)), from))"
+        ))
+    });
+    service
+        .end_of(beside)
+        .assert_value(&format!(r#""{NO_ROOM}""#));
+    assert_eq!(service.worn_out(), 2);
+    service.cancel(holds);
+    service.end_of(holds);
+    service.close().assert_quiet();
+}
+
+const NO_ROOM: &str = "RangeError: no room for more WebAssembly functions in this process. \
+     It takes no new programs now, so if this program is run again it gets another process";
+
+const NO_ROOM_BESIDE_ITS_OWN: &str = "RangeError: no room for more WebAssembly functions beside the modules and \
+     instances that this program is still making. Make this one when those are made";
+
+/// As many imports as the module with the most we know has, in as many programs at a time as a tenant can have. They wait for each other.
+#[test]
+fn large_instances_at_the_same_time_all_begin() {
+    let mut service = Service::new();
+    let source = format!(
+        "{IMPORTING} const module = new WebAssembly.Module(importing(834));
+         for (let i = 0; i < 20; i++) new WebAssembly.Instance(module, from);
+         true"
+    );
+    let runs = [(); 8].map(|()| service.start(&job(&source)));
+    for run in runs {
+        service.end_of(run).assert_value("true");
+    }
+    service.close().assert_quiet();
+}
+
 /// `wasm_size::imports` of the core reads how many there are from the front of the section. If V8 takes this after an update, one entry can
 /// stand for many: count what is in the groups.
 #[test]
@@ -502,39 +658,39 @@ fn v8_takes_no_groups_of_imports() {
     }
 }
 
-/// V8 cannot be stopped while it makes one of these. If the first import of each came from a function that makes the next one,
-/// they would all have begun before the first has taken its memory. It would take more imports than a program can have.
+/// V8 cannot be stopped while it makes one of these. If an import of each came from a function that makes the next one, they would all have
+/// begun before the first has taken its room.
 #[test]
-fn instances_that_make_each_other_do_not_begin_with_more_imports_than_they_can_have() {
-    let source = "
-        const T = 20000, A = 20, kinds = [0x7f, 0x7e, 0x7d, 0x7c];
-        const types = new Uint8Array(T * 11), imports = [];
-        for (let i = 0; i < T; i++) types.set([0x60, 8, ...[0, 1, 2, 3, 4, 5, 6, 7].map((k) => kinds[i >> 2 * k & 3]), 0], i * 11);
-        for (let a = 0; a < A; a++) {
-          const some = new Uint8Array(T * 7);
-          for (let i = 0; i < T; i++) some.set([0, 1, 65 + a, 0, i & 127 | 128, i >> 7 & 127 | 128, i >> 14], i * 7);
-          imports.push(some);
-        }
-        const module = new WebAssembly.Module(wasm(section(1, leb(T), types),
-          section(2, leb(T * A + 1), [0, 1, 0x67, 0, 0], ...imports)));
-        const taking = (n) => new Function(...Array.from({ length: n }, (_, i) => 'a' + i), '');
-        const all = [];
-        for (let depth = 0; depth < 12; depth++) {
-          const from = {};
-          for (let a = 0; a < A; a++) from[String.fromCharCode(65 + a)] = taking(9 + depth * A + a);
-          all.push(from);
-        }
-        const make = (depth) => {
-          Object.defineProperty(all[depth], 'g', { get() { if (depth < 11) make(depth + 1); return () => {} } });
-          return new WebAssembly.Instance(module, { '': all[depth] });
-        };
-        make(0)";
-    let source = source.replace("make(0)", "[attempt(() => make(0)), 'g' in all[1]]");
-    hostile_job(&Job {
-        heap_mib: 256,
-        ..job(&source)
-    })
-    .assert_value(&format!(r#"["{TOO_MANY_IMPORTS}",false]"#));
+fn instances_that_make_each_other_begin_only_as_long_as_there_is_room_for_all() {
+    let made = |imports: u32| {
+        let mut service = Service::new();
+        let run = service.start(&job(&format!(
+            "{IMPORTING}
+             const module = new WebAssembly.Module(importing({imports}));
+             let depth = 0;
+             const make = () => {{
+               let isFirst = true;
+               depth++;
+               return new WebAssembly.Instance(module, {{ '': {{ get ''() {{
+                 if (isFirst) {{ isFirst = false; if (depth < 60) make(); }}
+                 return () => {{}};
+               }} }} }});
+             }};
+             [attempt(() => void make()), depth]"
+        )));
+        (service, run)
+    };
+    for (imports, depth) in [(1500, 2), (64, 31)] {
+        let (mut service, run) = made(imports);
+        service
+            .end_of(run)
+            .assert_value(&format!(r#"["{NO_ROOM_BESIDE_ITS_OWN}",{depth}]"#));
+        // Nothing is wrong with the process, so it stays.
+        service.close().assert_quiet();
+    }
+    let (mut service, run) = made(30);
+    service.end_of(run).assert_value("[undefined,60]");
+    service.close().assert_quiet();
 }
 
 /// One function `f` that calls the first import, `a.b`, and runs at once if `starts`.
