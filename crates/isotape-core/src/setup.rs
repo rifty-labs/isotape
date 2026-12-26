@@ -118,6 +118,7 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
     let (mut isolate, ended) = ended;
     let Some((finish, left)) = ended else {
         // Its thread was late, or lost, and its end has been said.
+        running.say_back_if_awaited();
         isolate.abandon();
         return std::mem::forget(share);
     };

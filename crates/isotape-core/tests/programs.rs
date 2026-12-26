@@ -114,8 +114,21 @@ fn an_input_without_room_is_not_the_programs_fault() {
         let runs = program("export default 1")
             .input(input(&value))
             .limits(limits.clone());
-        assert_eq!(try_run(runs).unwrap().outcome, Outcome::InputTooLarge);
+        let ended = try_run(runs).unwrap();
+        assert_eq!(ended.outcome, Outcome::InputTooLarge);
+        assert!(!ended.clears_up);
     }
+    // What was there before it was too much takes its time to go, as with a program.
+    let texts = vec![Model::String(vec![b'a'.into(); 1 << 20]); 60];
+    let runs = program("export default 1")
+        .input(input(&Model::Array(texts)))
+        .limits(Limits {
+            heap_bytes: 40 << 20,
+            ..limits
+        });
+    let ended = try_run(runs).unwrap();
+    assert_eq!(ended.outcome, Outcome::InputTooLarge);
+    assert!(ended.clears_up);
 }
 
 /// A client may send any text in the wide form. V8 keeps it in half of that if it can.

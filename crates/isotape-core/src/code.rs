@@ -454,6 +454,11 @@ impl Code {
         u64::from(self.tenant.load(Ordering::Relaxed)) << TENANT | (beyond / PIECE) as u64
     }
 
+    /// The steps the program has in the range, in bytes: also those V8 has opened since it was asked.
+    pub(crate) fn taken(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+
     /// Only the thread of the program changes it.
     fn set(&self, open: usize) {
         let before = self.open.load(Ordering::Relaxed);

@@ -843,9 +843,15 @@ impl Share {
         self.known_bytes.get() + self.known_code.get()
     }
 
-    /// The same, and what V8 has opened since. The pages it has taken from those it keeps are missing.
+    /// The same, and what V8 has opened since. The pages it has taken from those it keeps are missing, and new machine code.
     pub(crate) fn counted(&self) -> usize {
         self.known() + self.since.get()
+    }
+
+    /// The same with the new machine code, in whole steps.
+    pub(crate) fn counted_with_code(&self) -> usize {
+        let code = self.known_code.get();
+        self.counted() - code + code.max(self.account.javascript.taken())
     }
 
     /// What is [`known`](Self::known), for `garbage`.
