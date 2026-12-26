@@ -18,8 +18,8 @@ tenants,** and gets around most of what is said here. So bound how many names on
   [threads](#by-threads), by [the starter](#by-the-starter)
 - [Can a tenant wear out processes?](#can-a-tenant-wear-out-processes)
 - [Can a tenant slow others down?](#can-a-tenant-slow-others-down) By [texts](#by-pushing-out-their-source-texts), by
-  [compiled forms](#by-compiled-forms), by [small blocks](#by-small-blocks-in-shared-process), by [large
-  bytes](#by-large-bytes), by [large strings and arrays](#by-large-strings-and-arrays-in-shared-process), by [your event
+  [compiled forms](#by-compiled-forms), by [small blocks](#by-small-blocks-in-shared-process), by [functions of
+  WebAssembly](#by-functions-of-webassembly-in-shared-process), by [large bytes](#by-large-bytes), by [large strings and arrays](#by-large-strings-and-arrays-in-shared-process), by [your event
   loop](#by-your-event-loop), by the [isolate made ahead](#by-taking-the-isolate-made-ahead-in-shared-process)
 - [What can a tenant learn about others?](#what-can-a-tenant-learn-about-others) And [when a program has broken out of
   V8](#when-a-program-has-broken-out-of-v8)
@@ -356,6 +356,23 @@ have left more than 320 MiB in V8, nothing begins any more in the process, also 
 takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So a longer list never takes more than 128 MiB,
 whoever fills it.
 
+**Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
+process, and it cannot grow. V8 opens it in pieces, some two thousand in all, and nobody can stop V8 once it makes a module or an
+instance. So before that isotape reads how many pieces are open, and adds the most that all modules and instances can
+still open that are being made: a module as many as its functions fill and 17 more, an instance one for each import. That
+is not only on paper: one with 1,500 was seen to open 215. If the sum leaves fewer than 64 pieces, or 304 for a larger one, there is no room.
+
+The full collections of all programs open some too. V8 takes the list of free places away for each, and a module that is being
+made just then opens a piece it does not need. So each collection counts as one piece while it lasts. If there is no
+room for that, [it waits](#by-functions-of-webassembly-in-shared-process).
+
+**So a module or an instance can be refused because of others:** it is a `RangeError` then. No run ends by that, and isotape
+[replaces the process](#can-a-tenant-wear-out-processes). Before that it waits for the others for about a fifth of a second. That
+is far longer than an instance takes, but V8 asks a program for its imports while it makes one, and the program can stay
+there. Its room is kept for it all that time. A program that makes the next one there can find no room only for what it is still
+making itself. That is a `RangeError` for this program and nothing else: the process stays. Small ones still find room beside it: a module with up to 500,000 functions, or an
+instance with up to 80 imports.
+
 ### By the memory of the process
 
 When a process has more memory than [its bound](api.md#a-whole-process-has-a-bound), programs in it end. **In
@@ -482,6 +499,30 @@ once programs have left more than 320 MiB. A process that comes near [the bound 
 memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose runs all had to end for that, takes no more
 runs either, but names nobody.
 
+The table for [functions of WebAssembly](#by-programs-that-work-together) is another reason. A process is worn out when a
+module or an instance has found no room there because of others, and also when V8 has more than 64 pieces open beyond what the functions and imports of all
+programs in it need. That is looked at each time a program has made one. If there seem to be so many, V8 first closes the empty
+ones in a full collection, and the program that has just made one pays for that with its `cpuMs`, whoever has opened them. That happens
+without any bad intent too, such as after a program with a very large module is gone.
+
+Which tenant is named depends on the reason. isotape keeps two sums for each: the pieces that it **holds**, because its programs
+fill them or because they are kept for what it is making, and the pieces that it has **wasted**, opened beyond what its programs
+needed. What it holds goes with its programs. What it has wasted stays, but is never more than all that is open in the process: isotape looks at that
+each time a program begins to make something or has made it, and forgets the rest. So an old sum goes when the pieces are closed, and no program can have
+it forgotten while its pieces are open.
+
+- **A module or an instance has found no room:** the tenant that has more of both than all others together. What was asked for just then does
+  not count, since the program has got nothing.
+- **V8 has far more open than programs need:** the tenant that has wasted more than all others together. A large module that fills its pieces does not count.
+
+A program can take long to make an instance, and others go on meanwhile. What the modules of other tenants need in that time is not
+counted as its waste, if their programs are still there when the call returns. But V8 does not say who has opened a piece. So what a program has
+filled that came and went in that time is counted for the call too, and so is what others waste in that time and what other programs of the same
+tenant need. And if another tenant makes a large module just then, some of its own waste may not be counted.
+
+A module that failed needs no place, so what V8 has opened for it is wasted. **If no tenant has more than all others together, the process names
+nobody,** and is only replaced.
+
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there
 are several at that time, and one more for each other tenant that has left more there. A worn-out process says whose
 programs have left the most in it, whoever's was the last. For as long as such a process is there, no run of this tenant
@@ -604,6 +645,23 @@ that at most, so with more than about a dozen the last ones go together. Until t
 which other runs [may wait](#for-room-in-the-heaps-because-of-a-program-that-goes-on). With 8 at once, all arranged so,
 that took some 40 to 70 ms in all on rented machines, and the longest single wait of a neighbour was 12 ms. There the
 smallest runs also take some 5% more processor time.
+
+### By functions of WebAssembly, in `'shared-process'`
+
+In each full collection of any program V8 goes through all free places of its [table of WebAssembly
+functions](#by-programs-that-work-together), and that is on the `cpuMs` of that program. The table is for the whole process. So
+**a tenant that has many pieces of it open and nearly empty makes the full collections of all others in the process slower.** In
+a test written for this it was about 0.1 ms for each such piece. When there are more than 64 beyond what programs need, the process [takes no new
+programs](#can-a-tenant-wear-out-processes). Those that are in it already keep the slow collections until they end, or the one
+that has the pieces open does. At the most that is about 0.2 seconds for each full collection, with all pieces open. That
+was measured on a busy machine, so take it as a hint and not as a bound.
+
+**When the table is nearly full, a full collection can also have to wait for the modules of others.** It waits until there is room for
+it, or until no module is being made. New modules find no room then, so nobody can make the wait longer, and the process takes no
+new programs any more as soon as one was refused. Eight modules with a million functions each, made at the same time, took 0.93 seconds. The
+table has room for 12 like that, so we expect up to about 1.5 seconds with these, which is **not measured**. After 5 seconds the
+collection goes on in any case. The wait is not on the `cpuMs` of the program that waits, nor on its `wallMs` or on the time
+it has to stop, for up to 5 seconds in all of its life. So its process is not lost for that.
 
 ### By large bytes
 
