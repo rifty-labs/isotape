@@ -578,7 +578,8 @@ impl Starter {
         let has_ended = |id: u32| {
             system::held_by(id).is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
         };
-        // Until it has ended its memory is on its way back.
+        // Until it has ended its memory is on its way back. No test hits that window: it is some milliseconds long, and in most rounds no
+        // look falls into it.
         let is_ending = |number: Option<&u32>, id: u32| {
             let was_killed = number.is_some_and(|number| self.killed_here.contains(number));
             (was_killed || system::was_killed(id)) && !has_ended(id)
@@ -607,7 +608,9 @@ impl Starter {
             system::Fullest::Other => None,
         };
         // One that has ended is no reason to end it, nor any other. And one of another starter may have ended since this one looked, so that
-        // it is not among them any more.
+        // it is not among them any more. No test hits that window for sure either: two starters have to look within some milliseconds. With
+        // a pause of 40 ms before this, `the_largest_of_all_workers_ends_whoever_has_started_it` failed in 6 of 20 rounds without the
+        // second look, and in none with it.
         if let Some((number, bytes)) = fullest
             && let Some(worker) = self.workers.get_mut(&number)
             && !has_ended(worker.id)

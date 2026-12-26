@@ -54,8 +54,17 @@ function remove(group: string): void {
   }
 }
 
-test("a tenant that fills its process costs no other its run, and the service goes on", time, () => {
-  const { stdout, stderr } = serve("tenants", 700, `
+// A program meets the limit of its own, where an eighth of all is left. If the service takes a little more just then, isotape may come
+// before Linux, for a process with more than half. In both cases it is this process and no other.
+const alone = "It wanted more memory than one process may have here now, \\d+ MiB, and Linux ended it\\. No other process was ended";
+const short = "The machine or its container is short of memory, and Linux counts \\d+ MiB for this process";
+const itself = `isotape ended the worker process\\. (${alone}|${short})`;
+/** All together had too much. */
+const anyOfAll = "The worker process ended with signal SIGKILL\\. Often the system does that because no memory is left";
+
+/** What becomes of three runs that take all they can, and then of one of a neighbour that waits meanwhile. The service does `work` all the time. */
+function besideOneThatFills(name: string, work: string): { readonly hostile: string[]; readonly neighbour: string } {
+  const { stdout, stderr } = serve(name, 700, `
     const { Isotape } = await import(${index});
     const isotape = new Isotape();
     const begun = Promise.withResolvers();
@@ -63,10 +72,8 @@ test("a tenant that fills its process costs no other its run, and the service go
     const host = { wait: () => (begun.resolve(), answer.promise) };
     const beside = isotape.run({ tenant: "neighbour", code: "export default async (_, host) => (await host.wait(), 1)", host });
     await begun.promise;
-    // It works all the time, in memory that it keeps. One that leaves garbage may take more between two looks than is kept for it: 8 MiB
-    // each millisecond are more than 100 MiB before V8 collects them. What happens then is in docs/memory.md, and it is not always the same.
-    const memory = Buffer.alloc(8 * 2 ** 20);
-    const works = setInterval(() => memory.fill(1), 1);
+    const kept = Buffer.alloc(8 * 2 ** 20);
+    const works = setInterval(() => ${work}, 1);
     const code = "export default () => Array.from({ length: 100 }, () => new Uint8Array(2 ** 24).fill(1)).length";
     const limits = { buffersMiB: 4000, cpuMs: 20_000, wallMs: 20_000 };
     for (let i = 0; i < 3; i++) {
@@ -75,19 +82,28 @@ test("a tenant that fills its process costs no other its run, and the service go
     }
     clearInterval(works);
     answer.resolve();
-    console.log((await beside).status);
+    const { status, reason } = await beside;
+    console.log(status, reason ?? "");
     await isotape.close();
     console.log(process.constrainedMemory());
   `);
   const lines = stdout.trimEnd().split("\n");
   assert.equal(lines.length, 5, stdout + stderr);
-  // It meets the limit of its own, where an eighth of all is left. If the service takes a little more just then, isotape may come before
-  // Linux, for a process with more than half. In both cases it is this process and no other.
-  const alone = "It wanted more memory than one process may have here now, \\d+ MiB, and Linux ended it\\. No other process was ended";
-  const short = "The machine or its container is short of memory, and Linux counts \\d+ MiB for this process";
-  for (const line of lines.slice(0, 3)) {
-    assert.match(line, new RegExp(`^lost isotape ended the worker process\\. (${alone}|${short})`));
-  }
-  assert.deepEqual(lines.slice(3), ["ok", String(700 * MIB)]);
+  assert.equal(lines[4], String(700 * MIB));
   assert.equal(stderr, "");
+  return { hostile: lines.slice(0, 3), neighbour: lines[3]!.trimEnd() };
+}
+
+test("a tenant that fills its process costs no other its run, and the service goes on", time, () => {
+  const { hostile, neighbour } = besideOneThatFills("tenants", "kept.fill(1)");
+  for (const line of hostile) assert.match(line, new RegExp(`^lost ${itself}`));
+  assert.equal(neighbour, "ok");
+});
+
+// Until V8 collects them these are more than 100 MiB between two looks, and 22 are kept for the service here. So all together may have too
+// much, and then Linux chooses among them: docs/memory.md, "A memory group for each worker process".
+test("a service that leaves much garbage goes on, and each process that ends says why", time, () => {
+  const { hostile, neighbour } = besideOneThatFills("garbage", "Buffer.alloc(8 * 2 ** 20, 1)");
+  for (const line of hostile) assert.match(line, new RegExp(`^lost (${itself}|${anyOfAll})`));
+  assert.match(neighbour, new RegExp(`^(ok|lost (${itself}|${anyOfAll}).*)$`));
 });
