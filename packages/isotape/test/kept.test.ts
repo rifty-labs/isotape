@@ -943,6 +943,66 @@ test("when files can be written but never read, equal calls wait for only one se
   assert.equal(reads(), 2, "the initial read and one after the first setup");
 });
 
+test("failed writes cannot keep a caller rereading the same damaged file", time, async (t) => {
+  const { directory, get, start } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  truncateSync(file, bytes.length);
+  const service = start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  const { open } = files;
+  let closed = Promise.withResolvers<void>();
+  let counting = false;
+  let reads = 0;
+  const failures: (() => Promise<Prepared>)[] = [];
+  replaceInFiles(t, "readdir", async () => {
+    throw Object.assign(new Error("read-only directory"), { code: "EROFS" });
+  });
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path !== file) return handle;
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      setImmediate(closed.resolve);
+    };
+    if (counting) {
+      reads++;
+      await failures.shift()?.();
+    }
+    return handle;
+  });
+  const call = async () => {
+    closed = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<Prepared>();
+    const result = service.get(request, () => {
+      started.resolve();
+      return done.promise;
+    });
+    await closed.promise;
+    const finish = () => {
+      done.resolve({ bytes, output });
+      return result;
+    };
+    return { started: started.promise, finish };
+  };
+  const warnings = await warningsOf(async () => {
+    const first = await call();
+    await first.started;
+    const others = [await call(), await call(), await call()];
+    await first.finish();
+    await Promise.all(others.map((other) => other.started));
+    // Each open by this late caller now overlaps a different failed write.
+    failures.push(...others.map((other) => other.finish));
+    counting = true;
+    assert.equal(await get({}, () => {}, service), "set up");
+    for (const finish of failures) await finish();
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(reads <= 2, `the same damaged file was opened ${reads} times`);
+});
+
 test("a write during a failed reread cannot make a caller wait for another setup", time, async (t) => {
   const service = keeper(t).start();
   const request = readPrepareOptions({ trustedCode: "one" });
@@ -995,6 +1055,36 @@ test("a write during a failed reread cannot make a caller wait for another setup
   waiting.finish();
   await Promise.all([later.result, waiting.result]);
   assert.ok(started, "the caller had already waited for the fast setup");
+});
+
+test("callers checking a missing file when setup fails share the next setup", time, async (t) => {
+  const { start, get } = keeper(t);
+  const service = start();
+  const begun = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Prepared>();
+  const previous = service.get(readPrepareOptions({ trustedCode: "one" }), () => {
+    begun.resolve();
+    return finish.promise;
+  });
+  await begun.promise;
+  const { open, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (String(path).endsWith(".state")) await resume.promise;
+    return open(path, ...more);
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path.endsWith(".state")) joined.resolve();
+    return lstat(path, options);
+  }) as unknown as typeof lstat);
+  const prepare = () => get({}, () => {}, service);
+  const next = Promise.all([prepare(), prepare()]);
+  await joined.promise;
+  finish.reject(new Error("setup failed"));
+  await assert.rejects(previous, /setup failed/);
+  resume.resolve();
+  assert.deepEqual((await next).sort(), ["kept", "set up"]);
 });
 
 test("equal calls still share a setup when the previous worker leaves no file", time, async (t) => {

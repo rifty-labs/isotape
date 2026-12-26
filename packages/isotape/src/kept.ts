@@ -59,7 +59,7 @@ export class Keeper {
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, { joined: boolean; retryFailure: boolean; result: ReturnType<typeof read> }>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
-  readonly #pending = new Map<string, { calls: number; completed: number; making?: Promise<string> }>();
+  readonly #pending = new Map<string, { calls: number; writes: number; completed: number; making?: Promise<string> }>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -92,24 +92,30 @@ export class Keeper {
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
-    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, completed: 0 }));
+    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0, completed: 0 }));
     pending.calls++;
     let ours: Promise<string> | undefined;
     let waited = false;
+    let rechecked = false;
     let failed = false;
     try {
       for (;;) {
-        const { completed } = pending;
+        const { completed, writes } = pending;
         const found = await this.#find(file, key, worker, !failed);
         if (found === "failed") failed = true;
         else if (found !== undefined) return found;
-        // Read a replacement before waiting for a setup that might replace it again for another worker.
-        if (pending.completed !== completed) continue;
-        // Writes can succeed while every read fails. Wait for only one setup of this worker.
-        if (waited || pending.making === undefined) break;
-        if ((await pending.making) !== worker) continue;
-        // Even if this setup left no file, another pool may have written one while we waited.
-        waited = true;
+        // A successful write can replace the file even while we check a previous repair.
+        if (pending.writes !== writes) continue;
+        if (waited) break;
+        // If a setup ended without writing, look once for a file from another pool. This
+        // does not use up the wait for the next setup if the file is still missing.
+        if (pending.completed !== completed) {
+          if (rechecked) break;
+          rechecked = true;
+          continue;
+        }
+        if (pending.making === undefined) break;
+        waited = (await pending.making) === worker;
       }
       const made = this.#make(directory, file, key, worker, setUp);
       ours = made.then(
@@ -237,6 +243,7 @@ export class Keeper {
         await this.#makeRoom(directory, HEAD + text.length + state.length);
         if (this.#isCancelled) return;
         await write(file, text, state);
+        this.#pending.get(head.key)!.writes++;
       });
       this.#lastWrite = written.catch(() => {});
       return written;
