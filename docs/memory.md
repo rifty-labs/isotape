@@ -65,6 +65,28 @@ cases others in its process had a part in it, and a repeat may succeed.
 - **An answer of yours was too large for it.** An answer whose bytes do not fit `buffersMiB` makes only that call
   reject; one that does not fit `heapMiB` ends the run.
 
+### A large JSON text
+
+**Short:** parse it in parts, or give the run a larger `heapMiB`. The text and all values made of it have to fit into
+the heap at the same time.
+
+V8 does not look whether it has to stop before a `JSON.parse` is over. If the values pass the limit by a little, the run
+ends with `'memory'` and nothing else happens. If they pass it by more, the run ends with `'memory'` too, and [its
+process ends with it](api.md#programs-that-do-not-stop).
+
+What that means for a list of small objects of 85 characters each, with nothing else in the program:
+
+| Text | `heapMiB` | What happened |
+|---|---|---|
+| 51 MB | 128, the default | it went well |
+| 68 MB | 128 | `'memory'` |
+| 85 MB | 128 | `'memory'`, and the process ended |
+| 102 MB | 128 | `'memory'`, and the process ended |
+| 102 MB | 256 | it went well |
+
+It depends on what is in the text. Lists of 1000 numbers of one digit take more room than their text: 40 MB of them went
+well with 128, and 56 MB ended the process.
+
 ### Others had a part in it
 
 They can be programs that have ended, too.
@@ -124,9 +146,9 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   cases](neighbours.md#by-programs-that-work-together). Which programs do that: [Programs that do not
   stop](api.md#programs-that-do-not-stop), and the next points.
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as `JSON.parse` of
-  a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it passes the limit and
-  does not come to its end soon after, V8 has no way to stop the program alone. The run still reports `'memory'`, and
-  its process ends the same way.
+  [a text whose values do not fit into the heap](#a-large-json-text), or making a `WebAssembly.Table` of ten million
+  functions. If it passes the limit and does not come to its end soon after, V8 has no way to stop the program alone.
+  The run still reports `'memory'`, and its process ends the same way.
 - The same goes for modules that export names from one another in a chain of ten thousand and more: V8 follows such a
   chain until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.
 - The process can also be given up before the 5 seconds are over that a stopped program has: if a stopped program goes

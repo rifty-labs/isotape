@@ -1500,6 +1500,9 @@ mod tests {
     /// In each full collection V8 takes the whole list of free places away, and a module that is being made then opens a segment
     /// it does not need. Here there is just enough room for all that begins, a collection of each program included. So those can open no more
     /// than one each, all together, as long as any module is being made.
+    ///
+    /// Some places are free before, since V8 takes the list away only if it is long. A module can find them all taken away, and no promise counts on
+    /// them. So neither does this.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn modules_beside_programs_that_collect_all_the_time_open_no_more_than_there_is() {
@@ -1592,7 +1595,7 @@ mod tests {
             open
         });
         let opened = open - begun;
-        let needed = segments(MAKERS * FUNCTIONS - HOLES * (table::PLACES_IN_A_SEGMENT - 1));
+        let needed = segments(MAKERS * FUNCTIONS);
         assert!(
             opened <= needed + COLLECT,
             "{opened} for {needed} beside {COLLECT} programs that collect"
@@ -1972,19 +1975,18 @@ mod tests {
         leave_room_for(module.opens + 1);
         let neighbour = Mine::default();
         assert_eq!(neighbour.begin(1, module), Ok(()));
-        let has_collected = Barrier::new(2);
-        let is_made = Barrier::new(2);
+        let [has_collected, is_made] = [(); 2].map(|()| AtomicBool::new(false));
         thread::scope(|threads| {
-            threads.spawn(|| {
+            let collects = threads.spawn(|| {
                 crate::heap::tests::has_kept_pages_given_back_after_a_module(|| {
-                    has_collected.wait();
-                    is_made.wait();
+                    has_collected.store(true, Ordering::SeqCst);
+                    until(|| is_made.load(Ordering::SeqCst));
                 });
             });
-            has_collected.wait();
+            until(|| collects.is_finished() || has_collected.load(Ordering::SeqCst));
             this_thread_makes_none();
             neighbour.have_returned(1);
-            is_made.wait();
+            is_made.store(true, Ordering::SeqCst);
         });
     }
 

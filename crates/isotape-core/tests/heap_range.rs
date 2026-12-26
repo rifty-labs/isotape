@@ -2847,10 +2847,12 @@ scenes! {
 
     /// What the shares leave is enough for one of them, and it is still free while V8 collects the garbage of that one. So the
     /// others wait all the same.
+    ///
+    /// Not among strangers, where each has a second on the wall to stop in: V8 needs a quarter of that here on a fast machine.
     fn what_the_shares_leave_is_not_promised_to_all_that_stop() {
         let others = all_others(3584 - 256 - 3 * 176);
         let grows = format!("await host.go(); {}", GROWS_FAR[1].1);
-        let maps = [1, 2, 3].map(|tenant| Actor::of(program(128 * MIB, &grows).tenant(tenant).among_strangers()));
+        let maps = [1, 2, 3].map(|tenant| Actor::of(program(128 * MIB, &grows).tenant(tenant)));
         let calls = maps.each_ref().map(|map| map.waits().unwrap());
         for (map, call) in maps.iter().zip(calls) {
             map.go(call);

@@ -6978,6 +6978,62 @@ pub(crate) mod tests {
         lock().taken = taken;
     }
 
+    /// What was in the way of a place is still there after that.
+    fn is_emptied_for_a_place_after_something_else(has_the_turn: bool) {
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        let _context = goes_past_its_share(&program, &mut isolate);
+        if has_the_turn {
+            program.gets_room_to_stop(7 * MIB, false);
+        }
+        assert_eq!(to_stop::has_the_turn(program.slot), has_the_turn);
+        let mut made_beside = |bytes: usize| {
+            let steps = (bytes / PIECE) as u64;
+            STEPS.fetch_add(steps, Ordering::Relaxed);
+            let before = counts::counts().isolates;
+            assert!(program.count(&mut isolate, true), "it asks for nothing");
+            STEPS.fetch_sub(steps, Ordering::Relaxed);
+            counts::counts().isolates - before
+        };
+
+        // For room, while there is a place.
+        assert!(!program.is_full(7 * MIB));
+        let too_much = if has_the_turn {
+            LEFT_OPEN + PIECE
+        } else {
+            ROOM - lock().taken
+        };
+        assert_eq!(made_beside(too_much), 1);
+        leaves_no_place();
+        assert_eq!([(); 3].map(|()| made_beside(0)), [1, 0, 0]);
+
+        // There was no room for the isolate that does it.
+        assert!(!program.is_full(7 * MIB));
+        assert_eq!(made_beside(RANGE_BYTES), 0);
+        assert_eq!([(); 3].map(|()| made_beside(0)), [1, 0, 0]);
+    }
+
+    #[test]
+    fn the_store_is_emptied_for_a_place_after_it_was_for_something_else() {
+        if crate::run::tests::is_alone_with_flag(
+            "heap::tests::the_store_is_emptied_for_a_place_after_it_was_for_something_else",
+            "--memory-pool-timeout=3600",
+        ) {
+            is_emptied_for_a_place_after_something_else(false);
+        }
+    }
+
+    #[test]
+    fn the_store_is_emptied_for_a_place_in_a_turn_after_it_was_for_something_else() {
+        if crate::run::tests::is_alone_with_flag(
+            "heap::tests::the_store_is_emptied_for_a_place_in_a_turn_after_it_was_for_something_else",
+            "--memory-pool-timeout=3600",
+        ) {
+            is_emptied_for_a_place_after_something_else(true);
+        }
+    }
+
     /// V8 gives a program pages that it has kept, and asks nobody. They count as nobody's already.
     #[test]
     fn pages_past_a_share_make_the_range_no_shorter_than_it_is() {
@@ -7136,6 +7192,54 @@ pub(crate) mod tests {
         assert!(!program.count(&mut isolate, true));
         assert_eq!(meanwhile.get(), taken);
         assert_eq!((lock().taken, program.more.get()), (taken, more));
+    }
+
+    /// V8 collects several times for one last try. The program is charged for the piece the first time, and another one takes the place while the
+    /// store is emptied after that.
+    fn keeps_a_piece_that_it_is_charged_for(has_the_turn: bool) {
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        let _context = goes_past_its_share(&program, &mut isolate);
+        finds_no_place_for(&program, 40 * MIB);
+        if has_the_turn {
+            program.gets_room_to_stop(0, true);
+        }
+        assert_eq!(to_stop::has_the_turn(program.slot), has_the_turn);
+        for block in &OPEN[100..130] {
+            block.store(0, Ordering::SeqCst);
+        }
+        assert!(program.leaves_a_place(40 * MIB) && program.hold(40 * MIB));
+        pretend_open(if has_the_turn {
+            LEFT_OPEN + PIECE
+        } else {
+            ROOM - lock().taken
+        });
+        when_the_store_is_empty(leaves_no_place);
+        let before = counts::counts().isolates;
+        assert!(program.count(&mut isolate, true));
+        assert_eq!(counts::counts().isolates, before + 1);
+        assert!(!program.leaves_a_place(40 * MIB));
+    }
+
+    #[test]
+    fn whoever_is_charged_for_a_piece_keeps_it_when_the_store_is_emptied() {
+        if crate::run::tests::is_alone_with_flag(
+            "heap::tests::whoever_is_charged_for_a_piece_keeps_it_when_the_store_is_emptied",
+            "--memory-pool-timeout=3600",
+        ) {
+            keeps_a_piece_that_it_is_charged_for(false);
+        }
+    }
+
+    #[test]
+    fn whoever_is_charged_for_a_piece_keeps_it_when_the_store_is_emptied_in_a_turn() {
+        if crate::run::tests::is_alone_with_flag(
+            "heap::tests::whoever_is_charged_for_a_piece_keeps_it_when_the_store_is_emptied_in_a_turn",
+            "--memory-pool-timeout=3600",
+        ) {
+            keeps_a_piece_that_it_is_charged_for(true);
+        }
     }
 
     /// There is a place for a page all the time, and not for that beside it.
