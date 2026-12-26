@@ -7,8 +7,8 @@
 //!
 //! - each piece of `malloc`, with [`FOR_A_PIECE`];
 //! - each buffer of more than 960 KiB, with [`FOR_A_LARGE_ONE`]. As many as programs may have count from the start, so they are never short;
-//! - each `WebAssembly.Memory` and resizable buffer: what is open of it, and the rest;
-//! - each range for the machine code of a module: the same;
+//! - each `WebAssembly.Memory` and resizable buffer: what is open of it, what was open before, and the rest;
+//! - each range for the machine code of a module: what is open of it, and the rest;
 //! - each page of V8's range for the C++ halves of objects, see [`cpp_heap`];
 //! - each step of the heaps, see [`Shape`], and with it what V8 has elsewhere for the objects that lie there, see [`for_steps`];
 //! - each segment of the three tables that V8 has for each isolate, see [`isolate_tables`];
@@ -253,7 +253,7 @@ pub(crate) const SMALLEST_FUNCTION: usize = 104;
 /// What these steps count for. V8 also has tables for each isolate, in segments of 64 KiB, and [`isolate_tables`] counts what is open of them before
 /// each collection. What comes until the next one is on the heap until then, and a new segment is right behind one that is open, so it costs one
 /// mapping at the most. For that each step that has been open counts for one more. The 8,192 buffers or objects with a C++ half that
-/// a segment has room for need more than a step. Of the smallest functions 2,048 need a little less, see [`SMALLEST_FUNCTION`], and if all
+/// a segment has room for need more than a step, but for some of `Temporal`, and what V8 keeps of those outside counts for far more. Of the smallest functions 2,048 need a little less, see [`SMALLEST_FUNCTION`], and if all
 /// heaps were full of them, the rest would be in [`SPARE`].
 fn for_steps(word: u64) -> usize {
     ends(word) + (word as u32).count_ones() as usize

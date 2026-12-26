@@ -556,7 +556,8 @@ dropped stays until its heap or its `buffersMiB` is nearly full.
 
 What other tenants hold in heaps and buffers does not matter, also in `'shared-process'`: many tenants there with less
 than 64 MiB each are not asked, however much that is together, and only their own limits bound it. All this is about
-heaps and buffers. For the machine code of JavaScript there is [a rule of its own](#who-gets-the-room-for-machine-code):
+heaps and buffers. A program that drops [very many functions](#how-many-mappings-can-a-process-have) can be asked for these
+alone. For the machine code of JavaScript there is [a rule of its own](#who-gets-the-room-for-machine-code):
 when the room for that gets short, a program with more than its part of it is asked too, whether it grows or not, and in
 `'shared-process'` also for what other tenants have.
 
@@ -610,13 +611,14 @@ in our count.
 |---|---|
 | 2 MiB of V8's `malloc`, where its own blocks and all buffers of up to 960 KiB lie | 6. All that programs can get from it: 39,936 |
 | A larger buffer | 3. For 64 of each program from its start, and for the 960 more that all programs share |
-| A `WebAssembly.Memory` or a resizable buffer | 2 |
+| A `WebAssembly.Memory` or a resizable buffer | 3 |
 | A range for the machine code of a module | 2 |
 | 256 KiB of the 4 GiB for heaps | 2 to 3 from the first time they are used, and 2 more while V8 has closed only a part of them |
 | 128 KiB for what V8 keeps of some objects, such as those of `Temporal`, outside the heaps | 2 |
 | 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
 | [Shared bytes](api.md#shared-bytes) in a run | 1 |
 | The process itself, with V8's table of WebAssembly functions | 4,096 |
+| Kept free for what comes between two looks | 4,096 |
 
 What `malloc` may take has its place from the start. When the rest has more than what is left beside that, the difference
 counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and this
@@ -631,8 +633,8 @@ happens at them:
 With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000
 with 64. It is less if `malloc` has taken much.
 
-- **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million, and then none of this is ever
-  reached by programs alone.
+- **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million. Then programs alone never
+  make the marks come earlier.
 - **With much less than 65,530** processes are replaced early: below about 39,000 as soon as 64 programs run, below 27,000 with
   a single one. Below about 24,000 with 64 programs, or 12,000 with one, all runs end with `'process-memory'`, also with
   `alone: true`, though it is not the program's doing. Raise it then.
@@ -643,8 +645,8 @@ with 64. It is less if `malloc` has taken much.
   programs that used them are gone. So a process counts more with age, but V8 uses the same addresses again and again: with 32 programs
   at once it was about the same after 500 programs and after 5,000, between 9,000 and 22,000 by their size. All 4 GiB count for 33,280. If
   the heaps of a process were once all full at the same time, it is close to the first mark for good, and is replaced sooner than others.
-- **A program with very many functions that are gone** is made to collect its garbage: V8 keeps their places in its table until
-  a full collection, and does not begin one for them. Not if that could take long, by [the same rule as for other
+- **A program with very many functions that are gone** is made to collect its garbage when the marks come earlier already: V8 keeps
+  their places in its table until a full collection, and does not begin one for them. Not if that could take long, by [the same rule as for other
   garbage](#when-does-what-a-program-has-dropped-go).
 - **macOS has no such limit,** and nothing is refused there for it.
 

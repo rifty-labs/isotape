@@ -172,7 +172,6 @@ mod tests {
         }
     }
 
-    /// As a worker that a program has taken over would try it.
     /// Pages that are advised and others are two mappings for the system, and we count one for the bytes of a buffer: see `mappings`.
     #[cfg(target_os = "linux")]
     #[test]
@@ -204,6 +203,7 @@ mod tests {
         }
     }
 
+    /// As a worker that a program has taken over would try it.
     #[test]
     fn nobody_can_write_by_what_the_worker_has() {
         let (writer, reader) = file("read-only");

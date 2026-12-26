@@ -89,6 +89,7 @@ const SCENES: &[(&str, &str)] = &[
     ("buffers of all sizes", "fill(6000, (i) => new ArrayBuffer(16 + (i * 7919) % 60000)); leaves(4)"),
     ("large buffers", "fill(60, () => new ArrayBuffer(1e6)); leaves(2)"),
     ("resizable buffers", "fill(120, () => new ArrayBuffer(4096, { maxByteLength: 8192 }))"),
+    ("resizable buffers that were cut short", "fill(120, () => { const buffer = new ArrayBuffer(65536, { maxByteLength: 1 << 20 }); new Uint8Array(buffer).fill(1); buffer.resize(4096); return buffer })"),
     ("resizable shared buffers", "fill(120, () => new SharedArrayBuffer(4096, { maxByteLength: 8192 }))"),
     ("memories", "fill(120, () => new WebAssembly.Memory({ initial: 1, maximum: 65536 }))"),
     ("memories that grow", "fill(60, (i) => { const memory = new WebAssembly.Memory({ initial: 1, maximum: 9, shared: i % 2 > 0 }); memory.grow(1); memory.grow(1); return memory })"),

@@ -63,9 +63,11 @@ struct Buffer {
 /// memory until it is used.
 type Link = u32;
 
-/// Mappings of a buffer or a range for code: what is open, always from the start, and the rest. V8 opens code with a flag that leaves no
-/// gaps there: `tests/mappings.rs`.
-const FOR_ONE: usize = 2;
+/// Mappings of a buffer: what is open, always from the start, what was open before it became smaller, and the rest. Newer systems join the
+/// last two.
+const FOR_A_BUFFER: usize = 3;
+/// Those of a range for code: what is open, and the rest. V8 opens it with a flag that leaves no gaps there: `tests/mappings.rs`.
+const FOR_CODE: usize = 2;
 
 struct Entries {
     slots: [Buffer; SLOTS],
@@ -266,7 +268,7 @@ pub(crate) fn may_reserve(len: usize) -> bool {
     };
     match slot {
         Some(slot) => {
-            mappings::come(FOR_ONE);
+            mappings::come(FOR_A_BUFFER);
             PENDING.set(slot);
         }
         None => owner.refused(),
@@ -282,7 +284,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
     };
     if start == 0 {
         BUFFERS.lock().give_slot(pending);
-        mappings::go(FOR_ONE);
+        mappings::go(FOR_A_BUFFER);
         owner.release_addresses(len);
         owner.refused();
         return;
@@ -382,7 +384,7 @@ pub(crate) fn who_left_the_most_code() -> Option<Option<u32>> {
 /// Without an owner it is V8's own range, one for the process. It is set aside there.
 pub(crate) fn reserves_for_code() {
     if owner().is_some() {
-        mappings::come(FOR_ONE);
+        mappings::come(FOR_CODE);
     }
 }
 
@@ -390,7 +392,7 @@ pub(crate) fn reserves_for_code() {
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
     if start == 0 {
         if owner().is_some() {
-            mappings::go(FOR_ONE);
+            mappings::go(FOR_CODE);
         }
         return;
     }
@@ -441,7 +443,7 @@ pub(crate) fn freed(start: usize) {
         .and_then(|mut buffers| buffers.remove(start));
     if let Some((owner, charged, len)) = found {
         BUFFERS.len.fetch_sub(1, Ordering::Relaxed);
-        mappings::go(FOR_ONE);
+        mappings::go(FOR_A_BUFFER);
         // SAFETY: this is the count that `reserved` took, given back once: the buffer has just
         // left the table.
         let owner = unsafe { Arc::from_raw(owner) };
@@ -454,7 +456,7 @@ pub(crate) fn freed(start: usize) {
     };
     if let Some((owner, _, len)) = entries.remove(start) {
         CODE.len.fetch_sub(1, Ordering::Relaxed);
-        mappings::go(FOR_ONE);
+        mappings::go(FOR_CODE);
         // SAFETY: as above, with the count that `reserved_for_code` took.
         let owner = unsafe { Arc::from_raw(owner) };
         let count = if owner.is_gone.load(Ordering::Relaxed) {
