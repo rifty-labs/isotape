@@ -375,11 +375,31 @@ impl Starter {
             Err(error) => self.cannot_look(&error)?,
         }
         match groups {
-            Some(Ok(groups)) => self.groups = Some(groups),
+            Some(Ok(groups)) => {
+                self.groups = Some(groups);
+                self.tell_if_unlimited()?;
+            }
             Some(Err(why)) => self.tell_gap("groups", &io::Error::other(why))?,
             None => {}
         }
         Ok(())
+    }
+
+    /// Beside the looks: with short runs there may never be one.
+    fn renew_limits(&mut self) -> Result<(), String> {
+        if let Err(error) = self.bound_groups() {
+            self.cannot_look(&error)?;
+        }
+        self.tell_if_unlimited()
+    }
+
+    fn tell_if_unlimited(&mut self) -> Result<(), String> {
+        match &self.groups {
+            Some(groups) if groups.has_no_limit() => {
+                self.tell_gap("unlimited", &io::Error::other(UNLIMITED))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The next look may succeed.
@@ -484,12 +504,7 @@ impl Starter {
         if let Err(error) = self.end_those_with_too_much() {
             self.cannot_look(&error)?;
         }
-        match &self.groups {
-            Some(groups) if groups.has_no_limit() => {
-                self.tell_gap("unlimited", &io::Error::other(UNLIMITED))
-            }
-            _ => Ok(()),
-        }
+        self.tell_if_unlimited()
     }
 
     fn end_those_with_too_much(&mut self) -> io::Result<()> {
@@ -720,9 +735,7 @@ impl Starter {
         // Nobody looks while there is no worker, so what they may have may be long out of date, and too little for a start.
         if self.groups.is_some() && self.workers.is_empty() && self.looked.elapsed() > self.pause {
             self.looked = Instant::now();
-            if let Err(error) = self.bound_groups() {
-                self.cannot_look(&error)?;
-            }
+            self.renew_limits()?;
         }
         // Beside the first worker, and ready about as soon.
         let mut checker = if self.is_checked {
@@ -742,9 +755,7 @@ impl Starter {
                 groups.started(number, place);
             }
             // While it gets ready. It may be about to take all it can, and what is left has changed since the last look.
-            if let Err(error) = self.bound_groups() {
-                self.cannot_look(&error)?;
-            }
+            self.renew_limits()?;
         }
         // They need them only when they have started, so the time to make them costs nothing.
         let rules = self.rules.get_or_insert_with(system::Rules::make);
@@ -1033,8 +1044,8 @@ impl Starter {
             ))?;
         }
         // The others may have it now.
-        if is_more_left && let Err(error) = self.bound_groups() {
-            self.cannot_look(&error)?;
+        if is_more_left {
+            self.renew_limits()?;
         }
         Ok(())
     }

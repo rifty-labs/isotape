@@ -1270,7 +1270,7 @@ An honest process that has little can be among them.
 - **When a process of your service has much memory that it has marked as free** (`MADV_FREE`, as the allocator jemalloc does in some addons). Linux takes
   it back when it is needed, and isotape counts it as taken, because Linux does not say which of it is in use again. In a container of 600 MiB with 180 of such memory
   and two honest processes that grew to 180 each, one ended in 3 of 6 tries, and in none of 6 without groups. Without swap other programs of the machine
-  can bring that about too.
+  can bring that about too, and with swap for a process that has more than half of its container.
 - **On a machine with ZFS and without swap,** if it has 8 GiB or less. The cache of ZFS counts as taken there, though it would shrink. We have worked that out and
   not tried it ([#445](https://github.com/rifty-labs/isotape/issues/445)).
 - **Before Linux 6.16, when a process reads files** at the moment your service takes much, so that the limit falls. Linux

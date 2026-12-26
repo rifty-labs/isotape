@@ -546,6 +546,21 @@ test("workers run on if the kernel cannot be told to end them first, and a warni
   assert.match(warnings[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
 });
 
+test("a service hears that its memory groups have no limit any more, with all of what to do, and a long error of the system is cut", time, async (t) => {
+  const long = "a".repeat(400);
+  const says = ["unlimited", "look", "unlimited"].map((gap) => `echo '{"gap":"${gap}","why":"${long}"}' >&3; `).join("");
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, true));
+  t.after(() => pool.close(true));
+  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_MEMORY_GROUPS", "ISOTAPE_MEMORY_NOT_WATCHED"]);
+  assert.match(warnings[0]!.message, /^The memory groups of isotape's worker processes have no limit any more, .* Why: a{400}\. What to change: docs\/memory\.md, /);
+  assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
+});
+
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
   // A service of its own, which may raise its number, and has two starters. A warning comes once for each process.
   const text = (name: string) => JSON.stringify(new URL(`../src/${name}.ts`, import.meta.url).href);

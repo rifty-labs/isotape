@@ -879,9 +879,17 @@ fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
     let mut worker = start_taker(&mut first, 1);
     tell(&mut worker, 60, "own");
     hear(&mut worker);
+    let mut idle = Starter::with_groups(&program);
     fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
     let mut second = Starter::with_groups(&program);
-    let mut next = start_taker(&mut second, 1);
+    // Nothing protects the service then, so it hears that, once. With the first start: a service may be over before a look.
+    let (mut next, gap) = start_and_hear(&mut second, 1);
+    hear(&mut next);
+    let (_third, gap_of_idle) = start_and_hear(&mut idle, 1);
+    for line in [gap, gap_of_idle, Some(first.line())] {
+        let is_told = |line: &String| line.starts_with(r#"{"gap":"unlimited","#);
+        assert!(line.as_ref().is_some_and(is_told), "{line:?}");
+    }
     assert_eq!(second.no_groups, None);
     let workers = group.join(WORKERS);
     let own = group_of(next.id);
@@ -889,11 +897,6 @@ fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
     looks(&group, 2);
     for of in [&workers, &group_of(worker.id), &own] {
         until(|| read(of.join("memory.max")) == "max");
-    }
-    // Nothing protects the service then, so it hears that, once.
-    for starter in [&mut first, &mut second] {
-        let line = starter.line();
-        assert!(line.starts_with(r#"{"gap":"unlimited","#), "{line}");
     }
     // Together more than the container has.
     let mut has = Vec::new();
@@ -905,7 +908,7 @@ fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
     hear(&mut next);
     looks(&group, 2);
     assert!(is_alive(&worker) && is_alive(&next));
-    for starter in [&first, &second] {
+    for starter in [&first, &second, &idle] {
         assert!(!wait_for(starter));
     }
     // And back.
