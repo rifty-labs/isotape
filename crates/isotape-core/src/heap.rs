@@ -2537,7 +2537,7 @@ fn empty_the_store_beside_the_spare(whom: For) -> bool {
 
 /// For more of what the [turn](to_stop) gives. That is not worth standing still for the modules of others: whoever has it can have little time to stop.
 fn empty_the_store_in_a_turn() {
-    if let Some(_ahead) = Ahead::if_there_is_room() {
+    if let Some(_ahead) = Ahead::without_a_wait() {
         empty_the_store_beside_the_spare(For::AProgram);
     }
 }
