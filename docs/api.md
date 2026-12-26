@@ -929,8 +929,8 @@ Which programs do that:
   ordinary program hardly ever consists of such a loop. A hostile one can, and it costs what is said above: its thread,
   and in `'shared-process'` the other runs of the process if they need more than 10 seconds.
 - **One that takes too much memory in one step,** such as `JSON.parse` of a text whose values do not fit into the heap,
-  or making a WebAssembly instance that has three tables of ten million functions, or modules that export names from one
-  another in a chain of ten thousand and more. If it passes the limit and does not come to its end soon after, its run
+  or making a WebAssembly instance that has three tables of functions with ten million places each, or modules that
+  export names from one another in a chain of ten thousand and more. If it passes the limit and does not come to its end soon after, its run
   reports `'memory'`, and its process ends as above. For `JSON.parse` an ordinary text of some tens of MB can be enough:
   [from which size, and what helps](memory.md#a-large-json-text).
 - **One that takes more than 512 MiB of working memory** (576 if it does so in small pieces or while V8 collects

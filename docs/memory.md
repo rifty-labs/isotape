@@ -43,8 +43,9 @@ cases others in its process had a part in it, and a repeat may succeed.
   numbers has room for 4 million entries. With a large `heapMiB` a bound of V8's own can come first, such as 16 million
   entries for a `Map`: that is a `RangeError`, and the run goes on.
 - **A `WebAssembly.Table` of functions needs two such pieces at once,** 4 and 12 bytes for each of its places, also for
-  empty ones. When it grows, it needs both old ones and both new ones at the same time. The largest that V8 makes has ten
-  million places, so it takes 160 MiB. A table of other values (`externref`) has only the piece with 4 bytes for each.
+  empty ones. When V8 needs larger ones, it mostly doubles them, and has both old ones and both new ones at the same time.
+  The largest that V8 makes has ten million places, so it takes 160 MB, which is 153 MiB. A table of other values
+  (`externref`) has only the piece with 4 bytes for each.
 - A program that goes on adding to an object, an array or a `Map` ends with `'memory'` too, if not one of its time
   limits comes first, and its process keeps running. Only if the other programs of the process need the room that the
   larger place takes, the process ends, and the others in it have 10 seconds to finish.
@@ -149,7 +150,7 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   stop](api.md#programs-that-do-not-stop), and the next points.
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as `JSON.parse` of
   [a text whose values do not fit into the heap](#a-large-json-text), or making a WebAssembly instance that has three
-  tables of ten million functions. If it passes the limit and does not come to its end soon after, V8 has no way to stop
+  tables of functions with ten million places each. If it passes the limit and does not come to its end soon after, V8 has no way to stop
   the program alone. The run still reports `'memory'`, and its process ends the same way.
 - The same goes for modules that export names from one another in a chain of ten thousand and more: V8 follows such a
   chain until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.

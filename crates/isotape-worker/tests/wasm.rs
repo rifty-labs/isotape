@@ -509,7 +509,7 @@ fn tables_that_grow_without_end_end_only_their_program() {
             "for (const all = [];;) {{
                const it = new WebAssembly.Table({{ element: '{element}', initial: {first} }});
                all.push(it);
-               try {{ for (;;) it.grow(200_000) }} catch {{}}
+               while (it.length <= 9_800_000) it.grow(200_000);
              }}"
         ))
     };

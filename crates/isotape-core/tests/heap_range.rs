@@ -721,13 +721,13 @@ const GROWS_FAR: [(&str, &str, &[usize]); 7] = [
         "const all = Array.from({ length: 50 }, () => []); for (let i = 0;; i++) all[i % 50].push(i + 0.5)",
         &[256, 512],
     ),
-    // One ends at ten million places, so then the next one begins.
+    // V8 gives one ten million places at the most, so then the next one begins.
     (
         "table of functions",
         "for (const all = [];;) {
             const it = new WebAssembly.Table({ element: 'anyfunc', initial: 1000 });
             all.push(it);
-            try { for (;;) it.grow(200_000) } catch {}
+            while (it.length <= 9_800_000) it.grow(200_000);
         }",
         &[16, 32, 128],
     ),
@@ -736,7 +736,7 @@ const GROWS_FAR: [(&str, &str, &[usize]); 7] = [
         "for (const all = [];;) {
             const it = new WebAssembly.Table({ element: 'externref', initial: 1000 });
             all.push(it);
-            try { for (;;) it.grow(200_000) } catch {}
+            while (it.length <= 9_800_000) it.grow(200_000);
         }",
         &[16, 32, 128],
     ),
@@ -2809,18 +2809,21 @@ scenes! {
         grows_far_beside_full_shares("table of functions");
     }
 
-    /// The gap: V8 makes all tables of an instance in one step, and three of the largest take 480 MiB. Fewer cost no thread, also the largest.
+    /// The gap: V8 makes all tables of an instance in one step, and three of the largest take 458 MiB. Fewer cost no thread.
     fn an_instance_with_several_of_the_largest_tables_is_lost() {
         let ends = |tables: usize| {
             Actor::start(128 * MIB, &format!("const leb = n => {{ const all = [];
                     do {{ all.push(n & 127 | (n > 127 ? 128 : 0)); n >>>= 7 }} while (n); return all }};
                 const table = [0x70, 0, ...leb(10_000_000)], all = Array.from({{ length: {tables} }}, () => table).flat();
                 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 1 + all.length, {tables}, ...all]));
-                for (const kept = [];;) kept.push(new WebAssembly.Instance(module))")).end_for_good()
+                const kept = new WebAssembly.Instance(module);
+                return 'made'")).end_for_good()
         };
-        assert_eq!(ends(1), ended("memory"));
-        assert_eq!(ends(2), ended("memory"));
-        assert_eq!(ends(3), End { outcome: "memory".to_owned(), lost: Some(Lost::OutOfMemory) });
+        let few = [ends(1), ends(2)];
+        assert!(few.iter().all(|end| end.lost.is_none()), "{few:?}");
+        let end = ends(3);
+        // It depends on the machine what is over first: its pages, or its time to stop.
+        assert_eq!((&*end.outcome, end.lost.is_some()), ("memory", true));
     }
 
     fn a_table_of_values_that_needs_far_more_than_its_share_keeps_the_thread() {
