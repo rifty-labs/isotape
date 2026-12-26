@@ -801,6 +801,18 @@ pub(crate) fn from_here_uncounted() {
 /// ours. The program is not lost in it either, so whatever allocates under a lock of ours that others
 /// wait for belongs in here.
 ///
+/// What a program has a part in the size of, and what bounds it. Whoever takes something more in here adds a line:
+///
+/// - arguments of calls in flight, and one message being written: `value_bytes` each, and gone when it is sent (`host`, `codec`)
+/// - output: `output_bytes` for what is kept, and as much again for a line being made or the message of the end (`output`,
+///   `inspect`, `run`)
+/// - contents of `ArrayBuffer`s: `array_buffer_bytes` counts them (`allocator`)
+/// - the compiled form of a text, kept for the next run: some times the text, and a part of the bound of the process (`kept_text`)
+/// - hashes of the WebAssembly type sections seen: with the count of types, past which the process is replaced (`wasm`)
+/// - what goes with an isolate whose program has ended: gone with it (`isolate`)
+///
+/// The rest is the service's, such as texts and states, or a few bytes under a lock.
+///
 /// Any depth of the stack will do if `body` itself takes little of it: see [`reach_ahead`].
 pub(crate) fn uncounted<R>(body: impl FnOnce() -> R) -> R {
     struct Restore(*const Account);
