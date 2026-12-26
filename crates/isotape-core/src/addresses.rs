@@ -1150,7 +1150,7 @@ pub(crate) mod tests {
             std::thread::yield_now();
         }
         // What two programs have is some hundred. As if others had these.
-        mappings::come(40_000);
+        mappings::come(38_000);
         assert!(stage() == 0 && said.try_recv().is_err());
         mappings::come(2_000);
         assert_eq!(hears(), "worn out by 0");

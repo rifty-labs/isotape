@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use common::{Ended, Outcome, input, program, small, string};
-use isotape_core::{Input, Limits, Lost, Outlet, Program, SharedBytes, SharedBytesById};
+use isotape_core::{Answer, Input, Limits, Lost, Outlet, Program, SharedBytes, SharedBytesById};
 use isotape_protocol::Violation;
 
 const CHILD: &str = "ISOTAPE_SCENE";
@@ -103,6 +103,11 @@ const SCENES: &[(&str, &str)] = &[
         "fill(120, (i) => { const f = (0, eval)(`() => [${'() => 1,'.repeat(4096)}${i}]`); f(); return f }); leaves(2);
          for (let r = 0; r < 200; r++) { new Array(100_000).fill(1.5); if (r % 10 === 0) await rests() }",
     ),
+    (
+        "objects with a C++ half",
+        "fill(200_000, () => new Temporal.Duration(1)); kept = kept.filter((_, i) => i % 3400 === 0);
+         for (let r = 0; r < 200; r++) { new Array(100_000).fill(1.5); if (r % 10 === 0) await rests() }",
+    ),
     ("regular expressions", "fill(1000, (i) => { const r = new RegExp(`a+b${i}(c|d)*`); for (let k = 0; k < 5; k++) r.test(`aaaab${i}cdcd`); return r })"),
     ("arrays that were cut short", "fill(100, (i) => { const a = new Array(20000).fill(1.1); a.length = i % 2 ? 1 : 15000; return a })"),
     ("holes in the heap", "for (let r = 0; r < 20; r++) { fill(60, (i) => new Array(1000 + (i * 7919) % 90000).fill(i)); kept = kept.filter((_, i) => i % 3 === r % 3); await rests() }"),
@@ -126,14 +131,18 @@ const TOOLS: &str = "
       ...(hasMemory ? [5, 3, 1, 0, 1] : []), 7, 5, 1, 1, 102, 0, 0, 10, 4, 1, 2, 0, 0x0b);
     const called = (module) => { const { exports } = new WebAssembly.Instance(module); exports.f(); return exports };";
 
-/// Nothing when a program holds all it wanted, and then its end.
+/// Its call when a program holds all it wanted, and then its end.
 #[cfg(feature = "ptrcomp")]
-struct Says(mpsc::Sender<Option<Ended>>);
+struct Says(mpsc::Sender<Said>);
+
+/// The number of a call, or the end.
+#[cfg(feature = "ptrcomp")]
+type Said = Result<Ended, u32>;
 
 #[cfg(feature = "ptrcomp")]
 impl Outlet for Says {
-    fn call(&self, _: u32, _: &mut Vec<u8>) {
-        self.0.send(None).unwrap();
+    fn call(&self, call: u32, _: &mut Vec<u8>) {
+        self.0.send(Err(call)).unwrap();
     }
     fn leaving(&self, _: Lost) {
         eprintln!("a program did not stop");
@@ -141,7 +150,7 @@ impl Outlet for Says {
     }
     fn worn_out(&self, _: u32) {}
     fn ended(&self, body: Vec<u8>) {
-        self.0.send(Some(Ended::read(&body))).unwrap();
+        self.0.send(Ok(Ended::read(&body))).unwrap();
     }
     fn broken(&self, violation: Violation) -> ! {
         panic!("{violation}")
@@ -193,23 +202,24 @@ fn a_process_never_has_more_mappings_than_we_count() {
         (there, is_quiet.then_some(after - aside))
     };
     let (says, said) = mpsc::channel();
+    let hears = || {
+        loop {
+            match said.try_recv() {
+                Ok(it) => break it,
+                Err(_) => look(),
+            };
+        }
+    };
     let runs = [(); PROGRAMS].map(|()| {
         let program = Program::new(&*code)
             .limits(limits.clone())
             .host_function("holds");
         isotape_core::start(program, Says(says.clone())).unwrap()
     });
-    let looks_until = |is_right: fn(Option<Ended>)| {
-        for _ in 0..PROGRAMS {
-            loop {
-                match said.try_recv() {
-                    Ok(it) => break is_right(it),
-                    Err(_) => look(),
-                };
-            }
-        }
-    };
-    looks_until(|it| assert!(it.is_none(), "{:?}", it.unwrap().outcome));
+    for _ in &runs {
+        let it = hears();
+        assert!(it.is_err(), "{:?}", it.unwrap().outcome);
+    }
     let (there, counted) = loop {
         if let (there, Some(counted)) = look() {
             break (there, counted);
@@ -228,7 +238,9 @@ fn a_process_never_has_more_mappings_than_we_count() {
     for run in &runs {
         run.cancel();
     }
-    looks_until(|it| assert!(matches!(it.unwrap().outcome, Outcome::Cancelled)));
+    for _ in &runs {
+        assert!(matches!(hears().unwrap().outcome, Outcome::Cancelled));
+    }
     drop(runs);
     drop(says);
     // Until all isolates are gone.
@@ -249,12 +261,16 @@ fn a_process_never_has_more_mappings_than_we_count() {
 #[cfg(feature = "ptrcomp")]
 #[test]
 fn programs_that_get_too_many_shared_bytes_end_with_the_limit_of_the_process() {
-    if std::env::var_os(CHILD).is_none() {
-        return alone(
-            "programs_that_get_too_many_shared_bytes_end_with_the_limit_of_the_process",
-            "shared bytes",
-        );
-    }
+    const PROGRAMS: usize = 64;
+    let Ok(scene) = std::env::var(CHILD) else {
+        for scene in ["in an answer", "in the input"] {
+            alone(
+                "programs_that_get_too_many_shared_bytes_end_with_the_limit_of_the_process",
+                scene,
+            );
+        }
+        return;
+    };
     isotape_core::bound_mappings(65_530);
     let mut by_id = SharedBytesById::default();
     // An array of 950 shared bytes, as a message has it.
@@ -264,29 +280,69 @@ fn programs_that_get_too_many_shared_bytes_end_with_the_limit_of_the_process() {
         array.extend([12, id as u8 | 0x80, (id >> 7) as u8]);
     }
     let array = Arc::new(array);
-    let (says, said) = mpsc::channel();
-    let limits = Limits {
-        heap_bytes: 8 << 20,
-        ..small()
-    };
-    let runs = [(); 64].map(|()| {
-        let program = Program::new("export default (_, { more }) => more()")
-            .limits(limits.clone())
-            .input(Input::in_message(&array, 0).shared_bytes(&by_id))
-            .host_function("more");
-        isotape_core::start(program, Says(says.clone())).unwrap()
+    let shared = || Input::in_message(&array, 0).shared_bytes(&by_id);
+    let is_in_input = scene == "in the input";
+    let runs = [(); PROGRAMS].map(|()| {
+        let limits = Limits {
+            heap_bytes: 8 << 20,
+            wall_time: Duration::from_secs(600),
+            ..small()
+        };
+        let program = Program::new(
+            "export default async (_, { more, still }) => {
+               try { await more() } catch { console.log('refused') }
+               await still()
+             }",
+        )
+        .limits(limits)
+        .input(if is_in_input {
+            shared()
+        } else {
+            input(&string(""))
+        })
+        .host_function("more")
+        .host_function("still");
+        let (says, said) = mpsc::channel();
+        (isotape_core::start(program, Says(says)).unwrap(), said)
     });
-    let (mut ended, mut stopped) = (0, 0);
-    while ended < runs.len() {
-        let there = mappings();
-        assert!(there < 65_530, "{there}");
-        if let Ok(Some(end)) = said.try_recv() {
-            ended += 1;
-            if !matches!(end.outcome, Outcome::NotBegun) {
-                end.assert_limit("process-memory");
-                stopped += 1;
+    let hears = |said: &mpsc::Receiver<Said>| {
+        loop {
+            let there = mappings();
+            assert!(there < 65_530, "{there}");
+            match said.try_recv() {
+                Ok(it) => return it,
+                Err(gone) => assert_eq!(gone, mpsc::TryRecvError::Empty),
             }
         }
+    };
+    let first = runs.each_ref().map(|(_, said)| hears(said));
+    if is_in_input {
+        // How many begin before the process takes no more depends on the machine, and so whether they are stopped. But no other end is right.
+        for ((run, said), first) in runs.iter().zip(first) {
+            let end = first.or_else(|_| {
+                run.cancel();
+                hears(said)
+            });
+            match end.unwrap() {
+                Ended {
+                    outcome: Outcome::NotBegun | Outcome::Cancelled,
+                    ..
+                } => {}
+                end => end.assert_limit("process-memory"),
+            }
+        }
+        return;
     }
-    assert!(stopped > 0);
+    // All have begun by then.
+    let calls = first.map(|it| it.expect_err("one has ended"));
+    for ((run, _), call) in runs.iter().zip(calls) {
+        run.answer(call, Answer::Value(shared()));
+    }
+    for (_, said) in &runs {
+        // Some get all of theirs, and call once more.
+        let end = hears(said).or_else(|_| hears(said));
+        let end = end.unwrap();
+        end.assert_limit("process-memory");
+        assert!(end.stdout.is_empty(), "a program went on: {:?}", end.stdout);
+    }
 }

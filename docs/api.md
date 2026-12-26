@@ -662,7 +662,8 @@ on addresses, every run of the process ends, and nobody can say whose doing it w
 tenant's.
 
 - `alone: true`: it was this program. Another try ends the same way, unless it does less. Tell its author, as for
-  `'memory'`.
+  `'memory'`. The exception is a system that [allows a process far fewer mappings than
+  usual](memory.md#how-many-mappings-can-a-process-have): then raise `vm.max_map_count`.
 - `alone: false` in `'shared-process'`: it may have been a neighbour. Run it again, if your functions can bear a second
   call. If all runs of the process had to end, it gets one of its own now, where no neighbour can end it for the memory
   of the process. If it happens often, let fewer programs run at once: `maxRuns`. Where another tenant must not be able

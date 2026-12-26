@@ -378,14 +378,20 @@ pub(crate) fn who_left_the_most_code() -> Option<Option<u32>> {
 }
 
 /// V8 is about to reserve addresses for machine code. It ends the process if it is refused.
+///
+/// Without an owner it is V8's own range, one for the process. It is set aside there.
 pub(crate) fn reserves_for_code() {
-    mappings::come(FOR_ONE);
+    if owner().is_some() {
+        mappings::come(FOR_ONE);
+    }
 }
 
 /// V8 has reserved `len` addresses for machine code.
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
     if start == 0 {
-        mappings::go(FOR_ONE);
+        if owner().is_some() {
+            mappings::go(FOR_ONE);
+        }
         return;
     }
     let Some(owner) = owner() else {

@@ -27,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::control::MOST_STILL;
-use crate::{isolate, malloc, mappings};
+use crate::{isolate, malloc};
 
 pub(crate) use table::is_known;
 
@@ -349,7 +349,6 @@ fn fits(call: Call, own: usize) -> Fits {
     // After that. So what a call has opened that promises no more is in it.
     let open = table::open();
     if open + promised <= room(opens) {
-        mappings::table_has(open + promised, table::SEGMENTS);
         return Fits::Yes { open };
     }
     PROMISED.fetch_sub(opens, Ordering::Release);
@@ -626,7 +625,7 @@ pub(crate) mod table {
     pub(super) const PLACES_IN_A_SEGMENT: usize = SEGMENT_BYTES / PLACE_BYTES;
     /// One less than there are: V8 never opens the last one, and ends the process instead. See `AllocateUninitializedEntry` in
     /// `src/wasm/wasm-code-pointer-table-inl.h`.
-    pub(super) const SEGMENTS: usize = TABLE_BYTES / SEGMENT_BYTES - 1;
+    pub(crate) const SEGMENTS: usize = TABLE_BYTES / SEGMENT_BYTES - 1;
 
     /// How many bytes of the table are not open. V8 changes it under a lock of its own. Set once, by [`is_known`].
     static FREE_BYTES: OnceLock<&AtomicUsize> = OnceLock::new();
@@ -1973,8 +1972,6 @@ mod tests {
                  ]));",
             );
             assert_eq!(table::open(), 3);
-            // It is counted before V8 opens it.
-            assert!(mappings::OF_THE_TABLE.load(Ordering::Relaxed) >= 6);
         });
     }
 }

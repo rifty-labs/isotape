@@ -7,7 +7,7 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, heap, isolate, malloc, platform, wasm_places};
+use crate::{counts, cpp_heap, heap, isolate, malloc, platform, wasm_places};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -201,6 +201,13 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
                  V8 that `.cargo/config.toml` in its repository names",
+            );
+        }
+        if !cpp_heap::is_known() {
+            die(
+                "this build of V8 keeps the C++ halves of objects where isotape cannot count them, so programs could take all \
+                 mappings that the system allows, and that would end the process; build isotape with the V8 that \
+                 `.cargo/config.toml` in its repository names",
             );
         }
         if !wasm_places::is_known() {

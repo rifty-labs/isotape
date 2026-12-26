@@ -30,7 +30,8 @@ use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
 use crate::{
-    Error, counts, engine, guest_error, host, json, kept_pages, pages, threads, wasm, watchdog,
+    Error, counts, engine, guest_error, host, json, kept_pages, pages, process, threads, wasm,
+    watchdog,
 };
 
 /// What the native operations work on. Lives in a slot of the isolate.
@@ -704,6 +705,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         return None;
     };
     let has_isolate = isolate::guarded(&running, || {
+        // Goes after the isolate.
+        let _still_there;
         let (mut isolate, start) = match spare {
             Some(spare) => {
                 let (context, blank) = spare.give_to(&share);
@@ -744,6 +747,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             }
         };
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
+        // With the end the next run may have its place, and what was set aside for larger buffers.
+        _still_there = process::larger_buffers_in(isolate.array_buffer_bytes());
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);

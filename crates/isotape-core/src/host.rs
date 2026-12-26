@@ -425,6 +425,11 @@ impl Calls {
                         "VALUE_TOO_LARGE",
                     ),
                 ),
+                // All have to go. Before the program could take the refusal for an error of the host.
+                Err(DecodeError::Sink(NoRoom::Unmappable(_))) if control.memory.is_over() => {
+                    control.stop(Stop::Limit(Limit::Memory));
+                    Err(End::Stopped)
+                }
                 Err(DecodeError::Sink(NoRoom::Unmappable(error))) => {
                     let name = &self.names[call.function as usize];
                     let place = format!("the answer of the host function \"{name}\"");

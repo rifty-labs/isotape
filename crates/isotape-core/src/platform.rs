@@ -4,7 +4,7 @@ use std::ffi::c_void;
 
 use v8::PagePermission;
 
-use crate::{heap, pages};
+use crate::{cpp_heap, heap, pages};
 
 struct Platform;
 
@@ -49,6 +49,7 @@ impl v8::PlatformImpl for Platform {
         match permission {
             PagePermission::NoAccess => {
                 heap::reserved(start.addr(), len);
+                cpp_heap::reserved(start.addr(), len);
                 pages::reserved(start.addr(), len);
             }
             PagePermission::NoAccessWillJitLater => {
@@ -59,8 +60,13 @@ impl v8::PlatformImpl for Platform {
         }
     }
 
-    fn on_free_pages(&self, start: *mut c_void, _len: usize) {
+    fn on_free_pages(&self, start: *mut c_void, len: usize) {
+        cpp_heap::freed(start.addr(), len);
         pages::freed(start.addr());
+    }
+
+    fn on_decommit_pages(&self, start: *mut c_void, _len: usize) {
+        cpp_heap::closed(start.addr());
     }
 
     fn on_set_permissions(
@@ -70,8 +76,9 @@ impl v8::PlatformImpl for Platform {
         permission: PagePermission,
     ) -> bool {
         match permission {
-            PagePermission::ReadWrite => heap::may_open(start.addr(), len)
-                .unwrap_or_else(|| pages::may_open(start.addr(), len)),
+            PagePermission::ReadWrite => heap::may_open(start.addr(), len).unwrap_or_else(|| {
+                cpp_heap::opens(start.addr()) || pages::may_open(start.addr(), len)
+            }),
             PagePermission::NoAccess => {
                 heap::close(start.addr(), len);
                 true

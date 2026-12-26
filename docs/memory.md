@@ -603,19 +603,20 @@ A mapping is a piece of the addresses of a process that the system keeps apart f
 one more, V8 ends the process, with all runs in it.
 
 So a worker process asks at its start how many the system allows, and keeps count itself: of each thing before it is there, and with
-the most mappings that it can cost. The real number is mostly far below: 32 programs with ordinary work had 2,200, and 11,200
+the most mappings that it can cost. The real number is mostly far below: 32 programs with ordinary work had 2,250, and 13,700
 in our count.
 
 | What | Counts for |
 |---|---|
 | 2 MiB of V8's `malloc`, where its own blocks and all buffers of up to 960 KiB lie | 6. All that programs can get from it: 39,936 |
-| A larger buffer | 3. For 64 of each program from its start |
+| A larger buffer | 3. For 64 of each program from its start, and for the 960 more that all programs share |
 | A `WebAssembly.Memory` or a resizable buffer | 2 |
-| A module | 2 |
-| 256 KiB of the 4 GiB for heaps | 2 from the first time they are used, and 1 more while V8 has cut off their end |
-| 64 KiB of V8's table of WebAssembly functions, and of the table that each program has for its own | 2 |
+| A range for the machine code of a module | 2 |
+| 256 KiB of the 4 GiB for heaps | 2 to 3 from the first time they are used, and 2 more while V8 has closed only a part of them |
+| 128 KiB for what V8 keeps of some objects, such as those of `Temporal`, outside the heaps | 2 |
+| 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
 | [Shared bytes](api.md#shared-bytes) in a run | 1 |
-| The process itself | 2,048 |
+| The process itself, with V8's table of WebAssembly functions | 4,096 |
 
 What `malloc` may take has its place from the start. When the rest has more than what is left beside that, the difference
 counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and this
@@ -627,23 +628,24 @@ happens at them:
 3. 3,072 later all runs end with `'process-memory'`. [What that means for
    neighbours](neighbours.md#by-the-addresses-for-buffers).
 
-With 65,530 the first comes when all but `malloc` and larger buffers has 41,000 in our count if one program runs, 35,000 with 32, and 29,000
+With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000
 with 64. It is less if `malloc` has taken much.
 
 - **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million, and then none of this is ever
   reached by programs alone.
-- **With much less than 65,530** processes are replaced early: below about 37,000 as soon as 64 programs run, below 25,000 with
-  a single one. Below about 22,000 with 64 programs, or 10,000 with one, all runs end with `'process-memory'`, also with
+- **With much less than 65,530** processes are replaced early: below about 39,000 as soon as 64 programs run, below 27,000 with
+  a single one. Below about 24,000 with 64 programs, or 12,000 with one, all runs end with `'process-memory'`, also with
   `alone: true`, though it is not the program's doing. Raise it then.
 - **If the worker cannot read the limit,** as in a service of systemd with `ProcSubset=pid`, it takes it for 65,530.
 - **What your service sends counts, too:** each run maps each of its shared bytes, so 50 runs with 700 each are enough to
   have the process replaced.
 - **What has been used once goes on counting.** The addresses for heaps count for as long as the process lives, also when the
-  programs that used them are gone. So a process counts more with age, but only up to what its programs had at once: with 32
-  at once it was the same after 500 programs and after 5,000, between 9,000 and 20,000 by their size. If
+  programs that used them are gone. So a process counts more with age, but V8 uses the same addresses again and again: with 32 programs
+  at once it was about the same after 500 programs and after 5,000, between 9,000 and 22,000 by their size. All 4 GiB count for 33,280. If
   the heaps of a process were once all full at the same time, it is close to the first mark for good, and is replaced sooner than others.
 - **A program with very many functions that are gone** is made to collect its garbage: V8 keeps their places in its table until
-  a full collection, and does not begin one for them.
+  a full collection, and does not begin one for them. Not if that could take long, by [the same rule as for other
+  garbage](#when-does-what-a-program-has-dropped-go).
 - **macOS has no such limit,** and nothing is refused there for it.
 
 ## What is working memory?

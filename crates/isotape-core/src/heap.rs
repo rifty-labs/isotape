@@ -61,7 +61,7 @@ use crate::{Error, Limits, code, counts, kept_pages};
 
 const MIB: usize = 1024 * 1024;
 
-const RANGE_BYTES: usize = 1 << 32;
+pub(crate) const RANGE_BYTES: usize = 1 << 32;
 
 /// What limits are checked against: the range that all heaps in one process have together when V8
 /// compresses pointers, less room for what V8 itself keeps there.

@@ -15,8 +15,8 @@ use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
 use crate::engine;
-use crate::function_table::FunctionTable;
 use crate::heap::{self, After, Share};
+use crate::isolate_tables::Tables;
 use crate::limits::Limits;
 use crate::lost::Lost;
 use crate::malloc::{self, Account};
@@ -46,7 +46,7 @@ pub(crate) struct Watched {
     running: Arc<Running>,
     pub(crate) array_buffers: Arc<Budget>,
     pub(crate) share: Rc<Share>,
-    functions: Rc<FunctionTable>,
+    tables: Rc<Tables>,
     /// When the last full collection began.
     collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.
@@ -74,6 +74,11 @@ impl Watched {
             self.collects_since.set(Instant::now());
             self.running.control.collection_begins();
         }
+    }
+
+    /// As far as we know, and it can collect them in a short time.
+    fn has_many_functions_that_are_gone(&self) -> bool {
+        self.tables.is_worth_a_collection() && !self.running.control.garbage.may_take_long()
     }
 
     /// V8 gets its limit back if it is done with what it had another for.
@@ -121,7 +126,7 @@ pub(crate) fn starts(isolate: &v8::Isolate) {
 /// Fields drop in this order: the isolate goes first, while everything it points into is still there.
 pub(crate) struct Blank {
     pub(crate) isolate: v8::OwnedIsolate,
-    functions: Rc<FunctionTable>,
+    tables: Rc<Tables>,
     array_buffers: Arc<Budget>,
     snapshot: Option<Snapshot>,
     pages: pages::Owner,
@@ -170,7 +175,7 @@ impl Blank {
             isolate.add_message_listener(ops::left_a_job);
         }
         Self {
-            functions: FunctionTable::of(&isolate),
+            tables: Tables::of(&isolate),
             isolate,
             array_buffers,
             snapshot,
@@ -184,7 +189,7 @@ impl Blank {
 pub(crate) struct RunIsolate {
     _is_over: IsOver,
     pub(crate) isolate: v8::OwnedIsolate,
-    functions: Rc<FunctionTable>,
+    tables: Rc<Tables>,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
     pages: pages::Owner,
@@ -273,7 +278,7 @@ impl RunIsolate {
     ) -> Self {
         let Blank {
             mut isolate,
-            functions,
+            tables,
             array_buffers,
             snapshot,
             pages,
@@ -283,7 +288,7 @@ impl RunIsolate {
             running,
             array_buffers,
             share,
-            functions: functions.clone(),
+            tables: tables.clone(),
             collects_since: Cell::new(Instant::now()),
             views: Views::default(),
         });
@@ -303,7 +308,7 @@ impl RunIsolate {
         Self {
             _is_over: IsOver,
             isolate,
-            functions,
+            tables,
             watched,
             _snapshot: snapshot,
             pages,
@@ -357,7 +362,7 @@ impl RunIsolate {
         // But its mappings are there as before, those of the heap too.
         std::mem::forget((
             self.isolate,
-            self.functions,
+            self.tables,
             self.watched,
             self._snapshot,
             self.is_here,
@@ -377,7 +382,7 @@ pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate 
     // as soon as V8 is done.
     isolate.add_gc_prologue_callback(full_begins, ptr::null_mut(), FULL_COLLECTION);
     isolate.add_gc_epilogue_callback(full_ends, ptr::null_mut(), FULL_COLLECTION);
-    FunctionTable::watch(&mut isolate);
+    Tables::watch(&mut isolate);
     isolate
 }
 
@@ -499,15 +504,13 @@ unsafe extern "C" fn collected(
                 isolate.low_memory_notification();
                 took();
                 let after = watched.share.collected_now(&mut isolate);
+                watched.tables.looks_at_what_is_left();
                 was_full = true;
                 watched.running.control.collection_ends();
                 after
             }
             Err(instead) => instead,
         };
-    }
-    if after == After::Enough && watched.functions.is_worth_a_collection() {
-        after = After::CollectAll;
     }
     match after {
         After::Enough => {}
@@ -519,6 +522,10 @@ unsafe extern "C" fn collected(
             let handle = isolate.thread_safe_handle();
             heap::interrupt(&handle, collect_all, ptr::null_mut());
         }
+    }
+    if watched.has_many_functions_that_are_gone() {
+        let handle = isolate.thread_safe_handle();
+        heap::interrupt(&handle, collect_functions, ptr::null_mut());
     }
     // After V8 has come to its limit it collects garbage first, with this flag, and then makes what it came to it for.
     // A call of its own code may go on for long after that, and no interrupt comes before its end.
@@ -584,6 +591,15 @@ pub(crate) unsafe extern "C" fn collect_between_steps(
     // SAFETY: as in `collect_all`.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     collect_if_asked(&mut isolate);
+}
+
+/// V8 calls this between two steps of the program. It may have been asked for more than once, and V8 may have collected meanwhile.
+unsafe extern "C" fn collect_functions(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
+    // SAFETY: as in `collect_all`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    if watched(&isolate).has_many_functions_that_are_gone() {
+        isolate.low_memory_notification();
+    }
 }
 
 /// V8 calls this between two steps of the program.

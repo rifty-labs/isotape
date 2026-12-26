@@ -297,6 +297,14 @@ fn allowed(limits: &Limits) -> usize {
 /// The mappings of the larger buffers that each program can have in any case. They count from its start, so that it is never refused one.
 pub(crate) const FOR_LARGE_BUFFERS: usize = addresses::FEW * mappings::FOR_A_LARGE_ONE;
 
+/// Counts for as many larger buffers as can lie in so many bytes, for as long as it is there.
+pub(crate) fn larger_buffers_in(bytes: usize) -> mappings::Counted {
+    /// About 960 KiB: less than that `malloc` has beside other blocks.
+    const LEAST: usize = 983_033;
+    let most = (bytes / LEAST).min(addresses::FEW);
+    mappings::Counted::new(most * mappings::FOR_A_LARGE_ONE)
+}
+
 impl Place {
     pub(crate) fn take(limits: &Limits) -> Self {
         let limits = allowed(limits);
