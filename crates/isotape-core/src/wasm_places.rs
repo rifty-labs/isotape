@@ -99,7 +99,8 @@ impl Places {
 
         let mut least = usize::MAX;
         for _ in 0..LOOKS {
-            // Under the lock: V8 has open by now what those had who have given back the places that this one may get.
+            // Under the lock: V8 has open by now what those had who have given back the places that this one may get. Only if this is not the
+            // first look can `least` be from before that, by about as long as all looks take. `TO_SPARE` is there for it.
             let taken = with(|all| {
                 least = least.min(table::open());
                 (least <= all.next_mark()).then(|| all.take(tenant, more, least))

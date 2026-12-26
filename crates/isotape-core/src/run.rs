@@ -143,7 +143,8 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// One kind is no leftover: the places for functions of WebAssembly, which come back when a program is gone. Then
     /// those that run have too many for one of them to find room for what it needs, or V8 has more places open than it should. `by` is whose
-    /// programs have the most of them now.
+    /// programs have the most of them now beyond each program's own, with what is asked for just then. If nobody has any, it is the one
+    /// that asks.
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
