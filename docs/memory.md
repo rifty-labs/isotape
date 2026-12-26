@@ -892,7 +892,8 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
   that is like these two. So runs that always change get none.
 - If runs of both kinds come to a process in turns, one of the two kinds finds its isolate.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full or have no piece
-  of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes.
+  of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes. Nor is one made while a
+  program is stopped that [may need the room](#why-did-a-run-end-with-lost).
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too.
   Those that wait for a host function or a timer need none. If no other program is at work there, one is made even with
   a single processor. Programs in other processes do not count there. So with a process per tenant one is made on a full

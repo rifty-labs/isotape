@@ -195,6 +195,12 @@ impl Heap {
         is_left || fits_beside_all_runs(nobodys() + of_nobodys + LEFT_BY_THE_STOPPED)
     }
 
+    /// Whether whoever has the [turn](to_stop) finds the most that we grant in what the shares leave, also with `more` that is nobody's.
+    fn has_enough_for_a_turn(&self, more: usize) -> bool {
+        let shares = self.awaited + LARGE_AFTER_STOP;
+        self.taken + shares <= SHARED_HEAP_BYTES && !self.is_short(shares + more)
+    }
+
     /// The program that runs there.
     fn program(&self, slot: usize) -> Option<v8::IsolateHandle> {
         self.tenants[slot].as_ref()?.isolate.clone()
@@ -397,6 +403,7 @@ pub(crate) fn get_ready() {
     CHANGED.notify_all();
     EMPTIED.notify_all();
     COLLECTED.notify_all();
+    to_stop::get_ready();
     spare::get_ready();
 }
 
@@ -2164,7 +2171,7 @@ impl Room {
     }
 
     /// For an isolate that no run waits for: it is nobody's. `None` if less than `beside` would be left with it, if
-    /// the process is about to end, or while a program has the [turn](to_stop) to take what is nobody's.
+    /// the process is about to end, or while a program has the [turn](to_stop) to take what is nobody's and may need that.
     pub(crate) fn ahead(beside: usize) -> Option<Self> {
         Self::ahead_if(steps_for_isolate(0), beside, |_| true)
     }
@@ -2181,7 +2188,7 @@ impl Room {
         let needs = steps as usize * PIECE;
         let heap = lock();
         // Whoever gets the turn takes this lock after that. So it finds the isolate and has it go, or we find the turn.
-        if to_stop::is_taken()
+        if to_stop::is_taken() && !heap.has_enough_for_a_turn(needs)
             || heap.leaving != Leaving::No
             || heap.is_short(heap.awaited + needs + beside)
             || !may_be(nobodys() + needs)
@@ -2419,14 +2426,14 @@ fn empty_the_store_for(whom: For) {
 
 /// For an isolate with this state that no run waits for, on the thread that makes it. The run that has just ended had the same
 /// state, and V8 keeps its pages for a while: two that are large do not fit there. Whether it was done: not if programs have the
-/// room, or too much [`BEYOND`] their shares, or if one has the [turn](to_stop) to take it, and not if V8 keeps next to nothing, for then
+/// room, or too much [`BEYOND`] their shares, or if one has the [turn](to_stop) to take it and may need that, and not if V8 keeps next to nothing, for then
 /// nothing comes of it.
 pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
     let isolate = steps_for_isolate(state.addresses) as usize * PIECE;
     let could_fit = {
         let heap = lock();
         let shares = heap.taken + heap.awaited;
-        !to_stop::is_taken()
+        (!to_stop::is_taken() || heap.has_enough_for_a_turn(isolate))
             && heap.leaving == Leaving::No
             && shares + isolate + ENOUGH_FOR_A_SPARE <= ROOM
             && fits_beside_all_runs(BEYOND.load(Ordering::Acquire) + isolate)
@@ -2650,6 +2657,8 @@ pub(crate) mod tests {
         assert_eq!(empties(), (false, 0));
         BEYOND.store(0, Ordering::Relaxed);
         to_stop::tests::has_the_turn_for_long(SLOTS - 1);
+        assert_eq!(empties(), (true, 1));
+        lock().taken = SHARED_HEAP_BYTES - LARGE_AFTER_STOP + PIECE;
         assert_eq!(empties(), (false, 0));
     }
 
@@ -4641,8 +4650,8 @@ pub(crate) mod tests {
 
     /// Its turn is over, and what it has is still there. So the next one has the turn, and no room.
     #[test]
-    fn who_does_not_stop_keeps_the_room_and_not_the_turn() {
-        if !is_alone("heap::tests::who_does_not_stop_keeps_the_room_and_not_the_turn") {
+    fn a_lost_thread_keeps_the_room_and_not_the_turn() {
+        if !is_alone("heap::tests::a_lost_thread_keeps_the_room_and_not_the_turn") {
             return;
         }
         let ([first, second], rest) = two_that_stop();
@@ -4760,6 +4769,49 @@ pub(crate) mod tests {
             return;
         }
         has_the_one_ahead_go(LARGE_AFTER_STOP - PIECE, 200 * MIB, None);
+    }
+
+    /// The program finds all that we grant in what the shares leave, so nobody else has to do without an isolate made ahead.
+    #[test]
+    fn an_isolate_is_made_ahead_and_stays_if_the_shares_leave_enough_for_a_turn() {
+        if !is_alone(
+            "heap::tests::an_isolate_is_made_ahead_and_stays_if_the_shares_leave_enough_for_a_turn",
+        ) {
+            return;
+        }
+        spare::keep_a_spare(|_| {});
+        let _ahead = spare::reserve_for_the_first().unwrap();
+        let program = program();
+        let leaves = |bytes| lock().taken = SHARED_HEAP_BYTES - bytes;
+        leaves(LARGE_AFTER_STOP);
+        program.gets_room_to_stop(0, false);
+        assert!(to_stop::has_the_turn(program.slot));
+        assert!(!spare::is_going());
+        assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_some());
+        leaves(LARGE_AFTER_STOP - PIECE);
+        assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_none());
+        // A run that waits for room gets its share first.
+        leaves(LARGE_AFTER_STOP + PIECE);
+        lock().awaited = 2 * PIECE;
+        assert!(Room::ahead(ENOUGH_FOR_A_SPARE).is_none());
+    }
+
+    /// Others can need the turn to take machine code in the time that this one waits for another turn.
+    #[test]
+    fn whoever_waits_to_go_past_its_share_keeps_nobody_from_machine_code() {
+        if !is_alone(
+            "heap::tests::whoever_waits_to_go_past_its_share_keeps_nobody_from_machine_code",
+        ) {
+            return;
+        }
+        let [program, other] = [(); 2].map(|()| share(64 * MIB, Held::default()));
+        other.account.javascript.fill_to_the_mark_for_tests();
+        let takes = |share: &Share| code::wait_for_room(share.slot, &Cell::new(Duration::ZERO));
+        assert!(takes(&program) && !takes(&other));
+        to_stop::tests::has_the_turn_for_long(SLOTS - 1);
+        program.time_to_wait_to_stop.set(Duration::ZERO);
+        program.gets_room_to_stop(0, false);
+        assert!(takes(&other));
     }
 
     /// V8 collects garbage before it asks, and a run can end by then. The next isolate for its state waits for the end of the turn.

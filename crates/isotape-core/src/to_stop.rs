@@ -126,6 +126,11 @@ impl Line {
     }
 }
 
+/// See [`heap::get_ready`](crate::heap::get_ready).
+pub(crate) fn get_ready() {
+    drop(line());
+}
+
 /// Whether the program in this slot has the turn now. It gets it if nobody has it, and if nobody else is to have it first.
 pub(crate) fn takes(slot: usize, tenant: u32) -> bool {
     let mut line = line();
