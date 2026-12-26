@@ -81,8 +81,12 @@ test("a tenant that fills its process costs no other its run, and the service go
   `);
   const lines = stdout.trimEnd().split("\n");
   assert.equal(lines.length, 5, stdout + stderr);
+  // It meets the limit of its own, where an eighth of all is left. If the service takes a little more just then, isotape may come before
+  // Linux, for a process with more than half. In both cases it is this process and no other.
+  const alone = "It wanted more memory than one process may have here now, \\d+ MiB, and Linux ended it\\. No other process was ended";
+  const short = "The machine or its container is short of memory, and Linux counts \\d+ MiB for this process";
   for (const line of lines.slice(0, 3)) {
-    assert.match(line, /^lost .*It wanted more memory than one process may have here now, \d+ MiB, and Linux ended it\. No other process was ended/);
+    assert.match(line, new RegExp(`^lost isotape ended the worker process\\. (${alone}|${short})`));
   }
   assert.deepEqual(lines.slice(3), ["ok", String(700 * MIB)]);
   assert.equal(stderr, "");
