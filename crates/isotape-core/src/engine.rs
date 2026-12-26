@@ -25,6 +25,7 @@ pub const V8_FLAGS: &[&str] = &[
     // If that is full, such a thread can neither stop the program nor ask us for room, and V8
     // ends the process. On the thread of the run both work. Cost: the program waits for its
     // compiler. https://github.com/rifty-labs/isotape/issues/15
+    // Why it stays, and what would change that: docs/decisions.md, "V8 compiles hot functions on the program's own thread".
     "--no-concurrent-recompilation",
     "--no-concurrent-sparkplug",
     // By default V8 also goes by time. From 95% of the limit on it looks whether the program got
