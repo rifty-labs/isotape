@@ -404,6 +404,19 @@ test("a shared read of a damaged file leads to one setup, and the waiter reads t
   assert.equal(await prepare(), "kept");
 });
 
+/** Pause after checking the worker and before replacing the state file. */
+function pauseWrite(t: TestContext) {
+  const writing = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const { readdir } = files;
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    writing.resolve();
+    await proceed.promise;
+    return readdir(path);
+  }) as typeof readdir);
+  return { writing, proceed };
+}
+
 test("a new call after a repair sees the new file even while another still reads the old one", async (t) => {
   const { directory, start, get } = keeper(t);
   const service = start();
@@ -413,14 +426,7 @@ test("a new call after a repair sees the new file even while another still reads
   assert.equal(await prepare(), "kept");
   truncateSync(file, 100);
   // Before the repair takes the place of the damaged file, start another read of it.
-  const writing = Promise.withResolvers<void>();
-  const proceed = Promise.withResolvers<void>();
-  const { readdir } = files;
-  replaceInFiles(t, "readdir", (async (path: string) => {
-    writing.resolve();
-    await proceed.promise;
-    return readdir(path);
-  }) as typeof readdir);
+  const { writing, proceed } = pauseWrite(t);
   const repair = prepare();
   await writing.promise;
   const read = overlapReads(t, file);
@@ -473,6 +479,59 @@ test("a read that spans the whole repair after a worker update uses the repaired
   allowRead.resolve();
   assert.equal(await second, "kept");
   assert.deepEqual(next.sort(), ["kept", "set up"]);
+});
+
+test("a write by the previous worker does not make equal calls set up twice on the new one", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const { writing, proceed } = pauseWrite(t);
+  const previous = prepare();
+  await writing.promise;
+  writeFileSync(program, "new worker");
+  const read = overlapReads(t, file);
+  const next = Promise.all([prepare(), prepare()]);
+  await Promise.all([read.first, read.both]);
+  proceed.resolve();
+  assert.equal(await previous, "set up");
+  read.resume();
+  assert.deepEqual((await next).sort(), ["kept", "set up"]);
+  assert.equal(await prepare(), "kept");
+});
+
+test("equal calls still share a setup when the previous worker leaves no file", time, async (t) => {
+  const { program, start, get } = keeper(t);
+  const service = start();
+  const begun = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Prepared>();
+  const previous = service.get(readPrepareOptions({ trustedCode: "one" }), () => {
+    begun.resolve();
+    return finish.promise;
+  });
+  await begun.promise;
+  writeFileSync(program, "new worker");
+  const { open } = files;
+  const missing = Promise.withResolvers<void>();
+  replaceInFiles(t, "open", async (path, ...more) => {
+    try {
+      return await open(path, ...more);
+    } catch (error) {
+      if (String(path).endsWith(".state")) {
+        // Let both calls observe the miss before the old setup ends.
+        setImmediate(missing.resolve);
+      }
+      throw error;
+    }
+  });
+  const prepare = () => get({}, () => {}, service);
+  const next = Promise.all([prepare(), prepare()]);
+  await missing.promise;
+  finish.resolve({ bytes, output });
+  await previous;
+  assert.deepEqual((await next).sort(), ["kept", "set up"]);
 });
 
 test("close with cancellation ends both prepares during a shared read", time, async (t) => {

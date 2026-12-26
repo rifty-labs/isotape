@@ -59,7 +59,7 @@ export class Keeper {
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, ReturnType<typeof read>>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
-  readonly #pending = new Map<string, { calls: number; finished: number; making?: Promise<void> }>();
+  readonly #pending = new Map<string, { calls: number; writes: number; making?: Promise<string> }>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -92,33 +92,29 @@ export class Keeper {
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
-    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, finished: 0 }));
+    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0 }));
     pending.calls++;
-    const { finished } = pending;
-    let ours: Promise<void> | undefined;
+    let ours: Promise<string> | undefined;
     try {
-      let found = await this.#find(file, key, worker);
-      if (found !== undefined) return found;
-      if (pending.making !== undefined || pending.finished !== finished) {
-        // Only once: a setup that takes long to fail would else keep all equal calls one after the other.
-        if (pending.making !== undefined) await pending.making;
-        found = await this.#find(file, key, worker);
+      for (;;) {
+        const { writes } = pending;
+        const found = await this.#find(file, key, worker);
         if (found !== undefined) return found;
+        // A previous worker's setup says nothing about this one. Equal calls still take turns.
+        if (pending.making !== undefined && (await pending.making) !== worker) continue;
+        // Look again only for a new file. A failed setup must not delay equal calls one after the other.
+        if (pending.writes === writes) break;
       }
       const made = this.#make(directory, file, key, worker, setUp);
       ours = made.then(
-        () => {},
-        () => {},
+        () => worker,
+        () => worker,
       );
       pending.making = ours;
       return await made;
     } finally {
       if (--pending.calls === 0) this.#pending.delete(key);
-      else if (ours !== undefined && pending.making === ours) {
-        // Readers already here must look again. Later calls have no reason to wait for this setup.
-        pending.finished++;
-        delete pending.making;
-      }
+      else if (ours !== undefined && pending.making === ours) delete pending.making;
     }
   }
 
@@ -198,6 +194,7 @@ export class Keeper {
         await write(file, text, state);
         // A call waiting for this write must not join a read of the old file.
         this.#reading.delete(file);
+        this.#pending.get(head.key)!.writes++;
       });
       this.#lastWrite = written.catch(() => {});
       return written;
