@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "isotape-bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "isotape-core",
  "isotape-protocol",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "isotape-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "isotape-protocol",
  "libc",
@@ -294,14 +294,14 @@ dependencies = [
 
 [[package]]
 name = "isotape-protocol"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "isotape-sandbox"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "isotape-core",
  "libc",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "isotape-worker"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "isotape-core",
  "isotape-protocol",

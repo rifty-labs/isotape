@@ -1,7 +1,7 @@
 # API reference
 
-This API is being built. All methods work from this repository; there is no package to install. Not there yet: in
-programs, `Atomics.waitAsync` does not work; an error says so. For a first look, read the [README](../README.md).
+Not there yet: in programs, `Atomics.waitAsync` does not work; an error says so. For a first look, read the
+[README](../README.md).
 
 | You want to | Read |
 |---|---|

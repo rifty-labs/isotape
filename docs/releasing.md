@@ -4,7 +4,7 @@ For people who build them. What a user has to know is in the [README](../README.
 
 | Package | What is in it | Packed | Installed |
 |---|---|---|---|
-| `isotape` | the client, JavaScript and types; no dependencies but the two below | 0.2 MB | 0.6 MB |
+| `isotape` | the client, JavaScript and types; no dependencies but the two below | 0.2 MB | 0.7 MB |
 | `@isotape/linux-x64-gnu` | the worker for Linux | 19 MB | 55 MB |
 | `@isotape/darwin-arm64` | the worker for macOS | 17 MB | 48 MB |
 
@@ -12,6 +12,11 @@ The two are optional dependencies of the first, in exactly its version. A packag
 `cpu` and `libc` fit. No package has an install script, and nothing is downloaded later. When isotape is first used,
 `binary.ts` looks for the worker and refuses, by name, a system without one (`ISOTAPE_UNSUPPORTED_PLATFORM`) and a
 package that is missing, of another version, or may not be executed (`ISOTAPE_BROKEN_INSTALL`).
+
+The first has the README and `docs/` that a user needs. A link from them to a file that is not in the package leads
+to that file in the commit the package is made from, so that it fits the version one has. In the README all links to files
+do, because npmjs.com shows it and would lead to the newest file. Only `SECURITY.md` is always the newest.
+`release-files.ts` fails on a link to any other place in the files of this repository.
 
 `packages/packaging` makes them, and publishes nothing.
 
@@ -114,8 +119,8 @@ in, then start again: `npm stage list` shows the ids, and `npm stage reject <id>
 
 ### Switching on the last step
 
-**Each step here is for the owner of the project to do, by hand,** but for the pull requests in steps 4 and 9. Step 1 and the
-protection of `main` in step 3 are done, nothing else, and no name is reserved. The order matters.
+**Each step here is for the owner of the project to do, by hand,** but for the pull requests in steps 4 and 9. Steps 1 and 4 and
+the protection of `main` in step 3 are done, nothing else, and no name is reserved. The order matters.
 
 1. The repository is public. **Done.** For a private one npm writes
    [no provenance](https://docs.npmjs.com/trusted-publishers), the proof of which commit a package was built from.
@@ -129,10 +134,8 @@ protection of `main` in step 3 are done, nothing else, and no name is reserved. 
    - An environment `npm`, with a required reviewer, and only the branch `main` allowed. Switch off "Allow administrators to
      bypass configured protection rules", which is on at first. With two maintainers or more, also prevent
      self-review; a single one approves their own start.
-4. What says that there is no package goes out, because both files are in it: in `README.md` "There is no package to
-   install", "The examples below run from this repository" and, under "Install", "Not yet: nothing is published"; in
-   `docs/api.md` "All methods work from this repository; there is no package to install". What the two say does not work yet
-   stays as long as it is true. The version becomes the first one, as in step 1 of "A release".
+4. `README.md` and `docs/api.md` no longer say that there is no package, because both are in it, and the version is the
+   first one, `0.1.0`. **Done.**
 5. The three names on npm. The workflow cannot do this: it needs a trusted publisher, and
    [the package has to exist](https://docs.npmjs.com/cli/v11/commands/npm-trust) before it can have one. So start `Release`
    on `main`, take the artifact `release`, and on your own machine, with npm 11.15 or newer, run
@@ -142,14 +145,23 @@ protection of `main` in step 3 are done, nothing else, and no name is reserved. 
    environment `npm`, and the right to stage only. Go on at once: one that has published nothing within 2 days expires. npm
    does not say whether handing in counts as that, so approve the first version (step 9) within the 2 days too. One that
    has expired can be neither used nor changed: delete it in the settings of the package on npm and make a new one.
+
+   The same as a command, for each package. It is from [npm's documentation](https://docs.npmjs.com/cli/v11/commands/npm-trust),
+   and **nobody has tried it against npm yet**:
+
+   ```sh
+   npm trust github <package> --repo rifty-labs/isotape --file release.yml --env npm --allow-stage-publish
+   ```
 7. Reject the three versions from step 5, as above: `npm stage list`, then `npm stage reject <id>` for each. The same
    version can then be handed in again.
 8. On npm, for each of the three packages, under "Publishing access": "Require two-factor authentication and disallow
    tokens". At first npm also takes a token that needs no second factor. The trusted publisher goes on working.
 9. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
-   first version to npm, with provenance, and you approve it. Then a last pull request: the first paragraph of `SECURITY.md`
+   first version to npm, with provenance, and you approve it. Click each link of the README on npmjs.com once. Then a last
+   pull request: the first paragraph of `SECURITY.md`
    says which version gets the fixes, in place of "There is no release of isotape yet", and here and in `release.yml` it no longer says
-   that nothing is published and that `hand-in` is off.
+   that nothing is published, that no name is reserved and that `hand-in` is off. What is marked as not tried or not seen yet
+   says what came of it: `npm trust` in step 6, and reading the environment in `hand-in`.
 
 ### Who could publish without that
 

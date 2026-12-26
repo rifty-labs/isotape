@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { rustNotices, thirdPartyNotices } from "./licences.ts";
 import { DOCUMENTS, withLinksOutside } from "./links.ts";
-import { releaseVersion, REPOSITORY, workerVersion } from "./version.ts";
+import { releaseCommit, releaseVersion, REPOSITORY, workerVersion } from "./version.ts";
 
 const HERE = join(REPOSITORY, "packages/packaging");
 const DIST = join(HERE, "dist");
@@ -23,6 +23,8 @@ const common = {
   version,
   license: "MIT",
   repository: { type: "git", url: "git+https://github.com/rifty-labs/isotape.git" },
+  homepage: "https://github.com/rifty-labs/isotape#readme",
+  bugs: "https://github.com/rifty-labs/isotape/issues",
 };
 
 rmSync(DIST, { recursive: true, force: true });
@@ -40,12 +42,14 @@ function mainPackage(): void {
     stdio: "inherit",
   });
   copy(folder, ...DOCUMENTS);
+  const commit = releaseCommit();
   for (const file of DOCUMENTS) {
-    writeFileSync(join(folder, file), withLinksOutside(readFileSync(join(folder, file), "utf8"), file, DOCUMENTS));
+    writeFileSync(join(folder, file), withLinksOutside(readFileSync(join(folder, file), "utf8"), file, DOCUMENTS, commit));
   }
   pack(folder, {
     name: "isotape",
     description: "Runs JavaScript you do not trust, in V8 isolates outside your service's process, with hard limits",
+    keywords: ["sandbox", "untrusted code", "javascript", "v8", "isolate", "vm", "ai agent"],
     ...common,
     type: "module",
     exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } },
