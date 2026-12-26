@@ -883,16 +883,19 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
 fn a_worker_that_starts_when_the_service_has_nearly_all_ends_and_not_the_service() {
     let name = "a_worker_that_starts_when_the_service_has_nearly_all_ends_and_not_the_service";
     let Some(group) = inside() else {
-        return Case::new("nearly", 400).run(name);
+        Case::new("nearly", 400).run(name);
+        let case = Case::new("nearly-common", 400);
+        // The two that always are, and the common one, where a worker has no limit of its own.
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
     };
     let program = takes("nearly");
     let mut starter = Starter::new(&program);
-    seat_of(&starter);
     let left = 14 * MIB;
     let used: u64 = read(group.join("memory.current")).parse().unwrap();
     let has = vec![1_u8; (400 * MIB - left - used) as usize];
     looks(&group, 2);
-    let mut worker = starter.start_without_answers(1);
+    let (mut worker, _) = start_and_hear(&mut starter, 1);
     // It ends before it has said anything, or for the first that it takes.
     let _ = worker.waiting("stdin").write_all(b"200 hidden\n");
     let mut said = Vec::new();
