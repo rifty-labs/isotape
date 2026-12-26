@@ -145,7 +145,7 @@ What to choose for `keepReady`, and what it costs:
 | `'everything'` | one idle process, with one environment loaded | the same as with `'auto'`, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top. It stays until the process ends, unless [others need its place](memory.md#how-does-an-environment-stay-loaded) | nearly every run needs the same large environment |
 
 The idle process has one isolate ready too, without an environment and for the default `heapMiB` and `buffersMiB`. It
-takes 1.3 MiB of that process, as we measured. If the first run of a new tenant is like that, it need not make its own.
+takes 1.4 MiB of that process, as we measured. If the first run of a new tenant is like that, it need not make its own.
 If not, the isolate goes after that run. An environment that is loaded there takes its place.
 
 With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever `keepReady` says. When the

@@ -816,7 +816,7 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
 
 - **Before the first run** the [spare process](api.md#processes-and-keepready) makes one as it starts, for a run without
   an environment and with the default `heapMiB` and `buffersMiB`. Any run like that finds it, until the first run in the
-  process is over, or if several go on at once, the first of them to end. Then it goes if nobody took it. It took 1.3 MiB
+  process is over, or if several go on at once, the first of them to end. Then it goes if nobody took it. It took 1.4 MiB
   as we measured, in that one process. A tenant whose first run is of another kind has that much more in its process
   while it goes on, not in the limits of the run. If the spare process [loads an
   environment](#how-does-an-environment-stay-loaded), that takes its place.
