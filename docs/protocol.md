@@ -932,3 +932,23 @@ errors. Whole and damaged ones go through both languages in `tests/differential.
 
 `-s none` lets it build with the stable compiler. The crate has no `unsafe` code for a sanitizer to
 look into.
+
+### Running one Rust test
+
+A name filter alone still builds the other test binaries in the package. For a local check,
+select the binary too. For example, from the repository root, run this test in
+`crates/isotape-protocol/tests/messages.rs` with
+
+```sh
+cargo test --locked -p isotape-protocol --test messages -- --exact messages_of_the_service_are_read
+```
+
+Check that the named test ran and passed. A misspelled filter can exit successfully with zero
+tests. For a unit test in the library, use `--lib` in place of `--test messages` and give
+the full name including its modules. Keep the requested profile and features. When the change
+affects other binaries, run those too.
+
+For a queued build or a long test, keep the job handle and wait for its completion event when
+the runner offers one. Check the exit status and the final output. Repeated sleeps followed by
+a log read keep you waiting after the job finishes and can hide a failed exit. The same applies
+to a command that waits for a build slot. Leave it in the queue once.
