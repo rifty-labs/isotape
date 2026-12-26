@@ -23,6 +23,10 @@ const SEGMENT: usize = 256;
 /// `src/wasm/wasm-limits.h`.
 const MOST_ENTRIES: usize = 1_000_000;
 
+/// The same for the name of a function: 48 for a place in a map, and 8 to 32 in a list that V8 makes of it, depending on how far apart the
+/// numbers of the functions are. That can be 80, and then what a program may have past its bound for a moment covers the rest.
+const NAME: usize = 64;
+
 /// What V8 keeps for each byte of a section. The entries of most kinds can be tiny.
 fn per_byte(section: u8) -> usize {
     match section {
@@ -85,7 +89,7 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
         let Some(len) = rest.number() else { break };
         // V8 reads a section that is longer than the module up to its end.
         let section = rest.take(len as usize);
-        let factor = if id == CUSTOM {
+        let kept = if id == CUSTOM {
             custom(section)
         } else {
             let entries = Reader(section).number().unwrap_or(0) as usize;
@@ -98,11 +102,9 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
                 let functions = entries.min(section.len());
                 size.functions = size.functions.saturating_add(functions);
             }
-            per_byte(id)
+            section.len().saturating_mul(per_byte(id))
         };
-        size.kept = size
-            .kept
-            .saturating_add(section.len().saturating_mul(factor));
+        size.kept = size.kept.saturating_add(kept);
         if id == TYPES {
             // With its length: the same bytes cut into other sections are other types, of another weight.
             types.write_usize(section.len());
@@ -129,17 +131,42 @@ pub(crate) fn imports(module: &[u8]) -> usize {
     0
 }
 
-/// V8 makes tables from the names of functions and from hints for the compiler. Others, such as
+/// What V8 keeps of a section for tools. It makes tables from the names of functions and from hints for the compiler. Others, such as
 /// what debuggers need, stay bytes.
+///
+/// Of hints it keeps a map for each function that has a part of its own there, also if that is empty. In a section with more than some
+/// thousand functions such a part has 4 bytes or more, and takes some 100. That is so for hints about branches, the only ones that V8 reads
+/// without `--wasm-compilation-hints`. The targets of calls would need some 40 for each byte.
 fn custom(section: &[u8]) -> usize {
     let mut reader = Reader(section);
     let len = reader.number().unwrap_or(0) as usize;
     let name = reader.take(len);
-    if name == b"name" || name.starts_with(b"metadata.") {
-        8
+    if name == b"name" {
+        section
+            .len()
+            .saturating_add(count_names(reader).saturating_mul(NAME))
+    } else if name.starts_with(b"metadata.") {
+        section.len().saturating_mul(32)
     } else {
-        1
+        section.len()
     }
+}
+
+/// How many names of functions there are, or more, if we do not understand it. V8 makes a map of them at the first `stack` of an error that
+/// has a function of the module in it. It takes the first part with such names, and reads on to the end of the section, whatever length the
+/// part says it has. See `DecodeFunctionNames` in its `src/wasm/module-decoder.cc`.
+fn count_names(mut reader: Reader) -> usize {
+    const OF_FUNCTIONS: u8 = 1;
+    while let Some(kind) = reader.byte() {
+        let Some(len) = reader.number() else { break };
+        if kind == OF_FUNCTIONS {
+            let claimed = reader.number().unwrap_or(0) as usize;
+            // Each has a number and a length.
+            return claimed.min(reader.0.len() / 2);
+        }
+        reader.take(len as usize);
+    }
+    0
 }
 
 /// How many types the section defines, and for how many bytes more they count than they have. If we do not understand it, as many types
@@ -284,6 +311,26 @@ mod tests {
         assert_eq!(count_types(b"\x01\x5d\x00\x00\x00\x00"), (3, 0));
         assert_eq!(count_types(b"\x05\x5f\x00\x5f\x00"), (2, 0));
         assert_eq!(count_types(b"\x01\x5f\x00\x5f\x00"), (2, 0));
+    }
+
+    #[test]
+    fn names_of_functions_count_each() {
+        let kept = |parts: &[u8]| {
+            let section = [b"\x04name", parts].concat();
+            size(&module(&[(CUSTOM, &section)])).kept - 2 * section.len()
+        };
+        let none = kept(b"");
+        // The name of the module, and those of two functions: one is empty.
+        assert_eq!(
+            kept(b"\x00\x02\x01m\x01\x06\x02\x00\x01f\x01\x00"),
+            none + 2 * NAME
+        );
+        // V8 reads on to the end of the section, however short the part says it is.
+        assert_eq!(kept(b"\x01\x00\x02\x00\x00\x01\x00"), none + 2 * NAME);
+        // It says it has more than there is room for, and ends too early.
+        assert_eq!(kept(b"\x01\x7f\x7f\x00\x00\x01\x00"), none + 2 * NAME);
+        // V8 makes nothing of the names of other things before somebody debugs.
+        assert_eq!(kept(b"\x04\x05\x02\x00\x00\x01\x00"), none);
     }
 
     /// What V8 compiles for such a type is larger than for as many parameters.

@@ -335,6 +335,15 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             "names",
             "T0, F0, section(10, [1, 2, 0, 0x0b]), section(0, [4, 110, 97, 109, 101], section(1, leb(n), times(n, [0, 0])))",
         ),
+        (
+            "hints for functions",
+            "section(0, [25], HINTS, leb(n), noHints(n))",
+        ),
+        // Sizes between those: each kind is tried only with twice as many as before.
+        (
+            "hints for more functions",
+            "section(0, [25], HINTS, leb(1.6 * n), noHints(1.6 * n))",
+        ),
     ];
     // Each in a process of its own, as many at a time as there are threads for tests of a small machine.
     std::thread::scope(|threads| {
@@ -343,6 +352,19 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
                 for (kind, sections) in part {
                     let source = script(&format!(
                         "const vec = (id, entry) => section(id, leb(n), times(n, entry));
+                         const HINTS = Array.from('metadata.code.branch_hint', (letter) => letter.charCodeAt());
+                         // For each function its number, one after the other, and that it has none.
+                         const noHints = (n) => {{
+                           const all = new Uint8Array(5 * n);
+                           let at = 0;
+                           for (let i = 0; i < n; i++) {{
+                             let rest = i;
+                             for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+                             all[at++] = rest;
+                             at++;
+                           }}
+                           return all.subarray(0, at);
+                         }};
                          let n = 1000, error;
                          while (!error && n < 2e7) {{
                            const bytes = wasm({sections});
@@ -369,6 +391,62 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             });
         }
     });
+}
+
+/// V8 makes a map of the names of functions when an error is first asked for its `stack` with such a function in it, long after it has
+/// made the module.
+#[test]
+fn names_of_functions_cost_no_thread() {
+    // V8 reads all of them, whatever length the part with them says it has.
+    let cases = [
+        (6e6, "names.length", true),
+        (6e6, "0", true),
+        (3.4e6, "names.length", false),
+    ];
+    for (names, len, is_refused) in cases {
+        let source = script(&format!(
+            "const all = new Uint8Array(5 * {names});
+             let at = 0;
+             for (let i = 0; i < {names}; i++) {{
+               let rest = i;
+               for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+               all[at++] = rest;
+               // An empty name.
+               at++;
+             }}
+             const names = cat(leb({names}), all.subarray(0, at));
+             const module = attempt(() => new WebAssembly.Module(wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]),
+               section(7, [1, 1, 102, 0, 1]), section(10, [1, 4, 0, 0x10, 0, 0x0b]),
+               section(0, [4, 110, 97, 109, 101, 1], leb({len}), names))));
+             if (typeof module === 'string') {{
+               module.split(':')[0];
+             }} else {{
+               let stack;
+               const get = () => {{ stack = new Error('x').stack }};
+               const {{ exports }} = new WebAssembly.Instance(module, {{ '': {{ '': get }} }});
+               // These take a good part of what a program may have beside the names.
+               const kept = [];
+               for (let i = 0; i < 6e5; i++) kept.push(new ArrayBuffer(1));
+               exports.f();
+               typeof stack;
+             }}"
+        ));
+        // It fails if the process has gone.
+        let ended = hostile_job(&Job {
+            heap_mib: 1000,
+            buffers_mib: 1000,
+            ..Job::script(&source)
+        });
+        if is_refused {
+            ended.assert_value(r#""RangeError""#);
+        } else {
+            let is_fine = match &ended.outcome {
+                Outcome::Ok(kind) => *kind == string("string"),
+                outcome => *outcome == Outcome::Limit("memory"),
+            };
+            assert!(is_fine, "{ended:?}");
+        }
+    }
 }
 
 /// Each way to a module counts, those that only check one too.

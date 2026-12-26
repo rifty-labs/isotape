@@ -663,16 +663,20 @@ for this, unless there are more than 3 GiB. For [the whole process](api.md#a-who
 does not hold. In the default placement all programs of a process are one tenant's. In rare cases a program can also end
 because of others through the [heaps](#others-had-a-part-in-it) of a process, with `'memory'`.
 
+**A small block counts with all that it takes.** V8 asks for this memory in blocks, and its allocator keeps some bytes of
+its own in each and rounds up to 16. So on average a block of 100 bytes counts as 112, and one of a single byte as 16. That matters
+only for a program that makes V8 take millions of them.
+
 ### What do objects of `Temporal` take?
 
-**Short:** a program can keep about 1.8 million of the smallest at a time, and those that it drops do not end it.
+**Short:** a program can keep about 1.5 million of the smallest at a time, and those that it drops do not end it.
 
-V8 keeps a part of each object of `Temporal` outside the heap, and that counts as working memory: some 150 bytes for a
-`Temporal.PlainTime`, and 240 for a `Temporal.Duration`. So 256 MiB are enough for about 1.8 million of the first or 1.1
+V8 keeps a part of each object of `Temporal` outside the heap, and that counts as working memory: some 175 bytes for a
+`Temporal.PlainTime`, and 250 for a `Temporal.Duration`. So 256 MiB are enough for about 1.5 million of the first or 1
 million of the second, if the `heapMiB` has room for the rest of them, some 30 bytes each. A program that needs more can
 keep numbers or texts, and make the objects when it works with them.
 
-- **About half of it is in pages of 128 KiB,** and V8 cannot give one back while a single object in it is still in use.
+- **A good part of it is in pages of 128 KiB,** and V8 cannot give one back while a single object in it is still in use.
   Each page counts in full. So a program that made very many and has kept a few of each thousand still holds much.
 - **What a program drops is no reason to end it.** V8 frees nothing in these pages before it collects all garbage, and
   is in no hurry to do so. So when a program is past 256 MiB with them, isotape first asks V8 to collect, and ends the

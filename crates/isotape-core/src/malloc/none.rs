@@ -11,6 +11,10 @@ pub(super) fn size(_: *mut c_void) -> usize {
     0
 }
 
+pub(super) fn takes(size: usize) -> usize {
+    size
+}
+
 /// The system's own business: glibc and macOS have such caches.
 pub(super) fn cache_per_thread() -> bool {
     true
