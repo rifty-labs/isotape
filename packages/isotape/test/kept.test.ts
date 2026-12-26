@@ -2574,6 +2574,80 @@ test("a second read of the same file cannot use the worker check of its repair",
   assert.equal(hashes, 3);
 });
 
+test("a failed worker check covers every version read while another pool writes", time, async (t) => {
+  const { cacheDirectory, worker, service } = workerCopies(t);
+  const writing = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const { readdir, lstat, open } = files;
+  let first = true;
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    if (first) {
+      first = false;
+      writing.resolve();
+      await proceed.promise;
+    }
+    return readdir(path);
+  }) as typeof readdir);
+  const other = service();
+  const replacement = other();
+  await writing.promise;
+  const seed = service();
+  await seed();
+  const file = fileIn(cacheDirectory);
+  const copy = worker + ".copy";
+  copyFileSync(workerBinary(), copy);
+  selectWorker(worker, copy);
+  const prepare = service();
+  const joined = Promise.withResolvers<void>();
+  const checking = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const secondRead = Promise.withResolvers<void>();
+  let reads = 0;
+  let hashes = 0;
+  let delayed = false;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && !delayed) {
+      delayed = true;
+      joined.resolve();
+      await resume.promise;
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === worker && ++hashes <= 2) {
+      checking.resolve();
+      await secondRead.promise;
+      rmSync(worker);
+      try {
+        return await open(path, ...more);
+      } finally {
+        selectWorker(worker, copy);
+      }
+    }
+    const handle = await open(path, ...more);
+    if (path === file && ++reads === 1) await joined.promise;
+    else if (path === file && reads === 2) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        setImmediate(secondRead.resolve);
+      };
+    }
+    return handle;
+  });
+  // Hold one caller on the first file while a third caller reads the replacement.
+  const pair = [prepare(), prepare()];
+  await checking.promise;
+  proceed.resolve();
+  await replacement;
+  const repair = await prepare();
+  resume.resolve();
+  assert.deepEqual(await Promise.all(pair), [repair, repair]);
+  assert.deepEqual(await prepare(), repair);
+  assert.equal(hashes, 3);
+});
+
 test("a rejected read cannot make an older file evict a newer setup", time, async (t) => {
   const { cacheDirectory, worker, service } = workerCopies(t);
   const seed = service();

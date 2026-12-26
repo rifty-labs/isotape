@@ -18,11 +18,14 @@ another pool. The probe counted 0, 15 and 31 such checks respectively, up from z
 31 joined after the first reader updated the file times, the 32 callers used 61 metadata checks and
 14 pieces in two buffers. After another identity change a caller reads independently. A shared read
 that fails can also check for the file and retry once. The original read checks its open handle as before, now with full-size file numbers.
-Each pool with a cache now has three maps instead of one. The map of pending setups now tracks calls
-by the resolved file path. Two more maps track reads in progress and worker identities. Each read adds
-a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
-Calls for the same file share one small record until the last one ends. It counts saved or recovered files separately from
-completed setups. A failed write prompts one fresh check for another pool's file. Repeated failed
+Each pool with a cache has two maps instead of one. One tracks pending setups by resolved file
+path, the other worker identities. Each pending file has a record for its calls and a record for
+its reads. The latter holds the active read and replaces the separate map of reads on `937059eb`.
+When a setup finishes while other calls are still active, the next reads get a fresh record.
+A check for a repair during the directory scan also uses a separate record. Each read adds a record
+and promises for recovery and cleanup. Each hit gets a shallow copy of the output.
+The file tracks saved or recovered states separately from completed setups.
+A failed write prompts one fresh check for another pool's file. Repeated failed
 writes by the same worker do not each make that caller read the damaged file again.
 Only if several setups overlap does the pool allocate a set to track the earlier ones until they end.
 After two checks of a damaged file, each further failed write that overlaps the lookup can cost
@@ -112,12 +115,19 @@ once more and retry the hash once if the identity still matches. All callers,
 including the first, get the same result. Each hash operation has one promise
 for this decision. Joining it creates no separate retry promise. Reads keep
 a reference to the 32-byte digest already computed when checking the file.
-If the worker check fails, the pending file records this digest and the count
-of completed setups in a weak map keyed by worker. This adds a map only on
-failure and a record per failed check. It needs no copy of the state or extra
-hash of the file. A caller reading the same bytes before the repair finishes
-can then wait for that repair. A different file from another pool can still
-pass its own check. Ordinary warm hits need no worker hash or extra map.
+Only a failed worker check creates a weak map for the reads and a set for
+that worker. The set remembers each rejected digest as 64 hexadecimal
+characters. Recording and comparing these values needs no state copy or
+extra file hash. Older callers keep their checks until they finish. Later
+reads after a setup start with none. Ordinary warm hits do not use this map
+or convert digests to strings.
+
+Another pool can replace the file during a worker check. With two callers for
+each of eight versions and two failed worker opens, the 16 callers got eight
+different outputs on `937059eb`. Here all 16 got the single repair and the
+next call got the same output. Counting the next hit, local state opens fell
+from 17 to 10, with three worker opens and one local write on both sides.
+With two and four versions, opens fell from five to four and nine to six.
 
 With eight calls for one saved file, the first worker open saw a different
 program. Main ran one new setup. On `b940310b`, one caller ran setup and
@@ -149,13 +159,16 @@ read made no update and the newer state was still a hit. Both versions made
 three state opens and three worker opens for the two callers. Including the
 next call for the newer state, writes fell from two to one.
 
-When a different worker identity matches by build, a read now looks up the
-pending file before updating the time. If a previous check failed for these
-bytes, it leaves the update to the caller that accepts them. Ordinary hits
-on the original worker skip this lookup. In a separate check with eight
-calls and a failed write, accepting the surviving file took one extra open
-(four instead of three) and one time update instead of two. The next hit
-still updated the time with a single open.
+When a different worker identity matches by build, a read checks for an
+earlier rejection before updating the time. If the check failed for those
+bytes, the caller that accepts them handles the update. Ordinary hits on
+the original worker skip this lookup. In a separate check with eight calls,
+the second read finished after the write. A successful write took four state
+opens and two time updates, up from three and one on `937059eb`. Reads
+that started on opposite sides of a completed setup can now open the file
+separately. If the write failed, using the surviving state took three opens
+instead of four, with one update on both sides. The next hit still updated
+the time with a single open.
 
 With eight callers returning to eight different saved setups, `cb038e1c`
 overwrote all eight. Main and this revision kept all eight. The whole group,
