@@ -210,16 +210,15 @@ impl Mapping {
     }
 }
 
-#[cfg(test)]
-#[cfg(feature = "ptrcomp")]
-mod tests {
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
     use isotape_protocol::Violation;
 
     use super::*;
-    use crate::malloc::PRETENDED_OF_POOL;
+    use crate::malloc::{Account, PRETENDED_OF_POOL};
     use crate::process::Place;
     use crate::run::tests::is_alone;
     use crate::{Limits, Lost, Outlet, Program};
@@ -228,7 +227,7 @@ mod tests {
     const MIB: usize = 1 << 20;
 
     /// From now on `bytes` are taken, or a little more.
-    fn pretend(bytes: usize) {
+    pub(crate) fn pretend(bytes: usize) {
         PRETENDED_OF_POOL.store(0, Ordering::Relaxed);
         PRETENDED_OF_POOL.store(bytes - malloc::pool_used(), Ordering::Relaxed);
     }
@@ -244,6 +243,17 @@ mod tests {
         let closed = pipe.map(|end| unsafe { libc::close(end) });
         assert_eq!(closed, [0; 2]);
         written == 1
+    }
+
+    /// Whether the page is somebody's, open or closed: else the system gives it to whoever asks for this place.
+    fn is_taken(page: *mut c_void) -> bool {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: a new page. The system goes elsewhere if this place is not free.
+        let got = unsafe { libc::mmap(page, 1, libc::PROT_NONE, flags, -1, 0) };
+        assert_ne!(got, libc::MAP_FAILED);
+        // SAFETY: just taken.
+        assert_eq!(unsafe { libc::munmap(got, 1) }, 0);
+        got != page
     }
 
     #[test]
@@ -305,9 +315,13 @@ mod tests {
                 data.wrapping_byte_add(open),
             ];
             assert_eq!(places.map(|at| is_open(at)), [false, true, true, false]);
+            let closed = [data.wrapping_byte_sub(page), data.wrapping_byte_add(open)];
+            assert_eq!(closed.map(is_taken), [true; 2]);
             // SAFETY: from `allocate`, once.
             unsafe { free(&taken, data, len) };
             assert_eq!(places.map(|at| is_open(at)), [false; 4], "{len}");
+            // They were its own, and not of somebody beside it.
+            assert_eq!(closed.map(is_taken), [false; 2], "{len}");
         }
         // The system has no such range.
         assert!(allocate(&taken, 1 << 60, true).is_null());
@@ -378,6 +392,36 @@ mod tests {
         fn broken(&self, violation: Violation) -> ! {
             panic!("{violation}")
         }
+    }
+
+    /// V8 can take its blocks in one long call, in which nothing else wakes the watchdog.
+    #[test]
+    fn a_block_of_v8_is_enough_to_notice() {
+        if !is_alone("addresses::tests::a_block_of_v8_is_enough_to_notice") {
+            return;
+        }
+        let (says, said) = mpsc::channel();
+        let sleeps = "export default await new Promise((done) => setTimeout(done, 20_000))";
+        // The watchdog looks by itself when one of them may be over: long after the program has ended.
+        let limits = Limits {
+            cpu_time: Duration::from_secs(60),
+            wall_time: Duration::from_secs(60),
+            ..Limits::default()
+        };
+        let _run = crate::start(Program::new(sleeps).limits(limits), Says(says)).unwrap();
+        while crate::watchdog::how_many_wait() == 0 {
+            std::thread::yield_now();
+        }
+        // When this is said the watchdog is through with its look, and sleeps after it.
+        pretend(NO_MORE_RUNS);
+        crate::watchdog::wake();
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        pretend(ALL_GO);
+        let account = Account::default();
+        malloc::hold(&account, 1);
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        let end = said.recv().unwrap();
+        assert!(end.starts_with("ended: \u{2}\u{4}"), "{end}");
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

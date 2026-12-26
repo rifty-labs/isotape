@@ -439,6 +439,25 @@ mod tests {
         assert!(!budget.is_last_try());
     }
 
+    /// Also if the limit has room for it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_buffer_there_is_no_place_for_is_refused_like_one_over_the_limit() {
+        if !is_alone(
+            "allocator::tests::a_buffer_there_is_no_place_for_is_refused_like_one_over_the_limit",
+        ) {
+            return;
+        }
+        addresses::tests::pretend(malloc::POOL);
+        let budget = Budget::new(1000);
+        let is_refused = || budget.allocate(100, true).is_null() && budget.used() == 0;
+        assert!(is_refused());
+        assert!(budget.is_last_try());
+        // The last time: what comes next is not about it.
+        assert!(is_refused());
+        assert!(!budget.is_last_try());
+    }
+
     #[test]
     fn a_huge_request_does_not_wrap_the_count() {
         let budget = Budget::new(usize::MAX);
