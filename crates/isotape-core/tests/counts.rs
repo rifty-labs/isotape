@@ -12,13 +12,15 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use common::{Ended, model::Model, program, state, string};
 use isotape_core::{BytesFile, Counts, Input, KeptText, Limits, Program, counts};
 
-/// Counts the pieces of memory with room for [`LARGE`] bytes.
+/// Counts all requests for memory and, separately, those of at least [`LARGE`] bytes.
 struct Counting;
 
 const LARGE: usize = 1 << 20;
+static PIECES: AtomicU32 = AtomicU32::new(0);
 static LARGE_PIECES: AtomicU32 = AtomicU32::new(0);
 
 fn note(size: usize) {
+    PIECES.fetch_add(1, Relaxed);
     if size >= LARGE {
         LARGE_PIECES.fetch_add(1, Relaxed);
     }
@@ -96,6 +98,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
 fn a_run_costs_what_is_written_here() {
     objects_that_were_made_alike_are_asked_for_their_names_once();
     objects_with_names_that_come_often_are_made_in_one_call();
+    quoting_a_string_takes_no_piece_per_escape();
 
     let plain = Counts {
         isolates: 1,
@@ -310,6 +313,17 @@ fn a_run_costs_what_is_written_here() {
     let code = "export default new Uint8Array(2 ** 20 + 1)";
     let (_, pieces) = cost(program(code), &bytes);
     assert_eq!(pieces, 1, "writing bytes");
+}
+
+fn quoting_a_string_takes_no_piece_per_escape() {
+    let before = PIECES.load(Relaxed);
+    let ended = common::run(r#"console.log(["'\\\t\n\r\u009f".repeat(1600)]); export default 1"#);
+    let pieces = PIECES.load(Relaxed) - before;
+    eprintln!("{pieces} allocations for 9600 escapes");
+    ended.assert_value("1");
+    assert_eq!(ended.stdout.len(), 7 + 1600 * 16);
+    // Including the whole run, well below even one of the six kinds of escape.
+    assert!(pieces < 1000, "{pieces} allocations for 9600 escapes");
 }
 
 /// However a program makes them. All in one test: the counts are those of the process.
