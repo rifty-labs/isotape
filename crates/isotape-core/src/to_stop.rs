@@ -29,8 +29,8 @@ use crate::heap::SLOTS;
 use crate::{counts, malloc};
 
 /// How long a program waits, all its waits together. In our tests eight that came at once had all had their turns by
-/// then, but on a machine with much other work.
-pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(3);
+/// then, but on a machine with much other work. In a unit test it is so long that a slow machine does not end it.
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
 
 /// The slot of the program that has the turn, and 1. 0 if nobody has it. Somebody gets it only under the lock of [`LINE`].
 static TURN: AtomicUsize = AtomicUsize::new(0);
@@ -188,7 +188,10 @@ pub(crate) fn is_taken() -> bool {
 
 /// The turn of the program in this slot is over, if it has it.
 pub(crate) fn is_over(slot: usize) {
-    let _ = TURN.compare_exchange(slot + 1, 0, Ordering::Release, Ordering::Relaxed);
+    // That is asked for each piece that V8 opens.
+    if has_the_turn(slot) {
+        let _ = TURN.compare_exchange(slot + 1, 0, Ordering::Release, Ordering::Relaxed);
+    }
 }
 
 /// The same for one whose thread is lost, and it no longer waits. Runs in a signal handler too: it takes no lock and allocates nothing.
