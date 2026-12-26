@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{Account, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
+use super::{Account, GRAIN, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
 
 // What PartitionAlloc calls on macOS.
 #[cfg(all(target_os = "macos", feature = "without-apple-frameworks"))]
@@ -382,7 +382,7 @@ mod thread_cache {
         std::hint::black_box(&below);
     }
 
-    /// Once per process, and best before it has other threads, as `engine::configure` does it. If there are some, they do
+    /// Once per process, and best before it has other threads, as `engine::start` does it. If there are some, they do
     /// without a cache until all is ready.
     #[cfg_attr(test, inline(never))]
     pub(super) fn switch_on() {
@@ -564,8 +564,68 @@ pub(super) fn install() -> bool {
     complete && proves_itself()
 }
 
-/// What V8 and the C library use, one after the other.
+/// Asks for memory in every way that V8 and the C library use, one after the other.
+///
+/// Small blocks are enough for what is in our own binary: from there each function goes to the first table whatever the size is, see
+/// `shim_alloc_functions.h`. Only behind our hooks, in PartitionAlloc, a large block takes another way, and
+/// `a_block_of_any_size_counts_whoever_asks` tests that it counts. On macOS the functions of C are in a library of the
+/// system, which goes its own ways and can change under a finished binary. So they have to show it with a large block, too.
 fn proves_itself() -> bool {
+    /// From `GRAIN` on every block counts, and smaller ones only by chance.
+    const SMALL: usize = 2 * GRAIN;
+    /// Has a mapping of its own, as all of more than 960 KiB: `kMaxBucketSize` in `bucket_lookup.h`.
+    const LARGE: usize = MIB;
+    counts_from_c(SMALL)
+        && counts_from_cpp(SMALL)
+        && (!cfg!(target_os = "macos") || counts_from_c(LARGE))
+}
+
+/// A program that asks for blocks, one after the other.
+struct Asks {
+    account: Arc<Account>,
+    _owner: Owner,
+    seen: bool,
+}
+
+impl Asks {
+    fn new() -> Self {
+        let account = Arc::new(Account::default());
+        Self {
+            _owner: Owner::enter(account.clone()),
+            account,
+            seen: true,
+        }
+    }
+
+    /// Whether `block` of `len` bytes or somewhat more counts, and does no more when it is gone.
+    fn look(&mut self, block: *mut c_void, len: usize, free: impl Fn(*mut c_void)) {
+        // Compilers know what these functions do, and leave out a block that nobody uses.
+        let block = black_box(block);
+        self.seen &= !block.is_null() && (len..2 * len).contains(&self.account.held());
+        free(block);
+        self.seen &= self.account.held() == 0;
+    }
+}
+
+/// Whether blocks of `len` bytes from the functions of C count. `len` is at least `GRAIN`.
+fn counts_from_c(len: usize) -> bool {
+    let mut asks = Asks::new();
+    // SAFETY: plain use of the functions of C: every block is freed once, and none is used after.
+    unsafe {
+        let free = |block| libc::free(block);
+        asks.look(libc::malloc(len), len, free);
+        asks.look(libc::calloc(len, 1), len, free);
+        let grown = libc::realloc(black_box(libc::malloc(len)), 2 * len);
+        asks.look(grown, 2 * len, free);
+        let mut block = ptr::null_mut();
+        libc::posix_memalign(&mut block, 4096, len);
+        asks.look(block, len, free);
+    }
+    asks.seen
+}
+
+/// The same for those of C++.
+fn counts_from_cpp(len: usize) -> bool {
     unsafe extern "C" {
         #[link_name = "_Znwm"]
         fn new(size: usize) -> *mut c_void;
@@ -584,43 +644,19 @@ fn proves_itself() -> bool {
         #[link_name = "_ZdaPvSt11align_val_t"]
         fn delete_array_aligned(block: *mut c_void, alignment: usize);
     }
-    const LEN: usize = 3 * MIB;
-    let account = Arc::new(Account::default());
-    let is_counted = |len: usize| (len..len + MIB).contains(&account.held());
-    let mut seen = true;
-    let mut look = |block: *mut c_void, len, free: &dyn Fn(*mut c_void)| {
-        // Compilers know what these functions do, and leave out a block that nobody uses.
-        let block = black_box(block);
-        seen &= !block.is_null() && is_counted(len);
-        free(block);
-        seen &= account.held() == 0;
-    };
-    let _owner = Owner::enter(account.clone());
-    // SAFETY: plain use of the functions of C and C++: every block is freed once, by the function that
+    let mut asks = Asks::new();
+    // SAFETY: plain use of the functions of C++: every block is freed once, by the function that
     // belongs to the one it came from, and none is used after. A `nothrow_t` is empty.
     unsafe {
-        let free = |block| libc::free(block);
-        look(libc::malloc(LEN), LEN, &free);
-        look(libc::calloc(LEN, 1), LEN, &free);
-        look(
-            libc::realloc(black_box(libc::malloc(LEN)), 2 * LEN),
-            2 * LEN,
-            &free,
-        );
-        let mut block = ptr::null_mut();
-        libc::posix_memalign(&mut block, 4096, LEN);
-        look(block, LEN, &free);
-        let delete = |block| delete(block);
-        look(new(LEN), LEN, &delete);
-        look(new_or_null(LEN, &0), LEN, &delete);
-        let delete_array = |block| delete_array(block);
-        look(new_array(LEN), LEN, &delete_array);
-        look(new_array_or_null(LEN, &0), LEN, &delete_array);
-        look(new_array_aligned(LEN, 4096), LEN, &|block| {
+        asks.look(new(len), len, |block| delete(block));
+        asks.look(new_or_null(len, &0), len, |block| delete(block));
+        asks.look(new_array(len), len, |block| delete_array(block));
+        asks.look(new_array_or_null(len, &0), len, |block| delete_array(block));
+        asks.look(new_array_aligned(len, 4096), len, |block| {
             delete_array_aligned(block, 4096)
         });
     }
-    seen
+    asks.seen
 }
 
 #[cfg(test)]
@@ -657,5 +693,61 @@ mod tests {
         let InFront { table, behind } = unsafe { &*in_front };
         assert_eq!(table.next, first);
         assert_eq!(*behind, [0; 32]);
+    }
+
+    /// Of the ways a program has to memory, the proof at the start tries only small blocks, except for some on macOS.
+    #[test]
+    fn a_block_of_any_size_counts_whoever_asks() {
+        if !is_alone("malloc::source::tests::a_block_of_any_size_counts_whoever_asks") {
+            return;
+        }
+        // PartitionAlloc has slots up to 960 KiB, cuts them in another way from 16 pages on, and maps what is larger.
+        for shift in 12..26 {
+            for len in [(1 << shift) - 8, 1 << shift, 3 << (shift - 1)] {
+                let len = len.max(GRAIN);
+                assert!(counts_from_c(len), "C, {len}");
+                assert!(counts_from_cpp(len), "C++, {len}");
+            }
+        }
+    }
+
+    /// The `malloc` of this process says of each block that it has 1 byte, so blocks count only by chance.
+    #[test]
+    fn nothing_starts_if_blocks_do_not_count() {
+        const CHILD: &str = "ISOTAPE_TEST_UNCOUNTED";
+        const HEARD: i32 = 7;
+        static REAL: AtomicPtr<Dispatch> = AtomicPtr::new(ptr::null_mut());
+        /// 0 stays 0: so V8 tells macOS that a block is not its own.
+        unsafe extern "C" fn at_most_one(block: *mut c_void, context: Context) -> usize {
+            // SAFETY: set before anybody can call this, to a table that is never freed.
+            let real = unsafe { &*REAL.load(Ordering::Acquire) };
+            // SAFETY: the same arguments.
+            unsafe { real.size_estimate.expect("V8 has one")(block, context) }.min(1)
+        }
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: zeros are null pointers and `None`.
+            let mut table: Dispatch = unsafe { MaybeUninit::zeroed().assume_init() };
+            table.size_estimate = Some(at_most_one);
+            // SAFETY: as in `install`.
+            REAL.store(unsafe { first_dispatch() }.cast_mut(), Ordering::Release);
+            // SAFETY: as in `install`. The table is ours and stays for ever.
+            unsafe { insert_dispatch(Box::into_raw(Box::new(table))) };
+            crate::engine::start(|why| {
+                eprintln!("heard: {why}");
+                // SAFETY: ends the process, and nothing of V8 runs yet.
+                unsafe { libc::_exit(HEARD) }
+            });
+            panic!("it started");
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("malloc::source::tests::nothing_starts_if_blocks_do_not_count")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        let why = "heard: what V8 takes from `malloc` cannot be counted with this build of V8";
+        assert!(said.contains(why), "{said}");
     }
 }
