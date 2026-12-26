@@ -346,8 +346,8 @@ them is separated, and nobody else is.
 
 Its runs that a process has been sent before that stay where they are, at most `maxRunsPerTenant`. If some are in other
 processes of all, these take no new runs any more. **So under one name a tenant can do this only to runs that are beside
-its own when isotape hears that the first program is lost,** in each of these processes once. It can come back when the time is over, about twice
-in eleven minutes at the most, and under new names again and again.
+its own when isotape hears that the first program is lost,** in each of these processes once. It can come back when the
+time is over, about twice in eleven minutes at the most, and under new names again and again.
 
 - *For how long.* As [after a process that has too much memory](#by-the-memory-of-the-process): one minute, if one of
   its runs in that time has had its process to itself, came to an end, and did stop. Else 10 minutes. Also 10 minutes,
