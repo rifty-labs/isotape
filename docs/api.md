@@ -560,7 +560,7 @@ export interface LimitResult extends ResultBase {
   readonly status: 'limit';
   /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code, memory in all or addresses for it. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
-  /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
+  /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing, unless the system allows a process far fewer mappings than usual (`vm.max_map_count`). */
   readonly alone?: boolean;
   /** Only with `'process-memory'`: what is known about it, for your log. Holds no text of a program and no name of a tenant. */
   readonly reason?: string;
