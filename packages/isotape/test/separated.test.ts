@@ -365,6 +365,19 @@ test("one process does not count twice for two tenants that share a number", tim
   assert.ok(!separated.has(numberOf(a), performance.now() + SOONEST_MS + 1000), "it is there for ten minutes");
 });
 
+test("those beside its other runs keep all their time, and a process without a run of it stays open", time, async (t) => {
+  const { run } = shared(t, "loses a cancelled one", 8);
+  // Each has a process of its own by the size of its heap.
+  const [first, second, stranger] = [run("a", 2048), run("a", 2048), run("b", 2048)];
+  await until(() => [first, second, stranger].every(({ process }) => process()?.isReady));
+  const [other, third] = [second.process()!, stranger.process()!];
+  first.abort.abort();
+  await first.result;
+  assert.equal(other.isLeaving, true);
+  assert.equal(other.state.leavingSince, Infinity, "its runs have only 10 seconds");
+  assert.equal(third.isLeaving, false, "it has no run of that tenant");
+});
+
 for (const name of ["loses one, and is too full", "is too full, and loses one"]) {
   test(`one process does not count twice for a tenant: ${name}`, time, async (t) => {
     const { pool, run } = shared(t, name);

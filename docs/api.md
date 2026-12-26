@@ -1537,6 +1537,8 @@ points an honest one can cause the same without meaning to.
   its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its programs [work
   together](neighbours.md#by-programs-that-work-together), also some that need less. After that it has processes of its
   own for a while. So in its own name it can do this only now and then, and under new names again and again;
+- have a neighbour get such processes too, with a start for each of its runs, by taking the processors that a program
+  of the neighbour needs to [stop in time](neighbours.md#by-a-program-that-does-not-stop);
 - [end all runs of the process](neighbours.md#by-the-memory-of-the-process) by its memory, once in its own name, and
   under new names again and again. All tenants that were there then have processes of their own for a while;
 - make a run of another that keeps its own limits end with

@@ -92,7 +92,7 @@ A run that was handed back twice, as told below, gets a process that takes no ot
 room](#for-room-in-the-heaps-because-of-a-program-that-goes-on) once, if all runs of its process are of its own tenant
 or no other process can be had, each run of a tenant that has [worn out](#can-a-tenant-wear-out-processes) one of all,
 and for a while each run of a tenant that ever was in one of all that came [past its
-bound](#by-the-memory-of-the-process), or that had a program in one of all that [did not
+bound](#by-the-memory-of-the-process), or that had a program that [did not
 stop](#by-a-program-that-does-not-stop). Those do not count either.
 
 All processes for runs together are at most the larger of `maxProcesses` and `maxRuns + 1`, and one more with the spare
@@ -337,8 +337,8 @@ busy so that it does not stop when told, or fill its memory in one step. The pro
 that need more than the 10 seconds left are `'lost'`, see [Limits](api.md#programs-that-do-not-stop). No run waits for
 its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old one
 have 10 seconds to finish, but for [some cases](#by-programs-that-work-together); those that do not are `'lost'`. Those
-that have not begun go back to the queue. Each time costs the others the start of a process, and a run that was handed
-back another turn.
+that have not begun go back to the queue. Each time costs the others the start of a process for each process of all in
+which its tenant had a run, and a run that was handed back another turn.
 
 **After that its tenant is separated for a while:** each of its next runs gets a process of its own, which takes no
 other run. If it does the same there, it harms only itself. If several tenants lose a program in one process, each of
@@ -356,13 +356,16 @@ in eleven minutes at the most, and under new names again and again.
   its `cpuMs` and `wallMs`. Its texts, prepared states and shared bytes are sent anew. It never waits for a process
   because of this, and no run is lost for it.
 - *It can happen to a tenant that means no harm.* A program with a large full heap can need more than the second it has
-  to stop, and so can any program on a machine with too few processors. Rarely it is the doing of others: a program
-  that has to stop [gets its turn too late](memory.md#why-did-a-run-end-with-lost) beside others that collect garbage.
-  isotape cannot tell these from an attack.
+  to stop, and so can any program on a machine with too few processors. It can also be the doing of others: a program
+  that has to stop can [get its turn too late](memory.md#why-did-a-run-end-with-lost) beside others that collect
+  garbage. **A hostile tenant can bring that about.** With enough programs at work it takes the processors that a
+  program of its neighbour needs to stop in time. Then the neighbour is separated, and the hostile tenant is not, so it
+  can go on with that under one name. isotape cannot tell these from an attack.
 - *When nobody is separated.* If V8 finds an error in itself, or the system ends the process, all its runs are lost at
-  once, and nobody knows whose doing that was. Nor does isotape know it if a thread is lost only after the end of its
-  program, while it gives back memory or makes a [compiled form](api.md#calling-the-same-function-many-times). We know
-  of no program that brings that about.
+  once, and nobody knows whose doing that was. Nor does isotape know it if V8 finds [no place for an empty
+  isolate](memory.md#why-did-a-run-end-with-lost), or if a thread is lost only after the end of its program, while it
+  gives back memory or makes a [compiled form](api.md#calling-the-same-function-many-times). We know of no program that
+  brings the last of these about.
 
 Which programs do not stop is under [Programs that do not stop](api.md#programs-that-do-not-stop).
 
