@@ -8,6 +8,7 @@ use isotape_protocol::Violation;
 
 use crate::allocator::{self, Budget, Measured};
 use crate::heap::{self, Claim, Held};
+use crate::isolate_tables::Tables;
 use crate::limits::Limits;
 use crate::malloc::Account;
 use crate::ops;
@@ -296,7 +297,10 @@ impl Snapshot {
             // It is alone in its process.
             .map_err(|_| USED_UP)?;
         let _inside = share.enter();
+        // Counts until the isolate is gone.
+        let _tables;
         let mut isolate = counts::isolate_from_a_state(params);
+        _tables = Tables::of(&isolate);
         // Only now, as for a run. The buffers come with the context.
         let _pages = pages::Owner::enter(array_buffers.clone());
         v8::scope!(let scope, &mut isolate);
@@ -414,7 +418,8 @@ fn build_with(format: &str, names: &[&str], flags: &[&str]) -> [u8; 16] {
 }
 
 const USED_UP: &str = "The process of the setup takes no more programs, so nothing could be started from what the setup left. It has \
-     used too much memory, or more than 8 GiB of addresses for buffers. Let the setup do less at once.";
+     used too much memory, or more than 8 GiB of addresses for buffers: let the setup do less at once. Or Linux allows a process too few mappings: raise \
+     `vm.max_map_count`.";
 
 const DOES_NOT_RUN: &str = "An empty program does not run from what the setup left";
 
@@ -537,6 +542,20 @@ pub(crate) mod tests {
             why.contains("more than 8 GiB of addresses for buffers"),
             "{why}"
         );
+    }
+
+    /// The same if the system allows few mappings. Then no setup is too small for it.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn a_setup_that_finds_no_mappings_hears_why() {
+        if !is_alone("snapshot::tests::a_setup_that_finds_no_mappings_hears_why") {
+            return;
+        }
+        crate::bound_mappings(25_000);
+        let ended = end_of_setup("globalThis.one = 1");
+        assert_eq!(ended[0], 7);
+        let why = String::from_utf8_lossy(&ended);
+        assert!(why.contains("`vm.max_map_count`"), "{why}");
     }
 
     /// It can come to that just before the empty program.

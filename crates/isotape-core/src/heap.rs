@@ -53,14 +53,15 @@ use std::time::{Duration, Instant};
 use crate::allocator::Refusal;
 use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
+use crate::mappings::{self, Shape};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
 use crate::wasm_places::{self, Ahead};
-use crate::{Error, Limits, code, counts, kept_pages, to_stop};
+use crate::{Error, Limits, addresses, code, counts, kept_pages, to_stop};
 
 const MIB: usize = 1024 * 1024;
 
-const RANGE_BYTES: usize = 1 << 32;
+pub(crate) const RANGE_BYTES: usize = 1 << 32;
 
 /// What limits are checked against: the range that all heaps in one process have together when V8
 /// compresses pointers, less room for what V8 itself keeps there.
@@ -1276,7 +1277,7 @@ impl Share {
         // An object that grows within the last step it has opens nothing: that costs nobody anything.
         let is_granted = self.is_within_limit(len)
             && (len == 0
-                || if self.leaves_a_place(len) && self.hold(len) {
+                || if self.may_go_past(len) && self.hold(len) {
                     open_for_program(len)
                 } else {
                     self.takes_what_is_free(len)
@@ -1373,12 +1374,27 @@ impl Share {
         may
     }
 
+    /// Whether the program may have a piece of `len`, as far as that is past its share. The shares of the others are the matter of [`hold`](Self::hold).
+    ///
+    /// Not while mappings are short: a few programs that cut their large arrays short would bring all others to their end. What it has had since we last
+    /// looked it can have again. And only if that [leaves a place](Self::leaves_a_place).
+    fn may_go_past(&self, len: usize) -> bool {
+        let is_more = self.goes_past(len, self.addresses + self.more.get());
+        !(is_more && addresses::are_for_shares_only()) && self.leaves_a_place(len)
+    }
+
+    /// Whether the program has more than `most` with a piece of `len`. One that is being stopped soon gives back what it gets, and a refusal would cost its
+    /// thread. It gets few pages, and large objects, which are one mapping each.
+    fn goes_past(&self, len: usize, most: usize) -> bool {
+        let has = self.known_addresses.get() + self.since.get();
+        len > 0 && has + len > most && !self.account.is_over()
+    }
+
     /// Whether the range has a place left for what a [turn](to_stop) gives, if the program opens a piece of `len` past its share. It can leave
     /// holes everywhere long before the sum of all is used up. V8 does not ask us for a piece that it finds no place for, so its thread would be lost.
     /// What it gets to stop is not refused for that.
     fn leaves_a_place(&self, len: usize) -> bool {
-        let has = self.known_addresses.get() + self.since.get();
-        if len == 0 || has + len <= self.addresses || self.account.is_over() {
+        if !self.goes_past(len, self.addresses) {
             return true;
         }
         // A small one fills up a hole, or takes a step of the place. A large one could be all of it.
@@ -1390,7 +1406,7 @@ impl Share {
         has_a_place_for(TO_STOP_ALONE + large)
     }
 
-    /// It is the last try, and there is room, but no [place](Self::leaves_a_place) that it would leave. V8 cannot go on without the piece, and may never
+    /// It is the last try, and there is room, but no [place](Self::leaves_a_place) that it would leave, or mappings are short. V8 cannot go on without the piece, and may never
     /// have asked before. So the program gets it, and is stopped with that. Whether it does; then that is open.
     fn takes_of_the_place(&self, len: usize) -> bool {
         let may = self.refusal.is_last() && self.hold(len) && open_for_program(len);
@@ -1447,6 +1463,10 @@ impl Share {
         true
     }
 
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
+
     /// The isolate is gone, and its machine code with it. The rest is kept until this goes.
     pub(crate) fn has_no_isolate_any_more(&self) {
         // Whoever has the turn next looks at once at what is nobody's. Pages of this one that are kept count twice until this goes, there and with
@@ -1454,6 +1474,7 @@ impl Share {
         self.charge(0);
         to_stop::is_over(self.slot);
         self.account.javascript.end(self.slot);
+        mappings::has_gone(self.slot);
     }
 
     /// Asks V8 what is on the heap. `isolate` was made after [`enter`](Self::enter).
@@ -1602,8 +1623,8 @@ impl Share {
         } else {
             0
         };
-        // Here too. Whoever is refused it for want of a place is not charged for it.
-        let holds = || self.leaves_a_place(next) && self.hold(next);
+        // Here too. Whoever is refused it for want of a place or of mappings is not charged for it.
+        let holds = || self.may_go_past(next) && self.hold(next);
         let mut is_held = holds();
         // What it has past both counts as nobody's already.
         let lacks = (held.addresses + next)
@@ -1665,6 +1686,7 @@ impl Drop for Share {
         self.charge(0);
         to_stop::is_over(self.slot);
         self.account.javascript.end(self.slot);
+        mappings::has_gone(self.slot);
         let mut heap = lock();
         let gone = heap.tenants[self.slot].take();
         heap.all_gone += u64::from(heap.tenants.iter().all(Option::is_none));
@@ -1851,6 +1873,9 @@ fn open_or_promised(steps: u64) -> usize {
 
 /// One bit for each step that is open, by whom and for whatever.
 static OPEN: [AtomicU64; RANGE_BYTES / BLOCK] = [const { AtomicU64::new(0) }; RANGE_BYTES / BLOCK];
+
+/// Counts the mappings of the range.
+static SHAPE: Shape<{ mappings::WORDS }> = Shape::new();
 
 /// As many steps as a `u64` has bits.
 const BLOCK: usize = 64 * PIECE;
@@ -2051,6 +2076,24 @@ pub fn heap_sums() -> (usize, usize) {
     (heap.taken, nobodys())
 }
 
+/// The slot of the program on this thread.
+pub(crate) fn slot() -> Option<usize> {
+    SLOT.get()
+}
+
+/// By slot, how many mappings of the range go with each program, as far as we know which steps are its own: not of pages that V8 has opened while it
+/// collected garbage. Reads the whole table, so it is for the watchdog when they are short.
+pub(crate) fn mappings_of_programs() -> [usize; SLOTS] {
+    let mut of = [0; SLOTS];
+    for (step, owner) in OWNERS.iter().enumerate() {
+        let slot = slot_of(owner.load(Ordering::Relaxed));
+        if let Some(of) = slot.and_then(|slot| of.get_mut(slot)) {
+            *of += SHAPE.goes_with(step);
+        }
+    }
+    of
+}
+
 /// Where the range starts and how much of it is open. For tests.
 #[doc(hidden)]
 pub fn heap_range() -> (usize, usize) {
@@ -2087,6 +2130,7 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     if !tests::has_room(steps.len()) {
         return Some(false);
     }
+    let from = start - START.load(Ordering::Relaxed);
     let owners = &OWNERS[steps.clone()];
     // SAFETY: `Inside` keeps the share alive while the pointer is set, and only this thread sets it.
     let program = unsafe { INSIDE.get().as_ref() };
@@ -2102,6 +2146,7 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
     mark_open(steps.clone());
+    SHAPE.opens(from, from + len);
     let slot = if let Some(share) = program {
         share.marks_steps(steps);
         Some(share.slot)
@@ -2138,6 +2183,8 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         return false;
     };
     let count = closed.len() as u64;
+    let from = start - START.load(Ordering::Relaxed);
+    SHAPE.closes(from, from + len);
     for (block, bits) in bits(closed.clone()) {
         block.fetch_and(!bits, Ordering::SeqCst);
     }
@@ -3196,6 +3243,78 @@ pub(crate) mod tests {
         drop((inside, first));
         assert_eq!(nobodys(), heap_range().1);
         assert_eq!(CHARGED.load(Ordering::Relaxed), 0);
+    }
+
+    /// Else a few programs that need little memory for it could bring the process to the mark at which all have to end.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn no_share_grows_when_mappings_are_short() {
+        if !is_alone("heap::tests::no_share_grows_when_mappings_are_short") {
+            return;
+        }
+        let program = share(64 * MIB, Held::default());
+        let own = program.addresses;
+        finds(&program, own);
+        program.known_bytes.set(10 * MIB);
+        assert!(program.may_open(64 * MIB));
+        crate::bound_mappings(65_530);
+        mappings::come(40_000);
+        assert!(!program.may_open(PIECE));
+        assert!(!program.account.is_over(), "some of it may be garbage");
+        // What it has, it keeps, and what it had until V8 closed it can have again. And others find their shares.
+        assert!(program.hold(0));
+        program.since.set(program.since.get() - PIECE);
+        assert!(program.may_open(PIECE));
+        assert!(!program.may_open(PIECE));
+        let other = share(64 * MIB, Held::default());
+        finds(&other, other.addresses - PIECE);
+        other.known_bytes.set(10 * MIB);
+        assert!(other.may_open(PIECE));
+        assert!(!other.may_open(PIECE));
+        // V8 cannot go on without its last try, and that can be the first time that it asks. Its thread would be lost.
+        to_stop::tests::has_the_turn_for_long(SLOTS - 1);
+        other.refusal.last_try();
+        assert!(other.may_open(20 * MIB));
+        assert!(other.account.is_over());
+    }
+
+    /// Each of the two is reason enough, and none of them costs a thread.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn mappings_can_be_short_while_there_is_no_place() {
+        if !is_alone("heap::tests::mappings_can_be_short_while_there_is_no_place") {
+            return;
+        }
+        let [program, stopped] = [(); 2].map(|()| share(64 * MIB, Held::default()));
+        for program in [&program, &stopped] {
+            finds(program, program.addresses - PIECE);
+            program.known_bytes.set(10 * MIB);
+        }
+        crate::bound_mappings(65_530);
+        leaves_no_place();
+        mappings::come(40_000);
+        assert!(program.may_open(PIECE), "that is its own");
+        assert!(!program.may_open(PIECE));
+        // Mappings can come back, and the place stays away. And the other way round.
+        mappings::go(40_000);
+        assert!(!program.may_open(PIECE));
+        let open: Vec<_> = (OPEN.iter())
+            .map(|block| block.swap(0, Ordering::SeqCst))
+            .collect();
+        mappings::come(40_000);
+        assert!(!program.may_open(PIECE));
+        for (block, was) in OPEN.iter().zip(open) {
+            block.store(was, Ordering::SeqCst);
+        }
+        assert!(!program.account.is_over());
+
+        to_stop::tests::has_the_turn_for_long(SLOTS - 1);
+        program.refusal.last_try();
+        assert!(program.may_open(20 * MIB));
+        assert!(program.account.is_over());
+        // One that is told to stop before gets what it needs for that.
+        stopped.account.stop();
+        assert!(stopped.may_open(3 * PIECE));
     }
 
     /// Nobody begins or grows while that and what is nobody's do not fit together.

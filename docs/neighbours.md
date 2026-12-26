@@ -460,6 +460,29 @@ many with little memory in them. Without a rule the process would crash when the
   at 13 GiB, and each tenant that had a run there is [separated](#by-the-memory-of-the-process) for a while. So here,
   too, a hostile tenant can end the runs of all others in its process once, and under new names again.
 
+All this comes sooner if the process has very many [mappings](memory.md#how-many-mappings-can-a-process-have), of which
+Linux often allows 65,530. Programs can bring those about with WebAssembly and their heaps, too. Then the
+others also get no more WebAssembly memories, modules and resizable buffers when they get no more small buffers.
+While they are that short, no heap gets more addresses than its part: a program that needs more ends with `'memory'`.
+
+**Before all have to end for the mappings, the tenant that has the most does,** with all its programs in that process, with
+`'process-memory'`. Its neighbours go on. We let eight programs of one tenant take all they could, in every order we could
+think of, with 65,530: none ended a run of another tenant. Nor did twelve programs of up to eight tenants that worked
+together: then one of these tenants went after the other.
+
+**What stays open:**
+
+- *A neighbour that has the most itself goes first,* though others have brought the process there. All programs of the
+  tenant count together, and it goes if they have more than an equal part of 3,072 mappings. With two tenants that is
+  1,536, with 32 it is 96. A program with ordinary work has a hundred or two. So beside many tenants an honest one can be
+  the one that goes. What others took of `malloc` since the process takes no more runs counts for them, but not what they
+  took before.
+- *If programs of many tenants grow at the same moment,* all can still end before enough of them have stopped.
+- *One call of V8's own code cannot be stopped half way.* If all programs of a tenant make very much in such a call at the
+  same moment, as with `JSON.parse`, they can come nearer to the end than anything else we have seen.
+
+With a higher `vm.max_map_count` all of this comes later.
+
 In the default placement a tenant can do all this only to itself.
 
 **Larger buffers** have addresses of their own and give them back. A program that is alone can have 1,024 of them at a

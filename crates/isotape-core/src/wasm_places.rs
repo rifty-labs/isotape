@@ -623,7 +623,7 @@ fn with<T>(act: impl FnOnce(&mut Amounts) -> T) -> T {
 }
 
 /// How much of its table V8 has open.
-mod table {
+pub(crate) mod table {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -636,14 +636,14 @@ mod table {
     /// `kWasmCodePointerTableReservationSize` in V8's `include/v8-internal.h`.
     const TABLE_BYTES: usize = 128 << 20;
     /// V8 opens and closes the table in pieces of this size: `kSegmentSize` in `src/sandbox/segmented-table.h`.
-    const SEGMENT_BYTES: usize = 64 << 10;
+    pub(crate) const SEGMENT_BYTES: usize = 64 << 10;
     /// `WasmCodePointerTableEntry` in `src/wasm/wasm-code-pointer-table.h`, in a V8 without its sandbox.
     const PLACE_BYTES: usize = 8;
 
     pub(super) const PLACES_IN_A_SEGMENT: usize = SEGMENT_BYTES / PLACE_BYTES;
     /// One less than there are: V8 never opens the last one, and ends the process instead. See `AllocateUninitializedEntry` in
     /// `src/wasm/wasm-code-pointer-table-inl.h`.
-    pub(super) const SEGMENTS: usize = TABLE_BYTES / SEGMENT_BYTES - 1;
+    pub(crate) const SEGMENTS: usize = TABLE_BYTES / SEGMENT_BYTES - 1;
 
     /// How many bytes of the table are not open. V8 changes it under a lock of its own. Set once, by [`is_known`].
     static FREE_BYTES: OnceLock<&AtomicUsize> = OnceLock::new();
@@ -671,12 +671,22 @@ mod table {
 
     /// Whether the number is where we look for it. Once, when V8 has started.
     pub(crate) fn is_known() -> bool {
-        find().is_some_and(|free| FREE_BYTES.set(free).is_ok())
+        // SAFETY: V8 has started, and with it the table, which goes only with V8, and isotape never ends that. Nobody has a module yet, so V8
+        // writes nothing of it now.
+        let free = unsafe { find(table(), TABLE_BYTES) };
+        free.is_some_and(|free| FREE_BYTES.set(free).is_ok())
     }
 
-    /// `free_size_` of the `RegionAllocator` in the `VirtualAddressSubspace` of the table: `src/base/region-allocator.h` and
+    /// `free_size_` of the `RegionAllocator` in the `VirtualAddressSubspace` of a table with `bytes`: `src/base/region-allocator.h` and
     /// `src/base/virtual-address-space.h`. All is counted in words.
-    fn find() -> Option<&'static AtomicUsize> {
+    ///
+    /// # Safety
+    ///
+    /// `table` is one of V8's `SegmentedTable`s that is there for as long as `'a`, and V8 opens and closes nothing in it during the call.
+    pub(crate) unsafe fn find<'a>(
+        table: *const [*const usize; 2],
+        bytes: usize,
+    ) -> Option<&'a AtomicUsize> {
         /// Where the `VirtualAddressSpace` of `include/v8-platform.h` ends: the functions of C++, the sizes of a page and of what can be asked
         /// for, where the space begins, its size, and what it may be used for.
         const SPACE: usize = 6;
@@ -684,17 +694,16 @@ mod table {
         /// a mutex.
         const MOST_BEFORE: usize = 16;
 
-        // SAFETY: V8 has started, and with it the table, which goes only with V8, and isotape never ends that. So the subspace is there for good,
-        // and it is aligned for words. In the version above it has `SPACE` words, two, that of the mutex, seven of the allocator that are
+        // SAFETY: the table is there, and its subspace as long as it, and it is aligned for words. In the version above it has `SPACE` words, two, that of the mutex, seven of the allocator that are
         // compared here, and at least 14 more in it: two sets and two functions. That is as much as is read here even if nothing is found.
         //
-        // Nobody has a module yet, so V8 writes nothing of it now. Of the seven it writes only the one we look for later. It does that as a
+        // V8 writes nothing of it now. Of the seven it writes only the one we look for later. It does that as a
         // plain number, under a lock of its own that we do not have, while we read it as an atomic. The languages promise nothing for that.
         // This is outside of what they call right, and only a change in V8 could mend that. What we rely on instead is what the processors
         // promise: on x64 and arm64 a word that is aligned is written and read as a whole, and nobody writes it twice at a time.
         // So we read a number that V8 has written, if not always the last. What that means is said at `open`.
         unsafe {
-            let [first, space] = *table();
+            let [first, space] = *table;
             if first.is_null() || space.is_null() {
                 return None;
             }
@@ -705,17 +714,17 @@ mod table {
                 AtomicU32::from_ptr(space.add(i).cast_mut().cast()).load(Ordering::Relaxed)
             };
             let (page, begin) = (read(2), read(3));
-            if begin != first.addr() || read(4) != TABLE_BYTES || !page.is_power_of_two() {
+            if begin != first.addr() || read(4) != bytes || !page.is_power_of_two() {
                 return None;
             }
             // The whole region and that it is free, its number of pages, a number for chance, the one we look for, and the size of a page.
             (SPACE..SPACE + MOST_BEFORE)
                 .find(|&i| {
                     read(i) == begin
-                        && read(i + 1) == TABLE_BYTES
+                        && read(i + 1) == bytes
                         && state(i + 2) == 0
-                        && read(i + 3) == TABLE_BYTES / page
-                        && read(i + 5) <= TABLE_BYTES
+                        && read(i + 3) == bytes / page
+                        && read(i + 5) <= bytes
                         && read(i + 5) % SEGMENT_BYTES == 0
                         && read(i + 6) == page
                 })

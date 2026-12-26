@@ -11,6 +11,7 @@ use crate::code;
 use crate::control::Look;
 use crate::garbage;
 use crate::malloc::{self, Account, LeftBy};
+use crate::mappings;
 use crate::process::{self, Looked, WornOut};
 use crate::run::Running;
 
@@ -273,7 +274,8 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
     let is_too_much = malloc::stop_largest(&counts, left);
     let code = code::look(&watched.runs, now);
-    let mut next = (is_too_much || code.is_too_much).then_some(now + OFTEN);
+    let are_short = mappings::stop_a_tenant(&watched.runs);
+    let mut next = (is_too_much || code.is_too_much || are_short).then_some(now + OFTEN);
     let (process, worn_out) = looked.map_or((None, None), |looked| {
         process::act(looked, &accounts, watched.began, now)
     });
@@ -318,6 +320,32 @@ mod tests {
     use super::*;
     #[cfg(feature = "ptrcomp")]
     use crate::run::tests::{is_alone, running};
+
+    /// The process may live on with nothing to do, and the mappings that programs left are not given back.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn it_rests_when_mappings_are_short_and_nobody_runs() {
+        if !is_alone("watchdog::tests::it_rests_when_mappings_are_short_and_nobody_runs") {
+            return;
+        }
+        let looks_again = |runs| {
+            let mut watched = Watched {
+                runs,
+                wakes: None,
+                began: None,
+                all_have_to_go: false,
+            };
+            let found = look_at_all(&mut watched, None, &LeftBy::default());
+            (found.next).is_some_and(|next| next <= Instant::now() + OFTEN)
+        };
+        crate::bound_mappings(65_530);
+        mappings::come(46_000);
+        assert!(!looks_again(vec![]));
+        // Whoever comes then does not have to wait until there are fewer.
+        let (run, _hears) = running(1);
+        mappings::come(1);
+        assert!(looks_again(vec![run]));
+    }
 
     /// Whoever was asked may not hear it. If nobody opens anything then, nothing else would wake the thread.
     #[test]

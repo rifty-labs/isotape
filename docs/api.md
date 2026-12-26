@@ -568,7 +568,7 @@ export interface LimitResult extends ResultBase {
   readonly status: 'limit';
   /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code, memory in all or addresses for it. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
-  /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
+  /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing, unless the system allows a process far fewer mappings than usual (`vm.max_map_count`). */
   readonly alone?: boolean;
   /** Only with `'process-memory'`: what is known about it, for your log. Holds no text of a program and no name of a tenant. */
   readonly reason?: string;
@@ -670,7 +670,8 @@ on addresses, every run of the process ends, and nobody can say whose doing it w
 tenant's.
 
 - `alone: true`: it was this program. Another try ends the same way, unless it does less. Tell its author, as for
-  `'memory'`.
+  `'memory'`. The exception is a system that [allows a process far fewer mappings than
+  usual](memory.md#how-many-mappings-can-a-process-have): then raise `vm.max_map_count`.
 - `alone: false` in `'shared-process'`: it may have been a neighbour. Run it again, if your functions can bear a second
   call. If all runs of the process had to end, it gets one of its own now, where no neighbour can end it for the memory
   of the process. If it happens often, let fewer programs run at once: `maxRuns`. Where another tenant must not be able
@@ -882,7 +883,8 @@ Whole numbers:
     room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
   - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to about 960
-    KiB lie in. Real programs do not come near.
+    KiB lie in, or sooner if Linux has few [mappings](memory.md#how-many-mappings-can-a-process-have) left for the
+    process. Real programs do not come near.
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
   the others](memory.md#others-had-a-part-in-it).
@@ -1428,8 +1430,9 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   the program runs already: sending them counts toward its `wallMs`.
 - **Few large ones are better than many small ones.** On Linux each handle is an open file in every process that has it,
   and each run maps each of its handles. A worker process may have 16,384 files open, or as many as your service if that
-  is less (`ulimit -n`). Mappings have a bound in the system, often about 65,000 for a process. If the system refuses a
-  mapping, the run ends with `status: 'error'` before the program starts, or the host call rejects with
+  is less (`ulimit -n`). Mappings have a bound in the system, often about 65,000 for a process. When they get short, the
+  process is replaced, and [before they run out](memory.md#how-many-mappings-can-a-process-have) its runs end with
+  `'process-memory'`. If the system refuses a mapping all the same, the run ends with `status: 'error'` before the program starts, or the host call rejects with
   `HOST_FUNCTION_FAILED`; the message says why. If it refuses the memory or the file for a copy, the process ends, and
   its runs are `'lost'`. With `vm.overcommit_memory=2`, by [the kernel's
   documentation](https://docs.kernel.org/mm/overcommit-accounting.html), Linux counts each handle in full for each run
@@ -1834,7 +1837,8 @@ It works as in a browser, with these differences:
   them, up to about a fifth of a second.
 - **V8 can have more places open than programs have.** isotape looks at that as well. When it is far more than the programs
   need, the process takes no new ones and is replaced. Those in it go on.
-- **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
+- **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. There are none, and no more
+  modules, when the process has few [mappings](memory.md#how-many-mappings-can-a-process-have) left; it is replaced long before that. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
   Hot functions are optimized there too.

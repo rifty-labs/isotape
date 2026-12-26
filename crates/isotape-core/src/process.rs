@@ -27,6 +27,7 @@
 //! The watchdog looks, so the process can pass the bound by what programs take between two looks and until they have
 //! stopped.
 
+use std::cell::Cell;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 use crate::heap::TO_STOP_ALONE;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc::{self, Account};
-use crate::{code, engine, kept_pages};
+use crate::{addresses, code, engine, kept_pages, mappings};
 
 const MIB: usize = 1024 * 1024;
 
@@ -268,6 +269,32 @@ pub(crate) struct Place {
     limits: usize,
     /// Its [`Part`] was handed on.
     is_over: AtomicBool,
+    /// Its isolate has taken what counts for larger buffers.
+    has_isolate: AtomicBool,
+}
+
+/// What counts for the larger buffers of a run, for as long as they can be there.
+///
+/// From the start it is for as many as each program can have in any case, so that it is never refused one. When its program has ended the next run
+/// can come before the isolate is gone, so from then on it is only for what is still there. It never grows.
+pub(crate) struct LargerBuffers(Cell<usize>);
+
+impl LargerBuffers {
+    /// Nobody makes new ones, and there are no more than so many bytes of them.
+    pub(crate) fn are_at_most(&self, bytes: usize) {
+        /// About 960 KiB. The smaller ones lie in `malloc`.
+        const LEAST: usize = 983_033;
+        let was = self.0.get();
+        let is = was.min(bytes / LEAST * mappings::FOR_A_LARGE_ONE);
+        self.0.set(is);
+        mappings::go(was - is);
+    }
+}
+
+impl Drop for LargerBuffers {
+    fn drop(&mut self) {
+        mappings::go(self.0.get());
+    }
 }
 
 /// What a run may take of the [memory of the process](crate::bound_process), after its program has ended. See
@@ -296,6 +323,9 @@ fn allowed(limits: &Limits) -> usize {
     limits.heap_bytes + any(limits.array_buffer_bytes) + messages
 }
 
+/// The mappings of the larger buffers that each program can have in any case.
+pub(crate) const FOR_LARGE_BUFFERS: usize = addresses::FEW * mappings::FOR_A_LARGE_ONE;
+
 impl Place {
     pub(crate) fn take(limits: &Limits) -> Self {
         let limits = allowed(limits);
@@ -303,10 +333,18 @@ impl Place {
         // Whoever sees the run has to see its limits.
         RUNS.fetch_add(1, Ordering::Release);
         AT_WORK.fetch_add(1, Ordering::Relaxed);
+        mappings::come(FOR_LARGE_BUFFERS);
         Self {
             limits,
             is_over: AtomicBool::new(false),
+            has_isolate: AtomicBool::new(false),
         }
+    }
+
+    /// For the isolate of the run, which keeps it until it is gone.
+    pub(crate) fn larger_buffers(&self) -> LargerBuffers {
+        let is_taken = self.has_isolate.swap(true, Ordering::Relaxed);
+        LargerBuffers(Cell::new(if is_taken { 0 } else { FOR_LARGE_BUFFERS }))
     }
 
     /// Another one may come in its place when this is dropped. `None` if somebody has it already.
@@ -315,6 +353,8 @@ impl Place {
             return None;
         }
         AT_WORK.fetch_sub(1, Ordering::Relaxed);
+        // If it never had one, nobody else gives it back.
+        drop(self.larger_buffers());
         let limits = self.limits;
         Some(Part { limits })
     }

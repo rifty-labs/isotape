@@ -99,13 +99,12 @@ impl Drop for Window {
 pub(crate) fn get_in_large_pages(room: &mut [MaybeUninit<u8>]) {
     #[cfg(target_os = "linux")]
     if room.len() >= LARGE_PAGES_FROM {
-        let skipped = room.as_ptr().align_offset(PAGE);
-        let len = (room.len() - skipped) & !(PAGE - 1);
-        // SAFETY: the pages are inside `room`, and their content stays. A system that refuses gives small ones.
-        unsafe {
-            let start = room.as_mut_ptr().add(skipped);
-            libc::madvise(start.cast(), len, libc::MADV_HUGEPAGE);
-        }
+        // All pages in which some of `room` lies. Else the rest would be a mapping of its own.
+        let start = room.as_mut_ptr().map_addr(|at| at & !(PAGE - 1));
+        let len = room.as_ptr_range().end.addr() - start.addr();
+        // SAFETY: only how the system gives pages changes, not what is in them, also if some of the first or last is somebody else's. A
+        // system that refuses gives small ones.
+        unsafe { libc::madvise(start.cast(), len, libc::MADV_HUGEPAGE) };
     }
     #[cfg(not(target_os = "linux"))]
     let _ = room;
@@ -170,6 +169,37 @@ mod tests {
         for (at, len) in [(most, 8), (most - 8, 16), (usize::MAX - 7, 16)] {
             let copied = copy(&mapped, at, len);
             assert!(matches!(copied, Err(NoRoom::UnknownBytes)), "{at} {len}");
+        }
+    }
+
+    /// Pages that are advised and others are two mappings for the system, and we count one for the bytes of a buffer: see `mappings`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn asking_for_large_pages_divides_no_mapping() {
+        for len in [LARGE_PAGES_FROM, LARGE_PAGES_FROM + 1] {
+            let all = LARGE_PAGES_FROM + 3 * PAGE;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = map(all, libc::PROT_NONE, flags, -1).unwrap();
+            // As V8's allocator has it: closed pages on both sides, and open what the bytes need.
+            // SAFETY: inside the mapping, which is ours and stays until the end.
+            let data = unsafe { start.add(PAGE) };
+            let open = len.next_multiple_of(PAGE);
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            // SAFETY: as above, and nobody looks at it yet.
+            let is_open = unsafe { libc::mprotect(data.as_ptr().cast(), open, access) } == 0;
+            assert!(is_open);
+            // SAFETY: `len` bytes are open there, any byte is a `MaybeUninit`, and nobody else knows them.
+            get_in_large_pages(unsafe {
+                std::slice::from_raw_parts_mut(data.as_ptr().cast(), len)
+            });
+            let maps = fs::read_to_string("/proc/self/maps").unwrap();
+            let inside = maps.lines().filter(|line| {
+                let from = usize::from_str_radix(line.split_once('-').unwrap().0, 16).unwrap();
+                (data.addr().get()..data.addr().get() + open).contains(&from)
+            });
+            assert_eq!(inside.count(), 1, "{len}");
+            // SAFETY: ours, whole, and nobody looks at it any more.
+            unsafe { libc::munmap(start.as_ptr().cast(), all) };
         }
     }
 

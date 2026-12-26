@@ -11,25 +11,89 @@
 //! - the rest is for V8 itself and for the service, whose blocks nobody can refuse. If it comes to [`ALL_GO`], the programs have
 //!   to stop, with the limit for the memory of the process.
 //!
-//! **Larger ones** have a [mapping](Mapping) of their own, which is gone with the buffer. Of those a system can have a limit, too: Linux often
-//! allows a process 65,530.
+//! **Larger ones** have a [mapping](Mapping) of their own, which is gone with the buffer.
+//!
+//! **Mappings** can run out, too: see [`mappings`]. What `malloc` and the larger buffers can still take has its place there. If the others
+//! have more than what is left beside that, all three marks above come [earlier](mappings::earlier). So there is one rule for both.
 //!
 //! Who is refused gets a `RangeError`, as for a buffer over the limit.
 
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::malloc::{self, PIECE, POOL};
-use crate::{engine, heap, process, watchdog};
+use crate::{engine, heap, mappings, process, watchdog};
 
 pub(crate) const NO_MORE_RUNS: usize = POOL / 2;
 pub(crate) const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
 /// Between this and the end is as much as all programs together may have of V8's working memory before they are lost. Blocks just over 960 KiB
 /// take twice as many addresses as they have bytes, and we know of nothing in V8 that takes thousands of those.
-const ALL_GO: usize = POOL / 16 * 13;
+pub(crate) const ALL_GO: usize = POOL / 16 * 13;
+
+/// From here on the tenant that has the most mappings goes, if those are the reason for it. Before [`ALL_GO`] by as much as programs can take until
+/// they have stopped: they hear of it a few milliseconds later. We saw twelve that did nothing else take 5,000 until then, and there is room for 9,000.
+pub(crate) const A_TENANT_GOES: usize = POOL / 16 * 10;
+
+/// What counts for the marks.
+fn used() -> usize {
+    malloc::pool_used() + mappings::earlier()
+}
+
+/// The same, after a look at what V8 has given back.
+fn used_after_a_look() -> usize {
+    malloc::pool_used_after_a_look() + mappings::earlier()
+}
+
+/// Whether mappings are so short that programs get no more of what takes some and can be refused.
+pub(crate) fn are_short() -> bool {
+    mappings_reach(NO_MORE_BUFFERS)
+}
+
+/// Whether mappings are so short that the process takes no more runs. From then on no program gets more addresses for its heap than its share, else
+/// a few that cut their large arrays short would bring all others to their end.
+pub(crate) fn are_for_shares_only() -> bool {
+    mappings_reach(NO_MORE_RUNS)
+}
+
+/// The watchdog has been asked to look for a tenant that has to go, and there have not been fewer since.
+static IS_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// How many mappings there are past the mark at which a tenant has to go. `None` before it: then the watchdog is woken at the mark. Else it has to
+/// look again by itself, but not while nobody runs: then whoever counts next past the mark wakes it.
+pub(crate) fn too_many_for_a_tenant(does_anybody_run: bool) -> Option<usize> {
+    if !IS_ASKED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Before the look: whoever passes the mark after it asks once more.
+    IS_ASKED.store(false, Ordering::SeqCst);
+    // Together with the one in `say_if_new`: either this sees what was counted there, or that sees that nobody is asked any more.
+    fence(Ordering::SeqCst);
+    let is_reached = does_anybody_run && has_a_tenant_to_go();
+    IS_ASKED.fetch_or(is_reached, Ordering::SeqCst);
+    let more = (malloc::pool_used() as isize + mappings::nearer()) as usize;
+    let more = more.saturating_sub(A_TENANT_GOES);
+    is_reached.then_some((more / PIECE + 1) * mappings::FOR_A_PIECE)
+}
+
+/// Whether there are as many as when `malloc` has taken so much and all others are as many as fit beside that. Also if the others are fewer, and
+/// `malloc` has taken more: it is as near to the end, and then a few thousand more of the others can be all it takes.
+fn has_a_tenant_to_go() -> bool {
+    let nearer = mappings::nearer();
+    let is_reached = |used: usize| used as isize + nearer >= A_TENANT_GOES as isize;
+    is_reached(malloc::pool_used()) && is_reached(malloc::pool_used_after_a_look())
+}
+
+fn mappings_reach(mark: usize) -> bool {
+    mappings::earlier() > 0 && used() >= mark && used_after_a_look() >= mark
+}
+
+/// Whether all programs have to go, also if it is less by now.
+pub(crate) fn are_used_up() -> bool {
+    REACHED.load(Ordering::Acquire) == ALL_HAVE_TO_GO
+}
 
 /// What the buffers of one program have taken.
 #[derive(Default)]
@@ -124,8 +188,8 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
     if len > malloc::LARGEST_BLOCK {
         return map(taken, len);
     }
-    if malloc::pool_used() < NO_MORE_RUNS || malloc::pool_used_after_a_look() < NO_MORE_RUNS {
-        // The hot path: that was four loads. `Budget::allocate` has one more.
+    if used() < NO_MORE_RUNS || used_after_a_look() < NO_MORE_RUNS {
+        // The hot path: that was six loads. `Budget::allocate` has one more.
         return malloc::block_or_null(len, is_zeroed);
     }
     let block = allocate_of_the_rest(taken, len, || malloc::block_or_null(len, false));
@@ -163,7 +227,7 @@ fn allocate_of_the_rest(
     say_if_new();
     let is_refused = || {
         // Unless there is room for a whole piece: what counts for a state is no whole number of them.
-        let is_over = malloc::pool_used() >= NO_MORE_BUFFERS
+        let is_over = used() >= NO_MORE_BUFFERS
             || taken.of_the_rest.load(Ordering::Relaxed) + PIECE > part_of_the_rest();
         is_over && !REFUSES_NOBODY.get()
     };
@@ -185,6 +249,7 @@ fn allocate_of_the_rest(
     // A block of this size needs no more than one.
     if malloc::pool_kept() > before {
         taken.of_the_rest.fetch_add(PIECE, Ordering::Relaxed);
+        mappings::takes_for_ever(heap::slot());
     }
     block
 }
@@ -200,16 +265,19 @@ fn part_of_the_rest() -> usize {
     (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / most * PIECE
 }
 
+/// The most that anybody has seen to be so. What is taken can become less before the service is told: when V8 gives back large blocks, or
+/// who was refused gives back what it had counted before.
+static REACHED: AtomicU8 = AtomicU8::new(0);
 /// What the service has been told: 0, or one of these.
 static SAID: AtomicU8 = AtomicU8::new(0);
 const WORN_OUT: u8 = 1;
 const ALL_HAVE_TO_GO: u8 = 2;
 
 fn stage() -> u8 {
-    if malloc::pool_used() < NO_MORE_RUNS {
+    if used() < NO_MORE_RUNS {
         return 0;
     }
-    match malloc::pool_used_after_a_look() {
+    match used_after_a_look() {
         ALL_GO.. => ALL_HAVE_TO_GO,
         NO_MORE_RUNS.. => WORN_OUT,
         _ => 0,
@@ -218,8 +286,19 @@ fn stage() -> u8 {
 
 /// Wakes the watchdog if it has something to say. Can be called inside `malloc`.
 pub(crate) fn say_if_new() {
-    if stage() > SAID.load(Ordering::Relaxed) {
+    let stage = stage();
+    if stage > SAID.load(Ordering::Relaxed) {
+        REACHED.fetch_max(stage, Ordering::Release);
         watchdog::wake();
+    }
+    if stage > 0 {
+        fence(Ordering::SeqCst);
+        let is_new = !IS_ASKED.load(Ordering::Relaxed)
+            && has_a_tenant_to_go()
+            && !IS_ASKED.swap(true, Ordering::SeqCst);
+        if is_new {
+            watchdog::wake();
+        }
     }
 }
 
@@ -227,15 +306,15 @@ pub(crate) fn say_if_new() {
 /// comes second returns when that is done.
 pub(crate) fn tell_if_new(tell: impl FnOnce(bool)) {
     static ONE_TELLS: Mutex<()> = Mutex::new(());
-    /// The most that anybody has begun to tell. What is taken can become less meanwhile, when V8 gives back large blocks.
-    static BEGUN: AtomicU8 = AtomicU8::new(0);
-    if stage().max(BEGUN.load(Ordering::Acquire)) <= SAID.load(Ordering::Acquire) {
+    let stage = stage().max(REACHED.load(Ordering::Acquire));
+    if stage <= SAID.load(Ordering::Acquire) {
         return;
     }
+    // Before the lock: whoever comes second finds it, too.
+    REACHED.fetch_max(stage, Ordering::Release);
     let _turn = ONE_TELLS.lock().unwrap_or_else(PoisonError::into_inner);
-    let stage = stage();
+    let stage = REACHED.load(Ordering::Acquire);
     if stage > SAID.load(Ordering::Relaxed) {
-        BEGUN.store(stage, Ordering::Release);
         tell(stage == ALL_HAVE_TO_GO);
         SAID.store(stage, Ordering::Release);
     }
@@ -254,9 +333,14 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// Measured with `malloc` filled nearly to [`ALL_GO`], which is 39,000 of them, and 32 programs with [`FEW`] buffers, all the memories and
 /// modules they can have, and holes in their heaps: the process had 56,655 of the 65,530 that Linux often allows. If V8's `malloc` maps such a
 /// buffer, that needs six. So up to 32 programs can need no more than they could if all came from there: 16 GiB with six for each 2 MiB are
-/// 49,152, and so are [`ALL_GO`] with 960 + 33 * 64 buffers, those of an isolate made ahead among them. If V8 takes still more before all have stopped, it can be more.
-const MOST: usize = 1024;
-const FEW: usize = 64;
+/// 49,152, and so are [`ALL_GO`] with 960 + 33 * 64 buffers, those of an isolate made ahead among them. If there is more, [`mappings`] knows.
+pub(crate) const MOST: usize = 1024;
+pub(crate) const FEW: usize = 64;
+
+/// How many larger buffers there are beyond the first [`FEW`] of each program.
+pub(crate) fn shared() -> usize {
+    SHARED.load(Ordering::Relaxed)
+}
 
 /// Whether a program that has `own` mappings can have one more, if [`SHARED`] is `shared`.
 fn may_map(own: usize, shared: usize, runs: usize) -> bool {
@@ -766,8 +850,8 @@ pub(crate) mod tests {
     struct Says(mpsc::Sender<String>);
 
     impl Outlet for Says {
-        fn call(&self, _: u32, _: &mut Vec<u8>) {
-            unreachable!("no host functions");
+        fn call(&self, call: u32, _: &mut Vec<u8>) {
+            self.0.send(format!("call {call}")).unwrap();
         }
         fn leaving(&self, why: Lost) {
             self.0.send(format!("leaving: {}", why.name())).unwrap();
@@ -1069,6 +1153,236 @@ pub(crate) mod tests {
         });
         assert_eq!(said.recv().unwrap(), "worn out by 0");
         assert_eq!(said.recv().unwrap(), "back");
+    }
+
+    /// The whole way of a process whose mappings run out, as its service hears it. The system does not have to refuse any for that.
+    #[test]
+    fn a_process_is_replaced_and_its_programs_stop_before_the_mappings_are_used_up() {
+        if !is_alone(
+            "addresses::tests::a_process_is_replaced_and_its_programs_stop_before_the_mappings_are_used_up",
+        ) {
+            return;
+        }
+        let (says, said) = mpsc::channel();
+        let start = |code: &str| {
+            let limits = Limits {
+                cpu_time: Duration::from_secs(60),
+                wall_time: Duration::from_secs(60),
+                ..Limits::default()
+            };
+            let program = Program::new(code)
+                .limits(limits)
+                .tenant(7)
+                .host_function("rests");
+            crate::start(program, Says(says.clone())).unwrap()
+        };
+        let hears = || said.recv().unwrap();
+        crate::bound_mappings(65_530);
+        const TAKES: &str = "export default async (_, { rests }) => {
+            const module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+            const takes = [
+              () => new Uint8Array(5000),
+              () => new ArrayBuffer(1, { maxByteLength: 2 }),
+              () => new WebAssembly.Memory({ initial: 1 }),
+              () => new WebAssembly.Module(module),
+            ];
+            const takes_all = () => takes.map((take) => { try { take(); return 'has' } catch (error) { return error.name } });
+            await rests().catch(() => 0);
+            const first = takes_all();
+            await rests().catch(() => 0);
+            const large = new Uint8Array(3e6).fill(1);
+            return `${first}, then ${takes_all()}, and ${large.length} bytes`;
+          }";
+        let _waits = start("export default (_, { rests }) => rests()");
+        let takes = start(TAKES);
+        // One that has not begun by then would go back.
+        assert_eq!([hears(), hears()], ["call 1", "call 1"]);
+        // What two programs have is some hundred. As if others had these.
+        mappings::come(38_000);
+        assert!(stage() == 0 && said.try_recv().is_err());
+        mappings::come(2_000);
+        assert_eq!(hears(), "worn out by 0");
+        let _third = start("export default 1");
+        let said = hears();
+        assert!(
+            said.starts_with("ended: \u{8}"),
+            "one more has begun: {said}"
+        );
+        takes.answer(1, crate::Answer::Failed);
+        assert_eq!(hears(), "call 2");
+        mappings::come(12_000);
+        takes.answer(2, crate::Answer::Failed);
+        let said = hears();
+        let all =
+            "has,has,has,has, then RangeError,RangeError,RangeError,RangeError, and 3000000 bytes";
+        assert!(said.contains(all), "{said}");
+        // Also if they are gone at once, because whoever wanted them was refused.
+        drop(mappings::Counted::new(3_000));
+        assert_eq!(hears(), "worn out by 0");
+        let said = hears();
+        // A limit, and that is the memory of the process.
+        assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+    }
+
+    /// Most of what there is can be nobody's any more. So who has done it goes before all have to.
+    #[test]
+    fn the_tenant_with_the_most_mappings_goes_before_all_others() {
+        if !is_alone("addresses::tests::the_tenant_with_the_most_mappings_goes_before_all_others") {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let start = |tenant, code: &str| {
+            let limits = Limits {
+                cpu_time: Duration::from_secs(60),
+                wall_time: Duration::from_secs(60),
+                ..Limits::default()
+            };
+            let program = Program::new(code).limits(limits).tenant(tenant);
+            let (says, said) = mpsc::channel();
+            let program = program.host_function("rests");
+            (crate::start(program, Says(says)).unwrap(), said)
+        };
+        // Whoever comes first, and has as much of the heap as each other one.
+        let other = start(
+            1,
+            "export default async (_, { rests }) => {
+              const kept = Array.from({ length: 300 }, () => new Array(10_000).fill(1.1));
+              return `${await rests().catch(() => 'still')} here with ${kept.length}`;
+            }",
+        );
+        let hostile = [(); 4].map(|()| {
+            start(
+                2,
+                "export default async (_, { rests }) => {
+                  const module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 0x0b);
+                  const kept = [];
+                  for (let i = 0; i < 120; i++) kept.push(new WebAssembly.Memory({ initial: 1 }), new WebAssembly.Module(module));
+                  return `${await rests().catch(() => 'still')} here with ${kept.length}`;
+                }",
+            )
+        });
+        for (_, said) in hostile.iter().chain([&other]) {
+            assert_eq!(said.recv().unwrap(), "call 1");
+        }
+        let looks_twice = || {
+            let before = crate::watchdog::looks();
+            while crate::watchdog::looks() < before + 2 {
+                crate::watchdog::look_by(std::time::Instant::now());
+                std::thread::yield_now();
+            }
+        };
+        let answers = |(run, said): &(crate::Run, mpsc::Receiver<String>)| {
+            run.answer(1, crate::Answer::Failed);
+            loop {
+                let said = said.recv().unwrap();
+                if !said.starts_with("worn out") {
+                    break said;
+                }
+            }
+        };
+        // As if programs that are gone had left these.
+        let reaches_the_mark = || {
+            while used() < A_TENANT_GOES {
+                mappings::come(100);
+            }
+            looks_twice();
+        };
+        reaches_the_mark();
+        for run in &hostile {
+            let said = answers(run);
+            // A limit, and that is the memory of the process.
+            assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+        }
+        // Until their isolates are gone. Whoever comes to the mark after that wakes the watchdog again.
+        while used() >= A_TENANT_GOES {
+            std::thread::yield_now();
+        }
+        looks_twice();
+        assert!(!IS_ASKED.load(Ordering::SeqCst));
+        reaches_the_mark();
+        let said = answers(&other);
+        assert!(said.contains("still here with 300"), "{said}");
+    }
+
+    /// Else a tenant could fill `malloc`, keep nothing, and have a neighbour go for that. The others have not made the marks come earlier here, and it
+    /// is as near to the end all the same.
+    #[test]
+    fn who_took_the_most_of_the_rest_goes_and_not_who_has_the_most() {
+        if !is_alone(
+            "addresses::tests::who_took_the_most_of_the_rest_goes_and_not_who_has_the_most",
+        ) {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let start = |tenant| {
+            let code = "export default async (_, { rests }) => {
+                await rests().catch(() => 0);
+                let gone = [];
+                for (let i = 0; i < 140; i++) gone.push(new ArrayBuffer(900_000));
+                gone = null;
+                return `${await rests().catch(() => 'still')} here`;
+            }";
+            let (says, said) = mpsc::channel();
+            let program = Program::new(code).tenant(tenant).host_function("rests");
+            let run = crate::start(program, Says(says)).unwrap();
+            assert_eq!(said.recv().unwrap(), "call 1");
+            (run, said)
+        };
+        let other = start(1);
+        let hostile = [(); 4].map(|()| start(2));
+        pretend(NO_MORE_RUNS);
+        for (run, said) in &hostile {
+            run.answer(1, crate::Answer::Failed);
+            let _ = said.iter().find(|said| said == "call 2").unwrap();
+        }
+        {
+            let _it_cannot_look = crate::watchdog::lock_for_tests();
+            let slot = other.0.0.control.memory.javascript.slot();
+            mappings::come_for(Some(slot), 1_600);
+            mappings::so_many_more_fit(300);
+            pretend(A_TENANT_GOES + 64 * PIECE);
+            assert_eq!(mappings::earlier(), 0);
+        }
+        mappings::come(1);
+        for (_, said) in &hostile {
+            let said = said.iter().find(|said| said.starts_with("ended")).unwrap();
+            assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+        }
+        other.0.answer(1, crate::Answer::Failed);
+        let _ = other.1.iter().find(|said| said == "call 2").unwrap();
+        other.0.answer(2, crate::Answer::Failed);
+        let said = other.1.recv().unwrap();
+        assert!(said.contains("still here"), "{said}");
+    }
+
+    /// The one that has the most is not told that it was chosen, if the watchdog comes too late for a choice.
+    #[test]
+    fn all_hear_the_same_reason_if_all_have_to_go_at_once() {
+        if !is_alone("addresses::tests::all_hear_the_same_reason_if_all_have_to_go_at_once") {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let runs = [1, 2].map(|tenant| {
+            let (says, said) = mpsc::channel();
+            let program = Program::new("export default (_, { rests }) => rests()")
+                .tenant(tenant)
+                .host_function("rests")
+                .among_strangers();
+            let run = crate::start(program, Says(says)).unwrap();
+            assert_eq!(said.recv().unwrap(), "call 1");
+            (run, said)
+        });
+        {
+            let _it_cannot_look = crate::watchdog::lock_for_tests();
+            let slot = runs[0].0.0.control.memory.javascript.slot();
+            mappings::come_for(Some(slot), 2_000);
+            mappings::come(53_000);
+            assert!(are_used_up());
+        }
+        for (_, said) in &runs {
+            let said = said.iter().find(|said| said.starts_with("ended")).unwrap();
+            assert!(said.starts_with("ended: \u{2}\u{5}"), "{said}");
+        }
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

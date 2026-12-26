@@ -5,9 +5,10 @@ use std::io;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use crate::mappings::Counted;
 use crate::process::Known;
 use crate::sys::{Filling, SharedMemory};
-use crate::{Error, isolate};
+use crate::{Error, addresses, isolate};
 
 /// Bytes that many programs read without a copy each. Cheap to clone.
 ///
@@ -163,6 +164,7 @@ struct Mapping {
     start: NonNull<c_void>,
     len: usize,
     _known: Known,
+    _counted: Counted,
 }
 
 impl Drop for Mapping {
@@ -193,6 +195,17 @@ unsafe extern "C" {
     fn empty_deleter(start: *mut c_void, len: usize, data: *mut c_void);
 }
 
+/// For one mapping. Not if there are nearly as many as the system allows: V8 would end the process at the next one it does not get.
+fn counted() -> io::Result<Counted> {
+    let counted = Counted::new(1);
+    if addresses::are_used_up() {
+        return Err(io::Error::other(
+            "the process has nearly as many memory mappings as the system allows",
+        ));
+    }
+    Ok(counted)
+}
+
 /// The array over `bytes`, the same one every time in a run. Maps them the first time. `Ok(None)` if V8
 /// has no room for the object.
 pub(crate) fn view<'s>(
@@ -211,6 +224,7 @@ pub(crate) fn view<'s>(
     let mapping = match bytes.memory.as_ref() {
         None => None,
         Some(memory) => Some(Mapping {
+            _counted: counted()?,
             start: memory.map()?,
             len: memory.len(),
             _known: Known::new(memory.len()),

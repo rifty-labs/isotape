@@ -12,8 +12,8 @@ What there is, and how it is counted: [the sum for one process](#what-is-in-the-
 together](#what-can-all-processes-together-take) · [`maxProcesses`](#how-do-i-choose-maxprocesses) · [your
 service](#what-does-your-service-hold) · [threads](#how-many-processes-and-threads-can-there-be) · [open
 files](#how-many-files-does-isotape-open) · [heaps](#how-are-heaps-counted) ·
-[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) · [working
-memory](#what-is-working-memory) · [machine code](#who-gets-the-room-for-machine-code) · [small
+[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) ·
+[mappings](#how-many-mappings-can-a-process-have) · [working memory](#what-is-working-memory) · [machine code](#who-gets-the-room-for-machine-code) · [small
 blocks](#what-are-the-small-blocks-that-threads-keep) · [what ended programs
 leave](#what-stays-when-a-program-has-ended)
 
@@ -133,7 +133,8 @@ be.
   was still free.
 - **[All memory of the process](#how-does-isotape-hold-the-bound-of-a-process):** the sum for the runs that it had at
   that moment.
-- **[Addresses](#how-are-buffers-counted):** 13 of the 16 GiB that V8's own blocks and buffers of up to 960 KiB lie in.
+- **[Addresses](#how-are-buffers-counted):** 13 of the 16 GiB that V8's own blocks and buffers of up to 960 KiB lie in. Sooner
+  if the [mappings](#how-many-mappings-can-a-process-have) of the process get short.
 
 ## Why did a run end with `'lost'`?
 
@@ -562,7 +563,8 @@ for a large object, there has to be room for that in the same place, too. Arrays
 places long before the 4 GiB are full, because what they gave back lies between them. A program that needs still more
 then ends with `'memory'`. If it is inside one long step of V8 at that moment, it may not hear that in time, and [its
 process ends with it](#why-did-a-run-end-with-lost). Within its part a program is not stopped for that. What the other
-programs have can lie so that there is no such place, also if each of them keeps to its part.
+programs have can lie so that there is no such place, also if each of them keeps to its part. And while a process is
+short of [mappings](#how-many-mappings-can-a-process-have), no program gets more past its part.
 
 Before a program with more than its part is stopped, V8 collects all of its garbage, for one program of the process
 after another. In `'shared-process'` it can wait there for the programs of [other
@@ -595,7 +597,8 @@ dropped stays until its heap or its `buffersMiB` is nearly full.
 
 What other tenants hold in heaps and buffers does not matter, also in `'shared-process'`: many tenants there with less
 than 64 MiB each are not asked, however much that is together, and only their own limits bound it. All this is about
-heaps and buffers. For the machine code of JavaScript there is [a rule of its own](#who-gets-the-room-for-machine-code):
+heaps and buffers. A program that drops [very many functions](#how-many-mappings-can-a-process-have) can be asked for these
+alone. For the machine code of JavaScript there is [a rule of its own](#who-gets-the-room-for-machine-code):
 when the room for that gets short, a program with more than its part of it is asked too, whether it grows or not, and in
 `'shared-process'` also for what other tenants have.
 
@@ -630,13 +633,75 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   WebAssembly memories do not count here.
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
-programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings is what can run out
-first, often 65,530 on Linux: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three,
-and `malloc` about 40,000 when the programs have taken all they get from it. In our test 32 programs that took all the
-memories and modules they could, 64 larger buffers each, and left holes in their heaps came to 56,655 with that. It is
-not the most there can be: a hole in a heap has up to two, and heaps full of them would come to 14,000. So with many
-programs that do all of it at once the limit can be reached, and then the process ends, with all runs in it. Some newer
-systems allow a million: `sysctl vm.max_map_count` says how many.
+programs that V8 has room for can reserve 1 TiB each, and that is half. What can run out first on Linux is the number of
+[mappings](#how-many-mappings-can-a-process-have).
+
+## How many mappings can a process have?
+
+**Short:** Linux often allows a process 65,530. isotape counts what is known to make them. When it gets short,
+the process is replaced, and before they run out its runs end with `'process-memory'`. Real programs do not come near.
+
+A mapping is a piece of the addresses of a process that the system keeps apart from the others. When the system refuses V8
+one more, V8 ends the process, with all runs in it.
+
+So a worker process asks at its start how many the system allows, and keeps count itself: of each thing in this table before it is there,
+and with the most mappings that it can cost. The real number is mostly far below: 32 programs with ordinary work had 2,250, and 13,700
+in our count.
+
+| What | Counts for |
+|---|---|
+| 2 MiB of V8's `malloc`, where its own blocks and all buffers of up to 960 KiB lie | 6. All that programs can get from it: 39,936 |
+| A larger buffer | 3. For 64 of each program from its start, and for the 960 more that all programs share |
+| A `WebAssembly.Memory` or a resizable buffer | 3 |
+| A range for the machine code of a module | 2 |
+| 256 KiB of the 4 GiB for heaps | 1 to 2 from the first time they are used, 1 more while all of them are open, and 2 more while V8 has closed only a part of them. A string or an array that takes more counts for 3 to 4, however long it is |
+| 128 KiB for what V8 keeps of some objects, such as those of `Temporal`, outside the heaps | 2 |
+| 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
+| [Shared bytes](api.md#shared-bytes) in a run | 1 |
+| The process itself, with V8's table of WebAssembly functions | 4,096 |
+| Kept free for what comes while programs stop, and between two collections | 4,096 |
+
+What `malloc` may take has its place from the start. When the rest has more than what is left beside that, the difference
+counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and this
+happens at them:
+
+1. The process takes no more runs and is replaced. Those inside go on. But as long as there are so many, no heap gets
+   more [addresses than its part](#how-are-heaps-counted): a program that needs more ends with `'memory'`.
+2. 6,144 mappings later, if programs of several tenants are there: all programs of the tenant that has the most end with
+   `'process-memory'`. Not if it has no more than an equal part of 3,072, with two tenants 1,536.
+3. 6,144 later programs get no more small buffers, and also no more memories, resizable buffers and modules: a
+   `RangeError`. Larger buffers they still get.
+4. 3,072 later all runs end with `'process-memory'`. [What that means for
+   neighbours](neighbours.md#by-the-addresses-for-buffers).
+
+In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8 keeps
+of its objects outside the heaps, and what is open of its heap. And what `malloc` has taken for its buffers since step 1,
+also if it has given these back: `malloc` keeps that for ever. Not looked at are what was taken before that, addresses for
+heaps that have been used once, larger buffers, shared bytes, and pages that V8 opens while it collects garbage. What
+stopped programs still have is waited for, but not for long: 3,072 mappings after step 2 the next tenant goes.
+
+With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000
+with 64. It is less if `malloc` has taken much.
+
+- **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million. Then programs alone never
+  make the marks come earlier.
+- **With much less than 65,530** processes are replaced early: below about 39,000 as soon as 64 programs run, below 27,000 with
+  a single one. Below about 24,000 with 64 programs, or 12,000 with one, all runs end with `'process-memory'`, also with
+  `alone: true`, though it is not the program's doing. A [prepared environment](api.md#prepared-environment) fails with an error as soon as
+  processes are replaced early for a single run. Raise it then.
+- **If the worker cannot read the limit,** as in a service of systemd with `ProcSubset=pid`, it takes it for 65,530.
+- **What your service sends counts, too:** each run maps each of its shared bytes, so 50 runs with 700 each are enough to
+  have the process replaced.
+- **What has been used once goes on counting.** The addresses for heaps count for as long as the process lives, also when the
+  programs that used them are gone. So a process counts more with age, but V8 uses the same addresses again and again: with 32 programs
+  at once it was about the same after 500 programs and after 5,000, between 9,000 and 22,000 by their size. All 4 GiB count for 33,500 while they are
+  open, and for 17,000 for good. If the heaps of a process were once all full at the same time, it is replaced sooner than others.
+- **A program that makes large arrays and cuts them short** (`array.length = 1`) uses up addresses with little memory, and what V8 leaves of each
+  array counts for up to 4. So one program can have the process replaced. It ends itself then, and not the runs of others.
+- **A program with very many functions that are gone** is made to collect its garbage when the marks come earlier already: V8 keeps
+  their places in its table until a full collection, and does not begin one for them. Not if that could take long, by [the same rule as for other
+  garbage](#when-does-what-a-program-has-dropped-go).
+- **macOS has no such limit,** and nothing is refused there for it.
 
 ## What is working memory?
 

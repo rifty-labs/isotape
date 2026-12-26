@@ -29,7 +29,7 @@ use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
 use crate::wasm_places::{Call, MAX_FUNCTIONS, MAX_IMPORTS_AT_ONCE, Mine, Refused};
-use crate::{malloc, spare, wasm_places, wasm_size};
+use crate::{addresses, malloc, spare, wasm_places, wasm_size};
 
 /// What V8 calls the script below. A program sees it in `error.stack`.
 pub(crate) const SCRIPT: &str = "isotape/WebAssembly";
@@ -441,6 +441,13 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     let size = wasm_size::of(bytes, &mut hasher);
     let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
     gate.refuse_if_over()?;
+    if addresses::are_short() {
+        return Err(
+            "no more WebAssembly modules: this program and those beside it have nearly as many memory \
+             mappings as the system allows a process"
+                .into(),
+        );
+    }
     if gate.modules.get() == MAX_MODULES {
         return Err(format!(
             "too many WebAssembly modules: a program can compile or validate {MAX_MODULES}"

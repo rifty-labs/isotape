@@ -16,13 +16,16 @@ use crate::control::Stop;
 use crate::counts;
 use crate::engine;
 use crate::heap::{self, After, Share};
+use crate::isolate_tables::Tables;
 use crate::limits::Limits;
 use crate::lost::Lost;
 use crate::malloc::{self, Account};
+use crate::mappings;
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
 use crate::pages;
+use crate::process::LargerBuffers;
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
@@ -45,6 +48,8 @@ pub(crate) struct Watched {
     running: Arc<Running>,
     pub(crate) array_buffers: Arc<Budget>,
     pub(crate) share: Rc<Share>,
+    tables: Rc<Tables>,
+    larger_buffers: LargerBuffers,
     /// When the last full collection began.
     collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.
@@ -74,6 +79,15 @@ impl Watched {
         }
     }
 
+    /// As far as we know, and it can collect them in a short time, and the process needs what that gives back.
+    fn has_many_functions_that_are_gone(&self) -> bool {
+        mappings::are_many()
+            && self.tables.is_worth_a_collection()
+            && !self.running.control.garbage.may_take_long()
+            // What it has goes with its isolate, and that comes sooner without a collection.
+            && !self.running.control.is_stopped()
+    }
+
     /// V8 gets its limit back if it is done with what it had another for.
     fn lower_limit(&self, isolate: &mut v8::Isolate) {
         if let Some(limit) = self.share.lowered() {
@@ -84,8 +98,9 @@ impl Watched {
         }
     }
 
-    /// Whether the program holds so much that its run keeps its place until the isolate is gone. To be asked on its thread.
-    pub(crate) fn is_large(&self) -> bool {
+    /// The program has ended, on its thread. Whether it holds so much that its run keeps its place until the isolate is gone.
+    pub(crate) fn ends(&self) -> bool {
+        self.larger_buffers.are_at_most(self.array_buffers.used());
         let memory = &self.running.control.memory;
         self.share.counted_with_code() + self.array_buffers.used() + memory.held() >= LARGE
     }
@@ -122,6 +137,7 @@ pub(crate) fn starts(isolate: &v8::Isolate) {
 /// Fields drop in this order: the isolate goes first, while everything it points into is still there.
 pub(crate) struct Blank {
     pub(crate) isolate: v8::OwnedIsolate,
+    tables: Rc<Tables>,
     array_buffers: Arc<Budget>,
     snapshot: Option<Snapshot>,
     pages: pages::Owner,
@@ -144,6 +160,11 @@ impl Blank {
             None => counts::isolate_ahead,
         };
         Self::make(&limits, snapshot, make)
+    }
+
+    /// Of the program that has this slot from now on.
+    pub(crate) fn is_of(&self, slot: usize) {
+        self.tables.are_of(slot);
     }
 
     fn make(
@@ -170,6 +191,7 @@ impl Blank {
             isolate.add_message_listener(ops::left_a_job);
         }
         Self {
+            tables: Tables::of(&isolate),
             isolate,
             array_buffers,
             snapshot,
@@ -271,15 +293,18 @@ impl RunIsolate {
     ) -> Self {
         let Blank {
             mut isolate,
+            tables,
             array_buffers,
             snapshot,
             pages,
         } = blank;
         let is_here = IsHere::new(&running.control.memory, &array_buffers);
         let watched = Rc::new(Watched {
+            larger_buffers: running.place.larger_buffers(),
             running,
             array_buffers,
             share,
+            tables,
             collects_since: Cell::new(Instant::now()),
             views: Views::default(),
         });
@@ -349,6 +374,7 @@ impl RunIsolate {
     pub(crate) fn abandon(self) {
         wasm_places::this_thread_makes_none();
         drop((self.pages, self.heap, self.memory));
+        // But its mappings are there as before, those of the heap too.
         std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
     }
 }
@@ -365,6 +391,7 @@ pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate 
     // as soon as V8 is done.
     isolate.add_gc_prologue_callback(full_begins, ptr::null_mut(), FULL_COLLECTION);
     isolate.add_gc_epilogue_callback(full_ends, ptr::null_mut(), FULL_COLLECTION);
+    Tables::watch(&mut isolate);
     isolate
 }
 
@@ -437,7 +464,7 @@ unsafe extern "C" fn lower_limit(isolate: v8::UnsafeRawIsolatePtr, data: *mut c_
     watched.lower_limit(&mut isolate);
 }
 
-const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
+pub(crate) const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
 
 const COLLECTIONS: [v8::GCType; 3] = [
     v8::GCType::kGCTypeScavenge,
@@ -491,6 +518,7 @@ unsafe extern "C" fn collected(
                 isolate.low_memory_notification();
                 took();
                 let after = watched.share.collected_now(&mut isolate);
+                watched.tables.looks_at_what_is_left(&isolate);
                 was_full = true;
                 watched.running.control.collection_ends();
                 after
@@ -508,6 +536,10 @@ unsafe extern "C" fn collected(
             let handle = isolate.thread_safe_handle();
             heap::interrupt(&handle, collect_all, ptr::null_mut());
         }
+    }
+    if watched.has_many_functions_that_are_gone() {
+        let handle = isolate.thread_safe_handle();
+        heap::interrupt(&handle, collect_functions, ptr::null_mut());
     }
     // After V8 has come to its limit it collects garbage first, with this flag, and then makes what it came to it for.
     // A call of its own code may go on for long after that, and no interrupt comes before its end.
@@ -573,6 +605,15 @@ pub(crate) unsafe extern "C" fn collect_between_steps(
     // SAFETY: as in `collect_all`.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     collect_if_asked(&mut isolate);
+}
+
+/// V8 calls this between two steps of the program. It may have been asked for more than once, and V8 may have collected meanwhile.
+unsafe extern "C" fn collect_functions(isolate: v8::UnsafeRawIsolatePtr, _: *mut c_void) {
+    // SAFETY: as in `collect_all`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
+    if watched(&isolate).has_many_functions_that_are_gone() {
+        isolate.low_memory_notification();
+    }
 }
 
 /// V8 calls this between two steps of the program.

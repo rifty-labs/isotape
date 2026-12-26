@@ -218,6 +218,16 @@ impl Task {
     }
 }
 
+/// How many mappings Linux allows this process, if its file has `said` so. Some services see nothing of `/proc` but the processes,
+/// such as those of systemd with `ProcSubset=pid`.
+#[cfg(target_os = "linux")]
+fn most_mappings(said: io::Result<String>) -> usize {
+    /// What Linux allows if nobody has changed it. Hardly anybody allows less.
+    const USUAL: usize = 65_530;
+    let number = said.ok().and_then(|said| said.trim().parse().ok());
+    number.unwrap_or(USUAL)
+}
+
 pub fn serve(
     Task {
         whom,
@@ -248,6 +258,10 @@ pub fn serve(
     // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
     isotape_core::start_v8(end);
+    #[cfg(target_os = "linux")]
+    isotape_core::bound_mappings(most_mappings(std::fs::read_to_string(
+        "/proc/sys/vm/max_map_count",
+    )));
     // It reads how many processors there are, and the lock forbids to open files.
     static WORKER: OnceLock<&'static Worker> = OnceLock::new();
     isotape_core::keep_a_spare(|why| {
@@ -865,6 +879,15 @@ mod tests {
 
     use super::*;
     use crate::turns::Holder;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_that_does_not_say_how_many_mappings_it_allows_counts_as_a_usual_one() {
+        assert_eq!(most_mappings(Ok("1048576\n".into())), 1_048_576);
+        assert_eq!(most_mappings(Ok("?".into())), 65_530);
+        let is_hidden = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(most_mappings(Err(is_hidden)), 65_530);
+    }
 
     /// A worker with real pipes, whose reader reads. They stay open for good: at the end of one it would end the process.
     struct Played {
