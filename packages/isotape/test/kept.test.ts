@@ -943,11 +943,17 @@ test("when files can be written but never read, equal calls wait for only one se
   assert.equal(reads(), 2, "the initial read and one after the first setup");
 });
 
-test("failed writes cannot keep a caller rereading the same damaged file", time, (t) => failedWrites(t, false));
+test("failed writes cannot keep a caller rereading the same damaged file", time, (t) => failedWrites(t, "read-only"));
 
-test("fresh callers share a setup when writes resume after two failures", time, (t) => failedWrites(t, true));
+test("fresh callers share a setup when writes resume after two failures", time, (t) => failedWrites(t, "new setup"));
 
-async function failedWrites(t: TestContext, recover: boolean) {
+test("a late caller uses a third write that succeeds after two failures", time, (t) => failedWrites(t, "pending setup"));
+
+test("a late caller uses the remaining write even if the last setup to start finished first", time, (t) => failedWrites(t, "earlier setup"));
+
+test("a late caller uses another pool's file when all three writes fail", time, (t) => failedWrites(t, "another pool"));
+
+async function failedWrites(t: TestContext, recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool") {
   const { directory, get, start } = keeper(t);
   await get();
   const file = fileIn(directory);
@@ -958,6 +964,7 @@ async function failedWrites(t: TestContext, recover: boolean) {
   let joined = Promise.withResolvers<void>();
   let writable = false;
   let closed = Promise.withResolvers<void>();
+  const secondClosed = Promise.withResolvers<void>();
   let counting = false;
   let reads = 0;
   const failures: (() => Promise<Prepared>)[] = [];
@@ -976,16 +983,17 @@ async function failedWrites(t: TestContext, recover: boolean) {
     handle.close = async () => {
       await close();
       setImmediate(closed.resolve);
+      if (counting && reads === 2) setImmediate(secondClosed.resolve);
     };
     if (counting) {
       reads++;
       // Both fresh callers must join each read before the corresponding write fails.
-      if (recover && failures.length > 0) {
+      if (recovery === "new setup" && failures.length > 0) {
         await joined.promise;
         joined = Promise.withResolvers<void>();
       }
-      await failures.shift()?.();
-      if (recover && failures.length === 0) writable = true;
+      if (reads <= 2) await failures.shift()?.();
+      if (recovery === "new setup" && failures.length === 0) writable = true;
     }
     return handle;
   });
@@ -994,35 +1002,49 @@ async function failedWrites(t: TestContext, recover: boolean) {
     const started = Promise.withResolvers<void>();
     const done = Promise.withResolvers<Prepared>();
     const result = service.get(request, () => {
+      failures.push(finish);
       started.resolve();
       return done.promise;
     });
     await closed.promise;
-    const finish = () => {
+    function finish() {
       done.resolve({ bytes, output });
       return result;
-    };
-    return { started: started.promise, finish };
+    }
+    return { started: started.promise };
   };
   const warnings = await warningsOf(async () => {
     const first = await call();
     await first.started;
     const others = [await call(), await call()];
-    if (!recover) others.push(await call());
-    await first.finish();
+    if (recovery !== "new setup") others.push(await call());
+    await failures.shift()!();
     await Promise.all(others.map((other) => other.started));
     // Each open by this late caller now overlaps a different failed write.
-    failures.push(...others.map((other) => other.finish));
+    if (recovery === "earlier setup") failures.reverse();
     counting = true;
     const prepare = () => get({}, () => {}, service);
-    if (recover) {
+    if (recovery === "new setup") {
       assert.deepEqual((await Promise.all([prepare(), prepare()])).sort(), ["kept", "set up"]);
       assert.equal(await prepare(), "kept");
     } else {
-      assert.equal(await prepare(), "set up");
-      assert.ok(reads <= 2, `the same damaged file was opened ${reads} times`);
+      const late = prepare();
+      // Complete the last writer independently of whether the late caller opens the file again.
+      await secondClosed.promise;
+      writable = recovery !== "read-only";
+      if (recovery === "another pool") {
+        assert.equal(await get(), "set up");
+        writable = false;
+      }
+      await failures.shift()!();
+      if (recovery !== "read-only") {
+        assert.equal(await late, "kept");
+        assert.equal(await prepare(), "kept");
+      } else {
+        assert.equal(await late, "set up");
+        assert.ok(reads <= 2, `the same damaged file was opened ${reads} times`);
+      }
     }
-    for (const finish of failures) await finish();
   });
   assert.equal(warnings.length, 1);
 }

@@ -59,7 +59,13 @@ export class Keeper {
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, { joined: boolean; retryFailure: boolean; result: ReturnType<typeof read> }>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
-  readonly #pending = new Map<string, { calls: number; writes: number; completed: number; making?: Promise<string> }>();
+  readonly #pending = new Map<string, {
+    calls: number;
+    writes: number;
+    completed: number;
+    making?: Promise<string>;
+    earlier?: Set<Promise<string>>;
+  }>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -94,7 +100,6 @@ export class Keeper {
     let pending = this.#pending.get(key);
     if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0, completed: 0 }));
     pending.calls++;
-    const previous = pending.making;
     let ours: Promise<string> | undefined;
     let waited = false;
     let rechecked = false;
@@ -103,29 +108,34 @@ export class Keeper {
       for (;;) {
         const { completed, writes } = pending;
         const found = await this.#find(file, key, worker, !failed);
-        if (found === "failed") failed = true;
-        else if (found !== undefined) return found;
+        if (found === null) failed = true;
+        else if (typeof found === "object") return found;
         // A successful write can replace the file even while we check a previous repair.
         if (pending.writes !== writes) continue;
         if (waited) break;
         // If a setup ended without writing, look once for a file from another pool. This
         // does not use up the wait for the next setup if the file is still missing.
-        if (pending.completed !== completed) {
-          if (!rechecked) {
-            rechecked = true;
-            continue;
-          }
-          // Stop following the old failures, but join a new setup begun by a peer.
-          if (pending.making === previous) break;
+        if (pending.completed !== completed && !rechecked) {
+          rechecked = true;
+          continue;
         }
-        if (pending.making === undefined) break;
-        waited = (await pending.making) === worker;
+        const making = pending.making ?? pending.earlier?.values().next().value;
+        if (making === undefined) break;
+        waited = (await making) === worker;
+        // If we already checked twice, do not hash the same damaged file again. Another pool
+        // may have replaced it while our last writer was trying to save its own state.
+        if (waited && rechecked && pending.writes === writes && found !== null && !this.#isCancelled) {
+          const current = await stateIdentity(file);
+          if (current === found && pending.writes === writes) break;
+        }
       }
       const made = this.#make(directory, file, key, worker, setUp);
       ours = made.then(
         () => worker,
         () => worker,
       );
+      // Only after a failure can several setups run at once. Any of them may finish first.
+      if (pending.making !== undefined) (pending.earlier ??= new Set()).add(pending.making);
       pending.making = ours;
       return await made;
     } finally {
@@ -134,9 +144,10 @@ export class Keeper {
       if (ours !== undefined) {
         this.#reading.delete(file);
         pending.completed++;
+        if (pending.making === ours) delete pending.making;
+        else pending.earlier?.delete(ours);
       }
       if (--pending.calls === 0) this.#pending.delete(key);
-      else if (ours !== undefined && pending.making === ours) delete pending.making;
     }
   }
 
@@ -184,12 +195,7 @@ export class Keeper {
     // A caller on its first read can still retry even if the one it joined already failed once.
     reading.retryFailure ||= retryFailure;
     // Another pool can replace the file while this pool still has its old handle open.
-    const identity = lstat(file, { bigint: true }).then(stateIdentityOf, (error: unknown) => {
-      if (!isOfSystem(error)) throw error;
-      // An absent file can match a miss. An unknown one must be opened independently.
-      return error.code === "ENOENT" ? undefined : null;
-    });
-    const [shared, current] = await Promise.all([reading.result, identity]);
+    const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
     if (shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
@@ -197,18 +203,19 @@ export class Keeper {
     return read(file);
   }
 
-  async #find(file: string, key: string, worker: string, retry: boolean): Promise<Prepared | "failed" | undefined> {
+  /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
+  async #find(file: string, key: string, worker: string, retry: boolean): Promise<Prepared | string | undefined | null> {
     if (this.#isCancelled) return undefined;
     try {
       const source = await this.#read(file, retry);
       const found = source?.found;
-      if (found === undefined || found.head.key !== key) return undefined;
-      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
+      if (found === undefined || found.head.key !== key) return source?.identity;
+      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return source?.identity;
       // The bytes stay private and never change. The service can change its copy of the output.
       return { bytes: found.state, output: { ...found.head.output } };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
-      if (isOfSystem(error)) return "failed";
+      if (isOfSystem(error)) return null;
       throw error;
     }
   }
@@ -287,6 +294,14 @@ export class Keeper {
       { code: "ISOTAPE_ENVIRONMENT_NOT_KEPT" },
     );
   }
+}
+
+/** An absent file can match a miss. An unknown one must be opened independently. */
+function stateIdentity(file: string) {
+  return lstat(file, { bigint: true }).then(stateIdentityOf, (error: unknown) => {
+    if (!isOfSystem(error)) throw error;
+    return error.code === "ENOENT" ? undefined : null;
+  });
 }
 
 /** The owner or permissions can change within one tick of the file system clock. */
