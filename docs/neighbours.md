@@ -516,8 +516,9 @@ it forgotten while its pieces are open.
 - **V8 has far more open than programs need:** the tenant that has wasted more than all others together. A large module that fills its pieces does not count.
 
 A program can take long to make an instance, and others go on meanwhile. What the modules of other tenants need in that time is not
-counted as its waste. But V8 does not say who has opened a piece. So what others waste in that time is counted for it too, and so is what
-other programs of the same tenant need. And if another tenant makes a large module just then, some of its own waste may not be counted.
+counted as its waste, if their programs are still there when the call returns. But V8 does not say who has opened a piece. So what a program has
+filled that came and went in that time is counted for the call too, and so is what others waste in that time and what other programs of the same
+tenant need. And if another tenant makes a large module just then, some of its own waste may not be counted.
 
 A module that failed needs no place, so what V8 has opened for it is wasted. **If no tenant has more than all others together, the process names
 nobody,** and is only replaced.
