@@ -3890,7 +3890,16 @@ pub(crate) mod tests {
                     let large = others.remove(0);
                     others.into_iter().for_each(Other::goes);
                     goes_soon(&large.running);
-                    at_each_look(vec![Box::new(|| ()), Box::new(|| large.goes())]);
+                    // It goes when the program looks a second time, but not if V8 has collected once more in between: then the program had
+                    // gone on without it.
+                    let measured = || counts::counts().heaps_counted;
+                    let before = measured();
+                    let goes = move || {
+                        if measured() == before {
+                            large.goes();
+                        }
+                    };
+                    at_each_look(vec![Box::new(|| ()), Box::new(goes)]);
                 })));
                 evaluate(scope, "make(3550); make(3550)");
                 says.send(WAITS.get()).unwrap();
