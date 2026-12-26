@@ -92,7 +92,7 @@ enum Whose {
 
 /// A worker that may have 160 MiB, and the `buffersMiB` of each run that is there. With the usual bound there is room for its
 /// heap and for more, see "Memory to plan for" in docs/api.md, and next to none of that is used here. What a run takes in
-/// place of it is its `heapMiB` less, which is to be 128.
+/// place of it is its `heapMiB` less, which is to be 128, and the 18 MiB for its output and values.
 fn with_little_room(whose: Whose) -> Service {
     with_room(whose, 0)
 }
@@ -103,7 +103,7 @@ fn with_room(whose: Whose, for_heap: i32) -> Service {
     if whose == Whose::Strangers {
         command.arg("--shared-process");
     }
-    command.args(["--bound", "160", &(for_heap - 128).to_string()]);
+    command.args(["--bound", "160", &(for_heap - 128 - 18).to_string()]);
     let mut service = Service::with(command);
     let first = service.next();
     assert!(matches!(first, Message::Hello), "{first:?}");

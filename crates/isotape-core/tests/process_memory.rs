@@ -1,4 +1,4 @@
-//! What the service gives the process to keep is no reason to stop one. Alone in its file, and so in its process: there
+//! What the service gives the process to keep, and what a program may print, is no reason to stop one. Alone in its file, and so in its process: there
 //! is one bound for all.
 #![cfg(feature = "ptrcomp")]
 
@@ -201,6 +201,15 @@ fn nobody_stops_for_what_the_service_keeps_in_the_process() {
     let code = "export default (bytes) => { bytes.fill(2); while (true); }";
     goes_on(program(code).input(input).limits(limits()));
     drop(by_id);
+
+    // Nor for what the limits let a program print.
+    let code = "const piece = new Uint8Array(4 << 20).fill(1);
+                for (let i = 0; i < 80; i++) isotape.write('stdout', piece);
+                while (true);";
+    goes_on(program(code).limits(Limits {
+        output_bytes: 320 * MIB,
+        ..limits()
+    }));
 
     // And the bound is there. Nobody can be chosen and nobody named: all go, and nothing begins here any more.
     let unknown = unknown_bytes(400 * MIB);

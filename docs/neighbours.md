@@ -362,7 +362,7 @@ ends for this because of another tenant. Use the default placement where that ma
 memory of the machine](#by-the-memory-of-the-machine) or [by threads](#by-threads).
 
 **Before the bound,** one tenant in `'shared-process'` can have the process of all replaced. For that it has to fill it
-to less than 256 MiB below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.4 GiB, and when it
+to less than 256 MiB below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.7 GiB, and when it
 is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that each compiles its
 program anew there. It can do that again for each time it fills so much. Those inside go on.
 
