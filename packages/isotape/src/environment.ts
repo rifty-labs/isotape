@@ -4,8 +4,8 @@ import type { Frame, KeepReady, Session } from "./protocol/index.ts";
 import type { Output } from "./types.ts";
 
 const MIB = 1024 * 1024;
-/** Up to the last number that is read here. More of ours stands behind it: `HEAD` in crates/isotape-core/src/snapshot.rs. */
-const READ_BYTES = 48;
+/** The numbers of ours that stand before V8's bytes: `HEAD` in crates/isotape-core/src/snapshot.rs. */
+const HEAD_BYTES = 48;
 /** The worker takes no state that says it wastes more: `MOST_WASTED` in crates/isotape-core/src/heap.rs. */
 const MOST_WASTED_MIB = 504 + 128;
 /**
@@ -72,8 +72,8 @@ export class State extends Held {
 /** What its objects take, and how many addresses that is. */
 function headOf(bytes: Uint8Array): { readonly held: number; readonly addresses: number } {
   // The worker refuses it.
-  if (bytes.length < READ_BYTES) return { held: 0, addresses: 0 };
-  const head = new DataView(bytes.buffer, bytes.byteOffset, READ_BYTES);
+  if (bytes.length < HEAD_BYTES) return { held: 0, addresses: 0 };
+  const head = new DataView(bytes.buffer, bytes.byteOffset, HEAD_BYTES);
   return { held: Number(head.getBigUint64(32, true)), addresses: Number(head.getBigUint64(40, true)) };
 }
 

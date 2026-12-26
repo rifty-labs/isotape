@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
-use crate::addresses::{ForAState, Short};
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
@@ -646,14 +645,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                         return false;
                     }
                 }
-                let state = program.snapshot.as_ref();
-                let for_buffers = match room_for_buffers(state, &running, &share) {
-                    Ok(room) => room,
-                    Err(outcome) => {
-                        running.end_unstarted(outcome);
-                        return false;
-                    }
-                };
                 let Some(room) = Room::make(&share, is_cancelled) else {
                     running.end_unstarted(Outcome::NotBegun);
                     return false;
@@ -663,7 +654,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                     None => make(),
                     Some(_) => running.loads_state(make),
                 };
-                (isolate, Start::Made(room, for_buffers))
+                (isolate, Start::Made(room))
             }
         };
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
@@ -700,36 +691,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     spare::reserve(snapshot.as_ref())
 }
 
-/// Room for the buffers of its state, or how the run ends: another process has room for them.
-fn room_for_buffers(
-    state: Option<&Snapshot>,
-    running: &Running,
-    share: &Share,
-) -> Result<ForAState, Outcome<'static>> {
-    let is_cancelled = || running.control.is_stopped();
-    let mut one_goes_on = None;
-    loop {
-        match (Snapshot::room_for_buffers(state), one_goes_on) {
-            (Ok(room), _) => return Ok(room),
-            // That one has them, and they come back with it: nothing is wrong with the process.
-            (Err(Short::Mappings), Some(true)) => return Err(Outcome::NoRoom),
-            (Err(Short::Mappings), None) => {}
-            (Err(Short::Addresses), _) | (Err(Short::Mappings), Some(false)) => {
-                running.wear_out(0);
-                return Err(Outcome::NotBegun);
-            }
-        }
-        // First what no run needs, and what is about to come back.
-        spare::let_go();
-        if !heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin) {
-            heap::wait_until_it_is_said(is_cancelled);
-            return Err(Outcome::NotBegun);
-        }
-        one_goes_on =
-            Some(heap::wait_for_those_that_ended(share, is_cancelled).ok_or(Outcome::NotBegun)?);
-    }
-}
-
 /// Tells the service if programs that are gone have left too much. If `nothing_begins`, it has been told when this returns,
 /// also if some of that has been given back meanwhile: else each run it sends here would be handed back.
 fn say_if_worn_out(running: &Running, nothing_begins: bool) {
@@ -763,11 +724,8 @@ fn say_if_worn_out(running: &Running, nothing_begins: bool) {
 
 /// How far the isolate of a run is when it gets it.
 enum Start {
-    /// It has no context yet. There is room for one, and for the buffers of its state.
-    Made(
-        Room,
-        #[expect(dead_code, reason = "held until then")] ForAState,
-    ),
+    /// It has no context yet. There is room for one.
+    Made(Room),
     /// This is its context, and [`open`] has been called.
     Open(v8::Global<v8::Context>),
 }
@@ -793,11 +751,11 @@ fn in_isolate(
     let is_open = matches!(start, Start::Open(_));
     let context = match (&start, &program.snapshot) {
         (Start::Open(context), _) => v8::Local::new(scope, context),
-        (Start::Made(..), Some(_)) => running.loads_state(|| {
+        (Start::Made(_), Some(_)) => running.loads_state(|| {
             malloc::uncounted(|| counts::context_from_a_state(scope))
                 .expect("a snapshot has a context at index 0")
         }),
-        (Start::Made(..), None) => counts::context(scope),
+        (Start::Made(_), None) => counts::context(scope),
     };
     drop(start);
     isolate::begin(scope);

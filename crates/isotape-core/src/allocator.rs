@@ -7,7 +7,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::addresses::{self, Taken};
+use crate::addresses::{self, OfAState, Taken};
 use crate::malloc;
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
@@ -255,14 +255,11 @@ fn add_up_to(count: &AtomicUsize, more: usize, limit: usize) -> bool {
         .is_ok()
 }
 
-/// An allocator for one isolate that writes down what its buffers need, freed ones too.
+/// An allocator for one isolate that writes down what buffers there are, freed ones too.
 pub(crate) fn measuring(measured: Arc<Measured>) -> v8::UniqueRef<v8::Allocator> {
     unsafe extern "C" fn allocate(measured: &Measured, len: usize) -> *mut c_void {
-        let mut needs = measured
-            .needs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        needs.add(len);
+        let mut buffers = (measured.buffers.lock()).unwrap_or_else(PoisonError::into_inner);
+        buffers.add(len);
         measured.budget.allocate(len, true)
     }
     unsafe extern "C" fn free(measured: &Measured, data: *mut c_void, len: usize) {
@@ -288,7 +285,7 @@ pub(crate) fn measuring(measured: Arc<Measured>) -> v8::UniqueRef<v8::Allocator>
 
 pub(crate) struct Measured {
     pub(crate) budget: Arc<Budget>,
-    pub(crate) needs: Mutex<addresses::Needs>,
+    pub(crate) buffers: Mutex<OfAState>,
 }
 
 /// # Safety

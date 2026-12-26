@@ -65,6 +65,9 @@ impl Setup {
 ///   given to [`start_v8`](crate::start_v8) says that it was for this.
 /// - After a setup that failed or was stopped, its isolate stays: V8 can end it only by storing it.
 ///
+/// It can leave 64 `ArrayBuffer`s of more than 960 KiB, and 16,384 smaller ones with 24 MiB together. That is as many as each program
+/// has room for, whatever the others in its process hold. More of them fit into one large buffer, as parts of it.
+///
 /// The state was loaded once, and an empty program has started from it, before this says so.
 ///
 /// An error means that nothing has started and `outlet` will not be called.

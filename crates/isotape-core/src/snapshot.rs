@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use isotape_protocol::Violation;
 
-use crate::addresses::{self, ForAState, Short};
 use crate::allocator::{self, Budget, Measured};
 use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
@@ -58,9 +57,9 @@ impl Drop for Named {
     }
 }
 
-/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as six numbers
+/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as four numbers
 /// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
-const HEAD: usize = 64;
+const HEAD: usize = 48;
 
 /// Another number for each change of what stands there, and of what a state brings with it. A service can be updated while it runs.
 const FORMAT: &str = "4";
@@ -71,7 +70,6 @@ struct Needs {
     heap_bytes: usize,
     array_buffer_bytes: usize,
     held: Held,
-    for_buffers: addresses::Needs,
 }
 
 impl Needs {
@@ -130,11 +128,6 @@ impl Snapshot {
         (needs.held.bytes).saturating_add(needs.array_buffer_bytes)
     }
 
-    /// To hold until it is loaded, if the process has room for its buffers.
-    pub(crate) fn room_for_buffers(state: Option<&Self>) -> Result<ForAState, Short> {
-        ForAState::take(state.map_or_else(Default::default, |state| state.needs().for_buffers))
-    }
-
     /// What is stored, in bytes.
     pub(crate) fn len(&self) -> usize {
         self.state.len()
@@ -190,8 +183,6 @@ impl Snapshot {
             named: None,
         };
         snapshot.set_needs(snapshot.load()?);
-        // Else the empty program would be sent back, without a reason.
-        Self::room_for_buffers(Some(&snapshot)).map_err(|_| USED_UP)?;
         snapshot.prove_needs()?;
         Ok(snapshot.state)
     }
@@ -208,10 +199,6 @@ impl Snapshot {
                 bytes: number(32),
                 addresses: number(40),
             },
-            for_buffers: addresses::Needs {
-                addresses: number(48),
-                mappings: number(56),
-            },
         }
     }
 
@@ -223,8 +210,6 @@ impl Snapshot {
             needs.array_buffer_bytes,
             needs.held.bytes,
             needs.held.addresses,
-            needs.for_buffers.addresses,
-            needs.for_buffers.mappings,
         ];
         let (places, _) = state[16..HEAD].as_chunks_mut();
         for (place, number) in places.iter_mut().zip(numbers) {
@@ -267,6 +252,8 @@ impl Snapshot {
                 }
                 // The limit `memory`, or no room for the input.
                 [2, 0, ..] | [4, ..] => needs.heap_bytes += needs.heap_bytes / 16,
+                // Not begun.
+                [8, ..] => return Err(USED_UP.into()),
                 _ => return Err(format!("{DOES_NOT_RUN}.")),
             }
         }
@@ -292,7 +279,7 @@ impl Snapshot {
         let array_buffers = Budget::new(usize::MAX);
         let measured = Arc::new(Measured {
             budget: array_buffers.clone(),
-            needs: Mutex::default(),
+            buffers: Mutex::default(),
         });
         let params = v8::CreateParams::default()
             .external_references(ops::external_references())
@@ -321,15 +308,14 @@ impl Snapshot {
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let caught, scope);
         wasm::open_in_snapshot(caught).ok_or("V8 cannot finish what it loaded.")?;
+        (measured.buffers.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .check()?;
         let needs = Needs {
             // V8 checks its limit in whole pages, so `used_heap_size` would be too little.
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
             array_buffer_bytes: array_buffers.used(),
             held: share.held(caught),
-            for_buffers: *measured
-                .needs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
         };
         // After the measuring, since it changes the heap. It goes through all objects a few times, so not for nothing.
         if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
@@ -485,6 +471,8 @@ impl Outlet for Proof {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(feature = "ptrcomp")]
+    use crate::addresses;
     use crate::process::all_known;
     use crate::run::tests::is_alone;
 
@@ -531,14 +519,14 @@ pub(crate) mod tests {
         assert_eq!(state.load().unwrap().array_buffer_bytes, 3);
     }
 
-    /// The setup itself has made so many buffers.
+    /// The process of the setup takes no more programs then.
     #[cfg(feature = "ptrcomp")]
     #[test]
     fn a_setup_that_leaves_no_addresses_hears_why() {
         if !is_alone("snapshot::tests::a_setup_that_leaves_no_addresses_hears_why") {
             return;
         }
-        addresses::tests::pretend(addresses::NO_MORE_RUNS - 48 * MIB);
+        addresses::tests::pretend(addresses::NO_MORE_RUNS - 8 * MIB);
         let ended = end_of_setup(
             "globalThis.all = Array.from({ length: 24 }, () => new Uint8Array(640 << 10))",
         );
@@ -550,60 +538,52 @@ pub(crate) mod tests {
         );
     }
 
-    /// V8 has far more for each than its bytes.
-    #[cfg(feature = "ptrcomp")]
+    /// It can come to that just before the empty program.
     #[test]
-    fn what_is_promised_to_a_state_is_enough_for_its_smallest_buffers() {
-        if !is_alone(
-            "snapshot::tests::what_is_promised_to_a_state_is_enough_for_its_smallest_buffers",
-        ) {
+    fn a_setup_hears_why_the_empty_program_did_not_begin() {
+        if !is_alone("snapshot::tests::a_setup_hears_why_the_empty_program_did_not_begin") {
             return;
         }
-        const COUNT: usize = 200_000;
-        let state = stored(&format!(
-            "globalThis.all = Array.from({{ length: {COUNT} }}, () => new ArrayBuffer(1))"
-        ));
-        let needs = state.needs().for_buffers;
-        assert_eq!(needs.mappings, 0);
-        let before = crate::malloc::pool_kept();
-        // They stay, so none gets what another had. The first may get what the setup had.
-        let (says, said) = mpsc::channel();
-        let runs = [(); 4].map(|()| {
-            let waits = "export default await new Promise((done) => setTimeout(done, 60_000))";
-            let limits = Limits {
-                wall_time: Duration::MAX,
-                cpu_time: Duration::MAX,
-                ..Limits::default()
-            };
-            let program = Program::new(waits).snapshot(&state).limits(limits);
-            run::start(program, Proof(says.clone())).unwrap()
-        });
-        while crate::watchdog::how_many_wait() < runs.len() {
-            assert!(said.try_recv().is_err(), "one has ended");
-            std::thread::yield_now();
-        }
-        let took = crate::malloc::pool_kept() - before;
-        assert!(took > 3 * COUNT * 100, "{took}");
-        assert!(
-            took <= 3 * needs.addresses,
-            "{took} for {}",
-            needs.addresses
-        );
+        let mut state = stored("globalThis.one = 1");
+        heap::leave(|| ());
+        assert_eq!(state.prove_needs(), Err(USED_UP.into()));
     }
 
+    /// The bound is what each run has room for, whoever else is there: see `OfAState`.
+    #[cfg(feature = "ptrcomp")]
     #[test]
-    fn a_large_buffer_of_a_state_needs_one_mapping() {
-        if !is_alone("snapshot::tests::a_large_buffer_of_a_state_needs_one_mapping") {
+    fn a_setup_may_leave_only_so_many_buffers() {
+        if !is_alone("snapshot::tests::a_setup_may_leave_only_so_many_buffers") {
             return;
         }
-        let state = stored("globalThis.all = [new ArrayBuffer(50 << 20), new ArrayBuffer(100)]");
-        let addresses::Needs {
-            addresses,
-            mappings,
-        } = state.needs().for_buffers;
-        let is_mapped = cfg!(feature = "ptrcomp");
-        assert_eq!(mappings, usize::from(is_mapped));
-        assert!(addresses < 1000 || !is_mapped, "{addresses}");
+        const LARGE: usize = 961 << 10;
+        const SMALL: usize = 512 << 10;
+        for (count, len, may) in [
+            (64, LARGE, true),
+            (65, LARGE, false),
+            (16_384, 1, true),
+            (16_385, 1, false),
+            (48, SMALL, true),
+            (49, SMALL, false),
+        ] {
+            let ended = end_of_setup(&format!(
+                "globalThis.all = Array.from({{ length: {count} }}, () => new ArrayBuffer({len}))"
+            ));
+            if may {
+                assert_eq!(ended[0], 6, "{count} of {len}");
+                continue;
+            }
+            assert_eq!(ended[0], 7, "{count} of {len}");
+            let why = String::from_utf8_lossy(&ended);
+            let (large, small) = if len == LARGE { (count, 0) } else { (0, count) };
+            let kib = (small * len).div_ceil(1024);
+            assert!(
+                why.contains(&format!(
+                    "too many ArrayBuffers: {large} of more than 960 KiB, and {small} smaller ones with {kib} KiB"
+                )),
+                "{why}"
+            );
+        }
     }
 
     /// What `source` leaves.

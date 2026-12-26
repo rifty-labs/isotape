@@ -353,31 +353,6 @@ pub(crate) fn wait_until_it_is_said(is_cancelled: impl Fn() -> bool) {
     }
 }
 
-/// For a run that has its share and lacks something that others have, which comes back when their isolates go. Returns when those
-/// are gone whose runs had ended before this one was accepted, as in [`Claim::take`], and then says whether a program goes on. If none
-/// does, all are gone. `None` if nothing may begin any more, or if `is_cancelled` says so; see [`wake`].
-pub(crate) fn wait_for_those_that_ended(
-    share: &Share,
-    is_cancelled: impl Fn() -> bool,
-) -> Option<bool> {
-    let mut heap = lock();
-    loop {
-        if heap.leaving == Leaving::Said || is_cancelled() {
-            return None;
-        }
-        let own = (heap.tenants[share.slot].as_ref()).map_or(0, |it| it.turn);
-        let mut others = heap.tenants.iter().flatten().filter(|it| it.turn != own);
-        let goes_on = others.any(|it| it.ended.is_none());
-        let one_goes = heap.has_ended(|turn| !goes_on || turn <= own);
-        if heap.leaving == Leaving::No && !one_goes {
-            return Some(goes_on);
-        }
-        #[cfg(all(test, feature = "ptrcomp"))]
-        tests::WAITS_FOR_OTHERS.fetch_add(1, Ordering::Relaxed);
-        heap = CHANGED.wait(heap).unwrap_or_else(PoisonError::into_inner);
-    }
-}
-
 /// Whether nothing begins any more in this process. The service may not know yet, see [`wait_until_it_is_said`].
 pub(crate) fn is_leaving() -> bool {
     lock().leaving != Leaving::No
@@ -2422,7 +2397,7 @@ fn empty_the_store_and_wait() {
 }
 
 /// That can take much longer than others wait for room for machine code. So the program does not keep them from that meanwhile.
-pub(crate) fn wait_until_it_is_gone() -> Wait {
+fn wait_until_it_is_gone() -> Wait {
     // SAFETY: as in `may_open`.
     if let Some(share) = unsafe { INSIDE.get().as_ref() } {
         code::has_taken(share.slot);
@@ -3820,7 +3795,6 @@ pub(crate) mod tests {
 
     /// How often somebody went to sleep in [`wait_until_it_is_said`].
     pub(crate) static WAIT_TO_BE_SAID: AtomicUsize = AtomicUsize::new(0);
-    pub(crate) static WAITS_FOR_OTHERS: AtomicUsize = AtomicUsize::new(0);
 
     /// How often somebody went to sleep in [`Emptying::begin`].
     pub(super) static WAIT_TO_EMPTY: AtomicUsize = AtomicUsize::new(0);

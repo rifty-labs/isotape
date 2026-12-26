@@ -1194,6 +1194,10 @@ otherwise what V8 told, which is little.
   `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while `{ buffer, view }` is fine. Do
   those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less
   of both. `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
+- **How many `ArrayBuffer`s it can leave:** 64 of more than 960 KiB, and 16,384 smaller ones with 24 MiB together. So
+  many [each run has room for](neighbours.md#by-the-addresses-for-buffers), whatever others in its process hold. If you
+  have more, put them into one large `ArrayBuffer` and use a part of it for each: `new Float32Array(buffer, offset,
+  length)`. That is one buffer, however many views it has.
 - For `Intl.PluralRules`, `Intl.DisplayNames` and segments of an `Intl.Segmenter` isotape looks for nine bytes in the
   state. A string or an `ArrayBuffer` can hold the same bytes by chance; `prepare` rejects then too, and the message
   names them. The trial with an empty program does not use what your setup left: test your functions in a run.
