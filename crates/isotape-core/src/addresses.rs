@@ -2,7 +2,7 @@
 //! which can run out while next to nothing is in them.
 //!
 //! **Buffers of up to 960 KiB** come from V8's `malloc`. It has 16 GiB of addresses for the whole process, in pieces of 2 MiB,
-//! and it gives a piece back never: only the pages in it. When there is none left, whoever asks next ends the process: V8 itself,
+//! and it keeps for ever those that small and middle blocks lie in: only the pages in them go back. When there is none left, whoever asks next ends the process: V8 itself,
 //! or we. So long before that
 //!
 //! - from [`NO_MORE_RUNS`] on the process takes no more runs, and it is replaced when those that are there have ended;
@@ -799,6 +799,7 @@ pub(crate) mod tests {
         let (says, said) = mpsc::channel();
         let sleeps = "export default await new Promise((done) => setTimeout(done, 2_000_000))";
         // The watchdog looks by itself when one of them may be over, or the timer: so late that only a wake can end the program.
+        // Without one this waits for ever.
         let limits = Limits {
             cpu_time: Duration::from_secs(6_000),
             wall_time: Duration::from_secs(6_000),
@@ -1062,7 +1063,10 @@ pub(crate) mod tests {
         assert_eq!(said.recv().unwrap(), "ended");
         assert!(run.finish().is_none());
         pretend(NO_MORE_RUNS);
-        run.say_back_if_awaited();
+        // Its thread would be lost with the locks of the service if this counted for the program.
+        std::thread::spawn(move || {
+            malloc::without_room(&run.control.memory, || run.say_back_if_awaited());
+        });
         assert_eq!(said.recv().unwrap(), "worn out by 0");
         assert_eq!(said.recv().unwrap(), "back");
     }

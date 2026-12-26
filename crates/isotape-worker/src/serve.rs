@@ -11,8 +11,8 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use isotape_core::{
-    Answer, Answered, BytesFile, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
-    SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
+    Answer, Answered, BytesFile, Error, Input, KeptText, Limits, Lost, Outlet, Part, Program, Run,
+    Setup, SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
     self as protocol, ALIGNED_FROM, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare,
@@ -140,11 +140,19 @@ impl Outlet for Line {
     }
 
     fn ended(&self, body: Vec<u8>) {
-        self.0.ended(body);
+        self.0.ended(body, None);
+    }
+
+    fn ended_with(&self, body: Vec<u8>, part: Part) {
+        self.0.ended(body, Some(part));
     }
 
     fn back(&self) {
-        self.0.back();
+        self.0.back(None);
+    }
+
+    fn back_with(&self, part: Part) {
+        self.0.back(Some(part));
     }
 
     fn broken(&self, violation: Violation) -> ! {

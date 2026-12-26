@@ -216,6 +216,11 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
+It also comes when a program found no room for its [functions of WebAssembly](api.md#webassembly) because of others, or when V8 has far more
+places for them open than programs need. It comes once for both. What was under way begins too. `tenant` is the one that has more of
+the table than all others together, or in the second case has wasted more, see [there](neighbours.md#can-a-tenant-wear-out-processes). If none has,
+`worn-out` comes without a tenant.
+
 The worker also sends `worn-out` for the memory of the whole process, see [its bound](api.md#a-whole-process-has-a-bound): with `--shared-process` when it is near its bound,
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
 a tenant that ever had one there a process of its own for a while, see [there](neighbours.md#by-the-memory-of-the-process).
@@ -223,11 +228,11 @@ When half of [the addresses for buffers](neighbours.md#by-the-addresses-for-buff
 placement, once. If the worker then has to stop all runs, they end at limit `4`, or `5` with `--shared-process`.
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
-of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for
-the memory of the whole process, and nobody can say whose doing that is. Where the process is for all
+of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes when
+nobody can say whose doing that is, as for the memory of the whole process, for its addresses, and sometimes for the functions of WebAssembly. Where the process is for all
 tenants, the service gives each run of that one a process of its own until this one is gone, see [there](neighbours.md#can-a-tenant-wear-out-processes).
 A worker may only name a tenant that it was sent, in any `start` since it began, or 0. Any other number is `unknown-tenant`.
-It comes once, or twice: first with 0, and then with the tenant, if programs leave too much in V8 after that.
+It can come more than once, for more than one reason, with 0 or with a tenant. The first tenant that is named counts.
 
 **Numbers of tenants.** All runs of a tenant have the same number, also if it has been away, and two tenants of a
 process have different ones, unless their names give the same number and one of them is no longer there. 0 stands for no
@@ -820,8 +825,9 @@ On top of that:
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
-40 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 16 KiB,
+room is 40 bytes more than the message needs: it is asked for before the exact size of a head is known. If there is less,
+it doubles as in any `Vec`, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.

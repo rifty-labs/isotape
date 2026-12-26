@@ -174,12 +174,14 @@ Nothing to do if they are green. If one is red, begin here.
 | The getters of V8's own that run while a value is read, that of an error's `stack` and those of WebAssembly's objects, look only at their `this`, and not at its prototypes. 15.8.62.113 does not get to them: `Builtins::InvokeApiFunction` in `src/builtins/builtins-api.cc` throws first | `nobody` in `codec.rs` | `no_function_a_program_can_reach_crosses_as_a_getter` in `isotape-core/tests/programs.rs`, which is green if one of the two holds |
 | V8 writes no more than our copies of two of its structures have room for: `v8::SampleInfo` and `AllocatorDispatch` | `Sample` in `isolate.rs`, `Dispatch` in `malloc/partition_alloc.rs` | `v8_writes_nothing_behind_a_sample` in `isolate.rs`, `a_table_ends_for_v8_where_it_ends_for_us` in `partition_alloc.rs` |
 | V8's `malloc` gives each thread a cache of its own when we ask for it. If not, the process ends at its start and says so | `thread_cache` in `malloc/partition_alloc.rs` | `few_blocks_take_the_lock_that_all_threads_share` and `a_thread_keeps_few_of_the_blocks_it_has_freed` in `malloc.rs` |
-| V8's `malloc` has 16 GiB of addresses in pieces of 2 MiB, keeps the pieces for ever, and says at one place of its memory how many it has taken. If that place is another, the process ends at its start and says so | `pool` in `malloc/partition_alloc.rs`, `addresses.rs` | `blocks_are_counted_where_we_look` in `addresses.rs` |
+| V8's `malloc` has 16 GiB of addresses in pieces of 2 MiB, keeps for ever those that small and middle blocks lie in, and says at one place of its memory how many it has taken. If that place is another, the process ends at its start and says so | `pool` in `malloc/partition_alloc.rs`, `addresses.rs` | `blocks_are_counted_where_we_look` in `addresses.rs` |
 | `v8::DictionaryTemplate` makes objects that a program cannot tell from others | `shapes.rs` | `isotape-core/tests/shapes.rs` |
 | V8 does not copy a function into the one that calls it if its bytecode is longer than 100 bytes in Maglev and 460 in Turbofan (`max_maglev_inlined_bytecode_size` and `max_inlined_bytecode_size` in `src/flags/flag-definitions.h`; ours have more than 900), and looks for a stop when it calls it. Else a program that works through much JSON runs on after its limit, and in `'shared-process'` that costs its neighbours their runs. If the test is red, make the lists in `SOURCE` longer | `SOURCE` in `json.rs` | `v8_looks_for_a_stop_at_each_call` in `json.rs`, and with whole programs `packages/isotape/test/json.test.ts` |
 | `JSON` has no functions but those we know, and the two take no more parameters than ours hand on: `parse` two, `stringify` three. If there is a new function, see whether V8 looks for a stop in a loop of it, and else name it in `docs/api.md`, "Programs that do not stop". For a new parameter no test is red: look at `src/builtins/builtins-json.cc` | `SOURCE` in `json.rs` | `they_do_what_those_of_v8_do` in `json.rs`, for the functions |
 | V8 compares its version, its flags and the length of the text before it takes a compiled form, and compiles the text if one is wrong | `form` in `own_script.rs` | `a_form_that_v8_refuses_costs_a_compile_and_no_run` in `own_script.rs` |
 | V8 takes no groups of imports, so the front of the section says how many a module has. Else a program can have more than we count | `imports` in `wasm_size.rs` | `v8_takes_no_groups_of_imports` in `isotape-worker/tests/wasm.rs` |
+| V8's table of WebAssembly functions has 128 MiB for the whole process, opens it in pieces of 64 KiB, and says at one place of its memory how much is not open. If that place is another, the process ends at its start and says so | `table` in `wasm_places.rs` | `we_read_what_v8_has_open` in `wasm_places.rs`, which also shows that a place has 8 bytes |
+| A module takes one place there for each function it defines (`InitializeCodePointerTableHandles` in `src/wasm/wasm-code-manager.cc`), an instance at most one for each import (`WasmWrapperHandle`). Two others take some: V8's C API for WebAssembly (`GetOrCreateHandleForNativeFunction`), which nobody uses here, and what begins a stack of its own (`WasmStackEntryWrapperCache`), which is behind a flag that is off. Else V8 can open more of the table than isotape has kept room for | `count_functions` and `count_imports` in `wasm.rs` | none: look for who calls `AllocateUninitializedEntry` and `AllocateAndInitializeEntry` of `WasmCodePointerTable` |
 | What V8 keeps for an imported function takes 80 bytes or more when the program is gone. Else the table of them can be larger than there is room for | `NOTE` in `malloc.rs` | `a_note_for_an_import_stays` in `run.rs` |
 | V8 compiles a function in brackets together with the script around it, so that the function that opens `WebAssembly` is in the form. Else each run compiles it, which takes some 25 µs | `OPENER` in `wasm.rs` | `the_form_has_all_that_opening_needs` in `wasm.rs` |
 | V8 shows a program neither a strict function nor its receiver, in `caller` or in a stack trace, and V8's own functions are strict. Else it would find V8's own `JSON.parse` behind ours | `json.rs` | `a_program_finds_no_way_to_those_of_v8` in `json.rs` |
@@ -197,10 +199,10 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` and `src/flags/feature-flags.h` of the new version, and in what reads it. A feature that
       moved in the second file is on now.
-- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
+- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs`, `shapes.rs` and `wasm_places.rs`,** at every other
       version of V8, also if only the last of its four numbers is another: a fix within the line can change this, too. It
       goes by the numbers of the bindings in `.cargo/v8`. If only the archive has other numbers, the build goes through and
-      each process ends at its start, with both versions in the message (`start` in `engine.rs`). The next three points say
+      each process ends at its start, with both versions in the message (`start` in `engine.rs`). The next four points say
       what to compare, in the sources of the new V8: they are in its release, and in `target/v8-sources/<hash>` after
       packing. Each file has the numbers itself: change them there when you have looked. `views.rs` and `snapshot.rs` stop
       the build in the same way, see below.
@@ -238,6 +240,43 @@ Nothing to do if they are green. If one is red, begin here.
       granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
       and from how many on its objects are of another kind (128). `Local` is still a
       pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
+- [ ] **`wasm_places.rs`** reads a number in the middle of an object of V8's: how much of the table of WebAssembly functions is not
+      open. Compare with the sources of the new V8, in words of 8 bytes. That is the V8 that is linked, 15.8.62.113 today. The
+      sources in the crate are of an older one, 15.8.62.23, and lack things that are in it:
+
+      | In `table` in `wasm_places.rs` | In V8 |
+      |---|---|
+      | `TABLE_BYTES` | `kWasmCodePointerTableReservationSize` in `include/v8-internal.h` |
+      | `SEGMENT_BYTES` | `kSegmentSize` in `src/sandbox/segmented-table.h` |
+      | `PLACE_BYTES` 8 | `WasmCodePointerTableEntry` in `src/wasm/wasm-code-pointer-table.h`: one address, and 8 bytes more with V8's sandbox |
+      | the first two words of `table()` | `base_` and `vas_` of `SegmentedTableBase`, which has no virtual functions |
+      | words 2, 3 and 4 of the subspace, and `SPACE` 6 | `allocation_granularity_`, `base_`, `size_` and the end of `VirtualAddressSpace` in `include/v8-platform.h` |
+      | the seven words that `find` looks for | `whole_region_`, `region_size_in_pages_`, `max_load_for_randomization_`, `free_size_` and `page_size_` of `RegionAllocator` in `src/base/region-allocator.h`. It is in `VirtualAddressSubspace` in `src/base/virtual-address-space.h`, behind the reservation and a mutex |
+
+      A process does not start if the seven words are not there. Look also at these. No test sees them, and the sum in `fits` counts on them:
+
+      - V8 writes `free_size_` as a plain number under its own lock, and isotape reads it as an atomic without that lock. That is fine as long
+        as it is one aligned word and nobody writes to it twice at a time. Rust promises nothing for that. It rests on what x64 and arm64 do,
+        and has to be looked at for each V8. The state of a region that `find` compares has four bytes.
+      - `FreeListRemoveRegion` comes before `FreeListAddRegion` where a region is divided or put together. So more can seem to be open for a
+        moment than is, and never less.
+      - `TryAllocateSegment` and `FreeTableSegment` take and give back whole segments there (`src/sandbox/segmented-table.cc`), and
+        `AllocateAlignedRegion` still finds a single free one between two that are open.
+      - V8 opens at most one segment for each place it takes (`AllocateUninitializedEntry`). `SweepSegments`, in each full collection, takes the
+        whole list of free places away for a while. So an instance can open as many segments as it has imports. A module takes its places in
+        one loop with nothing else in it (`InitializeCodePointerTableHandles`), and opens one more than it needs for each such collection
+        that falls into the loop. So each full collection counts for one: `collection_begins` in [`wasm_places.rs`](../crates/isotape-core/src/wasm_places.rs).
+      - V8 calls the callbacks before and after each full collection (`Heap::CollectGarbage` in `src/heap/heap.cc`), the last ones before it
+        gives up included, but not for one that begins inside such a callback (`GCCallbacksScope`). It has its list back
+        before the second callback. isotape collects inside of one itself, in `collected` in `isolate.rs`, and holds an
+        `Ahead` there, which is no less than `MOST_IN_A_ROW`: `kMaxNumberOfAttempts` in `CollectAllAvailableGarbage`.
+      - While V8 makes one module it can collect 11 times before it takes the places: `WasmCodeManager::NewNativeModule`,
+        `CollectGarbageOnMemoryPressure` and `RetryCustomAllocate`. `AHEAD_OF_A_MODULE` is 16.
+      - V8 asks the callbacks of `guard` in `wasm.rs` before it looks whether it was called with `new`. So the Proxy refuses that first.
+      - Nobody holds a lock of the whole process in V8 while a collection begins. Else it could wait for a module that waits for that lock.
+      - No code of the program runs in the constructor of a module from the callback that `gate` in `wasm.rs` is to its end.
+      - V8 never opens the last segment: it ends the process instead (`AllocateUninitializedEntry`). So `SEGMENTS` is one less.
+      - `SweepSegments` closes the segments in which no place is taken, so that `low_memory_notification` gives them back.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced

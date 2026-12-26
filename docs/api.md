@@ -1471,6 +1471,7 @@ memory and fewer starts of processes.
 | [Working memory of V8](memory.md#what-is-working-memory), 2 GiB for a process, and [the bound of the whole process](#a-whole-process-has-a-bound) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | [Machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all in it, and each run has a part that is its own: one with more can end with `'process-memory'` because of another tenant's |
 | V8's list of the [functions that WebAssembly imports](#webassembly) | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports. The one that makes the list grow is [charged for the whole longer list](memory.md#others-had-a-part-in-it), up to 128 MiB, also if others filled it |
+| V8's table of the [functions of WebAssembly modules](#webassembly) | is shared by one tenant's runs | is shared by all in it. A module or an instance can get a `RangeError` because of the others, a small one only when nearly all of the table is taken |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1782,10 +1783,25 @@ It works as in a browser, with these differences:
   Attempts count: `WebAssembly.validate` as compiling, a module or an instance that failed, and those that are gone. The
   types of a module count each time it is compiled. A `WebAssembly.Tag` counts as 25 types, so a program that defines
   nothing else can make 1,008.
-- **All instances of a program together can have 65,536 imports**, of any kind. One instance more than fits is a
-  `RangeError` that says so, and those that failed or are gone count too. So a program can make 78 instances of a module
+- **One instance can have 1,500 imports, and all instances of a program together 65,536**, of any kind. One with more is a
+  `RangeError` that says which. For the second bound those that failed or are gone count too, but not those that isotape
+  refused. So a program can make 78 instances of a module
   with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as sql.js has. The bound is
   there for the [neighbours](neighbours.md#by-programs-that-work-together) in a process.
+- **All modules of a program together can have 1,310,720 functions.** One module more than fits is a `RangeError` that
+  says so. Those that failed or are gone count too, but not those that isotape refused for this. Of 76 npm packages the largest
+  module has 649,730, a pandoc: that one has 270 MiB, too large for the working memory of a program today. One with
+  617,490 small functions works. The next one of the packages, a clang, has 134,405, and three of five packages have fewer
+  than 16,384.
+- **All programs of a process share one table of functions, which cannot grow.** Each function that a module defines takes a
+  place there, and each import of an instance. The table has room for about 16 million. A module or an instance that may
+  find none is a `RangeError` that says so, and isotape then replaces the process: the same program can be run again at once.
+  It does not if there would be room but for what the program is still making itself: then make one after the other.
+  Small ones, a module with up to 500,000 functions or an instance with up to 80 imports, still find room when larger ones
+  no longer do. While other programs are in the middle of making a module or an instance, one that finds no room waits for
+  them, up to about a fifth of a second.
+- **V8 can have more places open than programs have.** isotape looks at that as well. When it is far more than the programs
+  need, the process takes no new ones and is replaced. Those in it go on.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
