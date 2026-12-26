@@ -602,7 +602,7 @@ waits for this.
 that grows, V8 can need [up to 256 MiB past its part](memory.md#why-did-a-run-end-with-lost) for a moment, and there is
 room for one such program at a time. The next one waits before it is told to stop, and only if the parts of all programs
 in the process leave too little of the 3.5 GiB free for it and for those that are being stopped just then. Each of them
-counts with twice its `heapMiB` there, and with 256 MiB at least. In our tests, on a machine that had other work too, one
+counts with twice its `heapMiB` there, but with 256 MiB at least and 1 GiB at most. In our tests, on a machine that had other work too, one
 turn took between 0.07 and 0.6 seconds, and the last of eight that came to it at once waited for up to 2.4.
 
 - **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
@@ -615,8 +615,9 @@ turn took between 0.07 and 0.6 seconds, and the last of eight that came to it at
   it would without the wait.
 - **A program that has its turn and does not stop** keeps what it has taken, and its process ends for it, as for any
   [program that does not stop](#by-a-program-that-does-not-stop). A turn in which nothing is taken for a second goes to
-  the next one if there is room for it by then. Otherwise, or if it takes more again and again, that one waits until its
-  3 seconds are over. So a hostile tenant can cost those that wait these 3 seconds, and the process that they were in.
+  the next one if there is room for it by then, and so does one of 3 seconds in which it takes more again and again. V8's
+  garbage collections do not count there. Otherwise the next one waits until its own 3 seconds are over. So a hostile
+  tenant can cost those that wait these 3 seconds, and the process that they were in.
 - **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part, but for one
   case. If V8 finds no place for an object or for machine code because of the holes that others have left, it says no
   more than for a full heap, and such a program can wait here as well.
