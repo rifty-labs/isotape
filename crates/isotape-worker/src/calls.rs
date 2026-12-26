@@ -173,7 +173,9 @@ impl Calls {
         held.has_ended = true;
         let mut open = self.worker.lock();
         let run = open.runs.remove(&self.run);
-        let goes_along = !held.calls.is_empty() && body.len() <= MOST_HELD && held.has_room(&body);
+        // One with much memory goes alone, and takes that along: here it would still be there when the part of the run is over.
+        let is_small = body.len() <= MOST_HELD && body.capacity() <= MAX_PAYLOAD;
+        let goes_along = !held.calls.is_empty() && is_small && held.has_room(&body);
         if goes_along {
             self.tell(&mut held, &mut open.session);
         } else {
@@ -188,19 +190,17 @@ impl Calls {
                 outbox.send_last(Kind::Ended, self.run, &mut body, &mut part);
             }
         }
-        if held.is_back {
-            part = held.part.take();
-            self.send_back(&mut part);
-        }
         drop(open);
         self.worker.turns.is_over();
         drop(run);
         // What is out has left its memory here. That can be much, also for a short message, so it goes without the lock that all
-        // runs share, and before the part.
+        // runs share. And it goes before the part, which `back` may take along: that waits for the lock of this run.
         held.frames = Vec::new();
-        drop(held);
         drop(body);
-        drop(part);
+        if held.is_back {
+            part = held.part.take();
+            self.send_back(&mut part);
+        }
     }
 
     /// The thread is back. Its end is said by another thread, which may be slower.
@@ -375,6 +375,30 @@ mod tests {
         assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
     }
 
+    /// Its part of the bound goes with the message, so all its memory has to go with it too.
+    #[test]
+    fn a_short_end_with_much_memory_goes_alone() {
+        const CALL: u16 = Kind::Call as u16;
+        const ENDED: u16 = Kind::Ended as u16;
+        for (capacity, expected) in [
+            (1, vec![vec![(CALL, 1)], vec![(CALL, 2), (ENDED, 9)]]),
+            (
+                1 << 20,
+                vec![vec![(CALL, 1)], vec![(CALL, 2)], vec![(ENDED, 9)]],
+            ),
+        ] {
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            for number in [1, 2] {
+                line.call(number.into(), &mut vec![number]);
+            }
+            let mut end = Vec::with_capacity(capacity);
+            end.push(9);
+            line.ended(end);
+            assert_eq!(writes(&mut pipe), expected);
+        }
+    }
+
     /// The look that calls before a wait asked for can come in the middle of those after it.
     #[test]
     fn a_look_that_finds_nothing_splits_nothing() {
@@ -475,6 +499,8 @@ mod tests {
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Last {
             Ended,
+            /// In one piece with a call that was held.
+            EndedAlong,
             Back,
             /// And that is said before the end.
             BackFirst,
@@ -485,6 +511,7 @@ mod tests {
             (Last::Ended, 1, false),
             (Last::Ended, 1, true),
             (Last::Ended, 3 * MAX_PAYLOAD, true),
+            (Last::EndedAlong, 1, true),
             (Last::Back, 1, false),
             (Last::Back, 1, true),
             (Last::BackFirst, 1, false),
@@ -513,9 +540,13 @@ mod tests {
                 line.call(1, &mut vec![1]);
                 assert!(worker.outbox.is_empty(), "so the next one is tried");
             }
+            if last == Last::EndedAlong {
+                sends(Kind::Call, &[2]);
+                line.call(2, &mut vec![2]);
+            }
             sends(Kind::Ended, &end);
             match last {
-                Last::Ended => line.ended_with(end, part),
+                Last::Ended | Last::EndedAlong => line.ended_with(end, part),
                 Last::Back => {
                     line.ended(end);
                     line.back_with(part);
@@ -526,7 +557,7 @@ mod tests {
                     line.ended(end);
                 }
             }
-            if last != Last::Ended {
+            if matches!(last, Last::Back | Last::BackFirst) {
                 sends(Kind::Back, &[]);
             }
             assert_eq!(parts(), usize::from(is_full), "{last:?}, {length} bytes");

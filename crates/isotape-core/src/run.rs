@@ -162,8 +162,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// The thread is back after the end was said, and the program holds nothing more. Either it had not stopped then and has now. Or
     /// it held 16 MiB or more, and giving that back takes a while. Or it had come to its result, and its thread has made the compiled
     /// forms for the next runs, see [`KeptText`](crate::KeptText): then up to 16 MiB can still be on their way out.
-    /// Never for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
-    /// [`ended`](Self::ended) has not returned yet.
+    /// Never for one that was lost, and only if the message `ended` says that the thread goes on. Can come before
+    /// [`ended`](Self::ended) is called or has returned.
     fn back(&self) {}
 
     /// Comes in place of [`ended`](Self::ended) if this is the last message of the run: `back` does not follow.
