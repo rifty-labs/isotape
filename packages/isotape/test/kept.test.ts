@@ -1311,7 +1311,16 @@ test("a delayed denial without a previous local write leaves the repair its retr
 
 test("a delayed denial cannot identify a reused inode without a creation time", time, (t) => delayedDenial(t, true, true));
 
-async function delayedDenial(t: TestContext, local: boolean, reused = false) {
+test("a writable pool keeps a repair seen before a failed retry check", time, (t) =>
+  delayedDenial(t, true, false, "check"));
+
+test("a writable pool keeps a repair denied on the first retry", time, (t) =>
+  delayedDenial(t, true, false, "open"));
+
+test("a writable pool keeps a repair after a denied check and open", time, (t) =>
+  delayedDenial(t, true, false, "both"));
+
+async function delayedDenial(t: TestContext, local: boolean, reused = false, writable?: "check" | "open" | "both") {
   const cacheDirectory = place(t);
   const a = open(t, { cacheDirectory }).isotape;
   const b = open(t, { cacheDirectory }).isotape;
@@ -1338,12 +1347,12 @@ async function delayedDenial(t: TestContext, local: boolean, reused = false) {
       denied.resolve();
       await deliver.promise;
     }
-    if (reads <= 2) throw unavailable();
+    if (reads === 1 || (reads === 2 && writable !== "check")) throw unavailable();
     return openFile(path, ...more);
   });
   replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
     if (path !== file || other || !options?.bigint) return lstat(path, options);
-    if (++checks === 2) throw unavailable();
+    if (++checks === 2 && writable !== "open") throw unavailable();
     const info = await lstat(path, options);
     setImmediate(observed.resolve);
     return reused ? Object.assign(info, { ino: 1n, birthtimeNs: 0n }) : info;
@@ -1357,6 +1366,19 @@ async function delayedDenial(t: TestContext, local: boolean, reused = false) {
   const repair = await b.prepare(request);
   other = false;
   const starts = watchStarts(t);
+  if (writable) {
+    const second = a.prepare(request);
+    await observed.promise;
+    deliver.resolve();
+    const both = await Promise.all([first, second]);
+    other = true;
+    const next = await b.prepare(request);
+    for (const env of [repair, ...both, next]) env.release();
+    assert.deepEqual(both[1].output, repair.output);
+    assert.deepEqual(next.output, repair.output);
+    assert.deepEqual(both[0].output, repair.output);
+    return;
+  }
   const { writing, fail } = failFirstWrite(t);
   const warnings = await warningsOf(async () => {
     const second = a.prepare(request);

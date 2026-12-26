@@ -19,7 +19,7 @@ another pool. The probe counted 0, 15 and 31 such checks respectively, up from z
 14 pieces in two buffers. After another identity change a caller reads independently. A shared read
 that fails can also check for the file and retry once. The original read checks its open handle as before, now with full-size file numbers.
 Each pool with a cache adds a map, each read a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
-Equal calls share one small record until the last one ends. It counts successful writes separately from
+Equal calls share one small record until the last one ends. It counts saved or recovered files separately from
 completed setups. A failed write prompts one fresh check for another pool's file. Repeated failed
 writes by the same worker do not each make that caller read the damaged file again.
 Only if several setups overlap does the pool allocate a set to track the earlier ones until they end.
@@ -149,9 +149,11 @@ open it and the following name check failed. The first pool now uses the identit
 from the old handle. Both callers got the replacement in three opens and two name
 checks, without a write. On `018eb0a2`, with the first local write failing, two opens
 and three checks led to two write attempts and the replacement was overwritten.
-With a persistent denial the group made four opens, up from two, before falling
-back to setup. A failure after the handle check adds one error object that carries
-the identity. A successful read needs no new metadata call.
+With a persistent denial the group made four opens, up from two, before the
+first setup. When its write failed too, the group made seven opens in total,
+up from five on `111f77f9`. The unchanged local file still took three. A failure
+after the handle check adds one error object that carries the identity.
+A successful read needs no new metadata call.
 
 A joining caller can still know which file it saw when the group’s name check fails.
 In a two-pool test the other pool saved a repair while the local write failed. With
@@ -176,6 +178,22 @@ next hit used the repair in three local opens, three checks and one local write
 attempt. On `d3ea5016` two opens, three checks and two local write attempts
 overwrote it. The file system reused the inode in this probe. The creation times
 differed. The same recovery also passed with a simulated missing creation time.
+
+With a writable directory, the first pool on `111f77f9` overwrote the second
+pool's repair after either a failed name check, a denied first open of the
+replacement, or both. After a shared read error the directory scan before
+writing now checks for a repair. It uses full-size numbers for the target
+file's existing metadata check. In the three cases local opens went from
+2, 3 and 3 to 3, 4 and 4. All took three name checks including the scan and
+one local setup. Local replacements fell from one to zero. Both callers
+and the next hit used the other pool's result.
+
+The check can temporarily hold a second state buffer while the setup result
+is still live. It can retry once on a file error. With persistent denial,
+local opens went from three to five with a failed name check and from four
+to six without it. A file from another build took four opens, up from three.
+Both persistent denial and the different build still led to one local write.
+The counts below for reads exclude the ordinary directory scan before writing.
 
 A shared error can leave the file identity unknown. With eight callers, a denied open,
 a denied name check and two denied opens on the repair, the group used one setup

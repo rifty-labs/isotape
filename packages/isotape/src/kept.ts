@@ -57,7 +57,7 @@ type WrittenFile = Pick<BigIntStats, "dev" | "ino" | "birthtimeNs"> & { path: st
 
 interface SharedRead {
   readonly previous?: WrittenFile;
-  /** Number of successful writes when a second caller joined this read. */
+  /** Number of files saved or recovered when a second caller joined this read. */
   joinedAt?: number;
   retry: Retry;
   readonly result: Reading;
@@ -96,7 +96,7 @@ export class Keeper {
     completed: number;
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
-    /** Only calls in progress when we saved this file can use the result if reading it fails. */
+    /** Only calls in progress when we saved or recovered this file can use the result if reading it fails. */
     saved?: Prepared & { worker: string; build: string; remaining: number };
     making?: Promise<string>;
     earlier?: Set<Promise<string>>;
@@ -212,7 +212,7 @@ export class Keeper {
         waited = (await making) === worker.identity;
         miss = rechecked && pending.writes === writes ? found : null;
       }
-      const made = this.#make(directory, file, key, worker, setUp);
+      const made = this.#make(directory, file, key, worker, setUp, failedRead !== undefined);
       ours = made.then(
         () => worker.identity,
         () => worker.identity,
@@ -237,8 +237,15 @@ export class Keeper {
     }
   }
 
-  /** Sets up, and writes the file. */
-  async #make(directory: string, file: string, key: string, worker: WorkerBuild, setUp: () => Promise<Prepared>): Promise<Prepared> {
+  /** Sets up and saves the result, unless another pool has repaired the file. */
+  async #make(
+    directory: string,
+    file: string,
+    key: string,
+    worker: WorkerBuild,
+    setUp: () => Promise<Prepared>,
+    recheck: boolean,
+  ): Promise<Prepared> {
     const settingUp = setUp();
     // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
     const hashing = worker.value ?? this.#build(worker);
@@ -247,7 +254,8 @@ export class Keeper {
       const build = await hashing;
       // Asked last. If somebody has installed another one, nobody knows which of the two made the state.
       if (build !== undefined && (await this.#lookAtWorker()) === worker.identity) {
-        await this.#write(directory, file, { key, build, worker: worker.identity, output: prepared.output }, prepared.bytes);
+        const head = { key, build, worker: worker.identity, output: prepared.output };
+        return (await this.#write(directory, file, head, prepared.bytes, recheck)) ?? prepared;
       }
     } catch (error) {
       this.#warn(error);
@@ -289,10 +297,7 @@ export class Keeper {
       if (error instanceof ReadError) return { failed: true, identity: error.identity };
       // The denial can reach us after another pool has replaced the file.
       // Only skip a retry if we recognize a file saved before this open.
-      const prior = reading.previous;
-      // Inodes can be reused. Without a creation time the file is unknown.
-      const known = info && prior?.path === file && prior.dev === info.dev && prior.ino === info.ino
-        && prior.birthtimeNs > 0n && prior.birthtimeNs === info.birthtimeNs;
+      const known = info && sameFile(reading.previous, file, info);
       return { failed: true, identity: known ? current : null };
     }
     // A local write during a failed read sends all the original callers back to
@@ -424,40 +429,61 @@ export class Keeper {
   }
 
   /** One at a time, so that each sees what those before it take, and none takes away what another is writing. */
-  #write(directory: string, file: string, head: Head, state: Uint8Array): Promise<void> {
+  #write(directory: string, file: string, head: Head, state: Uint8Array, recheck: boolean): Promise<Prepared | undefined> {
     // `#lastWrite` stays, and the caller's context must not.
     return inNoContext(() => {
       const written = this.#lastWrite.then(async () => {
         if (this.#isCancelled) return;
         const text = Buffer.from(JSON.stringify(head));
         // Before, so that services which are killed while they write do not leave more and more.
-        await this.#makeRoom(directory, HEAD + text.length + state.length);
+        const repair = await this.#makeRoom(directory, HEAD + text.length + state.length, recheck ? head : undefined);
         if (this.#isCancelled) return;
-        this.#lastSaved = await write(file, text, state);
+        if (!repair) this.#lastSaved = await write(file, text, state);
         const pending = this.#pending.get(head.key)!;
         pending.writes++;
-        // Replace the previous write even when the worker changed between setups.
+        // Replace the previous result even when the worker changed between setups.
         // A single caller already has the result and needs no copy.
         if (pending.calls > 1) {
-          pending.saved = { worker: head.worker, build: head.build, remaining: pending.calls, bytes: state, output: { ...head.output } };
+          pending.saved = {
+            worker: head.worker, build: head.build, remaining: pending.calls,
+            bytes: repair?.bytes ?? state, output: { ...(repair?.output ?? head.output) },
+          };
         }
+        return repair;
       });
-      this.#lastWrite = written.catch(() => {});
+      // Serialize writes without retaining the bytes of a recovered state.
+      this.#lastWrite = written.then(() => {}, () => {});
       return written;
     });
   }
 
-  /** Takes away those that were not used for the longest time, until `coming` bytes fit. Never one that a service still writes. */
-  async #makeRoom(directory: string, coming: number): Promise<void> {
+  /** Returns a repair if found. Otherwise removes the least recently used files until `coming` bytes fit. */
+  async #makeRoom(directory: string, coming: number, recheck?: Head): Promise<Prepared | undefined> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
+    const target = recheck && `${recheck.key}.state`;
     let bytes = coming;
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
       const path = join(directory, name);
       // Another service may use the same directory, and have taken it away.
-      const info = await lstat(path).catch(unlessGone);
+      const info = name === target ? await lstat(path, { bigint: true }).catch(unlessGone) : await lstat(path).catch(unlessGone);
       if (!info?.isFile()) continue;
-      const { size, mtimeMs: used } = info;
+      // A delayed denial may belong to a file another pool has already replaced.
+      // Check the replacement before evicting anything. Its first open can fail too.
+      if (name === target && recheck && isPrivate(info) && !sameFile(this.#lastSaved, path, info)) {
+        const worker = { identity: recheck.worker, value: recheck.build };
+        for (let attempt = 0; attempt < 2 && !this.#isCancelled; attempt++) {
+          try {
+            const other = await read(path, recheck.key, worker);
+            if (other?.found && other.used) return { bytes: other.found.state, output: { ...other.found.head.output } };
+            break;
+          } catch (error) {
+            if (!isOfSystem(error)) throw error;
+          }
+        }
+      }
+      const size = Number(info.size);
+      const used = "mtimeNs" in info ? Number(info.mtimeNs) / 1e6 : info.mtimeMs;
       if (!name.endsWith(UNFINISHED)) files.push({ path, size, used });
       // In both directions: the clock may have been set back.
       else if (Math.abs(Date.now() - used) < WRITES_MS) bytes += size;
@@ -480,6 +506,12 @@ export class Keeper {
       { code: "ISOTAPE_ENVIRONMENT_NOT_KEPT" },
     );
   }
+}
+
+/** Inodes can be reused. Without a creation time the file is unknown. */
+function sameFile(prior: WrittenFile | undefined, path: string, info: BigIntStats | Stats) {
+  return prior?.path === path && prior.dev === info.dev && prior.ino === info.ino
+    && prior.birthtimeNs > 0n && "birthtimeNs" in info && prior.birthtimeNs === info.birthtimeNs;
 }
 
 /** An absent file can match a miss. An unknown one must be opened independently. */

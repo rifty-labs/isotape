@@ -1044,6 +1044,9 @@ hashing at the start of your service, and a slower first start.
   Keeping the reference copies no state bytes. Later calls cannot use the reference or extend its life.
   To decide whether to retry a failed open, the pool also remembers the path, device, inode and creation
   time of the last file it saved. This record holds no state bytes or output.
+  After a shared read error, the pool can find a replacement from another service when it looks for room
+  to write. Checking that file can hold a second state in memory alongside the new setup. If it passes
+  the same checks as an ordinary hit, the pool uses it and skips the write.
 - **Large setup output.** Even when the file is read once, each environment can copy the state to avoid
   holding on to a large file header or the setup’s printed output. This happens when the rest of the buffer
   takes more than one eighth of the size of the state.
