@@ -1882,6 +1882,12 @@ It works as in a browser, with these differences:
   module has 649,730, a pandoc: that one has 270 MiB, too large for the working memory of a program today. One with
   617,490 small functions works. The next one of the packages, a clang, has 134,405, and three of five packages have fewer
   than 16,384.
+- **The names of the functions in all modules of a program together can take 120 MiB.** V8 needs that much for them when an
+  error comes through functions of the modules. A name in the section `name` counts as 80 bytes, and the longest one there
+  for four times its length more. An import or export counts as 80 bytes too, and each byte of its entry as six. So there
+  is room for one and a half million short names in the section `name`. One module more than fits is a `RangeError` that
+  says so. Those that `WebAssembly.validate` has checked, that failed or that are gone count too, but not those that
+  isotape refused.
 - **All programs of a process share one table of functions, which cannot grow.** Each function that a module defines takes a
   place there, and each import of an instance. The table has room for about 16 million. A module or an instance that may
   find none is a `RangeError` that says so, and isotape then replaces the process: the same program can be run again at once.
