@@ -296,6 +296,33 @@ mod tests {
         assert_eq!(pieces(1 << 40, isize::MAX), 0);
     }
 
+    /// Else a program could have a count far above what is there, and end the runs of all others with little.
+    #[test]
+    fn a_step_counts_for_a_segment_only_while_all_of_it_is_open() {
+        const PIECE: usize = heap::PIECE;
+        let shape = Shape::<1>::new();
+        let counts = || for_steps(shape.0[0].load(Ordering::Relaxed));
+        // Where it begins and where it ends, and the segment.
+        shape.opens(0, PIECE);
+        assert_eq!(counts(), 3);
+        // A large object that is cut short has one end in its first step and one in its last. Each counts for two: we do not look whether there are more.
+        shape.opens(PIECE, 3 * PIECE);
+        assert_eq!(counts(), 3 + 2 * 2);
+        shape.closes(PIECE + 4096, 2 * PIECE + 8192);
+        assert_eq!(counts(), 3 + 2 * 3);
+        // It goes, and then the page before it.
+        shape.closes(PIECE, 3 * PIECE);
+        assert_eq!(counts(), 3 + 2);
+        shape.closes(0, PIECE);
+        assert_eq!(counts(), 2 + 2);
+        // All as if it were new.
+        shape.opens(0, 3 * PIECE);
+        assert_eq!(counts(), 3 + 2 * 2);
+        // An end that V8 has not opened.
+        shape.opens(3 * PIECE, 3 * PIECE + 4096);
+        assert_eq!(counts(), 3 + 2 * 2 + 3);
+    }
+
     /// Opens and closes at random as V8 does, and looks how many mappings the system makes of it.
     #[cfg(target_os = "linux")]
     #[test]

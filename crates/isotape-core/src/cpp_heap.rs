@@ -12,7 +12,7 @@ const RANGE_BYTES: usize = 16 << 30;
 /// The page, and what is closed behind it.
 const FOR_A_PAGE: usize = 2;
 
-/// Where the range starts, or 0. With [`IS_DOUBLE`] as long as twice as much is reserved there.
+/// Where the range starts, or 0. With [`IS_DOUBLE`] if twice as much was reserved there. It stays if V8 gives back the upper half.
 static START: AtomicUsize = AtomicUsize::new(0);
 const IS_DOUBLE: usize = 1;
 

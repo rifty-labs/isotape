@@ -623,7 +623,7 @@ in our count.
 | A larger buffer | 3. For 64 of each program from its start, and for the 960 more that all programs share |
 | A `WebAssembly.Memory` or a resizable buffer | 3 |
 | A range for the machine code of a module | 2 |
-| 256 KiB of the 4 GiB for heaps | 2 to 3 from the first time they are used, and 2 more while V8 has closed only a part of them |
+| 256 KiB of the 4 GiB for heaps | 1 to 2 from the first time they are used, 1 more while all of them are open, and 2 more while V8 has closed only a part of them |
 | 128 KiB for what V8 keeps of some objects, such as those of `Temporal`, outside the heaps | 2 |
 | 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
 | [Shared bytes](api.md#shared-bytes) in a run | 1 |
@@ -653,8 +653,10 @@ with 64. It is less if `malloc` has taken much.
   have the process replaced.
 - **What has been used once goes on counting.** The addresses for heaps count for as long as the process lives, also when the
   programs that used them are gone. So a process counts more with age, but V8 uses the same addresses again and again: with 32 programs
-  at once it was about the same after 500 programs and after 5,000, between 9,000 and 22,000 by their size. All 4 GiB count for 33,280. If
-  the heaps of a process were once all full at the same time, it is close to the first mark for good, and is replaced sooner than others.
+  at once it was about the same after 500 programs and after 5,000, between 9,000 and 22,000 by their size. All 4 GiB count for 33,500 while they are
+  open, and for 17,000 for good. If the heaps of a process were once all full at the same time, it is replaced sooner than others.
+- **A program that makes large arrays and cuts them short** (`array.length = 1`) uses up addresses with little memory, and what V8 leaves of each
+  array counts for up to 4. So one program can have the process replaced, but its count alone does not end the runs of others.
 - **A program with very many functions that are gone** is made to collect its garbage when the marks come earlier already: V8 keeps
   their places in its table until a full collection, and does not begin one for them. Not if that could take long, by [the same rule as for other
   garbage](#when-does-what-a-program-has-dropped-go).
