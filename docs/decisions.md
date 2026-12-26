@@ -62,6 +62,14 @@ working memory that programs left when they ended. Cost: a program waits
 while its WebAssembly is compiled; a named error for the rare program that needs more; and with each new V8 the
 ways to its compiler have to be looked through again.
 
+## 2026-12-26 V8 compiles hot functions on the program's own thread
+
+Manager and author (#403, #15). On V8's compiler threads most allocations cannot be refused: if the heap is full, V8 ends the
+process, and nothing in V8 bounds what one job takes. TurboFan's queue and threads belong to the whole process, so one tenant could
+keep the others in slow code. And that time would be in nobody's `cpuMs`. Cost: a program waits for its compiler, about 2 ms of 9 in
+our example where processors are idle. To be looked at again if V8 lets such a job fail on any allocation and shares the queue fairly
+between isolates.
+
 ## 2026-12-23 On macOS the sandbox is `sandbox_init` with a profile of our own
 
 Manager, on a proposal with probes on macOS 15, 26 and 27. Apple calls the function deprecated, does not
