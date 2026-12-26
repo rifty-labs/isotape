@@ -56,6 +56,8 @@ pub(crate) struct Size {
     pub(crate) kept: usize,
     /// See [`type_weight`].
     pub(crate) types: usize,
+    /// Those that it defines. V8 has a [place](crate::wasm_places) for each.
+    pub(crate) functions: usize,
 }
 
 /// V8 keeps types for the whole process, and for ever: 40 for each and one for each byte of its
@@ -91,6 +93,9 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
             size.kept = size
                 .kept
                 .saturating_add(entries * if id == ELEMENTS { SEGMENT } else { ENTRY });
+            if id == FUNCTIONS {
+                size.functions = size.functions.saturating_add(entries);
+            }
             per_byte(id)
         };
         size.kept = size
@@ -350,6 +355,10 @@ mod tests {
         // One million functions, and not one is there. V8 does not make room for more.
         let claimed = |section: &[u8]| size(&module(&[(FUNCTIONS, section)])).kept / ENTRY;
         assert!(claimed(b"\xc0\x84\x3d") >= MOST_ENTRIES);
+        let functions = |section: &[u8]| size(&module(&[(FUNCTIONS, section)])).functions;
+        assert_eq!(functions(b"\x03\0\0\0"), 3);
+        assert_eq!(functions(b"\xc0\x84\x3d"), MOST_ENTRIES);
+        assert_eq!(functions(b"\xff\xff\xff\xff\x0f"), MOST_ENTRIES);
         assert!(claimed(b"\xff\xff\xff\xff\x0f") < MOST_ENTRIES + 1000);
     }
 

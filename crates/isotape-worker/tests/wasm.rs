@@ -486,6 +486,85 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
     service.close().assert_quiet();
 }
 
+/// `claiming(n)`: a module that says it has `n` functions and has none. V8 looks at it and refuses it.
+const CLAIMING: &str = "
+    const claiming = (n) => wasm(T0, section(3, leb(n)));
+    const claim = (n) => attempt(() => new WebAssembly.Module(claiming(n)));
+    ";
+
+/// Also those that fail, and those that are only checked.
+#[test]
+fn all_modules_of_a_program_have_only_so_many_functions() {
+    run(&format!(
+        "{CLAIMING}
+         const large = claim(1e6).startsWith('CompileError');
+         [large, WebAssembly.validate(claiming(310719)), claim(2), new WebAssembly.Instance(new WebAssembly.Module(empty)).exports.f(),
+           claim(1), attempt(() => WebAssembly.validate(empty)) === claim(1)]"
+    ))
+    .assert_value(&format!(
+        r#"[true,false,"{TOO_MANY_FUNCTIONS}",undefined,"{TOO_MANY_FUNCTIONS}",true]"#
+    ));
+}
+const TOO_MANY_FUNCTIONS: &str = "RangeError: too many WebAssembly functions: all modules of a program together can have 1310720";
+
+/// V8 has one table for the functions of all programs, and ends the process when it is full. Imports have places there too.
+#[test]
+fn programs_that_fill_the_table_of_functions_cost_their_neighbour_nothing() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    // What a program has goes with it: these would be too many together.
+    for _ in 0..5 {
+        let all = format!("{CLAIMING} [1e6, 310720].map((n) => claim(n).slice(0, 12))");
+        let job = Job {
+            tenant: 3,
+            ..job(&all)
+        };
+        service
+            .run(&job)
+            .assert_value(r#"["CompileError","CompileError"]"#);
+    }
+    let mut start = |tenant, before: &str, after: &str| {
+        let run = service.start(&Job {
+            tenant,
+            ..waits(&format!("{CLAIMING}{IMPORTING} {before}"), after)
+        });
+        (run, service.call_of(run))
+    };
+    // As many functions as each program finds, whatever the others have.
+    let beside = start(
+        1,
+        "const module = wasm(T0, section(3, leb(16384), new Uint8Array(16384)), E0, section(10, leb(16384), times(16384, [2, 0, 0x0b])))",
+        "new WebAssembly.Instance(new WebAssembly.Module(module)).exports.f()",
+    );
+    let late = start(
+        4,
+        "",
+        "[claim(100000), attempt(() => new WebAssembly.Instance(new WebAssembly.Module(importing(60000)), from))]",
+    );
+    // Tenant 2 has more than tenant 3 in two programs, though none of them has as much.
+    let holds = [
+        start(2, "claim(1000000)", "0"),
+        start(3, "claim(1000000); claim(310720)", "0"),
+        start(2, "claim(780000)", "0"),
+    ];
+    service.answer(&late.1, &Model::Undefined);
+    assert_eq!(service.worn_out(), 2);
+    let full = "RangeError: no room for more WebAssembly functions: all programs of this process together have too many. \
+                It takes no new ones now, so if this program is run again it gets another process";
+    service
+        .end_of(late.0)
+        .assert_value(&format!(r#"["{full}","{full}"]"#));
+    service.answer(&beside.1, &Model::Undefined);
+    service.end_of(beside.0).assert_value("undefined");
+    for (run, call) in holds {
+        service.answer(&call, &Model::Undefined);
+        service.end_of(run).assert_value("0");
+    }
+    service.close().assert_quiet();
+}
+
 /// `wasm_size::imports` of the core reads how many there are from the front of the section. If V8 takes this after an update, one entry can
 /// stand for many: count what is in the groups.
 #[test]

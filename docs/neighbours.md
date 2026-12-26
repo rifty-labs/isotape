@@ -344,6 +344,13 @@ have left more than 320 MiB in V8, nothing begins any more in the process, also 
 takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So a longer list never takes more than 128 MiB,
 whoever fills it.
 
+**Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
+process, and it cannot grow. So isotape counts them before V8 does. Each program can have [16,384 functions and
+imports](api.md#webassembly) for certain, whatever the others have. **One with more can be refused because of others:**
+its module, or its instance, is a `RangeError` then. No run ends by that, and isotape
+[replaces the process](#can-a-tenant-wear-out-processes). The tenant whose programs have the most places counts as the one
+that wore it out.
+
 ### By the memory of the process
 
 When a process has more memory than [its bound](api.md#a-whole-process-has-a-bound), programs in it end. **In
@@ -439,6 +446,10 @@ place, so nobody's run is ended for it. A run that was on its way to it begins t
 once programs have left more than 320 MiB. A process that comes near [the bound on its
 memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose runs all had to end for that, takes no more
 runs either, but names nobody.
+
+The [functions of WebAssembly](#by-programs-that-work-together) go with their program. But while it runs others may find no
+room for theirs, so a process in which that has happened is worn out too. That is what the programs that run have, not
+what ended ones have left.
 
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there
 are several at that time, and one more for each other tenant that has left more there. A worn-out process says whose

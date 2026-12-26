@@ -58,6 +58,7 @@ use crate::choose::{self, Holds};
 use crate::code::Code;
 use crate::isolate::AtWork;
 use crate::outcome::Limit;
+use crate::wasm_places::Places;
 use crate::{counts, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
@@ -238,6 +239,8 @@ pub(crate) struct Account {
     stage: AtomicU8,
     /// Its buffers, once it has an isolate.
     buffers: OnceLock<Arc<Budget>>,
+    /// Those of its functions of WebAssembly.
+    pub(crate) places: Places,
     /// The programs of the process may be of several tenants.
     is_among_strangers: bool,
     /// See [`lets_begin_a_module`](Self::lets_begin_a_module): the function of V8, and how much the program may hold in it.
@@ -304,6 +307,7 @@ impl Account {
 
     /// It is gone, with all that it had.
     pub(crate) fn isolate_goes(&self) {
+        self.places.give_back(self.tenant);
         let before = self.stage.fetch_and(!IS_HERE, Ordering::Relaxed);
         process::one_is_gone(before & HAS_ENDED != 0);
     }

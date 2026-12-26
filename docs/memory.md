@@ -604,7 +604,10 @@ processes?](neighbours.md#can-a-tenant-wear-out-processes) Those may leave more 
 GiB of all, past which programs are stopped.
 
 V8 also holds memory that isotape cannot count, such as its own tables. For [the whole
-process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512 MiB there with all else.
+process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512 MiB there with all else. The largest we
+know is a table of the program's JavaScript functions, with 32 bytes for each. Three million functions took 94 MiB there on
+x64, beside some 440 MiB of the heap. So a program can have about a fifth more than `heapMiB` in that way. It is gone when
+the program is.
 
 ## Who gets the room for machine code?
 

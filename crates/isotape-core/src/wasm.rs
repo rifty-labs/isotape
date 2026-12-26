@@ -16,6 +16,7 @@
 //!   process takes no new programs: see [`WORN_OUT_AT`].
 //! - V8 keeps a note for imports too, and never forgets one. So each program can have only so many over all its
 //!   instances: see [`MAX_IMPORTS`].
+//! - V8 has a table with a place for each function of all modules. When it is full the process ends: see [`wasm_places`](crate::wasm_places).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,7 @@ use crate::isolate;
 use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
+use crate::wasm_places::{Full, MAX_FUNCTIONS};
 use crate::{malloc, wasm_size};
 
 /// What V8 calls the script below. A program sees it in `error.stack`.
@@ -279,7 +281,7 @@ const WORN_OUT_AT: usize = 8 * MAX_TYPES;
 /// `kMaxCanonicalTypes` in V8's `src/wasm/canonical-types.h`.
 const V8S_TYPES: usize = 2_000_000;
 /// The heaps of a process have 4 GiB, and each program has 8 MiB at least and `HEAP_CUSHION`.
-const MAX_PROGRAMS: usize = 64;
+pub(crate) const MAX_PROGRAMS: usize = 64;
 const _: () = assert!(
     (WORN_OUT_AT + MAX_PROGRAMS * MAX_TYPES) / wasm_size::type_weight(1, 0) < V8S_TYPES
         && (MAX_PROGRAMS + 1) * (crate::Limits::MIN_HEAP_BYTES + crate::HEAP_CUSHION) > 3584 << 20
@@ -297,6 +299,7 @@ struct Gate {
     modules: Cell<u32>,
     instances: Cell<u32>,
     imports: Cell<usize>,
+    functions: Cell<usize>,
     types: Cell<usize>,
     paid: Cell<bool>,
 }
@@ -321,6 +324,7 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         modules: Cell::new(0),
         instances: Cell::new(0),
         imports: Cell::new(0),
+        functions: Cell::new(0),
         types: Cell::new(0),
         paid: Cell::new(false),
     });
@@ -439,6 +443,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     }
     gate.modules.set(gate.modules.get() + 1);
     gate.count_types(size.types, Some(hasher.finish()))?;
+    gate.count_functions(size.functions)?;
     if !malloc::would_fit(size.kept) {
         // Modules that nobody holds may still be there. V8 lets go of them only when it is asked to
         // collect everything.
@@ -563,7 +568,31 @@ impl Gate {
             ));
         }
         self.imports.set(imports);
-        Ok(())
+        self.take_places(more)
+    }
+
+    fn count_functions(&self, more: usize) -> Result<(), String> {
+        let functions = self.functions.get().saturating_add(more);
+        if functions > MAX_FUNCTIONS {
+            return Err(format!(
+                "too many WebAssembly functions: all modules of a program together can have {MAX_FUNCTIONS}"
+            ));
+        }
+        self.functions.set(functions);
+        self.take_places(more)
+    }
+
+    fn take_places(&self, more: usize) -> Result<(), String> {
+        let memory = &self.running.control.memory;
+        memory.places.take(memory.tenant(), more).map_err(|Full { by }| {
+            // Those that run may have it full for long. So the next ones get another process.
+            if let Some(tenant) = by {
+                malloc::uncounted(|| self.running.wear_out(tenant));
+            }
+            "no room for more WebAssembly functions: all programs of this process together have too many. It takes no \
+             new ones now, so if this program is run again it gets another process"
+                .into()
+        })
     }
 
     /// `seen_as`: what stands for the same types in `Added::sections`.

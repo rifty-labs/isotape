@@ -1439,6 +1439,7 @@ memory and fewer starts of processes.
 | [Working memory of V8](memory.md#what-is-working-memory), 2 GiB for a process, and [the bound of the whole process](#a-whole-process-has-a-bound) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | [Machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all in it, and each run has a part that is its own: one with more can end with `'process-memory'` because of another tenant's |
 | V8's list of the [functions that WebAssembly imports](#webassembly) | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports. The one that makes the list grow is [charged for the whole longer list](memory.md#others-had-a-part-in-it), up to 128 MiB, also if others filled it |
+| V8's table of the [functions of WebAssembly modules](#webassembly) | is shared by one tenant's runs | is shared by all in it. 16,384 places are each run's own. One that needs more can get a `RangeError` because of the others |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1750,6 +1751,13 @@ It works as in a browser, with these differences:
   `RangeError` that says so, and those that failed or are gone count too. So a program can make 78 instances of a module
   with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as sql.js has. The bound is
   there for the [neighbours](neighbours.md#by-programs-that-work-together) in a process.
+- **All modules of a program together can have 1,310,720 functions.** One module more than fits is a `RangeError` that
+  says so, and those that failed or are gone count too. Of 76 npm packages the largest module has 649,730, a pandoc. The
+  next one, a clang, has 134,405, and three of five packages have fewer than 16,384.
+- **All programs of a process together have room for about four million functions**, and imports count there too. 16,384
+  of them each program can have for certain. If one needs more and the others have taken the rest, that is a `RangeError`
+  too. isotape then replaces the process, so the same program can be run again at once. Five programs that each compile
+  that pandoc at the same time are too many for one process.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
