@@ -42,6 +42,8 @@ is no price. Times and percentages of `Intl`, `JSON` and WebAssembly are for one
 
 ¹ The difference of two rows: 15.05 ms without the trying out, 8.57 ms without the lock and the trying out. A tenant that
 finds a [process ready](../../docs/api.md#processes-and-keepready) does not wait for this.
+An idle worker process took 0.27 MiB less without the lock in one series; in the other there was no difference that could
+be measured.
 
 ² Measured with the trying out switched off. In the first run of an `Isotape` only 0.15 ms of it shows: the two go on at
 the same time, and the trying out takes longer.
