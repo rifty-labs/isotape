@@ -810,6 +810,42 @@ test("a file that cannot be written does not keep the service from writing the n
   assert.equal(await get({ trustedCode: "two" }), "kept");
 });
 
+test("what another service is still writing does not go, however little room there is, and what it left does", async (t) => {
+  const { at, directory, get } = keeper(t, { mostBytes: bytes.length * 1.5 });
+  const { open } = files;
+  let writers = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (!String(path).endsWith(".new") || writers++ > 0) return handle;
+    const writeFile = handle.writeFile.bind(handle);
+    let writes = 0;
+    const slow: typeof writeFile = async (data) => {
+      // Two of its three pieces are written when another service writes a whole file.
+      if (++writes === 5) assert.equal(await get({ trustedCode: "two" }), "set up");
+      return writeFile(data);
+    };
+    return Object.assign(handle, { writeFile: slow });
+  });
+  const warnings = await warningsOf(async () => assert.equal(await get(), "set up"));
+  assert.deepEqual(warnings, []);
+  assert.equal(await get(), "kept");
+  // It counts all the same: what is whole makes room for the next one.
+  const unfinished = join(directory, `${"a".repeat(64)}.state.${crypto.randomUUID()}.new`);
+  writeFileSync(unfinished, bytes);
+  // Room for two.
+  await keeper(t, { at, mostBytes: bytes.length * 2.5 }).get({ trustedCode: "three" });
+  assert.equal(readdirSync(directory).length, 2);
+  assert.ok(existsSync(unfinished));
+  // Nobody has written there for a minute, or the clock was set back since.
+  for (const seconds of [-61, 61]) {
+    writeFileSync(unfinished, bytes);
+    const then = Date.now() / 1000 + seconds;
+    utimesSync(unfinished, then, then);
+    await get({ trustedCode: `${seconds}` });
+    assert.ok(!existsSync(unfinished), `${seconds}`);
+  }
+});
+
 test("several that one service writes at once are not too many bytes either, and none loses its file while it is written", async (t) => {
   const { directory, start, get } = keeper(t, { mostBytes: bytes.length * 2.5 });
   const service = start();

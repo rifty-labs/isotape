@@ -28,6 +28,11 @@ const PIECE = 1024 * 1024;
 /** As many as Linux follows. */
 const MOST_LINKS = 40;
 
+/** Whoever writes a file does so at least this often. One that is not whole and older was left by a service that was killed. */
+const WRITES_MS = 60_000;
+/** How the name of a file ends that is not whole yet. */
+const UNFINISHED = ".new";
+
 const NAME = /^[0-9a-f]{64}\.state(\.[0-9a-f-]{36}\.new)?$/;
 
 interface Head {
@@ -151,18 +156,23 @@ export class Keeper {
     });
   }
 
-  /** Takes away those that were not used for the longest time, until `coming` bytes fit. */
+  /** Takes away those that were not used for the longest time, until `coming` bytes fit. Never one that a service still writes. */
   async #makeRoom(directory: string, coming: number): Promise<void> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
+    const now = Date.now();
+    let bytes = coming;
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
       const path = join(directory, name);
       // Another service may use the same directory, and have taken it away.
       const info = await lstat(path).catch(unlessGone);
-      if (info?.isFile()) files.push({ path, size: info.size, used: info.mtimeMs });
+      if (!info?.isFile()) continue;
+      const { size, mtimeMs: used } = info;
+      // In both directions: the clock may have been set back.
+      if (name.endsWith(UNFINISHED) && Math.abs(now - used) < WRITES_MS) bytes += size;
+      else files.push({ path, size, used });
     }
     files.sort((one, other) => other.used - one.used);
-    let bytes = coming;
     for (const { path, size } of files) {
       bytes += size;
       if (bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
@@ -216,7 +226,7 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
   MARK.copy(start);
   start.writeUInt32LE(text.length, HASHED);
   const hash = createHash("sha256").update(start.subarray(HASHED)).update(text);
-  const unfinished = `${path}.${randomUUID()}.new`;
+  const unfinished = `${path}.${randomUUID()}${UNFINISHED}`;
   const file = await open(unfinished, "wx", 0o600);
   try {
     try {

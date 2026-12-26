@@ -929,10 +929,11 @@ hashing at the start of your service, and a slower first start.
   isotape also hashes that, 50 MB, once for each `Isotape`. It does so at every start until the state is made again:
   delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at a time.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it
-  deletes those that were not used for the longest time, also what a service has left that was killed while it wrote. A
-  file is a little larger than its state, at most about 2 GiB. You may delete files at any time. Several services of the
-  same user can share a directory. While they write at the same time, the files can be over the 4 GiB by one file for
-  each `Isotape` that writes, until one of them writes again.
+  deletes those that were not used for the longest time, also what a service has left that was killed while it wrote,
+  once that is a minute old. What another service is still writing stays. A file is a little larger than its state, at
+  most about 2 GiB. You may delete files at any time. Several services of the same user can share a directory. While they
+  write at the same time, the files can be over the 4 GiB by one file for each `Isotape` that writes, until one of them
+  writes again.
 - **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does
   not look at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where
   a network file system gives every file the mode of its mount, unless only this user has rights by it, as with 600. You
