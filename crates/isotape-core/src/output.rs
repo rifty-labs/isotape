@@ -181,7 +181,8 @@ mod tests {
                 steps += usize::from(rooms != last);
                 last = rooms;
             }
-            assert!(steps <= 2 * 20, "{first}: {steps}");
+            // From 64 bytes on it doubles: 11 times to the limit.
+            assert!(steps <= 12, "{first}: {steps}");
             let written = output.take();
             assert!(written.truncated && line.is_cut());
             assert_eq!([written.stdout.len(), line.bytes().len()], [LIMIT; 2]);

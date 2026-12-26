@@ -214,11 +214,12 @@ run](api.md#what-a-run-costs), with its `ArrayBuffer`s: none with
 environment is in the line for working memory.
 
 What has no line of its own in the table takes room from the others: what ended programs have [left in
-V8](#what-stays-when-a-program-has-ended), answers on their way to programs, and small blocks that threads keep after
-their run, which are few unless a program sets out to fill them. Without an environment the isolate made ahead takes 1
-to 3 MB, for no tenant. V8 keeps the heaps of programs that have ended for about half a minute, with those of the runs
-at most 4 GiB. When the process comes near its bound, isotape has V8 give them back at once. Once for all processes
-together come the 256 MiB for [large bytes](api.md#large-bytes).
+V8](#what-stays-when-a-program-has-ended), what your service has not read yet of the results of runs that have ended,
+answers on their way to programs, and small blocks that threads keep after their run, which are few unless a program
+sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8 keeps the heaps
+of programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the process comes near
+its bound, isotape has V8 give them back at once. Once for all processes together come the 256 MiB for [large
+bytes](api.md#large-bytes).
 
 Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
 the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a
@@ -797,7 +798,8 @@ again with new programs, in its own process.
   when they are gone, but the bound falls to that of the runs that go on. In `'shared-process'` isotape sends a process
   with more than 256 MiB of that no more runs, but those inside can leave more before they end. In our test 18 programs
   left so much, each with a WebAssembly module of 20,000 imports, that an honest one with 120 MiB of buffers and a
-  little of everything else ended when the process came to 2.0 GiB. The same helps against it, and a smaller `cpuMs`.
+  little of everything else ended when the process came to 2.0 GiB, with a bound that was 18 MiB lower than now. The
+  same helps against it, and a smaller `cpuMs`.
 
 ## What does an isolate made ahead take?
 

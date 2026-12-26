@@ -82,6 +82,9 @@ fn a_program_says_that_it_waits_once_after_calls_it_makes_together_and_which_ans
 /// The room that the message of a call has, or the message that says the end.
 type Room = Result<(u32, usize), Vec<u8>>;
 
+/// More than any small message here takes by itself.
+const ROOM: usize = 1000;
+
 /// Like the worker it keeps a message that does not go out at once.
 struct Rooms(mpsc::Sender<Room>);
 
@@ -90,6 +93,9 @@ impl Outlet for Rooms {
         self.0.send(Ok((call, body.capacity()))).unwrap();
         if body.len() > MAX_PAYLOAD {
             drop(std::mem::take(body));
+        } else {
+            // To be known again.
+            body.reserve_exact(ROOM);
         }
     }
     fn leaving(&self, _: Lost) {
@@ -109,10 +115,11 @@ impl Outlet for Rooms {
 /// No limit of the program counts the room of a message, so it must be gone with the message. The next call would get it, and
 /// that shows it.
 #[test]
-fn a_large_message_leaves_no_room_behind() {
+fn a_small_message_leaves_its_room_to_the_next_and_a_large_one_none() {
     let mut kept = Vec::new();
     // In each the second call is the first that is sent after the large message was written.
     for (what, calls) in [
+        ("small", "f();"),
         ("sent", "f(large);"),
         ("refused", "await f([large, Symbol()]).catch(() => {});"),
         ("too large", "await f([large, large]).catch(() => {});"),
@@ -152,6 +159,8 @@ fn a_large_message_leaves_no_room_behind() {
             }]);
         };
         Ended::read(&end).assert_value("1");
+        // A small one leaves its room to the next, and that is not taken anew for each call.
+        assert!(what != "small" || rooms[1].1 >= ROOM, "{rooms:?}");
         let (_, room) = rooms.iter().find(|(call, _)| *call == 2).unwrap();
         if *room > 2 * MAX_PAYLOAD {
             kept.push((what, rooms));

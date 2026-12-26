@@ -27,10 +27,11 @@ pub(crate) struct Line {
     cut: bool,
 }
 
-/// Makes room for `more` bytes of output. It doubles, but never takes more than the `left` bytes that may still come.
+/// Makes room for `more` bytes of output. It doubles, but never takes more than the `left` bytes that may still come. Most
+/// lines are short, and get their room at once.
 pub(crate) fn reserve(bytes: &mut Vec<u8>, more: usize, left: usize) {
     if bytes.capacity() - bytes.len() < more {
-        bytes.reserve_exact(more.max(bytes.capacity().min(left)));
+        bytes.reserve_exact(more.max(bytes.capacity().max(64).min(left)));
     }
 }
 
