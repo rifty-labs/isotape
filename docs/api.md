@@ -855,6 +855,10 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
+- **A program can have 8,192 buffers of more than 960 KiB at a time,** fewer if others run in its process: see [How are
+  buffers counted?](memory.md#how-are-buffers-counted) All smaller ones in a process have 12 GiB of addresses together.
+  The next one is a `RangeError: Array buffer allocation failed`, the same as for `buffersMiB`, also when `buffersMiB` has
+  room for it. The run goes on. What helps: one large buffer that the program cuts into parts.
 - **Memory limits are checked as memory is taken,** and some work of V8 cannot be stopped half way. So there is no fixed
   figure for how far one program can pass its own limit. What holds is the [bound of the whole
   process](#a-whole-process-has-a-bound).
