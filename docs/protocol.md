@@ -738,8 +738,8 @@ On top of that:
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 1 MiB, room is
-40 bytes more than the message needs. Reading a value allocates nothing either, except for bigints.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 16 KiB the
+room doubles as that of any `Vec`, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.

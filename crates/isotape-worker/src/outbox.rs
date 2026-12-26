@@ -129,37 +129,40 @@ impl Outbox {
     /// Sends a message after all others with this id. Takes `body` if it cannot go out at once;
     /// otherwise its memory stays with the caller.
     pub fn send(&self, kind: Kind, id: u32, body: &mut Vec<u8>) {
-        self.send_last(kind, id, body, None);
+        self.send_last(kind, id, body, &mut None);
     }
 
-    /// The same. `part`: that of the run, if this is its last message. It is dropped when that is out and its memory is free: with a part,
-    /// nothing of that stays with the caller.
-    pub fn send_last(&self, kind: Kind, id: u32, body: &mut Vec<u8>, part: Option<Part>) {
-        let mut message = Message::new(kind, id, std::mem::take(body));
-        message.part = part;
-        self.send_message(id, message, body);
+    /// The same. `part`: that of the run, if this is its last message. Goes with `body`: what stays with the caller has to be dropped
+    /// after that.
+    pub fn send_last(&self, kind: Kind, id: u32, body: &mut Vec<u8>, part: &mut Option<Part>) {
+        let message = Message::new(kind, id, std::mem::take(body));
+        self.send_message(id, message, body, part);
     }
 
     /// Sends whole messages, each in one frame, in one write if the pipe has room. They are all about
     /// `id`, and together at most [`MAX_PAYLOAD`] long. Otherwise like [`Self::send_last`].
-    pub fn send_frames(&self, id: u32, frames: &mut Vec<u8>, part: Option<Part>) {
-        let mut message = Message::of_frames(std::mem::take(frames));
-        message.part = part;
-        self.send_message(id, message, frames);
+    pub fn send_frames(&self, id: u32, frames: &mut Vec<u8>, part: &mut Option<Part>) {
+        let message = Message::of_frames(std::mem::take(frames));
+        self.send_message(id, message, frames, part);
     }
 
-    fn send_message(&self, id: u32, mut message: Message, memory: &mut Vec<u8>) {
+    fn send_message(
+        &self,
+        id: u32,
+        mut message: Message,
+        memory: &mut Vec<u8>,
+        part: &mut Option<Part>,
+    ) {
         let mut lanes = self.lock();
         if lanes.is_empty() {
             // A message without a body also looks as if it were out before anything of it has gone.
             if self.write(&mut message) && message.is_out() {
-                if message.part.is_none() {
-                    *memory = message.body;
-                }
+                *memory = message.body;
                 return;
             }
             self.filled.notify_one();
         }
+        message.part = part.take();
         match lanes.iter_mut().find(|lane| lane.id == id) {
             Some(lane) => lane.messages.push_back(message),
             None => lanes.push_back(Lane {
@@ -268,7 +271,7 @@ mod tests {
                 frame.write_to(&mut together).unwrap();
             }
         }
-        outbox.send_frames(2, &mut together, None);
+        outbox.send_frames(2, &mut together, &mut None);
         outbox.send_first(Kind::Leaving, 0, Vec::new());
         std::thread::spawn(|| outbox.write_out());
 

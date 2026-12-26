@@ -197,7 +197,7 @@ Past 3 GiB it can also happen that the other programs in the process do not get 
 comes on top. The same sum is [the bound](#how-does-isotape-hold-the-bound-of-a-process) that isotape holds the process
 to.
 
-A run counts from when the process gets it until its result has gone out to your service, and longer if it [does not
+A run counts from when the process gets it until its end has gone out to your service, and longer if it [does not
 stop](api.md#programs-that-do-not-stop), if its [compiled form](api.md#calling-the-same-function-many-times) is being
 made, or if it held much and that [is not free yet](#when-is-the-place-of-a-run-free-again). Only the sum counts, not
 each line of the table: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the

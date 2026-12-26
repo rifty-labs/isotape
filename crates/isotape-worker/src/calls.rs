@@ -85,7 +85,7 @@ impl Calls {
         self.tell(held, &mut open.session);
         if !held.frames.is_empty() {
             let outbox = &self.worker.outbox;
-            outbox.send_frames(self.run, &mut held.frames, None);
+            outbox.send_frames(self.run, &mut held.frames, &mut None);
             held.frames.clear();
         }
     }
@@ -168,7 +168,7 @@ impl Calls {
     }
 
     /// Sends the end of the run, and before it what is held. Nothing is held after that. `part`: if this is its last message.
-    pub fn ended(&self, mut body: Vec<u8>, part: Option<Part>) {
+    pub fn ended(&self, mut body: Vec<u8>, mut part: Option<Part>) {
         let mut held = self.held();
         held.has_ended = true;
         let mut open = self.worker.lock();
@@ -183,37 +183,39 @@ impl Calls {
         if open.session.ended(self.run) {
             if goes_along {
                 held.push(Kind::Ended, self.run, &body);
-                // It is short, but can have a lot of memory, and that has to be free before the part is.
-                body = Vec::new();
-                // Nor does this memory stay: `back` may take the part along next.
-                let mut frames = std::mem::take(&mut held.frames);
-                outbox.send_frames(self.run, &mut frames, part);
+                outbox.send_frames(self.run, &mut held.frames, &mut part);
             } else {
-                outbox.send_last(Kind::Ended, self.run, &mut body, part);
+                outbox.send_last(Kind::Ended, self.run, &mut body, &mut part);
             }
         }
-        drop(body);
         if held.is_back {
-            self.send_back(held.part.take());
+            part = held.part.take();
+            self.send_back(&mut part);
         }
         drop(open);
         self.worker.turns.is_over();
         drop(run);
+        // What is out has left its memory here. That can be much, also for a short message, so it goes without the lock that all
+        // runs share, and before the part.
+        held.frames = Vec::new();
+        drop(held);
+        drop(body);
+        drop(part);
     }
 
     /// The thread is back. Its end is said by another thread, which may be slower.
-    pub fn back(&self, part: Option<Part>) {
+    pub fn back(&self, mut part: Option<Part>) {
         let mut held = self.held();
         held.is_back = true;
         if held.has_ended {
-            self.send_back(part);
+            self.send_back(&mut part);
         } else {
             held.part = part;
         }
     }
 
     /// After the end. The service gives the id to no other run before this.
-    fn send_back(&self, part: Option<Part>) {
+    fn send_back(&self, part: &mut Option<Part>) {
         let outbox = &self.worker.outbox;
         outbox.send_last(Kind::Back, self.run, &mut Vec::new(), part);
     }
@@ -531,7 +533,7 @@ mod tests {
             if is_full {
                 std::thread::spawn(|| worker.outbox.write_out());
             }
-            let (mut read, mut room) = (0, [0; 4096]);
+            let (mut read, mut room) = (0, [0; 1 << 16]);
             // Waits for ever if the part stays.
             while parts() > 0 {
                 read += pipe.read(&mut room).unwrap_or(0);

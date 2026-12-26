@@ -259,8 +259,8 @@ pub(crate) fn first_look(now: Instant) -> Option<Instant> {
 /// One run, or a setup, that this process was given: its part of the bound.
 ///
 /// It is the service that sends runs, and it sends another one in the place of this one as soon as it may. So the part is
-/// here for as long as the service counts the run: until its end has gone out, or, if the end says that something of it stays, that
-/// the thread is [back](crate::Outlet::back). A program can neither have more than one nor keep it longer.
+/// here for as long as the service counts the run: until its last message has gone out. That is the end, or
+/// [`back`](crate::Outlet::back) if the end says that something of it stays. A program can neither have more than one nor keep it longer.
 pub(crate) struct Place {
     limits: usize,
     /// Its [`Part`] was handed on.
