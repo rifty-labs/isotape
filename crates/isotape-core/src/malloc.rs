@@ -1037,6 +1037,9 @@ impl Sizes {
     }
 
     /// Asks the allocator that we have. Before the first program.
+    ///
+    /// Some 200 blocks are enough for both lists, not one for each number: whoever asks for more never gets a smaller block. So if one who asks for all that a
+    /// block has gets one like it, all between the two get it too.
     fn learn(&self, allocate: impl Fn(usize) -> *mut c_void) {
         let real = |asked| {
             let block = black_box(allocate(asked));
@@ -1045,12 +1048,22 @@ impl Sizes {
             unsafe { libc::free(block) };
             real
         };
-        for (step, size) in self.0.iter().enumerate() {
-            let [least, most] = [(step * 4).saturating_sub(3), step * 4].map(real);
-            // Otherwise the size does not follow from the step, or the block is no small one.
-            if least == most && most < GRAIN {
-                size.store(most as u16, Ordering::Relaxed);
+        let mut asked: usize = 0;
+        while asked < GRAIN {
+            let size = real(asked);
+            // Otherwise the size does not follow from what was asked for, or the block is no small one.
+            if (asked..GRAIN).contains(&size) && real(size) == size {
+                // The steps that lie between the two with all four of their numbers. The first has only the 0.
+                let first = if asked == 0 {
+                    0
+                } else {
+                    (asked + 3).div_ceil(4)
+                };
+                for known in self.0.iter().take(size / 4 + 1).skip(first) {
+                    known.store(size as u16, Ordering::Relaxed);
+                }
             }
+            asked = asked.max(size) + 1;
         }
     }
 
@@ -1198,6 +1211,8 @@ pub(crate) fn install() -> bool {
             return false;
         }
         SECRET.store(u64::from_ne_bytes(random) | 1, Ordering::Relaxed);
+        // First, so that what follows looks at the memory that programs get. If it fails, `engine::configure` says so.
+        cache_per_thread();
         let works = owner::start() && source::install();
         if works {
             // SAFETY: plain use of the C functions.
@@ -2120,7 +2135,7 @@ mod tests {
             #[link_name = "_ZdlPv"]
             fn delete(block: *mut c_void);
         }
-        // The lists come from the memory before the caches, and blocks from the one with them.
+        // Blocks come from the memory with the caches, as those of programs do.
         assert!(install() && cache_per_thread());
         // For a program, so that `allocated` compares too: it knows from which list each function gets the size.
         let _owner = Owner::enter(Arc::default());
@@ -2146,6 +2161,27 @@ mod tests {
             let unknown = (0..).find(|&asked| sizes.of(asked).is_none()).unwrap();
             assert!(unknown > GRAIN / 10 * 9, "{unknown}");
         }
+    }
+
+    /// Of allocators that we do not have.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_list_says_nothing_where_a_size_does_not_follow_from_what_was_asked_for() {
+        assert!(install());
+        // Whoever asks for all that a block has gets a larger one.
+        // SAFETY: plain use of the C function, whoever calls this frees the block. The same below.
+        let more = |asked| unsafe { libc::malloc(asked + 40) };
+        let sizes = Sizes::unknown();
+        sizes.learn(more);
+        assert!((0..GRAIN).all(|asked| sizes.of(asked).is_none()));
+
+        // The numbers of one step, 5 to 8, get blocks of different sizes.
+        // SAFETY: as above.
+        let within = |asked| unsafe { libc::malloc(if asked < 6 { 0 } else { 100 }) };
+        let sizes = Sizes::unknown();
+        sizes.learn(within);
+        assert!(sizes.of(4).is_some() && sizes.of(9).is_some());
+        assert!((5..9).all(|asked| sizes.of(asked).is_none()));
     }
 
     /// Of blocks around the size from which all are counted.
