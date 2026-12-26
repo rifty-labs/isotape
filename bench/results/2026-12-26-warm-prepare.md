@@ -141,6 +141,22 @@ a denied check. The extra open reads the repair. When another pool actually
 replaced the file during the write, the seven callers got that pool's new
 result on both versions.
 
+A read can hold the old file open until the repair has checked the worker.
+In a 1,000,000-byte cache with two states of about 409,000 bytes each,
+`8d90770f` updated the old file’s eviction time once even though it rejected
+that read. Writing the repair then evicted the newer state. Here the rejected
+read made no update and the newer state was still a hit. Both versions made
+three state opens and three worker opens for the two callers. Including the
+next call for the newer state, writes fell from two to one.
+
+When a different worker identity matches by build, a read now looks up the
+pending file before updating the time. If a previous check failed for these
+bytes, it leaves the update to the caller that accepts them. Ordinary hits
+on the original worker skip this lookup. In a separate check with eight
+calls and a failed write, accepting the surviving file took one extra open
+(four instead of three) and one time update instead of two. The next hit
+still updated the time with a single open.
+
 With eight callers returning to eight different saved setups, `cb038e1c`
 overwrote all eight. Main and this revision kept all eight. The whole group,
 including the two earlier callers, ran nine setups on `cb038e1c`, one on main

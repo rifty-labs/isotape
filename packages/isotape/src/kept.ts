@@ -44,6 +44,13 @@ interface WorkerBuild {
   value?: string;
 }
 
+type WorkerFile = Pick<WorkerBuild, "identity" | "value">;
+
+/** Reads begun before a repair ended must agree on the bytes that needed it. */
+interface Verification {
+  unverified?: WeakMap<WorkerFile, { digest: Buffer; completed: number }>;
+}
+
 /** The name as it was when a shared read failed. A replacement can be tried afresh. */
 interface FailedRead {
   readonly failed: true;
@@ -96,12 +103,10 @@ export class Keeper {
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, SharedRead>();
   /** Only callers of the same resolved file can use a setup saved while they check the old file. */
-  readonly #pending = new Map<string, {
+  readonly #pending = new Map<string, Verification & {
     calls: number;
     writes: number;
     completed: number;
-    /** Reads begun before a repair ended must agree on the bytes that needed it. */
-    unverified?: WeakMap<WorkerBuild, { digest: Buffer; completed: number }>;
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
     /** Only calls in progress when we saved or recovered this file can use the result if reading it fails. */
@@ -290,7 +295,7 @@ export class Keeper {
     const current: SharedRead = {
       previous: this.#lastSaved,
       retry,
-      result: read(file, key, worker)
+      result: read(file, key, worker, this.#pending)
         // Retry only for the original callers. Later ones may already have a readable replacement.
         .finally(() => {
           if (this.#reading.get(file) === current) this.#reading.delete(file);
@@ -335,7 +340,7 @@ export class Keeper {
       return next ? this.#join(next, file, key, worker, retry, false) : this.#startRead(file, key, worker, retry).result;
     }
     try {
-      return await read(file, key, worker);
+      return await read(file, key, worker, this.#pending);
     } catch (error) {
       return this.#retry(file, key, worker, retry, undefined, error);
     }
@@ -351,7 +356,7 @@ export class Keeper {
     error: unknown,
   ): Reading {
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
-    if (retry === "once") return read(file, key, worker);
+    if (retry === "once") return read(file, key, worker, this.#pending);
     if (retry === "if shared" && joinedAt === undefined) throw error;
     const pending = joinedAt === undefined ? undefined : this.#pending.get(file);
     if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
@@ -369,7 +374,7 @@ export class Keeper {
     }
     if (typeof retry === "object" && retry.identity === identity) return retry;
     try {
-      return await read(file, key, worker);
+      return await read(file, key, worker, this.#pending);
     } catch (again) {
       if (!isOfSystem(again) || this.#isCancelled) throw again;
       if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
@@ -379,7 +384,7 @@ export class Keeper {
       if (error instanceof ReadError) {
         const current = again instanceof ReadError ? again.identity : await stateIdentity(file);
         if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
-        if (!this.#isCancelled && current !== undefined && current !== identity) return read(file, key, worker);
+        if (!this.#isCancelled && current !== undefined && current !== identity) return read(file, key, worker, this.#pending);
       }
       return { failed: true, identity: again instanceof ReadError ? again.identity : identity };
     }
@@ -618,7 +623,7 @@ class ReadError extends Error {
 }
 
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(path: string, key: string, worker: Pick<WorkerBuild, "identity" | "value">) {
+async function read(path: string, key: string, worker: WorkerFile, pending?: ReadonlyMap<string, Verification>) {
   const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
   let identity: string | undefined;
@@ -628,8 +633,10 @@ async function read(path: string, key: string, worker: Pick<WorkerBuild, "identi
       identity = stateIdentityOf(info);
       const found = await contents(file, info);
       if (!found || found.head.key !== key) return { identity };
-      // Only a hit counts as a use. A changed worker must pass its build check first.
-      const used = found.head.worker === worker.identity || (worker.value !== undefined && found.head.build === worker.value);
+      // A repair can finish hashing its worker while an old handle is open.
+      // Leave the eviction time alone until the caller accepts those bytes.
+      const used = found.head.worker === worker.identity || (worker.value !== undefined && found.head.build === worker.value
+        && !pending?.get(path)?.unverified?.get(worker)?.digest.equals(found.digest));
       if (used) await touch(file);
       return { identity, found, used: used as boolean | Promise<void> };
     } finally {

@@ -2179,8 +2179,8 @@ function workerCopies(t: TestContext) {
   };
   symlinkSync(workerBinary(), worker);
   const request = readPrepareOptions({ trustedCode: "console.log(Math.random())" });
-  const service = () => {
-    const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker));
+  const service = (mostBytes?: number) => {
+    const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker, mostBytes));
     t.after(() => pool.close(true));
     return async (setup = request) => {
       const env = await pool.prepare(setup);
@@ -2572,6 +2572,72 @@ test("a second read of the same file cannot use the worker check of its repair",
   assert.deepEqual(await prepare(), repair);
   assert.equal(starts.length, 1);
   assert.equal(hashes, 3);
+});
+
+test("a rejected read cannot make an older file evict a newer setup", time, async (t) => {
+  const { cacheDirectory, worker, service } = workerCopies(t);
+  const seed = service();
+  await seed();
+  const file = fileIn(cacheDirectory);
+  const other = readPrepareOptions({ trustedCode: "console.log('other', Math.random())" });
+  const saved = await seed(other);
+  const newer = readdirSync(cacheDirectory).map((name) => join(cacheDirectory, name)).find((path) => path !== file)!;
+  utimesSync(file, 1, 1);
+  utimesSync(newer, 2, 2);
+  // Room for two states but not three, regardless of the worker's snapshot size.
+  const prepare = service(Math.floor((statSync(file).size + statSync(newer).size) * 1.25));
+  const copy = worker + ".copy";
+  copyFileSync(workerBinary(), copy);
+  selectWorker(worker, copy);
+  const checking = Promise.withResolvers<void>();
+  const reading = Promise.withResolvers<void>();
+  const scanning = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const { open, readdir } = files;
+  let reads = 0;
+  let hashes = 0;
+  let touches = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === worker && ++hashes <= 2) {
+      checking.resolve();
+      await reading.promise;
+      rmSync(worker);
+      try {
+        return await open(path, ...more);
+      } finally {
+        selectWorker(worker, copy);
+      }
+    }
+    const handle = await open(path, ...more);
+    if (path === file && ++reads === 2) {
+      reading.resolve();
+      await scanning.promise;
+      const close = handle.close.bind(handle);
+      const update = handle.utimes.bind(handle);
+      handle.utimes = async (...args) => {
+        touches++;
+        return update(...args);
+      };
+      handle.close = async () => {
+        await close();
+        closed.resolve();
+      };
+    }
+    return handle;
+  });
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    scanning.resolve();
+    await closed.promise;
+    return readdir(path);
+  }) as typeof readdir);
+  const first = prepare();
+  await checking.promise;
+  const second = prepare();
+  const [repair, result] = await Promise.all([first, second]);
+  assert.deepEqual(result, repair);
+  assert.equal(touches, 0);
+  assert.ok(existsSync(newer));
+  assert.deepEqual(await prepare(other), saved);
 });
 
 test("a failed worker hash cannot cost a returning caller its saved state", time, (t) => failedHash(t, true));
