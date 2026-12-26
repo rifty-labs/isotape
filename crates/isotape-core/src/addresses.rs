@@ -45,8 +45,8 @@ thread_local! {
     static REFUSES_NOBODY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. What a
-/// state has in buffers is memory in use, so the limits for memory bound it. No code of a program runs in `body`.
+/// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. There is
+/// room for all of them, see [`ForAState`]. No code of a program runs in `body`.
 pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
     REFUSES_NOBODY.set(true);
     let result = body();
@@ -54,12 +54,35 @@ pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Addresses for the buffers of states that are being loaded, or about to be.
+static FOR_STATES: AtomicUsize = AtomicUsize::new(0);
+
+/// Room for the buffers of a state, until it is loaded.
+pub(crate) struct ForAState(usize);
+
+impl ForAState {
+    /// `None` if [`ALL_GO`] could be passed. `bytes`: of all its buffers. No size takes twice as many addresses as it has bytes, once there
+    /// are some of it.
+    pub(crate) fn take(bytes: usize) -> Option<Self> {
+        let room = Self(bytes.saturating_mul(2).min(POOL));
+        let all = FOR_STATES.fetch_add(room.0, Ordering::Relaxed) + room.0;
+        // What does not fit is given back here.
+        (malloc::pool_used() + all <= ALL_GO).then_some(room)
+    }
+}
+
+impl Drop for ForAState {
+    fn drop(&mut self) {
+        FOR_STATES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// Memory for a buffer, or null. With zeros in it if `is_zeroed`.
 pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_void {
     if len > malloc::LARGEST_BLOCK {
         return map(taken, len);
     }
-    if malloc::pool_used() < NO_MORE_RUNS {
+    if malloc::pool_used() < NO_MORE_RUNS || malloc::pool_used_after_a_look() < NO_MORE_RUNS {
         // The hot path: that was four loads.
         return malloc::block_or_null(len, is_zeroed);
     }
@@ -113,7 +136,8 @@ fn part_of_the_rest() -> usize {
     static MOST: AtomicUsize = AtomicUsize::new(1);
     let runs = process::runs();
     let most = MOST.fetch_max(runs, Ordering::Relaxed).max(runs);
-    (NO_MORE_BUFFERS - NO_MORE_RUNS) / most
+    // In whole pieces: else the first ones would each have one more, and the last what is left.
+    (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / most * PIECE
 }
 
 /// What the service has heard: 0, or one of these.
@@ -122,7 +146,10 @@ const WORN_OUT: u8 = 1;
 const ALL_HAVE_TO_GO: u8 = 2;
 
 fn stage() -> u8 {
-    match malloc::pool_used() {
+    if malloc::pool_used() < NO_MORE_RUNS {
+        return 0;
+    }
+    match malloc::pool_used_after_a_look() {
         ALL_GO.. => ALL_HAVE_TO_GO,
         NO_MORE_RUNS.. => WORN_OUT,
         _ => 0,
@@ -142,7 +169,7 @@ pub(crate) fn news() -> Option<bool> {
     (stage > SAID.fetch_max(stage, Ordering::Relaxed)).then_some(stage == ALL_HAVE_TO_GO)
 }
 
-/// For a program that begins: whether [`news`] has already stopped all that were there.
+/// Whether [`news`] has said that all have to stop.
 pub(crate) fn all_have_to_go() -> bool {
     SAID.load(Ordering::Relaxed) == ALL_HAVE_TO_GO
 }
@@ -254,7 +281,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::malloc::{Account, PRETENDED_OF_POOL};
     use crate::process::Place;
-    use crate::run::tests::is_alone;
+    use crate::run::tests::{is_alone, is_alone_with};
     use crate::{Limits, Lost, Outlet, Program};
 
     const MIB: usize = 1 << 20;
@@ -324,6 +351,30 @@ pub(crate) mod tests {
         free(blocks);
         assert_eq!(used(), after);
         is_so();
+    }
+
+    /// One that was taken before V8 started, and goes after it.
+    #[test]
+    fn a_block_from_before_counts_until_it_is_gone() {
+        static BLOCK: std::sync::atomic::AtomicPtr<c_void> =
+            std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+        let first = || {
+            // SAFETY: plain use of `malloc`.
+            let block = unsafe { libc::malloc(100 * MIB) };
+            BLOCK.store(block, Ordering::Relaxed);
+        };
+        let name = "addresses::tests::a_block_from_before_counts_until_it_is_gone";
+        if !is_alone_with(name, engine::abort, first) {
+            return;
+        }
+        let used = malloc::pool_used();
+        assert!(used >= 100 * MIB);
+        assert_eq!(used, malloc::pool_taken());
+        // SAFETY: from `malloc`, once.
+        unsafe { libc::free(BLOCK.load(Ordering::Relaxed)) };
+        assert!(malloc::pool_taken() <= used - 100 * MIB);
+        assert_eq!(malloc::pool_used_after_a_look(), malloc::pool_taken());
+        assert_eq!(malloc::pool_used(), malloc::pool_taken());
     }
 
     #[test]
@@ -404,6 +455,15 @@ pub(crate) mod tests {
         assert_eq!(takes_all(&programs[3]), part);
         assert!(malloc::pool_used() >= NO_MORE_BUFFERS);
         assert_eq!(takes_all(&Taken::default()), 0);
+
+        // It does not come out even.
+        drop(places);
+        pretend(NO_MORE_RUNS);
+        let _places: Vec<_> = (0..20).map(|_| Place::take(&Limits::default())).collect();
+        let part = (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / 20;
+        for _ in 0..20 {
+            assert_eq!(takes_all(&Taken::default()), part);
+        }
     }
 
     /// Also to one that asks at the same moment, and keeps nothing.
@@ -530,7 +590,13 @@ pub(crate) mod tests {
             self.0.send(format!("leaving: {}", why.name())).unwrap();
         }
         fn worn_out(&self, by: u32) {
-            self.0.send(format!("worn out by {by}")).unwrap();
+            // Nobody may end for it before the service has heard this.
+            let late = if crate::watchdog::have_all_to_go() {
+                ", too late"
+            } else {
+                ""
+            };
+            self.0.send(format!("worn out by {by}{late}")).unwrap();
         }
         fn ended(&self, body: Vec<u8>) {
             let body = String::from_utf8_lossy(&body);
@@ -580,7 +646,7 @@ pub(crate) mod tests {
         if !is_alone("addresses::tests::a_program_that_begins_after_all_had_to_go_goes_too") {
             return;
         }
-        SAID.store(ALL_HAVE_TO_GO, Ordering::Relaxed);
+        crate::watchdog::pretend_all_have_to_go();
         let (says, said) = mpsc::channel();
         let code = "export default await new Promise((done) => setTimeout(done, 1000))";
         let _run = crate::start(Program::new(code), Says(says)).unwrap();
@@ -605,6 +671,32 @@ pub(crate) mod tests {
         let _run = crate::start(program, Says(says)).unwrap();
         let end = said.recv().unwrap();
         assert!(end.contains("1,2,3 and then RangeError"), "{end}");
+    }
+
+    /// Its run goes back to the service, for another process.
+    #[test]
+    fn a_state_that_has_no_room_is_not_loaded() {
+        if !is_alone("addresses::tests::a_state_that_has_no_room_is_not_loaded") {
+            return;
+        }
+        let state = crate::snapshot::tests::stored("globalThis.bytes = new Uint8Array(5 << 20)");
+        let (says, said) = mpsc::channel();
+        let start = || {
+            let program = Program::new("export default `${bytes.length} bytes`").snapshot(&state);
+            crate::start(program, Says(says.clone())).unwrap()
+        };
+        pretend(NO_MORE_RUNS - 4 * PIECE);
+        let _first = start();
+        let said_first = said.recv().unwrap();
+        assert!(said_first.contains("5242880 bytes"), "{said_first}");
+        // As if others were being loaded. They leave less than 10 MiB.
+        let others = ForAState::take((ALL_GO - NO_MORE_RUNS) / 2).unwrap();
+        let _second = start();
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        let end = said.recv().unwrap();
+        assert!(end.starts_with("ended: \u{8}"), "{end}");
+        drop(others);
+        assert_eq!(FOR_STATES.load(Ordering::Relaxed), 0);
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.
@@ -659,6 +751,7 @@ pub(crate) mod tests {
         pretend(ALL_GO);
         assert_eq!(hears(), "worn out by 0");
         let said = hears();
+        assert!(crate::watchdog::have_all_to_go());
         // A limit, and that is the memory of the process.
         assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
     }

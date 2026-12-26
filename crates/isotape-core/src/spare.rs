@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use isotape_protocol::KeepReady;
 
+use crate::addresses::ForAState;
 use crate::heap::{self, Room};
 use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
@@ -786,6 +787,8 @@ impl Spare {
             room = take_room();
         }
         let room = room?;
+        let buffers = snapshot.as_ref().map_or(0, Snapshot::buffers);
+        let for_buffers = ForAState::take(buffers)?;
         let pieces = is_from_a_state.then(heap::Pieces::note);
         let fills = snapshot.as_ref().map(Snapshot::fills);
         let ahead = fills.map(process::Ahead::new);
@@ -817,7 +820,7 @@ impl Spare {
         };
         // 0: the limit stays as it is.
         (blank.isolate).remove_near_heap_limit_callback(is_near, 0);
-        drop(room);
+        drop((room, for_buffers));
         let spare = Self {
             context,
             blank,

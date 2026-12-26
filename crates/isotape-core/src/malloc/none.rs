@@ -34,6 +34,10 @@ pub(crate) fn pool_used() -> usize {
     0
 }
 
+pub(crate) fn pool_used_after_a_look() -> usize {
+    0
+}
+
 pub(crate) fn pool_kept() -> usize {
     0
 }

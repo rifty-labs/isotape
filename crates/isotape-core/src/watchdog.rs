@@ -21,12 +21,15 @@ struct Watched {
     wakes: Option<Instant>,
     /// When a program last came while there was none.
     began: Option<Instant>,
+    /// All programs had to stop for the addresses, see [`addresses`]. It was said before, so whoever comes later may end for it, too.
+    all_have_to_go: bool,
 }
 
 static WATCHED: Mutex<Watched> = Mutex::new(Watched {
     runs: Vec::new(),
     wakes: None,
     began: None,
+    all_have_to_go: false,
 });
 static THREAD: OnceLock<Thread> = OnceLock::new();
 
@@ -67,10 +70,8 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     }
     // Others wait for the lock.
     malloc::uncounted(|| watched.runs.push(run.clone()));
-    if addresses::all_have_to_go() {
+    if watched.all_have_to_go {
         run.control.memory.stop_with_all();
-        // It is told at the next look.
-        wake();
     }
     let look = match run.control.look(now) {
         Look::Later(at) => Some(at),
@@ -83,6 +84,17 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
 
 pub(crate) fn forget(run: &Arc<Running>) {
     lock().runs.retain(|other| !Arc::ptr_eq(other, run));
+}
+
+/// For tests: as if all had to stop for the addresses.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn pretend_all_have_to_go() {
+    lock().all_have_to_go = true;
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn have_all_to_go() -> bool {
+    lock().all_have_to_go
 }
 
 /// How many programs wait for an answer or a timer.
@@ -180,9 +192,12 @@ fn watch() {
             // Nobody knows whose doing it is.
             run.wear_out(0);
             if all_go {
-                for run in &lock().runs {
+                let mut watched = lock();
+                watched.all_have_to_go |= addresses::all_have_to_go();
+                for run in &watched.runs {
                     run.control.memory.stop_with_all();
                 }
+                drop(watched);
                 // They are told at the next look.
                 next = Some(Instant::now());
             }
@@ -302,6 +317,7 @@ mod tests {
                 runs: vec![run.clone()],
                 wakes: None,
                 began: None,
+                all_have_to_go: false,
             };
             let found = look_at_all(&mut watched, None, &LeftBy::default());
             let is_soon = (found.next).is_some_and(|next| next <= Instant::now() + OFTEN);

@@ -128,6 +128,11 @@ impl Snapshot {
         (needs.held.bytes).saturating_add(needs.array_buffer_bytes)
     }
 
+    /// What its buffers have, in bytes.
+    pub(crate) fn buffers(&self) -> usize {
+        self.needs().array_buffer_bytes
+    }
+
     /// What is stored, in bytes.
     pub(crate) fn len(&self) -> usize {
         self.state.len()
@@ -288,7 +293,10 @@ impl Snapshot {
             .map_err(|error| error.to_string())?
             .take(&account, || false, || ())
             // It is alone in its process.
-            .map_err(|_| "The process is about to end.")?;
+            .map_err(|_| {
+                "The process of the setup takes no more programs, so nothing could be started from what the setup left. It has \
+                 used too much memory, or more than 8 GiB of addresses for buffers. Let the setup do less at once."
+            })?;
         let _inside = share.enter();
         let mut isolate = counts::isolate_from_a_state(params);
         // Only now, as for a run. The buffers come with the context.

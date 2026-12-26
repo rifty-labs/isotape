@@ -558,7 +558,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code or memory in all. By itself that says nothing against this one. */
+  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code, memory in all or addresses for it. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
   readonly alone?: boolean;
@@ -654,11 +654,11 @@ wait for the time to run out. Do not bill anybody on them.
 
 ### A run that was stopped for its process
 
-`'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share [three
-bounds](memory.md#why-did-a-run-end-with-process-memory), on their working memory, on their machine code, and on all the
-memory of the process. They had passed one of these together, and this one had to stop for no limit of its own. `reason`
-says in plain words what is known. In `'shared-process'` it can be another tenant's doing: past the bound on all memory
-every run of the process ends, and nobody can say whose doing it was. In the default placement they were all this
+`'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share [four
+bounds](memory.md#why-did-a-run-end-with-process-memory), on their working memory, on their machine code, on all the
+memory of the process, and on the addresses for it. They had passed one of these together, and this one had to stop for no limit of its own. `reason`
+says in plain words what is known. In `'shared-process'` it can be another tenant's doing: past the bound on all memory, or
+on addresses, every run of the process ends, and nobody can say whose doing it was. In the default placement they were all this
 tenant's.
 
 - `alone: true`: it was this program. Another try ends the same way, unless it does less. Tell its author, as for
@@ -855,8 +855,8 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
-- **A program can have 8,192 buffers of more than 960 KiB at a time,** fewer if others run in its process, but always 64: see
-  [How are buffers counted?](memory.md#how-are-buffers-counted) Smaller ones get no new addresses when the process has
+- **A program can have 8,192 buffers of 960 KiB or more at a time,** fewer if others run in its process. The count never
+  refuses the first 64: see [How are buffers counted?](memory.md#how-are-buffers-counted) Smaller ones get no new addresses when the process has
   used 12 GiB of them, for those and for what V8 has for itself. One buffer more is a `RangeError: Array buffer allocation
   failed`, the same as for `buffersMiB`, also when `buffersMiB` has room for it. The run goes on. What helps: one large
   buffer that the program cuts into parts. Resizable buffers and WebAssembly memories do not count here, they have [a limit
@@ -864,7 +864,7 @@ Whole numbers:
 - **Memory limits are checked as memory is taken,** and some work of V8 cannot be stopped half way. So there is no fixed
   figure for how far one program can pass its own limit. What holds is the [bound of the whole
   process](#a-whole-process-has-a-bound).
-- **The programs in one process share three bounds,** and one that has kept all its own limits can end for them:
+- **The programs in one process share four bounds,** and one that has kept all its own limits can end for them:
   - 2 GiB of [working memory](memory.md#what-is-working-memory). Past it, programs of the tenant who has the most at
     that moment end with `'process-memory'` until the others fit.
   - The room for [machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB on x64 and 256 MiB on arm64. Each
@@ -872,6 +872,8 @@ Whole numbers:
     rare cases one within its part [ends with `'memory'`](memory.md#others-had-a-part-in-it). When only an eighth of the
     room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
+  - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to 960 KiB
+    lie in. Real programs do not come near.
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
   the others](memory.md#others-had-a-part-in-it).

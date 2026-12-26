@@ -393,8 +393,8 @@ An honest program can end for this too: [two cases](memory.md#can-an-honest-prog
 
 ### By the addresses for buffers
 
-A process has 16 GiB of addresses for all buffers of up to 960 KiB and for V8's own blocks, and what is taken of them is
-never given back, also when the memory is. Programs can take many with little memory in them. Without a rule the process
+A process has 16 GiB of addresses for all buffers of up to 960 KiB and for V8's own blocks. What is taken of them is
+never given back, also when the memory is, but for what V8's own blocks of more than 960 KiB have. Programs can take many with little memory in them. Without a rule the process
 would crash when the last ones are gone. **In `'shared-process'` one tenant can use them up for all.** What that costs
 the others, step by step:
 

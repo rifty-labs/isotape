@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
+use crate::addresses::ForAState;
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
@@ -645,6 +646,14 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                         return false;
                     }
                 }
+                let buffers = program.snapshot.as_ref().map_or(0, Snapshot::buffers);
+                let Some(for_buffers) = ForAState::take(buffers) else {
+                    // Another process has room for them.
+                    running.wear_out(0);
+                    heap::wait_until_it_is_said(is_cancelled);
+                    running.end_unstarted(Outcome::NotBegun);
+                    return false;
+                };
                 let Some(room) = Room::make(&share, is_cancelled) else {
                     running.end_unstarted(Outcome::NotBegun);
                     return false;
@@ -654,7 +663,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                     None => make(),
                     Some(_) => running.loads_state(make),
                 };
-                (isolate, Start::Made(room))
+                (isolate, Start::Made(room, for_buffers))
             }
         };
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
@@ -724,8 +733,11 @@ fn say_if_worn_out(running: &Running, nothing_begins: bool) {
 
 /// How far the isolate of a run is when it gets it.
 enum Start {
-    /// It has no context yet. There is room for one.
-    Made(Room),
+    /// It has no context yet. There is room for one, and for the buffers of its state.
+    Made(
+        Room,
+        #[expect(dead_code, reason = "held until then")] ForAState,
+    ),
     /// This is its context, and [`open`] has been called.
     Open(v8::Global<v8::Context>),
 }
@@ -751,11 +763,11 @@ fn in_isolate(
     let is_open = matches!(start, Start::Open(_));
     let context = match (&start, &program.snapshot) {
         (Start::Open(context), _) => v8::Local::new(scope, context),
-        (Start::Made(_), Some(_)) => running.loads_state(|| {
+        (Start::Made(..), Some(_)) => running.loads_state(|| {
             malloc::uncounted(|| counts::context_from_a_state(scope))
                 .expect("a snapshot has a context at index 0")
         }),
-        (Start::Made(_), None) => counts::context(scope),
+        (Start::Made(..), None) => counts::context(scope),
     };
     drop(start);
     isolate::begin(scope);
@@ -1916,7 +1928,7 @@ pub(crate) mod tests {
     }
 
     /// The same with another end of the process than to abort, and with what comes before V8 starts.
-    fn is_alone_with(name: &str, die: fn(&str) -> !, first: impl FnOnce()) -> bool {
+    pub(crate) fn is_alone_with(name: &str, die: fn(&str) -> !, first: impl FnOnce()) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             first();

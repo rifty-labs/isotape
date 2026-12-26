@@ -509,12 +509,18 @@ mod pool {
 
     /// Those of the partition that all blocks come from. Set once, by [`finds`].
     static TOTALS: AtomicPtr<Totals> = AtomicPtr::new(ptr::null_mut());
-    /// What [`used_by_others`] was then. An embedder can have taken much before it started V8.
+    /// What [`used_by_others`] was at the last look. An embedder can have taken much before it started V8.
     static OTHERS: AtomicUsize = AtomicUsize::new(0);
 
     /// How many bytes of the pool are taken, by whomever. No lock, and no call.
     pub(crate) fn used() -> usize {
         read(sum) + OTHERS.load(Ordering::Relaxed)
+    }
+
+    /// The same, but also right if large blocks from before the start of V8 are gone. Can be called inside `malloc`.
+    pub(crate) fn used_after_a_look() -> usize {
+        OTHERS.store(used_by_others(), Ordering::Relaxed);
+        used()
     }
 
     /// The part of them that no block gives back.
@@ -599,7 +605,10 @@ mod pool {
 
 #[cfg(test)]
 pub(crate) use pool::taken as pool_taken;
-pub(crate) use pool::{LARGEST_BLOCK, PIECE, POOL, kept as pool_kept, used as pool_used};
+pub(crate) use pool::{
+    LARGEST_BLOCK, PIECE, POOL, kept as pool_kept, used as pool_used,
+    used_after_a_look as pool_used_after_a_look,
+};
 pub(super) use pool::{finds as finds_pool, unwritten_or_null, zeroed_or_null};
 
 /// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
