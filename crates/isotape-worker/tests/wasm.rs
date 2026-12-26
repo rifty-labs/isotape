@@ -588,8 +588,43 @@ fn an_instance_that_has_begun_keeps_its_room_and_a_small_one_beside_it_still_beg
     service.close().assert_quiet();
 }
 
+/// It has got nothing, and the other one keeps the room.
+#[test]
+fn who_asks_for_much_beside_one_that_stays_is_not_named() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let stays = script(&format!(
+        "{IMPORTING} (host) => new WebAssembly.Instance(new WebAssembly.Module(importing(300)), {{ '': {{ get ''() {{ host.wait(); for (;;); }} }} }})"
+    ));
+    let holds = service.start(&Job {
+        tenant: 2,
+        host: &["wait"],
+        input: string(&stays),
+        ..Job::new("export default (script, host) => void (0, eval)(script)(host)")
+    });
+    service.call_of(holds);
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..job(&format!(
+            "{IMPORTING} attempt(() => void new WebAssembly.Instance(new WebAssembly.Module(importing(1500)), from))"
+        ))
+    });
+    service
+        .end_of(beside)
+        .assert_value(&format!(r#""{NO_ROOM}""#));
+    assert_eq!(service.worn_out(), 2);
+    service.cancel(holds);
+    service.end_of(holds);
+    service.close().assert_quiet();
+}
+
 const NO_ROOM: &str = "RangeError: no room for more WebAssembly functions in this process. \
      It takes no new programs now, so if this program is run again it gets another process";
+
+const NO_ROOM_BESIDE_ITS_OWN: &str = "RangeError: no room for more WebAssembly functions beside the modules and \
+     instances that this program is still making. Make this one when those are made";
 
 /// As many imports as the module with the most we know has, in as many programs at a time as a tenant can have. They wait for each other.
 #[test]
@@ -649,8 +684,8 @@ fn instances_that_make_each_other_begin_only_as_long_as_there_is_room_for_all() 
         let (mut service, run) = made(imports);
         service
             .end_of(run)
-            .assert_value(&format!(r#"["{NO_ROOM}",{depth}]"#));
-        assert_eq!(service.worn_out(), 1);
+            .assert_value(&format!(r#"["{NO_ROOM_BESIDE_ITS_OWN}",{depth}]"#));
+        // Nothing is wrong with the process, so it stays.
         service.close().assert_quiet();
     }
     let (mut service, run) = made(30);

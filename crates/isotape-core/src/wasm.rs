@@ -28,7 +28,7 @@ use crate::isolate;
 use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
-use crate::wasm_places::{Call, MAX_FUNCTIONS, MAX_IMPORTS_AT_ONCE, Mine};
+use crate::wasm_places::{Call, MAX_FUNCTIONS, MAX_IMPORTS_AT_ONCE, Mine, Refused};
 use crate::{malloc, spare, wasm_places, wasm_size};
 
 /// What V8 calls the script below. A program sees it in `error.stack`.
@@ -39,7 +39,7 @@ pub(crate) const SCRIPT: &str = "isotape/WebAssembly";
 /// V8's `compile` and `instantiate` go on in tasks of V8's own, which nobody runs here, and `validate` adds
 /// types and asks nobody. Ours compile at once, on the program's thread, and are async only in how they
 /// answer. What this holds on to is what any program can reach, but for V8's constructors of modules, instances and tags: they
-/// get a Proxy in front of them. Every way to them (`constructor`, subclasses, `Reflect.construct`) leads to the Proxy.
+/// get a Proxy in front of them. Every way to them (`constructor`, subclasses, `Reflect.construct`, a call without `new`) leads to the Proxy.
 ///
 /// That of tags adds a type and asks nobody either. The other two cannot be stopped once they have begun, and ask the program for
 /// options and imports before they take their memory. What it does then could be to make the next one, and so on, until all of
@@ -144,6 +144,11 @@ static OPENER: OwnScript = OwnScript::new(
       if (target === Instance) return make(Instance, args, newTarget);
       if (target === Module) return makeModule(args, newTarget);
       return makeTag(args, newTarget);
+    }),
+    // Without `new`. V8 says this too, but of a module and an instance only after it has asked us whether one may begin.
+    apply: ((target) => {
+      const name = target === Module ? "Module" : target === Instance ? "Instance" : "Tag";
+      throw new TypeError(`WebAssembly.${name}(): WebAssembly.${name} must be invoked with 'new'`);
     }),
   });
 
@@ -524,7 +529,10 @@ fn make_module(
             let [what, with, new_target] = [1, 2, 3].map(|i| arguments.get(i));
             construct.call(scope, undefined, &[what, with, new_target])
         });
-    wasm_places::is_made();
+    match scope.get_slot::<Gate>() {
+        Some(gate) => (gate.running.control.memory.table).is_made(made.is_none()),
+        None => wasm_places::is_made(),
+    }
     // Else V8 throws on what it has thrown.
     if let Some(made) = made {
         result.set(made);
@@ -646,13 +654,23 @@ impl Gate {
     /// If it is refused, that is not for the bound of the program. So its places do not count for it.
     fn begin(&self, call: Call) -> Result<(), String> {
         let memory = &self.running.control.memory;
-        if let Err(refused) = memory.table.begin(memory.tenant(), call) {
-            wear_out(&self.running, refused.worn_out_by);
-            return Err(
-                "no room for more WebAssembly functions in this process. It takes no new programs now, so \
-                 if this program is run again it gets another process"
-                    .into(),
-            );
+        match memory.table.begin(memory.tenant(), call) {
+            Ok(()) => (),
+            Err(Refused::ByItself) => {
+                return Err(
+                    "no room for more WebAssembly functions beside the modules and instances that this program is \
+                     still making. Make this one when those are made"
+                        .into(),
+                );
+            }
+            Err(Refused::WornOut { by }) => {
+                wear_out(&self.running, by);
+                return Err(
+                    "no room for more WebAssembly functions in this process. It takes no new programs now, so \
+                     if this program is run again it gets another process"
+                        .into(),
+                );
+            }
         }
         // It can have waited.
         self.refuse_if_over()

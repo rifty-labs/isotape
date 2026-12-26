@@ -141,9 +141,10 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
     /// that modules import.
     ///
-    /// One kind is no leftover of programs: V8's table of the functions of WebAssembly. Then one that runs has found no room there, or V8 has far
-    /// more of it open than programs need. `by` is who has to answer for more of that than all others together: with what its programs have,
-    /// with what is kept for what they are making, and with what they have opened beyond what they needed. If nobody has, `by` is 0.
+    /// One kind is no leftover of programs: V8's table of the functions of WebAssembly. Then one that runs has found no room there because of
+    /// others, and `by` is who has more of it than all others together: what its programs have, what is kept for what they are making, and what
+    /// they have opened beyond what they needed. Or V8 has far more of it open than programs need, and only the last of these counts. If nobody has
+    /// more than all others, `by` is 0.
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.

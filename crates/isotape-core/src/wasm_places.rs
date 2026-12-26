@@ -14,7 +14,7 @@
 //! is over, see [`collection_begins`]. If there is no room for that, it waits until no module is being made.
 //!
 //! Only collections wait, and only for modules. So that nobody waits in a circle, whoever others can wait for never waits itself: it promises
-//! [`AHEAD`] collections at once, before anybody can wait for it. That is who makes a module, and who holds an [`Ahead`].
+//! some collections at once, before anybody can wait for it. That is who makes a module, and who holds an [`Ahead`].
 //!
 //! V8 can have more places open than programs have. If there are far more, the process is replaced, see [`Mine::wears_out`].
 
@@ -37,20 +37,34 @@ pub(crate) const MAX_FUNCTIONS: usize = 20 * 64 * 1024;
 /// The imports that one instance can have. The largest module we know has 834, and two like that have room at a time.
 pub(crate) const MAX_IMPORTS_AT_ONCE: usize = 1500;
 
-/// What stays closed in any case. A thread can still be opening a segment for a collection that is just over. V8 lets one do that at a time,
-/// so this is far more than it needs.
+/// What stays closed in any case, for what goes over the line:
+///
+/// - V8 can still be opening a segment for a collection that is just over. It does that under a lock, so this is one.
+/// - A module for which V8 collects more often than [`AHEAD_OF_A_MODULE`], and whoever has an [`Ahead`] and collects more often than that. Each such
+///   collection can be one.
+/// - A collection that has waited for [`MOST_STILL`] and goes on. A thread can do that once in so long, and only if another one says all that
+///   time that it makes a module.
+///
+/// At most 64 programs are in a process. So there is room for one such collection of each of the others at the same time. More than that is
+/// not ruled out, but we know of no way to it: of some 3,000 modules, with up to 1.3 million functions or 90 MiB of code, and with heaps
+/// from 8 to 256 MiB that were full or nearly so, none had more than one collection.
 const TO_SPARE: usize = 64;
 
-/// So many full collections are promised at once by whoever must not wait for room later. One call of `low_memory_notification` makes up to
+/// So many full collections are promised at once by whoever has an [`Ahead`]. One call of `low_memory_notification` makes up to
 /// [`MOST_IN_A_ROW`]. If it comes to more, each promises one more, and does not look whether there is room.
 const AHEAD: usize = 8;
+
+/// The same for a module. Before V8 takes its places it can collect 11 times: twice if there is much machine code in the process
+/// (`CollectGarbageOnMemoryPressure`), and if it finds no addresses for this one, twice and then [`MOST_IN_A_ROW`]
+/// (`RetryCustomAllocate`). After that it makes only a few small objects.
+const AHEAD_OF_A_MODULE: usize = 16;
 
 /// `kMaxNumberOfAttempts` of `Heap::CollectAllAvailableGarbage` in V8's `src/heap/heap.cc`.
 pub(crate) const MOST_IN_A_ROW: usize = 7;
 
 /// A call that opens no more than that finds room also when larger ones find none: a module of up to half a million functions, which is enough
 /// for all but one of the 76 npm packages we looked at, or an instance with so many imports.
-const SMALL: usize = 72;
+const SMALL: usize = 80;
 /// For those.
 const FOR_SMALL: usize = 3 * SMALL;
 
@@ -67,7 +81,10 @@ const _: () = assert!(
     Call::module(500_000).opens <= SMALL && SMALL <= FOR_SMALL,
     "a small call has room where larger ones have none"
 );
-const _: () = assert!(MOST_IN_A_ROW <= AHEAD, "one call that collects is paid for");
+const _: () = assert!(
+    MOST_IN_A_ROW <= AHEAD && 2 + 2 + MOST_IN_A_ROW <= AHEAD_OF_A_MODULE,
+    "what V8 is known to make is paid for"
+);
 
 /// How many segments have to be open for so many places that are taken one right after the other.
 const fn segments(places: usize) -> usize {
@@ -103,14 +120,14 @@ pub(crate) struct Call {
 impl Call {
     /// V8 takes the places of a module one right after the other, so it fills a segment before it opens the next. It opens one more for each
     /// full collection that falls into that. Those of other threads promise that themselves. Those of its own thread, which open one for
-    /// the modules of others, are promised here, so that it never waits: see [`AHEAD`].
+    /// the modules of others, are promised here, so that it never waits: see [`AHEAD_OF_A_MODULE`].
     pub(crate) const fn module(functions: usize) -> Self {
         Self {
             places: functions,
             opens: if functions == 0 {
                 0
             } else {
-                segments(functions) + 1 + AHEAD
+                segments(functions) + 1 + AHEAD_OF_A_MODULE
             },
             is_a_module: true,
         }
@@ -131,6 +148,10 @@ impl Call {
 #[derive(Default)]
 pub(crate) struct Mine {
     places: AtomicUsize,
+    /// The places of the module that is being made.
+    of_a_module: AtomicUsize,
+    /// The segments that its places filled when its last call had returned.
+    filled: AtomicUsize,
     /// By the calls that have not returned.
     promised: AtomicUsize,
     /// The places of those calls.
@@ -141,9 +162,11 @@ pub(crate) struct Mine {
 
 /// There is no room, and the program has got none.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Refused {
-    /// See [`wear_out`].
-    pub(crate) worn_out_by: Option<u32>,
+pub(crate) enum Refused {
+    /// Only beside what the program is still making itself. So nothing is wrong with the process.
+    ByItself,
+    /// The process is worn out, see [`wear_out`].
+    WornOut { by: Option<u32> },
 }
 
 impl Mine {
@@ -161,14 +184,15 @@ impl Mine {
             return Ok(());
         }
         let own = self.promised.load(Ordering::Relaxed);
-        // Also while it waits: maybe it is the one that asks for too much.
-        count(tenant, call.opens, 0);
         let mut looks = 0;
         // In a row.
         let mut looks_alone = 0;
+        let mut fits_without_own = false;
         let open = loop {
-            if let Some(open) = fits(call) {
-                break open;
+            match fits(call, own) {
+                Fits::Yes { open } => break open,
+                Fits::WithoutOwn => fits_without_own = true,
+                Fits::No => (),
             }
             looks += 1;
             if PROMISED.load(Ordering::Relaxed) > own {
@@ -178,9 +202,14 @@ impl Mine {
                 looks_alone += 1;
             }
             if looks_alone >= LOOKS_ALONE || looks_alone == 0 && looks >= LOOKS {
-                let worn_out_by = wear_out();
-                count(tenant, 0, call.opens);
-                return Err(Refused { worn_out_by });
+                return Err(if fits_without_own {
+                    Refused::ByItself
+                } else {
+                    // What it asks for now does not count: it has got nothing.
+                    Refused::WornOut {
+                        by: wear_out(|amount| amount.holds + amount.wasted),
+                    }
+                });
             }
             thread::sleep(PAUSE);
         };
@@ -191,9 +220,24 @@ impl Mine {
         self.taking.fetch_add(call.places, Ordering::Relaxed);
         // Before V8 takes them. Else somebody could see more open than there are places for.
         PLACES.fetch_add(call.places, Ordering::Relaxed);
-        let before = self.places.fetch_add(call.places, Ordering::Relaxed);
-        count(tenant, whole(before + call.places) - whole(before), 0);
+        self.places.fetch_add(call.places, Ordering::Relaxed);
+        if call.is_a_module {
+            self.of_a_module.store(call.places, Ordering::Relaxed);
+        }
+        change(tenant, |amount| amount.holds += call.opens);
         Ok(())
+    }
+
+    /// V8 has returned from the constructor of a module, or never came to begin with it. If nothing came of it, V8 has given its places back, so
+    /// what it has opened for them is open beyond what is needed.
+    pub(crate) fn is_made(&self, has_failed: bool) {
+        is_made();
+        let places = self.of_a_module.swap(0, Ordering::Relaxed);
+        if has_failed && places > 0 {
+            self.taking.fetch_sub(places, Ordering::Relaxed);
+            self.places.fetch_sub(places, Ordering::Relaxed);
+            PLACES.fetch_sub(places, Ordering::Relaxed);
+        }
     }
 
     /// No call of the program goes on any more. Whether far more is open than there are places for: if it still is after a full collection,
@@ -216,32 +260,50 @@ impl Mine {
         PROMISED.fetch_sub(promised, Ordering::Release);
         // Others can have opened some of it meanwhile. But no more than these calls could.
         let opened = open.saturating_sub(before).min(promised);
-        count(tenant, opened.saturating_sub(needed), promised);
+        let fills = whole(self.places.load(Ordering::Relaxed));
+        let filled = self.filled.swap(fills, Ordering::Relaxed);
+        change(tenant, |amount| {
+            amount.holds = amount.holds + fills - filled - promised;
+            amount.wasted += opened.saturating_sub(needed);
+        });
         !is_worn_out && open > most_open()
     }
 
     /// After a full collection, which closes the segments in which no place is taken. Whom to name if the process is worn out now, see [`wear_out`].
     pub(crate) fn wears_out() -> Option<u32> {
         let most = most_open();
-        (look(most) > most).then(wear_out)?
+        (look(most) > most).then(|| wear_out(|amount| amount.wasted))?
     }
 
     /// The isolate is gone, and with it what V8 had of the program. If it was stopped in the middle of a call, that has not returned.
     pub(crate) fn go(&self, tenant: u32) {
-        // Most programs have no WebAssembly. Each call takes a place, so without places nothing is promised.
-        if self.places.load(Ordering::Relaxed) == 0 {
+        // It is the thread of the isolate. Whatever way the program came to its end, the next one on it makes no module yet.
+        is_made();
+        // Most programs have no WebAssembly.
+        if self.places.load(Ordering::Relaxed) == 0 && self.promised.load(Ordering::Relaxed) == 0 {
             return;
         }
         let places = self.places.swap(0, Ordering::Relaxed);
         let promised = self.promised.swap(0, Ordering::Relaxed);
+        let filled = self.filled.swap(0, Ordering::Relaxed);
         PROMISED.fetch_sub(promised, Ordering::Release);
         PLACES.fetch_sub(places, Ordering::Relaxed);
-        count(tenant, 0, promised + whole(places));
+        change(tenant, |amount| amount.holds -= promised + filled);
     }
 }
 
-/// Promises that `call` opens no more than it says, and says how many are open. `None` if there is no room: then nothing is promised.
-fn fits(call: Call) -> Option<usize> {
+enum Fits {
+    Yes {
+        open: usize,
+    },
+    /// If the program were making nothing else, there would be room.
+    WithoutOwn,
+    No,
+}
+
+/// Promises that `call` opens no more than it says, and says how many are open. If there is no room nothing is promised. `own`: what the program
+/// has promised already.
+fn fits(call: Call, own: usize) -> Fits {
     let opens = call.opens;
     // Before it promises. A collection promises first and looks then who makes a module. So either it sees this one, or this one sees
     // what it has promised.
@@ -254,13 +316,17 @@ fn fits(call: Call) -> Option<usize> {
     // After that. So what a call has opened that promises no more is in it.
     let open = table::open();
     if open + promised <= room(opens) {
-        return Some(open);
+        return Fits::Yes { open };
     }
     PROMISED.fetch_sub(opens, Ordering::Release);
     if is_first {
         this_thread_makes_none();
     }
-    None
+    if open + promised - own <= room(opens) {
+        Fits::WithoutOwn
+    } else {
+        Fits::No
+    }
 }
 
 thread_local! {
@@ -269,11 +335,13 @@ thread_local! {
     static IS_MAKING: Cell<bool> = const { Cell::new(false) };
     /// How many [`Ahead`]s this thread has.
     static AHEADS: Cell<usize> = const { Cell::new(0) };
-    /// How many full collections there were on this thread since it has promised [`AHEAD`].
+    /// How many full collections there were on this thread since it has promised some ahead.
     static USED: Cell<usize> = const { Cell::new(0) };
+    /// How many it has promised on top of that.
+    static BEYOND: Cell<usize> = const { Cell::new(0) };
 }
 
-/// V8 has returned from the constructor of a module, or never came to begin with it.
+/// This thread makes no module any more, whatever came of it. See [`Mine::is_made`] too.
 pub(crate) fn is_made() {
     if IS_MAKING.get() {
         this_thread_makes_none();
@@ -294,13 +362,19 @@ fn is_paid_ahead() -> bool {
     IS_MAKING.get() || AHEADS.get() > 0
 }
 
-/// There are so many full collections on this thread, and they are promised, but for those beyond [`AHEAD`].
+/// There are so many full collections on this thread. They are promised, but for those beyond what was promised ahead.
 fn use_up(collections: usize) {
+    let ahead = if IS_MAKING.get() {
+        AHEAD_OF_A_MODULE
+    } else {
+        AHEAD
+    };
     let before = USED.get();
     let used = before + collections;
     USED.set(used);
-    let more = used.max(AHEAD) - before.max(AHEAD);
+    let more = used.max(ahead) - before.max(ahead);
     if more > 0 {
+        BEYOND.set(BEYOND.get() + more);
         PROMISED.fetch_add(more, Ordering::SeqCst);
     }
 }
@@ -308,8 +382,8 @@ fn use_up(collections: usize) {
 /// The other half of that, once nothing is promised ahead any more on this thread.
 fn pay_what_was_beyond() {
     if !is_paid_ahead() {
-        let beyond = USED.take().saturating_sub(AHEAD);
-        PROMISED.fetch_sub(beyond, Ordering::Release);
+        USED.set(0);
+        PROMISED.fetch_sub(BEYOND.take(), Ordering::Release);
     }
 }
 
@@ -431,37 +505,41 @@ fn whole(places: usize) -> usize {
     places / table::PLACES_IN_A_SEGMENT
 }
 
-/// How many segments each tenant has to answer for: those that its programs fill and those that its calls can still open, both as long as they
-/// are there, and for as long as the process lives those that its calls have opened beyond what their places need.
-static AMOUNTS: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
+/// What one tenant has of the table, in segments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Amount {
+    /// What its programs fill, and what their calls can still open that have begun. As long as they are there.
+    holds: usize,
+    /// What its calls have opened beyond what their places need. As long as the process is there.
+    wasted: usize,
+}
 
-fn count(tenant: u32, more: usize, less: usize) {
-    if more == less {
-        return;
-    }
+static AMOUNTS: Mutex<Option<HashMap<u32, Amount>>> = Mutex::new(None);
+
+fn change(tenant: u32, act: impl FnOnce(&mut Amount)) {
     with(|amounts| {
         let amount = amounts.entry(tenant).or_default();
-        *amount = *amount + more - less;
-        if *amount == 0 {
+        act(amount);
+        if *amount == Amount::default() {
             amounts.remove(&tenant);
         }
     });
 }
 
-/// The process is to be replaced. Whom to name for it: who has to answer for more than all others together, or 0 for nobody. `None` if that has
-/// been said.
-fn wear_out() -> Option<u32> {
+/// The process is to be replaced. Whom to name for it: who has more than all others together of what `counts`, or 0 for nobody. `None` if that
+/// has been said.
+fn wear_out(counts: impl Fn(&Amount) -> usize) -> Option<u32> {
     if IS_WORN_OUT.swap(true, Ordering::Relaxed) {
         return None;
     }
     with(|amounts| {
-        let all: usize = amounts.values().sum();
-        let most = amounts.iter().find(|&(_, &amount)| amount > all / 2);
+        let all: usize = amounts.values().map(&counts).sum();
+        let most = amounts.iter().find(|(_, amount)| counts(amount) > all / 2);
         Some(most.map_or(0, |(&tenant, _)| tenant))
     })
 }
 
-fn with<T>(act: impl FnOnce(&mut HashMap<u32, usize>) -> T) -> T {
+fn with<T>(act: impl FnOnce(&mut HashMap<u32, Amount>) -> T) -> T {
     // Others wait for the lock, and a program must not be lost with it.
     malloc::uncounted(|| {
         let mut amounts = AMOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -537,7 +615,8 @@ mod table {
         //
         // Nobody has a module yet, so V8 writes nothing of it now. Of the seven it writes only the one we look for later. It does that as a
         // plain number, under a lock of its own that we do not have, while we read it as an atomic. The languages promise nothing for that.
-        // The processors do: on x64 and arm64 a word that is aligned is written and read as a whole, and nobody writes it twice at a time.
+        // This is outside of what they call right, and only a change in V8 could mend that. What we rely on instead is what the processors
+        // promise: on x64 and arm64 a word that is aligned is written and read as a whole, and nobody writes it twice at a time.
         // So we read a number that V8 has written, if not always the last. What that means is said at `open`.
         unsafe {
             let [first, space] = *table();
@@ -626,16 +705,18 @@ mod tests {
         PRETENDED.set((open, usize::MAX));
     }
 
-    const NOTHING: Refused = Refused { worn_out_by: None };
-
     fn refused(worn_out_by: u32) -> Result<(), Refused> {
-        Err(Refused {
-            worn_out_by: Some(worn_out_by),
+        Err(Refused::WornOut {
+            by: Some(worn_out_by),
         })
     }
 
-    fn amounts() -> Vec<(u32, usize)> {
-        let mut amounts: Vec<_> = with(|amounts| amounts.clone()).into_iter().collect();
+    /// Each tenant with what it holds and what it has wasted.
+    fn amounts() -> Vec<(u32, usize, usize)> {
+        let mut amounts: Vec<_> = with(|amounts| amounts.clone())
+            .into_iter()
+            .map(|(tenant, amount)| (tenant, amount.holds, amount.wasted))
+            .collect();
         amounts.sort_unstable();
         amounts
     }
@@ -769,7 +850,7 @@ mod tests {
 
     #[test]
     fn a_module_promises_what_it_fills_one_more_and_its_own_collections() {
-        for (functions, opens) in [(0, 0), (1, 10), (8192, 10), (8193, 11)] {
+        for (functions, opens) in [(0, 0), (1, 18), (8192, 18), (8193, 19)] {
             assert_eq!(Call::module(functions).opens, opens, "{functions}");
         }
     }
@@ -830,7 +911,8 @@ mod tests {
                 evaluate(scope, "says(claim(1), 'CompileError'); 0");
                 (COLLECTIONS.get() > 0, hears.try_iter().collect::<Vec<_>>())
             };
-            let most = 1 + MOST_BEYOND;
+            // Nothing comes of the module, so it needs nothing.
+            let most = MOST_BEYOND;
             assert_eq!(make(most, 0), (false, vec![]));
             assert_eq!(make(most + 1, most), (true, vec![]));
             assert_eq!(make(most + 1, most + 1), (true, vec!["worn out by 7"]));
@@ -919,19 +1001,102 @@ mod tests {
         // It is gone before anybody looks. Still it has opened them.
         assert!(one.have_returned(1));
         one.go(1);
-        assert_eq!(amounts(), [(1, 61 + 234)]);
+        assert_eq!(amounts(), [(1, 0, 61 + 234)]);
         // The next one needs all that it opens, and it is the one that finds the process like that.
         assert_eq!(other.begin(2, Call::module(100 * 8192)), Ok(()));
         has_open(400);
         assert!(other.have_returned(2));
-        assert_eq!(amounts(), [(1, 295), (2, 100)]);
+        assert_eq!(amounts(), [(1, 0, 295), (2, 100, 0)]);
         assert_eq!(Mine::wears_out(), Some(1));
         // Nobody makes a full collection for it again, and nobody is named again.
         assert_eq!(other.begin(2, Call::instance(1000)), Ok(()));
         assert!(!other.have_returned(2));
         assert_eq!(Mine::wears_out(), None);
         has_open(table::SEGMENTS);
-        assert_eq!(other.begin(2, Call::instance(1)), Err(NOTHING));
+        assert_eq!(
+            other.begin(2, Call::instance(1)),
+            Err(Refused::WornOut { by: None })
+        );
+    }
+
+    #[test]
+    fn who_finds_no_room_only_beside_what_it_makes_itself_wears_nothing_out() {
+        if !is_alone(
+            "wasm_places::tests::who_finds_no_room_only_beside_what_it_makes_itself_wears_nothing_out",
+        ) {
+            return;
+        }
+        let large = Call::instance(MAX_IMPORTS_AT_ONCE);
+        let mine = Mine::default();
+        has_open(100);
+        assert_eq!(mine.begin(1, large), Ok(()));
+        assert_eq!(mine.begin(1, large), Err(Refused::ByItself));
+        assert!(!IS_WORN_OUT.load(Ordering::Relaxed));
+        assert_eq!(amounts(), [(1, large.opens, 0)]);
+        // Without that there would be none either.
+        has_open(room(large.opens) - large.opens + 1);
+        assert_eq!(mine.begin(1, large), refused(1));
+    }
+
+    #[test]
+    fn who_is_refused_is_not_named_for_what_it_asked_for() {
+        if !is_alone("wasm_places::tests::who_is_refused_is_not_named_for_what_it_asked_for") {
+            return;
+        }
+        let large = Call::instance(MAX_IMPORTS_AT_ONCE);
+        let stays = [Mine::default(), Mine::default()];
+        assert_eq!(stays[0].begin(1, Call::instance(300)), Ok(()));
+        assert_eq!(Mine::default().begin(2, large), refused(1));
+        assert_eq!(amounts(), [(1, 300, 0)]);
+        IS_WORN_OUT.store(false, Ordering::Relaxed);
+        // Nobody has more than half.
+        assert_eq!(stays[1].begin(3, Call::instance(300)), Ok(()));
+        assert_eq!(Mine::default().begin(2, large), refused(0));
+    }
+
+    /// The one that needs all that it has is not to blame for segments that are empty.
+    #[test]
+    fn only_waste_counts_if_the_process_is_worn_out_for_waste() {
+        if !is_alone("wasm_places::tests::only_waste_counts_if_the_process_is_worn_out_for_waste") {
+            return;
+        }
+        let [honest, wastes] = [Mine::default(), Mine::default()];
+        let module = Call::module(600_000);
+        has_open(0);
+        assert_eq!(honest.begin(1, module), Ok(()));
+        honest.is_made(false);
+        has_open(74);
+        assert!(!honest.have_returned(1));
+        assert_eq!(wastes.begin(2, Call::instance(100)), Ok(()));
+        has_open(74 + 67);
+        assert!(wastes.have_returned(2));
+        assert_eq!(amounts(), [(1, 73, 0), (2, 0, 66)]);
+        assert_eq!(Mine::wears_out(), Some(2));
+    }
+
+    /// It could hide as much as it says it has functions.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_module_that_failed_needs_no_place() {
+        if !is_alone("wasm_places::tests::a_module_that_failed_needs_no_place") {
+            return;
+        }
+        with_webassembly(|scope, memory| {
+            evaluate(scope, CLAIMING);
+            evaluate(scope, HAVING);
+            evaluate(scope, "says(claim(1000000), 'CompileError'); 0");
+            assert_eq!(PLACES.load(Ordering::Relaxed), 0);
+            assert!(amounts().iter().all(|&(_, holds, _)| holds == 0));
+            // It counts for the bound of the program all the same.
+            evaluate(
+                scope,
+                "says(claim(1000000), 'all modules of a program together');
+                 const good = new WebAssembly.Module(having(20000)); 0",
+            );
+            assert_eq!(PLACES.load(Ordering::Relaxed), 20_000);
+            assert_eq!(amounts(), [(memory.tenant(), 2, amounts()[0].2)]);
+        });
+        assert_eq!(PLACES.load(Ordering::Relaxed), 0);
     }
 
     /// Room is kept for it all that time, however little each of its calls can open.
@@ -959,7 +1124,7 @@ mod tests {
             has_open(tenant as usize * 100 + 100);
             assert!(mine.have_returned(tenant));
         }
-        assert_eq!(amounts(), [(1, 99), (2, 99)]);
+        assert_eq!(amounts(), [(1, 0, 99), (2, 0, 99)]);
         assert_eq!(Mine::wears_out(), Some(0));
     }
 
@@ -974,7 +1139,7 @@ mod tests {
         assert_eq!(mine.begin(1, Call::instance(10)), Ok(()));
         has_open(900);
         assert!(mine.have_returned(1));
-        assert_eq!(amounts(), [(1, 9)]);
+        assert_eq!(amounts(), [(1, 0, 9)]);
     }
 
     /// The places of all programs when the service hears something, and what is promised.
@@ -1220,7 +1385,7 @@ mod tests {
                     let mine = Mine::default();
                     assert_eq!(mine.begin(tenant, module), Ok(()));
                     begun.wait();
-                    collects(AHEAD);
+                    collects(AHEAD_OF_A_MODULE);
                     collected.wait();
                     assert_eq!(promised(), 2 * module.opens);
                     collected.wait();
@@ -1359,7 +1524,8 @@ mod tests {
         let run = start(program, Hears(says, Mutex::new(waits))).unwrap();
         for times in 1..=2 {
             let promises = 1 + times * Call::module(1).opens;
-            assert_eq!(hears.recv(), Ok(("call", 1 + times, promises)));
+            // Nothing comes of the second one, so it has no place any more. The program still answers for what V8 can have opened for it.
+            assert_eq!(hears.recv(), Ok(("call", 2, promises)));
             assert_eq!(MAKING.load(Ordering::SeqCst), 0);
             leave_room_for(0);
             collects(1);
@@ -1367,8 +1533,57 @@ mod tests {
             go_on.send(()).unwrap();
         }
         assert_eq!(HAVE_WAITED.load(Ordering::SeqCst), 0);
-        assert_eq!(hears.recv(), Ok(("ended", 3, 0)));
+        assert_eq!(hears.recv(), Ok(("ended", 2, 0)));
         drop(run);
+    }
+
+    /// V8 asks whether a module may begin before it refuses to make one without `new`.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn what_is_called_without_new_promises_nothing() {
+        if !is_alone("wasm_places::tests::what_is_called_without_new_promises_nothing") {
+            return;
+        }
+        with_webassembly(|scope, _| {
+            evaluate(scope, CLAIMING);
+            evaluate(
+                scope,
+                "const { Module, Instance } = WebAssembly;
+                 const bytes = claiming(1), module = new Module(withImports(1, 1, 1)); 0",
+            );
+            for (name, with) in [("Module", "bytes"), ("Instance", "module")] {
+                for call in [
+                    format!("{name}({with})"),
+                    format!("{name}.call({{}}, {with})"),
+                    format!("Reflect.apply({name}.prototype.constructor, undefined, [{with}])"),
+                    format!(
+                        "(class extends {name} {{ static make() {{ return super.constructor.call.call({name}, this, {with}); }} }}).make()"
+                    ),
+                ] {
+                    let says = format!(
+                        "TypeError: WebAssembly.{name}(): WebAssembly.{name} must be invoked with 'new'"
+                    );
+                    evaluate(scope, &format!("says(why(() => {call}), `{says}`); 0"));
+                    assert_eq!(promised(), 0, "{call}");
+                    assert_eq!(MAKING.load(Ordering::SeqCst), 0, "{call}");
+                }
+            }
+        });
+    }
+
+    /// The next one on its thread would never wait, and all others would wait for that thread.
+    #[test]
+    fn a_run_that_ends_leaves_nothing_on_its_thread() {
+        if !is_alone("wasm_places::tests::a_run_that_ends_leaves_nothing_on_its_thread") {
+            return;
+        }
+        let mine = Mine::default();
+        assert_eq!(mine.begin(1, Call::module(1)), Ok(()));
+        use_up(AHEAD_OF_A_MODULE + 1);
+        mine.go(1);
+        assert_eq!(promised(), 0);
+        assert_eq!(MAKING.load(Ordering::SeqCst), 0);
+        assert!(!is_paid_ahead());
     }
 
     #[test]

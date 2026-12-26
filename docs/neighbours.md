@@ -359,8 +359,8 @@ whoever fills it.
 **Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
 process, and it cannot grow. V8 opens it in pieces, some two thousand in all, and nobody can stop V8 once it makes a module or an
 instance. So before that isotape reads how many pieces are open, and adds the most that all modules and instances can
-still open that are being made: a module as many as its functions fill and nine more, an instance one for each import. That
-is not only on paper: one with 1,500 was seen to open 215. If the sum leaves fewer than 64 pieces, or 280 for a larger one, there is no room.
+still open that are being made: a module as many as its functions fill and 17 more, an instance one for each import. That
+is not only on paper: one with 1,500 was seen to open 215. If the sum leaves fewer than 64 pieces, or 304 for a larger one, there is no room.
 
 The full collections of all programs open some too. V8 takes the list of free places away for each, and a module that is being
 made just then opens a piece it does not need. So each collection counts as one piece while it lasts. If there is no
@@ -369,8 +369,9 @@ room for that, [it waits](#by-functions-of-webassembly-in-shared-process).
 **So a module or an instance can be refused because of others:** it is a `RangeError` then. No run ends by that, and isotape
 [replaces the process](#can-a-tenant-wear-out-processes). Before that it waits for the others for about a fifth of a second. That
 is far longer than an instance takes, but V8 asks a program for its imports while it makes one, and the program can stay
-there. Its room is kept for it all that time. Small ones still find room beside it: a module with up to 500,000 functions, or an
-instance with up to 72 imports.
+there. Its room is kept for it all that time. A program that makes the next one there can find no room only for what it is still
+making itself. That is a `RangeError` for this program and nothing else: the process stays. Small ones still find room beside it: a module with up to 500,000 functions, or an
+instance with up to 80 imports.
 
 ### By the memory of the process
 
@@ -499,13 +500,21 @@ memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose runs
 runs either, but names nobody.
 
 The table for [functions of WebAssembly](#by-programs-that-work-together) is another reason. A process is worn out when a
-module or an instance has found no room there, and also when V8 has 64 pieces more open than the functions and imports of all
+module or an instance has found no room there because of others, and also when V8 has 64 pieces more open than the functions and imports of all
 programs in it need. That is looked at each time a program has made one. If there seem to be so many, V8 first closes the empty
 ones in a full collection, and the program that has just made one pays for that with its `cpuMs`, whoever has opened them. That happens
-without any bad intent too, such as after a program with a very large module is gone. Then the tenant is named that has to answer for
-more pieces than all others together: those that its programs fill, those that are kept for what it is making, those that one of its programs
-waits for just then, and those that its programs have opened beyond what they needed, also the ones that are gone. **If no tenant has that many, the process
-names nobody,** and is only replaced.
+without any bad intent too, such as after a program with a very large module is gone.
+
+Which tenant is named depends on the reason. isotape keeps two sums for each: the pieces that it **holds**, because its programs
+fill them or because they are kept for what it is making, and the pieces that it has **wasted**, opened beyond what its programs
+needed. What it holds goes with its programs, and what it has wasted counts until the process ends.
+
+- **A module or an instance has found no room:** the tenant that has more of both than all others together. What was asked for just then does
+  not count, since the program has got nothing.
+- **V8 has far more open than programs need:** the tenant that has wasted more than all others together. A large module that fills its pieces does not count.
+
+A module that failed needs no place, so what V8 has opened for it is wasted. **If no tenant has more than all others together, the process names
+nobody,** and is only replaced.
 
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there
 are several at that time, and one more for each other tenant that has left more there. A worn-out process says whose

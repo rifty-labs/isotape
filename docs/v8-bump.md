@@ -256,7 +256,8 @@ Nothing to do if they are green. If one is red, begin here.
       A process does not start if the seven words are not there. Look also at these. No test sees them, and the sum in `fits` counts on them:
 
       - V8 writes `free_size_` as a plain number under its own lock, and isotape reads it as an atomic without that lock. That is fine as long
-        as it is one aligned word and nobody writes to it twice at a time. The state of a region that `find` compares has four bytes.
+        as it is one aligned word and nobody writes to it twice at a time. Rust promises nothing for that. It rests on what x64 and arm64 do,
+        and has to be looked at for each V8. The state of a region that `find` compares has four bytes.
       - `FreeListRemoveRegion` comes before `FreeListAddRegion` where a region is divided or put together. So more can seem to be open for a
         moment than is, and never less.
       - `TryAllocateSegment` and `FreeTableSegment` take and give back whole segments there (`src/sandbox/segmented-table.cc`), and
@@ -269,6 +270,9 @@ Nothing to do if they are green. If one is red, begin here.
         gives up included, but not for one that begins inside such a callback (`GCCallbacksScope`). It has its list back
         before the second callback. isotape collects inside of one itself, in `collected` in `isolate.rs`, and counts with
         `MOST_IN_A_ROW` there: `kMaxNumberOfAttempts` in `CollectAllAvailableGarbage`.
+      - While V8 makes one module it can collect 11 times before it takes the places: `WasmCodeManager::NewNativeModule`,
+        `CollectGarbageOnMemoryPressure` and `RetryCustomAllocate`. `AHEAD_OF_A_MODULE` is 16.
+      - V8 asks the callbacks of `guard` in `wasm.rs` before it looks whether it was called with `new`. So the Proxy refuses that first.
       - Nobody holds a lock of the whole process in V8 while a collection begins. Else it could wait for a module that waits for that lock.
       - No code of the program runs in the constructor of a module from the callback that `gate` in `wasm.rs` is to its end.
       - V8 never opens the last segment: it ends the process instead (`AllocateUninitializedEntry`). So `SEGMENTS` is one less.

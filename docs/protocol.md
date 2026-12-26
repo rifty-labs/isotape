@@ -216,9 +216,9 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
-It also comes when a program found no room for its [functions of WebAssembly](api.md#webassembly), or when V8 has far more
-places for them open than programs need. It comes once for both. What was under way begins too. `tenant` is the one that has to
-answer for more of what is open than all others together, see [there](neighbours.md#can-a-tenant-wear-out-processes). If none has,
+It also comes when a program found no room for its [functions of WebAssembly](api.md#webassembly) because of others, or when V8 has far more
+places for them open than programs need. It comes once for both. What was under way begins too. `tenant` is the one that has more of
+the table than all others together, or in the second case has wasted more, see [there](neighbours.md#can-a-tenant-wear-out-processes). If none has,
 `worn-out` comes without a tenant.
 
 The worker also sends `worn-out` for the memory of the whole process, see [its bound](api.md#a-whole-process-has-a-bound): with `--shared-process` when it is near its bound,

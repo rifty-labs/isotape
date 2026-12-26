@@ -814,7 +814,7 @@ pub(crate) fn from_here_uncounted() {
 /// - contents of `ArrayBuffer`s: `array_buffer_bytes` counts them (`allocator`)
 /// - the compiled form of a text, kept for the next run: some times the text, and a part of the bound of the process (`kept_text`)
 /// - hashes of the WebAssembly type sections seen: with the count of types, past which the process is replaced (`wasm`)
-/// - how much of V8's table of WebAssembly functions each tenant has to answer for: a line for each that has to for any (`wasm_places`)
+/// - how much of V8's table of WebAssembly functions each tenant holds and has wasted: a line for each that has any (`wasm_places`)
 /// - what goes with an isolate whose program has ended: gone with it (`isolate`)
 ///
 /// The rest is the service's, such as texts and states, or a few bytes under a lock.
