@@ -264,6 +264,14 @@ const attacks: Record<string, () => void> = {
       ended(run, ok, { makesForms: run === 1 });
     });
   },
+  /** The same, and its first program held much when it ended. */
+  "makes forms and clears up": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 2) send(Kind.back, 1);
+      ended(run, ok, { makesForms: run === 1, clearsUp: run === 1 });
+    });
+  },
   /** Its first program comes to its result, and its thread is done with the forms a little later. */
   "makes forms for a while": () => {
     send(Kind.hello, 0, writeHello);

@@ -734,8 +734,8 @@ back when that memory is free.
 You get the result of a run before V8 has given back what the program held. For most programs that takes 0.1 to 0.2 ms
 more, and nobody waits for it. A program that holds much takes longer: some 1 ms for each MiB of [working
 memory](#what-is-working-memory), which is what many small buffers take, and far less for large buffers and for the
-heap. The worst that we have found took 0.4 seconds, with `heapMiB` and `buffersMiB` at 1024: with higher limits a
-program can hold more. These times were measured on a busy machine, so take them as hints.
+heap. The worst that we have found took about half a second, with `heapMiB` and `buffersMiB` at 1024: with higher
+limits a program can hold more. These times were measured on a busy machine, so take them as hints.
 
 **So a run whose program holds 16 MiB or more at its end keeps its place in `maxRunsPerTenant` until its memory is
 free.** Heap, buffers and working memory count together, garbage included, and so does what the run got from its
