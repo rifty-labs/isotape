@@ -571,6 +571,41 @@ function holdReads(t: TestContext, callers: number, fail = false) {
   return { missed: missed.promise, reads: () => reads };
 }
 
+test("after a failed write, a waiting prepare uses the file another pool wrote", time, async (t) => {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const starts = watchStarts(t);
+  const writing = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<void>();
+  const { readdir } = files;
+  let first = true;
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    if (!first) return readdir(path);
+    first = false;
+    writing.resolve();
+    await fail.promise;
+    throw Object.assign(new Error("cannot make room"), { code: "EIO" });
+  }) as typeof readdir);
+  const warnings = await warningsOf(async () => {
+    const initial = a.prepare(request);
+    await writing.promise;
+    const { missed } = holdReads(t, 1);
+    const waiting = a.prepare(request);
+    await missed;
+    const saved = await b.prepare(request);
+    fail.resolve();
+    const [original, reused] = await Promise.all([initial, waiting]);
+    const later = await b.prepare(request);
+    assert.equal(starts.length, 2);
+    assert.deepEqual(reused.output, saved.output);
+    assert.deepEqual(later.output, saved.output);
+    for (const environment of [original, reused, later, saved]) environment.release();
+  });
+  assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+});
+
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });

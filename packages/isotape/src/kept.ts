@@ -106,7 +106,7 @@ export class Keeper {
         // Writes can succeed while every read fails. Wait for only one setup of this worker.
         if (waited || pending.making === undefined) break;
         if ((await pending.making) !== worker) continue;
-        if (pending.writes === writes) break;
+        // Even if this setup left no file, another pool may have written one while we waited.
         waited = true;
       }
       const made = this.#make(directory, file, key, worker, setUp);
