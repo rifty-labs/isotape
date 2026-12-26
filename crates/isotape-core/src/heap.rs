@@ -56,7 +56,7 @@ use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
 use crate::wasm_places::{self, Ahead};
-use crate::{Error, Limits, code, counts, kept_pages, to_stop};
+use crate::{Error, Limits, code, counts, isolate, kept_pages, to_stop};
 
 const MIB: usize = 1024 * 1024;
 
@@ -2438,6 +2438,8 @@ pub(crate) fn count(isolate: &mut v8::Isolate, only_looks: bool) {
 /// A thread that is lost there keeps it. The programs beside it may go on until the process ends, and come here inside of V8,
 /// where nobody can stop them. So nobody waits any more then.
 ///
+/// The wait is not on the time of the program: see [`isolate::stand_still`].
+///
 /// Programs wait here that make a module. So whoever has the turn never waits for those: see [`Ahead`].
 struct Emptying {
     _ahead: Ahead,
@@ -2446,14 +2448,24 @@ struct Emptying {
 impl Emptying {
     fn begin() -> Self {
         let _ahead = Ahead::wait();
-        let mut heap = lock();
-        while heap.is_emptying && !heap.has_lost_a_thread {
-            #[cfg(all(test, feature = "ptrcomp"))]
-            tests::WAIT_TO_EMPTY.fetch_add(1, Ordering::Relaxed);
-            heap = EMPTIED.wait(heap).unwrap_or_else(PoisonError::into_inner);
+        // Without the lock: `stand_still` takes that of the run.
+        if !Self::takes_it(&mut lock()) {
+            isolate::stand_still(|| {
+                let mut heap = lock();
+                while !Self::takes_it(&mut heap) {
+                    #[cfg(all(test, feature = "ptrcomp"))]
+                    tests::WAIT_TO_EMPTY.fetch_add(1, Ordering::Relaxed);
+                    heap = EMPTIED.wait(heap).unwrap_or_else(PoisonError::into_inner);
+                }
+            });
         }
-        heap.is_emptying = true;
         Self { _ahead }
+    }
+
+    fn takes_it(heap: &mut Heap) -> bool {
+        let may = !heap.is_emptying || heap.has_lost_a_thread;
+        heap.is_emptying |= may;
+        may
     }
 }
 
@@ -4060,6 +4072,30 @@ pub(crate) mod tests {
         }
         leave_with_a_lost_thread(|| ());
         waits.join().unwrap();
+    }
+
+    /// It waits for the work of another thread.
+    #[test]
+    fn a_program_stands_still_while_it_waits_to_empty_the_store() {
+        if !is_alone("heap::tests::a_program_stands_still_while_it_waits_to_empty_the_store") {
+            return;
+        }
+        let (running, _hears) = crate::run::tests::running(2);
+        let emptying = Emptying::begin();
+        thread::scope(|threads| {
+            let waits = threads.spawn(|| {
+                crate::isolate::guarded(&running, empty_the_store_in_a_turn);
+            });
+            while WAIT_TO_EMPTY.load(Ordering::Relaxed) == 0 {
+                assert!(!waits.is_finished(), "it has not waited");
+                thread::yield_now();
+            }
+            let stands_still = running.control.stands_still();
+            // Before the assertion: the other thread waits for it.
+            drop(emptying);
+            assert!(stands_still);
+        });
+        assert!(!running.control.stands_still());
     }
 
     /// `begins` is a run that needs V8's store empty to begin, and says whether it could. A thread is lost while it waits to

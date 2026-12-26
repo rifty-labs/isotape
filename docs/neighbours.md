@@ -312,6 +312,9 @@ seconds to finish. The wait is shorter if V8 cannot go on with one of the thread
 takes no more runs: from then on a program waits a quarter of a second at most, even if that environment is still being
 loaded.
 
+A program can also stand still because V8 has to give back memory that it keeps, and another thread of the process is
+having it do that already: they go one after another. That wait is part of the same 5 seconds.
+
 **With `keepReady: 'everything'` those waits can be longer.** How long is up to the environments that you prepare, and
 to how busy the machine is, also with programs that begin meanwhile. The slowest that we built, 17 million empty arrays,
 took six times as long as the 3 million above in the same test. `ArrayBuffer`s come on top of the 360 MiB that such an
