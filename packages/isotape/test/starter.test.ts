@@ -99,6 +99,16 @@ test("a start that failed keeps nothing of the run", time, async (t) => {
   assert.equal(await left([await refused()]), 0);
 });
 
+test("a start that is refused without a number for the error ends nothing but that start", time, async (t) => {
+  const order = "dd bs=12 count=1 of=/dev/null 2>/dev/null";
+  const refuses = (number: number, error: number) => `${order}; echo '{"refused":${number},"error":${error}}' >&3`;
+  const says = script("no-number", `${refuses(1, 0)}; ${refuses(2, 2)}; cat > /dev/null`);
+  const { run } = open(t, says, "worker");
+  for (const why of ["failed, and the system gave no number for the error", "ENOENT"]) {
+    await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: `A worker process could not start. spawn worker ${why}` });
+  }
+});
+
 test("where the system refuses its lock, the error is that of the sandbox", time, async (t) => {
   const says = script("refused", `printf '{"unavailable":"seccomp is missing"}\\n' >&3; exit 1`);
   await assert.rejects(open(t, says).run(), {
