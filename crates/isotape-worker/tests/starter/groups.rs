@@ -871,8 +871,43 @@ fn a_worker_that_may_use_the_disk_gets_no_more_than_half_of_all() {
         .split_once(r#""filled":"#)
         .and_then(|(_, rest)| rest.strip_suffix('}')?.parse::<u64>().ok());
     let bytes = bytes.unwrap_or_else(|| panic!("{line}"));
-    assert!(bytes <= 250 * MIB, "{line}");
+    assert!((245 * MIB..=250 * MIB).contains(&bytes), "{line}");
     assert!(has.iter().all(|byte| *byte == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// The keeper gives each group half of all there. When it is full, what somebody gives back is for the service.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_starts_when_the_swap_is_full_may_have_nothing_there() {
+    let name = "a_worker_that_starts_when_the_swap_is_full_may_have_nothing_there";
+    let Some(group) = inside() else {
+        let case = Case::new("swap-full", 500);
+        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
+        if !has_swap(&case.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        return case.run(name);
+    };
+    let program = takes("swap-full");
+    let mut starter = Starter::new(&program);
+    let bytes = |file: &str| read(group.join(file)).parse::<u64>().unwrap();
+    let mut has = Vec::new();
+    while bytes("memory.swap.current") < 30 * MIB {
+        has.push(vec![1_u8; MIB as usize]);
+    }
+    fs::write(group.join("memory.swap.max"), MIB.to_string()).unwrap();
+    // So much is left that nobody has to end, and so little that it matters what can move.
+    while bytes("memory.current") > 460 * MIB {
+        has.pop().unwrap();
+    }
+    looks(&group, 2);
+    let worker = start_taker(&mut starter, 1);
+    looks(&group, 2);
+    let own = group_of(worker.id);
+    assert_eq!(read(own.join("memory.swap.max")), "0");
+    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 

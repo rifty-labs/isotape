@@ -1313,6 +1313,10 @@ process with half of all has stays in memory, and then Linux moves that of other
   each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never ended
   in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50, and that
   process in 6 of the other 16 (Linux 7.0).
+- **Before Linux 6.16 a process can end while it reads files,** if your service takes much at that moment, so that the limit falls. Linux
+  counts what it is still reading and cannot give it back yet, and it does not wait. We saw it with Linux 6.8, in 3 of 640 tries with a small program that
+  read 60 MiB, four at a time. Your service hears "often the system does that because no memory is left". Worker processes read no files once they
+  run, so it should be rare. [#439](https://github.com/rifty-labs/isotape/issues/439) has the traces.
 
 ### Whose runs are lost then, on Linux?
 
