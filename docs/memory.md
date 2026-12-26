@@ -539,7 +539,8 @@ The `heapMiB` of a program and 48 MiB more of these addresses are its part. Befo
 stopped, V8 collects all of its garbage, for one program of the process after another. In `'shared-process'` it can wait
 there for the programs of [other tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps
 to its part does not wait there. It is not stopped because others need these addresses, but in [rare
-cases](#others-had-a-part-in-it) it finds no place among them.
+cases](#others-had-a-part-in-it) it finds no place among them. When a process [is replaced for its
+mappings](#how-many-mappings-can-a-process-have), its programs get no more than their parts from then on.
 
 A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free, and one
 at a time up to 256 MiB. If that is not enough, its process may have to end with it: see [A full heap beside
@@ -634,7 +635,8 @@ What `malloc` may take has its place from the start. When the rest has more than
 counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and this
 happens at them:
 
-1. The process takes no more runs and is replaced. Those inside go on.
+1. The process takes no more runs and is replaced. Those inside go on, but no heap gets more [addresses than its
+   part](#how-are-heaps-counted): a program that needs more ends with `'memory'`.
 2. 12,288 mappings later programs get no more small buffers, and also no more memories, resizable buffers and modules: a
    `RangeError`. Larger buffers they still get.
 3. 3,072 later all runs end with `'process-memory'`. [What that means for
@@ -657,7 +659,7 @@ with 64. It is less if `malloc` has taken much.
   at once it was about the same after 500 programs and after 5,000, between 9,000 and 22,000 by their size. All 4 GiB count for 33,500 while they are
   open, and for 17,000 for good. If the heaps of a process were once all full at the same time, it is replaced sooner than others.
 - **A program that makes large arrays and cuts them short** (`array.length = 1`) uses up addresses with little memory, and what V8 leaves of each
-  array counts for up to 4. So one program can have the process replaced, but its count alone does not end the runs of others.
+  array counts for up to 4. So one program can have the process replaced. It ends itself then, and not the runs of others.
 - **A program with very many functions that are gone** is made to collect its garbage when the marks come earlier already: V8 keeps
   their places in its table until a full collection, and does not begin one for them. Not if that could take long, by [the same rule as for other
   garbage](#when-does-what-a-program-has-dropped-go).

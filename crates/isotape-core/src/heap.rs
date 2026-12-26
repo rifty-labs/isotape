@@ -57,7 +57,7 @@ use crate::mappings::{self, Shape};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
 use crate::wasm_places::{self, Ahead};
-use crate::{Error, Limits, code, counts, kept_pages, to_stop};
+use crate::{Error, Limits, addresses, code, counts, kept_pages, to_stop};
 
 const MIB: usize = 1024 * 1024;
 
@@ -1375,6 +1375,10 @@ impl Share {
         let had = self.more.get();
         if more == had || (next > 0 && more < had) {
             return true;
+        }
+        // One that is being stopped soon gives back what it gets, and a refusal would cost its thread.
+        if more > had && !self.account.is_over() && addresses::are_for_shares_only() {
+            return false;
         }
         let mut heap = lock();
         let others = heap.taken - had;
@@ -3131,6 +3135,30 @@ pub(crate) mod tests {
     }
 
     /// Nobody begins or grows while that and what is nobody's do not fit together.
+    /// Else a few programs that need little memory for it could bring the process to the mark at which all have to end.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn no_share_grows_when_mappings_are_short() {
+        if !is_alone("heap::tests::no_share_grows_when_mappings_are_short") {
+            return;
+        }
+        let program = share(64 * MIB, Held::default());
+        let own = program.addresses;
+        assert!(program.hold(own + 64 * MIB));
+        program.since.set(own + 64 * MIB);
+        crate::bound_mappings(65_530);
+        mappings::come(40_000);
+        assert!(!program.hold(PIECE));
+        // What it has, it keeps. And others find their shares.
+        assert!(program.hold(0));
+        let other = share(64 * MIB, Held::default());
+        assert!(other.hold(other.addresses));
+        assert!(!other.hold(other.addresses + PIECE));
+        // Its thread would be lost.
+        program.account.stop();
+        assert!(program.hold(PIECE));
+    }
+
     #[test]
     fn a_share_grows_only_beside_what_is_nobodys() {
         if !is_alone("heap::tests::a_share_grows_only_beside_what_is_nobodys") {

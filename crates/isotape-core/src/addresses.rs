@@ -45,7 +45,17 @@ fn used_after_a_look() -> usize {
 
 /// Whether mappings are so short that programs get no more of what takes some and can be refused.
 pub(crate) fn are_short() -> bool {
-    mappings::earlier() > 0 && used() >= NO_MORE_BUFFERS && used_after_a_look() >= NO_MORE_BUFFERS
+    mappings_reach(NO_MORE_BUFFERS)
+}
+
+/// Whether mappings are so short that the process takes no more runs. From then on no program gets more addresses for its heap than its share, else
+/// a few that cut their large arrays short would bring all others to their end.
+pub(crate) fn are_for_shares_only() -> bool {
+    mappings_reach(NO_MORE_RUNS)
+}
+
+fn mappings_reach(mark: usize) -> bool {
+    mappings::earlier() > 0 && used() >= mark && used_after_a_look() >= mark
 }
 
 /// Whether all programs have to go, also if it is less by now.

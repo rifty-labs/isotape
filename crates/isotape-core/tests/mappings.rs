@@ -263,7 +263,7 @@ fn a_process_never_has_more_mappings_than_we_count() {
 #[test]
 fn a_program_that_cuts_its_arrays_short_ends_no_other() {
     let Ok(length) = std::env::var(CHILD) else {
-        for length in ["20000", "30000"] {
+        for length in ["20000", "40000"] {
             alone("a_program_that_cuts_its_arrays_short_ends_no_other", length);
         }
         return;
