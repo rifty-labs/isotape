@@ -592,6 +592,29 @@ second that it has to stop, its process is [given up](memory.md#why-did-a-run-en
 in it have 10 seconds to finish, but for [some cases](#by-programs-that-work-together). A program within its part never
 waits for this.
 
+**A program that has come to its `heapMiB` can wait too, for 3 seconds at most in all.** To stop an array or a `Map`
+that grows, V8 can need [up to 256 MiB past its part](memory.md#why-did-a-run-end-with-lost) for a moment, and there is
+room for one such program at a time. The next one waits before it is told to stop, and only if the `heapMiB` of all
+programs in the process leave less than 256 MiB of the 3.5 GiB free. In our tests one turn took between 0.07 and 0.6
+seconds, and the last of eight that came to it at once waited for up to 2.4.
+
+- **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
+  another one wait for one of them, not for all.
+- **The wait counts for `wallMs`,** not for `cpuMs`. Once the program is told to stop, by its `signal` or by a limit, it
+  waits for half a second at most.
+- **If its turn does not come in time,** it gets what is free then. If that is too little, its process ends with it, as
+  it would without the wait.
+- **A program that has its turn and does not stop** keeps what it has taken, and its process ends for it, as for any
+  [program that does not stop](#by-a-program-that-does-not-stop). A turn in which nothing is taken for a second goes to
+  the next one, but there may be no room for that one. So a hostile tenant can cost those that wait these 3 seconds, and
+  the process that they were in.
+- **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part. There is one
+  exception. If the heaps are so full of holes that V8 finds no place for an object, it says no more than for a full
+  heap, and such a program can wait here as well.
+
+**In the default placement** only runs of the same tenant can wait for each other here, and with the defaults none does:
+8 runs with a `heapMiB` of 128 leave 2 GiB free. With 8 runs at once it can happen from a `heapMiB` of about 370 on.
+
 ### By your event loop
 
 **While your service reads what a program sent, every tenant waits, in both placements.** After about 4 ms of reading,

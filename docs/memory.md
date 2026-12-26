@@ -146,12 +146,16 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
 - **A full heap beside others.** When a program is stopped, V8 often needs a few pieces more until the program sees
   that. If all its garbage is collected and that is not enough, it gets a tenth of its part of the heaps (`heapMiB` and
   48 MiB) on top, once and at most 16 MiB, **but only if that much is free**, with 128 MiB to spare: isotape keeps
-  nothing back for it. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) it is part of the 512 MiB
-  for all else. If it is not free, or the program needs more, V8 may not be able to go on, and then the program can only
-  be stopped together with its process, which ends the same way. That can also happen when many programs of a process
-  are stopped at once, even if each got its tenth. The more of the 4 GiB the other programs have, the likelier that is.
-  An array or a `Map` that grows without end can need more at any time, because its next size is one piece, which can be
-  larger than all the program may have.
+  nothing back for it. An array or a `Map` that grows without end can need far more, because its next size is one piece,
+  which can be larger than all the program may have. **One program at a time gets that: up to 256 MiB past its part.**
+  Others that need it then [wait for their turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at
+  most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
+  the 512 MiB for all else.
+
+  If a program needs more than that, or its turn comes too late, and the other programs have the rest of the 4 GiB, V8
+  cannot go on. Then the program can only be stopped together with its process, which ends the same way. In our tests an
+  array of numbers that grows without end needed more with a `heapMiB` of 600 and above, and fifty that grow in turn
+  with 768. A `Map` with 256 and an array with 512 did not.
 - **The machine or the container ran out of memory:** see [below](#what-happens-when-the-machine-runs-out-of-memory).
 - **The process had more [threads](#how-many-processes-and-threads-can-there-be)** than isotape ever starts there.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes
@@ -518,8 +522,9 @@ there for the programs of [other tenants](neighbours.md#by-large-strings-and-arr
 to its part does not wait there. It is not stopped because others need these addresses, but in [rare
 cases](#others-had-a-part-in-it) it finds no place among them.
 
-A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free. If not,
-its process may have to end with it: see [A full heap beside others](#why-did-a-run-end-with-lost).
+A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free, and one
+at a time up to 256 MiB. If that is not enough, its process may have to end with it: see [A full heap beside
+others](#why-did-a-run-end-with-lost).
 
 ## When does what a program has dropped go?
 

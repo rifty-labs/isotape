@@ -141,6 +141,7 @@ mod sys;
 mod text;
 mod threads;
 mod timers;
+mod to_stop;
 mod views;
 mod wasm;
 mod wasm_size;

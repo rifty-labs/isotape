@@ -53,6 +53,8 @@ pub struct Counts {
     /// How often a program began to wait for room for machine code, or for its turn to take some: see `wait_for_room` in
     /// `code.rs`.
     pub waits_for_code: u32,
+    /// How often a program began to wait until it could take far more than its share, to stop in: see `to_stop.rs`.
+    pub waits_to_stop: u32,
     /// Objects of programs that were read without asking V8 for their names: others made like them had been read before.
     pub known_names: u32,
     /// How often a program began to collect its garbage because isotape asked it to, since those of its tenant held much together.
@@ -85,6 +87,7 @@ static ANSWERS_HANDED: AtomicU32 = AtomicU32::new(0);
 static LONG_COPIES: AtomicU32 = AtomicU32::new(0);
 static WAITS_IN_VAIN: AtomicU32 = AtomicU32::new(0);
 static WAITS_FOR_CODE: AtomicU32 = AtomicU32::new(0);
+static WAITS_TO_STOP: AtomicU32 = AtomicU32::new(0);
 static KNOWN_NAMES: AtomicU32 = AtomicU32::new(0);
 static COLLECTED_WHEN_ASKED: AtomicU32 = AtomicU32::new(0);
 static OBJECTS_AT_ONCE: AtomicU32 = AtomicU32::new(0);
@@ -112,6 +115,7 @@ pub fn counts() -> Counts {
         long_copies: LONG_COPIES.load(Relaxed),
         waits_in_vain: WAITS_IN_VAIN.load(Relaxed),
         waits_for_code: WAITS_FOR_CODE.load(Relaxed),
+        waits_to_stop: WAITS_TO_STOP.load(Relaxed),
         known_names: KNOWN_NAMES.load(Relaxed),
         collected_when_asked: COLLECTED_WHEN_ASKED.load(Relaxed),
         objects_at_once: OBJECTS_AT_ONCE.load(Relaxed),
@@ -133,6 +137,10 @@ pub(crate) fn waited_in_vain() {
 
 pub(crate) fn waits_for_code() {
     WAITS_FOR_CODE.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn waits_to_stop() {
+    WAITS_TO_STOP.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn objects_at_once(count: u32) {

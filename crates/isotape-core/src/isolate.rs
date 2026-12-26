@@ -358,15 +358,20 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // SAFETY: `data` is the `Watched` of this isolate, which outlives it; V8 calls this on
     // the isolate's own thread.
     let watched = unsafe { &*data.cast::<Watched>() };
-    if watched.array_buffers.is_last_try() || watched.share.is_last_try() {
-        // The heap is fine. If collecting does not help, V8 throws a `RangeError` for a buffer, and for a piece
-        // of the range calls `out_of_memory`.
+    // The heap is fine. If collecting does not help, V8 throws a `RangeError` for a buffer, and for a piece
+    // of the range calls `out_of_memory`.
+    if watched.array_buffers.is_last_try() {
+        return current;
+    }
+    if watched.share.is_last_try() {
+        watched.share.gets_room_to_stop(current, true);
         return current;
     }
     // Maybe V8 is here because it finds no place in the range, also for a program at its own limit. The isolate that no run
     // waits for can still be on its way out of the only one. A look at the range would not do: a piece counts as closed a
     // moment before V8 can use its place.
     heap::wait_until_the_spare_is_gone(heap::For::AProgram);
+    watched.share.gets_room_to_stop(current, false);
     if watched.share.is_full(current) {
         // It is not to wait for room as well: its time to stop runs, and the collections take some of it.
         watched.share.needs_no_room_for_code();

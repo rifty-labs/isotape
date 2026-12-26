@@ -52,9 +52,10 @@ pub struct Limits {
     /// that it makes shorter: the last step of each stays. It is stopped for that if
     /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
     /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
-    /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
-    /// others need the rest: see [`Outlet::leaving`](crate::Outlet::leaving). An array or a `Map` that grows can be such a one.
-    /// Many that are stopped at once can be lost too, even if each got its tenth.
+    /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare.
+    /// An array or a `Map` that grows can need far more. One program at a time gets that, up to 256 MiB. The others wait for their turn, for 3 seconds at
+    /// most, which count for [`wall_time`](Self::wall_time), and half a second at most once they were told to stop. Nobody waits if the limits of all leave as much free. A program
+    /// that needs more, or whose turn comes too late, is lost if the others need the rest: see [`Outlet::leaving`](crate::Outlet::leaving).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
