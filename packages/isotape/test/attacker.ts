@@ -2,27 +2,15 @@
  * Not a worker but an attacker in its place: what a program can do that broke V8 and owns the process. Started
  * by hostile.test.ts with the name of what it does. Runs no program.
  */
-import { closeSync, readSync, writeSync } from "node:fs";
+import { closeSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
+import { skipRules } from "./skip-rules.ts";
 
-// The rules of a sandbox that it does not put on: the starter sends them first. docs/protocol.md, "The rules of the sandbox".
-if (process.platform === "darwin") {
-  const take = (bytes: number) => {
-    const taken = Buffer.alloc(bytes);
-    for (let at = 0; at < bytes; ) {
-      const read = readSync(0, taken.subarray(at));
-      if (read === 0) process.exit(1);
-      at += read;
-    }
-    return taken;
-  };
-  take(take(4).readUInt32LE());
-}
-
+skipRules();
 const input = new Socket({ fd: 0, readable: true, writable: false });
 const output = new Socket({ fd: 1, readable: false, writable: true });
 
