@@ -15,7 +15,7 @@
 //! program cannot choose which: it neither sees addresses nor knows [`SECRET`]. Those that count are
 //! in a [table](Table), and a block that is freed and not in there was not counted. So that the many
 //! others cost little, a filter in front of the table knows most of them, and the size of a small
-//! block comes from a list, see `Sizes`. They write nothing that another thread reads.
+//! block comes from [a list](Sizes). They write nothing that another thread reads.
 //!
 //! **Two marks.** Past [`STOP_AT`] the watchdog stops the program, like one whose time is over.
 //! While V8 compiles, it does not look whether it should stop. If it goes on past [`LOSE_AT`],
@@ -45,7 +45,9 @@ use std::hint::black_box;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1020,6 +1022,62 @@ pub(crate) fn would_fit_after_the_end(bytes: usize) -> bool {
     would_fit(bytes) && held_and_left().saturating_add(bytes) <= PROCESS_STOP_AT
 }
 
+/// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
+/// the allocator for each block costs more than all the rest here. `GRAIN`: ask it all the same.
+struct Sizes([AtomicU16; GRAIN / 4]);
+
+/// Of blocks from `malloc` and `operator new`.
+static SIZES: Sizes = Sizes::unknown();
+/// From `calloc`: 4 bytes more for many sizes.
+static ZEROED_SIZES: Sizes = Sizes::unknown();
+
+impl Sizes {
+    const fn unknown() -> Self {
+        Self([const { AtomicU16::new(GRAIN as u16) }; GRAIN / 4])
+    }
+
+    /// Asks the allocator that we have. Before the first program.
+    ///
+    /// Some 200 blocks are enough, not one for each number: whoever asks for more never gets a smaller block. So if one who asks for all that a
+    /// block has gets one like it, all between the two get it too.
+    fn learn(&self, allocate: impl Fn(usize) -> *mut c_void) {
+        let real = |asked| {
+            let block = black_box(allocate(asked));
+            let real = source::size(block);
+            // SAFETY: `allocate` got it for us from `malloc` or `calloc`.
+            unsafe { libc::free(block) };
+            real
+        };
+        let mut asked: usize = 0;
+        while asked < GRAIN {
+            let size = real(asked);
+            // Otherwise the size does not follow from what was asked for, or the block is no small one.
+            if (asked..GRAIN).contains(&size) && real(size) == size {
+                // The steps that lie between the two with all four of their numbers. The first has only the 0.
+                let first = if asked == 0 {
+                    0
+                } else {
+                    (asked + 3).div_ceil(4)
+                };
+                for known in self.0.iter().take(size / 4 + 1).skip(first) {
+                    known.store(size as u16, Ordering::Relaxed);
+                }
+            }
+            asked = asked.max(size) + 1;
+        }
+    }
+
+    /// `None` if we do not know.
+    fn of(&self, asked: usize) -> Option<usize> {
+        let size = self
+            .0
+            .get(asked.div_ceil(4))?
+            .load(Ordering::Relaxed)
+            .into();
+        (size < GRAIN).then_some(size)
+    }
+}
+
 /// `malloc` has returned `block` to the program of `owner`, which comes from [`admit`].
 /// `size` says how much room it has, if we know that without asking.
 fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> Option<usize>) {
@@ -1030,7 +1088,7 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
         Some(size) => {
             // Else `freed` could take it for one that was not counted, and the program would pay for ever.
             if cfg!(debug_assertions) && size != source::size(block) {
-                engine::die("a block of `malloc` has another size than `Sizes` says");
+                engine::die("a block of `malloc` has another size than we learnt");
             }
             size
         }
@@ -1153,7 +1211,16 @@ pub(crate) fn install() -> bool {
             return false;
         }
         SECRET.store(u64::from_ne_bytes(random) | 1, Ordering::Relaxed);
-        owner::start() && source::install()
+        // First, so that what follows looks at the memory that programs get. If it fails, `engine::configure` says so.
+        cache_per_thread();
+        let works = owner::start() && source::install();
+        if works {
+            // SAFETY: plain use of the C functions.
+            SIZES.learn(|asked| unsafe { libc::malloc(asked) });
+            // SAFETY: as above.
+            ZEROED_SIZES.learn(|asked| unsafe { libc::calloc(asked, 1) });
+        }
+        works
     })
 }
 
@@ -2054,14 +2121,12 @@ mod tests {
             })
     }
 
-    /// If this fails after an update of V8, its allocator cuts blocks in another way than `Sizes` in `partition_alloc.rs` says, or
-    /// they are asked for in a way that gives them another size than `malloc` does, and `known` there is wrong for it. It can end
-    /// the process; `--nocapture` shows why.
+    /// If this fails after an update of V8, blocks are asked for in a way that gives them another size than
+    /// `malloc` does, and `known` in `partition_alloc.rs` is wrong for it. It can end the process; `--nocapture`
+    /// shows why.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn the_size_of_a_small_block_follows_from_what_was_asked_for() {
-        use super::source::{SIZES, Sizes, ZEROED_SIZES};
-
         unsafe extern "C" {
             #[link_name = "_Znwm"]
             fn new(size: usize) -> *mut c_void;
@@ -2070,8 +2135,7 @@ mod tests {
             #[link_name = "_ZdlPv"]
             fn delete(block: *mut c_void);
         }
-        // The first looks at the lists itself, in the memory before the caches. Programs get theirs from the one with them.
-        assert!(install() && cache_per_thread());
+        assert!(install());
         // For a program, so that `allocated` compares too: it knows from which list each function gets the size.
         let _owner = Owner::enter(Arc::default());
         for asked in 0..GRAIN + 1000 {
@@ -2096,6 +2160,19 @@ mod tests {
             let unknown = (0..).find(|&asked| sizes.of(asked).is_none()).unwrap();
             assert!(unknown > GRAIN / 10 * 9, "{unknown}");
         }
+    }
+
+    /// Not one that we have. It shows that the lists say nothing that they do not know.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn sizes_that_do_not_follow_from_what_was_asked_for_are_not_known() {
+        assert!(install());
+        // Whoever asks for all that a block has gets a larger one.
+        // SAFETY: plain use of the C function, `learn` frees the block.
+        let more = |asked| unsafe { libc::malloc(asked + 40) };
+        let sizes = Sizes::unknown();
+        sizes.learn(more);
+        assert!((0..GRAIN).all(|asked| sizes.of(asked).is_none()));
     }
 
     /// Of blocks around the size from which all are counted.
@@ -2145,9 +2222,7 @@ mod tests {
 
         assert!(install());
         // The first size that is asked for each time, and with it the largest that is not.
-        let first = (0..)
-            .find(|&asked| source::SIZES.of(asked).is_none())
-            .unwrap();
+        let first = (0..).find(|&asked| SIZES.of(asked).is_none()).unwrap();
         for size in [first - 1, first, GRAIN - 1, GRAIN, GRAIN + 1] {
             // On its own thread.
             as_program(|account| {

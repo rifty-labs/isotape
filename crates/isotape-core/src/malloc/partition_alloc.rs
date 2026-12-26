@@ -10,8 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{Account, GRAIN, MIB, Owner, admit, allocated, freed};
-use crate::engine;
+use super::{Account, GRAIN, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
 
 // What PartitionAlloc calls on macOS.
 #[cfg(all(target_os = "macos", feature = "without-apple-frameworks"))]
@@ -99,77 +98,6 @@ pub(super) fn size(block: *mut c_void) -> usize {
         // SAFETY: the callers pass blocks that `malloc` has returned and that are not freed yet.
         Some(estimate) => unsafe { estimate(block, ptr::null()) },
         None => 0,
-    }
-}
-
-/// How much room a block of less than `GRAIN` bytes has, by what was asked for in steps of 4 bytes. To ask
-/// PartitionAlloc for each block costs more than all the rest of our hooks. `GRAIN`: ask it all the same.
-///
-/// If it said less than a block has, a program could hold that many times more than its bound; if it said more, a program would be charged
-/// for good for blocks it has freed. So no process starts with a wrong one: see [`Self::is_right`].
-pub(super) struct Sizes([u16; GRAIN / 4]);
-
-/// Of blocks from `malloc` and `operator new`.
-pub(super) static SIZES: Sizes = Sizes::cut(false);
-/// From `calloc`.
-pub(super) static ZEROED_SIZES: Sizes = Sizes::cut(true);
-
-impl Sizes {
-    /// PartitionAlloc cuts memory into slots of certain sizes, those of `BucketDistribution::kNeutral` in `bucket_lookup.h`, and a block gets the
-    /// smallest that has room for it and what PartitionAlloc keeps there itself.
-    const fn cut(is_zeroed: bool) -> Self {
-        const SLOTS: [usize; 32] = [
-            16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384,
-            448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096,
-        ];
-        /// `InSlotMetadata`, which has 8 bytes on both systems.
-        const ITS_OWN: usize = 8;
-        /// How much was asked for, `CheckedSpanSmuggledRequestedSize`. It is only there if it fits too, and `calloc` leaves it out.
-        const ASKED: usize = 4;
-        let mut sizes = [GRAIN as u16; GRAIN / 4];
-        let (mut step, mut slot) = (0, 0);
-        while step < sizes.len() && slot < SLOTS.len() {
-            let room = SLOTS[slot] - ITS_OWN;
-            // All that belong to this step get the same: each number here is a multiple of 4.
-            let most = step * 4;
-            if most > room {
-                slot += 1;
-                continue;
-            }
-            let has_asked = !is_zeroed && most <= room - ASKED;
-            sizes[step] = (if has_asked { room - ASKED } else { room }) as u16;
-            step += 1;
-        }
-        Self(sizes)
-    }
-
-    /// `None` if we do not know.
-    pub(super) fn of(&self, asked: usize) -> Option<usize> {
-        let size = usize::from(*self.0.get(asked.div_ceil(4))?);
-        (size < GRAIN).then_some(size)
-    }
-
-    /// Whether the allocator that we have does the same. It is asked for the least and the most that gives each size, which is enough: whoever asks
-    /// for more never gets a smaller block, so all between the two get the same as they.
-    fn is_right(&self, allocate: impl Fn(usize) -> *mut c_void) -> bool {
-        let real = |asked| {
-            let block = black_box(allocate(asked));
-            let real = size(block);
-            // SAFETY: `allocate` got it for us from `malloc` or `calloc`.
-            unsafe { libc::free(block) };
-            real
-        };
-        let mut least = 0;
-        for same in self.0.chunk_by(|one, next| one == next) {
-            let next = least + same.len();
-            let known = usize::from(same[0]);
-            let asked = [(least * 4).saturating_sub(3), (next - 1) * 4];
-            if known < GRAIN && asked.map(real) != [known; 2] {
-                return false;
-            }
-            least = next;
-        }
-        true
     }
 }
 
@@ -633,21 +561,7 @@ pub(super) fn install() -> bool {
         // once. The function fills the empty places and puts it first.
         unsafe { insert_dispatch(OURS.0.get()) };
     }
-    if !complete || !proves_itself() {
-        return false;
-    }
-    // SAFETY: plain use of the C functions, here and in the next line.
-    let is_right = SIZES.is_right(|asked| unsafe { libc::malloc(asked) })
-        // SAFETY: as above.
-        && ZEROED_SIZES.is_right(|asked| unsafe { libc::calloc(asked, 1) });
-    if !is_right {
-        engine::die(
-            "the `malloc` of this build of V8 gives small blocks another size than isotape counts for them, so no program \
-             could be kept within its limits; build isotape with the V8 that `.cargo/config.toml` in its repository names, \
-             or correct `Sizes` in `malloc/partition_alloc.rs`",
-        );
-    }
-    true
+    complete && proves_itself()
 }
 
 /// Asks for memory in every way that V8 and the C library use, one after the other.
@@ -797,20 +711,22 @@ mod tests {
         }
     }
 
-    /// What `start` says before it ends a process in which `size` tells how large a block is. The test `name` calls this in both processes.
-    fn heard_with_sizes(
-        name: &str,
-        size: unsafe extern "C" fn(*mut c_void, Context) -> usize,
-    ) -> String {
-        const CHILD: &str = "ISOTAPE_TEST_SIZES";
+    /// The `malloc` of this process says of each block that it has 1 byte, so blocks count only by chance.
+    #[test]
+    fn nothing_starts_if_blocks_do_not_count() {
+        const CHILD: &str = "ISOTAPE_TEST_UNCOUNTED";
         const HEARD: i32 = 7;
+        /// Not 0: on macOS that would be a block of somebody else.
+        unsafe extern "C" fn one(_: *mut c_void, _: Context) -> usize {
+            1
+        }
         if std::env::var_os(CHILD).is_some() {
             // SAFETY: zeros are null pointers and `None`.
             let mut table: Dispatch = unsafe { MaybeUninit::zeroed().assume_init() };
-            table.size_estimate = Some(size);
+            table.size_estimate = Some(one);
             // SAFETY: as in `install`. The table is ours and stays for ever.
             unsafe { insert_dispatch(Box::into_raw(Box::new(table))) };
-            engine::start(|why| {
+            crate::engine::start(|why| {
                 eprintln!("heard: {why}");
                 // SAFETY: ends the process, and nothing of V8 runs yet.
                 unsafe { libc::_exit(HEARD) }
@@ -818,51 +734,14 @@ mod tests {
             panic!("it started");
         }
         let ended = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture", name])
+            .args(["--exact", "--nocapture"])
+            .arg("malloc::source::tests::nothing_starts_if_blocks_do_not_count")
             .env(CHILD, "1")
             .output()
             .unwrap();
         assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
         let said = String::from_utf8(ended.stderr).unwrap();
-        let (_, why) = said.split_once("heard: ").expect("it says why");
-        why.to_owned()
-    }
-
-    #[test]
-    fn nothing_starts_if_blocks_do_not_count() {
-        /// So little that a block counts only by chance. Not 0: on macOS that would be a block of somebody else.
-        unsafe extern "C" fn one(_: *mut c_void, _: Context) -> usize {
-            1
-        }
-        let why = heard_with_sizes(
-            "malloc::source::tests::nothing_starts_if_blocks_do_not_count",
-            one,
-        );
-        assert!(
-            why.starts_with("what V8 takes from `malloc` cannot be counted with this build of V8"),
-            "{why}"
-        );
-    }
-
-    /// The largest slot of those in the list, so that a check of the first ones alone does not do.
-    #[test]
-    fn nothing_starts_if_one_size_is_another_than_in_the_list() {
-        unsafe extern "C" fn another(block: *mut c_void, context: Context) -> usize {
-            // SAFETY: ours calls this one, so it is the next, and it is in, so V8 has set its own next. All tables stay.
-            let estimate = unsafe { (*next().next).size_estimate }.expect("it is V8's");
-            // SAFETY: the same arguments.
-            match unsafe { estimate(block, context) } {
-                4084 => 4080,
-                size => size,
-            }
-        }
-        let why = heard_with_sizes(
-            "malloc::source::tests::nothing_starts_if_one_size_is_another_than_in_the_list",
-            another,
-        );
-        assert!(
-            why.starts_with("the `malloc` of this build of V8 gives small blocks another size"),
-            "{why}"
-        );
+        let why = "heard: what V8 takes from `malloc` cannot be counted with this build of V8";
+        assert!(said.contains(why), "{said}");
     }
 }
