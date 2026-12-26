@@ -53,7 +53,7 @@ export class Keeper {
   readonly #directory: string;
   readonly #worker: string;
   readonly #mostBytes: number;
-  #hashed: { readonly worker: string; readonly build: Promise<string | undefined> } | undefined;
+  #hashed: { readonly worker: string; readonly build: Promise<string | undefined>; value?: string } | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
@@ -176,16 +176,13 @@ export class Keeper {
   }
 
   async #read(file: string, key: string, worker: string, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
+    const knownBuild = this.#hashed?.worker === worker ? this.#hashed.value : undefined;
     const reading = this.#reading.get(file);
     if (reading === undefined) {
       const current = {
         joined: false,
         retryFailure,
-        result: read(file, key, worker, () => {
-          // The file is read. A later caller need not wait for this worker's hash.
-          if (this.#reading.get(file) === current) this.#reading.delete(file);
-          return this.#build(worker);
-        })
+        result: read(file, key, worker, knownBuild)
           // Retry only for the original callers. Later ones may already have a readable replacement.
           .finally(() => {
             if (this.#reading.get(file) === current) this.#reading.delete(file);
@@ -195,7 +192,7 @@ export class Keeper {
             if (!current.joined || !current.retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
             if (!info?.isFile() || this.#isCancelled) throw error;
-            return read(file, key, worker, () => this.#build(worker));
+            return read(file, key, worker, knownBuild);
           }),
       };
       this.#reading.set(file, current);
@@ -206,12 +203,11 @@ export class Keeper {
     reading.retryFailure ||= retryFailure;
     // Another pool can replace the file while this pool still has its old handle open.
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
-    // Another build may be able to use a state that the first caller rejected.
-    if (shared?.identity === current && (!shared?.rejectedBy || shared.rejectedBy === worker)) return shared;
+    if (shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
     if (current !== null && shareReplacement) return this.#read(file, key, worker, retryFailure, false);
-    return read(file, key, worker, () => this.#build(worker));
+    return read(file, key, worker, knownBuild);
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
@@ -219,10 +215,14 @@ export class Keeper {
     if (this.#isCancelled) return undefined;
     try {
       const source = await this.#read(file, key, worker, retry);
-      const found = source?.found;
-      if (found === undefined) return source?.identity;
-      if (source?.acceptedBy !== worker && found.head.worker !== worker && found.head.build !== (await this.#build(worker))) {
-        return source?.identity;
+      if (!source?.found) return source?.identity;
+      const { found } = source;
+      // Hashing a changed worker needs its own descriptor. The shared read has already closed
+      // the state, and a worker error here belongs only to callers checking this worker.
+      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return source.identity;
+      if (!source.used && !this.#isCancelled) {
+        source.used = true;
+        await touchIfUnchanged(file, source.identity).catch(() => {});
       }
       // The bytes stay private and never change. The service can change its copy of the output.
       return { bytes: found.state, output: { ...found.head.output } };
@@ -251,7 +251,10 @@ export class Keeper {
       const forget = () => {
         if (this.#hashed === hashed) this.#hashed = undefined;
       };
-      hashed.build.then((build) => build ?? forget(), forget);
+      hashed.build.then((build) => {
+        if (build === undefined) forget();
+        else if (this.#hashed === hashed) this.#hashed.value = build;
+      }, forget);
     }
     return this.#hashed.build;
   }
@@ -322,24 +325,41 @@ function stateIdentityOf({ dev, ino, size, mtimeNs, ctimeNs, uid, mode }: BigInt
   return [dev, ino, size, mtimeNs, ctimeNs, uid, mode].join(" ");
 }
 
+// Never follow a link, and never wait for a writer if the file was replaced by a pipe.
+const READ_STATE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(path: string, key: string, worker: string, build: () => Promise<string | undefined>) {
-  // Something else may be there. No link is followed, and a pipe does not wait for a writer.
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(unlessGone);
+async function read(path: string, key: string, worker: string, knownBuild: string | undefined) {
+  const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
   try {
     const info = await file.stat({ bigint: true });
     const identity = stateIdentityOf(info);
     const found = await contents(file, info);
     if (!found || found.head.key !== key) return { identity };
-    if (found.head.worker !== worker && found.head.build !== (await build())) return { identity, rejectedBy: worker };
-    // Only a hit counts as a use. Touching a miss would make it look like a replacement.
-    const now = new Date();
-    await file.utimes(now, now).catch(() => {});
-    return { identity, found, acceptedBy: worker };
+    // Only a hit counts as a use. A changed worker must pass its build check first.
+    const used = found.head.worker === worker || (knownBuild !== undefined && found.head.build === knownBuild);
+    if (used) await touch(file);
+    return { identity, found, used };
   } finally {
     await file.close();
   }
+}
+
+/** A file replaced while we checked the worker must keep its own eviction time. */
+async function touchIfUnchanged(path: string, identity: string): Promise<void> {
+  const file = await open(path, READ_STATE);
+  try {
+    if (stateIdentityOf(await file.stat({ bigint: true })) === identity) await touch(file);
+  } finally {
+    await file.close();
+  }
+}
+
+/** If the time cannot be written, the file only goes earlier. */
+function touch(file: FileHandle): Promise<void> {
+  const now = new Date();
+  return file.utimes(now, now).catch(() => {});
 }
 
 async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {

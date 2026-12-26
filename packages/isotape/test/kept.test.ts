@@ -1244,6 +1244,107 @@ test("a file that changes while it is read never gives other bytes than those th
   }
 });
 
+test("a relocated worker and its state need only one descriptor at a time", time, async (t) => {
+  const { directory, at, program, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const file = fileIn(directory);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const { open } = files;
+  let state: Awaited<ReturnType<typeof open>> | undefined;
+  let openAtHash: number | undefined;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) openAtHash = state?.fd;
+    const handle = await open(path, ...more);
+    if (path === file) state = handle;
+    return handle;
+  });
+  assert.equal(await get(), "kept");
+  assert.equal(openAtHash, -1, "the state was closed before hashing the worker");
+});
+
+test("only the first hit after moving a worker needs to reopen the state", time, async (t) => {
+  const { directory, at, program, start, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const file = fileIn(directory);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const service = start();
+  const opened = watchOpens(t);
+  for (let i = 0; i < 3; i++) {
+    utimesSync(file, 1, 1);
+    assert.equal(await get({}, () => {}, service), "kept");
+    assert.notEqual(statSync(file).mtimeMs, 1000);
+  }
+  assert.equal(opened.filter((path) => path === program).length, 1);
+  assert.ok(opened.filter((path) => path === file).length <= 4, opened.join());
+});
+
+test("a file replaced during a worker check keeps its own eviction time", time, async (t) => {
+  const { directory, at, program, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const file = fileIn(directory);
+  const copy = join(at, "copy");
+  copyFileSync(program, copy);
+  renameSync(copy, program);
+  const { open } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) {
+      copyFileSync(file, copy);
+      utimesSync(copy, 1, 1);
+      renameSync(copy, file);
+    }
+    return open(path, ...more);
+  });
+  assert.equal(await get(), "kept");
+  assert.equal(statSync(file).mtimeMs, 1000);
+});
+
+test("a worker read error does not retry the shared state read", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  const original = join(at, "original");
+  renameSync(program, original);
+  symlinkSync(original, program);
+  await get();
+  const file = fileIn(directory);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  rmSync(program);
+  writeFileSync(program, "a different build");
+  const { open, lstat } = files;
+  const opened = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let opens = 0;
+  let hashes = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) {
+      hashes++;
+      throw Object.assign(new Error("cannot read the worker"), { code: "EIO" });
+    }
+    const handle = await open(path, ...more);
+    if (path === file && ++opens === 1) {
+      opened.resolve();
+      await joined.promise;
+    }
+    return handle;
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file) joined.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  const warnings = await warningsOf(async () => {
+    const first = prepare();
+    await opened.promise;
+    rmSync(program);
+    symlinkSync(original, program);
+    assert.deepEqual(await Promise.all([first, prepare()]), ["set up", "kept"]);
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(opens <= 2, `${opens} state opens`);
+  assert.equal(hashes, 2, "one worker check and one attempt to save the setup");
+});
+
 test("the program of the worker is only read if it is another file than the last time", async (t) => {
   const { at, directory, program, get } = keeper(t);
   assert.equal(await get(), "set up");
