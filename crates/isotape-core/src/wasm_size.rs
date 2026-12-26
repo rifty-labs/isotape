@@ -23,7 +23,8 @@ const SEGMENT: usize = 256;
 /// `src/wasm/wasm-limits.h`.
 const MOST_ENTRIES: usize = 1_000_000;
 
-/// The same for the name of a function: a place in a map, and one in a list that V8 makes of that.
+/// The same for the name of a function: 48 for a place in a map, and 8 to 32 in a list that V8 makes of it, depending on how far apart the
+/// numbers of the functions are. That can be 80, and then what a program may have past its bound for a moment covers the rest.
 const NAME: usize = 64;
 
 /// What V8 keeps for each byte of a section. The entries of most kinds can be tiny.
@@ -152,20 +153,20 @@ fn custom(section: &[u8]) -> usize {
 }
 
 /// How many names of functions there are, or more, if we do not understand it. V8 makes a map of them at the first `stack` of an error that
-/// has a function of the module in it. See `DecodeFunctionNames` in its `src/wasm/module-decoder.cc`.
+/// has a function of the module in it. It takes the first part with such names, and reads on to the end of the section, whatever length the
+/// part says it has. See `DecodeFunctionNames` in its `src/wasm/module-decoder.cc`.
 fn count_names(mut reader: Reader) -> usize {
     const OF_FUNCTIONS: u8 = 1;
-    let mut names = 0_usize;
     while let Some(kind) = reader.byte() {
         let Some(len) = reader.number() else { break };
-        let part = reader.take(len as usize);
         if kind == OF_FUNCTIONS {
-            let claimed = Reader(part).number().unwrap_or(0) as usize;
+            let claimed = reader.number().unwrap_or(0) as usize;
             // Each has a number and a length.
-            names = names.saturating_add(claimed.min(part.len() / 2));
+            return claimed.min(reader.0.len() / 2);
         }
+        reader.take(len as usize);
     }
-    names
+    0
 }
 
 /// How many types the section defines, and for how many bytes more they count than they have. If we do not understand it, as many types
@@ -324,6 +325,8 @@ mod tests {
             kept(b"\x00\x02\x01m\x01\x06\x02\x00\x01f\x01\x00"),
             none + 2 * NAME
         );
+        // V8 reads on to the end of the section, however short the part says it is.
+        assert_eq!(kept(b"\x01\x00\x02\x00\x00\x01\x00"), none + 2 * NAME);
         // It says it has more than there is room for, and ends too early.
         assert_eq!(kept(b"\x01\x7f\x7f\x00\x00\x01\x00"), none + 2 * NAME);
         // V8 makes nothing of the names of other things before somebody debugs.

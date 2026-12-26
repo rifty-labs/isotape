@@ -397,7 +397,13 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
 /// made the module.
 #[test]
 fn names_of_functions_cost_no_thread() {
-    for (names, is_refused) in [(6e6, true), (3.4e6, false)] {
+    // V8 reads all of them, whatever length the part with them says it has.
+    let cases = [
+        (6e6, "names.length", true),
+        (6e6, "0", true),
+        (3.4e6, "names.length", false),
+    ];
+    for (names, len, is_refused) in cases {
         let source = script(&format!(
             "const all = new Uint8Array(5 * {names});
              let at = 0;
@@ -411,7 +417,7 @@ fn names_of_functions_cost_no_thread() {
              const names = cat(leb({names}), all.subarray(0, at));
              const module = attempt(() => new WebAssembly.Module(wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]),
                section(7, [1, 1, 102, 0, 1]), section(10, [1, 4, 0, 0x10, 0, 0x0b]),
-               section(0, [4, 110, 97, 109, 101, 1], leb(names.length), names))));
+               section(0, [4, 110, 97, 109, 101, 1], leb({len}), names))));
              if (typeof module === 'string') {{
                module.split(':')[0];
              }} else {{
