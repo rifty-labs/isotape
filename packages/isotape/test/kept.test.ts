@@ -617,11 +617,16 @@ test("after a failed write, a waiting prepare uses the file another pool wrote",
   assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
 });
 
-test("a lone waiter retries another pool's saved file after a failed write", time, (t) => retryOtherPool(t, false));
+test("a lone waiter retries another pool's saved file after a failed write", time, (t) => retryOtherPool(t, "missing"));
 
-test("a lone waiter retries another pool's repair of an unreadable file", time, (t) => retryOtherPool(t, true));
+test("a lone waiter retries another pool's repair of an unreadable file", time, (t) => retryOtherPool(t, "unreadable"));
 
-async function retryOtherPool(t: TestContext, unreadable: boolean) {
+test("a repair before the open error and failed write keeps its retry", time, (t) => retryOtherPool(t, "error first"));
+
+test("a repair before the failed write and open error keeps its retry", time, (t) => retryOtherPool(t, "write first"));
+
+async function retryOtherPool(t: TestContext, scenario: "missing" | "unreadable" | "error first" | "write first") {
+  const unreadable = scenario !== "missing";
   const cacheDirectory = place(t);
   const a = open(t, { cacheDirectory }).isotape;
   const b = open(t, { cacheDirectory }).isotape;
@@ -633,20 +638,50 @@ async function retryOtherPool(t: TestContext, unreadable: boolean) {
   const starts = watchStarts(t);
   const { writing, fail } = failFirstWrite(t);
   const warnings = await warningsOf(async () => {
+    const { open: openFile } = files;
+    const missed = Promise.withResolvers<void>();
+    const deliver = Promise.withResolvers<void>();
+    let openingOld = false;
+    // Also cover a setup which never got a handle on the damaged file.
+    let failNext = scenario === "write first";
+    replaceInFiles(t, "open", async (path, ...more) => {
+      if (!String(path).endsWith(".state")) return openFile(path, ...more);
+      if (openingOld) {
+        openingOld = false;
+        if (!unreadable) {
+          try {
+            return await openFile(path, ...more);
+          } finally {
+            setImmediate(missed.resolve);
+          }
+        }
+        missed.resolve();
+        await deliver.promise;
+        throw Object.assign(new Error("old file unreadable"), { code: "EACCES" });
+      }
+      if (!failNext) return openFile(path, ...more);
+      failNext = false;
+      throw Object.assign(new Error("cannot open state"), { code: "EACCES" });
+    });
     const initial = a.prepare(request);
     await writing.promise;
-    let failNext = unreadable;
-    const { missed } = holdReads(t, 1, () => {
-      if (!failNext) return false;
-      failNext = false;
-      return true;
-    });
-    const waiting = a.prepare(request);
-    await missed;
     assert.equal(failNext, false);
+    openingOld = true;
+    const waiting = a.prepare(request);
+    await missed.promise;
+    const reportError = async () => {
+      deliver.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    if (scenario === "unreadable") await reportError();
     const saved = await b.prepare(request);
     failNext = true;
+    if (scenario === "error first") await reportError();
     fail.resolve();
+    if (scenario === "write first") {
+      await initial;
+      deliver.resolve();
+    }
     const [original, reused] = await Promise.all([initial, waiting]);
     assert.equal(failNext, false);
     const later = await b.prepare(request);

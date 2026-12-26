@@ -77,6 +77,8 @@ export class Keeper {
     calls: number;
     writes: number;
     completed: number;
+    /** What the latest active setup is replacing. Null if the open failed. */
+    replacing?: StateIdentity;
     making?: Promise<string>;
     earlier?: Set<Promise<string>>;
   }>();
@@ -122,9 +124,10 @@ export class Keeper {
     let rechecked = false;
     let retryRead: Retry = "if shared";
     let writesAtReadError: number | undefined;
-    let beforeWait: StateIdentity = null;
+    let beforeError: StateIdentity = null;
     let miss: StateIdentity = null;
     try {
+      let found: Lookup;
       for (;;) {
         const { completed, writes } = pending;
         const afterError = writesAtReadError === writes;
@@ -132,10 +135,15 @@ export class Keeper {
         // identity so a second error cannot hide a replacement made during that open.
         const before: StateIdentity = (miss !== null || afterError) && !this.#isCancelled ? await stateIdentity(file) : null;
         // Another pool can save a replacement even if our write failed.
-        const changed = beforeWait !== null && before !== null && before !== beforeWait;
+        const changed = beforeError !== null && before !== null && before !== beforeError;
         const canRetryAlone = writes !== initialWrites || (completed !== initialCompleted && (!afterError || changed));
         if (canRetryAlone && retryRead === "if shared") retryRead = "once";
-        let found: Lookup = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
+        if (!afterError && retryRead === "if shared" && !this.#isCancelled && (pending.making || pending.earlier?.size)) {
+          // Use the file that prompted the setup. If it could not be opened,
+          // check the name before opening it ourselves. An error can arrive after a repair.
+          beforeError = pending.making && pending.replacing !== null ? pending.replacing : await stateIdentity(file);
+        }
+        found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
         // If even opening a missing file failed, allow just the read after setup.
         // Otherwise errors on the old file do not spend the retry of its replacement.
         if (found === NO_FILE_TO_RETRY) {
@@ -161,7 +169,6 @@ export class Keeper {
         if (waited) break;
         const making = pending.making ?? pending.earlier?.values().next().value;
         if (making === undefined) break;
-        if (found === null && !this.#isCancelled) beforeWait = await stateIdentity(file);
         waited = (await making) === worker.identity;
         miss = rechecked && pending.writes === writes ? found : null;
       }
@@ -172,6 +179,7 @@ export class Keeper {
       );
       // Only after a failure can several setups run at once. Any of them may finish first.
       if (pending.making !== undefined) (pending.earlier ??= new Set()).add(pending.making);
+      pending.replacing = found;
       pending.making = ours;
       return await made;
     } finally {
