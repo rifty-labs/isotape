@@ -36,6 +36,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
       - run: cargo test --locked
+      # These machines allow a million mappings, and there the worker does not count its own. Most hosts allow this many.
+      - name: A worker does not run out of the mappings that Linux usually allows
+        timeout-minutes: 5
+        run: |
+          before=$(sysctl -n vm.max_map_count)
+          trap 'sudo sysctl -w "vm.max_map_count=$before"' EXIT
+          sudo sysctl -w vm.max_map_count=65530
+          cargo test --locked -p isotape-worker --test mappings -- --include-ignored
       - name: The fuzz targets build
         run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
       # Looks at no time: that is measured apart, on a quiet machine.

@@ -104,8 +104,9 @@
 //! - Use processor time and memory without a limit. Ending it is the service's part.
 //! - Read what the kernel says about this process in `/proc/self/status`: its memory, user, groups and settings,
 //!   the number of its starter, and how many signals wait for all processes of this user. The worker watches its memory by that.
-//!   It stays one file: `pread64` works for that number only. A process that closes it can have the number for memory of its own instead,
-//!   which it can read anyway.
+//! - Read in `/proc/self/maps` where its own memory lies and which files it has mapped. The worker counts its [mappings](OwnMappings) by that.
+//! - Nothing else can be read with `pread64`: it works for the numbers of these two files only, and for the first only from its beginning.
+//!   A process that closes one of them can have the number for memory of its own instead, which it can read anyway.
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
 //!   number that a filter cannot tell from another one. So two owned processes can signal to each other: one starts and
@@ -148,8 +149,8 @@
 //! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it is one
 //! for each place in the table, which is as large as that of the service.
 //!
-//! The lock is 14 system calls: 3 to open the file with the memory of the process and to try it, 2 to know the
-//! thread, 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
+//! The lock opens and tries the two files of [`OwnMemory`] and [`OwnMappings`], reads the limit for mappings, and makes 11 system calls
+//! more: 2 to know the thread, 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
 //! system call. Calling JavaScript makes none.
 //!
 //! # macOS

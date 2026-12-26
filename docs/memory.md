@@ -610,16 +610,19 @@ counts as if `malloc` had taken it already. So the marks for [its addresses](#ho
 same happens at them: first the process takes no more runs and is replaced, then small buffers are refused, and last all
 runs end with `'process-memory'`. [What that means for neighbours](neighbours.md#by-the-addresses-for-buffers).
 
-With 65,530 the process is replaced when all but `malloc` has about 43,000 of them if one program runs, or 31,000 if 64
-do, and less if `malloc` has taken much. Its runs end at 15,000 more. In our tests, with limits of 44,000 to 52,000, 20 and 55 programs
+With 65,530 the process is replaced when WebAssembly, holes in heaps, [shared bytes](api.md#shared-bytes) and all else but
+`malloc` and larger buffers have about 43,000 of them if one program runs, or 31,000 if 64 do: for each program, room is
+kept for the larger buffers it may take. It is less if `malloc` has taken much. The runs end at 15,000 more. In our tests, with limits of 44,000 to 52,000, 20 and 55 programs
 that took all they could at once stayed more than 6,000 below.
 
 - **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million. Programs cannot reach that,
-  so from 200,000 on isotape does not count.
+  so from 200,000 on isotape does not count while programs run.
 - **With much less than 65,530** processes are replaced early, below about 40,000 with many programs even if those do
-  nothing special. Raise it then.
+  nothing special. Below about 23,000 with 64 programs, or 8,000 with one, all runs that last a tenth of a
+  second end with `'process-memory'`. Raise it then.
 - **If the worker cannot read the limit,** as in a service of systemd with `ProcSubset=pid`, it takes it for 65,530.
-- **Mappings of your own count, too:** each run maps each of its [shared bytes](api.md#shared-bytes).
+- **What your service sends counts, too:** each run maps each of its shared bytes, so 50 runs with 700 each are enough to
+  have the process replaced.
 - **macOS has no such limit,** and nothing is counted there.
 
 ## What is working memory?

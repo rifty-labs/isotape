@@ -284,10 +284,12 @@ const SOON: Duration = Duration::from_millis(50);
 /// thread that also ends programs whose time is over. So it must be fast, and neither wait nor panic. If it fails, the process ends as
 /// [`start_v8`](crate::start_v8) says.
 ///
-/// When it is not far to `most`, the process takes no more runs, and before it is reached all programs end with the limit
-/// `process-memory-of-all`: nobody can say whose doing it is. Without this call V8 ends the process when the system refuses it a mapping.
+/// When it is not far to `most`, [`Outlet::worn_out`](crate::Outlet::worn_out) comes, and before it is reached all programs end with the
+/// limit `process-memory`, or `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the
+/// process when the system refuses it a mapping.
 ///
-/// If `most` is so high that programs cannot reach it, `count` is never asked. On macOS there is no such limit: do not call this there.
+/// If `most` is so high that programs cannot reach it, `count` is never asked, and neither without the feature `ptrcomp`. On macOS there is no
+/// such limit: do not call this there.
 ///
 /// ```
 /// isotape_core::start_v8(|why| {
@@ -364,7 +366,8 @@ fn can_come(used: usize, large: usize, runs: usize) -> usize {
 /// By how much the marks have to come earlier, so that all fits into `most`: as if `malloc` had taken already what the others have too
 /// many of.
 fn earlier(there: usize, can_come: usize, most: usize) -> usize {
-    /// For what comes until the next look, and until all programs have stopped.
+    /// For what comes until the next look, and until all programs have stopped. Also for the larger buffers of runs that begin meanwhile, and
+    /// of isolates that have no run yet or no more: 192 mappings each if they take all they may.
     const SPARE: usize = 4096;
     let too_many = (there + can_come + SPARE).saturating_sub(most);
     (too_many.div_ceil(FOR_A_PIECE) * PIECE).min(POOL)
@@ -372,7 +375,7 @@ fn earlier(there: usize, can_come: usize, most: usize) -> usize {
 
 /// The mappings of larger buffers, of all programs.
 static LARGE: AtomicUsize = AtomicUsize::new(0);
-/// The same, but for the first [`FEW`] of each program.
+/// The same without the first [`FEW`] of each program.
 static SHARED: AtomicUsize = AtomicUsize::new(0);
 
 /// As many has a program that is alone. If there are several, each can have an equal part, and [`FEW`] in any case, also when others have
@@ -1317,6 +1320,7 @@ pub(crate) mod tests {
         let looks_twice = || {
             let before = LOOKS.load(Ordering::Relaxed);
             while LOOKS.load(Ordering::Relaxed) < before + 2 {
+                assert!(said.try_recv().is_err(), "one has ended");
                 std::thread::yield_now();
             }
         };
@@ -1326,7 +1330,11 @@ pub(crate) mod tests {
             try { for (;;) { new ArrayBuffer(900_000); await wait(); } } catch (error) { globalThis.is = error.name; }
             export default is;",
         );
-        looks_twice();
+        // One that has not begun by then would go back.
+        while crate::watchdog::how_many_wait() < 2 {
+            assert!(said.try_recv().is_err(), "one has ended");
+            std::thread::yield_now();
+        }
         // As many as programs had that took all they could: `malloc` can still have all it may.
         THERE.store(12_000, Ordering::Relaxed);
         looks_twice();

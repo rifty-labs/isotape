@@ -150,7 +150,8 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Also comes because of the [memory of the process](crate::bound_process): among strangers when it is not far to the bound,
     /// and in any case before all programs have to stop. And when half of the 16 GiB of addresses are taken that V8 has for its own
-    /// blocks and for buffers of up to 960 KiB: it gives back only those of its own large blocks. Nobody knows then whose doing it is, and `by` is 0.
+    /// blocks and for buffers of up to 960 KiB: it gives back only those of its own large blocks. Sooner if the
+    /// [mappings](crate::bound_mappings) get short. Nobody knows then whose doing it is, and `by` is 0.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did

@@ -748,8 +748,8 @@ A tenant's first run of a text in a process adds one there, with nothing to wait
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below
-64 KiB and find room in the pipe. The end of the run takes along what is still held, unless its own buffer has more than
-64 KiB: then it goes alone, after them. If the program goes on
+64 KiB and find room in the pipe. The end of the run goes along with what is still held if it is short itself, has no more than 64 KiB of
+memory, and finds room beside them. Else it goes alone, after them. If the program goes on
 without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
 reads together wake their program once, or twice if the program reads itself and one read of the pipe does not bring them

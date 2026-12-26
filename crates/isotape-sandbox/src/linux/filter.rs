@@ -281,7 +281,8 @@ fn rules(own_pid: libc::pid_t, own_status: c_int, own_maps: Option<c_int>) -> Ve
         (libc::SYS_getrandom, Allow),
         // How much memory this process has, from a file that was opened before the lock. The kernel writes it anew
         // for whoever reads from its beginning, and `read` alone comes there only once. And how many mappings, from
-        // another one that is longer than one call gives.
+        // another one that is longer than one call gives. If the worker does not count those, it closes that file, and the
+        // number can stand for another one: `read` is open for each.
         (
             libc::SYS_pread64,
             AllowIf(
