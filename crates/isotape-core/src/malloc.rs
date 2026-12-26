@@ -58,7 +58,7 @@ use crate::choose::{self, Holds};
 use crate::code::Code;
 use crate::isolate::AtWork;
 use crate::outcome::Limit;
-use crate::{counts, engine, isolate, process, watchdog};
+use crate::{addresses, counts, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -384,6 +384,7 @@ impl Account {
         if is_new || total > PROCESS_STOP_AT && total - bytes <= PROCESS_STOP_AT {
             watchdog::wake();
         }
+        addresses::say_if_new();
     }
 
     fn take_off(&self, bytes: usize) {
@@ -1276,6 +1277,32 @@ pub(crate) fn install() -> bool {
 pub(crate) fn cache_per_thread() -> bool {
     static WORKS: OnceLock<bool> = OnceLock::new();
     *WORKS.get_or_init(source::cache_per_thread)
+}
+
+/// Whether we see how much of the addresses is taken that all blocks of the process come from. Once per process, after
+/// [`cache_per_thread`].
+pub(crate) fn finds_pool() -> bool {
+    static FINDS: OnceLock<bool> = OnceLock::new();
+    *FINDS.get_or_init(source::finds_pool)
+}
+
+/// The addresses that all blocks come from, how many of them are taken, and the largest block that keeps its own for ever. See
+/// [`addresses`].
+pub(crate) use source::{LARGEST_BLOCK, POOL, pool_used};
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) use source::{pool_taken, pool_used_by_others};
+
+/// For tests: as if so much more was taken.
+#[cfg(test)]
+pub(crate) static PRETENDED_OF_POOL: AtomicUsize = AtomicUsize::new(0);
+
+/// A block for `libc::free`, or null where `malloc` would end the process. With zeros in it if `is_zeroed`.
+pub(crate) fn block_or_null(len: usize, is_zeroed: bool) -> *mut c_void {
+    if is_zeroed {
+        source::zeroed_or_null(len)
+    } else {
+        source::unwritten_or_null(len)
+    }
 }
 
 /// A thread empties its cache before it frees one block more than this many, if it is not one [for runs](empties_by_itself).

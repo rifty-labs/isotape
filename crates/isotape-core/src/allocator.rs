@@ -3,9 +3,11 @@
 //! `RangeError`.
 
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use crate::addresses::{self, Taken};
 use crate::malloc;
 use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 
@@ -15,8 +17,7 @@ use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 // be granted.
 const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 
-/// The most one buffer can hold. `malloc` here is the one that comes with V8, and that ends the
-/// process when it is asked for about 2 GiB at once, whatever the system has.
+/// The most one buffer can hold. V8's own `malloc` does not go further.
 const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 
 pub(crate) struct Budget {
@@ -25,6 +26,7 @@ pub(crate) struct Budget {
     /// All that was given back so far. Beside `used`, which is written then anyway.
     let_go: AtomicUsize,
     refusal: Refusal,
+    taken: Taken,
     /// Buffers in pages of their own, and the addresses reserved for them. See `pages`.
     paged_buffers: AtomicUsize,
     addresses: AtomicUsize,
@@ -105,6 +107,7 @@ impl Budget {
             used: AtomicUsize::new(0),
             let_go: AtomicUsize::new(0),
             refusal: Refusal::default(),
+            taken: Taken::default(),
             paged_buffers: AtomicUsize::new(0),
             addresses: AtomicUsize::new(0),
             had_paged_buffer: AtomicBool::new(false),
@@ -212,14 +215,20 @@ impl Budget {
         self.addresses.fetch_sub(len, Ordering::Relaxed);
     }
 
-    fn allocate(&self, len: usize, get: impl FnOnce(usize) -> *mut c_void) -> *mut c_void {
+    /// Memory for a buffer, or null.
+    fn allocate(&self, len: usize, is_zeroed: bool) -> *mut c_void {
+        let is_last = self.refusal.is_last();
         if !self.reserve(len) {
-            return std::ptr::null_mut();
+            return ptr::null_mut();
         }
         // The budget counts it.
-        let data = malloc::uncounted(|| get(len.max(1)));
+        let data = malloc::uncounted(|| addresses::allocate(&self.taken, len.max(1), is_zeroed));
         if data.is_null() {
-            self.release(len);
+            self.used.fetch_sub(len, Ordering::Relaxed);
+            // V8 does the same as if it was over the limit.
+            if !is_last {
+                self.refused();
+            }
         }
         data
     }
@@ -249,24 +258,18 @@ fn add_up_to(count: &AtomicUsize, more: usize, limit: usize) -> bool {
 /// An allocator for one isolate, bounded by `budget`.
 pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
     unsafe extern "C" fn allocate(budget: &Budget, len: usize) -> *mut c_void {
-        // SAFETY: `calloc` returns zeroed memory or null for any size up to `LARGEST_BUFFER`.
-        budget.allocate(len, |size| unsafe { libc::calloc(size, 1) })
+        budget.allocate(len, true)
     }
     unsafe extern "C" fn allocate_uninitialized(budget: &Budget, len: usize) -> *mut c_void {
         // V8 fills these itself before the program can read them, and we have found no place where it leaves a gap. If a
         // later one does, a program would read there what the process had in this memory before. That is its own
         // tenant's, unless tenants share the process: then the zeros are worth their time.
-        if budget.gives_zeros.load(Ordering::Relaxed) {
-            // SAFETY: as in `allocate`, whose requirements are the same.
-            return unsafe { allocate(budget, len) };
-        }
-        // SAFETY: `malloc` takes any size up to `LARGEST_BUFFER`. Whoever asked fills it before anybody reads it,
-        // or gives it back unread.
-        budget.allocate(len, |size| unsafe { libc::malloc(size) })
+        // Whoever else asked fills it before anybody reads it, or gives it back unread.
+        budget.allocate(len, budget.gives_zeros.load(Ordering::Relaxed))
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
         // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
-        unsafe { libc::free(data) };
+        unsafe { addresses::free(&budget.taken, data, len.max(1)) };
         budget.release(len);
     }
     unsafe extern "C" fn drop_handle(budget: *const Budget) {

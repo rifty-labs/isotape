@@ -20,3 +20,25 @@ pub(super) fn empty_cache() {}
 
 pub(crate) const KEPT_BY_A_THREAD: usize = 0;
 pub(crate) const HELPERS_KEEP: usize = 0;
+
+/// Nobody knows how the system arranges its blocks. It does not end the process when it has no more.
+pub(crate) const POOL: usize = usize::MAX;
+pub(crate) const LARGEST_BLOCK: usize = usize::MAX;
+
+pub(super) fn finds_pool() -> bool {
+    true
+}
+
+pub(crate) fn pool_used() -> usize {
+    0
+}
+
+pub(super) fn zeroed_or_null(len: usize) -> *mut c_void {
+    // SAFETY: plain use of the function of C.
+    unsafe { libc::calloc(len, 1) }
+}
+
+pub(super) fn unwritten_or_null(len: usize) -> *mut c_void {
+    // SAFETY: as above.
+    unsafe { libc::malloc(len) }
+}

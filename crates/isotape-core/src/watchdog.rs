@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::addresses;
 use crate::code;
 use crate::control::Look;
 use crate::garbage;
@@ -235,7 +236,13 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let (process, worn_out) = looked.map_or((None, None), |looked| {
         process::act(looked, &accounts, watched.began, now)
     });
-    let worn_out = watched.runs.first().cloned().zip(worn_out);
+    // Only somebody who runs can say it.
+    let worn_out = watched.runs.first().and_then(|run| {
+        let of_addresses = addresses::news().map(|all_go| WornOut { all_go });
+        let all_go = |worn_out: &WornOut| worn_out.all_go;
+        let worst = worn_out.into_iter().chain(of_addresses).max_by_key(all_go);
+        Some((run.clone(), worst?))
+    });
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();

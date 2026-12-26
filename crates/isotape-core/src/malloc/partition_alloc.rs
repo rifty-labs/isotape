@@ -451,6 +451,139 @@ pub(super) fn empty_cache() {
     thread_cache::empty();
 }
 
+/// The addresses that all blocks of the process come from. PartitionAlloc takes them in pieces of 2 MiB and keeps each for ever,
+/// but for those of a block larger than [`LARGEST_BLOCK`], which go with it. When there are none left it ends the process.
+mod pool {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    // This reads a number in the middle of a struct of PartitionAlloc's.
+    const _: () = assert!(
+        crate::engine::is_v8([15, 8, 62, 113]),
+        "another V8. If you did not want one, docs/v8-bump.md says under `A build has another V8` where it can come from. Else look whether `POOL`, `PIECE`, `LARGEST_BLOCK` and `TOTALS_AT` here are still those of its PartitionAlloc, see docs/v8-bump.md, then change the numbers"
+    );
+
+    /// `kPoolMaxSize` in `partition_alloc_public_constants.h`.
+    pub(crate) const POOL: usize = 16 << 30;
+    /// `kSuperPageSize` in `partition_alloc_constants.h`.
+    const PIECE: usize = 2 << 20;
+    /// `kMaxBucketSize` in `bucket_lookup.h`, without what PartitionAlloc has at the end of a block for itself.
+    pub(crate) const LARGEST_BLOCK: usize = 960 * 1024 - 16;
+
+    /// `total_size_of_super_pages_` and `total_size_of_direct_mapped_pages_` in `partition_root.h`, one after the other: the addresses
+    /// that a partition has now, in bytes. The machine code of `PartitionRoot::OutOfMemory` begins with reading the two, and shows
+    /// where they are.
+    type Totals = [AtomicUsize; 2];
+    const TOTALS_AT: usize = if cfg!(target_os = "macos") {
+        0x19a0
+    } else {
+        0x1960
+    };
+
+    /// `kBRPPoolHandle` in `partition_alloc_public_constants.h`: the pool of a partition that counts references, as ours does.
+    const OURS: u32 = 2;
+    /// `std::bitset<8192>`.
+    type Pieces = [u64; POOL / PIECE / 64];
+
+    unsafe extern "C" {
+        /// `allocator_shim::internal::PartitionAllocMalloc::Allocator(size_t)`
+        #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc9AllocatorEm"]
+        fn root(index: usize) -> *mut c_void;
+        /// `allocator_shim::internal::PartitionAllocMalloc::OriginalAllocator(size_t)`: the partition that was there from the start, or null.
+        #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc17OriginalAllocatorEm"]
+        fn first_root(index: usize) -> *mut c_void;
+        /// `partition_alloc::internal::AddressPoolManager::GetInstance()`
+        #[link_name = "_ZN15partition_alloc8internal18AddressPoolManager11GetInstanceEv"]
+        fn pools() -> *mut c_void;
+        /// `partition_alloc::internal::AddressPoolManager::GetPoolUsedSuperPages(pool_handle, std::bitset<8192>&)`
+        #[link_name = "_ZN15partition_alloc8internal18AddressPoolManager21GetPoolUsedSuperPagesENS0_11pool_handleERNSt4__Cr6bitsetILm8192EEE"]
+        fn read_pieces(pools: *mut c_void, pool: u32, pieces: *mut Pieces);
+        /// `allocator_shim::UncheckedAlloc(size_t)`: null where `malloc` ends the process.
+        #[link_name = "_ZN14allocator_shim14UncheckedAllocEm"]
+        fn alloc_unchecked(len: usize) -> *mut c_void;
+        /// `allocator_shim::UncheckedCalloc(size_t, size_t)`
+        #[link_name = "_ZN14allocator_shim15UncheckedCallocEmm"]
+        fn calloc_unchecked(count: usize, len: usize) -> *mut c_void;
+    }
+
+    /// Those of the partition that all blocks come from. Set once, by [`finds`].
+    static TOTALS: AtomicPtr<Totals> = AtomicPtr::new(ptr::null_mut());
+
+    /// How many bytes of the pool are taken, by whomever. No lock, and no call.
+    pub(crate) fn used() -> usize {
+        // SAFETY: null, or set by `finds` to numbers of a partition, which is never freed. Others only write to them as to atomics.
+        let used = unsafe { TOTALS.load(Ordering::Relaxed).as_ref() }.map_or(0, sum);
+        #[cfg(test)]
+        let used = used + super::super::PRETENDED_OF_POOL.load(Ordering::Relaxed);
+        used
+    }
+
+    fn sum(totals: &Totals) -> usize {
+        // One of them can be from before and the other from after. They are for marks that are far apart.
+        let [normal, large] = totals.each_ref().map(|total| total.load(Ordering::Relaxed));
+        normal.wrapping_add(large)
+    }
+
+    /// What the pool itself says, which takes its lock.
+    pub(crate) fn taken() -> usize {
+        let mut pieces: Pieces = [0; _];
+        // SAFETY: fills the bits, which are as many as in the declaration.
+        unsafe { read_pieces(pools(), OURS, &mut pieces) };
+        let count: u32 = pieces.iter().map(|some| some.count_ones()).sum();
+        count as usize * PIECE
+    }
+
+    fn totals_of(root: *mut c_void) -> *mut Totals {
+        root.wrapping_byte_add(TOTALS_AT).cast()
+    }
+
+    /// What the partition has that was there from the start: some blocks from before [`thread_cache::switch_on`](super::thread_cache::switch_on),
+    /// and none after. So [`used`] leaves it out.
+    pub(crate) fn used_by_others() -> usize {
+        // SAFETY: gives out a pointer that it keeps, or null.
+        let first = unsafe { first_root(0) };
+        if first.is_null() {
+            return 0;
+        }
+        // SAFETY: as in `finds`.
+        unsafe { sum(&*totals_of(first)) }
+    }
+
+    /// Whether the numbers are where we look for them: then the partitions have together what the pool says is taken. Once,
+    /// after `thread_cache::switch_on`, which changes the partition.
+    pub(in super::super) fn finds() -> bool {
+        // SAFETY: gives out a pointer that it keeps.
+        let now = totals_of(unsafe { root(0) });
+        let is_so = || {
+            // SAFETY: the struct is far longer than `TOTALS_AT` in the version above, aligned to more than a number, and never freed.
+            let ours = unsafe { sum(&*now) };
+            ours > 0 && ours.wrapping_add(used_by_others()) == taken()
+        };
+        // Another thread, if there is one, can take a piece between the two.
+        let finds = (0..100).any(|_| is_so());
+        if finds {
+            TOTALS.store(now, Ordering::Relaxed);
+        }
+        finds
+    }
+
+    pub(in super::super) fn zeroed_or_null(len: usize) -> *mut c_void {
+        // SAFETY: plain use of a `calloc`.
+        unsafe { calloc_unchecked(1, len) }
+    }
+
+    pub(in super::super) fn unwritten_or_null(len: usize) -> *mut c_void {
+        // SAFETY: plain use of a `malloc`.
+        unsafe { alloc_unchecked(len) }
+    }
+}
+
+pub(crate) use pool::{LARGEST_BLOCK, POOL, used as pool_used};
+pub(super) use pool::{finds as finds_pool, unwritten_or_null, zeroed_or_null};
+#[cfg(test)]
+pub(crate) use pool::{taken as pool_taken, used_by_others as pool_used_by_others};
+
 /// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
 /// each. All that is said about full caches follows from this.
 /// `kDefaultLargeSizeThreshold`, `kDefaultMultiplier` and `SetGlobalLimits` in `thread_cache.h` and `.cc`. On macOS we ask

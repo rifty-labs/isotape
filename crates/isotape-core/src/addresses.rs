@@ -1,0 +1,445 @@
+//! Where buffers lie, and how much of the addresses of the process they take. Memory is bounded elsewhere. This is about places,
+//! which can run out while next to nothing is in them.
+//!
+//! **Buffers of up to 960 KiB** come from V8's `malloc`. It has 16 GiB of addresses for the whole process, in pieces of 2 MiB,
+//! and it gives a piece back never: only the pages in it. When there is none left, whoever asks next ends the process: V8 itself,
+//! or we. So long before that
+//!
+//! - from [`NO_MORE_RUNS`] on the process takes no more runs, and it is replaced when those that are there have ended;
+//! - from there to [`NO_MORE_BUFFERS`] is for the programs that are still there, for each the same [part](part_of_the_rest). Whoever has
+//!   used up its own gets no more such buffers, and the others do not notice;
+//! - the rest is for V8 itself and for the service, whose blocks nobody can refuse. If it comes to [`ALL_GO`], the programs have
+//!   to stop, with the limit for the memory of the process.
+//!
+//! **Larger ones** have a [mapping](Mapping) of their own, which is gone with the buffer. Of those a system can have a limit, too: Linux often
+//! allows a process 65,530.
+//!
+//! Who is refused gets a `RangeError`, as for a buffer over the limit.
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+use crate::malloc::{self, POOL};
+use crate::{process, watchdog};
+
+const NO_MORE_RUNS: usize = POOL / 2;
+const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
+/// Between this and the end is as much as all programs together may have of V8's working memory before they are lost.
+const ALL_GO: usize = POOL / 16 * 13;
+
+/// What the buffers of one program have taken.
+#[derive(Default)]
+pub(crate) struct Taken {
+    /// Of the addresses of `malloc`, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts, and a piece that another thread takes
+    /// at the same moment can be in here, too.
+    of_the_rest: AtomicUsize,
+    /// Mappings that are there now.
+    mappings: AtomicUsize,
+}
+
+/// Memory for a buffer, or null. With zeros in it if `is_zeroed`.
+pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_void {
+    if len > malloc::LARGEST_BLOCK {
+        return map(taken, len);
+    }
+    let used = malloc::pool_used();
+    if used < NO_MORE_RUNS {
+        // The hot path: that was two loads.
+        return malloc::block_or_null(len, is_zeroed);
+    }
+    allocate_of_the_rest(taken, used, || malloc::block_or_null(len, is_zeroed))
+}
+
+/// # Safety
+///
+/// `data` came from [`allocate`] for the same `taken` and `len`, and nobody uses it any more.
+pub(crate) unsafe fn free(taken: &Taken, data: *mut c_void, len: usize) {
+    if len > malloc::LARGEST_BLOCK {
+        // SAFETY: the caller's word. `allocate` maps what is longer.
+        unsafe { Mapping::of(len).give_back(data) };
+        is_unmapped(taken);
+    } else {
+        // SAFETY: the caller's word. `allocate` has it from `malloc`.
+        unsafe { libc::free(data) };
+    }
+}
+
+#[cold]
+fn allocate_of_the_rest(
+    taken: &Taken,
+    used: usize,
+    get: impl FnOnce() -> *mut c_void,
+) -> *mut c_void {
+    say_if_new();
+    if used >= NO_MORE_BUFFERS || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest() {
+        return ptr::null_mut();
+    }
+    let block = get();
+    let more = malloc::pool_used().saturating_sub(used);
+    if more > 0 {
+        taken.of_the_rest.fetch_add(more, Ordering::Relaxed);
+    }
+    block
+}
+
+/// How much each program may take from [`NO_MORE_RUNS`] on. For the most programs that were there since: else one that waits until others
+/// have ended could have their parts, and one that is still there not its own.
+fn part_of_the_rest() -> usize {
+    static MOST: AtomicUsize = AtomicUsize::new(1);
+    let runs = process::runs();
+    let most = MOST.fetch_max(runs, Ordering::Relaxed).max(runs);
+    (NO_MORE_BUFFERS - NO_MORE_RUNS) / most
+}
+
+/// What the service has heard: 0, or one of these.
+static SAID: AtomicU8 = AtomicU8::new(0);
+const WORN_OUT: u8 = 1;
+const ALL_HAVE_TO_GO: u8 = 2;
+
+fn stage() -> u8 {
+    match malloc::pool_used() {
+        ALL_GO.. => ALL_HAVE_TO_GO,
+        NO_MORE_RUNS.. => WORN_OUT,
+        _ => 0,
+    }
+}
+
+/// Wakes the watchdog if it has something to say. Can be called inside `malloc`.
+pub(crate) fn say_if_new() {
+    if stage() > SAID.load(Ordering::Relaxed) {
+        watchdog::wake();
+    }
+}
+
+/// For the watchdog, once for each step: the process takes no more runs. `Some(true)` if those that are there have to stop, too.
+pub(crate) fn news() -> Option<bool> {
+    let stage = stage();
+    (stage > SAID.fetch_max(stage, Ordering::Relaxed)).then_some(stage == ALL_HAVE_TO_GO)
+}
+
+// Mappings.
+
+static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// As long as there are fewer in all, nobody is asked how many of them are its own.
+const PLENTY: usize = 4096;
+/// Past that a program can have this many, divided by the programs that run.
+const MOST_OF_ONE: usize = 8192;
+/// All together, but for the first [`FEW`] of each program. With those a process of 64 programs has 20,480. The system counts two for each: the
+/// memory, and the closed pages around it. That leaves room for the isolates, which have some 300 each.
+const MOST_OF_ALL: usize = 16 * 1024;
+const FEW: usize = 64;
+
+/// Whether a program that has `own` mappings can have one more.
+fn may_map(own: usize, all: usize, runs: usize) -> bool {
+    own < FEW || all < PLENTY || all < MOST_OF_ALL && own < MOST_OF_ONE / runs.max(1)
+}
+
+fn map(taken: &Taken, len: usize) -> *mut c_void {
+    let own = taken.mappings.fetch_add(1, Ordering::Relaxed);
+    let all = MAPPINGS.fetch_add(1, Ordering::Relaxed);
+    let data = if may_map(own, all, process::runs()) {
+        Mapping::of(len).take()
+    } else {
+        ptr::null_mut()
+    };
+    if data.is_null() {
+        is_unmapped(taken);
+    }
+    data
+}
+
+fn is_unmapped(taken: &Taken) {
+    MAPPINGS.fetch_sub(1, Ordering::Relaxed);
+    taken.mappings.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Pages for one buffer with a closed one before and behind them: if V8 ever reads or writes past the end of a buffer, that ends the process and
+/// does not reach the next one. V8's `malloc` does the same for blocks of that size.
+#[derive(Clone, Copy)]
+struct Mapping {
+    page: usize,
+    /// Of the pages in the middle.
+    open: usize,
+}
+
+impl Mapping {
+    /// `len` is no more than a buffer can have, so the sums do not overflow.
+    fn of(len: usize) -> Self {
+        // SAFETY: asks for a number, and does not fail for this one.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        Self {
+            page,
+            open: len.next_multiple_of(page),
+        }
+    }
+
+    fn all(self) -> usize {
+        self.open + 2 * self.page
+    }
+
+    /// The first byte of the open pages, or null if the system has none. They are full of zeros.
+    fn take(self) -> *mut c_void {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: new pages at a place that the system chooses, so nobody else's change.
+        let start =
+            unsafe { libc::mmap(ptr::null_mut(), self.all(), libc::PROT_NONE, flags, -1, 0) };
+        if start == libc::MAP_FAILED {
+            return ptr::null_mut();
+        }
+        let data = start.wrapping_byte_add(self.page);
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: the pages in the middle of our new ones.
+        if unsafe { libc::mprotect(data, self.open, access) } != 0 {
+            // SAFETY: just taken, and nobody has seen them.
+            unsafe { self.give_back(data) };
+            return ptr::null_mut();
+        }
+        data
+    }
+
+    /// # Safety
+    ///
+    /// `data` came from [`take`](Self::take) of an equal one, and nobody uses the pages any more.
+    unsafe fn give_back(self, data: *mut c_void) {
+        let start = data.wrapping_byte_sub(self.page);
+        // SAFETY: the caller's word: these are all pages that `take` got.
+        let done = unsafe { libc::munmap(start, self.all()) };
+        debug_assert_eq!(done, 0, "the system keeps the pages of a buffer");
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "ptrcomp")]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use isotape_protocol::Violation;
+
+    use super::*;
+    use crate::malloc::PRETENDED_OF_POOL;
+    use crate::process::Place;
+    use crate::run::tests::is_alone;
+    use crate::{Limits, Lost, Outlet, Program};
+
+    const PIECE: usize = 2 << 20;
+    const MIB: usize = 1 << 20;
+
+    /// From now on `bytes` are taken, or a little more.
+    fn pretend(bytes: usize) {
+        PRETENDED_OF_POOL.store(0, Ordering::Relaxed);
+        PRETENDED_OF_POOL.store(bytes - malloc::pool_used(), Ordering::Relaxed);
+    }
+
+    /// Whether the memory can be read, without reading it.
+    fn is_open(at: *const c_void) -> bool {
+        let mut pipe = [0; 2];
+        // SAFETY: the system fills the two numbers.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // SAFETY: the system looks whether it can read there, and says no if not.
+        let written = unsafe { libc::write(pipe[1], at, 1) };
+        // SAFETY: both are ours, and closed once.
+        let closed = pipe.map(|end| unsafe { libc::close(end) });
+        assert_eq!(closed, [0; 2]);
+        written == 1
+    }
+
+    #[test]
+    fn blocks_are_counted_where_we_look() {
+        if !is_alone("addresses::tests::blocks_are_counted_where_we_look") {
+            return;
+        }
+        let used = malloc::pool_used;
+        let is_so = || assert_eq!(used() + malloc::pool_used_by_others(), malloc::pool_taken());
+        is_so();
+        let take = |len: usize, count: usize| -> Vec<*mut c_void> {
+            (0..count)
+                .map(|_| malloc::block_or_null(len, true))
+                .collect()
+        };
+        let free = |blocks: Vec<*mut c_void>| {
+            for block in blocks {
+                assert!(!block.is_null());
+                // SAFETY: from `take`, once.
+                unsafe { libc::free(block) };
+            }
+        };
+        // Two of the largest fit into a piece, and pieces stay.
+        let before = used();
+        let blocks = take(malloc::LARGEST_BLOCK, 20);
+        let after = used();
+        assert!((9 * PIECE..=11 * PIECE).contains(&(after - before)));
+        is_so();
+        free(blocks);
+        assert_eq!(used(), after);
+        // What is larger gives back what it has.
+        let blocks = take(malloc::LARGEST_BLOCK + 64, 20);
+        assert_eq!(used(), after + 20 * PIECE);
+        is_so();
+        free(blocks);
+        assert_eq!(used(), after);
+        is_so();
+    }
+
+    #[test]
+    fn a_large_buffer_has_pages_of_its_own_between_closed_ones() {
+        if !is_alone("addresses::tests::a_large_buffer_has_pages_of_its_own_between_closed_ones") {
+            return;
+        }
+        let taken = Taken::default();
+        let used = malloc::pool_used();
+        for len in [malloc::LARGEST_BLOCK + 1, MIB, 3 * MIB + 1] {
+            let data = allocate(&taken, len, false);
+            let Mapping { page, open } = Mapping::of(len);
+            assert!(open >= len && open - len < page);
+            // SAFETY: `len` bytes that are ours.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) };
+            assert!(bytes.iter().all(|byte| *byte == 0), "{len}");
+            bytes.fill(0xaa);
+            let places = [
+                data.wrapping_byte_sub(1),
+                data,
+                data.wrapping_byte_add(open - 1),
+                data.wrapping_byte_add(open),
+            ];
+            assert_eq!(places.map(|at| is_open(at)), [false, true, true, false]);
+            // SAFETY: from `allocate`, once.
+            unsafe { free(&taken, data, len) };
+            assert_eq!(places.map(|at| is_open(at)), [false; 4], "{len}");
+        }
+        // The system has no such range.
+        assert!(allocate(&taken, 1 << 60, true).is_null());
+        assert_eq!(taken.mappings.load(Ordering::Relaxed), 0);
+        assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
+        assert_eq!(malloc::pool_used(), used);
+    }
+
+    #[test]
+    fn whoever_has_many_mappings_is_refused_and_the_others_are_not() {
+        // Alone it can have many, whatever was there before.
+        assert!(may_map(PLENTY, PLENTY, 1) && may_map(MOST_OF_ONE - 1, MOST_OF_ONE, 1));
+        assert!(!may_map(MOST_OF_ONE, MOST_OF_ONE, 1));
+        // One of 8 has taken all that nobody asks about.
+        assert!(!may_map(PLENTY, PLENTY, 8));
+        for own in [0, FEW, MOST_OF_ONE / 8 - 1] {
+            assert!(may_map(own, PLENTY + own, 8), "{own}");
+        }
+        // The first few there are always.
+        assert!(!may_map(FEW, MOST_OF_ALL, 8) && may_map(FEW - 1, MOST_OF_ALL, 8));
+        assert!(may_map(0, 0, 0));
+    }
+
+    /// Each takes all that it gets. As many as there were at the most share what is left, also when only one is still there.
+    #[test]
+    fn nobody_takes_what_is_left_for_another() {
+        if !is_alone("addresses::tests::nobody_takes_what_is_left_for_another") {
+            return;
+        }
+        pretend(NO_MORE_RUNS);
+        let takes_all = |taken: &Taken| {
+            let get = || {
+                PRETENDED_OF_POOL.fetch_add(PIECE, Ordering::Relaxed);
+                ptr::dangling_mut()
+            };
+            let one = || allocate_of_the_rest(taken, malloc::pool_used(), get);
+            (0..).take_while(|_| !one().is_null()).count()
+        };
+        let mut places: Vec<_> = (0..4).map(|_| Place::take(&Limits::default())).collect();
+        let part = (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / 4;
+        let programs: [Taken; 4] = Default::default();
+        for taken in &programs[..3] {
+            assert_eq!(takes_all(taken), part);
+            places.pop();
+            assert_eq!(takes_all(taken), 0);
+        }
+        assert_eq!(takes_all(&programs[3]), part);
+        assert!(malloc::pool_used() >= NO_MORE_BUFFERS);
+        assert_eq!(takes_all(&Taken::default()), 0);
+    }
+
+    struct Says(mpsc::Sender<String>);
+
+    impl Outlet for Says {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            unreachable!("no host functions");
+        }
+        fn leaving(&self, why: Lost) {
+            self.0.send(format!("leaving: {}", why.name())).unwrap();
+        }
+        fn worn_out(&self, by: u32) {
+            self.0.send(format!("worn out by {by}")).unwrap();
+        }
+        fn ended(&self, body: Vec<u8>) {
+            let body = String::from_utf8_lossy(&body);
+            self.0.send(format!("ended: {body}")).unwrap();
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// The whole way of a process whose addresses run out, as its service hears it.
+    #[test]
+    fn a_process_is_replaced_and_its_programs_stop_before_the_addresses_are_used_up() {
+        if !is_alone(
+            "addresses::tests::a_process_is_replaced_and_its_programs_stop_before_the_addresses_are_used_up",
+        ) {
+            return;
+        }
+        let start = |code: &str| {
+            let (says, said) = mpsc::channel();
+            let limits = Limits {
+                cpu_time: Duration::from_secs(60),
+                wall_time: Duration::from_secs(60),
+                ..Limits::default()
+            };
+            let program = Program::new(code).limits(limits).tenant(7);
+            (crate::start(program, Says(says)).unwrap(), said)
+        };
+        let hears = |said: &mpsc::Receiver<String>| said.recv().unwrap();
+        // Takes small buffers until it is refused, says so in its result, and has large ones all the same.
+        const UNTIL_REFUSED: &str = "export default async () => {
+            for (;;) {
+              try { new Uint8Array(5000) } catch (error) {
+                const large = new Uint8Array(3e6).fill(1);
+                return `${error.name}, and ${large.length} bytes`;
+              }
+              await new Promise((done) => setTimeout(done, 1));
+            }
+          }";
+        // It takes no buffer, only what V8 has for itself.
+        const FORMATS: &str = "export default async () => {
+            for (;;) {
+              globalThis.last = new Intl.NumberFormat('de');
+              await new Promise((done) => setTimeout(done, 1));
+            }
+          }";
+        let (_first, of_first) = start(UNTIL_REFUSED);
+        let (_second, of_second) = start(FORMATS);
+        pretend(NO_MORE_RUNS);
+        let either = |wait| {
+            let said = [&of_first, &of_second].map(|said| said.recv_timeout(wait).ok());
+            said.into_iter().flatten().next()
+        };
+        let said = (0..600).find_map(|_| either(Duration::from_millis(50)));
+        assert_eq!(said.as_deref(), Some("worn out by 0"));
+        assert!(
+            start("export default 1")
+                .1
+                .recv()
+                .unwrap()
+                .starts_with("ended: \u{8}"),
+            "one more has begun"
+        );
+        pretend(NO_MORE_BUFFERS);
+        let said = hears(&of_first);
+        assert!(said.contains("RangeError, and 3000000 bytes"), "{said}");
+        pretend(ALL_GO);
+        assert_eq!(hears(&of_second), "worn out by 0");
+        let said = hears(&of_second);
+        // A limit, and that is the memory of the process.
+        assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+    }
+}
