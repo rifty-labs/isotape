@@ -171,7 +171,7 @@ static LEFT: AtomicIsize = AtomicIsize::new(0);
 static LEFT_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
 /// As much as one program may hold. V8 remembers which wrapper it made for an import, and never forgets it: a
-/// program can leave some 6 MiB of that in a moment, see [`MAX_IMPORTS`](crate::wasm::MAX_IMPORTS).
+/// program can leave some 7 MiB of that in a moment, see [`MAX_IMPORTS`](crate::wasm::MAX_IMPORTS).
 const MOST_LEFT: isize = STOP_AT as isize;
 
 /// Whether the process has to be replaced for what programs left.
