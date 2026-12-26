@@ -237,6 +237,16 @@ const attacks: Record<string, () => void> = {
     onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), { stays: true }));
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
+  /** Its first run goes on until it is cancelled. Of any other it says that its program goes on, and that it is back. Never that it takes no more. */
+  "goes on and is back": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) return;
+      ended(run, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.back, run);
+    });
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(3)));
+  },
   /** With its fourth run it loses the programs of the first three, as a real one says it. The fourth goes on until it is cancelled. */
   "loses three": () => {
     send(Kind.hello, 0, writeHello);

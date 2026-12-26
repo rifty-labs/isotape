@@ -92,7 +92,8 @@ A run that was handed back twice, as told below, gets a process that takes no ot
 room](#for-room-in-the-heaps-because-of-a-program-that-goes-on) once, if all runs of its process are of its own tenant
 or no other process can be had, each run of a tenant that has [worn out](#can-a-tenant-wear-out-processes) one of all,
 and for a while each run of a tenant that ever was in one of all that came [past its
-bound](#by-the-memory-of-the-process). Those do not count either.
+bound](#by-the-memory-of-the-process), or that had a program in one of all that [did not
+stop](#by-a-program-that-does-not-stop). Those do not count either.
 
 All processes for runs together are at most the larger of `maxProcesses` and `maxRuns + 1`, and one more with the spare
 process: [the numbers](api.md#processes-and-keepready) are there. If that many exist, a run that needs a new one takes

@@ -7,7 +7,7 @@ interface Entry {
   since: number;
   /** One of its runs had a process to itself since then, stopped, and did not bring that near its bound. */
   ranWell: boolean;
-  /** It has passed the bound alone, or come near it, or had a program that did not stop: it is known, and not one of several. */
+  /** It has passed the bound alone, or come near it, or had a program there that did not stop: it is known, and not one of several. */
   isKnown: boolean;
   /** It was in more than one process of all that passed the bound, or that was lost to a program of it. Under one name nobody can do it every minute. */
   isAgain: boolean;

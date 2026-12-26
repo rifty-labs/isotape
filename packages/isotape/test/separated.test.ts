@@ -11,6 +11,7 @@ import { LATEST_MS, Separated, SOONEST_MS } from "../src/separated.ts";
 import { starterOf } from "./attackers.ts";
 import { watchSteps } from "./holds.ts";
 import { until } from "./processes.ts";
+import { sameNumber } from "./tenants.ts";
 
 const time = { timeout: 60_000 };
 
@@ -335,11 +336,33 @@ for (const maxProcesses of [8, 1]) {
   });
 }
 
+// As a program does that owns the process: it could have each tenant separated that comes.
 test("nobody new comes to a process that has lost a program, also if it never says that it takes no more", time, async (t) => {
-  const { run } = shared(t, "goes on");
-  const [lost, beside] = [run("a"), run("b")];
+  const { pool, run } = shared(t, "goes on and is back");
+  const [owner, lost] = [run("owner"), run("a")];
   assert.equal((await lost.result).status, "limit");
-  assert.notEqual(run("c").process(), beside.process());
+  const next = run("b");
+  assert.notEqual(next.process(), owner.process());
+  assert.equal(next.process()!.isForOne, false);
+  assert.equal(pool.state.turns.separated.size, 1);
+});
+
+test("who loses a program at a limit where nobody else ever was is known", time, async (t) => {
+  const { all, pool, run } = shared(t, "goes on");
+  const { separated } = pool.state.turns;
+  assert.equal((await run("a").result).status, "limit");
+  separated.ranAlone(numberOf("a"), true);
+  assert.ok(separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is free after a minute");
+  await until(() => all().length === 0);
+});
+
+test("one process does not count twice for two tenants that share a number", time, async (t) => {
+  const { pool, run } = shared(t, "too full for three");
+  const { separated } = pool.state.turns;
+  const [a, b] = sameNumber();
+  for (const { result } of [run(a), run(b), run("c")]) assert.equal((await result).status, "limit");
+  separated.ranAlone(numberOf(a), true);
+  assert.ok(!separated.has(numberOf(a), performance.now() + SOONEST_MS + 1000), "it is there for ten minutes");
 });
 
 for (const name of ["loses one, and is too full", "is too full, and loses one"]) {

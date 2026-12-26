@@ -751,11 +751,11 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
       for (const tenant of this.#haveLost) tenants.delete(tenant);
       this.#owner.separate(tenants);
     }
-    const own = this.#tenants.get(run.request.tenant)!.own;
     // In a process of all, a program that has not stopped by its end is lost, and this process with it: docs/protocol.md, "Leaving".
-    if (goesOn && !this.#allHaveToGo && !this.#haveLost.has(own)) {
+    if (goesOn && !this.#allHaveToGo) {
+      const { own } = this.#tenants.get(run.request.tenant)!;
+      if (!this.#haveLost.has(own)) this.#owner.separate([own]);
       this.#haveLost.add(own);
-      this.#owner.separate([own]);
     }
     run.end(message, this.#given === 1);
     // One that was stopped for working memory or machine code was chosen for what it had itself, so nobody has to be kept from it.
