@@ -6,13 +6,14 @@ and are not in isotape: it has no option that turns one of these off.
 **None of this is a valid result of the harness.** The build was not isotape as it is on `main`, and on both platforms
 starts in which something disturbed the machine were counted and kept.
 
-- **macOS arm64:** Apple M2, on power. Commit `33f395ce`; figures with ³ are of `21c54a86`. In most scenarios no start or
-  one or two of 12 were disturbed, but in the first run of an `Isotape` 9 of 12: there others took up to 0.4 of the 8
-  processors, and the harness allows 0.25. The [valid measurement](2026-12-25-macos-arm64-73a85e5c.md) of the same machine
-  says what isotape costs over bare V8.
+- **macOS arm64:** Apple M2, on power. Commit `33f395ce`; figures with ³ are of `21c54a86`. In most scenarios no start
+  or one or two of 12 were disturbed, but in the first run of an `Isotape` 9 of 12: there others took up to 0.4 of the 8
+  processors, and the harness allows 0.25. In single starts of two other scenarios it was up to 0.9. The [valid
+  measurement](2026-12-25-macos-arm64-73a85e5c.md) of the same machine says what isotape costs over bare V8.
 - **Linux x64: a hint only.** Virtual machines of GitHub, with different processors for different scenarios. Three
   series, the last one of commit `33f395ce`. The figures are of the last; where the others say something else, the
-  range is given or a note.
+  range is given or a note. In the first run of an `Isotape`, and where isolates are made one right after another, all 12
+  starts were disturbed.
 - Do not compare the two columns with each other: they are different machines.
 
 "Not measurable" means that the difference is smaller than the distance between the starts. It does not mean that there
@@ -24,7 +25,7 @@ measured with `keepReady: 'nothing'`, so without an isolate made ahead.
 | The sandbox's lock on system calls | A program that has broken out of V8 cannot open files or connections or start programs | not measurable ⁴ | about 6.5 ms for each start of a worker process ¹ |
 | Trying out that lock, [once for each `Isotape`](../../docs/api.md#versions-of-macos) | A macOS on which the lock does not hold is refused | there is none | 3.3 ms of the first run |
 | Counting what V8 takes from `malloc` | A program that makes V8 take much [working memory](../../docs/memory.md#what-is-working-memory) is stopped | 3.5 ms for each start of a worker process; 0.32 MiB for an idle one; 0.05 MiB for a waiting program; `Intl` 4 %, WebAssembly 8 % | 1.2 ms for each start of a worker process ²; 0.04 ms for each new isolate ³; 0.75 MiB for an idle worker process; 0.19 MiB for a waiting program |
-| Wrappers around `JSON` and WebAssembly | A loop over `JSON` can be stopped, and a WebAssembly module that is too large is refused before V8 starts on it | 0.16 to 0.28 ms for each new isolate ⁵; `JSON` 6 to 15 %, WebAssembly 3 to 4 %; 0.01 to 0.03 MiB for a waiting program | 0.09 ms for each new isolate ³ ⁵; 0.24 ms of the first run; `JSON` 7 % ³; 0.03 MiB for a waiting program ³ |
+| Wrappers around `JSON` and WebAssembly | A loop over `JSON` can be stopped, and a WebAssembly module that is too large is refused before V8 starts on it | 0.16 to 0.3 ms for each new isolate ⁵; `JSON` 6 to 15 %, WebAssembly 3 to 4 %; 0.01 to 0.03 MiB for a waiting program | 0.09 ms for each new isolate ³ ⁵; 0.24 ms of the first run; `JSON` 7 % ³; 0.03 MiB for a waiting program ³ |
 | The watchdog | Stops a program whose time is up or that holds too much memory outside the heap, and asks programs that hold much to collect their garbage | not measurable | 5.1 µs for a buffer of 1 MiB (17 %), many made in a row; else not measurable |
 | Shares of the heap's address space | One program does not take the room that the others in its process need | not measurable | not measurable ⁶ |
 | Counting pages of WebAssembly memory and resizable buffers | They count against the program's limit too | not measurable | not measurable ⁶ |
