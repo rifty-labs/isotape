@@ -111,9 +111,11 @@ end of the service still ends it, by way of [the starter](#the-starter).
 and out on 1, an environment of only `TZ` and `LC_ALL`. `isotape-worker serve --shared-process` is for programs of
 several tenants in one process: their clocks go in steps of 0.1 ms, and no run waits for a program that does not stop
 (see "Leaving"). `isotape-worker serve --ahead` is for one tenant that is not there yet: right after its `hello` the
-worker makes an isolate and drops it, so that the first run does not pay for what V8 does once in a process. No code
-runs in that isolate, and messages are taken meanwhile. The service may send it an environment and `load-ahead` then.
-From then on it is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
+worker makes an isolate, so that the first run does not pay for what V8 does once in a process. No code runs in it, and
+messages are taken meanwhile. It stays for the first run, if that has 128 MiB each for heap and buffers, no environment, and may use
+what was made ahead. Otherwise it goes when a run is over, or before if the room is needed. The service may send an environment and
+`load-ahead` then. That environment takes the place of the isolate: it is loaded when that is gone.
+From the moment it is sent one, the process is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
 `--file` after these, descriptor 3 is [the file](#the-file).
 
