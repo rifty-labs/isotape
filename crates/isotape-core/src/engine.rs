@@ -130,6 +130,12 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
              what others do; build isotape with the V8 that `.cargo/config.toml` in its repository names",
         );
     }
+    if !malloc::finds_pool() {
+        die(
+            "the `malloc` of this build of V8 does not say how many of its addresses are taken, so a program could take \
+             all, and that would end the process; build isotape with the V8 that `.cargo/config.toml` in its repository names",
+        );
+    }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");

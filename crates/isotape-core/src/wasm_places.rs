@@ -93,7 +93,7 @@ impl Call {
     }
 
     /// V8 can compile something for each import before it takes the place, and that takes long enough for the free places to be away
-    /// each time.
+    /// each time. One with 1,500 imports was seen to open 215 segments.
     pub(crate) fn instance(imports: usize) -> Self {
         Self {
             places: imports,

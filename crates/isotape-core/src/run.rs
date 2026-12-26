@@ -153,7 +153,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// when no program ran, `leaving` comes instead.
     ///
     /// Also comes because of the [memory of the process](crate::bound_process): among strangers when it is not far to the bound,
-    /// and in any case before all programs have to stop. Nobody knows then whose doing it is, and `by` is 0.
+    /// and in any case before all programs have to stop. And when half of the 16 GiB of addresses are taken that V8 has for its own
+    /// blocks and for buffers of up to 960 KiB: it never gives them back. Nobody knows then whose doing it is, and `by` is 0.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -511,7 +512,9 @@ impl Running {
     fn say_end_and_stay(&self, body: Vec<u8>) {
         // The outlet has a lock that all runs share.
         malloc::uncounted(|| {
-            // Before the outlet: whoever hears of the end may start the next run at once.
+            // Both before the outlet: whoever hears of the end may start the next run at once. If the addresses are used up, that has
+            // to go to another process.
+            watchdog::say_news_of_addresses(self);
             self.claim.release();
             self.outlet.ended(body);
         });
@@ -520,8 +523,12 @@ impl Running {
     /// Nothing of the program is here any more, or so little that the next run need not wait for it.
     pub(crate) fn say_back_if_awaited(&self) {
         if self.is_awaited.swap(false, Ordering::Relaxed) {
-            self.place.is_free();
-            malloc::uncounted(|| self.outlet.back());
+            malloc::uncounted(|| {
+                // As at the end. Its thread went on after that, and can have used them up.
+                watchdog::say_news_of_addresses(self);
+                self.place.is_free();
+                self.outlet.back();
+            });
         }
     }
 
@@ -1246,17 +1253,20 @@ pub(crate) mod tests {
         tenant: u32,
     ) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
         let (said, hears) = mpsc::channel();
-        let running = Arc::new(Running {
+        (running_with(limits, tenant, Line(said)), hears)
+    }
+
+    pub(crate) fn running_with(limits: &Limits, tenant: u32, outlet: impl Outlet) -> Arc<Running> {
+        Arc::new(Running {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
-            outlet: Arc::new(Line(said)),
+            outlet: Arc::new(outlet),
             is_setup: false,
             place: Place::take(limits),
             is_at_work: AtomicBool::new(true),
             is_awaited: AtomicBool::new(false),
-        });
-        (running, hears)
+        })
     }
 
     /// A run that got this isolate and was cancelled before it could begin.
@@ -1923,7 +1933,7 @@ pub(crate) mod tests {
     }
 
     /// The same with another end of the process than to abort, and with what comes before V8 starts.
-    fn is_alone_with(name: &str, die: fn(&str) -> !, first: impl FnOnce()) -> bool {
+    pub(crate) fn is_alone_with(name: &str, die: fn(&str) -> !, first: impl FnOnce()) -> bool {
         const ALONE: &str = "ISOTAPE_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             first();

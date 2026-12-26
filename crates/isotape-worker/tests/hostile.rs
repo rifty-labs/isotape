@@ -733,6 +733,47 @@ fn one_buffer_too_large_for_malloc_is_refused() {
     report.assert_value(r#"[2032,30,["RangeError"],1]"#);
 }
 
+/// <https://github.com/rifty-labs/isotape/issues/414>: V8's `malloc` has 16 GiB of addresses for the whole process, and ends it when
+/// they are used up. Nothing writes to the buffers, so they take no memory.
+#[test]
+fn large_buffers_may_have_more_together_than_malloc_has_addresses() {
+    let report = hostile_job(&Job {
+        buffers_mib: 24 * 1024,
+        ..Job::script(
+            "const all = [];
+             let refused = 0;
+             for (let i = 0; i < 13; i++) {
+               try { all.push(new ArrayBuffer(2000 * 2 ** 20)) } catch (error) { refused += error instanceof RangeError }
+             }
+             const gone = all.splice(0, 6).map((one) => one.transfer(0).byteLength);
+             all.push(new ArrayBuffer(2000 * 2 ** 20), new ArrayBuffer(100));
+             [all.length, refused, gone.length]",
+        )
+    });
+    report.assert_value("[8,1,6]");
+}
+
+/// From 960 KiB on a buffer lies in pages of its own. It takes its bytes along when it moves there or away, and what is new
+/// in it is 0, whoever had the memory before.
+#[test]
+fn a_buffer_keeps_its_bytes_whatever_size_it_takes() {
+    let report = hostile_job(&Job::script(
+        "const KIB = 1024, wrong = [];
+         const sizes = [10, 959 * KIB, 960 * KIB - 8, 960 * KIB - 7, 960 * KIB, 961 * KIB, 3000 * KIB, 5000 * KIB + 1];
+         for (let round = 0; round < 3; round++) for (const from of sizes) for (const to of sizes) {
+           const bytes = new Uint8Array(from);
+           if (bytes.some((byte) => byte !== 0)) wrong.push(['new', from]);
+           bytes.fill(7);
+           const moved = new Uint8Array(bytes.buffer.transfer(to));
+           const kept = Math.min(from, to);
+           if (moved.length !== to || moved.some((byte, i) => byte !== (i < kept ? 7 : 0))) wrong.push([from, to]);
+           moved.fill(9).buffer.transfer(0);
+         }
+         wrong",
+    ));
+    report.assert_value("[]");
+}
+
 #[test]
 fn array_buffers_over_the_limit_throw_a_range_error() {
     for source in [

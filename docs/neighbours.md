@@ -359,8 +359,8 @@ whoever fills it.
 **Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
 process, and it cannot grow. V8 opens it in pieces, some two thousand in all, and nobody can stop V8 once it makes a module or an
 instance. So before that isotape reads how many pieces are open, and adds the most that all modules and instances can
-still open that are being made: a module as many as its functions fill and one more, an instance one for each import. If
-the sum leaves fewer than 64 pieces, or 256 for a larger one, there is no room.
+still open that are being made: a module as many as its functions fill and one more, an instance one for each import. That
+is not only on paper: one with 1,500 was seen to open 215. If the sum leaves fewer than 64 pieces, or 256 for a larger one, there is no room.
 
 **So a module or an instance can be refused because of others:** it is a `RangeError` then. No run ends by that, and isotape
 [replaces the process](#can-a-tenant-wear-out-processes). Before that it waits for the others for about a fifth of a second. That
@@ -402,6 +402,36 @@ ends with it. Whoever filled it may have ended just before the others had to. Wh
   process for each run. Do not let one customer come under many names, or use the default placement.
 
 An honest program can end for this too: [two cases](memory.md#can-an-honest-program-end-for-what-others-left).
+
+### By the addresses for buffers
+
+A process has 16 GiB of addresses for all buffers of up to about 960 KiB and for V8's own blocks. What is taken of them is
+never given back, also when the memory is, but for what V8's own blocks of more than 960 KiB have. Programs can take
+many with little memory in them. Without a rule the process would crash when the last ones are gone. **In
+`'shared-process'` one tenant can use them up for all.** What that costs the others, step by step:
+
+- *When half of them are taken,* the process takes no more runs and is replaced. Those inside go on. The others lose
+  the start of a process, as [before the bound](#by-the-memory-of-the-process).
+- *From then on* each program there has an equal part of the next 4 GiB, with eight at once 512 MiB. One that has used
+  up its part gets a `RangeError` for each new buffer of up to 960 KiB, as long as the 8 GiB are taken, which mostly is
+  until it ends. It takes addresses in pieces of 2 MiB, and **a piece counts for the program that opens it,** also if
+  others use the rest of it. So beside others a program can get fewer buffers out of its part than alone: with buffers
+  of 900 KiB we measured half as many. The buffers of a prepared environment count by their size instead. A piece that
+  V8 takes for itself on another thread at the same moment can count for the program, too: then its part is used up
+  sooner, though much of the 4 GiB is left. An honest program notices only if it uses up its part in the time it has
+  left, or if V8 takes many blocks for itself, for whomever.
+- *If V8's own blocks go on taking them,* which nobody can refuse, all runs of the process end with `'process-memory'`
+  at 13 GiB, and each tenant that had a run there is [separated](#by-the-memory-of-the-process) for a while. So here,
+  too, a hostile tenant can end the runs of all others in its process once, and under new names again.
+
+In the default placement a tenant can do all this only to itself.
+
+**Larger buffers** have addresses of their own and give them back. A program that is alone can have 1,024 of them at a
+time. If there are several, each can have an equal part of that, with eight at once 128. **What each program can have for
+certain is 64,** whatever the others have: one that was there first can keep more than its part until it ends.
+
+**Runs from a [prepared environment](api.md#prepared-environment)** always have room for its buffers, whatever the others
+hold. For that `prepare` takes no environment that leaves more than each program can have for certain.
 
 ### By working memory, machine code or heaps
 
@@ -470,8 +500,8 @@ programs in it need. That is looked at each time a program has made one. If ther
 ones in a full collection, and the program that has just made one pays for that with its `cpuMs`, whoever has opened them. That happens
 without any bad intent too, such as after a program with a very large module is gone. Then the tenant is named that has to answer for
 more pieces than all others together: those that its programs fill, those that are kept for what it is making, those that one of its programs
-waits for just then, and those that its programs have opened beyond what they needed, also the ones that are gone. **If no tenant has that many, none is named,**
-and only the process is replaced.
+waits for just then, and those that its programs have opened beyond what they needed, also the ones that are gone. **If no tenant has that many, the process
+names nobody,** and is only replaced.
 
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there
 are several at that time, and one more for each other tenant that has left more there. A worn-out process says whose
