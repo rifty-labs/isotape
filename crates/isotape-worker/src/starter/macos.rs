@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use isotape_sandbox::Rules;
+
 use super::{NO_ROOM_TO_CHECK, NotShown, WORKS, wait};
 
 /// How often it looks how much memory each worker has.
@@ -155,6 +157,10 @@ impl FirstToEnd {
     }
 }
 
+/// Tells a worker that the rules of its sandbox come first on descriptor 0. To make them takes longer than all else that it does
+/// before its first program.
+pub const RULES: Option<&str> = Some("--rules");
+
 /// The process that says whether this macOS ends a process for what the sandbox forbids: `isotape-worker check`. It stands
 /// between this one and that: what it has to do with other processes ends with it, before any worker is used. Dropped, it is
 /// ended.
@@ -171,15 +177,26 @@ impl Checker {
         Some(Self(program.and_then(|program| {
             Command::new(program)
                 .arg("check")
+                .args(RULES)
                 .env_clear()
                 // As for a worker: Ctrl+C is not for it.
                 .process_group(0)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 // Not that of the starter: the service waits until everybody has closed it, and shows its last line.
                 .stderr(Stdio::null())
                 .spawn()
         })))
+    }
+
+    /// It tries out the rules that the workers have.
+    pub fn hear(&mut self, rules: &Rules) {
+        if let Ok(checker) = &mut self.0
+            && let Some(input) = checker.stdin.take()
+        {
+            // If it has ended, `verdict` says so.
+            let _ = rules.send(input);
+        }
     }
 
     /// Waits until it has said that all is well. Whatever else it says or does is a reason to use no worker.

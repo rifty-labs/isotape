@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::{ptr, thread};
 
 use isotape_sandbox::{
-    Act, Closed, OwnMemory, Unavailable, check, do_and_tell, end_within, try_out,
+    Act, Closed, OwnMemory, Rules, Unavailable, check, do_and_tell, end_within, try_out,
 };
 use mach2::exception_types::{EXC_MASK_BREAKPOINT, EXC_MASK_CRASH};
 use mach2::message::{
@@ -54,6 +54,7 @@ pub fn main() -> ExitCode {
             time_zone,
             cannot_lock,
             wrong_thread,
+            strange_rules,
             fault,
             other_thread,
             trial,
@@ -89,6 +90,7 @@ pub fn main() -> ExitCode {
             what_libraries_do_is_allowed,
             a_new_time_zone_file_is_nothing_to_it,
             what_the_system_lacks_is_said,
+            what_is_no_rules_is_said,
             a_forbidden_call_ends_it_even_if_signals_were_blocked_or_ignored,
             the_log_names_what_was_forbidden,
             this_macos_ends_a_process_for_what_is_forbidden,
@@ -183,7 +185,7 @@ unsafe extern "C" {
 
 // Acts: things a locked process must not be able to do.
 
-/// Runs an act of [`ACTS`], locked or not. Says "done" if it worked.
+/// Runs an act of [`ACTS`], locked in one of [`WAYS`] or not at all. Says "done" if it worked.
 fn act(args: &[String]) {
     let [name, locked, args @ ..] = args else {
         panic!("which act?")
@@ -191,8 +193,16 @@ fn act(args: &[String]) {
     let (_, _, act) = ACTS.iter().find(|(known, _, _)| known == name).unwrap();
     // Made ahead, because a locked process cannot make one.
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    if locked == "locked" {
-        lock(&[socket.as_fd()]);
+    match &locked[..] {
+        "locked" => drop(lock(&[socket.as_fd()])),
+        "locked by sent rules" => {
+            // As the starter makes them, and a worker gets them.
+            let mut sent = Vec::new();
+            Rules::make().send(&mut sent).unwrap();
+            let rules = Rules::receive(&sent[..]).unwrap();
+            lock_by(close(&[socket.as_fd()]), &rules).unwrap();
+        }
+        _ => {}
     }
     say("ready");
     // Dropping it would make the standard library ask, in a debug build, whether it is open.
@@ -201,6 +211,14 @@ fn act(args: &[String]) {
         return say(&error.to_string());
     }
     say("done");
+}
+
+/// How a process can lock itself. What it cannot do then is the same.
+const WAYS: [&str; 2] = ["locked", "locked by sent rules"];
+
+fn lock_by(closed: Closed, rules: &Rules) -> Result<OwnMemory, Unavailable> {
+    // SAFETY: nothing here uses the environment.
+    unsafe { isotape_sandbox::lock_down_by(closed, rules) }
 }
 
 type Does = fn(&UdpSocket, &[String]) -> io::Result<()>;
@@ -445,15 +463,18 @@ fn check_act(name: &str, args: &[&str]) {
 #[track_caller]
 fn check_refused(name: &str, args: &[&str]) {
     let (_, refused, _) = ACTS.iter().find(|(known, _, _)| *known == name).unwrap();
-    let locked = run("act", &[&[name, "locked"], args].concat());
-    if *refused == ERROR || *refused == KILLED_OR_ERROR && locked.signal.is_none() {
-        return locked.assert_ok(&format!("ready\n{ERROR}\n"));
+    for way in WAYS {
+        let locked = run("act", &[&[name, way], args].concat());
+        if *refused == ERROR || *refused == KILLED_OR_ERROR && locked.signal.is_none() {
+            locked.assert_ok(&format!("ready\n{ERROR}\n"));
+            continue;
+        }
+        assert_eq!(
+            (&locked.stdout[..], locked.signal),
+            ("ready\n", Some(libc::SIGKILL)),
+            "{name}, {way}: {locked:?}"
+        );
     }
-    assert_eq!(
-        (&locked.stdout[..], locked.signal),
-        ("ready\n", Some(libc::SIGKILL)),
-        "{name}: {locked:?}"
-    );
 }
 
 fn it_cannot_open_files() {
@@ -1591,6 +1612,33 @@ fn wrong_thread(_: &[String]) {
     say("refused");
 }
 
+/// Rules of the right form that are none, or a part of ours.
+fn strange_rules(args: &[String]) {
+    let mut sent = Vec::new();
+    Rules::make().send(&mut sent).unwrap();
+    let bytes = match &args[0][..] {
+        "zeros" => vec![0; 500],
+        "text" => b"(version 1)(allow default)".to_vec(),
+        "a half" => sent[4..][..sent.len() / 2].to_vec(),
+        how => panic!("{how}"),
+    };
+    let message = [&(bytes.len() as u32).to_le_bytes()[..], &bytes].concat();
+    let rules = Rules::receive(&message[..]).unwrap();
+    match lock_by(close(&[]), &rules) {
+        Ok(_) => say("locked"),
+        Err(error) => say(&format!("{error:?}")),
+    }
+}
+
+/// Nothing is locked by them, and the process hears of it.
+fn what_is_no_rules_is_said() {
+    for how in ["zeros", "text", "a half"] {
+        let end = run("strange_rules", &[how]);
+        assert_eq!(end.code, Some(0), "{how}: {end:?}");
+        assert!(end.stdout.starts_with("Profile("), "{how}: {end:?}");
+    }
+}
+
 fn what_the_system_lacks_is_said() {
     // It cannot lock itself a second time, even if the first sandbox forbids nothing.
     let mut command = Command::new("/usr/bin/sandbox-exec");
@@ -1781,12 +1829,18 @@ fn checks(args: &[String]) {
     let [how, list] = args else {
         panic!("which trials?")
     };
-    let verdict = check(|| command("trial", &[how, list]));
+    let rules = match &list[..] {
+        "made by each" => Rules::MADE_BY_EACH,
+        _ => Rules::make(),
+    };
+    let verdict = check(|| command("trial", &[how, list]), || Ok(rules));
     say(&verdict.map_or_else(|why| why.to_string(), |()| "all is well".into()));
 }
 
 fn this_macos_ends_a_process_for_what_is_forbidden() {
     run("checks", &["real", ""]).assert_ok("all is well\n");
+    // As on a macOS that does not let the starter make the rules.
+    run("checks", &["real", "made by each"]).assert_ok("all is well\n");
 }
 
 /// Each list by itself, and by its name. So no act stands for the list of another one.
