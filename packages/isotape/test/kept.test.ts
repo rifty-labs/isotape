@@ -24,10 +24,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Isotape, type PrepareOptions, type RunResult } from "isotape";
+import { workerBinary } from "../src/binary.ts";
 import { stateOf } from "../src/environment.ts";
 import { Keeper } from "../src/kept.ts";
-import { readPrepareOptions } from "../src/options.ts";
+import { readPoolOptions, readPrepareOptions } from "../src/options.ts";
+import { Pool } from "../src/pool.ts";
 import type { Prepared } from "../src/setup.ts";
+import { Starter } from "../src/starter.ts";
 import { open } from "./open.ts";
 import { workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
@@ -1676,6 +1679,50 @@ for (const state of ["absent", "damaged", "unreadable"]) {
     assert.deepEqual(later.output, all[0]!.output);
   });
 }
+
+test("eviction keeps the setup for its waiters but not for a later call", time, async (t) => {
+  const cacheDirectory = place(t);
+  const worker = workerBinary();
+  // The next write must evict the previous file, whatever the worker's state size.
+  const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker, 1));
+  t.after(() => pool.close(true));
+  const request = readPrepareOptions({ trustedCode: "console.log(Math.random())" });
+  const starts = watchStarts(t);
+  const { writing, proceed } = pauseWrite(t);
+  holdReads(t, 8);
+  const jobs = Array.from({ length: 8 }, () => pool.prepare(request));
+  await writing.promise;
+  const reopening = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { open: openFile } = files;
+  let saved: string | undefined;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (String(path).endsWith(".state")) {
+      saved ??= String(path);
+      if (path === saved) {
+        reopening.resolve();
+        await resume.promise;
+      }
+    }
+    return openFile(path, ...more);
+  });
+  proceed.resolve();
+  await reopening.promise;
+  try {
+    assert.equal(fileIn(cacheDirectory), saved);
+    (await pool.prepare(readPrepareOptions({ trustedCode: "console.log(42)" }))).release();
+    assert.ok(!existsSync(saved!));
+  } finally {
+    resume.resolve();
+  }
+  const all = await Promise.all(jobs);
+  for (const env of all) env.release();
+  assert.equal(starts.length, 2);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(new Set(all.map((env) => env.output)).size, 8);
+  (await pool.prepare(request)).release();
+  assert.equal(starts.length, 3);
+});
 
 test("separate cold misses keep the setup they waited for after two read errors", time, async (t) => {
   const { isotape } = open(t, { cacheDirectory: place(t) });

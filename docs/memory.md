@@ -1039,8 +1039,9 @@ hashing at the start of your service, and a slower first start.
   reads the file again.
 - **When a saved file cannot be read.** If other calls for the same setup are in progress when the pool saves
   the file, it keeps a reference to the state until those calls finish or another write replaces it. A caller that
-  saw a cache miss or shared a failed read before the write can use that result if opening or reading the file fails
-  and the worker build still matches. This holds even when a metadata check or a retry of the shared read failed.
+  saw a cache miss or shared a failed read before the write can use that result if the file has been evicted
+  or a read fails, provided the worker build still matches. This also works after a failed metadata check
+  or a failed retry of the shared read.
   Keeping the reference copies no state bytes. Later calls cannot use the reference or extend its life.
   To decide whether to retry a failed open, the pool also remembers the path, device, inode and creation
   time of the last file it saved. This record holds no state bytes or output.

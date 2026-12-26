@@ -175,18 +175,18 @@ export class Keeper {
         // An ordinary miss or a shared failure can wait for a local repair.
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
-        // A fresh caller can join the retry and turn a lone error into a
-        // shared one. Either way, the original callers keep their setup.
-        if (typeof found === "object") {
-          if (found && !("failed" in found)) return found;
-          if (saved && pending.writes === writes && !this.#isCancelled) {
-            // A moved worker can still have the same build. The file can be
-            // replaced and the pool can close while the program is being hashed.
-            const matches = sameWorker || saved.build === (worker.value ?? await this.#checkedBuild(worker));
-            if (matches && pending.writes === writes && !this.#isCancelled) {
-              return { bytes: saved.bytes, output: { ...saved.output } };
-            }
+        if (found && typeof found === "object" && !("failed" in found)) return found;
+        // A saved file may have been evicted before its waiters could open it.
+        // A file we actually checked and rejected still requires a new setup.
+        if (saved && typeof found !== "string" && pending.writes === writes && !this.#isCancelled) {
+          // A moved worker can still have the same build. The file can be
+          // replaced and the pool can close while the program is being hashed.
+          const matches = sameWorker || saved.build === (worker.value ?? await this.#checkedBuild(worker));
+          if (matches && pending.writes === writes && !this.#isCancelled) {
+            return { bytes: saved.bytes, output: { ...saved.output } };
           }
+        }
+        if (typeof found === "object") {
           writesAtReadError = writes;
           if (found) {
             failedRead = found;

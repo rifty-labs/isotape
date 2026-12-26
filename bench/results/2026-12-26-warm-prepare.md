@@ -221,6 +221,15 @@ two open attempts instead of three and 15 name checks instead of 14. There was n
 result to share and all eight callers ran setup. With a repair by a second pool the same
 group kept the repair in four opens, again with one extra name check.
 
+When another key evicted a file before its waiters could open it, eight equal
+calls ran eight setups on main and one here. The probe used a 700,000-byte
+cache and a state file of about 409,110 bytes. Opening the first key took
+15 attempts on main and three here. The eight callers got separate output
+objects with the same text. A later call ran a fresh setup. With 32 callers
+the setup count fell from 32 on `9e7c66a9` to one, with three opens on both.
+The waiters use the same state reference as after a failed open. No additional
+file check or state copy is needed.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 With eight callers and 512 KiB of setup output, opens fell from eight to one, but both
