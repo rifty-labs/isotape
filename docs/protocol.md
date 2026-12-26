@@ -393,12 +393,12 @@ order to kill comes also when the service sees that a pipe of a worker has close
 whether the worker was killed already, and does not take that for its own doing: `ShdPnd` in `/proc/<pid>/status` has the bit of
 SIGKILL from the moment on in which it is sent to the process until that is waited for. It has not if the signal went to one thread
 alone, as by `tgkill` or for broken memory, which ends the process too: then the reason may be wrong. With `"filled":bytes` beside
-it the worker wanted more than its own [group](#groups) may have, which is so much: `memory.events.local` counts an `oom`. That the first thread has ended
+it the worker wanted more than its own group may have (**Groups**, below), which is so much: `memory.events.local` counts an `oom`. That the first thread has ended
 says nothing of this. A program that has taken over the worker can end that one and go on.
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
-group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no [groups](#groups), and `"group"`: a worker got none of its own.
+group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own.
 They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
@@ -420,7 +420,7 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   number helps also against memory that no number of a process shows, and that the kernel counts for nobody when it chooses: in a container
   with 256 MiB a child filled a file in memory that it did not map. Without 1000 the kernel ended the parent, with it the child.
   It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
-  the one that is ending. [Groups](#groups) of their own for the workers rule that out.
+  the one that is ending. Groups of their own for the workers rule that out.
 - *The starter looks* while there are workers, each time 125 to 250 ms after the last one. How long is left to chance, or a worker
   that a program has taken over could have little whenever it looks. It reads `/proc/<pid>/status`, one file for each. If the first thread
   of a worker has ended, that file says nothing of memory, and the starter ends the worker. An honest one ends with its first thread,
@@ -457,9 +457,8 @@ wait for the next one and do not end. The rest is there so that no honest worker
 `maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less. On Linux the number stands in the file
 that is read for the memory. On macOS it takes one more call for each worker (`proc_pidinfo`). What stays open: between two looks a
 worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is
-refused, which ends that worker. With a [group](#groups) of its own a worker gets 16 more at most, so that the look still finds it.
+refused, which ends that worker. With a group of its own a worker gets 16 more at most, so that the look still finds it.
 
-<a id="groups"></a>
 **Groups.** On Linux each worker gets a group (cgroup v2) of its own with `memory` and `pids`, where the group of the service
 may be divided:
 
