@@ -178,8 +178,15 @@ impl Drop for Counted {
 /// Many threads open and close steps at the same time. So all that the count of a word depends on is in that word.
 pub(crate) struct Shape<const WORDS: usize>([AtomicU64; WORDS]);
 
-/// The lower half of a word says which steps have been open, the upper half which of them are closed in a part.
-const STEPS: usize = 32;
+/// A word has three bits for each step, one behind the other: from 0 whether it has been open, from [`CUT`] whether it is closed in a part, and from
+/// [`WHOLE`] whether all of it is open.
+const STEPS: usize = 21;
+const CUT: usize = STEPS;
+const WHOLE: usize = 2 * STEPS;
+const ALL: u64 = (1 << STEPS) - 1;
+
+/// The words for all heaps.
+pub(crate) const WORDS: usize = (heap::RANGE_BYTES / heap::PIECE).div_ceil(STEPS);
 
 impl<const WORDS: usize> Shape<WORDS> {
     pub(crate) const fn new() -> Self {
@@ -189,7 +196,9 @@ impl<const WORDS: usize> Shape<WORDS> {
     /// From `start` to `end` it is about to be opened. In bytes from where the range starts.
     pub(crate) fn opens(&self, start: usize, end: usize) {
         let steps = start / heap::PIECE..end.div_ceil(heap::PIECE);
-        self.change(steps, |word, bits| (word | bits) & !(bits << STEPS));
+        self.change(steps, |word, bits| {
+            (word | bits | bits << WHOLE) & !(bits << CUT)
+        });
         self.is_cut_at(end);
     }
 
@@ -198,13 +207,15 @@ impl<const WORDS: usize> Shape<WORDS> {
         self.is_cut_at(start);
         self.is_cut_at(end);
         let steps = start.div_ceil(heap::PIECE)..end / heap::PIECE;
-        self.change(steps, |word, bits| word & !(bits << STEPS));
+        self.change(steps, |word, bits| word & !(bits << CUT | bits << WHOLE));
     }
 
     fn is_cut_at(&self, end: usize) {
         if !end.is_multiple_of(heap::PIECE) {
             let step = end / heap::PIECE;
-            self.change(step..step + 1, |word, bit| word | bit << STEPS);
+            self.change(step..step + 1, |word, bit| {
+                (word | bit << CUT) & !(bit << WHOLE)
+            });
         }
     }
 
@@ -218,7 +229,7 @@ impl<const WORDS: usize> Shape<WORDS> {
         {
             let from = steps.start.saturating_sub(i * STEPS);
             let to = (steps.end - i * STEPS).min(STEPS);
-            let bits = u64::from(u32::MAX) >> (STEPS - (to - from)) << from;
+            let bits = ALL >> (STEPS - (to - from)) << from;
             let mut was = word.load(Ordering::Relaxed);
             loop {
                 let is = new(was, bits);
@@ -252,17 +263,18 @@ pub(crate) const SMALLEST_FUNCTION: usize = 104;
 
 /// What these steps count for. V8 also has tables for each isolate, in segments of 64 KiB, and [`isolate_tables`] counts what is open of them before
 /// each collection. What comes until the next one is on the heap until then, and a new segment is right behind one that is open, so it costs one
-/// mapping at the most. For that each step that has been open counts for one more. The 8,192 buffers or objects with a C++ half that
-/// a segment has room for need more than a step, but for some of `Temporal`, and what V8 keeps of those outside counts for far more. Of the smallest functions 2,048 need a little less, see [`SMALLEST_FUNCTION`], and if all
-/// heaps were full of them, the rest would be in [`SPARE`].
+/// mapping at the most. For that each step that is open counts for one more. Not one that V8 has closed in a part: there was a single large
+/// object. The 8,192 buffers or objects with a C++ half that a segment has room for need more than a step, but for some of `Temporal`, and what V8
+/// keeps of those outside counts for far more. Of the smallest functions 2,048 need a little less, see [`SMALLEST_FUNCTION`], and if all heaps
+/// were full of them, the rest would be in [`SPARE`].
 fn for_steps(word: u64) -> usize {
-    ends(word) + (word as u32).count_ones() as usize
+    ends(word) + (word >> WHOLE & ALL).count_ones() as usize
 }
 
 /// At how many places of these steps a mapping can end: before each that has been open, behind it if the next has not, and around what is closed
 /// in a part of one.
 fn ends(word: u64) -> usize {
-    let (open, cut) = (word as u32, (word >> STEPS) as u32);
+    let (open, cut) = (word & ALL, word >> CUT & ALL);
     (open.count_ones() + (open & !(open >> 1)).count_ones() + 2 * cut.count_ones()) as usize
 }
 

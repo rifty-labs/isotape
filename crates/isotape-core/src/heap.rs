@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use crate::allocator::Refusal;
 use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
-use crate::mappings::Shape;
+use crate::mappings::{self, Shape};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
 use crate::wasm_places::{self, Ahead};
@@ -1795,7 +1795,7 @@ fn open_or_promised(steps: u64) -> usize {
 static OPEN: [AtomicU64; RANGE_BYTES / BLOCK] = [const { AtomicU64::new(0) }; RANGE_BYTES / BLOCK];
 
 /// Counts the mappings of the range.
-static SHAPE: Shape<{ RANGE_BYTES / PIECE / 32 }> = Shape::new();
+static SHAPE: Shape<{ mappings::WORDS }> = Shape::new();
 
 /// As many steps as a `u64` has bits.
 const BLOCK: usize = 64 * PIECE;

@@ -58,6 +58,8 @@ impl CallsBack {
 
 impl Drop for CallsBack {
     fn drop(&mut self) {
+        // V8 closes the heap before the tables, and what came since the last look counts with the heap.
+        self.tables.looks();
         // SAFETY: the isolate drops its slots on its own thread, while it is still there.
         let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(self.isolate) };
         isolate.remove_gc_prologue_callback(looks, self.data());
@@ -404,6 +406,29 @@ mod tests {
         assert!(left.upgrade().is_none());
         isolate.low_memory_notification();
         assert_eq!(FULL_ONES.load(Ordering::Relaxed), asked);
+    }
+
+    /// The steps of its heap count for less as soon as V8 closes them.
+    #[test]
+    fn an_isolate_that_goes_counts_what_came_since_the_last_look() {
+        if !is_alone(
+            "isolate_tables::tests::an_isolate_that_goes_counts_what_came_since_the_last_look",
+        ) {
+            return;
+        }
+        let mut its = None;
+        with_webassembly(|scope, _| {
+            evaluate(scope, MANY);
+            evaluate(scope, "globalThis.all = []; many(10, all); 0");
+            let tables = Tables::of(scope);
+            // Nobody has looked meanwhile.
+            tables.counted.set(0);
+            let open = tables.open().iter().sum::<usize>();
+            its = Some((tables, open));
+        });
+        let (tables, open) = its.unwrap();
+        assert!(open > 10, "{open}");
+        assert_eq!(tables.counted.get(), 2 * open);
     }
 
     /// V8 would not, as long as there is room on the heap.

@@ -258,6 +258,59 @@ fn a_process_never_has_more_mappings_than_we_count() {
     }
 }
 
+/// It has a small part of the memory it may have, and nearly all addresses for heaps. No more than a few pages of each array stay open.
+#[cfg(feature = "ptrcomp")]
+#[test]
+fn a_program_that_cuts_its_arrays_short_ends_no_other() {
+    let Ok(length) = std::env::var(CHILD) else {
+        for length in ["20000", "30000"] {
+            alone("a_program_that_cuts_its_arrays_short_ends_no_other", length);
+        }
+        return;
+    };
+    isotape_core::bound_mappings(65_530);
+    let start = |code: &str| {
+        let limits = Limits {
+            cpu_time: Duration::from_secs(600),
+            wall_time: Duration::from_secs(600),
+            ..Limits::default()
+        };
+        let program = Program::new(code).limits(limits).host_function("holds");
+        let (says, said) = mpsc::channel();
+        (isotape_core::start(program, Says(says)).unwrap(), said)
+    };
+    let (other, its) = start("export default (_, { holds }) => holds()");
+    let call = its.recv().unwrap().expect_err("it waits");
+    let (_hostile, said) = start(&format!(
+        "export default async (_, {{ holds }}) => {{
+           const kept = [];
+           for (let i = 0; i < 16000; i++) {{
+             const array = new Array({length}).fill(1.1);
+             array.length = 1;
+             kept.push(array);
+             if (i % 2000 === 1999) for (let j = 0; j < 200; j++) new Array(10000).fill(1.1);
+           }}
+           await holds();
+         }}"
+    ));
+    let (mut most, mut most_counted) = (0, 0);
+    let end = loop {
+        let there = mappings();
+        let counted = isotape_core::mappings().0;
+        most = most.max(there);
+        most_counted = most_counted.max(counted);
+        match said.try_recv() {
+            Ok(end) => break end,
+            Err(gone) => assert_eq!(gone, mpsc::TryRecvError::Empty),
+        }
+    };
+    println!("{length}: {most} mappings, and we count {most_counted}");
+    println!("{:?}", end.map(|it| it.outcome));
+    assert!(most > 10_000, "{most}");
+    other.answer(call, Answer::Value(input(&string("still here"))));
+    its.recv().unwrap().unwrap().assert_value("\"still here\"");
+}
+
 /// Together they would have more than the system allows. Whoever is refused some ends as all others do by then, and not with an error of its own.
 #[cfg(feature = "ptrcomp")]
 #[test]
