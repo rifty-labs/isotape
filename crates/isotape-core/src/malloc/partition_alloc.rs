@@ -716,14 +716,20 @@ mod tests {
     fn nothing_starts_if_blocks_do_not_count() {
         const CHILD: &str = "ISOTAPE_TEST_UNCOUNTED";
         const HEARD: i32 = 7;
-        /// Not 0: on macOS that would be a block of somebody else.
-        unsafe extern "C" fn one(_: *mut c_void, _: Context) -> usize {
-            1
+        static REAL: AtomicPtr<Dispatch> = AtomicPtr::new(ptr::null_mut());
+        /// 0 stays 0: so V8 tells macOS that a block is not its own.
+        unsafe extern "C" fn at_most_one(block: *mut c_void, context: Context) -> usize {
+            // SAFETY: set before anybody can call this, to a table that is never freed.
+            let real = unsafe { &*REAL.load(Ordering::Acquire) };
+            // SAFETY: the same arguments.
+            unsafe { real.size_estimate.expect("V8 has one")(block, context) }.min(1)
         }
         if std::env::var_os(CHILD).is_some() {
             // SAFETY: zeros are null pointers and `None`.
             let mut table: Dispatch = unsafe { MaybeUninit::zeroed().assume_init() };
-            table.size_estimate = Some(one);
+            table.size_estimate = Some(at_most_one);
+            // SAFETY: as in `install`.
+            REAL.store(unsafe { first_dispatch() }.cast_mut(), Ordering::Release);
             // SAFETY: as in `install`. The table is ours and stays for ever.
             unsafe { insert_dispatch(Box::into_raw(Box::new(table))) };
             crate::engine::start(|why| {
@@ -734,7 +740,7 @@ mod tests {
             panic!("it started");
         }
         let ended = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
+            .args(["--exact", "--nocapture", "--test-threads=1"])
             .arg("malloc::source::tests::nothing_starts_if_blocks_do_not_count")
             .env(CHILD, "1")
             .output()
