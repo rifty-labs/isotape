@@ -2688,6 +2688,28 @@ scenes! {
         others.into_iter().for_each(Actor::stop);
     }
 
+    /// V8 copies one of the texts in a module to the heap in one piece while it makes the module.
+    fn a_module_that_needs_far_more_than_its_share_keeps_the_thread() {
+        let others = all_others(3584 - 128 - 48);
+        let end = Actor::start(128 * MIB, "const leb = n => { const all = [];
+                do { all.push(n & 127 | (n > 127 ? 128 : 0)); n >>>= 7 } while (n); return all };
+            const name = [...'sourceMappingURL'].map(c => c.charCodeAt());
+            const text = 99_999_000;
+            const head = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 11,
+                0, ...leb(1 + name.length + 4 + text), name.length, ...name, ...leb(text)];
+            const bytes = new Uint8Array(head.length + text).fill(97);
+            bytes.set(head);
+            const kept = [];
+            for (let i = 0; i < 90 * 32; i++) {
+                const some = new Array(1000);
+                for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                kept.push(some);
+            }
+            new WebAssembly.Module(bytes); return kept.length").end_for_good();
+        assert_eq!(end, ended("memory"));
+        others.into_iter().for_each(Actor::stop);
+    }
+
     fn an_array_that_needs_far_more_than_its_share_keeps_the_thread() {
         grows_far_beside_full_shares("array");
     }
@@ -2799,7 +2821,9 @@ scenes! {
             [].forEach.call(endless, Function.prototype.call, Map.prototype.set)").tenant(1).among_strangers());
         hostile.waits().unwrap();
         // Until it has the larger table too. On a slow machine its time to stop can be over by then: it goes on all the same.
+        let begun = std::time::Instant::now();
         while isotape_core::heap_range().1 < 300 * MIB {
+            assert!(begun.elapsed() < Duration::from_secs(60), "it has not got the larger table");
             std::thread::yield_now();
         }
         next.go(next_call);

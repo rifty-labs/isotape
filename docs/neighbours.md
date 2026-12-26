@@ -722,8 +722,10 @@ waited their whole 3. All were stopped, and none cost its process.
   bring it past that. Then the others in it can [end at once](#by-the-memory-of-the-process), with `'process-memory'`,
   instead of after the 10 seconds that they have when a process ends for a program that it cannot stop.
 - **Near the end of V8's table of WebAssembly functions** the two waits can come one after the other: 3 seconds for the
-  turn and then up to 5 for [the modules of others](#by-functions-of-webassembly-in-shared-process). A program that has its
-  turn can stand there too. Those 5 do not count for its `wallMs`, the 3 do.
+  turn and then up to 5 for [the modules of others](#by-functions-of-webassembly-in-shared-process). If modules are still
+  being made at the next collection, it can wait there again. A program that has its turn can stand there too. The
+  3 seconds count for its `wallMs`. Of the waits for modules, up to 5 seconds in all do not.
+  A program that is making a module takes the turn if it is free, but does not wait for it.
 - **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part, but for one
   case. If V8 finds no place for an object or for machine code because of the holes that others have left, it says no
   more than for a full heap, and such a program can wait here as well.

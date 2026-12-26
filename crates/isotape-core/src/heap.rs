@@ -1122,10 +1122,9 @@ impl Share {
     /// garbage. If V8 may be here for want of room for machine code, which is not in the range, it takes no turn either: it can have to wait for that
     /// room, and others would wait for it.
     ///
-    /// Nor does it take or wait for one while it makes a WebAssembly module: whoever has the turn may have to wait for that before it can collect. V8 makes
-    /// only small objects then.
+    /// Nor does it wait while it makes a WebAssembly module: whoever has the turn may have to wait for that before it can collect.
     pub(crate) fn gets_room_to_stop(&self, limit: usize, knows_how_much: bool) {
-        if !cfg!(feature = "ptrcomp") || wasm_places::this_thread_makes_one() {
+        if !cfg!(feature = "ptrcomp") {
             return;
         }
         let may_need_it = if knows_how_much {
@@ -1139,7 +1138,7 @@ impl Share {
         let tenant = self.account.tenant();
         if !to_stop::takes(self.slot, tenant) {
             let has_to_stop = || self.account.is_over();
-            if HAS_THE_TURN.get() || has_to_stop() {
+            if HAS_THE_TURN.get() || wasm_places::this_thread_makes_one() || has_to_stop() {
                 return;
             }
             // Nobody else is to wait for this one meanwhile.

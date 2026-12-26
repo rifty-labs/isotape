@@ -1822,10 +1822,11 @@ mod tests {
         });
         assert!(!to_stop::is_taken());
         maker.have_returned(1);
-        // Nor does it take one: others would wait until its module is made.
+        // It takes the turn if that is free: V8 can make a large object for a module, and whoever stands still waits for the module only.
         assert_eq!(maker.begin(1, module), Ok(()));
-        share().gets_room_to_stop(0, false);
-        assert!(!to_stop::is_taken());
+        let makes = share();
+        makes.gets_room_to_stop(0, false);
+        assert!(to_stop::is_taken());
         this_thread_makes_none();
     }
 
