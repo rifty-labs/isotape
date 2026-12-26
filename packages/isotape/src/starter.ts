@@ -6,6 +6,7 @@ import { getSystemErrorName } from "node:util";
 import { goByMemory } from "./bytes-file.ts";
 import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { inNoContext, launch } from "./launch.ts";
+import { MAX_ERROR_TEXT } from "./protocol/index.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
@@ -243,7 +244,8 @@ class StarterProcess {
     } else if ("total" in message) {
       goByMemory(message.total);
     } else if ("gap" in message) {
-      warn(message.gap, printable(message.why));
+      // Whole: it ends with what to do.
+      warn(message.gap, printable(message.why, MAX_ERROR_TEXT));
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
