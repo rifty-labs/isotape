@@ -1218,17 +1218,16 @@ with files in memory:
 
 | | the service ended | the second process ended, where the service did not |
 |---|---|---|
-| without groups, Linux 7.0, one machine | in 23 of 24 | in 0 of 1 |
-| without groups, Linux 7.0, another one | in 35 of 80 | in 35 of 45 |
-| without groups, Linux 6.8 | in 0 of 80 | in 62 of 80 |
-| with groups, all three | in 0 of 184 | in 0 of 184 |
+| without groups, Linux 7.0 | in 26 of 80 | in 44 of 54 |
+| without groups, Linux 6.8 | in 0 of 80 | in 59 of 80 |
+| with groups, Linux 7.0 and 6.8 | in 0 of 160 | in 0 of 160 |
 
 **What it costs:**
 
-- **Memory for one program.** One that takes nearly everything ends earlier: at 380 MiB instead of 448 in a container with 500, at 816
+- **Memory for one program.** One that takes nearly everything ends earlier: at 380 MiB instead of 448 in a container with 500, at 812
   instead of 940 with 1000, and at 1680 instead of 1936 with 2000. That is the eighth that isotape keeps free.
-- **Time for the start of a process.** The first run of a new tenant took 13.0 ms instead of 12.5, and of 16 new tenants at the
-  same moment 82 ms instead of 69 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
+- **Time for the start of a process.** The first run of a new tenant took 15.8 ms instead of 15.1, and of 16 new tenants at the
+  same moment 103 ms instead of 87 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
 
 A service that takes much more at once than that can still end, see the end of this section.
 
@@ -1292,10 +1291,11 @@ swap is left.
   what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
   because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
   time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
-  service that took 200 at once, it ended the service in 3 of 200 tries on the three machines above. Without groups it did in 82 of
-  120 with Linux 7.0, and in none of 80 with 6.8. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer`
-  of 8 MiB each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never
-  ended in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50 (Linux 7.0).
+  service that took 200 at once, it ended the service in 3 of 360 tries. Without groups it did in 19 of 80 with Linux
+  7.0, and in none of 80 with 6.8. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer` of 8 MiB
+  each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never ended
+  in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50, and that
+  process in 6 of the other 16 (Linux 7.0).
 
 ### Whose runs are lost then, on Linux?
 
