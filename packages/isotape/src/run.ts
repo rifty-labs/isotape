@@ -299,7 +299,7 @@ function limitOf(limit: Extract<Outcome, { readonly type: "limit" }>["limit"], a
     reason =
       "The programs of its worker process, which tenants share, held too much memory together, and nobody can say whose doing it was. " +
       "So all were stopped, and it may not have been this one. For a while the runs of each of these tenants get processes of " +
-      "their own. A run that has its process to itself, or a tenant with the default placement, is never stopped for what others do.";
+      "their own. A run that has its process to itself, or a tenant with the default placement, is never stopped for this because of another tenant.";
   }
   return { limit: "process-memory", alone, reason };
 }
