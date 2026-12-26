@@ -35,7 +35,14 @@ impl v8::PlatformImpl for Platform {
     }
 
     fn on_allocate_pages(&self, len: usize, _align: usize, permission: PagePermission) -> bool {
-        permission != PagePermission::NoAccess || pages::may_reserve(len)
+        match permission {
+            PagePermission::NoAccess => pages::may_reserve(len),
+            PagePermission::NoAccessWillJitLater => {
+                pages::reserves_for_code();
+                true
+            }
+            _ => true,
+        }
     }
 
     fn on_pages_allocated(&self, start: *mut c_void, len: usize, permission: PagePermission) {

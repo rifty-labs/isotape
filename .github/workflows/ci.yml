@@ -36,7 +36,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
       - run: cargo test --locked
-      # These machines allow more than 200,000 mappings, and there the worker does not count its own. Most hosts allow this many.
+      # These machines allow four times as many, and there the test does not come to the marks.
       - name: A worker does not run out of the mappings that Linux usually allows
         timeout-minutes: 5
         run: |

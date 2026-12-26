@@ -15,6 +15,7 @@ use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
 use crate::engine;
+use crate::function_table::FunctionTable;
 use crate::heap::{self, After, Share};
 use crate::limits::Limits;
 use crate::lost::Lost;
@@ -45,6 +46,7 @@ pub(crate) struct Watched {
     running: Arc<Running>,
     pub(crate) array_buffers: Arc<Budget>,
     pub(crate) share: Rc<Share>,
+    functions: Rc<FunctionTable>,
     /// When the last full collection began.
     collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.
@@ -119,6 +121,7 @@ pub(crate) fn starts(isolate: &v8::Isolate) {
 /// Fields drop in this order: the isolate goes first, while everything it points into is still there.
 pub(crate) struct Blank {
     pub(crate) isolate: v8::OwnedIsolate,
+    functions: Rc<FunctionTable>,
     array_buffers: Arc<Budget>,
     snapshot: Option<Snapshot>,
     pages: pages::Owner,
@@ -167,6 +170,7 @@ impl Blank {
             isolate.add_message_listener(ops::left_a_job);
         }
         Self {
+            functions: FunctionTable::of(&isolate),
             isolate,
             array_buffers,
             snapshot,
@@ -180,6 +184,7 @@ impl Blank {
 pub(crate) struct RunIsolate {
     _is_over: IsOver,
     pub(crate) isolate: v8::OwnedIsolate,
+    functions: Rc<FunctionTable>,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
     pages: pages::Owner,
@@ -268,6 +273,7 @@ impl RunIsolate {
     ) -> Self {
         let Blank {
             mut isolate,
+            functions,
             array_buffers,
             snapshot,
             pages,
@@ -277,6 +283,7 @@ impl RunIsolate {
             running,
             array_buffers,
             share,
+            functions: functions.clone(),
             collects_since: Cell::new(Instant::now()),
             views: Views::default(),
         });
@@ -296,6 +303,7 @@ impl RunIsolate {
         Self {
             _is_over: IsOver,
             isolate,
+            functions,
             watched,
             _snapshot: snapshot,
             pages,
@@ -346,7 +354,14 @@ impl RunIsolate {
     pub(crate) fn abandon(self) {
         wasm_places::this_thread_makes_none();
         drop((self.pages, self.heap, self.memory));
-        std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
+        // But its mappings are there as before, those of the heap too.
+        std::mem::forget((
+            self.isolate,
+            self.functions,
+            self.watched,
+            self._snapshot,
+            self.is_here,
+        ));
     }
 }
 
@@ -362,6 +377,7 @@ pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate 
     // as soon as V8 is done.
     isolate.add_gc_prologue_callback(full_begins, ptr::null_mut(), FULL_COLLECTION);
     isolate.add_gc_epilogue_callback(full_ends, ptr::null_mut(), FULL_COLLECTION);
+    FunctionTable::watch(&mut isolate);
     isolate
 }
 
@@ -429,7 +445,7 @@ unsafe extern "C" fn lower_limit(isolate: v8::UnsafeRawIsolatePtr, data: *mut c_
     watched.lower_limit(&mut isolate);
 }
 
-const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
+pub(crate) const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
 
 const COLLECTIONS: [v8::GCType; 3] = [
     v8::GCType::kGCTypeScavenge,
@@ -489,6 +505,9 @@ unsafe extern "C" fn collected(
             }
             Err(instead) => instead,
         };
+    }
+    if after == After::Enough && watched.functions.is_worth_a_collection() {
+        after = After::CollectAll;
     }
     match after {
         After::Enough => {}

@@ -430,7 +430,8 @@ many with little memory in them. Without a rule the process would crash when the
   too, a hostile tenant can end the runs of all others in its process once, and under new names again.
 
 All this comes sooner if the process has very many [mappings](memory.md#how-many-mappings-can-a-process-have), of which
-Linux often allows 65,530. Programs can bring those about with larger buffers, WebAssembly and holes in their heaps, too.
+Linux often allows 65,530. Programs can bring those about with larger buffers, WebAssembly and their heaps, too. Then the
+others also get no more WebAssembly memories, modules and resizable buffers from the second step on.
 
 In the default placement a tenant can do all this only to itself.
 

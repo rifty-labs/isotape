@@ -21,7 +21,7 @@ use crate::lost::Lost;
 use crate::malloc::{self, Account};
 use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
-use crate::outcome::GuestError;
+use crate::outcome::{GuestError, Limit};
 use crate::output::SharedOutput;
 use crate::process::{Part, Place};
 use crate::program::{Answer, Answered, Program};
@@ -611,6 +611,10 @@ impl Running {
         }
         match (finish.stopped, finish.has_begun) {
             (Some(Stop::Cancelled), _) => Outcome::Cancelled,
+            // The others filled that.
+            (Some(Stop::Limit(limit @ (Limit::ProcessMemory | Limit::ProcessMemoryOfAll))), _) => {
+                Outcome::Limit(limit.on_the_wire())
+            }
             // Only the input was there to fill the memory. A setup has none.
             (_, false) if !self.is_setup => Outcome::InputTooLarge,
             (Some(Stop::Limit(limit)), _) => Outcome::Limit(limit.on_the_wire()),

@@ -46,7 +46,6 @@ pub fn main() -> ExitCode {
             stopped,
             libraries,
             own_memory,
-            own_mappings,
             clocks,
             cannot_lock,
             wrong_thread,
@@ -89,7 +88,6 @@ pub fn main() -> ExitCode {
             an_abort_still_looks_like_one,
             what_libraries_do_without_ends_nothing,
             it_can_ask_how_much_memory_it_has,
-            it_can_ask_how_many_mappings_it_has,
             clocks_work_without_the_fast_path,
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
@@ -1398,7 +1396,7 @@ fn arguments(_: &[String]) {
             );
         }
     }
-    // Two descriptors: what the kernel says about this process, that one from its beginning, and its mappings. Nothing else.
+    // One descriptor, from its beginning: what the kernel says about this process, and nothing else.
     let mut text = [0_u8; 6];
     let into = &raw mut text as u64;
     let read = |fd, at| (libc::SYS_pread64, [fd, into, 6, at, 0, 0]);
@@ -1408,13 +1406,10 @@ fn arguments(_: &[String]) {
             !is_refused(number, args)
         })
         .collect();
-    let [status, maps] = open[..] else {
+    let [status] = open[..] else {
         panic!("pread64 is open for {open:?}")
     };
-    call(libc::SYS_pread64, read(status, 0).1).unwrap();
     assert_eq!(&text, b"Name:\t");
-    call(libc::SYS_pread64, read(maps, 0).1).unwrap();
-    assert!(text.iter().all(u8::is_ascii_hexdigit), "{text:?}");
     exactly(&[0], 0..256, |at| read(status, at));
     exactly(&[], (8..64).map(|bit| 1 << bit), |at| read(status, at));
     // The rule leaves it to the kernel that a thread clock is one of this process.
@@ -1435,37 +1430,6 @@ fn own_memory(_: &[String]) {
     let after = memory.held().unwrap();
     assert!(after < with_them, "{with_them} {after}");
     say("asked");
-}
-
-fn own_mappings(_: &[String]) {
-    let mut memory = lock(&[]);
-    let mut mappings = memory.mappings().unwrap();
-    assert!(memory.mappings().is_none(), "once");
-    assert!(mappings.most() >= 1000);
-    let before = mappings.count().unwrap();
-    // One piece, in which every other page can be read: each is a mapping of its own then. More than one read tells of.
-    const PAGES: usize = 2000;
-    // SAFETY: asks for a number.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    // SAFETY: new pages of our own that nobody uses.
-    unsafe {
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        let all = PAGES * page;
-        let start = libc::mmap(std::ptr::null_mut(), all, libc::PROT_NONE, flags, -1, 0);
-        assert_ne!(start, libc::MAP_FAILED);
-        for at in (0..PAGES).step_by(2) {
-            let one = start.wrapping_byte_add(at * page);
-            assert_eq!(libc::mprotect(one, page, libc::PROT_READ), 0);
-        }
-    }
-    let more = mappings.count().unwrap() - before;
-    // The first or the last can be one with what lies beside it.
-    assert!((PAGES - 2..=PAGES + 2).contains(&more), "{more}");
-    say("asked");
-}
-
-fn it_can_ask_how_many_mappings_it_has() {
-    run("own_mappings", &[]).assert_ok("asked\n");
 }
 
 fn it_can_ask_how_much_memory_it_has() {

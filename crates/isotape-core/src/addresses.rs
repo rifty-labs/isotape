@@ -13,42 +13,44 @@
 //!
 //! **Larger ones** have a [mapping](Mapping) of their own, which is gone with the buffer.
 //!
-//! **Mappings** can run out, too: Linux often allows a process 65,530, and V8 ends the process when it gets no more. `malloc` has some for each
-//! piece, and the larger buffers have theirs. Those we count, and they have their bounds. All else that programs bring about, such as
-//! holes in the heaps, WebAssembly memories and modules, nobody counts. So the watchdog [looks](look_at_mappings) how many there are. If all that `malloc`
-//! and larger buffers can still take would be [too much](earlier) with them, the marks above come earlier by that. So there is one
-//! rule for both, and what `malloc` takes between two looks, which can be all of it, does not matter.
+//! **Mappings** can run out, too: see [`mappings`]. What `malloc` and the larger buffers can still take has its place there. If the others
+//! have more than what is left beside that, all three marks above come [earlier](mappings::earlier). So there is one rule for both.
 //!
 //! Who is refused gets a `RangeError`, as for a buffer over the limit.
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::io;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
 use crate::malloc::{self, PIECE, POOL};
-use crate::{engine, heap, process, watchdog};
+use crate::{engine, heap, mappings, process, watchdog};
 
 pub(crate) const NO_MORE_RUNS: usize = POOL / 2;
 pub(crate) const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
 /// Between this and the end is as much as all programs together may have of V8's working memory before they are lost. Blocks just over 960 KiB
 /// take twice as many addresses as they have bytes, and we know of nothing in V8 that takes thousands of those.
-const ALL_GO: usize = POOL / 16 * 13;
-
-/// By how much the marks come earlier, in bytes. See [`look_at_mappings`].
-static EARLIER: AtomicUsize = AtomicUsize::new(0);
+pub(crate) const ALL_GO: usize = POOL / 16 * 13;
 
 /// What counts for the marks.
 fn used() -> usize {
-    malloc::pool_used() + EARLIER.load(Ordering::Relaxed)
+    malloc::pool_used() + mappings::earlier()
 }
 
 /// The same, after a look at what V8 has given back.
 fn used_after_a_look() -> usize {
-    malloc::pool_used_after_a_look() + EARLIER.load(Ordering::Relaxed)
+    malloc::pool_used_after_a_look() + mappings::earlier()
+}
+
+/// Whether mappings are so short that programs get no more of what takes some and can be refused.
+pub(crate) fn are_short() -> bool {
+    mappings::earlier() > 0 && used() >= NO_MORE_BUFFERS && used_after_a_look() >= NO_MORE_BUFFERS
+}
+
+/// Whether all programs have to go, also if it is less by now.
+pub(crate) fn are_used_up() -> bool {
+    REACHED.load(Ordering::Acquire) == ALL_HAVE_TO_GO
 }
 
 /// What the buffers of one program have taken.
@@ -145,7 +147,7 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
         return map(taken, len);
     }
     if used() < NO_MORE_RUNS || used_after_a_look() < NO_MORE_RUNS {
-        // The hot path: that was five loads. `Budget::allocate` has one more.
+        // The hot path: that was six loads. `Budget::allocate` has one more.
         return malloc::block_or_null(len, is_zeroed);
     }
     let block = allocate_of_the_rest(taken, len, || malloc::block_or_null(len, false));
@@ -220,6 +222,9 @@ fn part_of_the_rest() -> usize {
     (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / most * PIECE
 }
 
+/// The most that anybody has seen to be so. What is taken can become less before the service is told: when V8 gives back large blocks, or
+/// who was refused gives back what it had counted before.
+static REACHED: AtomicU8 = AtomicU8::new(0);
 /// What the service has been told: 0, or one of these.
 static SAID: AtomicU8 = AtomicU8::new(0);
 const WORN_OUT: u8 = 1;
@@ -238,7 +243,9 @@ fn stage() -> u8 {
 
 /// Wakes the watchdog if it has something to say. Can be called inside `malloc`.
 pub(crate) fn say_if_new() {
-    if stage() > SAID.load(Ordering::Relaxed) {
+    let stage = stage();
+    if stage > SAID.load(Ordering::Relaxed) {
+        REACHED.fetch_max(stage, Ordering::Release);
         watchdog::wake();
     }
 }
@@ -247,15 +254,15 @@ pub(crate) fn say_if_new() {
 /// comes second returns when that is done.
 pub(crate) fn tell_if_new(tell: impl FnOnce(bool)) {
     static ONE_TELLS: Mutex<()> = Mutex::new(());
-    /// The most that anybody has begun to tell. What is taken can become less meanwhile, when V8 gives back large blocks.
-    static BEGUN: AtomicU8 = AtomicU8::new(0);
-    if stage().max(BEGUN.load(Ordering::Acquire)) <= SAID.load(Ordering::Acquire) {
+    let stage = stage().max(REACHED.load(Ordering::Acquire));
+    if stage <= SAID.load(Ordering::Acquire) {
         return;
     }
+    // Before the lock: whoever comes second finds it, too.
+    REACHED.fetch_max(stage, Ordering::Release);
     let _turn = ONE_TELLS.lock().unwrap_or_else(PoisonError::into_inner);
-    let stage = stage();
+    let stage = REACHED.load(Ordering::Acquire);
     if stage > SAID.load(Ordering::Relaxed) {
-        BEGUN.store(stage, Ordering::Release);
         tell(stage == ALL_HAVE_TO_GO);
         SAID.store(stage, Ordering::Release);
     }
@@ -263,120 +270,7 @@ pub(crate) fn tell_if_new(tell: impl FnOnce(bool)) {
 
 // Mappings.
 
-/// How many a process may have, and how many it has.
-struct Asks {
-    most: usize,
-    count: Box<dyn FnMut() -> io::Result<usize> + Send>,
-    next: Option<Instant>,
-}
-
-static ASKS: Mutex<Option<Asks>> = Mutex::new(None);
-/// Whether there is somebody to ask, without the lock.
-static IS_BOUND: AtomicBool = AtomicBool::new(false);
-
-/// How often we look. Programs cannot bring about more than some thousand in that time, but for those of `malloc` and of large buffers.
-const EVERY: Duration = Duration::from_millis(100);
-/// If the marks come earlier.
-const SOON: Duration = Duration::from_millis(50);
-
-/// Bounds how many mappings the whole process has: pieces of its addresses that the system keeps apart. `most` is what the system
-/// allows, and `count` says how many there are. It is asked ten times a second while programs run, and up to twenty times when there are many, on the
-/// thread that also ends programs whose time is over. So it must be fast, and neither wait nor panic. If it fails, the process ends as
-/// [`start_v8`](crate::start_v8) says.
-///
-/// When it is not far to `most`, [`Outlet::worn_out`](crate::Outlet::worn_out) comes, and before it is reached all programs end with the
-/// limit `process-memory`, or `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the
-/// process when the system refuses it a mapping.
-///
-/// If `most` is so high that programs cannot reach it by themselves, `count` is never asked, and neither without the feature `ptrcomp`. On macOS there is no
-/// such limit: do not call this there.
-///
-/// ```
-/// isotape_core::start_v8(|why| {
-///     eprintln!("{why}");
-///     std::process::exit(1)
-/// });
-/// if cfg!(target_os = "linux") {
-///     let most = std::fs::read_to_string("/proc/sys/vm/max_map_count")?;
-///     isotape_core::bound_mappings(most.trim().parse()?, || {
-///         Ok(std::fs::read_to_string("/proc/self/maps")?.lines().count())
-///     });
-/// }
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn bound_mappings(most: usize, count: impl FnMut() -> io::Result<usize> + Send + 'static) {
-    /// Three times what Linux allows by itself. By calculation 64 programs that take all of everything come to less than 150,000.
-    /// The [shared bytes](crate::SharedBytes) of the service are not in that: with thousands for each run they can be more.
-    const NEVER_REACHED: usize = 200_000;
-    if !cfg!(feature = "ptrcomp") || most >= NEVER_REACHED {
-        return;
-    }
-    *lock_asks() = Some(Asks {
-        most,
-        count: Box::new(count),
-        next: None,
-    });
-    IS_BOUND.store(true, Ordering::Release);
-}
-
-/// When to look for the first time after programs have begun to run.
-pub(crate) fn first_look_at_mappings(now: Instant) -> Option<Instant> {
-    IS_BOUND.load(Ordering::Acquire).then(|| now + EVERY)
-}
-
-fn lock_asks() -> MutexGuard<'static, Option<Asks>> {
-    ASKS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// For the watchdog, while programs run. Says when to look again. `None` if there is no bound.
-pub(crate) fn look_at_mappings(now: Instant) -> Option<Instant> {
-    let mut asks = lock_asks();
-    let asks = asks.as_mut()?;
-    if let Some(next) = asks.next.filter(|next| now < *next) {
-        return Some(next);
-    }
-    // Before the count: what is taken in between is in both then, which is too much and not too little.
-    let can_come = can_come(
-        malloc::pool_used(),
-        LARGE.load(Ordering::Relaxed),
-        process::runs().min(heap::SLOTS),
-    );
-    let there = (asks.count)().unwrap_or_else(|error| {
-        engine::die(format_args!(
-            "the system does not say how many mappings the process has: {error}"
-        ))
-    });
-    let earlier = earlier(there, can_come, asks.most);
-    EARLIER.store(earlier, Ordering::Relaxed);
-    let next = now + if earlier == 0 { EVERY } else { SOON };
-    asks.next = Some(next);
-    Some(next)
-}
-
-/// Of `malloc` for each piece, and for each larger buffer: the memory, and the closed pages around it.
-const FOR_A_PIECE: usize = 6;
-const FOR_A_LARGE_ONE: usize = 3;
-
-/// How many mappings `malloc` up to [`ALL_GO`] and larger buffers can still take, if so much is `used`, and there are `large` of those.
-fn can_come(used: usize, large: usize, runs: usize) -> usize {
-    let pieces = ALL_GO.saturating_sub(used) / PIECE;
-    let large = (MOST - FEW + runs * FEW).saturating_sub(large);
-    pieces * FOR_A_PIECE + large * FOR_A_LARGE_ONE
-}
-
-/// By how much the marks have to come earlier, so that all fits into `most`: as if `malloc` had taken already what the others have too
-/// many of.
-fn earlier(there: usize, can_come: usize, most: usize) -> usize {
-    /// For what comes until the next look, and until all programs have stopped. Also for the larger buffers of runs that begin meanwhile, and
-    /// of isolates that have no run yet or no more: 192 mappings each if they take all they may.
-    const SPARE: usize = 4096;
-    let too_many = (there + can_come + SPARE).saturating_sub(most);
-    (too_many.div_ceil(FOR_A_PIECE) * PIECE).min(POOL)
-}
-
-/// The mappings of larger buffers, of all programs.
-static LARGE: AtomicUsize = AtomicUsize::new(0);
-/// The same without the first [`FEW`] of each program.
+/// The mappings of all programs, but for the first [`FEW`] of each.
 static SHARED: AtomicUsize = AtomicUsize::new(0);
 
 /// As many has a program that is alone. If there are several, each can have an equal part, and [`FEW`] in any case, also when others have
@@ -387,9 +281,14 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// Measured with `malloc` filled nearly to [`ALL_GO`], which is 39,000 of them, and 32 programs with [`FEW`] buffers, all the memories and
 /// modules they can have, and holes in their heaps: the process had 56,655 of the 65,530 that Linux often allows. If V8's `malloc` maps such a
 /// buffer, that needs six. So up to 32 programs can need no more than they could if all came from there: 16 GiB with six for each 2 MiB are
-/// 49,152, and so are [`ALL_GO`] with 960 + 33 * 64 buffers, those of an isolate made ahead among them. If there is more, [`look_at_mappings`] sees it.
-const MOST: usize = 1024;
-const FEW: usize = 64;
+/// 49,152, and so are [`ALL_GO`] with 960 + 33 * 64 buffers, those of an isolate made ahead among them. If there is more, [`mappings`] knows.
+pub(crate) const MOST: usize = 1024;
+pub(crate) const FEW: usize = 64;
+
+/// How many larger buffers there are beyond the first [`FEW`] of each program.
+pub(crate) fn shared() -> usize {
+    SHARED.load(Ordering::Relaxed)
+}
 
 /// Whether a program that has `own` mappings can have one more, if [`SHARED`] is `shared`.
 fn may_map(own: usize, shared: usize, runs: usize) -> bool {
@@ -411,7 +310,6 @@ fn map(taken: &Taken, len: usize) -> *mut c_void {
         }
         *own += 1;
     }
-    LARGE.fetch_add(1, Ordering::Relaxed);
     let data = Mapping::of(len).take();
     if data.is_null() {
         is_unmapped(taken);
@@ -422,7 +320,6 @@ fn map(taken: &Taken, len: usize) -> *mut c_void {
 fn is_unmapped(taken: &Taken) {
     let mut own = taken.mappings();
     *own -= 1;
-    LARGE.fetch_sub(1, Ordering::Relaxed);
     if *own >= FEW {
         SHARED.fetch_sub(1, Ordering::Relaxed);
     }
@@ -792,7 +689,6 @@ pub(crate) mod tests {
         let _place = Place::take(&Limits::default());
         let all = takes_all(&first);
         assert_eq!(all.len(), MOST);
-        assert_eq!(LARGE.load(Ordering::Relaxed), MOST);
         // One that comes later has the few that are there for each.
         let _another = Place::take(&Limits::default());
         let few = takes_all(&second);
@@ -814,7 +710,6 @@ pub(crate) mod tests {
         gives_back(&second, other);
         gives_back(&third, few);
         assert_eq!(SHARED.load(Ordering::Relaxed), 0);
-        assert_eq!(LARGE.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1208,6 +1103,75 @@ pub(crate) mod tests {
         assert_eq!(said.recv().unwrap(), "back");
     }
 
+    /// The whole way of a process whose mappings run out, as its service hears it. The system does not have to refuse any for that.
+    #[test]
+    fn a_process_is_replaced_and_its_programs_stop_before_the_mappings_are_used_up() {
+        if !is_alone(
+            "addresses::tests::a_process_is_replaced_and_its_programs_stop_before_the_mappings_are_used_up",
+        ) {
+            return;
+        }
+        let (says, said) = mpsc::channel();
+        let start = |code: &str| {
+            let limits = Limits {
+                cpu_time: Duration::from_secs(60),
+                wall_time: Duration::from_secs(60),
+                ..Limits::default()
+            };
+            let program = Program::new(code).limits(limits).tenant(7);
+            crate::start(program, Says(says.clone())).unwrap()
+        };
+        let hears = || said.recv().unwrap();
+        crate::bound_mappings(65_530);
+        const UNTIL_REFUSED: &str = "export default async () => {
+            const module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+            const takes = [
+              () => new Uint8Array(5000),
+              () => new ArrayBuffer(1, { maxByteLength: 2 }),
+              () => new WebAssembly.Memory({ initial: 1 }),
+              () => new WebAssembly.Module(module),
+            ];
+            const refused = (take) => { try { take() } catch (error) { return error.name } };
+            for (;;) {
+              if (refused(takes[0])) {
+                const large = new Uint8Array(3e6).fill(1);
+                return `${takes.map(refused)}, and ${large.length} bytes`;
+              }
+              const others = takes.slice(1).map(refused).join('');
+              if (others) return `too early: ${others}`;
+              await new Promise((done) => setTimeout(done, 5));
+            }
+          }";
+        let _first = start("export default new Promise((done) => setTimeout(done, 2_000_000))");
+        let _second = start(UNTIL_REFUSED);
+        // One that has not begun by then would go back.
+        while crate::watchdog::how_many_wait() < 2 {
+            assert!(said.try_recv().is_err(), "one has ended");
+            std::thread::yield_now();
+        }
+        // What two programs have is some hundred. As if others had these.
+        mappings::come(40_000);
+        assert!(stage() == 0 && said.try_recv().is_err());
+        mappings::come(2_000);
+        assert_eq!(hears(), "worn out by 0");
+        let _third = start("export default 1");
+        let said = hears();
+        assert!(
+            said.starts_with("ended: \u{8}"),
+            "one more has begun: {said}"
+        );
+        mappings::come(12_000);
+        let said = hears();
+        let all = "RangeError,RangeError,RangeError,RangeError, and 3000000 bytes";
+        assert!(said.contains(all), "{said}");
+        // Also if they are gone at once, because whoever wanted them was refused.
+        drop(mappings::Counted::new(3_000));
+        assert_eq!(hears(), "worn out by 0");
+        let said = hears();
+        // A limit, and that is the memory of the process.
+        assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+    }
+
     /// The whole way of a process whose addresses run out, as its service hears it.
     #[test]
     fn a_process_is_replaced_and_its_programs_stop_before_the_addresses_are_used_up() {
@@ -1268,102 +1232,5 @@ pub(crate) mod tests {
         assert!(crate::watchdog::have_all_to_go());
         // A limit, and that is the memory of the process.
         assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
-    }
-
-    #[test]
-    fn the_marks_come_earlier_by_what_does_not_fit() {
-        let in_pieces = |there, used, large, runs| {
-            let can_come = can_come(used, large, runs);
-            earlier(there, can_come, 65_530) / PIECE
-        };
-        // 39,936 for `malloc`, 3 * 1024 for the larger buffers of one program, and 4096 to spare.
-        assert_eq!(in_pieces(18_426, 0, 0, 1), 0);
-        assert_eq!(in_pieces(18_427, 0, 0, 1), 1);
-        assert_eq!(in_pieces(18_426 + 600, 0, 0, 1), 100);
-        // What is there already cannot come.
-        assert_eq!(in_pieces(18_426 + 600, 100 * PIECE, 0, 1), 0);
-        assert_eq!(in_pieces(18_426 + 300, 0, 100, 1), 0);
-        // Each further program can have more.
-        assert_eq!(in_pieces(18_426, 0, 0, 2), 64 / 2);
-        // All that counts is what the system says: here nothing more can come, and all have to go.
-        assert_eq!(
-            in_pieces(65_000, ALL_GO, MOST, 1),
-            (65_000_usize + 4096 - 65_530).div_ceil(6)
-        );
-        // However many: no sum overflows.
-        assert_eq!(earlier(1 << 40, 0, 0), POOL);
-    }
-
-    /// The whole way of a process whose mappings run out, as its service hears it. The system does not have to refuse any for that.
-    #[test]
-    fn a_process_is_replaced_and_its_programs_stop_before_the_mappings_are_used_up() {
-        if !is_alone(
-            "addresses::tests::a_process_is_replaced_and_its_programs_stop_before_the_mappings_are_used_up",
-        ) {
-            return;
-        }
-        static THERE: AtomicUsize = AtomicUsize::new(500);
-        static LOOKS: AtomicUsize = AtomicUsize::new(0);
-        bound_mappings(65_530, || {
-            LOOKS.fetch_add(1, Ordering::Relaxed);
-            Ok(THERE.load(Ordering::Relaxed))
-        });
-        let (says, said) = mpsc::channel();
-        let start = |code: &str| {
-            let limits = Limits {
-                cpu_time: Duration::from_secs(60),
-                wall_time: Duration::from_secs(60),
-                ..Limits::default()
-            };
-            let program = Program::new(code).limits(limits).tenant(7);
-            crate::start(program, Says(says.clone())).unwrap()
-        };
-        let looks_twice = || {
-            let before = LOOKS.load(Ordering::Relaxed);
-            while LOOKS.load(Ordering::Relaxed) < before + 2 {
-                assert!(said.try_recv().is_err(), "one has ended");
-                std::thread::yield_now();
-            }
-        };
-        let _waits = start("export default new Promise((done) => setTimeout(done, 2_000_000))");
-        let _asks = start(
-            "const wait = () => new Promise((done) => setTimeout(done, 1));
-            try { for (;;) { new ArrayBuffer(900_000); await wait(); } } catch (error) { globalThis.is = error.name; }
-            export default is;",
-        );
-        // One that has not begun by then would go back.
-        while crate::watchdog::how_many_wait() < 2 {
-            assert!(said.try_recv().is_err(), "one has ended");
-            std::thread::yield_now();
-        }
-        // As many as programs had that took all they could: `malloc` can still have all it may.
-        THERE.store(12_000, Ordering::Relaxed);
-        looks_twice();
-        assert!(said.try_recv().is_err());
-        THERE.store(45_000, Ordering::Relaxed);
-        assert_eq!(said.recv().unwrap(), "worn out by 0");
-        let _refused = start("export default 1");
-        let refused = said.recv().unwrap();
-        assert!(refused.starts_with("ended: \u{8}"), "{refused}");
-        // 12 GiB, if `malloc` had them: no more small buffers.
-        THERE.store(56_500, Ordering::Relaxed);
-        let refused = said.recv().unwrap();
-        assert!(refused.contains("RangeError"), "{refused}");
-        THERE.store(62_000, Ordering::Relaxed);
-        assert_eq!(said.recv().unwrap(), "worn out by 0");
-        // A limit, and that is the memory of the process.
-        let ended = said.recv().unwrap();
-        assert!(ended.starts_with("ended: \u{2}\u{4}"), "{ended}");
-    }
-
-    /// Programs cannot get there, so nobody has to look.
-    #[test]
-    fn a_system_that_allows_a_million_mappings_is_not_asked() {
-        if !is_alone("addresses::tests::a_system_that_allows_a_million_mappings_is_not_asked") {
-            return;
-        }
-        bound_mappings(1_048_576, || unreachable!("nobody asks"));
-        assert!(first_look_at_mappings(Instant::now()).is_none());
-        assert!(look_at_mappings(Instant::now()).is_none());
     }
 }

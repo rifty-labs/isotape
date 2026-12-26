@@ -104,9 +104,8 @@
 //! - Use processor time and memory without a limit. Ending it is the service's part.
 //! - Read what the kernel says about this process in `/proc/self/status`: its memory, user, groups and settings,
 //!   the number of its starter, and how many signals wait for all processes of this user. The worker watches its memory by that.
-//! - Read in `/proc/self/maps` where its own memory lies and which files it has mapped. The worker counts its [mappings](OwnMappings) by that.
-//! - Nothing else can be read with `pread64`: it works for the numbers of these two files only, and for the first only from its beginning.
-//!   A process that closes one of them can have the number for memory of its own instead, which it can read anyway.
+//!   It stays one file: `pread64` works for that number only. A process that closes it can have the number for memory of its own instead,
+//!   which it can read anyway.
 //! - Learn whether a process with a given number exists, on which processors it may run and in
 //!   which scheduling class. The C library asks the kernel these about its own threads, by a
 //!   number that a filter cannot tell from another one. So two owned processes can signal to each other: one starts and
@@ -149,8 +148,8 @@
 //! if stdin, stdout and stderr are kept. Linux before 5.9 cannot close many at once: there it is one
 //! for each place in the table, which is as large as that of the service.
 //!
-//! The lock opens and tries the two files of [`OwnMemory`] and [`OwnMappings`], reads the limit for mappings, and makes 11 system calls
-//! more: 2 to know the thread, 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
+//! The lock is 14 system calls: 3 to open the file with the memory of the process and to try it, 2 to know the
+//! thread, 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
 //! system call. Calling JavaScript makes none.
 //!
 //! # macOS
@@ -317,51 +316,6 @@ impl OwnMemory {
     /// something has broken since.
     pub fn held(&mut self) -> io::Result<u64> {
         self.0.held()
-    }
-
-    /// For how many mappings the process has. `None` on macOS, which has no limit for them, and the second time.
-    pub fn mappings(&mut self) -> Option<OwnMappings> {
-        self.0.mappings().map(OwnMappings)
-    }
-}
-
-/// How many mappings this process has: pieces of its addresses that the system keeps apart. Linux allows a process only so many, and
-/// one that has them all gets no more memory. From [`OwnMemory::mappings`], because a locked process cannot open the file that says it.
-///
-/// ```standalone_crate,ignore-x86_64-apple,ignore-aarch64-unknown-linux
-/// # use std::io::{stderr, stdin, stdout};
-/// # use std::os::fd::AsFd;
-/// # let (input, output, errors) = (stdin(), stdout(), stderr());
-/// # // SAFETY: this program uses no other descriptor, and nothing has looked at the environment.
-/// # let closed = unsafe {
-/// #     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
-/// # };
-/// # // SAFETY: this program uses no environment from here on.
-/// # let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_down(closed) });
-/// let mut memory = locked.expect("a sandbox");
-/// if let Some(mut mappings) = memory.mappings() {
-///     let count = mappings.count()?;
-///     assert!(count < mappings.most());
-/// }
-/// # Ok::<(), std::io::Error>(())
-/// ```
-#[derive(Debug)]
-pub struct OwnMappings(system::OwnMappings);
-
-impl OwnMappings {
-    /// How many Linux allows a process: `vm.max_map_count`, as it was at the lock. 65,530, what Linux has by itself, if the process could
-    /// not read that.
-    pub fn most(&self) -> usize {
-        self.0.most()
-    }
-
-    /// How many there are now. The system writes a line for each: 1,000 take about 0.1 ms, 60,000 about 10.
-    ///
-    /// # Errors
-    ///
-    /// The system does not answer. [`lock_down`] has asked once, so that says that something has broken since.
-    pub fn count(&mut self) -> io::Result<usize> {
-        self.0.count()
     }
 }
 

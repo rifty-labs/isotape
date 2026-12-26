@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_int};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
-pub(crate) use memory::{OwnMappings, OwnMemory};
+pub(crate) use memory::OwnMemory;
 
 use crate::Unavailable;
 

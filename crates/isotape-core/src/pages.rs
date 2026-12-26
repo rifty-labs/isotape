@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::allocator::Budget;
-use crate::{code, heap, malloc};
+use crate::{addresses, code, heap, malloc, mappings};
 
 /// Buffers of this kind that one program can have at a time. Each takes up to two memory
 /// mappings, and Linux often allows a process only 65,530.
@@ -62,6 +62,10 @@ struct Buffer {
 /// The number of a slot plus one. 0 is the end. So an empty table is all zeros and takes no
 /// memory until it is used.
 type Link = u32;
+
+/// Mappings of a buffer or a range for code: what is open, always from the start, and the rest. V8 opens code with a flag that leaves no
+/// gaps there: `tests/mappings.rs`.
+const FOR_ONE: usize = 2;
 
 struct Entries {
     slots: [Buffer; SLOTS],
@@ -251,7 +255,7 @@ pub(crate) fn may_reserve(len: usize) -> bool {
     let Some(owner) = owner() else {
         return true;
     };
-    let slot = if owner.reserve_addresses(len) {
+    let slot = if !addresses::are_short() && owner.reserve_addresses(len) {
         let slot = BUFFERS.lock().take_slot();
         if slot.is_none() {
             owner.release_addresses(len);
@@ -261,7 +265,10 @@ pub(crate) fn may_reserve(len: usize) -> bool {
         None
     };
     match slot {
-        Some(slot) => PENDING.set(slot),
+        Some(slot) => {
+            mappings::come(FOR_ONE);
+            PENDING.set(slot);
+        }
         None => owner.refused(),
     }
     slot.is_some()
@@ -275,6 +282,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
     };
     if start == 0 {
         BUFFERS.lock().give_slot(pending);
+        mappings::go(FOR_ONE);
         owner.release_addresses(len);
         owner.refused();
         return;
@@ -369,9 +377,15 @@ pub(crate) fn who_left_the_most_code() -> Option<Option<u32>> {
     })
 }
 
+/// V8 is about to reserve addresses for machine code. It ends the process if it is refused.
+pub(crate) fn reserves_for_code() {
+    mappings::come(FOR_ONE);
+}
+
 /// V8 has reserved `len` addresses for machine code.
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
     if start == 0 {
+        mappings::go(FOR_ONE);
         return;
     }
     let Some(owner) = owner() else {
@@ -421,6 +435,7 @@ pub(crate) fn freed(start: usize) {
         .and_then(|mut buffers| buffers.remove(start));
     if let Some((owner, charged, len)) = found {
         BUFFERS.len.fetch_sub(1, Ordering::Relaxed);
+        mappings::go(FOR_ONE);
         // SAFETY: this is the count that `reserved` took, given back once: the buffer has just
         // left the table.
         let owner = unsafe { Arc::from_raw(owner) };
@@ -433,6 +448,7 @@ pub(crate) fn freed(start: usize) {
     };
     if let Some((owner, _, len)) = entries.remove(start) {
         CODE.len.fetch_sub(1, Ordering::Relaxed);
+        mappings::go(FOR_ONE);
         // SAFETY: as above, with the count that `reserved_for_code` took.
         let owner = unsafe { Arc::from_raw(owner) };
         let count = if owner.is_gone.load(Ordering::Relaxed) {

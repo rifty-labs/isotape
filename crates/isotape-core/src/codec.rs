@@ -19,6 +19,7 @@ use isotape_protocol::{
     ALIGNED_FROM, DecodeError, Elements, Members, Problem, Shape, Sink, Source, Str,
 };
 
+use crate::addresses;
 use crate::classes::{Classes, Look, Names};
 use crate::control::Control;
 use crate::counts;
@@ -821,7 +822,13 @@ impl<'s> Sink for Maker<'_, 's, '_> {
     fn shared_bytes(&mut self, id: u32) -> Result<Self::Value, NoRoom> {
         self.go_on()?;
         let bytes = self.shared_bytes.get(id).ok_or(NoRoom::UnknownBytes)?;
-        let view = shared_bytes::view(self.scope, bytes).map_err(NoRoom::Unmappable)?;
+        let view = shared_bytes::view(self.scope, bytes).map_err(|error| {
+            if addresses::are_used_up() {
+                // As all programs have to by now, also if nobody watches this one yet.
+                self.control.memory.stop_with_all();
+            }
+            NoRoom::Unmappable(error)
+        })?;
         Ok(view.ok_or(NoRoom::Heap)?.into())
     }
 

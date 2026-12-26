@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 use crate::allocator::Refusal;
 use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
+use crate::mappings::Shape;
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
 use crate::wasm_places::Ahead;
@@ -1661,6 +1662,9 @@ fn open_or_promised(steps: u64) -> usize {
 /// One bit for each step that is open, by whom and for whatever.
 static OPEN: [AtomicU64; RANGE_BYTES / BLOCK] = [const { AtomicU64::new(0) }; RANGE_BYTES / BLOCK];
 
+/// Counts the mappings of the range.
+static SHAPE: Shape<{ RANGE_BYTES / PIECE / 32 }> = Shape::new();
+
 /// As many steps as a `u64` has bits.
 const BLOCK: usize = 64 * PIECE;
 
@@ -1893,6 +1897,7 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
     if !tests::has_room(steps.len()) {
         return Some(false);
     }
+    let from = start - START.load(Ordering::Relaxed);
     let owners = &OWNERS[steps.clone()];
     // SAFETY: `Inside` keeps the share alive while the pointer is set, and only this thread sets it.
     let program = unsafe { INSIDE.get().as_ref() };
@@ -1908,6 +1913,7 @@ pub(crate) fn may_open(start: usize, len: usize) -> Option<bool> {
         STEPS.fetch_add(count.wrapping_sub(promised << 32), Ordering::Relaxed);
     }
     mark_open(steps.clone());
+    SHAPE.opens(from, from + len);
     let slot = if let Some(share) = program {
         share.marks_steps(steps);
         Some(share.slot)
@@ -1944,6 +1950,8 @@ pub(crate) fn close(start: usize, len: usize) -> bool {
         return false;
     };
     let count = closed.len() as u64;
+    let from = start - START.load(Ordering::Relaxed);
+    SHAPE.closes(from, from + len);
     for (block, bits) in bits(closed.clone()) {
         block.fetch_and(!bits, Ordering::SeqCst);
     }

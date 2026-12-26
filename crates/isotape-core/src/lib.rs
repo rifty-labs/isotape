@@ -107,6 +107,7 @@ mod encoding;
 mod engine;
 mod error;
 mod file;
+mod function_table;
 mod garbage;
 mod guest_error;
 mod heap;
@@ -123,6 +124,7 @@ mod lost;
 // Without a way to count, most of it has no use: see `malloc/none.rs`.
 #[cfg_attr(not(feature = "ptrcomp"), allow(dead_code))]
 mod malloc;
+mod mappings;
 mod modules;
 mod ops;
 mod outcome;
@@ -148,7 +150,6 @@ mod wasm_places;
 mod wasm_size;
 mod watchdog;
 
-pub use addresses::bound_mappings;
 pub use control::{LOST_AFTER, STOP_GRACE};
 #[doc(hidden)]
 pub use counts::{Counts, counts};
@@ -166,6 +167,9 @@ pub use kept_pages::{
 pub use kept_text::KeptText;
 pub use limits::{HEAP_CUSHION, Limits};
 pub use lost::Lost;
+pub use mappings::bound_mappings;
+#[doc(hidden)]
+pub use mappings::mappings;
 pub use outcome::GuestError;
 #[doc(hidden)]
 pub use pages::{javascript_code, javascript_code_reserved};

@@ -77,9 +77,7 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
         Look::Later(at) => Some(at),
         _ => None,
     };
-    let of_process = process::first_look(now);
-    let of_mappings = addresses::first_look_at_mappings(now);
-    if let Some(at) = look.into_iter().chain(of_process).chain(of_mappings).min() {
+    if let Some(at) = look.into_iter().chain(process::first_look(now)).min() {
         wake_by(&mut watched, at);
     }
 }
@@ -173,12 +171,10 @@ fn watch() {
         // the system.
         left.look();
         let has_runs = !lock().runs.is_empty();
-        let mappings = has_runs.then(|| addresses::look_at_mappings(Instant::now()));
-        let mappings = mappings.flatten();
         let looked = has_runs.then(|| process::look(Instant::now())).flatten();
         let (found, runs) = {
             let mut watched = lock();
-            let found = look_at_all(&mut watched, looked, mappings, &left);
+            let found = look_at_all(&mut watched, looked, &left);
             let is_too_much = garbage::is_too_much(&watched.runs);
             (found, is_too_much.then(|| watched.runs.clone()))
         };
@@ -270,13 +266,8 @@ struct Found {
     next: Option<Instant>,
 }
 
-/// Stops the runs that have to. `looked`: what was found about the memory of the whole process. `mappings`: when to look at those again.
-fn look_at_all(
-    watched: &mut Watched,
-    looked: Option<Looked>,
-    mappings: Option<Instant>,
-    left: &LeftBy,
-) -> Found {
+/// Stops the runs that have to. `looked`: what was found about the memory of the whole process.
+fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> Found {
     let now = Instant::now();
     let accounts: Vec<&Arc<Account>> = watched.runs.iter().map(|run| &run.control.memory).collect();
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
@@ -308,9 +299,8 @@ fn look_at_all(
     });
     // One may have come since we asked whether there are any.
     let process = process.or(process::first_look(now));
-    let mappings = mappings.or(addresses::first_look_at_mappings(now));
     if !watched.runs.is_empty() {
-        next = next.into_iter().chain(process).chain(mappings).min();
+        next = next.into_iter().chain(process).min();
     }
     watched.wakes = next;
     Found {
@@ -327,7 +317,7 @@ fn look_at_all(
 mod tests {
     use super::*;
     #[cfg(feature = "ptrcomp")]
-    use crate::run::tests::{in_a_run, is_alone, running};
+    use crate::run::tests::{is_alone, running};
 
     /// Whoever was asked may not hear it. If nobody opens anything then, nothing else would wake the thread.
     #[test]
@@ -345,7 +335,7 @@ mod tests {
                 began: None,
                 all_have_to_go: false,
             };
-            let found = look_at_all(&mut watched, None, None, &LeftBy::default());
+            let found = look_at_all(&mut watched, None, &LeftBy::default());
             let is_soon = (found.next).is_some_and(|next| next <= Instant::now() + OFTEN);
             (is_soon, found.for_code.is_some())
         };
@@ -353,41 +343,6 @@ mod tests {
         run.control.memory.javascript.fill_for_tests();
         assert_eq!(looks_soon(), (true, true));
         assert_eq!(looks_soon(), (true, false));
-    }
-
-    /// Else each run that begins would wake the thread, though it wakes soon enough by itself.
-    #[test]
-    #[cfg(feature = "ptrcomp")]
-    fn it_knows_that_it_wakes_for_the_mappings() {
-        if !is_alone("watchdog::tests::it_knows_that_it_wakes_for_the_mappings") {
-            return;
-        }
-        let (run, _hears) = running(1);
-        let same = run.clone();
-        in_a_run(
-            || (),
-            move |scope, _| {
-                same.control.attach(scope.thread_safe_handle()).unwrap();
-            },
-        );
-        let now = Instant::now();
-        let mut watched = Watched {
-            runs: vec![run],
-            wakes: None,
-            began: None,
-            all_have_to_go: false,
-        };
-        let process = Some(Looked::NotBefore(now + 2 * OFTEN));
-        let found = look_at_all(&mut watched, process, Some(now + OFTEN), &LeftBy::default());
-        assert_eq!([found.next, watched.wakes], [Some(now + OFTEN); 2]);
-
-        // The run came after the thread had asked whether there are any.
-        let hour = Duration::from_secs(3600);
-        addresses::bound_mappings(65_530, || unreachable!("no thread looks"));
-        let process = Some(Looked::NotBefore(now + hour));
-        look_at_all(&mut watched, process, None, &LeftBy::default());
-        let first = addresses::first_look_at_mappings(Instant::now());
-        assert!(watched.wakes.is_some_and(|wakes| Some(wakes) <= first));
     }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.

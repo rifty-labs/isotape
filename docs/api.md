@@ -1798,7 +1798,8 @@ It works as in a browser, with these differences:
   them, up to about a fifth of a second.
 - **V8 can have more places open than programs have.** isotape looks at that as well. When it is far more than the programs
   need, the process takes no new ones and is replaced. Those in it go on.
-- **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
+- **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. There are none, and no more
+  modules, when the process has few [mappings](memory.md#how-many-mappings-can-a-process-have) left; it is replaced long before that. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
   Hot functions are optimized there too.

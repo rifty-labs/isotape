@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc::{self, Account};
-use crate::{code, engine, kept_pages};
+use crate::{addresses, code, engine, kept_pages, mappings};
 
 const MIB: usize = 1024 * 1024;
 
@@ -279,6 +279,7 @@ impl Drop for Part {
         // Whoever sees the bound fall has to see that somebody leaves or is gone, and that was said before.
         RUNS.fetch_sub(1, Ordering::Release);
         LIMITS.fetch_sub(self.limits, Ordering::Release);
+        mappings::go(FOR_LARGE_BUFFERS);
     }
 }
 
@@ -293,6 +294,9 @@ fn allowed(limits: &Limits) -> usize {
     limits.heap_bytes + any(limits.array_buffer_bytes) + messages
 }
 
+/// The mappings of the larger buffers that each program can have in any case. They count from its start, so that it is never refused one.
+pub(crate) const FOR_LARGE_BUFFERS: usize = addresses::FEW * mappings::FOR_A_LARGE_ONE;
+
 impl Place {
     pub(crate) fn take(limits: &Limits) -> Self {
         let limits = allowed(limits);
@@ -300,6 +304,7 @@ impl Place {
         // Whoever sees the run has to see its limits.
         RUNS.fetch_add(1, Ordering::Release);
         AT_WORK.fetch_add(1, Ordering::Relaxed);
+        mappings::come(FOR_LARGE_BUFFERS);
         Self {
             limits,
             is_over: AtomicBool::new(false),
