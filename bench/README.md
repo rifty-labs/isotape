@@ -62,6 +62,11 @@ A tenant that is new gets the process that stands ready. How long its first run 
 [scenarios](#the-scenarios) `new-tenant` and `new-tenant-ready`. This says how long its first run takes from four prepared environments, with
 `keepReady: 'everything'`, which has them loaded there already, and with `'auto'`. It works on any machine, so the times are never valid.
 
+### Finding room for long bytes
+
+On Linux, `node bench/bytes-file.ts` counts the places examined when a batch of long byte arrays goes
+into a worker's file. See the [counts and reproduction steps](results/2026-12-26-bytes-file.md).
+
 ## Read a line
 
 The numbers here are invented:

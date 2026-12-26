@@ -7,7 +7,7 @@ import type { IsotapeOptions, RunResult } from "isotape";
 import { BytesFile, bytesTaken, goByMemory } from "../src/bytes-file.ts";
 import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
-import type { Long } from "../src/protocol/index.ts";
+import { encodeInput, type Long } from "../src/protocol/index.ts";
 import type { Run } from "../src/run.ts";
 import { Starter } from "../src/starter.ts";
 import { watchSteps } from "./holds.ts";
@@ -97,6 +97,45 @@ test("a place holds what was put there until it is free, and is used again then"
   file.free([a!, c!, d!, e!]);
   assert.equal(file.state.places.length, 0);
   assert.equal(file.put(long(pattern(MIB)))![0]!.at, 0);
+});
+
+test("a packed batch passes the first place only once, even when the whole batch must go by pipe", needsFile, (t) => {
+  const file = make(t);
+  const bytes = pattern(65_536);
+  const [kept] = file.put(long(bytes))!;
+  let visits = 0;
+  Object.defineProperty(kept!, "length", { get: () => (++visits, bytes.length) });
+  const batch = (n: number, part: Uint8Array) => encodeInput(Array(n).fill(part), () => undefined).long;
+
+  const places = file.put(batch(256, bytes))!;
+  assert.equal(visits, 1);
+  assert.equal(places.length, 256);
+  for (const [i, place] of places.entries()) assert.equal(place.at, (i + 1) * bytes.length);
+  file.free(places);
+
+  visits = 0;
+  const before = bytesTaken();
+  assert.equal(file.put(batch(4097, new Uint8Array(bytes.length))), undefined);
+  assert.equal(visits, 1);
+  assert.equal(bytesTaken(), before);
+  assert.deepEqual(file.state.places, [kept]);
+  assert.ok(file.read(kept!).equals(bytes));
+  // Even the free space has not been overwritten.
+  assert.ok(file.read(places[0]!).equals(bytes));
+  assert.equal(file.put(long(bytes))![0]!.at, bytes.length);
+});
+
+test("smaller parts of a batch take the first gaps skipped by larger ones", needsFile, (t) => {
+  const file = make(t);
+  const page = 4096;
+  const put = (...pages: number[]) => file.put(long(...pages.map((n) => pattern(n * page - 1))))!;
+  const [a, b, c, d, e] = put(17, 19, 17, 37, 17);
+  file.free([b!, d!]);
+  // The first goes at the end, the second in the larger gap. Both gaps can still take one more.
+  const places = put(38, 20, 19, 17, 18);
+  assert.deepEqual(places.map(({ at }) => at / page), [107, 53, 17, 73, 145]);
+  assert.deepEqual(file.state.places, [a, places[2], c, places[1], places[3], e, places[0], places[4]]);
+  for (const place of file.state.places) assert.ok(file.read(place).equals(pattern(place.length)));
 });
 
 test("all files together have a bound, and what one gives back another may take", needsFile, (t) => {
