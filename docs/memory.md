@@ -1260,7 +1260,7 @@ move nothing of it to swap.
 | Podman, the same | no, for the same two reasons | `--memory 6g --memory-swap 6g --security-opt unmask=/sys/fs/cgroup` |
 | a systemd unit with `MemoryMax=` only | no, for the same two reasons | `Delegate=yes` and `MemorySwapMax=0` |
 | by hand on a machine, with swap or without | no: nobody has said that it may divide its group | the line "by hand" below |
-| Kubernetes | no: a container may not divide its group. Swap is off, unless somebody has allowed it on the node (`LimitedSwap`) | a setting of the node, see below |
+| Kubernetes | no: a container may not divide its group. Swap is off, unless somebody has allowed it on the node (`LimitedSwap`), and then a `Guaranteed` pod still uses none | a setting of the node, see below |
 
 On a machine without any swap the first of the two is enough. Swap that lies in memory, such as zram, counts as swap.
 
@@ -1304,7 +1304,7 @@ a service that yours starts. They stay when the first one closes.
   `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
   of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
   keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap. After
-  `close()` nobody does: if you raise the limit then, the old one holds for your service until an `Isotape` starts a process.
+  `close()` nobody does: if you raise the limit then, the old one holds for your service until a new `Isotape` starts a process.
 - **Two small processes more** for each `Isotape`. `isotape-groups` makes and removes the groups. It ends after the last worker
   process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
   `ISOTAPE_NO_MEMORY_GROUPS`. `isotape-next` is in a group already and becomes the next worker process, because Linux takes some

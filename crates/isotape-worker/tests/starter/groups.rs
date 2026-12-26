@@ -785,7 +785,7 @@ fn where_there_may_be_swap_there_are_no_groups_and_all_that_is_missing_is_told_a
         assert!(why.contains("`MemorySwapMax=0`"), "{why}");
         let is_divided = before == ["docker"];
         assert_eq!(why.contains("a group `docker`"), is_divided, "{why}");
-        assert_eq!(why.contains("two things"), is_divided, "{why}");
+        assert_eq!(why.contains("2 things"), is_divided, "{why}");
         assert_eq!(children(&group), before);
         assert_eq!(read(group.join("cgroup.subtree_control")), "");
         return;
@@ -843,6 +843,38 @@ fn swap_that_is_switched_on_later_is_not_for_the_workers() {
     let _ = next.waiting("stdin").write_all(b"1 own\n");
     assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
+}
+
+/// The service stays in the group that the first starter has moved it into, and nobody renews the copy of the limit there any more.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_starter_that_finds_swap_beside_groups_makes_none_and_leaves_no_old_limit() {
+    let name = "a_starter_that_finds_swap_beside_groups_makes_none_and_leaves_no_old_limit";
+    let Some(group) = inside() else {
+        let case = Case::new("swap-between", 400);
+        let limit = case.group.join("memory.swap.max");
+        let _ = fs::write(&limit, (400 * MIB).to_string());
+        if !has_swap(&case.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        fs::write(&limit, "0").unwrap();
+        return case.run(name);
+    };
+    let mut first = Starter::new(WORKER);
+    first.start(1).greets();
+    assert_eq!(first.no_groups, None);
+    drop(first);
+    fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
+    fs::write(group.join("memory.max"), (800 * MIB).to_string()).unwrap();
+    let mut second = Starter::new(WORKER);
+    let mut worker = second.start(1);
+    worker.greets();
+    let why = second.no_groups.take().expect("it says why");
+    assert!(why.contains("`MemorySwapMax=0`"), "{why}");
+    assert_eq!(group_of(worker.id), group.join(SERVICE));
+    let copy = read(group.join(SERVICE).join("memory.max"));
+    assert_eq!(copy, (800 * MIB).to_string());
 }
 
 /// Whether a program in the group could have 400 MiB there.
@@ -1492,6 +1524,13 @@ fn a_group_that_somebody_else_may_manage_is_left_alone() {
     let case = Case::new("divided", 400);
     fs::create_dir(case.group.join("docker")).unwrap();
     check(&case, "it has a group `docker`");
+    let mut stranger = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    fs::write(case.group.join("cgroup.procs"), stranger.id().to_string()).unwrap();
+    check(&case, "2 things are missing. 1. ");
+    check(&case, "it has a group `docker`");
+    check(&case, "neither above nor below the service: number ");
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
     drop(case);
 
     let case = Case::new("undelegated", 400);

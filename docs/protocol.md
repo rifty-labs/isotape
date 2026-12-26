@@ -504,9 +504,9 @@ the group of the service, such as a systemd unit or a container
   `.control` of systemd, and it hands down nothing else than these two. Else nothing is changed, and `groups` says why. What fails
   halfway is taken back; if only the keeper cannot start, the two groups stay.
 - *Not beside swap.* Where the kernel can move memory to a disk a full container goes on, and a limit for each worker ends some that would
-  go on too. So the starter makes no groups if there is swap when it begins: `SwapTotal` of `/proc/meminfo` is not 0, and no group
+  go on too. So the starter makes no groups if there is swap when it begins: `totalswap` of `sysinfo` is not 0 (`/proc/meminfo` may be made up in a container), and no group
   that the service is in, as far as they are to be seen, has a `memory.swap.max` of 0. What cannot be read counts as swap, and so does zram. That holds also if
-  another starter has laid out the groups before. `groups` then names what else is missing too, and nothing has been changed for that. If swap is switched on later,
+  another starter has laid out the groups before; then this one only renews the limits that `isotape-service` has a copy of, once. `groups` names what else is missing too, and nothing is changed for that. If swap is switched on later,
   `memory.swap.max` of `isotape-workers` is 0, so the workers use none and the limits stay right; the service may use it.
 - *The keeper.* The lock of the starter refuses to make a folder, to open a file for writing, and `clone3`, so to start a worker in a group.
   None of that is loosened. The starter forks a small process before, `isotape-groups`, with a lock of its own: a filter that ends it for all but its few calls, on
@@ -560,7 +560,7 @@ the group of the service, such as a systemd unit or a container
   and that of the container does not count for a limit further in.
 - *The end.* The keeper removes a group when the starter says that its worker has ended, and all when the starter is gone, which waits for it half a second at most and then ends it. If it is gone itself, new workers
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
-- *What it costs.* For a start, some 40 system calls more in the starter and one for each other worker, and 15 in the keeper, which nobody waits for, with 3 more when
+- *What it costs.* For a start, some 40 system calls more in the starter and one for each other worker, and 12 in the keeper, which nobody waits for, with 3 more when
   the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit and one of each other, two files of the service, two files of all workers twice, the two limits that `isotape-service` has a copy of, one file for each worker, a write for all, and one for each worker whose limit
   has changed. For a worker with more than 1/32 of all, and for each when no more than 2/32 are left for all, one file more. One more for a worker with no more than 8 MiB whose limit changes, to see whether it has ended. If what the rest has differs by more than a quarter of what is kept for the service from what is believed, `/proc/meminfo` and the files of the groups with a limit, of the service and of all workers are read up to eight times. On a machine where other programs take and give back much memory that is the usual case, also for a start: some 100 calls more, which took less than a millisecond. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 

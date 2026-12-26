@@ -917,6 +917,6 @@ test("where isotape may make no memory groups, a service hears once why and wher
   assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
   assert.match(stderr, /Linux may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
   // The reason is there to its end, which says what to do. With several of them it is long.
-  assert.match(stderr, / (Podman|for nothing else)\. What to change: /);
+  assert.match(stderr, / (Podman|for nothing else|hand that down)\. What to change: /);
   assert.equal(said("--disable-warning=ISOTAPE_NO_MEMORY_GROUPS").stderr, "");
 });

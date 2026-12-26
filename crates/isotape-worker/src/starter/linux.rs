@@ -27,8 +27,6 @@ const SHORT_PART: u64 = 8;
 struct Groups<'a> {
     own: &'a Path,
     root: &'a Path,
-    /// What the machine has.
-    machine: &'a Path,
 }
 
 impl Groups<'_> {
@@ -36,7 +34,6 @@ impl Groups<'_> {
         Self {
             own: Path::new("/proc/self/cgroup"),
             root: Path::new("/sys/fs/cgroup"),
-            machine: Path::new("/proc/meminfo"),
         }
     }
 }
@@ -59,7 +56,7 @@ fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
 pub fn sees_limits() -> io::Result<()> {
-    let Groups { own, root, .. } = Groups::of_this_system();
+    let Groups { own, root } = Groups::of_this_system();
     sees_limits_of(&own_groups(own)?, root)
 }
 
@@ -572,7 +569,6 @@ mod tests {
         let groups = Groups {
             own: &root.join("own"),
             root: &root,
-            machine: Path::new("/proc/meminfo"),
         };
         assert_eq!(most_memory_in(&groups).unwrap(), 32 * MIB);
         assert!(is_short_in(&groups).unwrap());

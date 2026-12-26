@@ -29,8 +29,7 @@ use std::time::{Duration, Instant};
 use super::super::{Process, forget_workers, plain, send_with, wait};
 use super::limits::{Level, Limits, Reading, Rest, STILL, TO_BE_SURE};
 use super::{
-    Groups, Kept, Memory, groups, kept_by, limit_in, line, machine_by, number, own_groups,
-    status_in,
+    Groups, Kept, Memory, groups, kept_by, limit_in, line, machine_by, own_groups, status_in,
 };
 
 const SERVICE: &str = "isotape-service";
@@ -440,8 +439,8 @@ struct Layout {
     machine: Again,
     /// The group of the service as it was, and all it lies in.
     above: Vec<Above>,
-    /// The limits of `root`, the same for the group of the service, and what was read of them last.
-    repeated: Vec<(Again, File, String)>,
+    /// The limits of `root`, for the group of the service.
+    repeated: Vec<Repeated>,
     /// The processes in the group of the service.
     beside: Again,
     /// How much the names of what they have open take, and until when that is good enough.
@@ -513,15 +512,29 @@ impl Again {
 
 impl Layout {
     fn new(system: &Groups<'_>, service: u32) -> Result<Self, String> {
-        // It may move what a worker has to a disk, and goes on where the groups would cost a run. So then there are none.
-        if may_swap(system) {
-            let other = Site::find(system).and_then(|site| site.is_laid_out(service));
-            return Err(match other {
-                Ok(_) => NO_SWAP.into(),
-                Err(other) => format!("two things are missing. 1. {other}. 2. {NO_SWAP}"),
-            });
+        let first = Site::find(system);
+        let is_ours = (first.as_ref()).is_ok_and(|site| site.not_ours.is_none());
+        // Linux may move what a worker has to a disk, and goes on where the groups would cost a run. So then there are none.
+        let may_swap = may_swap(system, swap_of_machine());
+        if may_swap || !is_ours {
+            let mut missing = match &first {
+                Ok(site) => site.missing(service),
+                Err(error) => vec![error.clone()],
+            };
+            if may_swap {
+                missing.push(NO_SWAP.into());
+            }
+            // The service may be in a group that an earlier starter has moved it into, with a copy of a limit that has changed since.
+            if is_ours
+                && let Ok(site) = &first
+                && site.is_laid_out() == Ok(true)
+                && let Err(error) = site.repeated().and_then(|mut all| repeat(&mut all))
+            {
+                missing.push(cannot(&site.root, &error));
+            }
+            return Err(all_of(&missing));
         }
-        let first = Site::find(system)?;
+        let first = first?;
         let lock = File::open(&first.root).map_err(|error| cannot(&first.root, &error))?;
         // Another starter may do the same right now. It needs a moment for it.
         let mut tries = 0;
@@ -563,16 +576,6 @@ impl Layout {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        let mut repeated = Vec::new();
-        if site.leaf.is_none() {
-            for name in ["memory.max", "memory.high"] {
-                // The group of the whole machine has none.
-                if let Some(limit) = Again::open_if_there(&site.root.join(name))? {
-                    let file = to_write(&site.root.join(SERVICE).join(name))?;
-                    repeated.push((limit, file, String::new()));
-                }
-            }
-        }
         let service = site.leaf.as_deref().unwrap_or(SERVICE.as_ref());
         let service = site.root.join(service);
         let mut above = Vec::new();
@@ -586,7 +589,7 @@ impl Layout {
             folder: File::open(&workers)?,
             limit: to_write(&workers.join("memory.max"))?,
             common: to_write(&common.join("cgroup.procs"))?,
-            repeated,
+            repeated: site.repeated()?,
             beside: Again::open(&service.join("cgroup.procs"))?,
             service: Has::open(&service)?,
             open: None,
@@ -705,18 +708,25 @@ impl Layout {
         bytes
     }
 
-    /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
-    /// heap and for `process.constrainedMemory()`. The limits themselves hold as before, one group higher.
     fn repeat_limits(&mut self) -> io::Result<()> {
-        for (limit, file, last) in &mut self.repeated {
-            let limit = limit.read()?;
-            if limit != last {
-                put(file, limit.trim())?;
-                *last = limit.into();
-            }
-        }
-        Ok(())
+        repeat(&mut self.repeated)
     }
+}
+
+/// A limit, the file that is to say the same, and what was read last.
+type Repeated = (Again, File, String);
+
+/// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
+/// heap and for `process.constrainedMemory()`. The limits themselves hold as before, one group higher.
+fn repeat(all: &mut [Repeated]) -> io::Result<()> {
+    for (limit, file, last) in all {
+        let limit = limit.read()?;
+        if limit != last {
+            put(file, limit.trim())?;
+            *last = limit.into();
+        }
+    }
+    Ok(())
 }
 
 /// Where the groups are to be.
@@ -727,6 +737,8 @@ struct Site {
     /// The group below `root` that the service was started in by whoever made that: systemd does it with
     /// `DelegateSubgroup=`. Nothing has to be moved then.
     leaf: Option<OsString>,
+    /// For people, if the service may not divide `root`.
+    not_ours: Option<String>,
 }
 
 impl Site {
@@ -766,25 +778,44 @@ impl Site {
                     leaf: (group.file_name())
                         .filter(|_| !is_laid_out)
                         .map(OsString::from),
+                    not_ours: None,
                 });
             }
         }
-        if !is_ours(&group, &path) {
-            return Err(format!(
-                "nobody has said that this service may divide its group {path}: {TO_DIVIDE}"
-            ));
-        }
+        let not_ours = (!is_ours(&group, &path)).then(|| {
+            format!("nobody has said that this service may divide its group {path}: {TO_DIVIDE}")
+        });
         Ok(Self {
             root: group,
             above,
             leaf: None,
+            not_ours,
         })
+    }
+
+    /// Nothing if the service is where it was started.
+    fn repeated(&self) -> io::Result<Vec<Repeated>> {
+        let mut repeated = Vec::new();
+        let of_service = self.root.join(SERVICE);
+        if self.leaf.is_none() {
+            for name in ["memory.max", "memory.high"] {
+                // The group of the whole machine has none.
+                if let Some(limit) = Again::open_if_there(&self.root.join(name))? {
+                    repeated.push((limit, to_write(&of_service.join(name))?, String::new()));
+                }
+            }
+        }
+        Ok(repeated)
     }
 
     /// Leaves everything as it was if it fails.
     fn lay_out(&self, service: u32) -> Result<(), String> {
-        if self.is_laid_out(service)? {
+        if self.is_laid_out()? {
             return Ok(());
+        }
+        let missing = self.missing(service);
+        if !missing.is_empty() {
+            return Err(all_of(&missing));
         }
         let handed = hands_down(&self.root)?;
         let (of_service, workers) = (self.root.join(SERVICE), self.root.join(WORKERS));
@@ -792,28 +823,46 @@ impl Site {
             .inspect_err(|_| self.undo(&of_service, &workers, &handed))
     }
 
-    /// Changes nothing. The error is why the group may not be divided.
-    fn is_laid_out(&self, service: u32) -> Result<bool, String> {
+    fn is_laid_out(&self) -> Result<bool, String> {
         let workers = self.root.join(WORKERS);
-        let has_all =
-            |kinds: &[String]| KINDS.iter().all(|kind| kinds.iter().any(|one| one == kind));
-        let handed = hands_down(&self.root)?;
-        if workers.is_dir() && has_all(&handed) && has_all(&hands_down(&workers)?) {
-            return Ok(true);
-        }
-        if let Err(error) = may_write(&self.root) {
-            return Err(format!("{}: {TO_DIVIDE}", cannot(&self.root, &error)));
-        }
-        // From here on it is about whether the group is only ours to divide.
+        let has_all = |kinds: Vec<String>| {
+            let mut all = KINDS.iter();
+            all.all(|kind| kinds.iter().any(|one| one == kind))
+        };
+        Ok(workers.is_dir() && has_all(hands_down(&self.root)?) && has_all(hands_down(&workers)?))
+    }
+
+    /// Why the group may not be divided, all there is to say. Changes nothing.
+    fn missing(&self, service: u32) -> Vec<String> {
+        let is_ours = match &self.not_ours {
+            Some(why) => Err(why.clone()),
+            None if self.is_laid_out() == Ok(true) => return Vec::new(),
+            None => may_write(&self.root)
+                .map_err(|error| format!("{}: {TO_DIVIDE}", cannot(&self.root, &error))),
+        };
+        let all = [
+            is_ours,
+            self.has_kinds(),
+            self.is_undivided(),
+            self.has_no_stranger(service),
+        ];
+        all.into_iter().filter_map(Result::err).collect()
+    }
+
+    fn has_kinds(&self) -> Result<(), String> {
         let there = fs::read_to_string(self.root.join("cgroup.controllers"));
         let there = there.map_err(|error| cannot(&self.root, &error))?;
-        if let Some(kind) =
-            (KINDS.iter()).find(|kind| there.split_whitespace().all(|one| one != **kind))
-        {
-            return Err(format!(
+        let is_there = |kind: &str| there.split_whitespace().any(|one| one == kind);
+        match KINDS.iter().find(|kind| !is_there(kind)) {
+            Some(kind) => Err(format!(
                 "its group has no `{kind}` to hand down: let the groups around it hand that down"
-            ));
+            )),
+            None => Ok(()),
         }
+    }
+
+    fn is_undivided(&self) -> Result<(), String> {
+        let handed = hands_down(&self.root)?;
         if let Some(kind) = handed.iter().find(|kind| !KINDS.contains(&kind.as_str())) {
             return Err(format!(
                 "somebody else divides its group already, and hands down `{kind}`: {APART}"
@@ -833,14 +882,18 @@ impl Site {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn has_no_stranger(&self, service: u32) -> Result<(), String> {
         let all = processes(&self.root).map_err(|error| cannot(&self.root, &error))?;
-        if let Some(stranger) = all.iter().find(|process| is_stranger(**process, service)) {
-            return Err(format!(
+        match all.iter().find(|process| is_stranger(**process, service)) {
+            Some(stranger) => Err(format!(
                 "its group has a process that is neither above nor below the service: {}: {APART}",
                 described(*stranger)
-            ));
+            )),
+            None => Ok(()),
         }
-        Ok(false)
     }
 
     fn divide(&self, service: u32, of_service: &Path, workers: &Path) -> Result<(), String> {
@@ -905,16 +958,35 @@ impl Site {
     }
 }
 
+/// One sentence, for people.
+fn all_of(missing: &[String]) -> String {
+    if let [one] = missing {
+        return one.clone();
+    }
+    let all = missing.iter().zip(1..);
+    let all: Vec<_> = all.map(|(one, at)| format!("{at}. {one}")).collect();
+    format!("{} things are missing. {}", all.len(), all.join(". "))
+}
+
 /// Whether the kernel may move what a worker has to a disk: not if there is no such place, or if a group around the service lets it have
-/// nothing there. What cannot be read counts as yes.
-fn may_swap(system: &Groups<'_>) -> bool {
+/// nothing there. What cannot be read counts as yes. `of_machine`: from [`swap_of_machine`].
+fn may_swap(system: &Groups<'_>, of_machine: Option<u64>) -> bool {
     let is_none = |group: &PathBuf| {
         fs::read_to_string(group.join("memory.swap.max")).is_ok_and(|most| most.trim() == "0")
     };
     let has_none = |own: &String| groups(own, system.root).iter().any(is_none);
-    let about = fs::read(system.machine);
-    let is_off = about.is_ok_and(|about| number(&about, "SwapTotal") == Some(0));
-    !is_off && !own_groups(system.own).as_ref().is_ok_and(has_none)
+    of_machine != Some(0) && !own_groups(system.own).as_ref().is_ok_and(has_none)
+}
+
+/// By the kernel itself: some containers see a `/proc/meminfo` that another program makes up, and that can say none where there is some.
+/// Nothing but whether it is 0 has a meaning.
+fn swap_of_machine() -> Option<u64> {
+    // SAFETY: all zeros is a value of it, and the call writes no more than that.
+    let (done, about) = unsafe {
+        let mut about: libc::sysinfo = std::mem::zeroed();
+        (libc::sysinfo(&raw mut about), about)
+    };
+    (done == 0).then_some(about.totalswap)
 }
 
 /// What the group hands down.
@@ -1382,24 +1454,15 @@ mod tests {
     fn there_is_no_swap_only_where_that_is_sure() {
         let root = std::env::temp_dir().join(format!("isotape-swap-{}", std::process::id()));
         fs::create_dir_all(root.join("outer/inner")).unwrap();
-        let (own, machine) = (root.join("own"), root.join("meminfo"));
+        let own = root.join("own");
         fs::write(&own, "0::/outer/inner\n").unwrap();
-        let may = || {
-            may_swap(&Groups {
-                own: &own,
-                root: &root,
-                machine: &machine,
-            })
+        let system = Groups {
+            own: &own,
+            root: &root,
         };
-        assert!(may(), "nothing says how much there is");
-        for (about, expected) in [
-            ("MemTotal: 9 kB\n", true),
-            ("SwapTotal: 0 kB\n", false),
-            ("SwapTotal: 8 kB\nSwapFree: 0 kB\n", true),
-        ] {
-            fs::write(&machine, about).unwrap();
-            assert_eq!(may(), expected, "{about}");
-        }
+        assert!(!may_swap(&system, Some(0)));
+        let may = || may_swap(&system, Some(8));
+        assert!(may() && may_swap(&system, None));
         for group in ["outer/inner", "outer"] {
             let limit = root.join(group).join("memory.swap.max");
             for (most, expected) in [("max\n", true), ("4096\n", true), ("0\n", false)] {
