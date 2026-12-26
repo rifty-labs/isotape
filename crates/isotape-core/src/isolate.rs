@@ -31,6 +31,14 @@ use crate::spare;
 use crate::sys::{self, Semaphore};
 use crate::watchdog;
 
+/// Heap, buffers and working memory together from which on the place of a run is free only when its isolate is gone. Else its
+/// tenant could have a second program in memory for each place that it has.
+///
+/// The next run of the tenant waits for that if it has no other place, and there is one message more. So this is far above
+/// what most programs hold at their end, 1 to 10 MiB. Below it an isolate goes within a few milliseconds, also if all it
+/// holds are the smallest blocks: some 1 ms for each MiB of those, where an empty one takes 0.1 to 0.2 ms.
+const LARGE: usize = 16 << 20;
+
 /// What the callbacks below need. They get a raw pointer to it.
 pub(crate) struct Watched {
     running: Arc<Running>,
@@ -73,6 +81,12 @@ impl Watched {
             let data = ptr::from_ref(self).cast_mut().cast();
             isolate.add_near_heap_limit_callback(near_heap_limit, data);
         }
+    }
+
+    /// Whether the program holds so much that its run keeps its place until the isolate is gone. To be asked on its thread.
+    pub(crate) fn is_large(&self) -> bool {
+        let memory = &self.running.control.memory;
+        self.share.counted_with_code() + self.array_buffers.used() + memory.held() >= LARGE
     }
 
     /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
