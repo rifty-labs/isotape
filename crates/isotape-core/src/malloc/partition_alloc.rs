@@ -382,7 +382,7 @@ mod thread_cache {
         std::hint::black_box(&below);
     }
 
-    /// Once per process, and best before it has other threads, as `engine::configure` does it. If there are some, they do
+    /// Once per process, and best before it has other threads, as `engine::start` does it. If there are some, they do
     /// without a cache until all is ready.
     #[cfg_attr(test, inline(never))]
     pub(super) fn switch_on() {

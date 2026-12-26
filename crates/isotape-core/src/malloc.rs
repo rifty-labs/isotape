@@ -1038,7 +1038,7 @@ impl Sizes {
 
     /// Asks the allocator that we have. Before the first program.
     ///
-    /// Some 200 blocks are enough, not one for each number: whoever asks for more never gets a smaller block. So if one who asks for all that a
+    /// Some 200 blocks are enough for both lists, not one for each number: whoever asks for more never gets a smaller block. So if one who asks for all that a
     /// block has gets one like it, all between the two get it too.
     fn learn(&self, allocate: impl Fn(usize) -> *mut c_void) {
         let real = |asked| {
@@ -2135,7 +2135,8 @@ mod tests {
             #[link_name = "_ZdlPv"]
             fn delete(block: *mut c_void);
         }
-        assert!(install());
+        // Blocks come from the memory with the caches, as those of programs do.
+        assert!(install() && cache_per_thread());
         // For a program, so that `allocated` compares too: it knows from which list each function gets the size.
         let _owner = Owner::enter(Arc::default());
         for asked in 0..GRAIN + 1000 {
@@ -2162,17 +2163,25 @@ mod tests {
         }
     }
 
-    /// Not one that we have. It shows that the lists say nothing that they do not know.
+    /// Of allocators that we do not have.
     #[test]
     #[cfg(feature = "ptrcomp")]
-    fn sizes_that_do_not_follow_from_what_was_asked_for_are_not_known() {
+    fn a_list_says_nothing_where_a_size_does_not_follow_from_what_was_asked_for() {
         assert!(install());
         // Whoever asks for all that a block has gets a larger one.
-        // SAFETY: plain use of the C function, `learn` frees the block.
+        // SAFETY: plain use of the C function, whoever calls this frees the block. The same below.
         let more = |asked| unsafe { libc::malloc(asked + 40) };
         let sizes = Sizes::unknown();
         sizes.learn(more);
         assert!((0..GRAIN).all(|asked| sizes.of(asked).is_none()));
+
+        // The numbers of one step, 5 to 8, get blocks of different sizes.
+        // SAFETY: as above.
+        let within = |asked| unsafe { libc::malloc(if asked < 6 { 0 } else { 100 }) };
+        let sizes = Sizes::unknown();
+        sizes.learn(within);
+        assert!(sizes.of(4).is_some() && sizes.of(9).is_some());
+        assert!((5..9).all(|asked| sizes.of(asked).is_none()));
     }
 
     /// Of blocks around the size from which all are counted.
