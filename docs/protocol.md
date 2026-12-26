@@ -117,7 +117,7 @@ what was made ahead. Otherwise it goes when a run is over, or before if the room
 `load-ahead` then. That environment takes the place of the isolate: it is loaded when that is gone.
 From the moment it is sent one, the process is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
-`--file` after these, descriptor 3 is [the file](#the-file).
+`--same-turn` after these its programs [do not give way](#which-threads-give-way), and with `--file` after that, descriptor 3 is [the file](#the-file).
 
 **The rules of the sandbox.** Only on macOS. To make them out of their text takes the system longer than all else that a
 worker does before its `hello`. So the starter makes them once, when the first worker is under way, and starts each with
@@ -424,7 +424,9 @@ says nothing of this. A program that has taken over the worker can end that one 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
 group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own, and `"unlimited"`: the groups are there and no limit counts for them any more, all three only with `--groups`. On macOS `"groups"` always comes then.
-They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
+`"priority"`: the system lets no thread change its nice value, so the programs of all workers have [the same turn on a
+processor](api.md#who-has-the-processor-first) as the service, see [Which threads give way](#which-threads-give-way).
+They can come at any time, and each at most once from one starter, which tries again all the same, but for `"priority"`. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
 `{"total":bytes}` comes once before the first worker, on Linux: the memory of the machine, or the smallest limit of the groups
@@ -887,6 +889,27 @@ again. The answer may take long, and else each timer would wake the reader once 
   the turn until the program has waited for longer.
 
 Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
+
+## Which threads give way
+
+On Linux each thread has a nice value of its own and takes it over from the thread that starts it. Without a right of its own it can raise it but
+not lower it again. Those that work for programs have 5 more than the worker was started with, 19 at most:
+
+| Threads | Nice value | Why |
+|---|---|---|
+| `isotape-run`: programs, `prepare`, compiled forms, isolates made ahead | 5 more | They are what the service should not wait for |
+| V8's own (`V8 DefaultWorke`): they help to collect the garbage of programs, and compile nothing here | 5 more | A program makes the work for them, and its thread waits until it is done. With the service's value 30 programs with a million objects each took so many turns from the service that a request of 5 ms took 21 ms, and 15 with 5 more |
+| the reader, `isotape-write`, `isotape-late` | the service's | All tenants of the process wait for them. If a program is alone in its process, [its own thread reads](#who-reads-the-pipe-in-the-worker) while it waits |
+| `isotape-watch`, `isotape-pages`, `isotape-lost`, `isotape-leave` | the service's | They hold programs to their limits, so they must not wait behind them |
+| the starter | the service's | It ends workers |
+
+A thread for programs does this once, when it starts. It sets a number and adds none, so a second time would change nothing. V8's
+own are lowered by the thread that has started V8, before the lock is on, which allows a thread no more than to change its own.
+They could not inherit it from a thread that starts V8 and has given way: where the processor has keys for memory, V8 wants all threads
+that use it to come from the one that has started it.
+
+Before the first worker the starter tries the call in a child, because the rules that a service was started under may end whoever makes
+it. If it is refused, the child ends for it, or `/proc` does not show the threads of this process by the numbers they have here, the service hears [`"priority"`](#the-starter), and all workers get `--same-turn`: they never make it.
 
 ## The seam to V8
 
