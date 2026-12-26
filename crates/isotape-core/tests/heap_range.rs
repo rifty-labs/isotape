@@ -578,8 +578,8 @@ fn end_filling(fillers: Vec<Actor>) -> usize {
         .count()
 }
 
-/// Whoever has all it wants keeps that until each of the others has it too, or has ended. So they need the room at the same time, however
-/// the machine runs them.
+/// Whoever waits for the test once it has all it wants keeps that until each of the others has it too, or has ended. So these need the room at
+/// the same time, however the machine runs them.
 fn end_together(programs: Vec<Actor>) -> Vec<End> {
     let said: Vec<_> = programs.iter().map(Actor::waits).collect();
     let programs = programs.into_iter().zip(said);
@@ -831,19 +831,23 @@ scenes! {
     fn a_program_that_does_not_stop_is_not_taken_for_gone() {
         // Nothing begins any more in a process that has lost a thread.
         let fill = format!("await host.go(); {}", fill());
-        let later: Vec<_> = (0..5).map(|_| with_code(1, &fill)).collect();
-        let calls: Vec<_> = later.iter().map(|filler| filler.waits().unwrap()).collect();
-        let stuck = with_code(1, &format!("{}; await host.go(); {ENDLESS}", hold(400)));
+        let [first, later] = [8, 5].map(|count| {
+            let ready = std::iter::repeat_with(|| with_code(1, &fill)).take(count);
+            ready.map(|filler| (filler.waits().unwrap(), filler)).collect::<Vec<_>>()
+        });
+        let go = |fillers: Vec<(u32, Actor)>| {
+            fillers.iter().for_each(|(call, filler)| filler.go(*call));
+            end_filling(fillers.into_iter().map(|(_, filler)| filler).collect())
+        };
+        // More than any of the others, so it is the first that has to go.
+        let stuck = with_code(1, &format!("{}; await host.go(); {ENDLESS}", hold(500)));
         let call = stuck.waits().unwrap();
         stuck.go(call);
         stuck.waits().unwrap();
-        assert!(fill_the_range_for_code() > 0);
+        assert!(go(first) > 0);
         assert_eq!(stuck.end_for_good(), End { outcome: "process-memory".to_owned(), lost: Some(Lost::DidNotStop) });
         // The same when nobody watches it any more.
-        for (filler, call) in later.iter().zip(calls) {
-            filler.go(call);
-        }
-        assert!(end_filling(later) > 0);
+        assert!(go(later) > 0);
     }
 
     /// The gap: next to all that such a program keeps, the parts of the others do not fit at the same time. V8 cannot do without the code of
