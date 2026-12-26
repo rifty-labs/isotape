@@ -9,6 +9,8 @@ use crate::{ReadError, Violation};
 pub const HEADER_BYTES: usize = 12;
 /// Where a longer message is cut, so that with its header a frame is 64 KiB.
 pub const MAX_PAYLOAD: usize = 64 * 1024 - HEADER_BYTES;
+/// The most that [`FrameReader`] reads ahead.
+pub const READ_BYTES: usize = 16 * 1024;
 
 /// Up to here [`FrameReader::body`] makes room for a whole message at its first frame. Memory nobody has
 /// written to costs next to nothing, but each time a message grows it is copied to memory that is new, and
@@ -113,7 +115,7 @@ impl<R: Read> FrameReader<R> {
     /// Reads from `pipe` through a buffer of its own; large payloads go around it.
     pub fn new(pipe: R) -> Self {
         Self {
-            pipe: BufReader::with_capacity(16 * 1024, pipe),
+            pipe: BufReader::with_capacity(READ_BYTES, pipe),
             left: 0,
             parts: HashMap::new(),
             body: Vec::new(),
@@ -200,6 +202,38 @@ impl<R: Read> FrameReader<R> {
                 self.left == 0 && rest.len() >= usize::from(u16::from_le_bytes([*l0, *l1]))
             }
             None => false,
+        }
+    }
+
+    /// Kind and id of the next message, if it is a frame of its own and [`Self::has_next`].
+    pub fn next_whole(&self) -> Option<(u16, u32)> {
+        let [k0, k1, l0, l1, i0, i1, i2, i3, t0, t1, t2, t3] =
+            *self.pipe.buffer().first_chunk::<HEADER_BYTES>()?;
+        let is_whole =
+            u32::from(u16::from_le_bytes([l0, l1])) == u32::from_le_bytes([t0, t1, t2, t3]);
+        let name = (
+            u16::from_le_bytes([k0, k1]),
+            u32::from_le_bytes([i0, i1, i2, i3]),
+        );
+        (is_whole && self.has_next()).then_some(name)
+    }
+
+    /// Whether nothing that was read is left, and no message has come in part.
+    pub fn is_empty(&self) -> bool {
+        self.left == 0 && self.pipe.buffer().is_empty() && self.parts.is_empty()
+    }
+
+    /// Reads once from the pipe if nothing that was read is left. False if it has ended.
+    pub fn fill(&mut self) -> io::Result<bool> {
+        if self.left > 0 {
+            return Ok(true);
+        }
+        loop {
+            match self.pipe.fill_buf() {
+                Ok(buffered) => return Ok(!buffered.is_empty()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 

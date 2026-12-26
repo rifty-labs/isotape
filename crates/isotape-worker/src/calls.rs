@@ -1,10 +1,12 @@
 //! Calls of host functions on their way to the service: those made together go out together.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use isotape_core::Answered;
 use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD, Session, TAKEN_STEP, write_taken};
 
 use crate::serve::{Open, Worker};
@@ -133,6 +135,14 @@ impl Calls {
         }
     }
 
+    /// The program has the [turn](crate::turns), and waits for its answers.
+    pub fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
+        let turns = &self.worker.turns;
+        let has_come = turns.wait_for_news(until);
+        let is_for_others = has_come && turns.reading().answers_for(self.worker, self.run, answers);
+        turns.let_go(is_for_others);
+    }
+
     /// The program was given an answer. The service holds back what comes after so many bytes, so it has to hear of it,
     /// but not each time: most programs never take that much.
     pub fn taken(&self, bytes: u32) {
@@ -175,6 +185,7 @@ impl Calls {
             self.send_back();
         }
         drop(open);
+        self.worker.turns.is_over();
         drop(run);
     }
 
@@ -276,7 +287,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), flags) }, 0);
         // SAFETY: the system has just made them, and nobody else has them.
         let [reader, writer] = ends.map(|end| unsafe { File::from_raw_fd(end) });
-        let worker = Worker::new(thread::current(), Outbox::new(writer));
+        let worker = Worker::for_tests(Outbox::new(writer));
         receive(&worker, Kind::Hello, 0, &write_hello());
         begin(&worker, RUN);
         begin(&worker, OTHER);
