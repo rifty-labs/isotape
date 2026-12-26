@@ -95,14 +95,21 @@ export class Keeper {
     if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0 }));
     pending.calls++;
     let ours: Promise<string> | undefined;
+    let waited = false;
     try {
       for (;;) {
         const { writes } = pending;
         const found = await this.#find(file, key, worker);
         if (found !== undefined) return found;
-        // A previous worker's setup says nothing about this one. Equal calls still take turns.
-        if (pending.making !== undefined && (await pending.making) !== worker) continue;
-        // Look again only for a new file. A failed setup must not delay equal calls one after the other.
+        // A file system can accept writes but fail every read. Wait for just one equal setup
+        // in that case, or every caller would have to wait for all those ahead of it.
+        if (waited && pending.writes === writes) break;
+        if (pending.making !== undefined) {
+          // A previous worker's setup says nothing about this one.
+          if ((await pending.making) !== worker) continue;
+          waited = true;
+        }
+        // Only a new file warrants another look.
         if (pending.writes === writes) break;
       }
       const made = this.#make(directory, file, key, worker, setUp);

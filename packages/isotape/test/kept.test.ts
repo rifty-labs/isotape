@@ -502,6 +502,45 @@ test("a write by the previous worker does not make equal calls set up twice on t
   assert.equal(await prepare(), "kept");
 });
 
+/** Hold the first state read until all callers have checked the worker and joined it. */
+function holdReads(t: TestContext, callers: number, fail = false) {
+  const { stat, open } = files;
+  const ready = Promise.withResolvers<void>();
+  const missed = Promise.withResolvers<void>();
+  let checks = 0;
+  let reads = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (++checks === callers) setImmediate(ready.resolve);
+    return info;
+  }) as unknown as typeof stat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return open(path, ...more);
+    reads++;
+    await ready.promise;
+    try {
+      if (fail) throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+      return await open(path, ...more);
+    } finally {
+      setImmediate(missed.resolve);
+    }
+  });
+  return { missed: missed.promise, reads: () => reads };
+}
+
+test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });
+  const count = 6;
+  const { reads } = holdReads(t, count, true);
+  const all = await Promise.all(Array.from({ length: count }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
+  for (const environment of all) {
+    assert.equal(environment.output.stdout, "42\n");
+    environment.release();
+  }
+  assert.equal(reads(), 2, "the initial read and one after the first setup");
+});
+
 test("equal calls still share a setup when the previous worker leaves no file", time, async (t) => {
   const { program, start, get } = keeper(t);
   const service = start();
@@ -513,22 +552,10 @@ test("equal calls still share a setup when the previous worker leaves no file", 
   });
   await begun.promise;
   writeFileSync(program, "new worker");
-  const { open } = files;
-  const missing = Promise.withResolvers<void>();
-  replaceInFiles(t, "open", async (path, ...more) => {
-    try {
-      return await open(path, ...more);
-    } catch (error) {
-      if (String(path).endsWith(".state")) {
-        // Let both calls observe the miss before the old setup ends.
-        setImmediate(missing.resolve);
-      }
-      throw error;
-    }
-  });
+  const { missed } = holdReads(t, 2);
   const prepare = () => get({}, () => {}, service);
   const next = Promise.all([prepare(), prepare()]);
-  await missing.promise;
+  await missed;
   finish.resolve({ bytes, output });
   await previous;
   assert.deepEqual((await next).sort(), ["kept", "set up"]);
