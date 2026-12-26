@@ -1737,7 +1737,7 @@ It works as in a browser, with these differences:
   nothing else can make 1,008.
 - **All instances of a program together can have 65,536 imports**, of any kind. One instance more than fits is a
   `RangeError` that says so, and those that failed or are gone count too. So a program can make 78 instances of a module
-  with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as SQLite has. The bound is
+  with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as sql.js has. The bound is
   there for the [neighbours](neighbours.md#by-programs-that-work-together) in a process.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.

@@ -160,10 +160,10 @@ pub(crate) fn is_too_much_left() -> bool {
     LEFT.load(Ordering::Relaxed) > MOST_LEFT
 }
 
-/// The same, but says so once.
-pub(crate) fn too_much_left() -> bool {
+/// The same, but says so once. Also if `nothing_begins`, however much is left by now.
+pub(crate) fn too_much_left(nothing_begins: bool) -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);
-    is_too_much_left() && !SAID.swap(true, Ordering::Relaxed)
+    (nothing_begins || is_too_much_left()) && !SAID.swap(true, Ordering::Relaxed)
 }
 
 /// Whether they have left so much that nothing may begin any more. Only the end of a program adds to it. The process has been

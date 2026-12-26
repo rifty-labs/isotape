@@ -647,21 +647,19 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
 /// Tells the service if programs that are gone have left too much. If `nothing_begins`, it has been told when this returns,
 /// also if some of that has been given back meanwhile: else each run it sends here would be handed back.
 fn say_if_worn_out(running: &Running, nothing_begins: bool) {
-    /// Whether it was told. Whoever comes second goes on only when it has been: a run may be handed back right after that.
-    static IS_SAID: Mutex<bool> = Mutex::new(false);
+    /// Whoever comes second goes on only when the service has been told: a run may be handed back right after that.
+    static SAYS: Mutex<()> = Mutex::new(());
     if !nothing_begins && !malloc::is_too_much_left() && !pages::is_too_much_code_left() {
         return;
     }
-    let mut is_said = IS_SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    let says = SAYS.lock().unwrap_or_else(PoisonError::into_inner);
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave, up to a point. Else a
     // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
-    let by = if malloc::too_much_left() {
+    let by = if malloc::too_much_left(nothing_begins) {
         Some(malloc::who_left_the_most().map(Some))
     } else if pages::too_much_code_left() {
         Some(pages::who_left_the_most_code())
-    } else if nothing_begins && !*is_said {
-        Some(malloc::who_left_the_most().map(Some))
     } else {
         None
     };
@@ -672,8 +670,7 @@ fn say_if_worn_out(running: &Running, nothing_begins: bool) {
             // The service ends a process that names a tenant it was never sent, and any number could be one.
             None => running.leave(Lost::UnknownOwner),
         }
-        *is_said = true;
-        drop(is_said);
+        drop(says);
         spare::keep_none();
     }
 }
@@ -1151,8 +1148,14 @@ pub(crate) mod tests {
             let said = if by == 7 { "worn out by 7" } else { "worn out" };
             self.0.send(said).unwrap();
         }
-        fn ended(&self, _: Vec<u8>) {
-            self.0.send("ended").unwrap();
+        fn ended(&self, body: Vec<u8>) {
+            const NOT_BEGUN: u8 = 8;
+            let said = if body.first() == Some(&NOT_BEGUN) {
+                "not begun"
+            } else {
+                "ended"
+            };
+            self.0.send(said).unwrap();
         }
         fn broken(&self, _: Violation) -> ! {
             unreachable!("nothing runs");
@@ -1581,6 +1584,7 @@ pub(crate) mod tests {
         malloc::pretend_left(40 << 20);
         // It says no second time that it is worn out.
         assert_eq!(all_said(), (vec!["ended"], true));
+        assert_eq!(all_said(), (vec!["not begun"], true));
     }
 
     /// One program can leave so much that both come at once. The service hears of it, else it would go on to send runs here.
@@ -1672,6 +1676,10 @@ pub(crate) mod tests {
         say_if_worn_out(&running, true);
         // Nobody has left anything, so the one is named that has just ended.
         assert_eq!(hears.try_iter().collect::<Vec<_>>(), ["worn out by 7"]);
+        // It has heard of it, so not again when the next one leaves too much.
+        malloc::pretend_left(290 << 20);
+        say_if_worn_out(&running, false);
+        assert_eq!(hears.try_iter().count(), 0);
     }
 
     /// The bound on all notes of a process counts on it. Notes that are there already add nothing, so an honest module that is run again and
