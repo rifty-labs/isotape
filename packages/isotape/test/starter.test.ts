@@ -450,21 +450,50 @@ async function manyAtOnce(pool: Pool, runs: number) {
   return { results, end: over.resolve };
 }
 
-test("a worker with more threads than its runs can need is ended, and the reason says so", time, async (t) => {
-  // 128, and 4 for each of the 8 runs that a tenant may have, are allowed.
-  const makesThreads = `exec /usr/bin/python3 -I -c '
+/** For a script: has so many threads beside its first one, until its input closes. */
+const makesThreads = (threads: number) => `exec /usr/bin/python3 -I -c '
 import sys, threading
 threading.stack_size(1 << 16)
-for _ in range(160):
+for _ in range(${threads}):
     threading.Thread(target=threading.Event().wait, daemon=True).start()
 sys.stdin.read()
 '`;
-  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-threads", makesThreads), 8));
+
+test("a worker with more threads than its runs can need is ended, and the reason says so", time, async (t) => {
+  // 128, and 4 for each of the 8 runs that a tenant may have, are allowed.
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-threads", makesThreads(160)), 8));
   t.after(() => pool.close(true));
   await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "export default 1" })), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /isotape ended the worker process\. It had 161 threads, more than isotape ever starts there\. /,
   });
+});
+
+test("no worker may have more threads than 64 runs need, however many the service allows", time, async (t) => {
+  // More than 64 have no room in the heap of a process, so 384 are allowed.
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-more-threads", makesThreads(384)), 1000));
+  t.after(() => pool.close(true));
+  await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "export default 1" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /isotape ended the worker process\. It had 385 threads, more than isotape ever starts there\. /,
+  });
+});
+
+test("the starter is told how many runs one worker can have at a time", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {
+  const cases = [
+    [{}, 8],
+    [{ maxRuns: 5 }, 5],
+    [{ maxRunsPerTenant: 1000, maxRuns: 1000 }, 64],
+    [{ placement: "shared-process" }, 32],
+    [{ placement: "shared-process", maxRuns: 1000 }, 64],
+  ] as const;
+  for (const [options, runs] of cases) {
+    const before = starters();
+    const { run } = openIsotape(t, options);
+    assert.equal((await run("a", { code: "export default 1" })).status, "ok");
+    const [starter] = starters().filter((id) => !before.includes(id));
+    assert.equal(fs.readFileSync(`/proc/${starter}/cmdline`, "utf8").split("\0")[3], `${runs}`, JSON.stringify(options));
+  }
 });
 
 test("a worker with all the runs there may be has no more threads than we count", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {

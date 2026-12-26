@@ -44,6 +44,9 @@ const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
 const THREADS: u64 = 128;
 /// For each run there may be at a time. One is what it needs.
 const THREADS_OF_A_RUN: u64 = 4;
+/// So many runs at most have room in one process at a time, whatever the service says: all heaps have 3584 MiB together, and a
+/// run takes 56 at least. The service counts with the same number: `MOST_RUNS_OF_A_PROCESS` in schedule.ts.
+const MOST_RUNS: u32 = 64;
 
 /// So many looks a start waits that the system had no room for, after one at once. That one finds a worker that has taken all
 /// the threads there may be, and it is gone before the next.
@@ -80,7 +83,7 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     let Ok(runs) = runs.parse::<u32>() else {
         end(&format!("{} is no number of runs", plain(runs)))
     };
-    let most_threads = THREADS + THREADS_OF_A_RUN * u64::from(runs);
+    let most_threads = THREADS + THREADS_OF_A_RUN * u64::from(runs.min(MOST_RUNS));
     let most_for_tests = for_tests.first().map(|text| match text.parse::<u32>() {
         Ok(mib) => u64::from(mib) << 20,
         Err(_) => end(&format!("{} is no number of MiB", plain(text))),
