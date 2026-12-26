@@ -322,6 +322,12 @@ mod tests {
     fn a_program_that_only_looks_does_not_keep_the_reader_away() {
         let (turns, _writer) = turns();
         turns.rest();
+        for (until, changes) in [(Some(Instant::now()), 0), (None, 2)] {
+            let before = turns.lock().changes;
+            assert!(turns.take(until));
+            turns.let_go(false);
+            assert_eq!(turns.lock().changes - before, changes);
+        }
         thread::scope(|scope| {
             let reader = scope.spawn(|| turns.wait_for_turn());
             while turns.take(Some(Instant::now())) {

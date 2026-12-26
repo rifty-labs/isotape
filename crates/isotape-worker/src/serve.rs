@@ -1200,6 +1200,26 @@ mod tests {
         }
     }
 
+    /// Else it would do the work for others, on its own processor time.
+    #[test]
+    fn a_program_leaves_all_but_its_answers_to_the_reader() {
+        let (theirs, mut input) = io::pipe().unwrap();
+        let worker = Worker::for_tests(Outbox::new(File::open("/dev/null").unwrap()));
+        let worker: &'static Worker = Box::leak(Box::new(worker));
+        let mut reading = Reading::new(File::from(OwnedFd::from(theirs)), None);
+        let messages = [
+            wire(Kind::Hello, 0, &write_hello()),
+            wire(Kind::Text, 1, b"\x02x"),
+        ];
+        input.write_all(&messages.concat()).unwrap();
+        reading.next(worker);
+        let mut answers = VecDeque::new();
+        assert!(reading.answers_for(worker, 1, &mut answers));
+        assert!(answers.is_empty() && reading.objects.texts.is_empty());
+        reading.next(worker);
+        assert_eq!(reading.objects.texts.len(), 1);
+    }
+
     /// The system says only once that a pipe is broken, and the reader is to end the process with the reason.
     #[cfg(target_os = "linux")]
     #[test]
