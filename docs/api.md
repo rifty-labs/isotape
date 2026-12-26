@@ -892,9 +892,9 @@ Whole numbers:
 
 ### Programs that do not stop
 
-**Time limits end a run within one second.** The one exception is a program that stands still for an isolate made ahead
-just then: it ends when [that wait](neighbours.md#for-an-isolate-made-ahead) is over, or up to 5 seconds later than
-others.
+**Time limits end a run within one second.** The one exception is a program that stands still just then for something
+that is not its own, such as an isolate made ahead: it ends when [that
+wait](neighbours.md#for-an-isolate-made-ahead) is over, or up to 5 seconds later than others.
 
 V8 is told to stop at the limit. A few built-in operations, such as filling an enormous array, do not react, nor does a
 loop inside WebAssembly whose instructions take long: `memory.fill` of many megabytes, or `memory.grow` again and again
