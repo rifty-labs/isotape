@@ -434,6 +434,11 @@ many with little memory in them. Without a rule the process would crash when the
 All this comes sooner if the process has very many [mappings](memory.md#how-many-mappings-can-a-process-have), of which
 Linux often allows 65,530. Programs can bring those about with WebAssembly and their heaps, too. Then the
 others also get no more WebAssembly memories, modules and resizable buffers from the second step on.
+From the first step on, no heap gets more addresses than its part then: a program that needs more ends with `'memory'`.
+How many programs of one tenant at once does it take to end the others, with 65,530? We let each take all it could, with
+more CPU time than the default. Four ended nobody, in every mix we tried and whatever had run there before. With six and
+eight it depended on the mix and on chance, and `maxRunsPerTenant` allows eight by default. Ten or more ended all.
+With a higher `vm.max_map_count` it takes more.
 
 In the default placement a tenant can do all this only to itself.
 
