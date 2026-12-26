@@ -642,15 +642,29 @@ scenes! {
         assert!(has_spare());
         let (first, called) = waits(program(WAITS));
         called.recv().unwrap();
-        let next = || cost(program("export default 1").limits(Limits::default()));
-        assert_eq!(next().1, FOUND_ONE);
-        while !next().2 {}
-        let dropped = counts().spares_dropped;
-        first.cancel();
-        drop(first);
-        assert!(called.recv().is_err());
+        // This one takes it and goes on. The next is the first to end, and like the one before it.
+        let (second, calls) = waits(program(WAITS).limits(Limits::default()));
+        calls.recv().unwrap();
+        let (_, cost, has_one) = cost(program("export default 1").limits(Limits::default()));
+        assert_eq!((cost, has_one), (MADE_ITS_OWN, true));
+        assert_eq!(counts().isolates_ahead, 2);
+        for (run, calls) in [(first, called), (second, calls)] {
+            run.cancel();
+            drop(run);
+            assert!(calls.recv().is_err());
+            assert!(has_spare());
+        }
+        assert_eq!(counts().spares_dropped, 0);
+    }
+
+    /// There is one place.
+    fn a_second_warm_up_makes_no_second_isolate_for_the_first_run() {
+        warm_up().unwrap();
+        warm_up().unwrap();
         assert!(has_spare());
-        assert_eq!(counts().spares_dropped, dropped);
+        assert_eq!(cost(program("export default 1").limits(Limits::default())).1[2], 0);
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, 1);
     }
 
     /// The service cannot know when the process is warm. So the isolate can be there, or be made still, or its thread has not
