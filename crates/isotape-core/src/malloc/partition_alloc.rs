@@ -509,10 +509,12 @@ mod pool {
 
     /// Those of the partition that all blocks come from. Set once, by [`finds`].
     static TOTALS: AtomicPtr<Totals> = AtomicPtr::new(ptr::null_mut());
+    /// What [`used_by_others`] was then. An embedder can have taken much before it started V8.
+    static OTHERS: AtomicUsize = AtomicUsize::new(0);
 
     /// How many bytes of the pool are taken, by whomever. No lock, and no call.
     pub(crate) fn used() -> usize {
-        read(sum)
+        read(sum) + OTHERS.load(Ordering::Relaxed)
     }
 
     /// The part of them that no block gives back.
@@ -522,7 +524,7 @@ mod pool {
 
     fn read(what: impl FnOnce(&Totals) -> usize) -> usize {
         // SAFETY: null, or set by `finds` to numbers of a partition, which is never freed. Others only write to them as to atomics.
-        let read = unsafe { TOTALS.load(Ordering::Relaxed).as_ref() }.map_or(0, what);
+        let read = unsafe { TOTALS.load(Ordering::Acquire).as_ref() }.map_or(0, what);
         #[cfg(test)]
         let read = read + super::super::PRETENDED_OF_POOL.load(Ordering::Relaxed);
         read
@@ -537,7 +539,8 @@ mod pool {
     /// What the pool itself says, which takes its lock.
     pub(crate) fn taken() -> usize {
         let mut pieces: Pieces = [0; _];
-        // SAFETY: fills the bits, which are as many as in the declaration.
+        // SAFETY: fills the bits, which are as many as in the declaration, in words of 64. The pools are there as long as the process,
+        // and `OURS` is one of them.
         unsafe { read_pieces(pools(), OURS, &mut pieces) };
         let count: u32 = pieces.iter().map(|some| some.count_ones()).sum();
         count as usize * PIECE
@@ -548,8 +551,8 @@ mod pool {
     }
 
     /// What the partition has that was there from the start: some blocks from before [`thread_cache::switch_on`](super::thread_cache::switch_on),
-    /// and none after. So [`used`] leaves it out.
-    pub(crate) fn used_by_others() -> usize {
+    /// and none after.
+    fn used_by_others() -> usize {
         // SAFETY: gives out a pointer that it keeps, or null.
         let first = unsafe { first_root(0) };
         if first.is_null() {
@@ -577,7 +580,8 @@ mod pool {
             }
         });
         if finds {
-            TOTALS.store(now, Ordering::Relaxed);
+            OTHERS.store(used_by_others(), Ordering::Relaxed);
+            TOTALS.store(now, Ordering::Release);
         }
         finds
     }
@@ -593,10 +597,10 @@ mod pool {
     }
 }
 
+#[cfg(test)]
+pub(crate) use pool::taken as pool_taken;
 pub(crate) use pool::{LARGEST_BLOCK, PIECE, POOL, kept as pool_kept, used as pool_used};
 pub(super) use pool::{finds as finds_pool, unwritten_or_null, zeroed_or_null};
-#[cfg(test)]
-pub(crate) use pool::{taken as pool_taken, used_by_others as pool_used_by_others};
 
 /// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
 /// each. All that is said about full caches follows from this.

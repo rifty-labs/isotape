@@ -16,6 +16,7 @@
 //!
 //! Who is refused gets a `RangeError`, as for a buffer over the limit.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -40,13 +41,26 @@ pub(crate) struct Taken {
     mappings: AtomicUsize,
 }
 
+thread_local! {
+    static REFUSES_NOBODY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. What a
+/// state has in buffers is memory in use, so the limits for memory bound it. No code of a program runs in `body`.
+pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
+    REFUSES_NOBODY.set(true);
+    let result = body();
+    REFUSES_NOBODY.set(false);
+    result
+}
+
 /// Memory for a buffer, or null. With zeros in it if `is_zeroed`.
 pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_void {
     if len > malloc::LARGEST_BLOCK {
         return map(taken, len);
     }
     if malloc::pool_used() < NO_MORE_RUNS {
-        // The hot path: that was three loads.
+        // The hot path: that was four loads.
         return malloc::block_or_null(len, is_zeroed);
     }
     let block = allocate_of_the_rest(taken, || malloc::block_or_null(len, false));
@@ -60,7 +74,7 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
 
 /// # Safety
 ///
-/// `data` came from [`allocate`] for the same `taken` and `len`, and nobody uses it any more.
+/// `data` came from [`allocate`] for the same `taken` and `len`, is not null, and nobody uses it any more.
 pub(crate) unsafe fn free(taken: &Taken, data: *mut c_void, len: usize) {
     if len > malloc::LARGEST_BLOCK {
         // SAFETY: the caller's word. `allocate` maps what is longer.
@@ -79,9 +93,9 @@ fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mu
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     say_if_new();
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    if malloc::pool_used() >= NO_MORE_BUFFERS
-        || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest()
-    {
+    let is_over = malloc::pool_used() >= NO_MORE_BUFFERS
+        || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest();
+    if is_over && !REFUSES_NOBODY.get() {
         return ptr::null_mut();
     }
     let before = malloc::pool_kept();
@@ -139,8 +153,8 @@ static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
 /// As long as there are fewer in all, nobody is asked how many of them are its own.
 const PLENTY: usize = 4096;
-/// All together, but for the first [`FEW`] of each program. Past [`PLENTY`] each has an equal part of this. The system counts two for each: the
-/// memory, and the closed pages around it. That leaves room for `malloc` and the isolates: docs/memory.md has the sum.
+/// All together, but for the first [`FEW`] of each program. Past [`PLENTY`] each has an equal part of this. The system counts two or three for
+/// each: the memory, and the closed pages around it, which can be one with those of the next. That leaves room for `malloc` and the isolates: docs/memory.md has the sum.
 ///
 /// Measured with `malloc` filled to 12 GiB and 16 programs at the most they can have of buffers, memories and modules: the process had 44,865
 /// of the 65,530 that Linux often allows.
@@ -155,7 +169,7 @@ fn may_map(own: usize, all: usize, runs: usize) -> bool {
 fn map(taken: &Taken, len: usize) -> *mut c_void {
     let own = taken.mappings.fetch_add(1, Ordering::Relaxed);
     let all = MAPPINGS.fetch_add(1, Ordering::Relaxed);
-    let data = if may_map(own, all, process::runs()) {
+    let data = if may_map(own, all, process::runs()) || REFUSES_NOBODY.get() {
         Mapping::of(len).take()
     } else {
         ptr::null_mut()
@@ -281,7 +295,7 @@ pub(crate) mod tests {
             return;
         }
         let used = malloc::pool_used;
-        let is_so = || assert_eq!(used() + malloc::pool_used_by_others(), malloc::pool_taken());
+        let is_so = || assert_eq!(used(), malloc::pool_taken());
         is_so();
         let take = |len: usize, count: usize| -> Vec<*mut c_void> {
             (0..count)
@@ -492,8 +506,13 @@ pub(crate) mod tests {
         gives_back(&second, few);
         let halves = [&first, &second].map(takes_all);
         assert_eq!([halves[0].len(), halves[1].len()], [MOST / 2; 2]);
-        let few = takes_all(&third);
+        let mut few = takes_all(&third);
         assert_eq!(few.len(), FEW);
+        // V8 ends the process if a state gets none.
+        let one_more = refuses_nobody(|| allocate(&third, MIB, true));
+        assert!(!one_more.is_null());
+        few.push(one_more);
+        assert!(allocate(&third, MIB, true).is_null());
         let [half, other] = halves;
         gives_back(&first, half);
         gives_back(&second, other);
@@ -567,6 +586,25 @@ pub(crate) mod tests {
         let _run = crate::start(Program::new(code), Says(says)).unwrap();
         let end = said.recv().unwrap();
         assert!(end.starts_with("ended: \u{2}\u{4}"), "{end}");
+    }
+
+    /// V8 ends the process if there is no room for one.
+    #[test]
+    fn a_buffer_of_a_state_is_refused_to_nobody() {
+        if !is_alone("addresses::tests::a_buffer_of_a_state_is_refused_to_nobody") {
+            return;
+        }
+        let state = crate::snapshot::tests::stored("globalThis.bytes = Uint8Array.of(1, 2, 3)");
+        // The service has heard of it, and this one was let in before.
+        SAID.store(WORN_OUT, Ordering::Relaxed);
+        pretend(NO_MORE_BUFFERS);
+        let (says, said) = mpsc::channel();
+        let code = "let why; try { new Uint8Array(1) } catch (error) { why = error.name }
+            export default `${bytes} and then ${why}`";
+        let program = Program::new(code).snapshot(&state);
+        let _run = crate::start(program, Says(says)).unwrap();
+        let end = said.recv().unwrap();
+        assert!(end.contains("1,2,3 and then RangeError"), "{end}");
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

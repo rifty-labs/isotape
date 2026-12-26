@@ -1286,11 +1286,11 @@ pub(crate) fn finds_pool() -> bool {
     *FINDS.get_or_init(source::finds_pool)
 }
 
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) use source::pool_taken;
 /// The addresses that all blocks come from, how many of them are taken, and the largest block that keeps its own for ever. See
 /// [`addresses`].
 pub(crate) use source::{LARGEST_BLOCK, PIECE, POOL, pool_kept, pool_used};
-#[cfg(all(test, feature = "ptrcomp"))]
-pub(crate) use source::{pool_taken, pool_used_by_others};
 
 /// For tests: as if so much more was taken.
 #[cfg(test)]

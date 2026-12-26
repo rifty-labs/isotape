@@ -17,7 +17,7 @@ use crate::pages::{MAX_BUFFERS, MAX_RESERVED};
 // be granted.
 const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 
-/// The most one buffer can hold. V8's own `malloc` does not go further.
+/// The most one buffer can hold. V8's own `malloc` did not go further when all buffers came from it, and docs/api.md promises no more.
 const LARGEST_BUFFER: usize = 2032 * 1024 * 1024;
 
 pub(crate) struct Budget {

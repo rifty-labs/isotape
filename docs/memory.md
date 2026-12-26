@@ -589,9 +589,9 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
-holds too: a run has about 300 of them, a larger buffer or a WebAssembly memory two, and `malloc` some 25,000 when it has
+holds too: a run has about 300 of them, a larger buffer two or three, a WebAssembly memory two, and `malloc` some 25,000 when it has
 taken all it gets. In our test 16 programs that took all the buffers, memories and modules they could came to 44,865 with
-that. By the same count thirty stay below the limit. With far more at once they could reach it, and then the process ends.
+that. By the same count twenty stay below the limit. With far more at once they could reach it, and then the process ends.
 
 ## What is working memory?
 

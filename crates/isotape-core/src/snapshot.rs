@@ -484,8 +484,21 @@ pub(crate) mod tests {
 
     /// Large enough that V8 stops a run that has too little heap for it, as in earnest, and not the process.
     pub(crate) fn large() -> Snapshot {
+        let ended = end_of_setup(
+            "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })",
+        );
+        // Room was made for all of it at once: growth would copy the state once more.
+        assert!(ended.capacity() < ended.len() + ended.len() / 2);
+        state_in(&ended)
+    }
+
+    /// What `source` leaves.
+    pub(crate) fn stored(source: &str) -> Snapshot {
+        state_in(&end_of_setup(source))
+    }
+
+    fn end_of_setup(source: &str) -> Vec<u8> {
         let (says, said) = mpsc::channel();
-        let source = "globalThis.m = new Map(); for (let i = 0; i < 300000; i++) m.set(i, { i })";
         let limits = Limits {
             wall_time: Duration::MAX,
             cpu_time: Duration::MAX,
@@ -496,10 +509,12 @@ pub(crate) mod tests {
         let Ok(Said::Ended(ended)) = said.recv() else {
             panic!("a setup says how it ended");
         };
+        ended
+    }
+
+    fn state_in(ended: &[u8]) -> Snapshot {
         // The outcome, the length of the state as a varint, and the state.
         assert_eq!(ended[0], 6);
-        // Room was made for all of it at once: growth would copy the state once more.
-        assert!(ended.capacity() < ended.len() + ended.len() / 2);
         let at = 2 + ended[1..].iter().position(|byte| *byte < 0x80).unwrap();
         let length =
             (ended[1..at].iter().rev()).fold(0, |n, byte| n << 7 | usize::from(byte & 0x7f));
