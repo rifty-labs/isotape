@@ -175,9 +175,7 @@ jobs:
           $UNIT -p Delegate=yes -p DelegateSubgroup=main "$NODE" "$SERVICE" yes
           $UNIT "$NODE" "$SERVICE" no
           $UNIT -p Delegate=yes -p ProtectControlGroups=yes "$NODE" "$SERVICE" no
-          sudo loginctl enable-linger "$USER"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          systemd-run --user --scope -p Delegate=yes "$NODE" "$SERVICE" yes
+          sudo systemd-run --wait --pipe --same-dir --uid="$USER" -p Delegate=yes "$NODE" "$SERVICE" yes
       - name: "Docker and Podman: the tests and a service in each way of the docs"
         run: |
           own="-v $PWD:$PWD:ro -w $PWD -m 6g"

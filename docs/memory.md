@@ -1167,7 +1167,11 @@ Programs run all the same, as described above. If you can live with that, start 
   cloud](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/writable-cgroups) has a setting for it. The container
   has to run as root: with `runAsUser` it was refused when we tried it, with containerd 2.3.4. A [field of the pod
   itself](https://www.kubernetes.dev/resources/keps/5474/) is planned.
-- **By hand, on a machine with systemd:** `systemd-run --user --scope -p Delegate=yes node service.js`.
+- **By hand, on a machine with systemd:**
+  `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes "$(command -v node)" service.js`.
+
+A unit of a user's own systemd (`systemctl --user`, `systemd-run --user`) gets none, also with `Delegate=yes`: up to version 262 systemd
+does not say there which groups it has handed down.
 
 **When isotape keeps its hands off,** though it could make groups: if the group has a process that your service neither
 comes from nor has started, if somebody else has made groups in it, or if nobody has said that it is for your service to
@@ -1181,9 +1185,10 @@ a service that yours starts. They stay when the first one closes.
   `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
   of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
   keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap.
-- **A small process more** for each `Isotape`, `isotape-groups`, makes and removes the groups. It ends after the last worker
+- **Two small processes more** for each `Isotape`. `isotape-groups` makes and removes the groups. It ends after the last worker
   process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
-  `ISOTAPE_NO_MEMORY_GROUPS`.
+  `ISOTAPE_NO_MEMORY_GROUPS`. `isotape-next` is in a group already and becomes the next worker process, because Linux takes some
+  10 ms to move one.
 
 **How much a worker process may have:** half of all there is, or more as long as an eighth of all stays free. That is what
 isotape goes by without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the
