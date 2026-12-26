@@ -983,31 +983,33 @@ fn what_a_small_worker_has_read_of_files_does_not_raise_its_limit() {
 fn while_one_ends_for_the_service_the_others_go_on() {
     let name = "while_one_ends_for_the_service_the_others_go_on";
     let Some(group) = inside() else {
-        return Case::new("go-on", 600).run(name);
+        // Each time a new service: `malloc` would keep what the last one gave back, and take nothing new.
+        for time in 0..3 {
+            Case::new(&format!("go-on-{time}"), 600).run(name);
+        }
+        return;
     };
     let program = takes("go-on");
     let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
-    for _ in 0..3 {
-        let mut starter = Starter::new(&program);
-        let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
-        for (worker, mib, how) in [(0, 200, "hidden"), (1, 60, "own"), (1, 2, "again")] {
-            tell(&mut workers[worker], mib, how);
-            hear(&mut workers[worker]);
-        }
-        let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-        looks(&group, 2);
-        // Then all may have some more than they have. And then the service takes that, and some of what is kept for it.
-        let more = bytes("memory.max") - bytes("memory.current") - 14 * MIB;
-        has.push(vec![1_u8; more as usize]);
-        looks(&group, 2);
-        has.push(vec![1_u8; 22 * MIB as usize]);
-        let line = starter.line();
-        let start = r#"{"ended":1,"code":null,"signal":9,"memory":"#;
-        assert!(line.starts_with(start), "{line}");
-        looks(&group, 3);
-        assert!(is_alive(&workers[1]));
-        assert!(has.iter().all(|piece| piece[0] == 1));
+    let mut starter = Starter::new(&program);
+    let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
+    for (worker, mib, how) in [(0, 200, "hidden"), (1, 60, "own"), (1, 2, "again")] {
+        tell(&mut workers[worker], mib, how);
+        hear(&mut workers[worker]);
     }
+    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+    looks(&group, 2);
+    // Then all may have some more than they have. And then the service takes that, and some of what is kept for it.
+    let more = bytes("memory.max") - bytes("memory.current") - 14 * MIB;
+    has.push(vec![1_u8; more as usize]);
+    looks(&group, 2);
+    has.push(vec![1_u8; 22 * MIB as usize]);
+    let line = starter.line();
+    let start = r#"{"ended":1,"code":null,"signal":9,"memory":"#;
+    assert!(line.starts_with(start), "{line}");
+    looks(&group, 3);
+    assert!(is_alive(&workers[1]));
+    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 
