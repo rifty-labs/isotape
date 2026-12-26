@@ -1395,6 +1395,13 @@ fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
     }
 }
 
+/// Whether the worker was told that its programs have the same turn on a processor as the service.
+#[cfg(target_os = "linux")]
+fn has_the_same_turn(worker: &Worker) -> bool {
+    let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
+    line.split('\0').any(|word| word == "--same-turn")
+}
+
 /// A container may refuse the call, and a systemd unit may end whoever makes it. Programs then have the same turn on a processor as
 /// the service, which hears of it.
 #[cfg(target_os = "linux")]
@@ -1424,9 +1431,7 @@ fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
         // Both live until the end: of one that ends the starter would speak between the lines that are expected here.
         for worker in &mut [starter.start(1), starter.start(2)] {
             worker.greets();
-            let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
-            let is_told = line.split('\0').any(|word| word == "--same-turn");
-            assert_eq!(is_told, why.is_some(), "{line}");
+            assert_eq!(has_the_same_turn(worker), why.is_some());
         }
     }
 }
@@ -1435,15 +1440,15 @@ fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn programs_give_way_whatever_the_name_of_the_starter_and_the_worker() {
-    let name = format!("{}/worker-€€€", env!("CARGO_TARGET_TMPDIR"));
+    let (folder, id) = (env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    let name = format!("{folder}/worker-€€€-{id}");
     let _ = fs::remove_file(&name);
     std::os::unix::fs::symlink(WORKER, &name).unwrap();
     for (program, worker) in [(WORKER, &name[..]), (&name[..], WORKER)] {
         let mut starter = Starter::of(program, worker, &[]);
         let mut worker = starter.start(1);
         worker.greets();
-        let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
-        assert!(!line.contains("--same-turn"), "{line}");
+        assert!(!has_the_same_turn(&worker));
     }
     fs::remove_file(&name).unwrap();
 }
@@ -1483,8 +1488,7 @@ fn a_starter_without_room_at_first_finds_out_later_whether_programs_can_give_way
     starter.allow_tasks(own.rlim_cur);
     let mut worker = starter.start(2);
     worker.greets();
-    let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
-    assert!(!line.contains("--same-turn"), "{line}");
+    assert!(!has_the_same_turn(&worker));
 }
 
 /// Threads have other numbers in that `/proc`, which could be those of other processes. So nobody goes by them.
