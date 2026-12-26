@@ -268,8 +268,8 @@ Nothing to do if they are green. If one is red, begin here.
         that falls into the loop. So each full collection counts for one: `collection_begins` in [`wasm_places.rs`](../crates/isotape-core/src/wasm_places.rs).
       - V8 calls the callbacks before and after each full collection (`Heap::CollectGarbage` in `src/heap/heap.cc`), the last ones before it
         gives up included, but not for one that begins inside such a callback (`GCCallbacksScope`). It has its list back
-        before the second callback. isotape collects inside of one itself, in `collected` in `isolate.rs`, and counts with
-        `MOST_IN_A_ROW` there: `kMaxNumberOfAttempts` in `CollectAllAvailableGarbage`.
+        before the second callback. isotape collects inside of one itself, in `collected` in `isolate.rs`, and holds an
+        `Ahead` there, which is no less than `MOST_IN_A_ROW`: `kMaxNumberOfAttempts` in `CollectAllAvailableGarbage`.
       - While V8 makes one module it can collect 11 times before it takes the places: `WasmCodeManager::NewNativeModule`,
         `CollectGarbageOnMemoryPressure` and `RetryCustomAllocate`. `AHEAD_OF_A_MODULE` is 16.
       - V8 asks the callbacks of `guard` in `wasm.rs` before it looks whether it was called with `new`. So the Proxy refuses that first.

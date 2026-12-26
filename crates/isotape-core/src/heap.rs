@@ -55,7 +55,7 @@ use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
 use crate::spare::{self, Wait};
-use crate::wasm_places::{Ahead, MOST_IN_A_ROW};
+use crate::wasm_places::Ahead;
 use crate::{Error, Limits, code, counts, kept_pages};
 
 const MIB: usize = 1024 * 1024;
@@ -2242,7 +2242,7 @@ struct Emptying {
 
 impl Emptying {
     fn begin() -> Self {
-        let _ahead = Ahead::wait(0);
+        let _ahead = Ahead::wait();
         let mut heap = lock();
         while heap.is_emptying && !heap.has_lost_a_thread {
             #[cfg(all(test, feature = "ptrcomp"))]
@@ -2279,7 +2279,7 @@ pub(crate) struct InPlace {
 impl InPlace {
     /// `None` if there will be none for it.
     pub(crate) fn begin(in_place_of_its_thread: bool) -> Option<Self> {
-        let _ahead = Ahead::wait(MOST_IN_A_ROW);
+        let _ahead = Ahead::wait();
         let mut heap = lock();
         let is_in_vain = |heap: &Heap| in_place_of_its_thread && heap.has_lost_a_thread;
         while heap.is_collecting_in_place && !is_in_vain(&heap) {

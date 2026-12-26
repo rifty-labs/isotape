@@ -531,7 +531,7 @@ fn make_module(
         });
     match scope.get_slot::<Gate>() {
         Some(gate) => (gate.running.control.memory.table).is_made(made.is_none()),
-        None => wasm_places::is_made(),
+        None => wasm_places::this_thread_makes_none(),
     }
     // Else V8 throws on what it has thrown.
     if let Some(made) = made {

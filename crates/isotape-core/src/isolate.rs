@@ -344,7 +344,7 @@ impl RunIsolate {
     /// Leaves it as it is, until the process ends. What it holds counts for nobody any more, and nor
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
-        wasm_places::is_made();
+        wasm_places::this_thread_makes_none();
         drop((self.pages, self.heap, self.memory));
         std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
     }

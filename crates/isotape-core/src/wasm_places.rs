@@ -13,8 +13,9 @@
 //! module is being made just then, it opens one segment more than it needs. So each full collection promises one from before it begins until it
 //! is over, see [`collection_begins`]. If there is no room for that, it waits until no module is being made.
 //!
-//! Only collections wait, and only for modules. So that nobody waits in a circle, whoever others can wait for never waits itself: it promises
-//! some collections at once, before anybody can wait for it. That is who makes a module, and who holds an [`Ahead`].
+//! A call without room waits for the calls of others too, but for a fifth of a second at the most, see [`Mine::begin`]. A collection waits as long
+//! as modules are being made. So that nobody waits in a circle there, whoever others can wait for never waits to collect: it promises some
+//! collections at once, before anybody can wait for it. That is who makes a module, and who holds an [`Ahead`].
 //!
 //! V8 can have more places open than programs have. If there are far more, the process is replaced, see [`Mine::wears_out`].
 
@@ -51,7 +52,7 @@ pub(crate) const MAX_IMPORTS_AT_ONCE: usize = 1500;
 const TO_SPARE: usize = 64;
 
 /// So many full collections are promised at once by whoever has an [`Ahead`]. One call of `low_memory_notification` makes up to
-/// [`MOST_IN_A_ROW`]. If it comes to more, each promises one more, and does not look whether there is room.
+/// [`MOST_IN_A_ROW`]. What one has opened is in V8's number when it is over, and all of these stay promised for the next ones.
 const AHEAD: usize = 8;
 
 /// The same for a module. Before V8 takes its places it can collect 11 times: twice if there is much machine code in the process
@@ -60,7 +61,7 @@ const AHEAD: usize = 8;
 const AHEAD_OF_A_MODULE: usize = 16;
 
 /// `kMaxNumberOfAttempts` of `Heap::CollectAllAvailableGarbage` in V8's `src/heap/heap.cc`.
-pub(crate) const MOST_IN_A_ROW: usize = 7;
+const MOST_IN_A_ROW: usize = 7;
 
 /// A call that opens no more than that finds room also when larger ones find none: a module of up to half a million functions, which is enough
 /// for all but one of the 76 npm packages we looked at, or an instance with so many imports.
@@ -173,7 +174,7 @@ impl Mine {
     /// Waits for the calls of others for up to a fifth of a second. Most need far less. But V8 asks a program for its imports in the middle of
     /// one, and it can take as long as it likes for that.
     ///
-    /// If it is a module, it is being made from here on: call [`is_made`] when V8 has returned, whatever came of it.
+    /// If it is a module, it is being made from here on: call [`is_made`](Self::is_made) when V8 has returned, whatever came of it.
     pub(crate) fn begin(&self, tenant: u32, call: Call) -> Result<(), Refused> {
         const LOOKS: usize = 200;
         /// So many if there is nobody to wait for. V8's number can be too high for a moment.
@@ -231,7 +232,7 @@ impl Mine {
     /// V8 has returned from the constructor of a module, or never came to begin with it. If nothing came of it, V8 has given its places back, so
     /// what it has opened for them is open beyond what is needed.
     pub(crate) fn is_made(&self, has_failed: bool) {
-        is_made();
+        this_thread_makes_none();
         let places = self.of_a_module.swap(0, Ordering::Relaxed);
         if has_failed && places > 0 {
             self.taking.fetch_sub(places, Ordering::Relaxed);
@@ -279,7 +280,7 @@ impl Mine {
     /// The isolate is gone, and with it what V8 had of the program. If it was stopped in the middle of a call, that has not returned.
     pub(crate) fn go(&self, tenant: u32) {
         // It is the thread of the isolate. Whatever way the program came to its end, the next one on it makes no module yet.
-        is_made();
+        this_thread_makes_none();
         // Most programs have no WebAssembly.
         if self.places.load(Ordering::Relaxed) == 0 && self.promised.load(Ordering::Relaxed) == 0 {
             return;
@@ -306,9 +307,9 @@ enum Fits {
 /// has promised already.
 fn fits(call: Call, own: usize) -> Fits {
     let opens = call.opens;
+    debug_assert_eq!(AHEADS.get(), 0, "no program runs while it collects");
     // Before it promises. A collection promises first and looks then who makes a module. So either it sees this one, or this one sees
     // what it has promised.
-    debug_assert_eq!(AHEADS.get(), 0, "no program runs while it collects");
     let is_first = call.is_a_module && !IS_MAKING.replace(true);
     if is_first {
         MAKING.fetch_add(1, Ordering::SeqCst);
@@ -336,22 +337,11 @@ thread_local! {
     static IS_MAKING: Cell<bool> = const { Cell::new(false) };
     /// How many [`Ahead`]s this thread has.
     static AHEADS: Cell<usize> = const { Cell::new(0) };
-    /// How many full collections there were on this thread since it has promised some ahead.
-    static USED: Cell<usize> = const { Cell::new(0) };
-    /// How many it has promised on top of that.
-    static BEYOND: Cell<usize> = const { Cell::new(0) };
 }
 
-/// This thread makes no module any more, whatever came of it. See [`Mine::is_made`] too.
-pub(crate) fn is_made() {
-    if IS_MAKING.get() {
-        this_thread_makes_none();
-        pay_what_was_beyond();
-    }
-}
-
-/// Nobody has to wait for this thread any more. That is also so once it is lost. Runs in a signal handler or inside `malloc` then, so it takes
-/// no lock and allocates nothing.
+/// Nobody has to wait for this thread any more: its module is made, or nothing came of it. See [`Mine::is_made`] too.
+///
+/// That is also so once the thread is lost. This runs in a signal handler or inside `malloc` then, so it takes no lock and allocates nothing.
 pub(crate) fn this_thread_makes_none() {
     if IS_MAKING.take() {
         MAKING.fetch_sub(1, Ordering::SeqCst);
@@ -363,40 +353,13 @@ fn is_paid_ahead() -> bool {
     IS_MAKING.get() || AHEADS.get() > 0
 }
 
-/// There are so many full collections on this thread. They are promised, but for those beyond what was promised ahead.
-fn use_up(collections: usize) {
-    let ahead = if IS_MAKING.get() {
-        AHEAD_OF_A_MODULE
-    } else {
-        AHEAD
-    };
-    let before = USED.get();
-    let used = before + collections;
-    USED.set(used);
-    let more = used.max(ahead) - before.max(ahead);
-    if more > 0 {
-        BEYOND.set(BEYOND.get() + more);
-        PROMISED.fetch_add(more, Ordering::SeqCst);
-    }
-}
-
-/// The other half of that, once nothing is promised ahead any more on this thread.
-fn pay_what_was_beyond() {
-    if !is_paid_ahead() {
-        USED.set(0);
-        PROMISED.fetch_sub(BEYOND.take(), Ordering::Release);
-    }
-}
-
 /// A full collection begins on this thread, of any isolate. V8 says so for all but those that begin inside such a call of V8's: whoever makes
 /// one there has to have an [`Ahead`].
 ///
 /// It is not on the time of the program if it has to wait here.
 pub(crate) fn collection_begins() {
-    if is_paid_ahead() {
-        use_up(1);
-    } else {
-        promise_or_wait(1);
+    if !is_paid_ahead() {
+        promise_or_wait(1, MOST_STILL);
     }
 }
 
@@ -409,10 +372,13 @@ pub(crate) fn collection_ends() {
 
 /// Promises so many for full collections. If there is no room, this returns when there is some, or when nobody makes a module: then
 /// they open none. In any case they are promised, so that no module begins that has no room beside them.
-fn promise_or_wait(collections: usize) {
+///
+/// It waits no longer than `at_most`, which is [`MOST_STILL`]: so long can the program stand still. No module takes that long, so by then a
+/// thread that still says it makes one waits in V8 for one that is lost, and opens nothing.
+fn promise_or_wait(collections: usize, at_most: Duration) {
     PROMISED.fetch_add(collections, Ordering::SeqCst);
     if !can_collect() {
-        isolate::stand_still(wait_until_it_can_collect);
+        isolate::stand_still(|| wait_until_it_can_collect(at_most));
     }
 }
 
@@ -423,9 +389,7 @@ fn can_collect() -> bool {
     promised + table::open() <= ALL || MAKING.load(Ordering::SeqCst) == 0
 }
 
-/// No longer than the program can stand still. No module takes that long, so by then a thread that still says it makes one waits in V8 for one
-/// that is lost, and opens nothing.
-fn wait_until_it_can_collect() {
+fn wait_until_it_can_collect(at_most: Duration) {
     /// No lock: a thread can be lost with it.
     const PAUSE: Duration = Duration::from_micros(200);
     #[cfg(test)]
@@ -434,7 +398,7 @@ fn wait_until_it_can_collect() {
         tests::WAITING.fetch_add(1, Ordering::SeqCst);
     }
     let begun = Instant::now();
-    while !can_collect() && begun.elapsed() < MOST_STILL {
+    while !can_collect() && begun.elapsed() < at_most {
         thread::sleep(PAUSE);
     }
     #[cfg(test)]
@@ -446,14 +410,12 @@ fn wait_until_it_can_collect() {
 pub(crate) struct Ahead(());
 
 impl Ahead {
-    /// Waits as a collection does, unless this thread has promised some already. `unseen`: so many of them begin inside a call of V8's for
-    /// another one, see [`collection_begins`].
-    pub(crate) fn wait(unseen: usize) -> Self {
+    /// Waits as a collection does, unless this thread has promised some already.
+    pub(crate) fn wait() -> Self {
         if !is_paid_ahead() {
-            promise_or_wait(AHEAD);
+            promise_or_wait(AHEAD, MOST_STILL);
         }
         AHEADS.set(AHEADS.get() + 1);
-        use_up(unseen);
         Self(())
     }
 
@@ -475,7 +437,6 @@ impl Drop for Ahead {
     fn drop(&mut self) {
         AHEADS.set(AHEADS.get() - 1);
         if !is_paid_ahead() {
-            pay_what_was_beyond();
             PROMISED.fetch_sub(AHEAD, Ordering::Release);
         }
     }
@@ -682,6 +643,7 @@ mod table {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::io::Write;
     use std::sync::{Barrier, mpsc};
 
     use isotape_protocol::Violation;
@@ -1302,7 +1264,8 @@ mod tests {
         }; 0";
 
     /// In each full collection V8 takes the whole list of free places away, and a module that is being made then opens a segment
-    /// it does not need. Here there is just enough room for all that begins, a collection of each program included.
+    /// it does not need. Here there is just enough room for all that begins, a collection of each program included. So those can open no more
+    /// than one each, all together, as long as any module is being made.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn modules_beside_programs_that_collect_all_the_time_open_no_more_than_there_is() {
@@ -1314,6 +1277,11 @@ mod tests {
         const MAKERS: usize = 6;
         const COLLECT: usize = 12;
         const FUNCTIONS: usize = 500_000;
+        /// So many segments are empty but for one place, and what the modules put there opens nothing.
+        const HOLES: usize = 60;
+        static GO: Barrier = Barrier::new(MAKERS + 1);
+        let module = Call::module(FUNCTIONS);
+        let begun = ALL - MAKERS * module.opens - COLLECT;
         let real = || {
             let look = |_| {
                 thread::sleep(Duration::from_micros(100));
@@ -1322,7 +1290,7 @@ mod tests {
             (0..20).map(look).min().unwrap()
         };
         let is_over = AtomicBool::new(false);
-        let [ready, go, made, seen] = [(); 4].map(|()| Barrier::new(MAKERS + 1));
+        let [ready, made, seen] = [(); 3].map(|()| Barrier::new(MAKERS + 1));
         let has_holes = Barrier::new(2);
         let open = thread::scope(|threads| {
             // V8 takes the list away only if it is long.
@@ -1331,13 +1299,15 @@ mod tests {
                     evaluate(scope, HAVING);
                     evaluate(
                         scope,
-                        "let gone = [];
-                         const kept = [], large = having(8191), small = having(1);
-                         for (let i = 0; i < 60; i++) {
-                             gone.push(new WebAssembly.Module(large));
-                             kept.push(new WebAssembly.Module(small));
-                         }
-                         gone = undefined; 0",
+                        &format!(
+                            "let gone = [];
+                             const kept = [], large = having(8191), small = having(1);
+                             for (let i = 0; i < {HOLES}; i++) {{
+                                 gone.push(new WebAssembly.Module(large));
+                                 kept.push(new WebAssembly.Module(small));
+                             }}
+                             gone = undefined; 0"
+                        ),
                     );
                     scope.low_memory_notification();
                     has_holes.wait();
@@ -1353,7 +1323,16 @@ mod tests {
                         evaluate(scope, HAVING);
                         evaluate(scope, &format!("const bytes = having({FUNCTIONS}); 0"));
                         ready.wait();
-                        go.wait();
+                        on_look(move |look| match look {
+                            // All have promised before the first one opens anything.
+                            1 => {
+                                GO.wait();
+                                PRETENDED.set((begun, 1));
+                            }
+                            // It has returned, and gives back what it has promised. That would be room for more collections beside the others.
+                            2 => _ = PROMISED.fetch_add(module.opens, Ordering::SeqCst),
+                            _ => (),
+                        });
                         evaluate(scope, "const module = new WebAssembly.Module(bytes); 0");
                         made.wait();
                         seen.wait();
@@ -1361,8 +1340,7 @@ mod tests {
                 });
             }
             ready.wait();
-            let promised = MAKERS * Call::module(FUNCTIONS).opens;
-            MORE.store(ALL - promised - COLLECT - real(), Ordering::Relaxed);
+            MORE.store(begun - real(), Ordering::Relaxed);
             for _ in 1..COLLECT {
                 threads.spawn(|| {
                     with_webassembly(|scope, _| {
@@ -1372,14 +1350,19 @@ mod tests {
                     });
                 });
             }
-            go.wait();
+            GO.wait();
             made.wait();
             let open = real();
             is_over.store(true, Ordering::Relaxed);
             seen.wait();
             open
         });
-        assert!(open <= ALL, "{open} of {ALL}");
+        let opened = open - begun;
+        let needed = segments(MAKERS * FUNCTIONS - HOLES * (table::PLACES_IN_A_SEGMENT - 1));
+        assert!(
+            opened <= needed + COLLECT,
+            "{opened} for {needed} beside {COLLECT} programs that collect"
+        );
     }
 
     /// There is room for `opens` more, and for nothing beside them.
@@ -1387,8 +1370,17 @@ mod tests {
         MORE.store(ALL - opens, Ordering::SeqCst);
     }
 
+    /// Ends the process if that never comes: a panic would wait for the other threads of the test, and those can wait for this one.
+    #[track_caller]
     fn until(what: impl Fn() -> bool) {
+        let begun = Instant::now();
         while !what() {
+            if begun.elapsed() > Duration::from_secs(60) {
+                // The harness keeps what `eprintln` says, and it is gone with the process.
+                let here = std::panic::Location::caller();
+                _ = writeln!(std::io::stderr(), "{here}: nothing came of it in a minute");
+                std::process::abort();
+            }
             thread::yield_now();
         }
     }
@@ -1434,7 +1426,7 @@ mod tests {
             assert!(!has_collected.load(Ordering::SeqCst));
             assert_eq!(promised(), module.opens + 1);
             // V8 has returned, but the program is still in the constructor of an instance around it.
-            is_made();
+            this_thread_makes_none();
             until(|| has_collected.load(Ordering::SeqCst));
         });
         assert_eq!(promised(), module.opens);
@@ -1448,7 +1440,63 @@ mod tests {
         assert_eq!(HAVE_WAITED.load(Ordering::SeqCst), 1);
     }
 
-    /// Each has its own collections in the middle of its module, more than it has promised ahead.
+    /// Or the program would pay for the modules of others with its own time.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_stands_still_while_its_collection_waits() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::a_program_stands_still_while_its_collection_waits",
+            GC,
+        ) {
+            return;
+        }
+        let module = Call::module(1);
+        leave_room_for(module.opens);
+        let (running, _hears) = running(2);
+        let program = running.clone();
+        let ready = Barrier::new(2);
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                with_webassembly_in(&program, |scope, _| {
+                    ready.wait();
+                    ready.wait();
+                    let full = v8::GarbageCollectionType::Full;
+                    isolate::guarded(&program, || {
+                        scope.request_garbage_collection_for_testing(full);
+                    });
+                });
+            });
+            ready.wait();
+            assert_eq!(Mine::default().begin(1, module), Ok(()));
+            assert!(!running.control.stands_still());
+            ready.wait();
+            until(|| WAITING.load(Ordering::SeqCst) == 1);
+            let stands_still = running.control.stands_still();
+            this_thread_makes_none();
+            assert!(stands_still);
+        });
+        assert!(!running.control.stands_still());
+    }
+
+    /// Whoever makes the module can be waiting in V8 for a thread that is lost.
+    #[test]
+    fn a_collection_that_has_waited_long_enough_goes_on() {
+        if !is_alone("wasm_places::tests::a_collection_that_has_waited_long_enough_goes_on") {
+            return;
+        }
+        let module = Call::module(1);
+        leave_room_for(module.opens);
+        assert_eq!(Mine::default().begin(1, module), Ok(()));
+        let goes_on = thread::spawn(|| promise_or_wait(1, Duration::ZERO));
+        until(|| goes_on.is_finished());
+        assert_eq!(HAVE_WAITED.load(Ordering::SeqCst), 1);
+        assert_eq!(MAKING.load(Ordering::SeqCst), 1);
+        // It is still one that no module may forget.
+        assert_eq!(promised(), module.opens + 1);
+    }
+
+    /// Each has its own collections in the middle of its module, more than it has promised ahead. What the first have opened is open by then,
+    /// so nothing is promised for it again.
     #[test]
     fn who_makes_a_module_never_waits_to_collect() {
         if !is_alone_with_flag(
@@ -1467,15 +1515,11 @@ mod tests {
                     let mine = Mine::default();
                     assert_eq!(mine.begin(tenant, module), Ok(()));
                     begun.wait();
-                    collects(AHEAD_OF_A_MODULE);
+                    collects(AHEAD_OF_A_MODULE + 2);
                     collected.wait();
                     assert_eq!(promised(), 2 * module.opens);
                     collected.wait();
-                    collects(2);
-                    collected.wait();
-                    assert_eq!(promised(), 2 * module.opens + 4);
-                    collected.wait();
-                    is_made();
+                    this_thread_makes_none();
                     mine.have_returned(tenant);
                 });
             }
@@ -1506,7 +1550,7 @@ mod tests {
                 // Nobody has it, so this one gets it.
                 take_turn();
                 assert_eq!(WAITING.load(Ordering::SeqCst), 1);
-                is_made();
+                this_thread_makes_none();
             });
             maker.have_returned(1);
             assert_eq!(promised(), 0);
@@ -1520,14 +1564,12 @@ mod tests {
                 let maker = Mine::default();
                 assert_eq!(maker.begin(1, module), Ok(()));
                 drop(InPlace::begin(false));
-                is_made();
+                this_thread_makes_none();
                 maker.have_returned(1);
             });
             until(|| MAKING.load(Ordering::SeqCst) == 1);
-            collects(3);
-            // V8 says nothing of those that the turn is for, so it counts with the most.
-            let beyond = MOST_IN_A_ROW + 3 - AHEAD;
-            assert_eq!(promised(), AHEAD + module.opens + beyond);
+            collects(AHEAD + 1);
+            assert_eq!(promised(), AHEAD + module.opens);
             drop(turn);
         });
         assert_eq!(HAVE_WAITED.load(Ordering::SeqCst), waited);
@@ -1566,7 +1608,7 @@ mod tests {
                     let mine = Mine::default();
                     go.wait();
                     assert_eq!(mine.begin(tenant, Call::module(100)), Ok(()));
-                    is_made();
+                    this_thread_makes_none();
                     mine.have_returned(tenant);
                 });
             }
@@ -1661,7 +1703,6 @@ mod tests {
         }
         let mine = Mine::default();
         assert_eq!(mine.begin(1, Call::module(1)), Ok(()));
-        use_up(AHEAD_OF_A_MODULE + 1);
         mine.go(1);
         assert_eq!(promised(), 0);
         assert_eq!(MAKING.load(Ordering::SeqCst), 0);

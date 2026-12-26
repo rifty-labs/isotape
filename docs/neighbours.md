@@ -654,7 +654,7 @@ was measured on a busy machine, so take it as a hint and not as a bound.
 **When the table is nearly full, a full collection can also have to wait for the modules of others.** It waits until there is room for
 it, or until no module is being made. New modules find no room then, so nobody can make the wait longer, and the process takes no
 new programs any more as soon as one was refused. Eight modules with a million functions each, made at the same time, took 0.93 seconds. The
-table has room for about 16 like that, so we expect up to about 2 seconds with these, which is **not measured**. After 5 seconds the
+table has room for 12 like that, so we expect up to about 1.5 seconds with these, which is **not measured**. After 5 seconds the
 collection goes on in any case. The wait is not on the `cpuMs` of the program that waits, nor on its `wallMs` or on the time
 it has to stop, for up to 5 seconds in all of its life. So its process is not lost for that.
 
