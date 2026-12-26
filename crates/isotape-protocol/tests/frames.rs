@@ -3,11 +3,14 @@
 mod common;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Write};
 use std::rc::Rc;
 
 use common::{Random, cases, check_frames};
-use isotape_protocol::{FrameReader, HEADER_BYTES, MAX_PAYLOAD, ReadError, Violation, frames};
+use isotape_protocol::{
+    FrameReader, HEADER_BYTES, MAX_PAYLOAD, READ_BYTES, ReadError, Violation, frames,
+};
 
 /// Gives at most a few bytes at a time and is interrupted now and then, as a pipe may be.
 struct Pieces {
@@ -298,6 +301,62 @@ fn a_frame_that_is_there_is_known_before_it_is_taken() {
         }
     }
     assert!(without_a_read > 0);
+}
+
+/// Who may take only some messages looks at the next one first, and reads the pipe once at most.
+#[test]
+fn a_message_can_be_looked_at_before_it_is_taken() {
+    /// Gives a piece with each read, and an interruption before it.
+    struct Reads(VecDeque<Vec<u8>>, bool);
+    impl Read for Reads {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let piece = self.0.pop_front().unwrap_or_default();
+            into[..piece.len()].copy_from_slice(&piece);
+            Ok(piece.len())
+        }
+    }
+    let wire = |kind, id, size| {
+        let mut wire = Vec::new();
+        for frame in frames(kind, id, &vec![1; size]) {
+            frame.write_to(&mut wire).unwrap();
+        }
+        wire
+    };
+    let half = wire(3, 9, 40);
+    let long = wire(3, 5, 70_000);
+    let mut pieces = vec![
+        [wire(3, 7, 10), wire(4, 8, 0), half[..20].to_vec()].concat(),
+        half[20..].to_vec(),
+    ];
+    pieces.extend(long.chunks(READ_BYTES).map(<[u8]>::to_vec));
+    let mut reader = FrameReader::new(Reads(pieces.into(), false));
+    let take = |reader: &mut FrameReader<Reads>| {
+        let header = reader.next_frame().unwrap().unwrap();
+        reader.body(header, u32::MAX).unwrap()
+    };
+
+    assert!(reader.is_empty() && reader.next_whole().is_none());
+    assert!(reader.fill().unwrap() && !reader.is_empty());
+    assert_eq!(reader.next_whole(), Some((3, 7)));
+    take(&mut reader);
+    assert_eq!(reader.next_whole(), Some((4, 8)));
+    take(&mut reader);
+    assert!(!reader.is_empty() && reader.next_whole().is_none(), "half");
+    assert!(reader.fill().unwrap(), "that is there already");
+    assert!(reader.next_whole().is_none(), "nothing more was read");
+    assert_eq!(take(&mut reader).unwrap().len(), 40);
+    assert!(reader.is_empty());
+
+    // The last frame of a message is no message of its own.
+    assert!(reader.fill().unwrap() && reader.next_whole().is_none());
+    assert!(take(&mut reader).is_none());
+    assert!(reader.next_whole().is_none());
+    assert_eq!(take(&mut reader).unwrap().len(), 70_000);
+    assert!(!reader.fill().unwrap(), "the end of the pipe");
 }
 
 #[test]

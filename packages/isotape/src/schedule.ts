@@ -78,7 +78,7 @@ export interface Tenant<R> {
   readonly name: string;
   /** Lower is further ahead. */
   readonly turn: number;
-  /** Its runs that have a place in a process, and its programs that have ended and whose threads go on. */
+  /** Its runs that have a place in a process, and those that have ended and whose threads go on. */
   readonly running: number;
   /** How many runs had started, of all tenants, when it last came to wait with none of its own at work. */
   readonly since: number;
@@ -267,8 +267,9 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   }
 
   /**
-   * It has given up its place. If its program did not stop, its thread `stays`: it takes a processor and holds its memory,
-   * so it counts for its tenant until `back`. Not for the others, or one tenant could take all of `maxRuns`.
+   * It has given up its place. If its program did not stop, or its memory is still being given back, its thread `stays`: it takes a
+   * processor and holds memory, so it counts for its tenant until `back`. Not for the others, or one tenant could take all of
+   * `maxRuns`.
    */
   left(run: R, stays = false): void {
     const { tenant } = run.request;
@@ -587,8 +588,9 @@ function roomOf<R extends Work, P extends Place>(
 
 function candidate<P extends Place>(rules: Rules, process: P, owner: Tenant<Work> | undefined): Candidate<P> {
   const { idle, makesForms, isReady } = process;
-  // It is idle and its tenant ahead only if that is at its maximum: with runs elsewhere or programs that did not stop, which
-  // may take long, or until a form is made here, which does not.
+  // It is idle and its tenant ahead only if that is at its maximum: with runs elsewhere, with programs that did not stop, which
+  // may take long, or with one whose memory is still being given back, which is over at once if the process ends. Or until a form
+  // is made here, which does not take long and is of use for all its next runs.
   const isElsewhere = idle && !makesForms && owner !== undefined && owner.running >= rules.maxRunsPerTenant;
   const isAwaited = owner?.next !== undefined && !needsOwn(owner.next, rules) && !isElsewhere;
   // Before it is ready it does not even give back a run that was cancelled.

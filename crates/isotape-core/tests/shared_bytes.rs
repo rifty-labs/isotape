@@ -462,11 +462,25 @@ fn bytes_the_system_cannot_map_are_an_error_that_says_so() {
          the host function \\\"get\\\": Cannot allocate memory (os error 12). Too many of them may be in use \
          at once.\"]",
     );
-    let refused = Going::start(program("1").input(array_of(&[1], &by_id)));
-    refused.end().assert_error(
-        "Error: The system could not give the program the shared bytes in the input: ",
-    );
-    refused.gone();
+    // The second has 20 MiB of text before them, which is on the heap by then: so its place is not free at once.
+    let mut much = vec![10, 2];
+    let text = common::model::Model::String(vec![b'a'.into(); 20 << 20]);
+    much.extend(common::model::encode(&text, u32::MAX).unwrap());
+    much.extend([12, 1]);
+    let much = Input::in_message(&Arc::new(much), 0).shared_bytes(&by_id);
+    for (input, clears_up) in [(array_of(&[1], &by_id), false), (much, true)] {
+        let limits = Limits {
+            heap_bytes: 64 << 20,
+            ..small()
+        };
+        let refused = Going::start(program("1").limits(limits).input(input));
+        let ended = refused.end();
+        ended.assert_error(
+            "Error: The system could not give the program the shared bytes in the input: ",
+        );
+        assert_eq!(ended.clears_up, clears_up);
+        refused.gone();
+    }
     assert_value(&program("1"), "1");
 }
 

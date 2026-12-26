@@ -374,7 +374,7 @@ impl Account {
         !self.held.load(Ordering::Relaxed).is_multiple_of(2)
     }
 
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed) / 2
     }
 

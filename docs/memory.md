@@ -197,15 +197,16 @@ comes on top. The same sum is [the bound](#how-does-isotape-hold-the-bound-of-a-
 to.
 
 A run counts from when the process gets it until its end is said, and longer if it [does not
-stop](api.md#programs-that-do-not-stop) or its [compiled form](api.md#calling-the-same-function-many-times) is being
-made. Only the sum counts, not each line of the table: while other programs leave room, the heaps can take more than
-theirs, up to 4 GiB for all in the process: by a very long string or array, or by [many large
-ones](#how-are-heaps-counted). Two lines of the table have a bound of their own besides. Of working memory programs are
-stopped at 2 GiB, and past 3 the process [ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more,
-unless V8 is at something that it [cannot stop](#past-3-gib-of-working-memory). While V8 makes a WebAssembly instance,
-and in collections after that, a hostile program can have 320 MiB more than its 576. It is told to stop then, but what
-it holds is there until it has. The bound of the process does not grow with that. For machine code programs are stopped
-when [little of its room](#who-gets-the-room-for-machine-code) is free.
+stop](api.md#programs-that-do-not-stop), if its [compiled form](api.md#calling-the-same-function-many-times) is being
+made, or if it held much and that [is not free yet](#when-is-the-place-of-a-run-free-again). Only the sum counts, not
+each line of the table: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the
+process: by a very long string or array, or by [many large ones](#how-are-heaps-counted). Two lines of the table have a
+bound of their own besides. Of working memory programs are stopped at 2 GiB, and past 3 the process
+[ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more, unless V8 is at something that it [cannot
+stop](#past-3-gib-of-working-memory). While V8 makes a WebAssembly instance, and in collections after that, a hostile
+program can have 320 MiB more than its 576. It is told to stop then, but what it holds is there until it has. The bound
+of the process does not grow with that. For machine code programs are stopped when [little of its
+room](#who-gets-the-room-for-machine-code) is free.
 
 To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared
 bytes, in full for each run that gets them, and the environment that it keeps [loaded for the next
@@ -246,6 +247,9 @@ On top come:
 - the source texts it [keeps](api.md#calling-the-same-function-many-times), with their compiled forms up to five times
   the space the texts count for, and those of the runs at work;
 - for each tenant one run that has ended, whose heap and buffers stay until its compiled forms are made;
+- programs that have ended and whose memory is still being given back. One that holds 16 MiB or more [keeps the
+  place](#when-is-the-place-of-a-run-free-again) of its run until then, so these are at most `maxRunsPerTenant` for each
+  tenant, together with its runs. A smaller one does not, and is gone within some milliseconds;
 - answers of host functions that a program has not taken yet, because it computes, up to 4 MiB and one answer for each
   run;
 - the output a run has collected and the values it is sending, up to `2 × (outputBytes + valueBytes)`: arguments can be
@@ -292,8 +296,9 @@ more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 
 **A program that [does not stop](api.md#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,**
 but not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for a run that has ended and after
-which a [compiled form](api.md#calling-the-same-function-many-times) is being made. So a tenant never has more than
-`maxRunsPerTenant` programs in memory, and all together can have more than `maxRuns`.
+which a [compiled form](api.md#calling-the-same-function-many-times) is being made, or whose memory [is still being
+given back](#when-is-the-place-of-a-run-free-again). So a tenant never has more than `maxRunsPerTenant` programs in
+memory, but for small ones that are about to be gone, and all together can have more than `maxRuns`.
 
 ### How many processes and programs can there be when somebody attacks?
 
@@ -307,8 +312,9 @@ out for it ends, that is the one more, with up to `maxRunsPerTenant` programs th
 | one tenant | up to 9; with `'shared-process'` up to 33, because runs of the others get [their own](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on) while its programs take their room | up to 64, 128 or 256 | up to 8: 2 GiB. The others may have 32 beside them |
 | many tenants | up to 33 | up to 64, 128 or 256 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB; 512 with 64, 128 GiB; 1,024 with 128, 256 GiB; 2,048 with 256, 512 GiB. With `'shared-process'` up to 450 with any of these, 113 GiB |
 
-Not in this table: programs that have ended, and whose compiled form is being made. That is usually far below a second
-for each. In `'shared-process'` these can be up to 10 more in a process, each of another tenant, so for moments there
+Not in this table: programs that have ended, and whose compiled form is being made or whose memory is being given back.
+That is usually far below a second for each. In `'shared-process'` these can be up to 10 more in a process while forms
+are made, each of another tenant, and while memory is given back as many as had their heaps there. So for moments there
 can be more than 450.
 
 The programs that do not stop are gone [about 15 seconds](api.md#programs-that-do-not-stop) later, but a tenant can
@@ -718,6 +724,47 @@ it is too much, the process gets no more runs, and those in it have all the time
 place, so nobody's run is ended for it. A run that was on its way to it begins there, or goes back to the queue. What
 that means for the neighbours: [Can a tenant wear out processes?](neighbours.md#can-a-tenant-wear-out-processes)
 
+## When is the place of a run free again?
+
+**Short:** for most runs as soon as you have the result. If the program held 16 MiB or more, its tenant gets the place
+back when that memory is free.
+
+You get the result of a run before V8 has given back what the program held. For most programs that takes 0.1 to 0.2 ms
+more, and nobody waits for it. A program that holds much takes longer: some 1 ms for each MiB of [working
+memory](#what-is-working-memory), which is what many small buffers take, and far less for large buffers and for the
+heap. The worst that we have found took about half a second, with `heapMiB` and `buffersMiB` at 1024: with higher
+limits a program can hold more. These times were measured on a busy machine, so take them as hints.
+
+**So a run whose program holds 16 MiB or more at its end keeps its place in `maxRunsPerTenant` until its memory is
+free.** Heap, buffers and working memory count together, garbage included, and so does what the run got from its
+[prepared environment](api.md#prepared-environment): with a large one that is every run. [Shared
+bytes](api.md#shared-bytes) do not count. Else a tenant could have two programs in memory for each place that it has.
+What that means for you:
+
+- The result does not come later.
+- If the tenant has no other place, its next run waits for that. The time is in its `usage.waitedMs`.
+- It takes no place in `maxRuns`, so other tenants do not wait for it. If one of them needs the process and nothing else
+  runs there, isotape ends that process and starts a new one, and the memory is free at once. Then the next run of the
+  first tenant needs a new process too.
+- A run with less costs nothing more. Below 16 MiB the memory is free after some milliseconds, whatever the program
+  made.
+- That goes also for a run with less that has written to large shared bytes: the system takes its copies back faster than
+  the next run can write its own. With 1 to 4 GiB written in each run we saw at most some 25 MiB more than the runs may
+  have, for each place and for some milliseconds.
+
+If the memory is not free within a minute, isotape ends the process. No program can bring that about, as long as it has
+not broken out of V8.
+
+### What can a tenant use beyond `cpuMs`?
+
+`cpuMs` counts the thread of a program. V8 collects garbage on more threads, up to 16 for all programs of a process and
+no more than the machine has processors, and what they do is on nobody's `cpuMs`. Nor is giving back the memory after
+the end. Programs that make many small buffers use these threads most: with 350,000 buffers of 256 bytes in each run, a
+tenant with one run at a time kept about 2 processors busy, and took some 3 times the `cpuMs` of its runs. That was on
+one busy machine, so take it as a hint and not as a bound. isotape does not bound this time. Fewer runs of a tenant at
+once make it less (`maxRunsPerTenant`), and [a limit around your service](api.md#a-limit-around-your-service) bounds it
+for all together.
+
 ## How does isotape hold the bound of a process?
 
 **Short:** it asks the system how much the process has, whatever it is. If that is more than [the sum for its
@@ -1001,6 +1048,7 @@ form](api.md#calling-the-same-function-many-times) is there.
 | a run without host calls | one there, one back | `input` and result each: written once into the message, through the pipe, read once into the other side's objects. [Large bytes](#where-do-large-bytes-lie) in the `input`: once into a file in memory, once out of it |
 | a tenant's first run of a `code` or a module in a process, or the first after it left the store | one more there, which nothing waits for | the source text once more |
 | a run after which the [compiled form](api.md#calling-the-same-function-many-times) of its `code` or a module is made | one more back, which the result does not wait for; the run's place does | none |
+| a run whose program holds [16 MiB or more](#when-is-the-place-of-a-run-free-again) at its end | one more back, which the result does not wait for; the run's place does | none |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for; none if the [spare process](api.md#an-environment-that-stays-loaded) has that already, which was sent two for it | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service; with `cacheDirectory` once more into a file |
 | `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service |

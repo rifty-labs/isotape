@@ -65,12 +65,21 @@ pub enum Measure {
     PerOperation { count: u32, without: Program },
     /// From starting the engine's process to holding the result of its first run.
     NewProcess,
+    /// The first run of a tenant, right after the first one of another. isotape starts a process for it. An engine that knows
+    /// no tenants does the same as in [`Run`](Self::Run).
+    NewTenant,
+    /// The same when isotape has the process for it ready, after a [`PAUSE`]. An engine that knows no tenants does the same as in
+    /// [`RunAfterPause`](Self::RunAfterPause).
+    NewTenantAfterPause,
 }
 
 impl Measure {
     /// Whether there is a [`PAUSE`] before each run that counts.
     pub fn has_pauses(&self) -> bool {
-        matches!(self, Self::RunAfterPause | Self::PerOperation { .. })
+        matches!(
+            self,
+            Self::RunAfterPause | Self::PerOperation { .. } | Self::NewTenantAfterPause
+        )
     }
 }
 
@@ -265,6 +274,24 @@ pub fn every() -> Vec<Scenario> {
             measure: Measure::NewProcess,
             ..run("first-run", "first run in a new process", "1 + 1", "2")
         },
+        Scenario {
+            measure: Measure::NewTenant,
+            ..run(
+                "new-tenant",
+                "first run of a new tenant, right after that of another",
+                "1 + 1",
+                "2",
+            )
+        },
+        Scenario {
+            measure: Measure::NewTenantAfterPause,
+            ..run(
+                "new-tenant-ready",
+                "first run of a new tenant, a while after that of another",
+                "1 + 1",
+                "2",
+            )
+        },
         host_calls(
             "host-call",
             "waiting for a host function that does nothing",
@@ -298,6 +325,10 @@ fn who_is_ready(scenario: &Scenario) -> String {
         ),
         // It makes none before the first run.
         Measure::NewProcess => String::new(),
+        Measure::NewTenant => "; \"from Node\" starts a process for it, all others only make an isolate".into(),
+        Measure::NewTenantAfterPause => {
+            "; \"from Node\" has a process ready for it, and \"to its result\" an isolate".into()
+        }
         Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
     }
 }
