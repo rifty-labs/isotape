@@ -1187,6 +1187,90 @@ test("callers that saw a file before its removal can retry its replacement", tim
   assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
 });
 
+test("a shared open error still allows a retry on another pool's repair", time, (t) => sharedOpenError(t, true));
+
+test("a shared open error does not spend a repair retry on the unchanged file", time, (t) => sharedOpenError(t, false));
+
+async function sharedOpenError(t: TestContext, repair: boolean) {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await a.prepare(request)).release();
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    // Two failures on the old file, one for the other pool if present, then one for the waiter.
+    let failures = repair ? 4 : 3;
+    const { reads } = holdReads(t, 2, () => failures-- > 0);
+    const pair = Promise.all([a.prepare(request), a.prepare(request)]);
+    await writing.promise;
+    const saved = repair ? await b.prepare(request) : undefined;
+    fail.resolve();
+    const both = await pair;
+    assert.equal(reads(), repair ? 5 : 3);
+    const next = await b.prepare(request);
+    for (const env of [...both, next]) env.release();
+    saved?.release();
+    assert.equal(starts.length, 2);
+    assert.ok(both.some((env) => env.output.stdout === next.output.stdout));
+    if (saved) assert.deepEqual(next.output, saved.output);
+  });
+  assert.equal(warnings.length, 1);
+}
+
+test("a file removed before callers check the name does not cost them another setup", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const removed = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let checks = 0;
+  let attempts = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    try {
+      return await lstat(path, options);
+    } finally {
+      if (path === file && options?.bigint && ++checks === 7) joined.resolve();
+    }
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file || ++attempts > 2) return openFile(path, ...more);
+    if (attempts === 1) {
+      rmSync(file);
+      removed.resolve();
+      await joined.promise;
+    } else await resume.promise;
+    throw Object.assign(new Error("cannot open state"), { code: "EACCES" });
+  });
+  const first = isotape.prepare(request);
+  await removed.promise;
+  const jobs = [first, ...Array.from({ length: 7 }, () => isotape.prepare(request))];
+  const winner = await Promise.race(jobs);
+  const saved = winner.output.stdout;
+  Object.assign(winner.output, { stdout: "changed" });
+  winner.release();
+  resume.resolve();
+  const all = await Promise.all(jobs);
+  for (const env of all) {
+    if (env === winner) continue;
+    assert.equal(env.output.stdout, saved);
+    env.release();
+  }
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output)).size, 8);
+  assert.equal(attempts, 2);
+  const later = await isotape.prepare(request);
+  assert.equal(attempts, 3);
+  assert.equal(later.output.stdout, saved);
+  later.release();
+});
+
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });

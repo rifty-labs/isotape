@@ -1036,6 +1036,10 @@ hashing at the start of your service, and a slower first start.
   metadata and reads separately if it changed. Each environment has its own output and can
   be released separately. Shared state bytes stay in the service until the last environment using them is released
   and its runs have finished. A call after the read finishes reads the file again.
+- **Two open errors.** If a shared open fails and the file is gone, callers already waiting can keep a reference
+  to the next setup’s bytes while they try to read the file it saved. If that open also fails, they can use the
+  result from the same worker build. This adds no copy of the state. The pool drops its reference when the write
+  succeeds. Later calls still check the file themselves.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it
   deletes those that were not used for the longest time. A file is a little larger than its state, at most about 2 GiB.
   You may delete files at any time.

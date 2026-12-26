@@ -101,6 +101,19 @@ name checks respectively. Both orders now take two checks and keep the repair, e
 the first check delayed. Eight callers arriving during setup with an empty directory still
 used two opens and 14 name checks on both revisions.
 
+With two callers sharing an open error, a failed local write and a transient error reading
+a second pool’s repair, the waiter and the next hit kept the repair. This took six opens,
+three name checks and two setups, versus five, two and three on `326f5db6`. Without a repair,
+the same probe took four opens and two setups on both versions, with one extra name check.
+
+When the state disappeared before any of seven joiners checked the name, the group made
+two open attempts and 14 name checks. On `326f5db6`, a second open error led to eight setups.
+Now the group uses one. Only callers that saw the failed open and the missing file can keep
+a reference to the next successful local write. The pool drops the reference immediately.
+After a second open error these callers can use that setup’s private bytes, provided the
+worker identity and write still match. This costs one small record, a copy of the output
+fields and one output per caller. No state bytes are copied for the handoff.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
