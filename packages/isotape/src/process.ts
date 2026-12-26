@@ -160,12 +160,18 @@ export interface Owner extends HeldOwner {
   handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
+  /** A program of this tenant did not stop, and in a process of all that is lost to it. In a step, and before its run has left. */
+  hasLost(tenant: string): void;
   /**
-   * The process holds too much memory, and all its runs have to stop. It is one of all tenants. `tenants`: whoever has ever had a run
-   * in it, as `numberOf` has them, for whoever filled it may be gone. Said once.
+   * These tenants, as `numberOf` has them, are to be kept from the others for a while. Either a program of theirs did not stop.
+   * Or the process holds too much memory, and all its runs have to stop: then it is whoever has ever had a run in it, for whoever
+   * filled it may be gone. Once for each tenant.
    */
-  allHaveToGo(tenants: Iterable<number>): void;
-  /** A run of this tenant is over, and no other was ever in its process. `isWell`: that did not come near the bound on its memory. */
+  separate(tenants: Iterable<number>): void;
+  /**
+   * A run of this tenant is over, and no other was ever in its process. `isWell`: that did not come near the bound on its memory,
+   * and the program is not lost.
+   */
   ranAlone(tenant: string, isWell: boolean): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
@@ -228,6 +234,8 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   #wasNearBound = false;
   /** It has said so of all its runs. */
   #allHaveToGo = false;
+  /** Tenants of programs that did not stop here, as `numberOf` has them. */
+  readonly #haveLost = new Set<number>();
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
@@ -452,11 +460,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
-    if (!this.#child.outbox.isBusy && this.#child.outbox.withdraw(run.start!)) {
-      // The worker never hears of it.
-      this.#given--;
-      this.#child.session.forget(run.id);
-      this.#releaseTexts(run);
+    if (this.#withdraws(run)) {
       run.endUnstarted();
       this.#free(run);
       return;
@@ -468,12 +472,35 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     this.#moved();
   }
 
+  /** Whether the start of a run is still here and can stay here. Then the worker never hears of it. */
+  #withdraws(run: Run): boolean {
+    const { outbox, session } = this.#child;
+    if (outbox.isBusy || !outbox.withdraw(run.start!)) return false;
+    this.#given--;
+    session.forget(run.id);
+    this.#releaseTexts(run);
+    return true;
+  }
+
   /** It is to be forgotten here. No message that names it is on its way. */
   release(held: Held): void {
     const message = this.#held.get(held);
     if (message === undefined) return;
     this.#held.delete(held);
     this.#forgetObject(held.id, message);
+  }
+
+  /** Hands the runs of this tenant back that were not sent yet. False if others of its runs have their place here. */
+  handsBackAllOf(tenant: string): boolean {
+    for (const run of this.#runs.values()) {
+      if (run.request.tenant === tenant && !run.settled && !run.cancelled && this.#withdraws(run)) this.#free(run);
+    }
+    return (this.#tenants.get(tenant)?.runs ?? 0) === 0;
+  }
+
+  /** Takes no more runs. Those it has go on with all their time. */
+  takesNoMore(): void {
+    if (!this.#isLeaving) this.#leaves(Infinity);
   }
 
   /** Ends the process now. Runs in it are lost, for the reason given. */
@@ -725,25 +752,41 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
     const { type } = message.outcome;
     if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
+    const { stays: goesOn, makesForms, clearsUp } = message;
+    // Both before its end reaches the service, which may start the next run of any of them then.
     if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.#allHaveToGo) {
       this.#allHaveToGo = true;
-      // Before its end reaches the service, which may start the next run of any of them then.
-      this.#owner.allHaveToGo(this.#everSent.values());
+      const tenants = new Set(this.#everSent.values());
+      for (const tenant of this.#haveLost) tenants.delete(tenant);
+      this.#owner.separate(tenants);
+    }
+    // In a process of all, a program that has not stopped by its end is lost, and this process with it: docs/protocol.md, "Leaving".
+    if (goesOn && !this.#allHaveToGo) {
+      const { own } = this.#tenants.get(run.request.tenant)!;
+      if (!this.#haveLost.has(own)) this.#owner.separate([own]);
+      this.#haveLost.add(own);
     }
     run.end(message, this.#given === 1);
     // One that was stopped for working memory or machine code was chosen for what it had itself, so nobody has to be kept from it.
-    const isWell = !this.#wasNearBound && !(type === "limit" && message.outcome.limit === "process-memory-of-all");
-    // In a process of all it is known who filled it if nobody else was ever there. And one that was cancelled, or never began, has
+    const isWell = !goesOn && !this.#wasNearBound && !(type === "limit" && message.outcome.limit === "process-memory-of-all");
+    // In a process of all it is known who did it if nobody else was ever there. And one that was cancelled, or never began, has
     // proved nothing.
     if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#everSent.size === 1) {
       this.#owner.ranAlone(run.request.tenant, isWell);
     }
-    const { stays: goesOn, makesForms, clearsUp } = message;
     if (goesOn || makesForms || clearsUp) {
       this.#staying.set(run.id, { tenant: run.request.tenant, goesOn, makesForms, clearsUp, since: performance.now(), places: [] });
     }
-    if (run.unsent === 0) return this.#free(run);
-    this.#moved();
+    if (!goesOn) return this.#afterEnd(run);
+    this.#owner.step(() => {
+      this.#owner.hasLost(run.request.tenant);
+      this.#afterEnd(run);
+    });
+  }
+
+  #afterEnd(run: Run): void {
+    if (run.unsent === 0) this.#free(run);
+    else this.#moved();
   }
 
   /** Nothing of it has begun. */

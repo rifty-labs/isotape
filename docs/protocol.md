@@ -164,7 +164,8 @@ process for as long as this one, "no room" is `out-of-order`: a worker that a pr
 limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
 the worker says `back`, with the id of the run, once the isolate is gone too. That of a setup stays, and the process ends. Until the thread is back no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
 seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
-it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
+it is lost when its `ended` comes: else a tenant could make all others wait again and again. That `ended` is also all that tells the
+service whose program it was, and the next runs of that tenant get [processes of their own](neighbours.md#by-a-program-that-does-not-stop) for a while. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
 it and ends it as "not begun", and the service gives it to another process, which nobody notices. After the second
