@@ -646,7 +646,8 @@ happens at them:
 
 In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8 keeps
 of its objects outside the heaps, and what is open of its heap. Not what `malloc` keeps for ever, nor the addresses for
-heaps that have been used once: those are nobody's.
+heaps that have been used once: those are nobody's. Its larger buffers and shared bytes are not looked at either. What
+stopped programs still have is waited for, but not for long: 3,072 mappings after step 2 the next tenant goes.
 
 With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000
 with 64. It is less if `malloc` has taken much.

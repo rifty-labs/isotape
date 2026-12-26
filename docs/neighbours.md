@@ -462,7 +462,7 @@ many with little memory in them. Without a rule the process would crash when the
 
 All this comes sooner if the process has very many [mappings](memory.md#how-many-mappings-can-a-process-have), of which
 Linux often allows 65,530. Programs can bring those about with WebAssembly and their heaps, too. Then the
-others also get no more WebAssembly memories, modules and resizable buffers from the second step on.
+others also get no more WebAssembly memories, modules and resizable buffers when they get no more small buffers.
 While they are that short, no heap gets more addresses than its part: a program that needs more ends with `'memory'`.
 
 **Before all have to end for the mappings, the tenant that has the most does,** with all its programs in that process, with
@@ -471,8 +471,8 @@ think of, with 65,530: none ended a run of another tenant. Nor did twelve progra
 together: then one of these tenants went after the other.
 
 **What stays open:** a neighbour that has the most itself goes first, though others have brought the process there. That
-takes more than an equal part of 3,072 mappings, with two tenants 1,536, and programs with ordinary work have a hundred or
-two. And if programs of many tenants grow at the same moment, all can still end before enough of them have stopped. With a
+takes more than an equal part of 3,072 mappings. With two tenants that is 1,536, and programs with ordinary work have a
+hundred or two. With 32 tenants it is 96, and then an honest one can be the one that goes. And if programs of many tenants grow at the same moment, all can still end before enough of them have stopped. With a
 higher `vm.max_map_count` both come later.
 
 In the default placement a tenant can do all this only to itself.

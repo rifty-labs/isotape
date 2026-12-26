@@ -52,10 +52,10 @@ static ROOM: AtomicIsize = AtomicIsize::new(isize::MAX);
 /// Bounds how many mappings the whole process has: pieces of its addresses that the system keeps apart. `most` is what the system
 /// allows, on Linux `vm.max_map_count`. It costs nothing to call this with a number that is never reached.
 ///
-/// When it is not far to `most`, [`Outlet::worn_out`](crate::Outlet::worn_out) comes. Later programs get no more buffers but larger ones, and no more
-/// memories and WebAssembly modules. Those of the [tenant](crate::Program::tenant) that has the most mappings end with the limit `process-memory`, if there
-/// are others. If that is not enough, all of them end before `most` is reached, with the same limit, or with
-/// `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the process when the system
+/// When it is not far to `most`, [`Outlet::worn_out`](crate::Outlet::worn_out) comes. Later all programs of the [tenant](crate::Program::tenant) that
+/// has the most mappings end with the limit `process-memory`, if there are others and it has more than a small equal part. After that programs get no more
+/// buffers but larger ones, and no more memories and WebAssembly modules. If that is not enough, all of them end before `most` is reached, with the same
+/// limit, or with `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the process when the system
 /// refuses it a mapping.
 ///
 /// We count what is known to make mappings, with the most that it can cost, and about 4,000 for the process itself. If yours has more of its own, take them off
@@ -144,9 +144,19 @@ pub(crate) fn has_gone(slot: usize) {
 /// If they are so short that a tenant has to go, stops all programs of the one that has the most. So who does nothing for it keeps its runs,
 /// though what there is stays near the mark: most of it can be what `malloc` keeps for ever. Returns whether to look again soon.
 pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
-    let Some(too_many) = addresses::too_many_for_a_tenant() else {
+    // Else the programs of one tenant would end with another reason than all others, who go with them.
+    if addresses::are_used_up() {
+        return false;
+    }
+    let Some(too_many) = addresses::too_many_for_a_tenant(!running.is_empty()) else {
         return false;
     };
+    let mut tenants = running.iter().map(|run| run.control.memory.tenant());
+    let first = tenants.next();
+    // Nobody can go for another one. Another one may come.
+    if tenants.all(|tenant| Some(tenant) == first) {
+        return true;
+    }
     let mut have = heap::mappings_of_programs();
     for (has, others) in have.iter_mut().zip(&OF_PROGRAMS) {
         *has += others.load(Ordering::Relaxed).max(0) as usize;
@@ -514,6 +524,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_shape_counts_at_least_as_many_ends_as_the_system_has() {
+        let (most, nearest) = opens_and_closes(1, 4000, true);
+        assert!(most > 50 && nearest < 10, "{most}, {nearest}");
+        // Where nothing was before, a large object leaves other traces than where pages were.
+        for random in 2..50 {
+            let (most, nearest) = opens_and_closes(random, 150, false);
+            assert!(most > 10 && nearest < 10, "{random}: {most}, {nearest}");
+        }
+    }
+
+    /// The most mappings that there were, and by how many more we counted at the least. First each step is used once, if they are `used`.
+    #[cfg(target_os = "linux")]
+    fn opens_and_closes(mut random: u64, times: usize, used: bool) -> (usize, usize) {
         const WORDS: usize = 3;
         const ALL: usize = WORDS * STEPS * heap::PIECE;
         // SAFETY: asks for a number.
@@ -540,7 +562,6 @@ mod tests {
         let shape = Shape::<WORDS>::new();
         // To where each step is open.
         let mut open = [0; WORDS * STEPS];
-        let mut random = 1_u64;
         let mut next = |below: usize| {
             random ^= random << 13;
             random ^= random >> 7;
@@ -551,28 +572,30 @@ mod tests {
             let words = shape.0.iter().map(|word| word.load(Ordering::Relaxed));
             words.map(ends).sum::<usize>()
         };
-        // The most that there can be: each second step has an object that was cut short, and the others are closed again.
-        for (step, open) in open.iter_mut().enumerate() {
-            let start = step * heap::PIECE;
-            shape.opens(start, start + heap::PIECE);
-            let data = is_now(
-                start,
-                start + heap::PIECE,
-                libc::PROT_READ | libc::PROT_WRITE,
-            );
-            // SAFETY: as below.
-            unsafe { data.cast::<u8>().write(1) };
-            *open = (step + 1) % 2 * page;
+        if used {
+            // The most that there can be: each second step has an object that was cut short, and the others are closed again.
+            for (step, open) in open.iter_mut().enumerate() {
+                let start = step * heap::PIECE;
+                shape.opens(start, start + heap::PIECE);
+                let data = is_now(
+                    start,
+                    start + heap::PIECE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+                // SAFETY: as below.
+                unsafe { data.cast::<u8>().write(1) };
+                *open = (step + 1) % 2 * page;
+            }
+            for (step, left) in open.iter().enumerate() {
+                let start = step * heap::PIECE;
+                let had = if *left > 0 { 35 * page } else { heap::PIECE };
+                shape.closes(start + left, start + had);
+                is_now(start + left, start + had, libc::PROT_NONE);
+            }
+            let (counted, all_there) = (counts(), there());
+            assert!(all_there >= 2 * open.len() - 2, "{all_there}");
+            assert!(counted >= all_there, "{counted} for {all_there}");
         }
-        for (step, left) in open.iter().enumerate() {
-            let start = step * heap::PIECE;
-            let had = if *left > 0 { 35 * page } else { heap::PIECE };
-            shape.closes(start + left, start + had);
-            is_now(start + left, start + had, libc::PROT_NONE);
-        }
-        let (counted, all_there) = (counts(), there());
-        assert!(all_there >= 2 * open.len() - 2, "{all_there}");
-        assert!(counted >= all_there, "{counted} for {all_there}");
         // What V8 has open: from where, to where, and up to which step others have to keep off.
         let mut pieces: Vec<(usize, usize, usize)> = open
             .iter()
@@ -581,7 +604,7 @@ mod tests {
             .map(|(step, left)| (step * heap::PIECE, step * heap::PIECE + left, step + 1))
             .collect();
         let (mut most, mut nearest) = (0, usize::MAX);
-        for _ in 0..8000 {
+        for _ in 0..times {
             let step = next(open.len());
             // Pages, and large objects of up to 12 steps.
             let end = (step + 1 + next(2) * next(12)).min(open.len());
@@ -642,6 +665,6 @@ mod tests {
         }
         // SAFETY: ours, and nobody has a reference into them.
         assert_eq!(unsafe { libc::munmap(all, ALL) }, 0);
-        assert!(most > 50 && nearest < 10, "{most}, {nearest}");
+        (most, nearest)
     }
 }

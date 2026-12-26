@@ -62,14 +62,14 @@ pub(crate) fn are_for_shares_only() -> bool {
 static IS_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// How many mappings there are past the mark at which a tenant has to go. `None` before it: then the watchdog is woken at the mark. Else it has to
-/// look again by itself.
-pub(crate) fn too_many_for_a_tenant() -> Option<usize> {
+/// look again by itself, but not while nobody runs: then whoever counts next past the mark wakes it.
+pub(crate) fn too_many_for_a_tenant(does_anybody_run: bool) -> Option<usize> {
     if !IS_ASKED.load(Ordering::Relaxed) {
         return None;
     }
     // Before the look: whoever passes the mark after it asks once more.
     IS_ASKED.store(false, Ordering::SeqCst);
-    let is_reached = mappings_reach(A_TENANT_GOES);
+    let is_reached = does_anybody_run && mappings_reach(A_TENANT_GOES);
     IS_ASKED.fetch_or(is_reached, Ordering::SeqCst);
     let more = used().saturating_sub(A_TENANT_GOES);
     is_reached.then_some((more / PIECE + 1) * mappings::FOR_A_PIECE)
@@ -1288,6 +1288,36 @@ pub(crate) mod tests {
         reaches_the_mark();
         let said = answers(&other);
         assert!(said.contains("still here with 300"), "{said}");
+    }
+
+    /// The one that has the most is not told that it was chosen, if the watchdog comes too late for a choice.
+    #[test]
+    fn all_hear_the_same_reason_if_all_have_to_go_at_once() {
+        if !is_alone("addresses::tests::all_hear_the_same_reason_if_all_have_to_go_at_once") {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let runs = [1, 2].map(|tenant| {
+            let (says, said) = mpsc::channel();
+            let program = Program::new("export default (_, { rests }) => rests()")
+                .tenant(tenant)
+                .host_function("rests")
+                .among_strangers();
+            let run = crate::start(program, Says(says)).unwrap();
+            assert_eq!(said.recv().unwrap(), "call 1");
+            (run, said)
+        });
+        {
+            let _it_cannot_look = crate::watchdog::lock_for_tests();
+            let slot = runs[0].0.0.control.memory.javascript.slot();
+            mappings::come_for(Some(slot), 2_000);
+            mappings::come(53_000);
+            assert!(are_used_up());
+        }
+        for (_, said) in &runs {
+            let said = said.iter().find(|said| said.starts_with("ended")).unwrap();
+            assert!(said.starts_with("ended: \u{2}\u{5}"), "{said}");
+        }
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.
