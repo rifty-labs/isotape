@@ -1018,6 +1018,30 @@ scenes! {
         assert_eq!(isotape_core::counts().spares_dropped, 1);
     }
 
+    /// The same for the one that a process makes at its start. These are its first runs, and none of them has ended. Nor are two
+    /// of them the same, so it does not go for one that fits either: only the room can make it go.
+    fn the_isolate_of_the_warm_up_goes_when_runs_need_the_room() {
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        isotape_core::warm_up().unwrap();
+        assert!(isotape_core::has_spare());
+        let start = |heap_bytes, pieces| {
+            let code = IN_PIECES.replace("110", pieces);
+            let program = Actor::start(heap_bytes, &format!("{code} await host.go(); return all.length"));
+            let call = program.waits().unwrap();
+            (program, call)
+        };
+        let first = start(2048 * MIB, "220");
+        assert!(isotape_core::has_spare());
+        // Both together leave no piece of 1 GiB.
+        let second = start(1440 * MIB, "170");
+        assert!(!isotape_core::has_spare());
+        assert_eq!(isotape_core::counts().spares_dropped, 1);
+        for ((program, call), all) in [(first, "220"), (second, "170")] {
+            program.go(call);
+            assert_eq!(program.end(), ended(all));
+        }
+    }
+
     /// 25 MiB in 50 MiB of addresses. The isolate that has the state already knows as much about them as one that loads it.
     fn a_run_counts_what_a_state_wastes_if_it_was_there_before() {
         let state = state_of("globalThis.all = [];
