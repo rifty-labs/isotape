@@ -584,7 +584,7 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   that if others run in the same process and there are more than 4,096 in all. For one more it gets the same
   `RangeError`. What that means [for neighbours](neighbours.md#by-the-addresses-for-buffers).
 
-**Why there is no limit for the addresses of all else.** On Linux a process has 128 TiB of them. The 64
+**Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
 holds too: a run has about 300 of them, and a larger buffer two.
 
