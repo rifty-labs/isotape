@@ -1504,7 +1504,8 @@ points an honest one can cause the same without meaning to.
 - [slow others down](neighbours.md#can-a-tenant-slow-others-down):
   - their programs are compiled anew;
   - their runs wait for memory, mostly some milliseconds, but up to half a second each time for [machine
-    code](memory.md#who-gets-the-room-for-machine-code);
+    code](memory.md#who-gets-the-room-for-machine-code), and up to 50 milliseconds of that also if there is enough,
+    while programs of others are about to leave it;
   - runs with more than their part of the heaps [wait for each
     other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow, and those
     that have come to their `heapMiB` for up to 3 seconds;

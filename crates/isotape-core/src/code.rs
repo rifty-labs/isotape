@@ -261,8 +261,8 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
 ///
 /// If the range is nearly full, those that were told to stop are about to leave it, and this waits until they have. Also if there is
 /// room once the first of them is gone: V8 needs it in one piece, does not say how long that is, and may find it only when the next one
-/// has left too. There can always be a next one, so a program takes the next room that it finds [`PATIENCE`] after it has let some pass
-/// for the first time, and lets none pass once it has its turn or no time left.
+/// has left too. There can always be a next one, so [`PATIENCE`] after it has let room pass for the first time a program takes the next
+/// that it finds, if nobody else has the turn then. It lets none pass once it has its turn or no time left.
 ///
 /// One program goes on at a time, also if there is still room: several that need much could find it at the same moment, and it is enough
 /// for one. The next one goes on once that one [has its piece](has_taken) or needs it no more, or has had [`LONGEST_WAIT`] for that.
@@ -1880,8 +1880,8 @@ pub(crate) mod tests {
     }
 
     /// Another tenant fills the range, leaves room for a moment now and then, and has always a program that is about to go. A program lets
-    /// room pass for that until [`PATIENCE`] after the first time, and takes the next. There is a millisecond at least between two looks, so
-    /// a slow machine makes them fewer.
+    /// room pass for that until [`PATIENCE`] after the first time, no shorter, and takes the next. There is a millisecond at least between
+    /// two looks, so a slow machine makes them fewer.
     #[test]
     fn a_tenant_whose_programs_end_all_the_time_does_not_keep_another_from_the_room() {
         if !is_alone(
@@ -1908,7 +1908,9 @@ pub(crate) mod tests {
             code_of(&fills).set(if has_room { MARK - 8 * PIECE } else { MARK });
         });
         let slot = code_of(&waits).slot.load(Ordering::Relaxed);
+        let began = Instant::now();
         assert!(wait_for_room(slot, &Cell::new(Duration::from_secs(10_000))));
+        assert!(began.elapsed() >= PATIENCE);
         assert_eq!((takes(), WAITS.get()), (Some(slot), 1));
     }
 
