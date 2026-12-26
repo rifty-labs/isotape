@@ -4679,9 +4679,9 @@ pub(crate) mod tests {
         program.collected(&mut isolate, true);
         next.gets_room_to_stop(0, false);
         assert!(!to_stop::has_the_turn(next.slot));
-        to_stop::tests::has_had_the_turn_for_too_long(program.slot);
-        next.gets_room_to_stop(0, false);
-        assert!(to_stop::has_the_turn(next.slot));
+        // Its time begins again then.
+        let later = Instant::now() + Duration::from_secs(60);
+        assert!(to_stop::takes_its_turn(next.slot, 0, later, || true));
     }
 
     /// The shares that are taken leave none free, until one of them is given back.
@@ -4692,7 +4692,8 @@ pub(crate) mod tests {
         }
         to_stop::tests::has_the_turn_for_long(SLOTS - 1);
         let program = program();
-        program.time_to_wait_to_stop.set(Duration::MAX);
+        let long = Duration::from_secs(20);
+        program.time_to_wait_to_stop.set(long);
         let taken = std::mem::replace(&mut lock().taken, SHARED_HEAP_BYTES);
         thread::scope(|threads| {
             threads.spawn(|| {
@@ -4705,6 +4706,10 @@ pub(crate) mod tests {
         });
         assert_eq!(counts::counts().waits_to_stop, 1);
         assert!(!to_stop::has_the_turn(program.slot));
+        assert!(
+            !program.time_to_wait_to_stop.get().is_zero(),
+            "it waited to the end"
+        );
     }
 
     /// Another one has the turn, and does not give it back.

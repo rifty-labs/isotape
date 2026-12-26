@@ -298,7 +298,7 @@ pub(crate) mod tests {
         }
         has_had_the_turn_for_too_long(0);
         assert!(!takes_its_turn(1, 2, Instant::now(), || false));
-        let left = Cell::new(Duration::MAX);
+        let left = Cell::new(Duration::from_secs(20));
         let looks = Cell::new(0);
         let is_room = || {
             looks.set(looks.get() + 1);
@@ -353,7 +353,7 @@ pub(crate) mod tests {
         assert_eq!(looks.get(), 1);
 
         // Once it has to go on it does so at once, and takes no turn then.
-        left.set(Duration::MAX);
+        left.set(Duration::from_secs(20));
         wait(
             1,
             1,
@@ -365,6 +365,7 @@ pub(crate) mod tests {
             },
         );
         assert!(!has_the_turn(1) && line().first().is_none());
+        assert!(!left.get().is_zero());
     }
 
     /// All that wait, in the order in which they get their turns.
