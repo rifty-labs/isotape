@@ -4,8 +4,8 @@ mod service;
 
 use std::process::Command;
 
-use isotape_protocol::Kind;
-use service::{Job, Message, Model, Outcome, START, Service, command, string};
+use isotape_protocol::{Kind, frames};
+use service::{BYTES, Ended, Job, LONG, Message, Model, Outcome, START, Service, command, string};
 
 fn number(number: u32) -> Model {
     Model::Number(number.into())
@@ -286,26 +286,35 @@ fn answers_that_come_together_reach_their_runs() {
 /// it comes before the answer then, though the answer was written first.
 #[test]
 fn an_answer_is_given_once_all_that_came_with_it_was_read() {
-    let mut service = Service::new();
-    let waiting = service.start(&Job {
-        host: &["ask"],
-        ..Job::new("export default async (_, { ask }) => { await ask(); return 'too early'; }")
-    });
-    let call = service.call_of(waiting);
-    let one = Job::new("export default 1");
-    let code = service.text(one.code);
-    let mut others = Vec::new();
-    service.at_once(|service| {
-        service.answer(&call, &number(0));
-        // Work for the thread that reads. Meanwhile the program would end if it had its answer.
-        others.extend((0..20).map(|_| service.start_text(code, &one)));
-        service.cancel(waiting);
-    });
-    assert_eq!(service.end_of(waiting).outcome, Outcome::Cancelled);
-    for run in others {
-        service.end_of(run).assert_value("1");
+    // The program may read its answers itself after the first one.
+    for before in [0, 10] {
+        let mut service = Service::new();
+        let one = Job::new("export default 1");
+        let code = service.text(one.code);
+        let waiting = service.start(&Job {
+            host: &["ask"],
+            ..Job::new(&format!(
+                "export default async (_, {{ ask }}) => {{
+                   for (let i = 0; i <= {before}; i++) await ask();
+                   return 'too early';
+                 }}"
+            ))
+        });
+        assert!(answer_first(&mut service, waiting, before).is_none());
+        let call = service.call_of(waiting);
+        let mut others = Vec::new();
+        service.at_once(|service| {
+            service.answer(&call, &number(0));
+            // Work for the thread that reads. Meanwhile the program would end if it had its answer.
+            others.extend((0..20).map(|_| service.start_text(code, &one)));
+            service.cancel(waiting);
+        });
+        assert_eq!(service.end_of(waiting).outcome, Outcome::Cancelled);
+        for run in others {
+            service.end_of(run).assert_value("1");
+        }
+        service.close().assert_quiet();
     }
-    service.close().assert_quiet();
 }
 
 /// The service sends no more until it hears of it. So each answer counts, and only once the program has it.
@@ -617,6 +626,193 @@ fn answers_that_come_early_wait_for_the_program() {
         service.answer(call, &call.value.clone());
     }
     service.end_of(run).assert_value(r#""1,2,3""#);
+}
+
+// A program that is alone reads its answers itself while it waits, and hears of all else.
+
+/// Answers the first `count` calls of a run, unless it ends before.
+fn answer_first(service: &mut Service, run: u32, count: usize) -> Option<Ended> {
+    for _ in 0..count {
+        match service.next() {
+            Message::Call(call) => service.answer(&call, &call.value.clone()),
+            Message::Ended(id, ended) if id == run => return Some(ended),
+            other => panic!("{other:?}"),
+        }
+    }
+    None
+}
+
+#[test]
+fn a_program_that_reads_its_answers_is_stopped_by_all_that_stops_one() {
+    let waits = "for (;;) await ask()";
+    let computes = "for (let i = 0; i < 10; i++) await ask(); for (;;);";
+    for (body, cpu_ms, wall_ms, half, limit) in [
+        (waits, LONG, LONG, false, None),
+        (waits, LONG, LONG, true, None),
+        (computes, LONG, LONG, false, None),
+        // On a busy machine these can be over before the last call. The end is the same.
+        (waits, LONG, 300, false, Some("wall")),
+        (waits, LONG, 300, true, Some("wall")),
+        (computes, LONG, 300, false, Some("wall")),
+        (computes, 300, LONG, false, Some("cpu")),
+    ] {
+        let mut service = Service::new();
+        let run = service.start(&Job {
+            host: &["ask"],
+            cpu_ms,
+            wall_ms,
+            ..Job::new(&format!(
+                "export default async (_, {{ ask }}) => {{ {body} }}"
+            ))
+        });
+        let ended = answer_first(&mut service, run, 10);
+        // Part of a message that is not for it. The rest comes before a cancel, or after the end.
+        let mut wire = Vec::new();
+        for frame in frames(BYTES, 900, &[7; 100]) {
+            frame.write_to(&mut wire).unwrap();
+        }
+        let (begin, rest) = wire.split_at(50);
+        if half {
+            service.write(begin);
+        }
+        let rest = if half { rest } else { &[] };
+        if limit.is_none() {
+            service.write(rest);
+            service.cancel(run);
+        }
+        let ended = ended.unwrap_or_else(|| service.end_of(run));
+        match limit {
+            Some(limit) => ended.assert_limit(limit),
+            None => assert_eq!(ended.outcome, Outcome::Cancelled, "{body}"),
+        }
+        if limit.is_some() {
+            service.write(rest);
+        }
+        assert_next_works(service);
+    }
+}
+
+/// The program computes right after an answer that it may have read itself, and for good.
+#[test]
+fn a_program_that_computes_after_its_answers_holds_up_nobody() {
+    for shared in [false, true] {
+        let mut command = command();
+        if shared {
+            command.arg("--shared-process");
+        }
+        let mut service = Service::with(command);
+        let first = service.next();
+        assert!(matches!(first, Message::Hello), "{first:?}");
+        let run = service.start(&Job {
+            host: &["ask"],
+            ..Job::new(
+                "export default async (_, { ask }) => {
+                   for (let i = 0; i < 10; i++) await ask();
+                   for (;;);
+                 }",
+            )
+        });
+        assert!(answer_first(&mut service, run, 10).is_none());
+        let bytes = service.shared_bytes(b"abc");
+        let other = service.start(&Job {
+            tenant: if shared { 2 } else { 1 },
+            host: &["ask"],
+            shared_bytes: &[bytes],
+            ..Job::new(
+                "export default async ([bytes], { ask }) => {
+                   let sum = 0;
+                   for (let i = 0; i < 50; i++) sum += await ask(i);
+                   return sum + bytes.length;
+                 }",
+            )
+        });
+        service.release(bytes);
+        for _ in 0..50 {
+            let call = service.call_of(other);
+            service.answer(&call, &call.value.clone());
+        }
+        service.end_of(other).assert_value("1228");
+        service.cancel(run);
+        assert_eq!(service.end_of(run).outcome, Outcome::Cancelled);
+        assert_next_works(service);
+    }
+}
+
+/// The thread that reads gives it those then, also the ones that the program has read before it.
+#[test]
+fn answers_with_other_messages_between_them_reach_a_program_that_reads_in_their_order() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               for (let i = 0; i < 10; i++) await ask();
+               const all = [];
+               for (let i = 0; i < 50; i++) {
+                 const came = [];
+                 await Promise.all([1, 2, 3].map((n) => ask(n).then((n) => came.push(n))));
+                 all.push(came.join(''));
+               }
+               return [...new Set(all)].join();
+             }",
+        )
+    });
+    assert!(answer_first(&mut service, run, 10).is_none());
+    for _ in 0..50 {
+        let [one, two, three] = [(); 3].map(|()| service.call_of(run));
+        service.at_once(|service| {
+            service.answer(&three, &three.value.clone());
+            let bytes = service.shared_bytes(b"abc");
+            service.answer(&two, &two.value.clone());
+            service.release(bytes);
+            service.answer(&one, &one.value.clone());
+        });
+    }
+    service.end_of(run).assert_value(r#""321""#);
+    service.close().assert_quiet();
+}
+
+/// Such a program never waits.
+#[test]
+fn a_program_with_a_timer_that_is_always_due_gets_its_answers_in_their_order() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               let goes = true;
+               const tick = () => goes && setTimeout(tick, 0);
+               tick();
+               for (let i = 0; i < 300; i++) {
+                 const came = [];
+                 await Promise.all([1, 2, 3].map((n) => ask(n).then((n) => came.push(n))));
+                 if (came.join() !== '1,2,3') throw new Error(came.join());
+               }
+               goes = false;
+               return 'all';
+             }",
+        )
+    });
+    for _ in 0..300 {
+        let calls = [(); 3].map(|()| service.call_of(run));
+        for call in &calls {
+            service.answer(call, &call.value.clone());
+        }
+    }
+    service.end_of(run).assert_value(r#""all""#);
+    service.close().assert_quiet();
+}
+
+#[test]
+fn the_end_of_the_pipe_ends_the_process_also_if_a_program_reads_it() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new("export default async (_, { ask }) => { for (;;) await ask() }")
+    });
+    assert!(answer_first(&mut service, run, 10).is_none());
+    service.call_of(run);
+    service.close().assert_quiet();
 }
 
 // Cancel.
@@ -933,7 +1129,7 @@ fn a_message_too_large_for_malloc_is_refused_by_name() {
 fn without_the_lock_nothing_runs() {
     use std::os::unix::process::CommandExt;
 
-    let mut command = service::command();
+    let mut command = command();
     // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
     unsafe { command.pre_exec(refuse_seccomp) };
     assert_refuses(command);
@@ -1000,7 +1196,7 @@ fn without_the_lock_nothing_runs() {
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn programs_see_utc() {
-    let mut command = service::command();
+    let mut command = command();
     command.env("TZ", "America/New_York");
     let mut service = Service::with(command);
     assert!(matches!(service.next(), Message::Hello));
@@ -1272,7 +1468,7 @@ fn refuse_seccomp() -> std::io::Result<()> {
 #[test]
 fn a_process_started_ahead_takes_runs_at_once() {
     for round in 0..5 {
-        let mut command = service::command();
+        let mut command = command();
         command.arg("--ahead");
         // The runs are in the pipe before the worker is up, or come while it warms up.
         let mut service = Service::with(command);
@@ -1299,7 +1495,7 @@ fn a_process_started_ahead_takes_runs_at_once() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_process_started_ahead_keeps_an_isolate_for_the_first_run() {
-    let mut command = service::command();
+    let mut command = command();
     command.arg("--ahead");
     let mut service = Service::with(command);
     assert!(matches!(service.next(), Message::Hello));
@@ -1342,7 +1538,7 @@ fn a_process_started_ahead_ends_at_any_moment() {
         panic!("no state");
     };
     for round in 0..12 {
-        let mut command = service::command();
+        let mut command = command();
         command.arg("--ahead");
         let mut service = Service::with(command);
         if round % 3 > 0 {
@@ -1374,7 +1570,7 @@ fn a_process_started_ahead_loads_the_state_it_is_sent() {
         panic!("no state");
     };
     for _ in 0..5 {
-        let mut command = service::command();
+        let mut command = command();
         command.arg("--ahead");
         let mut service = Service::with(command);
         assert!(matches!(service.next(), Message::Hello));

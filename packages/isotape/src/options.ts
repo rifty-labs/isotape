@@ -36,6 +36,9 @@ export function placesFor(machineBytes: number, containerBytes: number | undefin
  */
 export const MOST_NAME = 1000;
 
+/** The least that a program may ask for as `heapMiB`. */
+export const LEAST_HEAP_MIB = 8;
+
 /** Standard value, least, most. */
 type Range = readonly number[];
 
@@ -47,7 +50,7 @@ const poolRanges = {
 } satisfies { readonly [name in keyof IsotapeOptions]?: readonly number[] };
 
 const setupLimitRanges = {
-  heapMiB: [128, 8, 2048],
+  heapMiB: [128, LEAST_HEAP_MIB, 2048],
   buffersMiB: [128, 0, 65_536],
   cpuMs: [1000, 1, MAX_MS],
   wallMs: [10_000, 1, MAX_MS],

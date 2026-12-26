@@ -223,6 +223,14 @@ test("small pieces count if they take long, and so does what is done between ful
   full.take();
   assert.deepEqual(read, ["long", "full", "full"]);
   while (!full.state.flows) await turn();
+  await turn();
+  // The same after a small one that took a quarter of a millisecond.
+  const quarter = pipe("quarter", 0.25);
+  quarter.take(100);
+  pass(4);
+  quarter.take(100);
+  assert.equal(quarter.state.flows, false);
+  while (!quarter.state.flows) await turn();
 });
 
 test("small pieces that take no time ask for no turn", time, async (t) => {
@@ -232,6 +240,52 @@ test("small pieces that take no time ask for no turn", time, async (t) => {
   for (let i = 0; i < 1000; i++) take(100);
   assert.equal(read.length, 1000);
   assert.equal(asked.mock.callCount(), 0);
+});
+
+test("small pieces of many pipes hold up others no longer than one that sends full ones", time, async (t) => {
+  const { read, pipe } = await pipes(t);
+  // Each is too short to count by itself.
+  const all = Array.from({ length: 64 }, (_, i) => pipe(`${i}`, 0.2));
+  for (const { take } of all) take(32 * 1024);
+  // 4 ms, and one more for what the sum of so many fractions is off.
+  assert.ok(read.length <= 21, `${read.length} pieces of 0.2 ms in one turn`);
+  assert.equal(all.filter(({ state }) => state.flows).length, read.length);
+  const before = read.length;
+  await turn();
+  await turn();
+  assert.ok(read.length > before && read.length - before <= 20, `${read.length - before} in the next one`);
+  while (all.some(({ state }) => !state.flows)) await turn();
+  assert.equal(new Set(read).size, 64);
+});
+
+test("a small piece looks at the clock twice and asks for no turn, and many ask for one in a millisecond", time, async (t) => {
+  await settle();
+  let ahead = 0;
+  const looked = t.mock.method(performance, "now", () => ahead);
+  const asked = t.mock.method(globalThis, "setImmediate");
+  const output = new InTurn({ pause: () => assert.fail("paused"), resume: () => {} }, () => {
+    ahead += 2 ** -6;
+    return undefined;
+  });
+  const small = Buffer.alloc(100);
+  // Together they take less than that. Whatever passes in between counts for nothing: it may be that nobody had anything to do.
+  for (let i = 1; i < 64; i++) {
+    output.take(small);
+    assert.equal(looked.mock.callCount(), 2 * i);
+    ahead += 1000;
+  }
+  assert.equal(asked.mock.callCount(), 0);
+  output.take(small);
+  assert.equal(asked.mock.callCount(), 1);
+  // Nor does it look more often when a turn has begun.
+  output.take(small);
+  assert.equal(looked.mock.callCount(), 2 * 65);
+  assert.equal(asked.mock.callCount(), 1);
+  await turn();
+  // From here on they count anew.
+  const before = asked.mock.callCount();
+  for (let i = 1; i < 64; i++) output.take(small);
+  assert.equal(asked.mock.callCount(), before);
 });
 
 test("a pipe whose pieces take no time does not wait each time for all whose pieces take long", time, async (t) => {
@@ -250,4 +304,45 @@ test("a pipe whose pieces take no time does not wait each time for all whose pie
   // And none of the slow ones waits for another one of them.
   assert.ok(Math.max(...counts) - Math.min(...counts) <= 1, `${counts}`);
   while ([...slow, fast].some(({ state }) => !state.flows)) await turn();
+});
+
+test("a pipe that has had its share does not wait until each of the others has had a whole turn", time, async (t) => {
+  const { pipe, pass } = await pipes(t);
+  const busy = Array.from({ length: 64 }, (_, i) => pipe(`${i}`, 0.25));
+  const quiet = pipe("quiet", 0.0625);
+  const all = [...busy, quiet];
+  let longest = 0;
+  for (let i = 0; i < 1000; i++) {
+    for (const { state, take } of busy) if (state.flows) take(100);
+    const came = pass(0);
+    if (quiet.state.flows) quiet.take(100);
+    while (!quiet.state.flows) {
+      await turn();
+      for (const { state, take } of busy) if (state.flows) take(100);
+    }
+    longest = Math.max(longest, pass(0) - came);
+    await turn();
+  }
+  // One piece of each other one, a turn, and what a turn is longer by its last piece.
+  assert.ok(longest <= 64 * 0.25 + 4 + 1, `${longest} ms of reading others`);
+  while (all.some(({ state }) => !state.flows)) await turn();
+});
+
+test("pipes that are new do not pass one that waits, however many come", time, async (t) => {
+  const { read, pipe } = await pipes(t);
+  const first = pipe("first", 4);
+  const waits = pipe("waits", 0);
+  const all = [first, waits];
+  first.take();
+  waits.take(100);
+  assert.deepEqual(read, ["first"]);
+  for (let i = 0; i < 20 && !waits.state.flows; i++) {
+    const fresh = pipe("new", 4);
+    all.push(fresh);
+    fresh.take();
+    await turn();
+    await turn();
+  }
+  assert.deepEqual(read.slice(0, 2), ["first", "waits"]);
+  while (all.some(({ state }) => !state.flows)) await turn();
 });

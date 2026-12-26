@@ -810,6 +810,12 @@ Whole numbers:
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's
   own background threads, which do most of the work of collecting garbage, are not in it: [how much that can
   be](memory.md#what-can-a-tenant-use-beyond-cpums).
+- **Host calls count toward `cpuMs`,** also what the program's thread does to wait and to read the answer. It reads it
+  itself if it is the only run of its process, but never in `'shared-process'`. If it does, the copy of an answer of
+  up to 16 KiB counts too. Of a longer one only the beginning can, up to as much; another thread copies the rest.
+  Measured with small arguments, on small virtual machines: one call after another took 10 to 25 µs of `cpuMs` each on
+  Linux, and 11 to 21 µs on macOS. If your function takes longer than about 0.25 ms, it was 16 to 41 µs on Linux, and
+  39 to 96 µs on macOS. So 10,000 calls one after another take 0.1 to 1 second of `cpuMs`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or `buffersMiB` too
   small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least that works.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 2032: what it stores, no larger than the two,
@@ -1306,7 +1312,8 @@ const result = await isotape.run({
   setup runs, and its file takes the place of the old one.
 - **The files take up to 4 GiB together.** Those not used for the longest time go first. You may delete files at any
   time. Several services of the same user can share a directory. While they write at the same time, the files can be
-  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again.
+  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again, and for a minute also by
+  what a service left that was killed while it wrote.
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
