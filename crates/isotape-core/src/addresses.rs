@@ -26,7 +26,7 @@ use crate::malloc::{self, PIECE, POOL};
 use crate::{engine, process, watchdog};
 
 const NO_MORE_RUNS: usize = POOL / 2;
-const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
+pub(crate) const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
 /// Between this and the end is as much as all programs together may have of V8's working memory before they are lost. Blocks just over 960 KiB
 /// take twice as many addresses as they have bytes, and we know of nothing in V8 that takes thousands of those.
 const ALL_GO: usize = POOL / 16 * 13;
@@ -34,7 +34,7 @@ const ALL_GO: usize = POOL / 16 * 13;
 /// What the buffers of one program have taken.
 #[derive(Default)]
 pub(crate) struct Taken {
-    /// Of the addresses that `malloc` keeps, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts. If V8 takes a piece for itself on
+    /// Of the addresses that `malloc` keeps, in bytes, since [`NO_MORE_RUNS`], with what was [`PROMISED`]. Before that nobody counts. If V8 takes a piece for itself on
     /// another thread at the same moment, that one can be in here, too.
     of_the_rest: AtomicUsize,
     /// Mappings that are there now.
@@ -48,39 +48,78 @@ thread_local! {
 /// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. There is
 /// room for all of them, see [`ForAState`]. No code of a program runs in `body`.
 pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
-    struct Until;
-    impl Drop for Until {
+    struct Before(bool);
+    impl Drop for Before {
         fn drop(&mut self) {
-            REFUSES_NOBODY.set(false);
+            REFUSES_NOBODY.set(self.0);
         }
     }
-    REFUSES_NOBODY.set(true);
-    let _until = Until;
+    let _before = Before(REFUSES_NOBODY.replace(true));
     body()
 }
 
-/// Addresses for the buffers of states that are being loaded, or about to be.
-static FOR_STATES: AtomicUsize = AtomicUsize::new(0);
+/// Addresses of `malloc` that are promised to states, which are being loaded or about to be. For [`NO_MORE_RUNS`] they count as taken: so
+/// what programs take from then on comes out of their own parts, and never out of this.
+static PROMISED: AtomicUsize = AtomicUsize::new(0);
 
-/// Room for the buffers of a state, until it is loaded.
-pub(crate) struct ForAState(usize);
+/// Small buffers of states that came without a promise, and with one.
+#[cfg(test)]
+pub(crate) static LOADED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// What the buffers of a state take, or a little more.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Needs {
+    /// Of `malloc`.
+    pub(crate) addresses: usize,
+    pub(crate) mappings: usize,
+}
+
+impl Needs {
+    /// For one more buffer. No block has twice the addresses of its bytes, but for the smallest. And V8 has blocks of its own for each
+    /// buffer, however small: we measured 226 bytes for one with a single byte, that one included.
+    pub(crate) fn add(&mut self, len: usize) {
+        const FOR_EACH: usize = 256;
+        self.addresses += FOR_EACH;
+        if len > malloc::LARGEST_BLOCK {
+            self.mappings += 1;
+        } else {
+            self.addresses += 2 * len;
+        }
+    }
+}
+
+/// Room for the buffers of a state, until it is loaded. While it loads they count twice.
+pub(crate) struct ForAState(Needs);
 
 impl ForAState {
-    /// `None` if [`ALL_GO`] could be passed, or twice [`MOST`]. `bytes`: of all its buffers. No size takes twice as many addresses as it has
-    /// bytes, once there are some of it. In a process of its own each state fits: it has no more than 1 GiB.
-    pub(crate) fn take(bytes: usize) -> Option<Self> {
-        let room = Self(bytes.min(POOL / 2) * 2);
-        let all = FOR_STATES.fetch_add(room.0, Ordering::Relaxed) + room.0;
-        // If all of them are large.
-        let mappings = MAPPINGS.load(Ordering::Relaxed) + all / 2 / malloc::LARGEST_BLOCK;
-        // What does not fit is given back here.
-        (malloc::pool_used() + all <= ALL_GO && mappings <= 2 * MOST).then_some(room)
+    /// `None` if there is none before [`NO_MORE_RUNS`] and [`MOST`].
+    pub(crate) fn take(needs: Needs) -> Option<Self> {
+        let mut room = Self(Needs::default());
+        // No state has more: together its buffers have no more than 1 GiB. What it says need not be true, and in a process of its own each
+        // has to fit.
+        let addresses = needs.addresses.min(NO_MORE_RUNS / 2);
+        let mappings = needs.mappings.min(MOST);
+        if addresses == 0 {
+            return Some(room);
+        }
+        let used = malloc::pool_used_after_a_look();
+        let more = |all| (used + all + addresses <= NO_MORE_RUNS).then_some(all + addresses);
+        (PROMISED.try_update(Ordering::Relaxed, Ordering::Relaxed, more)).ok()?;
+        room.0.addresses = addresses;
+        if mappings > 0 {
+            let more = |all| (all + mappings <= MOST).then_some(all + mappings);
+            // What is promised by now is given back here if this fails.
+            (MAPPINGS.try_update(Ordering::Relaxed, Ordering::Relaxed, more)).ok()?;
+            room.0.mappings = mappings;
+        }
+        Some(room)
     }
 }
 
 impl Drop for ForAState {
     fn drop(&mut self) {
-        FOR_STATES.fetch_sub(self.0, Ordering::Relaxed);
+        PROMISED.fetch_sub(self.0.addresses, Ordering::Relaxed);
+        MAPPINGS.fetch_sub(self.0.mappings, Ordering::Relaxed);
     }
 }
 
@@ -89,8 +128,15 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
     if len > malloc::LARGEST_BLOCK {
         return map(taken, len);
     }
-    if malloc::pool_used() < NO_MORE_RUNS || malloc::pool_used_after_a_look() < NO_MORE_RUNS {
-        // The hot path: that was four loads.
+    let promised = PROMISED.load(Ordering::Relaxed);
+    #[cfg(test)]
+    if REFUSES_NOBODY.get() {
+        LOADED[usize::from(promised > 0)].fetch_add(1, Ordering::Relaxed);
+    }
+    if malloc::pool_used() + promised < NO_MORE_RUNS
+        || malloc::pool_used_after_a_look() + promised < NO_MORE_RUNS
+    {
+        // The hot path: that was five loads.
         return malloc::block_or_null(len, is_zeroed);
     }
     let block = allocate_of_the_rest(taken, || malloc::block_or_null(len, false));
@@ -192,13 +238,13 @@ pub(crate) fn all_have_to_go() -> bool {
 
 static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
-/// All together, but for the first [`FEW`] of each program, and what states bring. Each has an equal part of this. The system counts two or
+/// All together, those of states included, but for the first [`FEW`] of each program. Each has an equal part of this. The system counts two or
 /// three for each: the memory, and the closed pages around it, which can be one with those of the next. `malloc` has six for each piece.
 /// docs/memory.md has the sum, and a test.
 ///
 /// Measured with `malloc` filled to 12 GiB, which is 37,000 of them, and 16 programs at the most they can have of buffers, no two of them side
-/// by side, of memories and of modules: the process had 46,160 of the 65,530 that Linux often allows.
-const MOST: usize = 2048;
+/// by side, of memories and of modules: the process had 44,963 of the 65,530 that Linux often allows.
+const MOST: usize = 1536;
 const FEW: usize = 64;
 
 /// Whether a program that has `own` mappings can have one more.
@@ -599,6 +645,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nobody_takes_what_is_promised_to_a_state() {
+        if !is_alone("addresses::tests::nobody_takes_what_is_promised_to_a_state") {
+            return;
+        }
+        pretend(NO_MORE_RUNS / 2);
+        // Three pieces, or a little less if there was room in one.
+        let takes_some = || {
+            let taken = Taken::default();
+            for _ in 0..6 {
+                assert!(!allocate(&taken, malloc::LARGEST_BLOCK, false).is_null());
+            }
+            taken.of_the_rest.load(Ordering::Relaxed)
+        };
+        assert_eq!(takes_some(), 0);
+        let needs = Needs {
+            addresses: NO_MORE_RUNS - malloc::pool_used() - PIECE,
+            mappings: 1000,
+        };
+        let state = ForAState::take(needs).unwrap();
+        // Together no more than there is.
+        assert!(ForAState::take(needs).is_none());
+        // Now it comes out of the part of the program.
+        assert!(takes_some() >= PIECE);
+        let taken = Taken::default();
+        let has = (0..=MOST).take_while(|_| !allocate(&taken, MIB, false).is_null());
+        assert_eq!(has.count(), MOST - 1000);
+        drop(state);
+        assert_eq!(takes_some(), 0);
+        assert!(!allocate(&taken, MIB, false).is_null());
+    }
+
+    #[test]
     fn whoever_is_refused_takes_no_mapping_from_another() {
         if !is_alone("addresses::tests::whoever_is_refused_takes_no_mapping_from_another") {
             return;
@@ -656,7 +734,7 @@ pub(crate) mod tests {
         }
         let pieces = (malloc::pool_kept() - used) / PIECE;
         assert!(pieces >= 150, "{pieces}");
-        let for_malloc = (maps() - before) * (NO_MORE_BUFFERS / PIECE) / pieces;
+        let for_malloc = (maps() - before) * (ALL_GO / PIECE) / pieces;
 
         let before = maps();
         let taken = Taken::default();
@@ -752,55 +830,42 @@ pub(crate) mod tests {
         assert!(end.starts_with("ended: \u{2}\u{4}"), "{end}");
     }
 
-    /// V8 ends the process if there is no room for one.
-    #[test]
-    fn a_buffer_of_a_state_is_refused_to_nobody() {
-        if !is_alone("addresses::tests::a_buffer_of_a_state_is_refused_to_nobody") {
-            return;
-        }
-        let state = crate::snapshot::tests::stored("globalThis.bytes = Uint8Array.of(1, 2, 3)");
-        // The service has heard of it, and this one was let in before.
-        SAID.store(WORN_OUT, Ordering::Relaxed);
-        pretend(NO_MORE_BUFFERS);
-        let (says, said) = mpsc::channel();
-        let code = "let why; try { new Uint8Array(1) } catch (error) { why = error.name }
-            export default `${bytes} and then ${why}`";
-        let program = Program::new(code).snapshot(&state);
-        let _run = crate::start(program, Says(says)).unwrap();
-        let end = said.recv().unwrap();
-        assert!(end.contains("1,2,3 and then RangeError"), "{end}");
-    }
-
     /// Its run goes back to the service, for another process.
     #[test]
     fn a_state_that_has_no_room_is_not_loaded() {
         if !is_alone("addresses::tests::a_state_that_has_no_room_is_not_loaded") {
             return;
         }
-        let state = crate::snapshot::tests::stored("globalThis.bytes = new Uint8Array(5 << 20)");
+        let state = crate::snapshot::tests::stored(
+            "globalThis.all = Array.from({ length: 8 }, () => new Uint8Array(640 << 10))",
+        );
         let (says, said) = mpsc::channel();
         let start = || {
-            let program = Program::new("export default `${bytes.length} bytes`").snapshot(&state);
+            let program = Program::new("export default `${all.length} buffers`").snapshot(&state);
             crate::start(program, Says(says.clone())).unwrap()
         };
-        pretend(NO_MORE_RUNS - 4 * PIECE);
+        pretend(NO_MORE_RUNS - 40 * PIECE);
         let _first = start();
         let said_first = said.recv().unwrap();
-        assert!(said_first.contains("5242880 bytes"), "{said_first}");
-        // As if others were being loaded. They leave less than 10 MiB.
-        let others = ForAState::take((ALL_GO - NO_MORE_RUNS) / 2).unwrap();
+        assert!(said_first.contains("8 buffers"), "{said_first}");
+        // As if another one were being loaded. It leaves less than 10 MiB.
+        let needs = |addresses, mappings| Needs {
+            addresses,
+            mappings,
+        };
+        let left = NO_MORE_RUNS - malloc::pool_used();
+        let another = ForAState::take(needs(left - 8 * MIB, 0)).unwrap();
         let _second = start();
         assert_eq!(said.recv().unwrap(), "worn out by 0");
         let end = said.recv().unwrap();
         assert!(end.starts_with("ended: \u{8}"), "{end}");
-        drop(others);
+        drop(another);
         // Room for the bytes, and too many mappings for a large buffer more.
-        MAPPINGS.store(2 * MOST, Ordering::Relaxed);
-        assert!(ForAState::take(malloc::LARGEST_BLOCK).is_none());
-        MAPPINGS.store(2 * MOST - 1, Ordering::Relaxed);
-        assert!(ForAState::take(malloc::LARGEST_BLOCK).is_some());
+        MAPPINGS.store(MOST, Ordering::Relaxed);
+        assert!(ForAState::take(needs(PIECE, 1)).is_none());
+        assert!(ForAState::take(needs(PIECE, 0)).is_some());
         MAPPINGS.store(0, Ordering::Relaxed);
-        assert_eq!(FOR_STATES.load(Ordering::Relaxed), 0);
+        assert_eq!(PROMISED.load(Ordering::Relaxed), 0);
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.
@@ -841,6 +906,10 @@ pub(crate) mod tests {
           }";
         let _first = start(UNTIL_REFUSED);
         let _second = start(FORMATS);
+        // One that has not begun by then would go back.
+        while crate::watchdog::how_many_wait() < 2 {
+            std::thread::yield_now();
+        }
         pretend(NO_MORE_RUNS);
         assert_eq!(hears(), "worn out by 0");
         let _third = start("export default 1");

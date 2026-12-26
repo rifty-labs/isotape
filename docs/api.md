@@ -855,13 +855,13 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
-- **A program can have 2,048 buffers of 960 KiB or more at a time,** fewer if others run in its process. The count never
-  refuses the first 64: see [How are buffers counted?](memory.md#how-are-buffers-counted) When the process has used 8
-  GiB of addresses for smaller ones and for what V8 has for itself, each program gets an equal part of 4 GiB more for
-  smaller ones, and then none. One buffer more is a `RangeError: Array buffer allocation failed`, the same as for
-  `buffersMiB`, also when `buffersMiB` has room for it. The run goes on. What helps: one large buffer that the program
-  cuts into parts. Resizable buffers and WebAssembly memories do not count here, they have [a limit
-  of their own](#webassembly).
+- **A program can have 1,536 large buffers at a time, those from about 960 KiB on,** fewer if others run in its process.
+  The count never refuses the first 64: see [How are buffers counted?](memory.md#how-are-buffers-counted) When the
+  process has used 8 GiB of addresses for smaller ones and for what V8 has for itself, each program gets an equal part
+  of 4 GiB more for smaller ones, and then none. One more that the program makes is a `RangeError: Array buffer
+  allocation failed`, the same as for `buffersMiB`, also when `buffersMiB` has room for it, and the run goes on. If it
+  is in `input`, the run rejects `ISOTAPE_INPUT_TOO_LARGE`. What helps: one large buffer that the program cuts into
+  parts. Resizable buffers and WebAssembly memories do not count here, they have [a limit of their own](#webassembly).
 - **Memory limits are checked as memory is taken,** and some work of V8 cannot be stopped half way. So there is no fixed
   figure for how far one program can pass its own limit. What holds is the [bound of the whole
   process](#a-whole-process-has-a-bound).
@@ -873,8 +873,8 @@ Whole numbers:
     rare cases one within its part [ends with `'memory'`](memory.md#others-had-a-part-in-it). When only an eighth of the
     room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
-  - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to 960 KiB
-    lie in. Real programs do not come near.
+  - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to about 960
+    KiB lie in. Real programs do not come near.
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
   the others](memory.md#others-had-a-part-in-it).
@@ -1853,7 +1853,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, it may be the second cause: call again, for that process takes no more runs |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory, or has [more buffers](#memory-of-a-program) than there may be; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, it may be the second cause: call again, for that process takes no more runs |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |

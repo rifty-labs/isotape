@@ -219,7 +219,8 @@ comes instead, with the reason `unknown-owner`: there is nobody to name.
 The worker also sends `worn-out` for the memory of the whole process, see [its bound](api.md#a-whole-process-has-a-bound): with `--shared-process` when it is near its bound,
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
 a tenant that ever had one there a process of its own for a while, see [there](neighbours.md#by-the-memory-of-the-process).
-The same two steps, without a tenant, come in every placement when [the addresses for buffers](neighbours.md#by-the-addresses-for-buffers) get short.
+When [the addresses for buffers](neighbours.md#by-the-addresses-for-buffers) get short, `worn-out` comes without a tenant in every placement, once: when half of them
+are taken, or when a prepared environment has no room for its buffers. If the worker then has to stop all runs, they end at limit `5`.
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for

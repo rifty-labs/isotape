@@ -646,11 +646,10 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                         return false;
                     }
                 }
-                let buffers = program.snapshot.as_ref().map_or(0, Snapshot::buffers);
-                let Some(for_buffers) = ForAState::take(buffers) else {
+                let Some(for_buffers) = Snapshot::room_for_buffers(program.snapshot.as_ref())
+                else {
                     // Another process has room for them.
                     running.wear_out(0);
-                    heap::wait_until_it_is_said(is_cancelled);
                     running.end_unstarted(Outcome::NotBegun);
                     return false;
                 };

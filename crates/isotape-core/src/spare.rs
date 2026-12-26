@@ -28,7 +28,6 @@ use std::time::Instant;
 
 use isotape_protocol::KeepReady;
 
-use crate::addresses::ForAState;
 use crate::heap::{self, Room};
 use crate::isolate::{self, Blank};
 use crate::limits::HEAP_CUSHION;
@@ -787,8 +786,7 @@ impl Spare {
             room = take_room();
         }
         let room = room?;
-        let buffers = snapshot.as_ref().map_or(0, Snapshot::buffers);
-        let for_buffers = ForAState::take(buffers)?;
+        let for_buffers = Snapshot::room_for_buffers(snapshot.as_ref())?;
         let pieces = is_from_a_state.then(heap::Pieces::note);
         let fills = snapshot.as_ref().map(Snapshot::fills);
         let ahead = fills.map(process::Ahead::new);
@@ -1086,6 +1084,40 @@ pub(crate) mod tests {
         assert!(lock().place != Place::Empty && lock().next.is_some());
         assert!(reserve_next().is_none());
         assert!(lock().next.is_none());
+    }
+
+    /// Ahead of a run, and for one.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn addresses_stay_promised_until_the_state_is_loaded() {
+        use crate::addresses::LOADED;
+        if !is_alone("spare::tests::addresses_stay_promised_until_the_state_is_loaded") {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        let state = crate::snapshot::tests::stored("globalThis.bytes = Uint8Array.of(1, 2, 3)");
+        let loaded = || LOADED.each_ref().map(|count| count.load(Ordering::Relaxed));
+        // Without those of the setup.
+        let before = loaded();
+        let since = || [loaded()[0] - before[0], loaded()[1] - before[1]];
+        lock().is_new = true;
+        load_ahead(&state, &Limits::default()).unwrap();
+        while !has_spare() || lock().place == Place::Making {
+            std::thread::yield_now();
+        }
+        assert_eq!(since(), [0, 1]);
+        // It is for a run with other limits, so this one loads its own.
+        let limits = Limits {
+            heap_bytes: 2 * Limits::default().heap_bytes,
+            ..Limits::default()
+        };
+        run_one(
+            Program::new("export default 1")
+                .snapshot(&state)
+                .limits(limits),
+        );
+        let [without, with] = since();
+        assert!(without == 0 && with >= 2, "{without} and {with}");
     }
 
     #[test]

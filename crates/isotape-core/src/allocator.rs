@@ -4,8 +4,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::addresses::{self, Taken};
 use crate::malloc;
@@ -255,6 +255,51 @@ fn add_up_to(count: &AtomicUsize, more: usize, limit: usize) -> bool {
         .is_ok()
 }
 
+/// An allocator for one isolate that writes down what its buffers need, freed ones too.
+pub(crate) fn measuring(measured: Arc<Measured>) -> v8::UniqueRef<v8::Allocator> {
+    unsafe extern "C" fn allocate(measured: &Measured, len: usize) -> *mut c_void {
+        let mut needs = measured
+            .needs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        needs.add(len);
+        measured.budget.allocate(len, true)
+    }
+    unsafe extern "C" fn free(measured: &Measured, data: *mut c_void, len: usize) {
+        // SAFETY: as in `bounded`.
+        unsafe { free_of(&measured.budget, data, len) };
+    }
+    unsafe extern "C" fn drop_handle(measured: *const Measured) {
+        // SAFETY: as in `bounded`.
+        unsafe { drop(Arc::from_raw(measured)) };
+    }
+
+    static VTABLE: v8::RustAllocatorVtable<Measured> = v8::RustAllocatorVtable {
+        allocate,
+        allocate_uninitialized: allocate,
+        free,
+        drop: drop_handle,
+        max_allocation_size: None,
+    };
+
+    // SAFETY: as in `bounded`, with a `Measured`.
+    unsafe { v8::new_rust_allocator(Arc::into_raw(measured), &VTABLE) }
+}
+
+pub(crate) struct Measured {
+    pub(crate) budget: Arc<Budget>,
+    pub(crate) needs: Mutex<addresses::Needs>,
+}
+
+/// # Safety
+///
+/// `data` came from [`Budget::allocate`] of the same one for `len`, is not null, and nobody uses it any more.
+unsafe fn free_of(budget: &Budget, data: *mut c_void, len: usize) {
+    // SAFETY: the caller's word.
+    unsafe { addresses::free(&budget.taken, data, len.max(1)) };
+    budget.release(len);
+}
+
 /// An allocator for one isolate, bounded by `budget`.
 pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
     unsafe extern "C" fn allocate(budget: &Budget, len: usize) -> *mut c_void {
@@ -269,8 +314,7 @@ pub(crate) fn bounded(budget: Arc<Budget>) -> v8::UniqueRef<v8::Allocator> {
     }
     unsafe extern "C" fn free(budget: &Budget, data: *mut c_void, len: usize) {
         // SAFETY: V8 passes back exactly what `allocate*` returned, once, with its length.
-        unsafe { addresses::free(&budget.taken, data, len.max(1)) };
-        budget.release(len);
+        unsafe { free_of(budget, data, len) };
     }
     unsafe extern "C" fn drop_handle(budget: *const Budget) {
         // SAFETY: the pointer came from `Arc::into_raw` below; V8 drops its handle once,

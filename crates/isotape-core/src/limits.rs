@@ -86,6 +86,10 @@ pub struct Limits {
     /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
     /// Default: 128 MiB.
     ///
+    /// The same `RangeError` comes for one large buffer more, from about 960 KiB on, when the process has 1536 of
+    /// them and the program 64, or its equal part; and for a smaller one when 8 GiB of addresses for those are taken in the process and the
+    /// program has used up its part of the next 4 GiB.
+    ///
     /// A resizable buffer counts in whole pages of memory, 4 KiB on most machines, however few bytes it has.
     /// One that shrinks counts for the most it has held, until the program lets go of it. A program can
     /// have 128 memories and resizable buffers at a time, and they can take 1 TiB of addresses together:

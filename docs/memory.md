@@ -584,7 +584,7 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   `buffersMiB`. Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the
   buffers have taken 8 GiB of addresses in a process, each program there gets an equal part of the next 4 GiB, and then
   no new buffer of that size. What buffers have taken stays taken, also when they are gone. Larger ones have addresses
-  of their own and give them back. A program can have 2,048 of them at a time. If others run in the same process, it can
+  of their own and give them back. A program can have 1,536 of them at a time. If others run in the same process, it can
   have its equal part of that, and 64 in any case. For one more it gets the same `RangeError`. The buffers of a prepared
   environment count too, but are never refused: if there is no room for them, the run begins in another process. What
   that means [for neighbours](neighbours.md#by-the-addresses-for-buffers). Resizable buffers and WebAssembly memories do
@@ -594,7 +594,7 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
 holds too: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three, and `malloc` about
 37,000 when the programs have taken all they get from it. In our test 16 programs that took all the buffers, memories and
-modules they could came to 46,160 with that. With far more at once they could reach the limit, and then the process ends.
+modules they could came to 44,963 with that. With far more at once they could reach the limit, and then the process ends.
 
 ## What is working memory?
 

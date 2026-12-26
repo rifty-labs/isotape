@@ -1,12 +1,13 @@
 //! A stored state: what a setup left, in V8's own format, and what a program needs to start from it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
 use isotape_protocol::Violation;
 
-use crate::allocator::{self, Budget};
+use crate::addresses::{self, ForAState};
+use crate::allocator::{self, Budget, Measured};
 use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
 use crate::malloc::Account;
@@ -57,12 +58,12 @@ impl Drop for Named {
     }
 }
 
-/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as four numbers
+/// What stands before V8's bytes: a mark of the build that wrote them, then [`Needs`] as six numbers
 /// of 8 bytes. V8 wants its own part aligned, so this is a multiple of 16.
-const HEAD: usize = 48;
+const HEAD: usize = 64;
 
 /// Another number for each change of what stands there, and of what a state brings with it. A service can be updated while it runs.
-const FORMAT: &str = "3";
+const FORMAT: &str = "4";
 
 /// What a state takes in every run before the program starts.
 #[derive(Clone, Copy)]
@@ -70,6 +71,7 @@ struct Needs {
     heap_bytes: usize,
     array_buffer_bytes: usize,
     held: Held,
+    for_buffers: addresses::Needs,
 }
 
 impl Needs {
@@ -128,9 +130,9 @@ impl Snapshot {
         (needs.held.bytes).saturating_add(needs.array_buffer_bytes)
     }
 
-    /// What its buffers have, in bytes.
-    pub(crate) fn buffers(&self) -> usize {
-        self.needs().array_buffer_bytes
+    /// To hold until it is loaded. `None` if the process has too little room for its buffers.
+    pub(crate) fn room_for_buffers(state: Option<&Self>) -> Option<ForAState> {
+        ForAState::take(state.map_or_else(Default::default, |state| state.needs().for_buffers))
     }
 
     /// What is stored, in bytes.
@@ -204,6 +206,10 @@ impl Snapshot {
                 bytes: number(32),
                 addresses: number(40),
             },
+            for_buffers: addresses::Needs {
+                addresses: number(48),
+                mappings: number(56),
+            },
         }
     }
 
@@ -215,6 +221,8 @@ impl Snapshot {
             needs.array_buffer_bytes,
             needs.held.bytes,
             needs.held.addresses,
+            needs.for_buffers.addresses,
+            needs.for_buffers.mappings,
         ];
         let (places, _) = state[16..HEAD].as_chunks_mut();
         for (place, number) in places.iter_mut().zip(numbers) {
@@ -280,9 +288,13 @@ impl Snapshot {
     /// Starts from the state once, as a run does, and measures it.
     fn load(&self) -> Result<Needs, String> {
         let array_buffers = Budget::new(usize::MAX);
+        let measured = Arc::new(Measured {
+            budget: array_buffers.clone(),
+            needs: Mutex::default(),
+        });
         let params = v8::CreateParams::default()
             .external_references(ops::external_references())
-            .array_buffer_allocator(allocator::bounded(array_buffers.clone()))
+            .array_buffer_allocator(allocator::measuring(measured.clone()))
             // SAFETY: the isolate is gone when this function returns, `self` is not.
             .snapshot_blob(unsafe { self.startup_data() });
         // Not known yet how much room this takes.
@@ -315,6 +327,10 @@ impl Snapshot {
             heap_bytes: caught.get_heap_statistics().total_heap_size() + START_ROOM,
             array_buffer_bytes: array_buffers.used(),
             held: share.held(caught),
+            for_buffers: *measured
+                .needs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         };
         // After the measuring, since it changes the heap. It goes through all objects a few times, so not for nothing.
         if needs.array_buffer_bytes > 0 && !views::all_point_into_their_buffers(caught, context) {
@@ -498,6 +514,75 @@ pub(crate) mod tests {
         // Room was made for all of it at once: growth would copy the state once more.
         assert!(ended.capacity() < ended.len() + ended.len() / 2);
         state_in(&ended)
+    }
+
+    /// V8 ends the process if there is no room for one.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn a_buffer_of_a_state_is_refused_to_nobody() {
+        if !is_alone("snapshot::tests::a_buffer_of_a_state_is_refused_to_nobody") {
+            return;
+        }
+        let state = stored("globalThis.bytes = Uint8Array.of(1, 2, 3)");
+        addresses::tests::pretend(addresses::NO_MORE_BUFFERS);
+        assert!(addresses::allocate(&addresses::Taken::default(), 1, false).is_null());
+        assert_eq!(state.load().unwrap().array_buffer_bytes, 3);
+    }
+
+    /// V8 has far more for each than its bytes.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn what_is_promised_to_a_state_is_enough_for_its_smallest_buffers() {
+        if !is_alone(
+            "snapshot::tests::what_is_promised_to_a_state_is_enough_for_its_smallest_buffers",
+        ) {
+            return;
+        }
+        const COUNT: usize = 200_000;
+        let state = stored(&format!(
+            "globalThis.all = Array.from({{ length: {COUNT} }}, () => new ArrayBuffer(1))"
+        ));
+        let needs = state.needs().for_buffers;
+        assert_eq!(needs.mappings, 0);
+        let before = crate::malloc::pool_kept();
+        // They stay, so none gets what another had. The first may get what the setup had.
+        let (says, said) = mpsc::channel();
+        let runs = [(); 4].map(|()| {
+            let waits = "export default await new Promise((done) => setTimeout(done, 60_000))";
+            let limits = Limits {
+                wall_time: Duration::MAX,
+                cpu_time: Duration::MAX,
+                ..Limits::default()
+            };
+            let program = Program::new(waits).snapshot(&state).limits(limits);
+            run::start(program, Proof(says.clone())).unwrap()
+        });
+        while crate::watchdog::how_many_wait() < runs.len() {
+            assert!(said.try_recv().is_err(), "one has ended");
+            std::thread::yield_now();
+        }
+        let took = crate::malloc::pool_kept() - before;
+        assert!(took > 3 * COUNT * 100, "{took}");
+        assert!(
+            took <= 3 * needs.addresses,
+            "{took} for {}",
+            needs.addresses
+        );
+    }
+
+    #[test]
+    fn a_large_buffer_of_a_state_needs_one_mapping() {
+        if !is_alone("snapshot::tests::a_large_buffer_of_a_state_needs_one_mapping") {
+            return;
+        }
+        let state = stored("globalThis.all = [new ArrayBuffer(50 << 20), new ArrayBuffer(100)]");
+        let addresses::Needs {
+            addresses,
+            mappings,
+        } = state.needs().for_buffers;
+        let is_mapped = cfg!(feature = "ptrcomp");
+        assert_eq!(mappings, usize::from(is_mapped));
+        assert!(addresses < 1000 || !is_mapped, "{addresses}");
     }
 
     /// What `source` leaves.

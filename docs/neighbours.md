@@ -393,7 +393,7 @@ An honest program can end for this too: [two cases](memory.md#can-an-honest-prog
 
 ### By the addresses for buffers
 
-A process has 16 GiB of addresses for all buffers of up to 960 KiB and for V8's own blocks. What is taken of them is
+A process has 16 GiB of addresses for all buffers of up to about 960 KiB and for V8's own blocks. What is taken of them is
 never given back, also when the memory is, but for what V8's own blocks of more than 960 KiB have. Programs can take
 many with little memory in them. Without a rule the process would crash when the last ones are gone. **In
 `'shared-process'` one tenant can use them up for all.** What that costs the others, step by step:
@@ -410,9 +410,12 @@ many with little memory in them. Without a rule the process would crash when the
 
 In the default placement a tenant can do all this only to itself.
 
-**Larger buffers** have addresses of their own and give them back. A process can have about 2,048 of them at a time, and
-each program its equal part of that, with eight at once 256. **What each program can have for certain is 64,** whatever
-the others have: one that was there first can keep more than its part until it ends.
+**Larger buffers** have addresses of their own and give them back. A process can have about 1,536 of them at a time, and
+each program its equal part of that, with eight at once 192. **What each program can have for certain is 64,** whatever
+the others have: one that was there first can keep more than its part until it ends. The buffers of a [prepared
+environment](api.md#prepared-environment) are never refused, so runs that begin from one with hundreds of large buffers
+can have more than their part, too. When there is no room for them, the process is replaced, and no tenant is separated
+for it.
 
 ### By working memory, machine code or heaps
 
