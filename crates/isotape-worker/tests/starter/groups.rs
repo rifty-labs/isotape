@@ -1066,10 +1066,11 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
     }
     let is_common = group_of(workers[0].id) == group.join(WORKERS).join("common");
     assert_eq!(is_common, read(group.join("cgroup.max.descendants")) == "3");
-    let mut has = vec![vec![1_u8; 150 * MIB as usize]];
+    let mut has = vec![vec![1_u8; 200 * MIB as usize]];
     while is_alive(&workers[0]) && is_alive(&workers[1]) {
         has.push(vec![1_u8; 6 * MIB as usize]);
-        looks(&group, 1);
+        // Of both: one of the two may look twice before the other.
+        looks(&group, 3);
     }
     let line = starters[1].line();
     assert!(
@@ -1426,24 +1427,33 @@ fn starters_that_come_at_the_same_moment_share_and_do_not_need_the_first() {
 fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once() {
     let name = "without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once";
     let Some(group) = inside() else {
-        let case = Case::new("keeper", 400);
-        return case.run(name);
+        Case::new("keeper", 400).run(name);
+        return Case::new("keeper-stopped", 400).run(name);
     };
     let mut starter = Starter::new(WORKER);
     let mut first = starter.start(1);
     first.greets();
     let keeper = keeper_of(&starter);
     // SAFETY: it is a child of the starter, which has not waited for it, so the number is its own.
-    assert_eq!(unsafe { libc::kill(keeper as i32, libc::SIGKILL) }, 0);
+    let send = |signal| assert_eq!(unsafe { libc::kill(keeper as i32, signal) }, 0);
+    let mut said = Vec::new();
+    let mut workers = Vec::new();
+    let mut numbers = 2..6;
+    if group.to_str().unwrap().contains("stopped") {
+        // Then it ends before it has read that the starter wants one more.
+        send(libc::SIGSTOP);
+        let (worker, gap) = start_and_hear(&mut starter, numbers.next().unwrap());
+        workers.push(worker);
+        said.extend(gap);
+    }
+    send(libc::SIGKILL);
     let state = Worker {
         id: keeper,
         pipes: BTreeMap::new(),
     };
     state.wait_for_end();
     // Two were made ahead, and are still good: the next worker is in one.
-    let mut said = Vec::new();
-    let mut workers = Vec::new();
-    for number in 2..6 {
+    for number in numbers {
         let (worker, gap) = start_and_hear(&mut starter, number);
         workers.push(worker);
         said.extend(gap);

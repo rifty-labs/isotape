@@ -1094,7 +1094,13 @@ impl Keeper {
             ));
         }
         let mut bytes = [0; WORD_BYTES];
-        let (read, files) = receive(&self.socket, &mut bytes)?;
+        let (read, files) = match receive(&self.socket, &mut bytes) {
+            // It has ended before it has read all. That is said once, and what it had sent before is still there.
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                receive(&self.socket, &mut bytes)?
+            }
+            received => received?,
+        };
         if read != WORD_BYTES {
             return Err(gone());
         }

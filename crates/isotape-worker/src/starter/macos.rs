@@ -60,6 +60,10 @@ impl WorkerGroups {
         match *self {}
     }
 
+    pub fn is_still_too_much(&mut self) -> std::io::Result<bool> {
+        match *self {}
+    }
+
     pub fn most(&self) -> u64 {
         match *self {}
     }
