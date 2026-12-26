@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use isotape_sandbox::close_inherited;
 
-use super::system::{Place, receive};
+use super::system::{NOTHING, Place, receive};
 use super::{Process, end_with, forget_workers, send_with, wait};
 
 /// How many bytes the number of an error has, with the lowest first. It is all that a seat ever says.
@@ -117,7 +117,13 @@ fn sit(
     end_with(starter)()?;
     // SAFETY: the calls take numbers, and a name that ends with a zero.
     unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"isotape-next".as_ptr(), 0, 0, 0);
+        libc::prctl(
+            libc::PR_SET_NAME,
+            c"isotape-next".as_ptr(),
+            NOTHING,
+            NOTHING,
+            NOTHING,
+        );
         // Ctrl+C in a terminal goes to the service, which may want to finish.
         libc::setpgid(0, 0);
     }

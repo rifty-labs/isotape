@@ -10,7 +10,7 @@ use super::NotShown;
 
 mod groups;
 
-pub use groups::{Fullest, Place, WorkerGroups, receive};
+pub use groups::{Fullest, NOTHING, Place, WorkerGroups, receive};
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
@@ -237,9 +237,19 @@ fn machine_by(about: &[u8]) -> io::Result<Memory> {
         number(about, name)
             .ok_or_else(|| io::Error::other(format!("/proc/meminfo does not say {name}")))
     };
+    let [active, inactive, cached, buffers, shared] = [
+        "Active(file)",
+        "Inactive(file)",
+        "Cached",
+        "Buffers",
+        "Shmem",
+    ]
+    .map(|name| number(about, name).unwrap_or(0));
+    // As in `kept_by`. The kernel says that all of the first two is available.
+    let no_files = (active + inactive).saturating_sub((cached + buffers).saturating_sub(shared));
     Ok(Memory {
         size: says("MemTotal")?,
-        left: says("MemAvailable")?,
+        left: says("MemAvailable")?.saturating_sub(no_files),
     })
 }
 
@@ -296,25 +306,43 @@ fn limit_in(most: &str) -> Option<u64> {
 
 /// By what its files say.
 fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
-    let left = size.saturating_sub(kept_by(used, kinds, &FILES_AND_NAMES)?);
+    let left = size.saturating_sub(kept_by(used, kinds)?.without_names());
     Ok(Memory { size, left })
 }
 
-/// What the kernel takes back when it needs memory. By the same it says what is available on the machine.
-const FILES_AND_NAMES: [&str; 3] = ["active_file", "inactive_file", "slab_reclaimable"];
-/// Of names it cannot take back those of files that are open, so a worker could hide that much there.
-const FILES: [&str; 2] = ["active_file", "inactive_file"];
+/// What a group has beside files, which the kernel takes back when it needs memory.
+struct Kept {
+    /// With `names`.
+    bytes: u64,
+    /// Of these the names of files, as the kernel keeps them. It takes them back too, but not those of files that are open.
+    names: u64,
+}
 
-/// What a group has beside that.
-fn kept_by(used: &str, kinds: &str, not: &[&str]) -> io::Result<u64> {
+impl Kept {
+    /// By the same the kernel says what is available on the machine.
+    fn without_names(&self) -> u64 {
+        self.bytes.saturating_sub(self.names)
+    }
+}
+
+/// Where the kernel looks for files to take back there is more than those: what a program has given back with `MADV_FREE` and then written to
+/// again, and `MAP_DROPPABLE`. It cannot take back the first, and does not count either as `file`. But there it counts what is in
+/// memory only (`shmem`), and what it has just read from swap.
+fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
     let used: u64 = used.trim().parse().map_err(io::Error::other)?;
-    let files: u64 = kinds
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(kind, _)| not.contains(kind))
-        .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
-        .sum();
-    Ok(used.saturating_sub(files))
+    let says = |name: &str| {
+        let mut lines = kinds.lines().filter_map(|line| line.split_once(' '));
+        let bytes = lines.find(|(kind, _)| *kind == name);
+        bytes
+            .and_then(|(_, bytes)| bytes.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let files = says("file").saturating_sub(says("shmem") + says("swapcached"));
+    let left = files.min(says("active_file") + says("inactive_file"));
+    Ok(Kept {
+        bytes: used.saturating_sub(left),
+        names: says("slab_reclaimable"),
+    })
 }
 
 /// In bytes. The kernel writes `Name:   123 kB`.
@@ -469,7 +497,8 @@ mod tests {
         let kinds = |files: u64| {
             let files = files * MIB / 2;
             format!(
-                "anon 1\nfile 99999999\nactive_file {files}\ninactive_file {}\nslab_reclaimable {}\n",
+                "anon 1\nfile {}\nshmem 99999999\nactive_file {files}\ninactive_file {}\nslab_reclaimable {}\n",
+                99999999 + files + files / 2,
                 files / 2,
                 files / 2,
             )
@@ -492,6 +521,31 @@ mod tests {
             assert_eq!(memory.is_short(), files == 0, "{name}");
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// The kernel moves what a program gives back with `MADV_FREE` to where it keeps files, and leaves it there when the program writes to
+    /// it again. It cannot take that back.
+    #[test]
+    fn what_only_stands_with_the_files_is_taken() {
+        let kept = |file: u64, shmem: u64, swapcached: u64| {
+            let kinds = format!(
+                "file {file}\nshmem {shmem}\nswapcached {swapcached}\nactive_file 20\ninactive_file 70\nslab_reclaimable 5\n"
+            );
+            kept_by("100", &kinds).unwrap().without_names()
+        };
+        assert_eq!(kept(90, 0, 0), 5);
+        assert_eq!(kept(0, 0, 0), 95);
+        assert_eq!(kept(80, 30, 10), 55);
+        let left = |cached: u64| {
+            let about = format!(
+                "MemTotal: 1000 kB\nMemAvailable: 500 kB\nBuffers: 10 kB\nCached: {cached} kB\nShmem: 50 kB\n\
+                 Active(file): 100 kB\nInactive(file): 200 kB\n"
+            );
+            machine_by(about.as_bytes()).unwrap().left >> 10
+        };
+        assert_eq!(left(340), 500);
+        assert_eq!(left(140), 300);
+        assert_eq!(left(0), 200);
     }
 
     /// From the files of the system to what the starter goes by. The machine alone would say something else: it has more than

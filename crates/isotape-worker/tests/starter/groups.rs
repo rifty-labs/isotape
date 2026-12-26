@@ -14,9 +14,10 @@ const WORKERS: &str = "isotape-workers";
 const INSIDE: &str = "ISOTAPE_TEST_GROUP";
 
 /// Takes so many MiB in pieces of one, when it is told to, and says so. `hidden` memory counts for no process: the kernel
-/// finds it only in the group. If it is told a path, it reads so much of that file. It ends by itself if nobody ends it.
+/// finds it only in the group. `freed` memory was given back and written again: the kernel goes on to count it as that of files. For
+/// `names` it has so many thousand sockets open. If it is told a path, it reads so much of that file. It ends by itself if nobody ends it.
 const TAKES: &str = r#"exec /usr/bin/python3 -I -c '
-import mmap, os, signal
+import mmap, os, signal, socket
 signal.alarm(60)
 kept = []
 def take(mib, how):
@@ -25,11 +26,20 @@ def take(mib, how):
             for _ in range(mib):
                 file.read(1 << 20)
         return
+    if how == b"names":
+        kept.extend(socket.socketpair() for _ in range(mib * 500))
+        return
     for _ in range(mib):
         if how == b"hidden":
             file = os.memfd_create("x")
             os.write(file, bytes(1 << 20))
             kept.append(file)
+        elif how == b"freed":
+            piece = mmap.mmap(-1, 1 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            piece[:] = bytes(1 << 20)
+            piece.madvise(mmap.MADV_FREE)
+            piece[:] = bytes(1 << 20)
+            kept.append(piece)
         else:
             kept.append(bytearray(b"x") * (1 << 20))
 os.write(1, b"up\n")
@@ -559,23 +569,25 @@ fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() 
         return case.run(name);
     }
     let program = takes("slowly");
-    let mut starter = Starter::new(&program);
-    let mut worker = start_taker(&mut starter, 1);
-    tell(&mut worker, 190, "hidden");
-    hear(&mut worker);
-    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-    // Less between two looks than what is kept free for it.
-    while !wait_for(&starter) {
-        has.push(vec![1_u8; 2 * MIB as usize]);
-        thread::sleep(Duration::from_millis(50));
+    for how in ["hidden", "freed"] {
+        let mut starter = Starter::new(&program);
+        let mut worker = start_taker(&mut starter, 1);
+        tell(&mut worker, 190, how);
+        hear(&mut worker);
+        let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+        // Less between two looks than what is kept free for it.
+        while !wait_for(&starter) {
+            has.push(vec![1_u8; 2 * MIB as usize]);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let line = starter.line();
+        assert!(
+            line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
+            "{how}: {line}"
+        );
+        assert!(has.iter().all(|piece| piece[0] == 1));
+        start_taker(&mut starter, 2);
     }
-    let line = starter.line();
-    assert!(
-        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
-        "{line}"
-    );
-    assert!(has.iter().all(|piece| piece[0] == 1));
-    start_taker(&mut starter, 2);
     fs::remove_file(program).unwrap();
 }
 
@@ -609,6 +621,37 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
     tell(&mut next, 30, "own");
     hear(&mut next);
     assert!(is_alive(&worker));
+    fs::remove_file(program).unwrap();
+}
+
+/// But not those of what is open, and workers can open much.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_workers_have_open_does_not_count_as_left() {
+    let name = "what_workers_have_open_does_not_count_as_left";
+    if inside().is_none() {
+        let case = Case::new("open", 400);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    }
+    let program = takes("open");
+    let mut starter = Starter::new(&program);
+    let workers = [1, 2, 3, 4].map(|number| {
+        let mut worker = start_taker(&mut starter, number);
+        // It may have 16,384 files.
+        tell(&mut worker, 16, "names");
+        hear(&mut worker);
+        worker
+    });
+    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+    while !wait_for(&starter) {
+        has.push(vec![1_u8; 2 * MIB as usize]);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let line = starter.line();
+    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
+    assert!(has.iter().all(|piece| piece[0] == 1));
+    drop(workers);
     fs::remove_file(program).unwrap();
 }
 
@@ -770,6 +813,27 @@ fn a_new_limit_of_the_service_holds_also_without_a_worker() {
     drop(worker);
     fs::write(group.join("memory.max"), (900 * MIB).to_string()).unwrap();
     until(|| read(group.join(SERVICE).join("memory.max")) == (900 * MIB).to_string());
+}
+
+/// Nobody has renewed the copy when there was no starter.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_starter_goes_by_a_limit_that_is_new_since_the_last_one() {
+    let Some(group) = inside() else {
+        let case = Case::new("since", 300);
+        return case.run("a_starter_goes_by_a_limit_that_is_new_since_the_last_one");
+    };
+    for mib in [300, 900, 200] {
+        fs::write(group.join("memory.max"), (mib * MIB).to_string()).unwrap();
+        let mut starter = Starter::new(WORKER);
+        let mut worker = starter.start(1);
+        worker.greets();
+        assert_eq!(starter.total, Some(mib * MIB));
+        let limit = read(group_of(worker.id).join("memory.max"));
+        assert!(limit.parse::<u64>().unwrap() >= mib * MIB / 2, "{limit}");
+        drop(starter.orders.take());
+        assert!(starter.process.wait().unwrap().success());
+    }
 }
 
 /// Whether it has something to say, now or in some milliseconds.

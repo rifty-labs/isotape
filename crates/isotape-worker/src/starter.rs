@@ -81,13 +81,10 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
         end(&format!("{} is no number of runs", plain(runs)))
     };
     let most_threads = THREADS + THREADS_OF_A_RUN * u64::from(runs);
-    let most_memory = match for_tests.first() {
-        None => system::most_memory(),
-        Some(text) => match text.parse::<u32>() {
-            Ok(mib) => Ok(u64::from(mib) << 20),
-            Err(_) => end(&format!("{} is no number of MiB", plain(text))),
-        },
-    };
+    let most_for_tests = for_tests.first().map(|text| match text.parse::<u32>() {
+        Ok(mib) => u64::from(mib) << 20,
+        Err(_) => end(&format!("{} is no number of MiB", plain(text))),
+    });
     let sees_limits = match for_tests.first() {
         None => system::sees_limits(),
         Some(_) => Ok(()),
@@ -118,16 +115,19 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     // SAFETY: this process uses no other descriptors.
     let closed = unsafe { close_inherited(&keep) };
     let first_to_end = system::FirstToEnd::new();
-    // Also before the lock, which refuses to make one. Not where tests stand in for the system: the kernel knows nothing of that.
+    // Also before the lock, which refuses to make one. Not where tests stand in for the system: the kernel knows nothing of that. And
+    // not if this process is not alone: it makes a copy of itself for them.
     #[cfg(target_os = "linux")]
-    let groups = for_tests.is_empty().then(|| match &most_memory {
-        Ok(most) => system::WorkerGroups::new(parent_id(), most_threads, *most),
-        Err(error) => Err(error.to_string()),
-    });
+    let groups = (for_tests.is_empty() && closed.is_ok())
+        .then(|| system::WorkerGroups::new(parent_id(), most_threads));
     #[cfg(not(target_os = "linux"))]
     let groups = None;
+    // After that: the group of the service may still have the limit that held for the last starter.
+    let most_memory = most_for_tests.map_or_else(system::most_memory, Ok);
     // SAFETY: this process has one thread, and uses no environment.
     if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_starter(closed) }) {
+        // Ends what makes them.
+        drop(groups);
         let why = unavailable.to_string();
         let _ = send(
             &service,
@@ -696,8 +696,13 @@ impl Starter {
         if let Some(error) = no_group {
             self.tell_gap("group", &error)?;
         }
-        if let (Some(groups), Some(place)) = (&mut self.groups, place) {
-            groups.started(number, place);
+        if let Some(groups) = &mut self.groups
+            && spawned.is_ok()
+        {
+            // Else it shares one.
+            if let Some(place) = place {
+                groups.started(number, place);
+            }
             // While it gets ready. It may be about to take all it can, and what is left has changed since the last look.
             if let Err(error) = self.bound_groups() {
                 self.cannot_look(&error)?;
