@@ -126,8 +126,9 @@ pub(crate) const ROOM_FOR_NOTES: usize = 128 * MIB;
 /// some way below the room there is.
 pub(crate) const NOTES_THAT_FIT: usize = ROOM_FOR_NOTES / 16;
 
-/// What stays of a note when its program is gone, at the least. It is some 96 bytes: see the test `a_note_for_an_import_stays`. If a program
-/// that runs imports the same again, 40 of them are its own for as long as it runs. That costs it one of its imports, which adds no note then.
+/// What stays of a note when its program is gone, at the least. It is some 110 bytes: see the test `a_note_for_an_import_stays`. If a program
+/// that runs imports the same again, up to half of them are its own for as long as it runs. That costs it one of its imports, which adds no note
+/// then.
 pub(crate) const NOTE: usize = 80;
 
 /// When ended programs have left more than this, nothing begins any more in the process, not even what it has accepted. So those that run

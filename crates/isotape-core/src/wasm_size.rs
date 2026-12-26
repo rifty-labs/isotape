@@ -131,12 +131,17 @@ pub(crate) fn imports(module: &[u8]) -> usize {
 
 /// V8 makes tables from the names of functions and from hints for the compiler. Others, such as
 /// what debuggers need, stay bytes.
+///
+/// Of hints it keeps a map for each function that has a part of its own there, also if that is empty. In one with more than some thousand
+/// functions such a part has 4 bytes or more, and takes some 100.
 fn custom(section: &[u8]) -> usize {
     let mut reader = Reader(section);
     let len = reader.number().unwrap_or(0) as usize;
     let name = reader.take(len);
-    if name == b"name" || name.starts_with(b"metadata.") {
+    if name == b"name" {
         8
+    } else if name.starts_with(b"metadata.") {
+        32
     } else {
         1
     }
