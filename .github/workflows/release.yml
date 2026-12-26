@@ -1,17 +1,30 @@
 # Makes a release up to the last step and stops there: the packages, tried on clean machines, with checksums and a list
 # of what is in them, and `npm publish --dry-run`. docs/releasing.md says how the last step is switched on.
 #
-# On a pull request that changes the release itself it runs too, but does not ask npm.
+# Pull requests build and try the packages here too. Only those that change the release go further. None ask npm.
 name: Release
 
 on:
   workflow_dispatch:
   pull_request:
+    # All package checks on a pull request start here. Packaging also tells us whether to try the release.
     paths:
+      - "packages/**"
+      - "crates/**"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "README.md" # The first example is taken from it.
+      - "LICENSE"
+      - "docs/api.md" # In the package, as the next two.
+      - "docs/memory.md"
+      - "docs/neighbours.md"
+      - ".github/workflows/packaging.yml"
       - ".github/workflows/release.yml"
-      - ".github/workflows/packaging.yml" # Makes the packages, also when it is called from here.
-      - "packages/packaging/src/**"
-      - "packages/packaging/notices/**"
 
 permissions:
   contents: read
@@ -32,6 +45,7 @@ jobs:
 
   dry-run:
     needs: packages
+    if: github.event_name != 'pull_request' || needs.packages.outputs.skip-release-checks != 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

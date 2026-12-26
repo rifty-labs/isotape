@@ -2,8 +2,9 @@
 name: Packaging
 
 on:
-  pull_request:
-    paths: &paths
+  push:
+    branches: [main]
+    paths:
       - "packages/**"
       - "crates/**"
       - ".cargo/**"
@@ -19,19 +20,19 @@ on:
       - "docs/memory.md"
       - "docs/neighbours.md"
       - ".github/workflows/packaging.yml"
-  push:
-    branches: [main]
-    paths: *paths
-  # release.yml makes its packages here, so that they are built and tried like any others.
+  # Release calls this once per pull request and once per manual release.
   workflow_call:
+    outputs:
+      skip-release-checks:
+        description: Only a pull request that leaves the release alone may skip its checks
+        value: ${{ jobs.pack.outputs.skip-release-checks }}
 
 permissions:
   contents: read
 
 # A new push to a PR cancels its older run. Runs of main each have their own group.
 concurrency:
-  # Called by release.yml the name of the workflow is "Release": the two do not cancel each other.
-  group: packaging-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: packaging-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 defaults:
@@ -93,12 +94,23 @@ jobs:
 
   pack:
     needs: worker
+    outputs:
+      skip-release-checks: ${{ steps.changes.outputs.skip }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      # Compare the proposed merge with its first parent. On any doubt, run the release checks too.
+      - id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet --no-renames HEAD^1 HEAD -- .github/workflows/{packaging,release}.yml \
+            packages/packaging/{src,notices}; then
+            echo "skip=yes" >> "$GITHUB_OUTPUT"
+          fi
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
