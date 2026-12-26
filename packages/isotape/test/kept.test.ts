@@ -914,6 +914,54 @@ test("a shared reread after a timestamp change can still recover from a read fai
   assert.deepEqual(await next, ["kept", "kept"]);
 });
 
+test("a waiter reading independently after two timestamp changes can retry the repair", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const initial = Promise.withResolvers<void>();
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const checkedFirst = Promise.withResolvers<void>();
+  const checkedSecond = Promise.withResolvers<void>();
+  let checks = 0;
+  let opens = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return openFile(path, ...more);
+    const attempt = ++opens;
+    if (attempt === 1) await initial.promise;
+    if (attempt === 4) throw Object.assign(new Error("one read error"), { code: "EIO" });
+    const handle = await openFile(path, ...more);
+    if (attempt === 2 || attempt === 3) {
+      const update = handle.utimes.bind(handle);
+      handle.utimes = async () => {
+        // Distinct times even on a file system with a coarse clock.
+        await update(attempt, attempt);
+        (attempt === 2 ? first : second).resolve();
+        await (attempt === 2 ? checkedFirst : checkedSecond).promise;
+      };
+    }
+    return handle;
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (!path.endsWith(".state") || !options?.bigint) return lstat(path, options);
+    const check = ++checks;
+    if (check === 3) initial.resolve();
+    // Two callers see the first touch. The last one also sees the second.
+    if (check === 4 || check === 5) await first.promise;
+    const info = await lstat(path, options);
+    if (check === 4) checkedFirst.resolve();
+    if (check === 5) await second.promise;
+    if (check === 6) checkedSecond.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  const all = await Promise.all(Array.from({ length: 4 }, () => isotape.prepare({ trustedCode: "console.log(Math.random())" })));
+  for (const env of all) env.release();
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(opens, 5);
+});
+
 test("one read failure does not make every caller repeat a successful setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });

@@ -65,6 +65,12 @@ instead of two of each on both main and `a97af405`. This took three opens, up fr
 caller to read the repair. Again one extra open (four instead of three) avoided a second setup.
 The retry after a successful write needs no extra metadata check.
 
+With four cold calls and two successive changes to the eviction time, the last caller had
+to read the saved file independently. When that open failed, the group made five open
+attempts and ran one setup, versus four attempts and two setups on `1bbb1c43`. Both made
+six metadata checks. When the retry also failed, there were still only five attempts and
+the last caller ran its own setup.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 

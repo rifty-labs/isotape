@@ -211,16 +211,7 @@ export class Keeper {
           .finally(() => {
             if (this.#reading.get(file) === current) this.#reading.delete(file);
           })
-          .catch(async (error): Reading => {
-            if (!isOfSystem(error) || this.#isCancelled) throw error;
-            // A completed write already tells us there was a file to retry.
-            if (current.retry === "once") return read(file, key, worker);
-            if (!current.joined || current.retry === "never") throw error;
-            const info = await lstat(file).catch(unlessGone);
-            if (info === undefined) return NO_FILE_TO_RETRY;
-            if (!info.isFile() || this.#isCancelled) throw error;
-            return read(file, key, worker);
-          }),
+          .catch((error): Reading => this.#retry(file, key, worker, current.retry, current.joined, error)),
       };
       this.#reading.set(file, current);
       return current.result;
@@ -234,6 +225,23 @@ export class Keeper {
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
     if (current !== null && shareReplacement) return this.#read(file, key, worker, retry, false);
+    try {
+      return await read(file, key, worker);
+    } catch (error) {
+      return this.#retry(file, key, worker, retry, false, error);
+    }
+  }
+
+  /** A retry always opens the file directly. It cannot join another read or retry again. */
+  async #retry(file: string, key: string, worker: WorkerBuild, retry: Retry, joined: boolean, error: unknown): Reading {
+    if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
+    // A completed write already tells us there was a file to retry, even for a lone waiter.
+    if (retry === "if shared") {
+      if (!joined) throw error;
+      const info = await lstat(file).catch(unlessGone);
+      if (info === undefined) return NO_FILE_TO_RETRY;
+      if (!info.isFile() || this.#isCancelled) throw error;
+    }
     return read(file, key, worker);
   }
 
