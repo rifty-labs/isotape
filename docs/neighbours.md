@@ -341,8 +341,12 @@ back another turn.
 
 **After that its tenant is separated for a while:** each of its next runs gets a process of its own, which takes no
 other run. If it does the same there, it harms only itself. If several tenants lose a program in one process, each of
-them is separated, and nobody else is. So under one name a tenant can do this to the others twice in about eleven
-minutes, each time in the processes in which it already has runs then. Under new names it can do it again and again.
+them is separated, and nobody else is.
+
+Its runs that were at work before that stay where they are, at most `maxRunsPerTenant`. If some are in other processes
+of all, these take no new runs any more. **So under one name a tenant can do this only to runs that are beside its own
+when the first program is lost,** in each of these processes once. It can come back when the time is over, about twice
+in eleven minutes at the most, and under new names again and again.
 
 - *For how long.* As [after a process that has too much memory](#by-the-memory-of-the-process): one minute, if one of
   its runs in that time has had its process to itself, came to an end, and did stop. Else 10 minutes. Also 10 minutes,
@@ -355,7 +359,9 @@ minutes, each time in the processes in which it already has runs then. Under new
   that has to stop [gets its turn too late](memory.md#why-did-a-run-end-with-lost) beside others that collect garbage.
   isotape cannot tell these from an attack.
 - *When nobody is separated.* If V8 finds an error in itself, or the system ends the process, all its runs are lost at
-  once, and nobody knows whose doing that was.
+  once, and nobody knows whose doing that was. Nor does isotape know it if a thread is lost only after the end of its
+  program, while it gives back memory or makes a [compiled form](api.md#calling-the-same-function-many-times). We know
+  of no program that brings that about.
 
 Which programs do not stop is under [Programs that do not stop](api.md#programs-that-do-not-stop).
 

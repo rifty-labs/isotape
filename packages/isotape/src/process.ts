@@ -160,10 +160,12 @@ export interface Owner extends HeldOwner {
   handBack(run: Run, wasUp: boolean): void;
   /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
+  /** A program of this tenant did not stop, and in a process of all that is lost to it. In a step, and before its run has left. */
+  hasLost(tenant: string): void;
   /**
-   * These tenants, as `numberOf` has them, are to be kept from the others for a while. Either a program of theirs did not stop,
-   * and the process is lost to it. Or the process holds too much memory, and all its runs have to stop: then it is whoever has
-   * ever had a run in it, for whoever filled it may be gone. Once for each tenant.
+   * These tenants, as `numberOf` has them, are to be kept from the others for a while. Either a program of theirs did not stop.
+   * Or the process holds too much memory, and all its runs have to stop: then it is whoever has ever had a run in it, for whoever
+   * filled it may be gone. Once for each tenant.
    */
   separate(tenants: Iterable<number>): void;
   /**
@@ -482,6 +484,16 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     this.#forgetObject(held.id, message);
   }
 
+  /** Whether a run of this tenant has its place here. */
+  hasRunOf(tenant: string): boolean {
+    return (this.#tenants.get(tenant)?.runs ?? 0) > 0;
+  }
+
+  /** Takes no more runs. Those it has go on with all their time. */
+  takesNoMore(): void {
+    if (!this.#isLeaving) this.#leaves(Infinity);
+  }
+
   /** Ends the process now. Runs in it are lost, for the reason given. */
   end(why?: string): void {
     this.wasUnused ||= this.idle && !this.#child.isEnding;
@@ -735,7 +747,9 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     // Both before its end reaches the service, which may start the next run of any of them then.
     if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.#allHaveToGo) {
       this.#allHaveToGo = true;
-      this.#owner.separate([...this.#everSent.values()].filter((tenant) => !this.#haveLost.has(tenant)));
+      const tenants = new Set(this.#everSent.values());
+      for (const tenant of this.#haveLost) tenants.delete(tenant);
+      this.#owner.separate(tenants);
     }
     const own = this.#tenants.get(run.request.tenant)!.own;
     // In a process of all, a program that has not stopped by its end is lost, and this process with it: docs/protocol.md, "Leaving".
@@ -754,8 +768,16 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     if (goesOn || makesForms || clearsUp) {
       this.#staying.set(run.id, { tenant: run.request.tenant, goesOn, makesForms, clearsUp, since: performance.now(), places: [] });
     }
-    if (run.unsent === 0) return this.#free(run);
-    this.#moved();
+    if (!goesOn) return this.#afterEnd(run);
+    this.#owner.step(() => {
+      this.#owner.hasLost(run.request.tenant);
+      this.#afterEnd(run);
+    });
+  }
+
+  #afterEnd(run: Run): void {
+    if (run.unsent === 0) this.#free(run);
+    else this.#moved();
   }
 
   /** Nothing of it has begun. */

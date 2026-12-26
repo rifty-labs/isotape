@@ -68,8 +68,8 @@ test("who comes under new names all the time leaves no more of them than there w
 });
 
 /** One process for all, and room for five runs. */
-function shared(t: TestContext, name: string) {
-  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses: 1, maxRuns: 5, maxRunsPerTenant: 2 }), starterOf(name));
+function shared(t: TestContext, name: string, maxProcesses = 1) {
+  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses, maxRuns: 5, maxRunsPerTenant: 2 }), starterOf(name));
   const seen = watchSteps(t);
   const all = () => [...pool.state.processes];
   t.after(async () => {
@@ -78,9 +78,10 @@ function shared(t: TestContext, name: string) {
     await closed;
     assert.deepEqual(seen.wrong, []);
   });
-  const run = (tenant: string) => {
+  const run = (tenant: string, heapMiB?: number) => {
     const abort = new AbortController();
-    const request = readRunOptions({ tenant, code: "", limits: { wallMs: 100_000 }, signal: abort.signal });
+    const limits = { wallMs: 100_000, ...(heapMiB !== undefined && { heapMiB }) };
+    const request = readRunOptions({ tenant, code: "", limits, signal: abort.signal });
     const result = pool.run(request);
     const process = () => all().find(({ runs }) => [...runs].some((run) => run.request === request));
     return { result, process, abort };
@@ -106,7 +107,7 @@ test("nobody waits for a process because others are separated, whatever names a 
   await until(() => all().length === 0);
   // `maxProcesses` is 1, and one takes the runs of others already.
   const other = run("other");
-  const own = honest.slice(0, 4).map(run);
+  const own = honest.slice(0, 4).map((tenant) => run(tenant));
   assert.equal(pool.state.turns.line.size, 0, "somebody waits");
   assert.deepEqual(own.map(({ process }) => process()!.isForOne), [true, true, true, true]);
   assert.equal(other.process()!.isForOne, false);
@@ -263,7 +264,7 @@ test("a process of one tenant that says all had to go separates nobody", time, a
 test("each tenant that loses a program in the process of all has processes of its own after that, and nobody else", time, async (t) => {
   const { all, pool, run } = shared(t, "loses three");
   const { separated } = pool.state.turns;
-  const [first, second, again, neighbour] = ["a", "b", "b", "neighbour"].map(run);
+  const [first, second, again, neighbour] = ["a", "b", "b", "neighbour"].map((tenant) => run(tenant));
   for (const { result } of [first!, second!, again!]) assert.equal((await result).status, "limit");
   const lost = neighbour!.process()!;
   assert.equal(separated.size, 2);
@@ -301,12 +302,52 @@ test("who loses a program with a process to itself is known, also if the run was
   }
 });
 
+test("who loses a cancelled program beside another tenant is separated, and the other is not", time, async (t) => {
+  const { pool, run } = shared(t, "loses a cancelled one");
+  const { separated } = pool.state.turns;
+  const [a, neighbour] = [run("a"), run("neighbour")];
+  await until(() => a.process()!.isReady);
+  a.abort.abort();
+  assert.equal((await a.result).status, "cancelled");
+  assert.ok(separated.has(numberOf("a")), "it is not separated");
+  assert.ok(!separated.has(numberOf("neighbour")));
+  assert.equal(neighbour.process()!.isForOne, false);
+});
+
+// Two such heaps have no room in one process. With one process at a time the second run waits, and it begins in the next one as soon
+// as the worker says that nobody is to come any more, which is before it says whose program is lost.
+for (const maxProcesses of [8, 1]) {
+  test(`nobody new comes to the other runs of one that has lost a program: at most ${maxProcesses}`, time, async (t) => {
+    const { pool, run } = shared(t, "loses a cancelled one", maxProcesses);
+    const [first, second] = [run("a", 2048), run("a", 2048)];
+    assert.equal(second.process() !== undefined, maxProcesses === 8);
+    await until(() => first.process()!.isReady);
+    first.abort.abort();
+    assert.equal((await first.result).status, "cancelled");
+    const other = second.process()!;
+    assert.equal(other.isForOne, false);
+    const neighbour = run("neighbour");
+    assert.ok(neighbour.process() !== undefined, "it waits");
+    assert.notEqual(neighbour.process(), other);
+    // The run that was there goes on.
+    assert.equal(second.process(), other);
+    assert.ok(!pool.state.turns.separated.has(numberOf("neighbour")));
+  });
+}
+
+test("nobody new comes to a process that has lost a program, also if it never says that it takes no more", time, async (t) => {
+  const { run } = shared(t, "goes on");
+  const [lost, beside] = [run("a"), run("b")];
+  assert.equal((await lost.result).status, "limit");
+  assert.notEqual(run("c").process(), beside.process());
+});
+
 for (const name of ["loses one, and is too full", "is too full, and loses one"]) {
   test(`one process does not count twice for a tenant: ${name}`, time, async (t) => {
     const { pool, run } = shared(t, name);
     const { separated } = pool.state.turns;
     const tenants = ["a", "b", "c"];
-    for (const { result } of tenants.map(run)) assert.equal((await result).status, "limit");
+    for (const { result } of tenants.map((tenant) => run(tenant))) assert.equal((await result).status, "limit");
     assert.equal(separated.size, 3);
     const later = performance.now() + SOONEST_MS + 1000;
     for (const tenant of tenants) {
