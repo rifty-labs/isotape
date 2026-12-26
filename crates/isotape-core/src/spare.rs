@@ -570,8 +570,8 @@ pub(crate) fn give(job: Job) -> Option<Job> {
 }
 
 /// Goes when a run has come to its end, however it did. If the isolate that was made for the first run was not for that, it goes
-/// too: without this each tenant with a single run would keep one. It stays if the last two runs would have one made like it now,
-/// as after any other run, see [`State::fits_next`].
+/// too: without this each tenant with a single run would keep one. It stays if the last two runs without a state were like it: one
+/// would be made for the next then, see [`State::fits_next`].
 pub(crate) struct RunIsOver;
 
 impl Drop for RunIsOver {

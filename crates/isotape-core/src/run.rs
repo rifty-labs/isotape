@@ -238,8 +238,9 @@ fn held_by(program: &Program) -> Held {
 ///
 /// After [`keep_a_spare`](crate::keep_a_spare), and before any run, the isolate stays for the first run, if that has the
 /// [default](crate::Limits::default) `heap_bytes` and `array_buffer_bytes`, no [`Snapshot`], and not
-/// [`KeepReady::Nothing`](isotape_protocol::KeepReady::Nothing). It takes some 1 to 3 MB. If the first run is another one, it goes when a
-/// run is over, unless the last two without a [`Snapshot`] were like it, or before if a run needs the room. In all other cases it is gone when this is done.
+/// [`KeepReady::Nothing`](isotape_protocol::KeepReady::Nothing). It takes some 1 to 3 MB. If the first run does not take it, it goes when a
+/// run is over, unless the last two runs without a [`Snapshot`] were like it. It goes sooner if a run needs the room. In all other
+/// cases it is gone when this is done.
 ///
 /// ```
 /// isotape_core::warm_up()?;
