@@ -1041,7 +1041,10 @@ hashing at the start of your service, and a slower first start.
   the file, it keeps a reference to the state until those calls finish or another write replaces it. A caller that
   saw a cache miss or shared a failed read before the write can use that result if opening the saved file fails
   and the worker build still matches. This holds even when a metadata check or a retry of the shared read failed.
-  The state is never copied for this. Later calls cannot use the reference or extend its life.
+  Keeping the reference copies no state bytes. Later calls cannot use the reference or extend its life.
+- **Large setup output.** Even when the file is read once, each environment can copy the state to avoid
+  holding on to a large file header or the setup’s printed output. This happens when the rest of the buffer
+  takes more than one eighth of the size of the state.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it
   deletes those that were not used for the longest time. A file is a little larger than its state, at most about 2 GiB.
   You may delete files at any time.

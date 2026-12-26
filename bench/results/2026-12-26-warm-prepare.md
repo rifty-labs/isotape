@@ -143,6 +143,14 @@ started eight setups. Now they start one and get the same result in eight separa
 objects. On both PR revisions this took three opens in total with no file or a truncated
 file and four with an unreadable file.
 
+A joining caller can still know which file it saw when the group’s name check fails.
+In a two-pool test the other pool saved a repair while the local write failed. With
+one further permission error on the repair, the waiter and the next hit both used
+the saved result. This took five opens, three name checks and two setups. On
+`26ed23a7`, four opens, three checks and three setups overwrote the repair.
+The same counts held when neither caller could check the name before the write.
+If the name check succeeds and the same file remains, there is no extra open.
+
 A shared error can leave the file identity unknown. With eight callers, a denied open,
 a denied name check and two denied opens on the repair, the group used one setup
 instead of eight on `394e7aa8`. Both runs made three open attempts and 14 name checks.
@@ -171,6 +179,9 @@ group kept the repair in four opens, again with one extra name check.
 
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
+With eight callers and 512 KiB of setup output, opens fell from eight to one, but both
+versions kept eight buffers totalling 3,270,144 bytes. With 16 characters of output the
+same calls kept one buffer of 409,107 bytes, down from eight totalling 3,272,856 bytes.
 
 To repeat from the repository root, use the same worker with the old and new TypeScript sources.
 

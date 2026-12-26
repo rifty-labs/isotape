@@ -45,7 +45,8 @@ interface WorkerBuild {
 /** The name as it was when a shared read failed. A replacement can be tried afresh. */
 interface FailedRead {
   readonly failed: true;
-  readonly identity: string | undefined;
+  /** Undefined means absent. Null means even the name check failed. */
+  readonly identity: StateIdentity;
 }
 
 /** After a shared failure retry only a different file. */
@@ -58,9 +59,7 @@ interface SharedRead {
   readonly result: Reading;
 }
 type StateIdentity = string | undefined | null;
-/** A shared read failed without establishing which file, if any, was there. */
-const SHARED_ERROR = Symbol("shared read error");
-type Lookup = Prepared | StateIdentity | FailedRead | typeof SHARED_ERROR;
+type Lookup = Prepared | StateIdentity | FailedRead;
 
 interface Head {
   /** Of the setup. Also the name of the file, which anyone who moves files about can change. */
@@ -171,7 +170,6 @@ export class Keeper {
         // An ordinary miss or a shared failure can wait for a local repair.
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
-        if (found === SHARED_ERROR) found = null;
         // A fresh caller can join the retry and turn a lone error into a
         // shared one. Either way, the original callers keep their setup.
         if (typeof found === "object") {
@@ -276,7 +274,16 @@ export class Keeper {
       else if (typeof retry === "object" && retry.identity !== reading.retry.identity) reading.retry = "once";
     }
     // Another pool can replace the file while this pool still has its old handle open.
-    const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
+    // The group's retry may fail to check the name. Keep this caller's own
+    // observation so it can still recognize a repair after a failed write.
+    const checking = stateIdentity(file);
+    let shared, current;
+    try {
+      [shared, current] = await Promise.all([reading.result, checking]);
+    } catch (error) {
+      if (!isOfSystem(error)) throw error;
+      return { failed: true, identity: await checking };
+    }
     // A local write during a failed read sends all the original callers back to
     // check the saved file. Otherwise they must have seen the same file or absence.
     if (shared?.identity === current || (shared && "failed" in shared && pending.writes !== reading.joinedAt)) return shared;
@@ -338,7 +345,7 @@ export class Keeper {
       source = await (active ? this.#join(active, file, key, worker, retry) : group.result);
     } catch (error) {
       if (!isOfSystem(error)) throw error;
-      return group.joinedAt === undefined ? null : SHARED_ERROR;
+      return group.joinedAt === undefined ? null : { failed: true, identity: null };
     }
     if (source && "failed" in source) return source;
     if (!source?.found) return source?.identity;

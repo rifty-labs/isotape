@@ -1241,7 +1241,16 @@ test("eight waiters share the check after a missing file and failed write", time
   assert.equal(warnings.length, 1);
 });
 
-async function sharedOpenError(t: TestContext, repair: boolean, missing = false) {
+test("a failed retry check keeps a joiner's observation of the file another pool repairs", time, (t) =>
+  sharedOpenError(t, true, false, "retry"));
+
+test("a failed retry check does not cause another open of the same file", time, (t) =>
+  sharedOpenError(t, false, false, "retry"));
+
+test("a failed retry check can recover a replacement even when the joiner could not see the file", time, (t) =>
+  sharedOpenError(t, true, false, "both"));
+
+async function sharedOpenError(t: TestContext, repair: boolean, missing = false, failedCheck?: "retry" | "both") {
   const cacheDirectory = place(t);
   const a = open(t, { cacheDirectory }).isotape;
   const b = open(t, { cacheDirectory }).isotape;
@@ -1250,8 +1259,18 @@ async function sharedOpenError(t: TestContext, repair: boolean, missing = false)
   const starts = watchStarts(t);
   const { writing, fail } = failFirstWrite(t);
   const warnings = await warningsOf(async () => {
-    // Only an existing file gets a second attempt before setup.
-    const initial = missing ? 1 : 2;
+    if (failedCheck) {
+      const { lstat } = files;
+      let checks = 0;
+      replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+        if (path.endsWith(".state") && options?.bigint && ++checks <= 2 && (checks === 2 || failedCheck === "both")) {
+          throw Object.assign(new Error("cannot check state"), { code: "EACCES" });
+        }
+        return lstat(path, options);
+      }) as unknown as typeof lstat);
+    }
+    // Only a confirmed existing file gets a second attempt before setup.
+    const initial = missing || failedCheck ? 1 : 2;
     let failures = initial + (repair ? 2 : 1);
     const { reads } = holdReads(t, 2, () => failures-- > 0);
     const pair = Promise.all([a.prepare(request), a.prepare(request)]);
