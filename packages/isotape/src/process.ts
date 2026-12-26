@@ -43,11 +43,12 @@ export const LATE_MS = 10_000;
 const STAYS_MS = 15_000;
 
 /**
- * How long a thread may make compiled forms. The worker makes them only from a small heap, so that takes far less than a second
- * for usual programs. V8 cannot be stopped in it, and nobody is at fault if the machine is slow: so this is long. Without
- * an end a worker that a program has taken over could keep the places of all tenants for ever.
+ * How long a thread may go on for a program that has stopped: to make compiled forms, and to give back what the program held. The
+ * worker makes forms only from a small heap, so that takes far less than a second for usual programs, and the most that a program can
+ * hold was gone after 0.3 seconds. V8 cannot be stopped in either, and nobody is at fault if the machine is slow: so this is
+ * long. Without an end a worker that a program has taken over could keep the places of all tenants for ever.
  */
-const FORMS_MS = 60_000;
+const AFTER_MS = 60_000;
 
 /**
  * How many tenants a process is sent runs of in its life. It keeps the number of each, up to some 60 bytes, to know whom the
@@ -81,14 +82,16 @@ export interface Tenant {
   recent: Text[];
 }
 
-/** A program that has ended and whose thread goes on. */
+/** A run that has ended and whose thread goes on. */
 interface Staying {
   readonly tenant: string;
-  /** It came to its result, and only makes the forms for the next runs. */
+  /** The program has not stopped. Else its thread only makes the forms for the next runs, or gives back what the program held. */
+  readonly goesOn: boolean;
+  /** It came to its result, and its thread makes the forms for the next runs. */
   readonly makesForms: boolean;
   /** When its end came. */
   readonly since: number;
-  /** What the run had of the file, if the thread may still read there. One that only makes forms does not. */
+  /** What the run had of the file, if the thread may still read there. It does so only if the program goes on. */
   readonly places: FilePlace[];
 }
 
@@ -490,9 +493,10 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     // If it is leaving, those beside such a program have their 10 seconds from then.
     const most = this.#leavingSince === Infinity ? LATE_MS : STAYS_MS;
-    for (const { since, makesForms } of this.#staying.values()) {
-      if (now - since <= (makesForms ? FORMS_MS : most)) continue;
-      return makesForms ? "It did not finish the compiled form of a program." : "A program in it did not stop.";
+    for (const { since, goesOn, makesForms } of this.#staying.values()) {
+      if (now - since <= (goesOn ? most : AFTER_MS)) continue;
+      if (goesOn) return "A program in it did not stop.";
+      return makesForms ? "It did not finish the compiled form of a program." : "It did not give back the memory of a program.";
     }
     return undefined;
   }
@@ -729,9 +733,9 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#everSent.size === 1) {
       this.#owner.ranAlone(run.request.tenant, isWell);
     }
-    const { stays, makesForms } = message;
-    if (stays || makesForms) {
-      this.#staying.set(run.id, { tenant: run.request.tenant, makesForms, since: performance.now(), places: [] });
+    const { stays: goesOn, makesForms, clearsUp } = message;
+    if (goesOn || makesForms || clearsUp) {
+      this.#staying.set(run.id, { tenant: run.request.tenant, goesOn, makesForms, since: performance.now(), places: [] });
     }
     if (run.unsent === 0) return this.#free(run);
     this.#moved();
@@ -887,7 +891,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   #free(run: Run, isFull = false): void {
     const isOver = run.settled;
     const staying = this.#staying.get(run.id);
-    this.#freePlaces(run, staying?.makesForms === true ? undefined : staying);
+    this.#freePlaces(run, staying?.goesOn === true ? staying : undefined);
     this.#runs.delete(run.id);
     this.#heapMiB -= heapOf(run);
     if (isFull) this.#takenWhenFull = this.#taken;

@@ -39,7 +39,7 @@ interface Run {
 const runs = new Map<number, Run>();
 /** Those it has ended. */
 const over: Run[] = [];
-/** Those of them whose threads go on, or make forms. */
+/** Those of them whose threads go on, make forms or give back what the program held. */
 const staying: number[] = [];
 /** The long bytes each run was given, and where in the file: until its end is said, or its thread is back. */
 const places = new Map<number, { readonly at: number; readonly bytes: Uint8Array }[]>();
@@ -146,18 +146,18 @@ function call(run: Run, over: Call = {}): void {
 }
 
 /** `outcome` writes the outcome; then come output with the run's token, and times. */
-function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false, makesForms = false): void {
+function end(run: Run, outcome: (writer: Writer) => void, more = "", stays = false, makesForms = false, clearsUp = false): void {
   runs.delete(run.id);
-  // A second end does not count: with the first one the places may be another run's. A thread that makes forms reads none.
+  // A second end does not count: with the first one the places may be another run's. A thread whose program has stopped reads none.
   if (!stays || over.includes(run)) places.delete(run.id);
   over.push(run);
-  if (stays || makesForms) staying.push(run.id);
+  if (stays || makesForms || clearsUp) staying.push(run.id);
   send(Kind.ended, run.id, (writer) => {
     outcome(writer);
     writer.bytes(Buffer.from(`${run.token} out${more}`));
     writer.bytes(Buffer.from(`${run.token} err`));
     const callsNotSent = !stays && run.hasCalled ? random.pick([0, 3, 0xffff_ffff]) : 0;
-    writer.u8(random.below(2) + (stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0) + (makesForms ? 8 : 0));
+    writer.u8(random.below(2) + (stays ? 2 : 0) + (callsNotSent > 0 ? 4 : 0) + (makesForms ? 8 : 0) + (clearsUp ? 16 : 0));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
     writer.f64(random.pick([0, 0.5, 1e9]));
@@ -179,21 +179,22 @@ const nothing = (outcome: number, ...rest: number[]) => (writer: Writer) => writ
 
 function finish(run: Run): void {
   const stays = random.below(4) === 0;
-  if (run.cancelled && random.below(4) > 0) return end(run, nothing(3), "", stays);
+  const clearsUp = random.below(4) === 0;
+  if (run.cancelled && random.below(4) > 0) return end(run, nothing(3), "", stays, false, !stays && clearsUp);
   const { value, size } = valueOf(run);
-  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)), "", stays);
+  if (random.below(5) === 0) return end(run, nothing(2, random.below(5)), "", stays, false, !stays && clearsUp);
   if (random.below(4) === 0 || size > run.valueBytes) {
     return end(run, (writer) => {
       writer.u8(1);
       for (const text of ["Error", run.token, `at ${run.token}`]) writer.string(text);
       writer.u8(1);
       writer.string(run.token);
-    });
+    }, "", false, false, clearsUp);
   }
   end(run, (writer) => {
     writer.u8(0);
     writeWorkerValue(writer, value);
-  }, "", false, random.below(3) === 0);
+  }, "", false, random.below(3) === 0, clearsUp);
 }
 
 function take(run: Run, bytes = run.taken): void {
@@ -285,6 +286,8 @@ const attacks: ((run: Run) => void)[] = [
   (run) => end(run, nothing(random.pick([5, 8, 9]), 1, 1), "", true),
   // Only a program that has finished has forms made, and its thread cannot go on as well.
   (run) => end(run, nothing(random.pick([3, 8, 9])), "", random.below(2) === 0, true),
+  // The same goes for what a program held, and one that has not begun held nothing.
+  (run) => (random.below(2) === 0 ? end(run, nothing(3), "", true, false, true) : end(run, nothing(random.pick([8, 9])), "", false, false, true)),
   // It stops reading for good, or for a moment.
   () => input.pause(),
   () => (input.pause(), (deaf = true)),

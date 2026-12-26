@@ -101,6 +101,7 @@ for (const { name, kind, body: bytes, message } of vectors.toService) {
       expected.stderr = hex(expected.stderr);
       expected.stays ??= false;
       expected.makesForms ??= false;
+      expected.clearsUp ??= false;
       expected.callsNotSent ??= expected.stays ? undefined : 0;
       const { outcome } = expected;
       if (outcome.type === "ok") outcome.value = build(outcome.value);
@@ -127,7 +128,7 @@ function format(): string {
 }
 
 test("the format of the messages does not change without the number of the protocol", () => {
-  const known = { version: 2, format: "2fbb8ce92caa5c4758396f79e202a659de6c21d8079288659c66dde9153a926e" };
+  const known = { version: 3, format: "ef15b022d7297f00021b85a2d8632c449b1d187c2d3ed505ae5534feae3affd0" };
   const now = { version: PROTOCOL_VERSION, format: createHash("sha256").update(format()).digest("hex") };
   assert.deepEqual(
     now,

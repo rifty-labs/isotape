@@ -199,6 +199,24 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
 
+test("a run costs a message more if its program holds much at its end, and only then", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
+  const take = watch(t);
+  // A text of its own for each, so that none makes a form.
+  const holds = (mib: number) => run("a", { code: `globalThis.all = new Uint8Array(${mib} << 20); export default ${mib};` });
+  await holds(12);
+  assert.deepEqual(take().received, ["hello", "ended"]);
+  await holds(17);
+  const received: string[] = [];
+  await until(() => {
+    received.push(...take().received);
+    return received.length > 1;
+  });
+  assert.deepEqual(received, ["ended", "back"]);
+  await holds(1);
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
+});
+
 test("a new tenant's first run in a spare process that is up is sent in one write, and its next one too", time, async (t) => {
   const { run } = open(t, { maxProcesses: 2 });
   const take = watch(t);

@@ -50,7 +50,7 @@ nobody has written to costs next to nothing.
 
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
-| 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 2 |
+| 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 3 |
 | 2 | `start` | run | varints tenant, environment (0: none); a byte, what the worker may make ahead for the next run like this one: `0` nothing, `1` auto, `2` everything, see [`keepReady`](api.md#processes-and-keepready); varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
@@ -66,7 +66,7 @@ nobody has written to costs next to nothing.
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. Instead of `hello`: the worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](neighbours.md#for-an-isolate-made-ahead) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, `8` if the thread makes compiled forms now (see "Forms"), and `16` if it gives back what the program held (see "Large programs"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](neighbours.md#for-an-isolate-made-ahead) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant, or 0 if none is known to have done it, see "Worn out" below |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
@@ -153,7 +153,7 @@ process for as long as this one, "no room" is `out-of-order`: a worker that a pr
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
 limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
-the worker says `back`, with the id of the run. Until then no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
+the worker says `back`, with the id of the run, once the isolate is gone too. Until the thread is back no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
 seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
 it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
@@ -172,6 +172,13 @@ It notes that a text came only after the `ended` of that run. So a run that come
 Nobody waits for it: `ended` comes before, with outcome 0 and the flag `8`, and `back` when it is done. In between the service counts the run toward
 `maxRunsPerTenant`, since a thread of the tenant is at work, but not toward `maxRuns`. Other runs begin as always. If the thread
 is lost meanwhile, `leaving` comes instead of `back`. A process that does not say `back` within a minute is late and is ended. The flag `8` never comes with `2`.
+
+**Large programs.** `ended` comes before the isolate goes. If heap, buffers and working memory of the program are 16 MiB or more
+together, it has the flag `16`, whatever the program ended with, and `back` comes when the isolate is gone and the share of the heap is back. Until
+then the service counts the run toward `maxRunsPerTenant`, but not toward `maxRuns`, as for forms: else a tenant could have a second program in
+memory for each of its places. Below 16 MiB there is no flag and no message more. The flag never comes with `2`, nor with an outcome that says that nothing
+of the run has begun: 5, 8 or 9. It can come with `8`: then one `back` comes for both. As for forms, a process has a minute for it. It takes no longer than a stop of the process would: the
+service may end it at any time if nothing else runs there, for the process of another tenant.
 
 Before `leaving` the worker says on descriptor 2 why: one of these names, a colon and the same in words, a fixed
 text for each. A process says it once: for the first thread that is lost, and of two lost at almost the same
