@@ -357,11 +357,18 @@ takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So a long
 whoever fills it.
 
 **Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
-process, and it cannot grow. So isotape counts them before V8 does. Each program can have [16,384 functions and
-imports](api.md#webassembly) for certain, whatever the others have. **One with more can be refused because of others:**
+process, and it cannot grow. So isotape counts them before V8 does. Each program has places for [16,384 functions and
+imports](api.md#webassembly) of its own, whatever the others have. **One with more can be refused because of others:**
 its module, or its instance, is a `RangeError` then. No run ends by that, and isotape
-[replaces the process](#can-a-tenant-wear-out-processes). The tenant whose programs have the most places counts as the one
-that wore it out.
+[replaces the process](#can-a-tenant-wear-out-processes).
+
+V8 can have more places open than programs have. So isotape also reads how much of the table V8 has open, and has two
+marks for it. At a bit more than a quarter, which is more than all programs can have, the process takes no new programs and
+is replaced; those in it still find what they can have. **Past half of the table nobody in the process gets any more, not even
+its own:** each such module or instance is a `RangeError`, and the runs go on.
+
+In each of these cases the tenant whose programs have the most places at that moment, beyond those that are each program's
+own, counts as the one that wore the process out. It is named once for each process.
 
 ### By the memory of the process
 
@@ -459,9 +466,10 @@ once programs have left more than 320 MiB. A process that comes near [the bound 
 memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose runs all had to end for that, takes no more
 runs either, but names nobody.
 
-The [functions of WebAssembly](#by-programs-that-work-together) go with their program. But while it runs others may find no
-room for theirs, so a process in which that has happened is worn out too. That is what the programs that run have, not
-what ended ones have left.
+The places for [functions of WebAssembly](#by-programs-that-work-together) come back when their program ends. But while it
+runs others may find no room for theirs, so a process in which that has happened is worn out too, and so is one in which V8
+has more places open than all programs can have. Who is named goes by what the programs that run have, not by what ended
+ones have left.
 
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there
 are several at that time, and one more for each other tenant that has left more there. A worn-out process says whose

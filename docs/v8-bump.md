@@ -179,7 +179,8 @@ Nothing to do if they are green. If one is red, begin here.
 | `JSON` has no functions but those we know, and the two take no more parameters than ours hand on: `parse` two, `stringify` three. If there is a new function, see whether V8 looks for a stop in a loop of it, and else name it in `docs/api.md`, "Programs that do not stop". For a new parameter no test is red: look at `src/builtins/builtins-json.cc` | `SOURCE` in `json.rs` | `they_do_what_those_of_v8_do` in `json.rs`, for the functions |
 | V8 compares its version, its flags and the length of the text before it takes a compiled form, and compiles the text if one is wrong | `form` in `own_script.rs` | `a_form_that_v8_refuses_costs_a_compile_and_no_run` in `own_script.rs` |
 | V8 takes no groups of imports, so the front of the section says how many a module has. Else a program can have more than we count | `imports` in `wasm_size.rs` | `v8_takes_no_groups_of_imports` in `isotape-worker/tests/wasm.rs` |
-| V8's table of WebAssembly functions has 16,777,216 places for the whole process (`kWasmCodePointerTableReservationSize` in `include/v8-internal.h`, 8 bytes each). A module takes one for each function it defines (`InitializeCodePointerTableHandles` in `src/wasm/wasm-code-manager.cc`), an instance at most one for each import (`WasmWrapperHandle`). Only V8's C API for WebAssembly takes any besides (`GetOrCreateHandleForNativeFunction`), and nobody uses that here. Else V8 ends the process before we refuse | `V8S_PLACES` in `wasm_places.rs` | none: look for who calls `AllocateUninitializedEntry` and `AllocateAndInitializeEntry` of `WasmCodePointerTable` |
+| V8's table of WebAssembly functions has 128 MiB for the whole process, opens it in pieces of 64 KiB, and says at one place of its memory how much is not open. If that place is another, the process ends at its start and says so | `table` in `wasm_places.rs` | `we_read_what_v8_has_open` in `wasm_places.rs`, which also shows that a place has 8 bytes |
+| A module takes one place there for each function it defines (`InitializeCodePointerTableHandles` in `src/wasm/wasm-code-manager.cc`), an instance at most one for each import (`WasmWrapperHandle`). Only V8's C API for WebAssembly takes any besides (`GetOrCreateHandleForNativeFunction`), and nobody uses that here. Else programs have more than we count, and only what V8 has open says so | `count_functions` and `count_imports` in `wasm.rs` | none: look for who calls `AllocateUninitializedEntry` and `AllocateAndInitializeEntry` of `WasmCodePointerTable` |
 | What V8 keeps for an imported function takes 80 bytes or more when the program is gone. Else the table of them can be larger than there is room for | `NOTE` in `malloc.rs` | `a_note_for_an_import_stays` in `run.rs` |
 | V8 compiles a function in brackets together with the script around it, so that the function that opens `WebAssembly` is in the form. Else each run compiles it, which takes some 25 µs | `OPENER` in `wasm.rs` | `the_form_has_all_that_opening_needs` in `wasm.rs` |
 | V8 shows a program neither a strict function nor its receiver, in `caller` or in a stack trace, and V8's own functions are strict. Else it would find V8's own `JSON.parse` behind ours | `json.rs` | `a_program_finds_no_way_to_those_of_v8` in `json.rs` |
@@ -197,10 +198,10 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **Each flag still means what its comment says.** The test sees only that the name exists. Look for it in
       `src/flags/flag-definitions.h` and `src/flags/feature-flags.h` of the new version, and in what reads it. A feature that
       moved in the second file is on now.
-- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs` and `shapes.rs`,** at every other
+- [ ] **The build stops with "another V8", in `classes.rs`, `malloc/partition_alloc.rs`, `shapes.rs` and `wasm_places.rs`,** at every other
       version of V8, also if only the last of its four numbers is another: a fix within the line can change this, too. It
       goes by the numbers of the bindings in `.cargo/v8`. If only the archive has other numbers, the build goes through and
-      each process ends at its start, with both versions in the message (`start` in `engine.rs`). The next three points say
+      each process ends at its start, with both versions in the message (`start` in `engine.rs`). The next four points say
       what to compare, in the sources of the new V8: they are in its release, and in `target/v8-sources/<hash>` after
       packing. Each file has the numbers itself: change them there when you have looked. `views.rs` and `snapshot.rs` stop
       the build in the same way, see below.
@@ -234,6 +235,21 @@ Nothing to do if they are green. If one is red, begin here.
       granted (that they are ASCII), what it does with one that comes twice (it ends the process when it makes an object),
       and from how many on its objects are of another kind (128). `Local` is still a
       pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
+- [ ] **`wasm_places.rs`** reads a number in the middle of an object of V8's: how much of the table of WebAssembly functions is not
+      open. Compare with the sources of the new V8, in words of 8 bytes:
+
+      | In `table` in `wasm_places.rs` | In V8 |
+      |---|---|
+      | `TABLE_BYTES` | `kWasmCodePointerTableReservationSize` in `include/v8-internal.h` |
+      | `SEGMENT_BYTES` | `kSegmentSize` in `src/sandbox/segmented-table.h` |
+      | `PLACE_BYTES` 8 | `WasmCodePointerTableEntry` in `src/wasm/wasm-code-pointer-table.h`: one address, and 8 bytes more with V8's sandbox |
+      | the first two words of `table()` | `base_` and `vas_` of `SegmentedTableBase`, which has no virtual functions |
+      | words 2, 3 and 4 of the subspace, and `SPACE` 6 | `allocation_granularity_`, `base_`, `size_` and the end of `VirtualAddressSpace` in `include/v8-platform.h` |
+      | the seven words that `find` looks for | `whole_region_`, `region_size_in_pages_`, `max_load_for_randomization_`, `free_size_` and `page_size_` of `RegionAllocator` in `src/base/region-allocator.h`. It is in `VirtualAddressSubspace` in `src/base/virtual-address-space.h`, behind the reservation and a mutex |
+
+      Look also whether `TryAllocateSegment` and `FreeTableSegment` still take and give back whole segments there, and whether
+      `AllocateAlignedRegion` still finds a single free one between two that are open. A process does not start if the seven
+      words are not there.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced

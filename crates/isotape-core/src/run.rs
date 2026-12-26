@@ -142,7 +142,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// that modules import.
     ///
     /// One kind is no leftover: the places for functions of WebAssembly, which come back when a program is gone. Then
-    /// a program has found no room for its own because those that run have too many, and `by` is whose programs have the most now.
+    /// those that run have too many for one of them to find room for its own, or V8 has more places open than it should. `by` is whose
+    /// programs have the most of them now.
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
@@ -660,9 +661,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             }
         };
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
-        // Before the next one can begin.
-        let memory = &running.control.memory;
-        memory.places.give_back(memory.tenant());
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -844,6 +842,8 @@ fn in_isolate(
     });
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     let mut finish = running.finish()?;
+    // Before the service hears of the end, and may send the next one.
+    control.memory.places.give_back(running.tenant());
     finish.clears_up = isolate::watched(scope).is_large();
     // Nothing of the program runs any more, so the number stays what it is.
     finish.calls_not_sent = host::not_sent(scope);
@@ -3076,7 +3076,7 @@ pub(crate) mod tests {
         script.run(scope).unwrap().cast()
     }
 
-    fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
+    pub(crate) fn evaluate(scope: &mut v8::PinScope<'_, '_>, code: &str) {
         assert!(comes_to_its_end(scope, code));
     }
 
@@ -3204,7 +3204,7 @@ pub(crate) mod tests {
     /// program has to go. `mark()`: it has to go, and there is room. `hasRoom()`: whether it could still have a large block then.
     /// `V8sModule`: the constructor without ours in front of it.
     #[cfg(feature = "ptrcomp")]
-    fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
+    pub(crate) fn with_webassembly(body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account)) {
         let (running, _hears) = running(1);
         with_webassembly_in(&running, body);
     }

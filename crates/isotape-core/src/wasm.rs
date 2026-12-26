@@ -590,8 +590,8 @@ impl Gate {
         let memory = &self.running.control.memory;
         let taken = memory.places.take(memory.tenant(), more);
         if let Some(tenant) = taken.worn_out_by {
-            // Those that run may have it full for long. So the next ones get another process. What is on its way here can still begin: it
-            // finds places of its own.
+            // It may stay full for long. So the next ones get another process. What is on its way here can still begin: it finds places of
+            // its own.
             malloc::uncounted(|| {
                 self.running.outlet.worn_out(tenant);
                 spare::keep_none();
@@ -599,7 +599,7 @@ impl Gate {
         }
         if taken.is_refused {
             return Err(
-                "no room for more WebAssembly functions: all programs of this process together have too many. It takes no \
+                "no room for more WebAssembly functions: what all programs of this process share is used up. It takes no \
                  new ones now, so if this program is run again it gets another process"
                     .into(),
             );

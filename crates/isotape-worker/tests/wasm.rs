@@ -486,25 +486,32 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
     service.close().assert_quiet();
 }
 
-/// `claiming(n)`: a module that says it has `n` functions and has none. V8 looks at it and refuses it.
+/// `claiming(n)`: a module that has a type for each of `n` functions and no code. V8 looks at it and refuses it. `having(n)`: one that
+/// has the code too, and exports the first as `f`.
 const CLAIMING: &str = "
-    const claiming = (n) => wasm(T0, section(3, leb(n)));
+    const functions = (n) => section(3, leb(n), new Uint8Array(n));
+    const claiming = (n) => wasm(T0, functions(n));
     const claim = (n) => attempt(() => new WebAssembly.Module(claiming(n)));
+    const having = (n) => wasm(T0, functions(n), E0, section(10, leb(n), times(n, [2, 0, 0x0b])));
     ";
 
-/// Also those that fail, and those that are only checked.
+const TOO_MANY_FUNCTIONS: &str = "RangeError: too many WebAssembly functions: all modules of a program together can have 1310720";
+
+/// Also those that fail, and those that are only checked. A module that is refused does not count, so a smaller one still fits.
 #[test]
 fn all_modules_of_a_program_have_only_so_many_functions() {
     run(&format!(
         "{CLAIMING}
          const large = claim(1e6).startsWith('CompileError');
-         [large, WebAssembly.validate(claiming(310719)), claim(2), new WebAssembly.Instance(new WebAssembly.Module(empty)).exports.f(),
+         [large, claim(310721), WebAssembly.validate(claiming(310719)), claim(2),
+           new WebAssembly.Instance(new WebAssembly.Module(empty)).exports.f(),
            claim(1), attempt(() => WebAssembly.validate(empty)) === claim(1)]"
     ))
     .assert_value(&format!(
-        r#"[true,false,"{TOO_MANY_FUNCTIONS}",undefined,"{TOO_MANY_FUNCTIONS}",true]"#
+        r#"[true,"{TOO_MANY_FUNCTIONS}",false,"{TOO_MANY_FUNCTIONS}",undefined,"{TOO_MANY_FUNCTIONS}",true]"#
     ));
 }
+
 /// V8 never sees one of these.
 #[test]
 fn the_functions_of_a_module_that_is_too_large_do_not_count() {
@@ -519,9 +526,18 @@ fn the_functions_of_a_module_that_is_too_large_do_not_count() {
     );
 }
 
-const TOO_MANY_FUNCTIONS: &str = "RangeError: too many WebAssembly functions: all modules of a program together can have 1310720";
+/// About as many as the module with the most we know has. That one is refused for its size, 270 MiB, and not for its functions.
+#[test]
+fn a_module_with_as_many_functions_as_the_largest_we_know_works() {
+    run(&format!(
+        "{CLAIMING}
+         const {{ f }} = new WebAssembly.Instance(new WebAssembly.Module(having(617490))).exports;
+         f()"
+    ))
+    .assert_value("undefined");
+}
 
-/// These would be too many together. The isolate of one may still be there when the next begins, so eight of them have room at a time.
+/// These would be too many together.
 #[test]
 fn functions_have_places_only_as_long_as_their_program() {
     let mut service = Service::new();
@@ -549,7 +565,7 @@ fn programs_that_fill_the_table_of_functions_cost_their_neighbour_nothing() {
     // As many functions as each program finds, whatever the others have.
     let beside = start(
         1,
-        "const module = wasm(T0, section(3, leb(16384), new Uint8Array(16384)), E0, section(10, leb(16384), times(16384, [2, 0, 0x0b])))",
+        "const module = having(16384)",
         "new WebAssembly.Instance(new WebAssembly.Module(module)).exports.f()",
     );
     let late = start(
@@ -563,9 +579,15 @@ fn programs_that_fill_the_table_of_functions_cost_their_neighbour_nothing() {
         start(3, "claim(1000000); claim(310720)", "0"),
         start(2, "claim(780000)", "0"),
     ];
+    // It is refused now, and asks again when the others are gone.
+    let again = start(
+        5,
+        "const refused = claim(1000000)",
+        "[refused, claim(1000000).slice(0, 12), claim(310721), claim(310720).slice(0, 12)]",
+    );
     service.answer(&late.1, &Model::Undefined);
     assert_eq!(service.worn_out(), 2);
-    let full = "RangeError: no room for more WebAssembly functions: all programs of this process together have too many. \
+    let full = "RangeError: no room for more WebAssembly functions: what all programs of this process share is used up. \
                 It takes no new ones now, so if this program is run again it gets another process";
     service
         .end_of(late.0)
@@ -576,6 +598,11 @@ fn programs_that_fill_the_table_of_functions_cost_their_neighbour_nothing() {
         service.answer(&call, &Model::Undefined);
         service.end_of(run).assert_value("0");
     }
+    // Their places are back. What was refused because of them has taken nothing of what a program can have.
+    service.answer(&again.1, &Model::Undefined);
+    service.end_of(again.0).assert_value(&format!(
+        r#"["{full}","CompileError","{TOO_MANY_FUNCTIONS}","CompileError"]"#
+    ));
     service.close().assert_quiet();
 }
 
