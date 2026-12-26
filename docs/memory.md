@@ -1146,14 +1146,23 @@ reached Linux may end any of them. **Where your system lets it, isotape gives ea
 v2) of its own, and all of them together another one.** Then a full machine or container costs worker processes and not your
 service, and a process that takes all it can costs no other. On a Mac there is no such thing.
 
-What it changes, tried with 500 MiB for a service that takes new memory all the time, a second process, and one that
-fills all it can, small programs in place of the three, 12 times with memory of its own and 12 times with files in memory:
+What it changes, tried with 500 MiB for a service that takes new memory all the time, a second process with 60 MiB, and one that
+fills all it can. isotape's starter ran them, with small programs in place of the workers, half of the tries with memory of its own and half
+with files in memory:
 
-| | the service ended | the second process ended |
+| | the service ended | the second process ended, where the service did not |
 |---|---|---|
-| without groups, Linux 7.0, two machines | in 3 to 6 of 12 | in 8 to 12 of 12 |
-| without groups, Linux 6.8 | never | in 7 and 8 of 12 |
-| with groups, all three | never | never |
+| without groups, Linux 7.0, one machine | in 23 of 24 | in 0 of 1 |
+| without groups, Linux 7.0, another one | in 35 of 80 | in 35 of 45 |
+| without groups, Linux 6.8 | in 0 of 80 | in 62 of 80 |
+| with groups, all three | in 0 of 184 | in 0 of 184 |
+
+**What it costs:**
+
+- **Memory for one program.** One that takes nearly everything ends earlier: at 380 MiB instead of 448 in a container with 500, at 816
+  instead of 940 with 1000, and at 1680 instead of 1936 with 2000. That is the eighth that isotape keeps free.
+- **Time for the start of a process.** The first run of a new tenant took 13.0 ms instead of 12.5, and of 16 new tenants at the
+  same moment 82 ms instead of 69 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
 
 A service that takes much more at once than that can still end, see the end of this section.
 
@@ -1204,8 +1213,6 @@ and not a larger one beside it. All worker processes together may have what your
 all, 16 to 256 MiB. If your service grows into that part, a worker process ends for it, also one that takes nothing more. What
 Linux keeps of files counts as left everywhere here, because it gives that back when it is needed.
 
-- **So a process that takes nearly everything ends earlier than without groups.** One program that had 448, 940 and 1932 MiB
-  in containers with 500, 1000 and 2000 before Linux ended it, had 380, 816 and 1684 with groups.
 - **The reason tells the two apart.** "It wanted more memory than one process may have here now" is about this process alone.
   "Often the system does that because no memory is left" means that all together had too much, though none of them more than
   it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
@@ -1213,8 +1220,9 @@ Linux keeps of files counts as left everywhere here, because it gives that back 
 - **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
   processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
   what it has, another tenant's process can end. And if your service itself takes more than that thirty-second part in that
-  time, while the worker processes have all they may, Linux chooses among all again: with 500 MiB and a service that took 200 at
-  once it ended the service in 3 of 76 tries, and without groups in 14 of 16.
+  time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
+  service that took 200 at once, it ended the service in 3 of 200 tries on the three machines above. Without groups it did in 82 of
+  120 with Linux 7.0, and in none of 80 with 6.8.
 
 ### Whose runs are lost then, on Linux?
 

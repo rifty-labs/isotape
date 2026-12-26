@@ -1,8 +1,9 @@
 //! A process that is in its memory group before a worker is asked for.
 //!
 //! When a process moves into a group, the kernel waits until each processor has done something else (an RCU grace period), and
-//! that takes 4 to 15 ms, about as long as all else that a worker needs to start. To be born there needs `clone3`, which the
-//! starter refuses to itself and which Docker refuses to all. So one process is always ahead: it goes into a group, waits, and
+//! that takes 4 to 15 ms, about as long as all else that a worker needs to start. To be born there (`CLONE_INTO_CGROUP`) takes a
+//! tenth of a millisecond, but needs `clone3`. Docker refuses that to all, and the starter to itself: its flags lie in memory, where a
+//! filter cannot look, so it would let new namespaces through too. So one process is always ahead: it goes into a group, waits, and
 //! becomes a worker when the starter says so.
 
 use std::fs::File;
