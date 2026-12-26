@@ -268,10 +268,14 @@ impl Drop for Checker {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{ErrorKind, Write};
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
+
+    use super::super::{NO_FILE, Starter};
 
     #[test]
     fn a_worker_may_have_half_of_the_machine() {
@@ -296,7 +300,8 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
     }
 
-    /// Otherwise it would take the rest of them from what the service sends.
+    /// Otherwise it would take the rest of them from what the service sends. And the order is refused at once: only `EAGAIN` is
+    /// tried again.
     #[test]
     fn a_worker_that_does_not_get_all_rules_ends() {
         let (mut ours, _theirs) = UnixStream::pair().unwrap();
@@ -310,8 +315,31 @@ mod tests {
             .unwrap();
         let rules = super::Rules::receive(&[1, 0, 0, 0, 7][..]).unwrap();
         let sent = super::super::send_rules(&rules, &mut worker, &ours);
-        assert_eq!(sent.unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::ENOBUFS));
         let end = worker.try_wait().unwrap().expect("it goes on");
         assert_eq!(end.signal(), Some(libc::SIGKILL));
+    }
+
+    /// For the checker and for all workers. Only a clock would show it otherwise. No other test in this program makes any.
+    #[test]
+    fn the_rules_are_made_once() {
+        let checker = std::env::temp_dir().join(format!("isotape-says-yes-{}", std::process::id()));
+        fs::write(&checker, "#!/bin/sh\ncat > /dev/null; echo yes\n").unwrap();
+        fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+        let (service, _node) = UnixStream::pair().unwrap();
+        let says_yes = Some(checker.to_str().unwrap().into());
+        let mut starter = Starter::new("/bin/cat".into(), service, u64::MAX, None, says_yes);
+        assert_eq!(super::Rules::times_made(), 0);
+        for number in 1..=3 {
+            starter.obey(number, number, NO_FILE).unwrap();
+            assert_eq!(super::Rules::times_made(), 1);
+        }
+        assert!(starter.is_checked);
+        assert_eq!(starter.workers.len(), 3);
+        starter.kill_all();
+        for worker in starter.workers.values_mut() {
+            worker.wait().unwrap();
+        }
+        fs::remove_file(checker).unwrap();
     }
 }

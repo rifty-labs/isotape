@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
@@ -635,24 +635,11 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     }
     // Others may wait for that room, and what follows can take a while.
     share.has_no_isolate_any_more();
-    // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
-    // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave. Else a
-    // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
-    let by = if malloc::too_much_left() {
-        Some(malloc::who_left_the_most().map(Some))
-    } else if pages::too_much_code_left() {
-        Some(pages::who_left_the_most_code())
+    // While this has its share, so that never more programs add to what is left than have room: see `wasm::MAX_IMPORTS`.
+    if malloc::nothing_may_begin() && !heap::is_leaving() {
+        heap::leave(|| say_if_worn_out(&running, true));
     } else {
-        None
-    };
-    if let Some(by) = by {
-        // If nothing is found, it has been given back meanwhile.
-        match by.unwrap_or(Some(running.tenant())) {
-            Some(by) => running.outlet.worn_out(by),
-            // The service ends a process that names a tenant it was never sent, and any number could be one.
-            None => running.leave(Lost::UnknownOwner),
-        }
-        spare::keep_none();
+        say_if_worn_out(&running, false);
     }
     let snapshot = program.snapshot.take();
     if program.among_strangers {
@@ -667,6 +654,37 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         return None;
     }
     spare::reserve(snapshot.as_ref())
+}
+
+/// Tells the service if programs that are gone have left too much. If `nothing_begins`, it has been told when this returns,
+/// also if some of that has been given back meanwhile: else each run it sends here would be handed back.
+fn say_if_worn_out(running: &Running, nothing_begins: bool) {
+    /// Whoever comes second goes on only when the service has been told: a run may be handed back right after that.
+    static SAYS: Mutex<()> = Mutex::new(());
+    if !nothing_begins && !malloc::is_too_much_left() && !pages::is_too_much_code_left() {
+        return;
+    }
+    let says = SAYS.lock().unwrap_or_else(PoisonError::into_inner);
+    // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
+    // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave, up to a point. Else a
+    // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
+    let by = if malloc::too_much_left(nothing_begins) {
+        Some(malloc::who_left_the_most().map(Some))
+    } else if pages::too_much_code_left() {
+        Some(pages::who_left_the_most_code())
+    } else {
+        None
+    };
+    if let Some(by) = by {
+        // If nothing is found, it has been given back meanwhile.
+        match by.unwrap_or(Some(running.tenant())) {
+            Some(by) => running.outlet.worn_out(by),
+            // The service ends a process that names a tenant it was never sent, and any number could be one.
+            None => running.leave(Lost::UnknownOwner),
+        }
+        drop(says);
+        spare::keep_none();
+    }
 }
 
 /// How far the isolate of a run is when it gets it.
@@ -1142,8 +1160,13 @@ pub(crate) mod tests {
             let said = if by == 7 { "worn out by 7" } else { "worn out" };
             self.0.send(said).unwrap();
         }
-        fn ended(&self, _: Vec<u8>) {
-            self.0.send("ended").unwrap();
+        fn ended(&self, body: Vec<u8>) {
+            let said = if body.first() == Some(&NOT_BEGUN) {
+                "not begun"
+            } else {
+                "ended"
+            };
+            self.0.send(said).unwrap();
         }
         fn broken(&self, _: Violation) -> ! {
             unreachable!("nothing runs");
@@ -1550,6 +1573,207 @@ pub(crate) mod tests {
         assert_eq!(all_said("export default 1"), ["ended"]);
         let leaves_some = pages::tests::calls(1500);
         assert_eq!(all_said(&leaves_some), ["ended", "worn out by 7"]);
+    }
+
+    /// Until a process is worn out, and what it has accepted then still begins. But not when ended programs have left so much more that the
+    /// table for imports could get too large with what those add that run. It is worn out by then, or is with it.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nothing_begins_any_more_when_programs_have_left_far_too_much() {
+        if !is_alone("run::tests::nothing_begins_any_more_when_programs_have_left_far_too_much") {
+            return;
+        }
+        let all_said = || {
+            let (said, hears) = mpsc::channel();
+            start(Program::new("export default 1"), Line(said)).unwrap();
+            let said = hears.iter().collect::<Vec<_>>();
+            (said, heap::is_leaving())
+        };
+        malloc::pretend_left(290 << 20);
+        assert_eq!(all_said(), (vec!["ended", "worn out"], false));
+        assert_eq!(all_said(), (vec!["ended"], false));
+        malloc::pretend_left(40 << 20);
+        // It says no second time that it is worn out.
+        assert_eq!(all_said(), (vec!["ended"], true));
+        assert_eq!(all_said(), (vec!["not begun"], true));
+    }
+
+    /// One program can leave so much that both come at once. The service hears of it, else it would go on to send runs here.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_process_in_which_nothing_begins_any_more_says_that_it_is_worn_out() {
+        if !is_alone(
+            "run::tests::a_process_in_which_nothing_begins_any_more_says_that_it_is_worn_out",
+        ) {
+            return;
+        }
+        malloc::pretend_left(330 << 20);
+        let (said, hears) = mpsc::channel();
+        start(Program::new("export default 1"), Line(said)).unwrap();
+        assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended", "worn out"]);
+        assert!(heap::is_leaving());
+    }
+
+    /// Else the next one could begin in its place before anybody knows that nothing may. And whoever ends beside it gets the same answer,
+    /// so it does not give up its share before that either.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn who_leaves_too_much_keeps_its_share_until_nothing_begins() {
+        struct Looks(mpsc::Sender<(bool, usize, bool)>);
+        impl Outlet for Looks {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {
+                let looks = (
+                    heap::is_leaving(),
+                    heap::how_many_run(),
+                    malloc::nothing_may_begin(),
+                );
+                self.0.send(looks).unwrap();
+            }
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::who_leaves_too_much_keeps_its_share_until_nothing_begins") {
+            return;
+        }
+        malloc::pretend_left(330 << 20);
+        let (looks, seen) = mpsc::channel();
+        start(Program::new(""), Looks(looks)).unwrap();
+        assert_eq!(seen.iter().collect::<Vec<_>>(), [(true, 1, true)]);
+    }
+
+    /// The service takes a run that has not begun only from a process that has said why. One program can bring the first mark, and before that is
+    /// said another one the second.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_hears_that_nothing_begins_before_the_process_is_said_to_be_worn_out() {
+        static IS_SAID: AtomicBool = AtomicBool::new(false);
+        /// Says that the process is worn out only when another run has brought the second mark.
+        struct SaysItLate(mpsc::Sender<std::thread::JoinHandle<bool>>);
+        impl Outlet for SaysItLate {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {
+                malloc::pretend_left(40 << 20);
+                let (said, _) = mpsc::channel();
+                start(Program::new(""), Quiet(said)).unwrap();
+                while !heap::is_leaving() {
+                    std::thread::yield_now();
+                }
+                let waits = &heap::tests::WAIT_TO_BE_SAID;
+                let before = waits.load(Ordering::Relaxed);
+                let hears = std::thread::spawn(|| {
+                    heap::wait_until_it_is_said(|| false);
+                    IS_SAID.load(Ordering::SeqCst)
+                });
+                while waits.load(Ordering::Relaxed) == before && !hears.is_finished() {
+                    std::thread::yield_now();
+                }
+                self.0.send(hears).unwrap();
+                IS_SAID.store(true, Ordering::SeqCst);
+            }
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        struct Quiet(mpsc::Sender<()>);
+        impl Outlet for Quiet {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                _ = self.0.send(());
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone(
+            "run::tests::nobody_hears_that_nothing_begins_before_the_process_is_said_to_be_worn_out",
+        ) {
+            return;
+        }
+        malloc::pretend_left(290 << 20);
+        let (hands_over, hears) = mpsc::channel();
+        start(Program::new(""), SaysItLate(hands_over)).unwrap();
+        assert!(hears.recv().unwrap().join().unwrap(), "it was not said yet");
+    }
+
+    /// A program that goes on can give back what an ended one has left, just when the end of another has found too much.
+    #[test]
+    fn the_service_hears_that_nothing_begins_also_if_much_is_given_back_meanwhile() {
+        if !is_alone(
+            "run::tests::the_service_hears_that_nothing_begins_also_if_much_is_given_back_meanwhile",
+        ) {
+            return;
+        }
+        let (running, hears) = running(7);
+        say_if_worn_out(&running, false);
+        assert_eq!(hears.try_iter().count(), 0);
+        say_if_worn_out(&running, true);
+        say_if_worn_out(&running, true);
+        // Nobody has left anything, so the one is named that has just ended.
+        assert_eq!(hears.try_iter().collect::<Vec<_>>(), ["worn out by 7"]);
+        // It has heard of it, so not again when the next one leaves too much.
+        malloc::pretend_left(290 << 20);
+        say_if_worn_out(&running, false);
+        assert_eq!(hears.try_iter().count(), 0);
+    }
+
+    /// The bound on all notes of a process counts on it. Notes that are there already add nothing, so an honest module that is run again and
+    /// again wears nothing out.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_note_for_an_import_stays() {
+        if !is_alone("run::tests::a_note_for_an_import_stays") {
+            return;
+        }
+        const NOTES: usize = 60_000;
+        /// Hands on how the run has ended.
+        struct Outcomes(mpsc::Sender<u8>);
+        impl Outlet for Outcomes {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body[0]).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        const OK: u8 = 0;
+        let leaves = |functions: usize| {
+            let before = malloc::left();
+            let (ends, ended) = mpsc::channel();
+            let code = format!(
+                "{MODULES}
+                 const module = new WebAssembly.Module(withImports(2000, {NOTES}, 8));
+                 const names = Array.from({{ length: 30 }}, (_, i) => 'a' + i);
+                 const all = names.map((_, i) => new Function(...names.slice(i), ''));
+                 let count = 0;
+                 const next = () => all[Math.floor(count++ / 2000) % {functions}];
+                 export default new WebAssembly.Instance(module, {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }})
+                     instanceof WebAssembly.Instance;"
+            );
+            start(Program::new(&*code), Outcomes(ends)).unwrap();
+            assert_eq!(ended.iter().collect::<Vec<_>>(), [OK]);
+            malloc::left().saturating_sub(before)
+        };
+        let of_the_module = leaves(1);
+        // The table has two places of 8 bytes for each note at the most, and that is no part of what stays of one.
+        let notes = leaves(30).saturating_sub(16 * NOTES);
+        assert!(
+            notes > malloc::NOTE * (NOTES - 2000),
+            "{} for each, {of_the_module}",
+            notes / NOTES
+        );
+        let again = leaves(30);
+        assert!(again < notes / 10, "{again} after {notes}");
     }
 
     /// The system lends their pages, so they are no working memory of the program, also when it writes to all of
@@ -2113,10 +2337,9 @@ pub(crate) mod tests {
         let setup = crate::Setup::new("globalThis.x = 1");
         let limits = Limits::default();
         let _run = crate::prepare(setup, CountsPlaces(says)).unwrap();
-        assert_eq!(
-            process::places(),
-            (1, limits.heap_bytes + limits.array_buffer_bytes)
-        );
+        let messages = 2 * (limits.output_bytes + limits.value_bytes as usize);
+        let part = limits.heap_bytes + limits.array_buffer_bytes + messages;
+        assert_eq!(process::places(), (1, part));
         assert_eq!(hears.recv(), Ok(("ended", 0)));
     }
 
@@ -2173,6 +2396,8 @@ pub(crate) mod tests {
                 assert_eq!(said.recv().ok(), None);
             });
             assert_eq!(counts().forms_made, made);
+            // Nothing begins in a process in which programs have left too much, and these bytes were never there.
+            malloc::pretend_gone(own);
             // It is not given up.
             let said: Vec<_> = run(&code, 0).iter().collect();
             assert_eq!(said, [Said::Ended("it", OK), Said::Back("it")]);
@@ -3016,9 +3241,8 @@ pub(crate) mod tests {
         /// The last four are to what can be compared, to structures, and two that are never null. With more of them V8 takes so much for a moment, while
         /// it compiles one, that the program would have to stop.
         const MOST_OF_THE_LAST: usize = 400;
-        /// What can come on top: 107 MiB if a table of the whole process has to grow just then, and 6 for V8's copy of the imports. The 107 are what
-        /// we count on, not a bound.
-        const ON_TOP: usize = 113 << 20;
+        /// What can come on top: a table of the whole process that has to grow just then, and V8's copy of the imports.
+        const ON_TOP: usize = malloc::ROOM_FOR_NOTES + (6 << 20);
         /// With these in it V8 makes only something small, whatever else is there.
         const VECTOR: &[u8] = &[0x7b];
         if !is_alone("run::tests::the_most_expensive_instance_we_know_fits") {
@@ -3090,6 +3314,7 @@ pub(crate) mod tests {
                     let times = wasm::MAX_TYPES / (size.types / types);
                     let of_types = all_types / types * times;
                     let imports = gate.saturating_sub(size.kept / types * times) / import;
+                    let imports = imports.min(wasm::MAX_IMPORTS);
                     let of_a_program = of_types + imports * entry;
                     if of_a_program > most.0 {
                         most = (of_a_program, format!("{parameters:x?} -> {results:x?}"));
@@ -3098,7 +3323,7 @@ pub(crate) mod tests {
             }
             let (most, shape) = most;
             // Else V8 does something else here, and this says nothing.
-            assert!(entry > 50 && most > 120 << 20, "{entry}, {most}");
+            assert!(entry > 50 && most > 40 << 20, "{entry}, {most}");
             assert!(
                 most + ON_TOP < malloc::MOST_OF_AN_INSTANCE,
                 "{} MiB, {entry} for an import, {shape}",
