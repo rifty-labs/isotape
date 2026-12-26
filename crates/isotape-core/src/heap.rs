@@ -1008,8 +1008,13 @@ impl Share {
     fn last_try_is_over(&self) {
         self.refusal.last_try_is_over();
         self.needs_no_room_for_code();
+        self.may_go_on();
+    }
+
+    /// V8 has what it asked for, and can be busy with that for long. If the program is not told to stop, it needed no more than it may have, and
+    /// its [turn](to_stop) is over.
+    fn may_go_on(&self) {
         if !self.account.is_over() {
-            // It goes on, so it needed no more than it may have.
             to_stop::is_over(self.slot);
         }
     }
@@ -1243,10 +1248,8 @@ impl Share {
                 });
         if is_granted {
             self.refusal.granted();
-            if !self.account.is_over() {
-                // It goes on, and V8 can be busy for long with what it got.
-                to_stop::is_over(self.slot);
-            } else if len > PIECE {
+            self.may_go_on();
+            if len > PIECE && self.account.is_over() {
                 self.is_last_lift.set(false);
             }
             self.since.set(self.since.get() + len);
@@ -1689,6 +1692,7 @@ pub(crate) fn code_opened(start: usize, len: usize) -> bool {
     if let Some(share) = share.filter(|share| is_in_the_range && !share.is_collecting.get()) {
         // The next piece has a time of its own, also in the same call of V8. See `time_to_wait` for a stopped program.
         share.needs_no_room_for_code();
+        share.may_go_on();
     }
     is_in_the_range
 }
@@ -4848,6 +4852,14 @@ pub(crate) mod tests {
         assert!(to_stop::has_the_turn(program.slot));
         assert!(program.may_open(20 * MIB));
         assert!(!to_stop::has_the_turn(program.slot));
+
+        // V8 can be at its limit for want of room for machine code too.
+        let code = code::tests::nearly_full();
+        let inside = program.enter();
+        program.gets_room_to_stop(0, false);
+        assert!(code_opened(code, PIECE));
+        assert!(!to_stop::has_the_turn(program.slot));
+        drop(inside);
 
         program.gets_room_to_stop(0, false);
         program.account.stop();
