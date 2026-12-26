@@ -62,7 +62,7 @@ impl RunState {
 }
 
 /// Where a run says what the service must know. Its methods are called on threads of the core and
-/// must not wait for the service. They must not panic either, unless that ends the process: it could
+/// must not wait for the service, but for [`Self::reads`]. They must not panic either, unless that ends the process: it could
 /// end the thread that reports lost programs or the one that watches the time, and no other run
 /// would have a limit of time any more.
 pub trait Outlet: Send + Sync + 'static {
@@ -76,7 +76,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// held back has to go out now: the program may wait for its answer.
     fn waits(&self) {}
 
-    /// Comes after [`Self::waits`], when nothing is there for the program yet: whether [`Self::reads`] is to come next. That saves the
+    /// Comes after [`Self::waits`], when nothing is there for the program yet and a call has no answer: whether [`Self::reads`] is to come next. That saves the
     /// wake-up from the thread that would read the answers otherwise. If not, the program sleeps until [`Run::answer`] or `until`.
     /// Is called under a lock of the run, so it must not wait. Its memory is counted by nobody.
     fn takes_over(&self, until: Option<Instant>) -> bool {
@@ -1060,12 +1060,15 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
     // Only what small collections have left counts there. What the program has made since then may be garbage that the next
     // one takes, and a full one for that would come at each wait.
     control.garbage.tell();
+    // Else there is nothing to read.
+    let outlet =
+        (running.as_ref().filter(|_| host::expects_answers(scope))).map(|running| &running.outlet);
     loop {
         // Each time: it may have collected its garbage meanwhile.
         if !called {
             heap::sleeps(scope);
         }
-        match control.wait_on(due, running.as_ref().map(|running| &running.outlet)) {
+        match control.wait_on(due, outlet) {
             News::Stopped => return Err(End::Stopped),
             News::Due => return Ok(()),
             News::Collect => isolate::collect_if_asked(scope),
@@ -1829,6 +1832,42 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok("leaving"));
         wait_for_the_report(&ours);
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// It has nothing to read. In the worker each of its timers would keep the thread that reads from its sleep.
+    #[test]
+    fn a_program_that_expects_no_answer_is_not_to_read() {
+        struct Asked(mpsc::Sender<&'static str>);
+        impl Outlet for Asked {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                self.0.send("call").unwrap();
+            }
+            fn takes_over(&self, _: Option<Instant>) -> bool {
+                self.0.send("asked").unwrap();
+                false
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                self.0.send("ended").unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        for (calls, first) in [("", &["ended"][..]), ("f();", &["call", "asked"])] {
+            let (says, hears) = mpsc::channel();
+            let code = format!(
+                "export default (_, {{ f }}) => {{ {calls} return new Promise((done) => setTimeout(done, 1)); }}"
+            );
+            start(Program::new(code).host_function("f"), Asked(says)).unwrap();
+            let said: Vec<_> = hears.iter().take(first.len()).collect();
+            assert_eq!(said, first);
+            // Until it is gone.
+            hears.iter().for_each(drop);
+        }
     }
 
     /// We know of no way for that to happen, so the test does it. The process lives, and a setup is not taken for done.

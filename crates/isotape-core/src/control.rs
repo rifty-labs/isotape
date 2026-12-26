@@ -933,16 +933,18 @@ pub(crate) mod tests {
     #[test]
     fn a_program_that_read_its_answers_takes_no_memory_for_them_while_it_holds_its_lock() {
         crate::engine::start(crate::engine::abort);
-        let control = endless();
+        let control = Arc::new(endless());
         let outlet: Arc<dyn Outlet> = Arc::new(Reads {
-            brings: Mutex::new(vec![1, 2]),
+            brings: Mutex::new(vec![1, 2, 3, 4]),
+            // There is no room for one more.
+            given: Mutex::new(Some((control.clone(), 5))),
             ..Reads::default()
         });
         // On macOS the first use of a lock may take memory: nobody waits for it then.
         drop(control.lock());
         let news =
             crate::malloc::without_room(&control.memory, || control.wait_on(None, Some(&outlet)));
-        assert_eq!(calls(news), [1, 2]);
+        assert_eq!(calls(news), [1, 2, 3, 4, 5]);
     }
 
     /// The thread of the program may be slow to come back. Then the other one reads what comes next, and gives it first.

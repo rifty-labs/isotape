@@ -740,7 +740,7 @@ waits, so that calls made together are two writes if they may all be in flight a
 64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
 without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
-reads together wake their program once.
+reads together wake their program once, or twice if one read of the pipe does not bring them all.
 
 ## Who reads the pipe in the worker
 
@@ -753,7 +753,7 @@ brought so far.
 
 | Who has the turn | Meanwhile | It ends |
 |---|---|---|
-| the reader, as at the start | it waits in `read` | It has read an answer that fits the buffer, nothing else is in the buffer, and there is one run, which goes on: then nobody has it. That is said under the lock of the run, in one step with handing over the answer. In all other cases the reader goes on |
+| the reader, as at the start | it waits in `read` | It has read an answer that fits the buffer, nothing else is in the buffer, no message has come in part, and there is one run, which goes on: then nobody has it. That is said under the lock of the run, in one step with handing over the answer. In all other cases the reader goes on |
 | nobody | the program computes, and may wait again soon | The program waits: it has the turn, under the lock of its run too. Or the reader finds, after 250 µs, that the program has not waited meanwhile, or the run ends: the reader has it |
 | the program | it waits in `poll` for the pipe and for the *bell*, a pipe of the process to itself | see below |
 
@@ -771,9 +771,10 @@ first whether a `cancel` came along.
 - **A program never has the turn while its JavaScript runs.** So a thread that is lost there does not keep it, and a
   message for others, such as a `cancel` or a `start`, lies in the pipe for half a millisecond at most, and what the system
   takes to run a thread: the reader may begin its 250 µs anew once, if the program has waited in the first ones.
-- **Any other wait of the program is as without all this**: it sleeps, and the reader wakes it. So it is beside another
-  run, after a longer answer, and on macOS when a timer is due within a millisecond: `poll` cannot wait for less there.
-  After such a wait the reader keeps the turn until the program has waited for longer.
+- **Any other wait of the program is as without all this**: it sleeps, and the reader wakes it. So it is beside
+  another run, after a longer answer, when no call waits for an answer, and on macOS when a timer is due within a
+  millisecond: `poll` cannot wait for less there. After such a wait the reader keeps the turn until the program has
+  waited for longer.
 
 Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
 

@@ -218,12 +218,12 @@ impl<R: Read> FrameReader<R> {
         (is_whole && self.has_next()).then_some(name)
     }
 
-    /// Whether nothing that was read is left.
+    /// Whether nothing that was read is left, and no message has come in part.
     pub fn is_empty(&self) -> bool {
-        self.left == 0 && self.pipe.buffer().is_empty()
+        self.left == 0 && self.pipe.buffer().is_empty() && self.parts.is_empty()
     }
 
-    /// Reads once from the pipe if [`Self::is_empty`]. False if it has ended.
+    /// Reads once from the pipe if nothing that was read is left. False if it has ended.
     pub fn fill(&mut self) -> io::Result<bool> {
         if self.left > 0 {
             return Ok(true);

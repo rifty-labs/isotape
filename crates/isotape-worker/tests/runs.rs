@@ -738,6 +738,40 @@ fn a_program_that_computes_after_its_answers_holds_up_nobody() {
     }
 }
 
+/// The thread that reads gives it those then, also the ones that the program has read before it.
+#[test]
+fn answers_with_other_messages_between_them_reach_a_program_that_reads_in_their_order() {
+    let mut service = Service::new();
+    let run = service.start(&Job {
+        host: &["ask"],
+        ..Job::new(
+            "export default async (_, { ask }) => {
+               for (let i = 0; i < 10; i++) await ask();
+               const all = [];
+               for (let i = 0; i < 50; i++) {
+                 const came = [];
+                 await Promise.all([1, 2, 3].map((n) => ask(n).then((n) => came.push(n))));
+                 all.push(came.join(''));
+               }
+               return [...new Set(all)].join();
+             }",
+        )
+    });
+    assert!(answer_first(&mut service, run, 10).is_none());
+    for _ in 0..50 {
+        let [one, two, three] = [(); 3].map(|()| service.call_of(run));
+        service.at_once(|service| {
+            service.answer(&three, &three.value.clone());
+            let bytes = service.shared_bytes(b"abc");
+            service.answer(&two, &two.value.clone());
+            service.release(bytes);
+            service.answer(&one, &one.value.clone());
+        });
+    }
+    service.end_of(run).assert_value(r#""321""#);
+    service.close().assert_quiet();
+}
+
 /// Such a program never waits.
 #[test]
 fn a_program_with_a_timer_that_is_always_due_gets_its_answers_in_their_order() {

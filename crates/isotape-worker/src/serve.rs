@@ -589,7 +589,7 @@ fn read(worker: &'static Worker) -> ! {
             reading.next(worker);
         }
         std::mem::swap(&mut reading.answers, &mut answers);
-        // Then the program may read the next one itself.
+        // Then the program may read the next one itself. Not while a longer message comes: its frames may lie between the answers.
         let may_rest = !worker.shared && reading.was_short && reading.reader.is_empty();
         drop(reading);
         give(worker, &mut answers, may_rest);
@@ -885,15 +885,22 @@ mod tests {
             self.send(Kind::Start, run, &body);
         }
 
-        /// The next message: its kind, its run and its first byte, which for a call is its number.
-        fn next(&mut self) -> (u16, u32, u8) {
+        /// The next message: its kind, its run and the number it begins with, which for a call is its own.
+        fn next(&mut self) -> (u16, u32, u32) {
             let header = self.output.next_frame().unwrap().unwrap();
             let body = self.output.body(header, u32::MAX).unwrap().unwrap();
-            (header.kind, header.id, body.first().copied().unwrap_or(0))
+            let mut number = 0;
+            for (at, byte) in body.iter().take(5).enumerate() {
+                number |= u32::from(byte & 0x7f) << (7 * at);
+                if *byte < 0x80 {
+                    break;
+                }
+            }
+            (header.kind, header.id, number)
         }
 
         /// Of a program of [`CALLS`].
-        fn call_of(&mut self, run: u32) -> u8 {
+        fn call_of(&mut self, run: u32) -> u32 {
             loop {
                 let (kind, id, call) = self.next();
                 assert_ne!((kind, id), (Kind::Ended as u16, run));
@@ -909,7 +916,7 @@ mod tests {
         }
 
         /// Answers until the program waits with the turn. `call` is the one to answer. Gives the last one, which has no answer.
-        fn until_it_reads(&mut self, run: u32, mut call: u8) -> u8 {
+        fn until_it_reads(&mut self, run: u32, mut call: u32) -> u32 {
             // On a busy machine it may not come to wait in time.
             for _ in 0..10_000 {
                 self.send(Kind::Answer, run, &failed(call));
@@ -925,7 +932,7 @@ mod tests {
         }
 
         /// Answers some times, and the reader has the turn all the time.
-        fn assert_only_the_reader_reads(&mut self, run: u32, mut call: u8, length: usize) -> u8 {
+        fn assert_only_the_reader_reads(&mut self, run: u32, mut call: u32, length: usize) -> u32 {
             for _ in 0..100 {
                 let answer = if length == 0 {
                     failed(call)
@@ -951,21 +958,27 @@ mod tests {
         wire
     }
 
-    fn failed(call: u8) -> Vec<u8> {
-        vec![call, 2]
+    fn varint(mut number: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while number >= 0x80 {
+            bytes.push(number as u8 | 0x80);
+            number >>= 7;
+        }
+        bytes.push(number as u8);
+        bytes
+    }
+
+    fn failed(call: u32) -> Vec<u8> {
+        [varint(call), vec![2]].concat()
     }
 
     /// Of so many bytes, an error with a long text.
-    fn error_of(call: u8, length: usize) -> Vec<u8> {
-        let mut body = vec![call, 1];
-        let text = length - 6;
-        let twice = text as u32 * 2;
-        body.extend([
-            (twice & 0x7f) as u8 | 0x80,
-            (twice >> 7 & 0x7f) as u8 | 0x80,
-            (twice >> 14) as u8,
-        ]);
-        body.resize(body.len() + text, b'x');
+    fn error_of(call: u32, length: usize) -> Vec<u8> {
+        let mut body = [varint(call), vec![1]].concat();
+        // Three bytes for its length, and one after it.
+        let text = length - body.len() - 4;
+        body.extend(varint(text as u32 * 2));
+        body.resize(length - 1, b'x');
         body.push(0);
         body
     }
@@ -1158,6 +1171,15 @@ mod tests {
             }
             played.input.write_all(rest).unwrap();
             call = played.call_of(1);
+
+            // An answer, and half of something else. The rest comes only after the next call.
+            call = played.until_it_reads(1, call);
+            let other = wire(Kind::Bytes, 100 + half as u32, b"abc");
+            let (begin, rest) = other.split_at(half);
+            let both = [&wire(Kind::Answer, 1, &failed(call)), begin].concat();
+            played.input.write_all(&both).unwrap();
+            call = played.call_of(1);
+            played.input.write_all(rest).unwrap();
         }
 
         played.until_it_reads(1, call);
@@ -1198,15 +1220,38 @@ mod tests {
         played.until_it_reads(1, call);
     }
 
+    /// Its frames come between the answers, and the program would read the beginning of each, on its own processor time.
+    #[test]
+    fn while_a_long_message_comes_in_parts_the_reader_goes_on() {
+        let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut played = Played::new(false);
+        played.start(1, CALLS);
+        let mut call = played.call_of(1);
+        for (kind, id) in [(Kind::Bytes, 8), (Kind::Text, 9)] {
+            call = played.until_it_reads(1, call);
+            // A text of 70,000 characters. As bytes they are any.
+            let body = [&varint(140_000)[..], &[b' '; 70_000]].concat();
+            let message = wire(kind, id, &body);
+            let (begin, rest) = message.split_at(64 * 1024);
+            played.input.write_all(begin).unwrap();
+            while played.worker.turns.holder() != Holder::Reader {
+                thread::yield_now();
+            }
+            call = played.assert_only_the_reader_reads(1, call, 0);
+            played.input.write_all(rest).unwrap();
+        }
+        played.until_it_reads(1, call);
+    }
+
     /// The reader lets go only together with answers that a program takes. Else nobody would read for a while.
     #[test]
     fn the_reader_keeps_the_turn_if_the_program_is_over() {
         let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
         let nowhere = File::options().write(true).open("/dev/null").unwrap();
         let worker = Worker::for_tests(Outbox::new(nowhere));
-        let answer = || {
+        let answer = |call| {
             let answer = Answered {
-                call: 1,
+                call,
                 answer: Answer::Failed,
                 bytes: 2,
             };
@@ -1215,19 +1260,27 @@ mod tests {
         for (code, holder) in [
             ("export default 1", Holder::Reader),
             (
-                "export default (_, { f }) => { f(); return new Promise(() => setTimeout(() => {}, 1e8)) }",
+                "export default (_, { f }) => {
+                   for (let i = 0; i < 2; i++) f().catch(() => 0);
+                   return new Promise(() => setTimeout(() => {}, 1e8));
+                 }",
                 Holder::Nobody,
             ),
         ] {
             let (sender, said) = mpsc::channel();
             let program = Program::new(code).host_function("f");
             let run = isotape_core::start(program, Tell(sender)).unwrap();
-            // Its end, or its call.
-            said.recv().unwrap();
+            let calls = match said.recv().unwrap() {
+                Said::Ended(_) => [1, 2],
+                Said::Call(first) => match said.recv().unwrap() {
+                    Said::Call(second) => [first, second],
+                    Said::Ended(_) => panic!("{code}"),
+                },
+            };
             worker.lock().runs.insert(1, run);
-            give(&worker, &mut answer(), false);
+            give(&worker, &mut answer(calls[0]), false);
             assert_eq!(worker.turns.holder(), Holder::Reader);
-            give(&worker, &mut answer(), true);
+            give(&worker, &mut answer(calls[1]), true);
             assert_eq!(worker.turns.holder(), holder, "{code}");
             if holder == Holder::Nobody {
                 worker.lock().runs[&1].cancel();
@@ -1254,6 +1307,9 @@ mod tests {
         assert!(answers.is_empty() && reading.objects.texts.is_empty());
         reading.next(worker);
         assert_eq!(reading.objects.texts.len(), 1);
+        // Else it would find the end again and again.
+        drop(input);
+        assert!(reading.answers_for(worker, 1, &mut answers));
     }
 
     /// The system says only once that a pipe is broken, and the reader is to end the process with the reason.
