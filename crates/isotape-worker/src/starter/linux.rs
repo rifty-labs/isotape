@@ -320,6 +320,8 @@ struct Kept {
     names: u64,
     /// What it has of files.
     files: u64,
+    /// What is in memory and on the disk at once: it is just moving there, or came back. `bytes` has it.
+    on_disk_too: u64,
 }
 
 impl Kept {
@@ -347,6 +349,7 @@ fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
         bytes: used.saturating_sub(left),
         files: left,
         names: says("slab_reclaimable"),
+        on_disk_too: says("swapcached"),
     })
 }
 

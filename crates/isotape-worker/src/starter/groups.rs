@@ -720,14 +720,18 @@ impl Layout {
     }
 
     /// What the kernel can still move to the disk of a group so far in, or of the machine if that is 0: no more than each one around it
-    /// may have there.
+    /// may have there. What is in memory at the same time counts there, and not here once more: while the kernel
+    /// moves much there would seem to be too little left, and the largest worker would end for it.
     fn swap_left(&mut self) -> io::Result<u64> {
-        let mut left = number(self.machine.read()?.as_bytes(), "SwapFree").unwrap_or(0);
+        let machine = self.machine.read()?.as_bytes();
+        let says = |name| number(machine, name).unwrap_or(0);
+        let mut left = says("SwapFree") + says("SwapCached");
         for group in &mut self.above {
             if let Some((most, has)) = &mut group.swap
                 && let Some(most) = limit_in(most.read()?)
             {
                 let has: u64 = has.read()?.trim().parse().map_err(io::Error::other)?;
+                let has = has.saturating_sub(group.has.kept()?.on_disk_too);
                 left = left.min(most.saturating_sub(has));
             }
         }
