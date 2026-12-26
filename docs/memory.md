@@ -664,10 +664,15 @@ happen if a program compiles a regular expression with many MiB of machine code,
 can need more than 80 MiB in one piece, and V8 does not hear while it compiles one.
 
 **How long a program waits for room.** Each time that a program finds no room, now and then also for something else on
-its heap, it waits up to half a second for those that were told to stop, or for one that takes its room first, also for
-another tenant's. Once it is told to stop, it gets no new half second for the next piece, only what it has not yet
-waited. That counts for its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait
-so for faster code of its JavaScript, each time that V8 tries to make some, though it could do without.
+its heap, it waits up to half a second for those that were told to stop or have just ended, or for one that takes its
+room first, also for another tenant's. As soon as more than half of the room is taken it also waits if there is enough
+in all, while somebody has just ended or was told to stop for this room: what is free can be in pieces too small, and it
+has only one try. It does that for 50 milliseconds from the first time that there was enough, however often other
+tenants' programs end or fill the room again, and then takes the next room there is. V8 can try a few times for one
+piece, and each time that the room was filled meanwhile, the 50 milliseconds begin anew within the same half second.
+Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for
+its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster code of
+its JavaScript, each time that V8 tries to make some, though it could do without.
 
 And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count
 with up to twice what it has left, and be ended for that.
