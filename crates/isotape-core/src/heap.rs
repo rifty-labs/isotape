@@ -684,6 +684,7 @@ impl Claim {
             is_last_lift: Cell::new(false),
             has_opened_a_large_one: Cell::new(false),
             refused: Cell::new(0),
+            is_emptied_for_a_place: Cell::default(),
             steps_to_stop: Cell::new(STEPS_TO_STOP),
             left_to_stop: Cell::new(TO_STOP.min(addresses / 10)),
             time_to_wait_to_stop: Cell::new(to_stop::LONGEST_WAIT),
@@ -792,6 +793,8 @@ pub(crate) struct Share {
     has_opened_a_large_one: Cell<bool>,
     /// The size of the piece that was refused last.
     refused: Cell<usize>,
+    /// Whether V8 has given back all that it kept for nobody since it announced its last try, because the program found no place.
+    is_emptied_for_a_place: Cell<bool>,
     /// See [`goes_on_to_stop`](Self::goes_on_to_stop). For all programs together less than a part of [`SPARE`].
     steps_to_stop: Cell<usize>,
     /// What it may still take past its share to stop in: see [`takes_what_is_free`](Self::takes_what_is_free).
@@ -1109,6 +1112,7 @@ impl Share {
     pub(crate) fn is_last_try(&self) -> bool {
         let is_last = self.refusal.is_last_try();
         if is_last {
+            self.is_emptied_for_a_place.set(false);
             // V8 may find a place in the pages it has then, and not ask again. The next request has tries of its own.
             self.interrupt(count_now, ptr::null_mut());
         }
@@ -1196,6 +1200,7 @@ impl Share {
         }
         self.refused.set(0);
         self.refusal.last_try();
+        self.is_emptied_for_a_place.set(false);
         let is_full = self.has_filled(limit);
         if !is_full {
             self.is_past_limit.set(true);
@@ -1395,6 +1400,19 @@ impl Share {
         may
     }
 
+    /// How far past its share the program can be with what the shares of the others leave.
+    fn most_past(&self, heap: &Heap) -> usize {
+        // Without that, a run would find its share taken more often, and be sent away. One that is being stopped soon
+        // gives back what it gets, and a refusal would cost its thread.
+        let awaited = if self.account.is_over() {
+            0
+        } else {
+            heap.awaited
+        };
+        let others = heap.taken - self.more.get();
+        (SHARED_HEAP_BYTES - others).saturating_sub(awaited)
+    }
+
     /// The program needs `next` on top of the addresses it has. False if they are more than its share and there is
     /// no rest.
     fn hold(&self, next: usize) -> bool {
@@ -1406,18 +1424,10 @@ impl Share {
         }
         let mut heap = lock();
         let others = heap.taken - had;
-        // Without that, a run would find its share taken more often, and be sent away. One that is being stopped soon
-        // gives back what it gets, and a refusal would cost its thread.
-        let awaited = if self.account.is_over() {
-            0
-        } else {
-            heap.awaited
-        };
         // What the program has beyond its share is nobody's until now, and then no longer.
         let beyond = has - self.charged.get().min(has);
         if more > had
-            && (more > (SHARED_HEAP_BYTES - others).saturating_sub(awaited)
-                || heap.is_short((more - had).saturating_sub(beyond)))
+            && (more > self.most_past(&heap) || heap.is_short((more - had).saturating_sub(beyond)))
         {
             // The heap may be far from its limit. The callers stop the program with `memory` for want of another
             // reason: see <https://github.com/rifty-labs/isotape/issues/3>.
@@ -1592,27 +1602,29 @@ impl Share {
         } else {
             0
         };
-        // Here too.
-        let mut has_room = self.hold(next);
-        // V8 does not always ask before it tries for the last time. Then it asks for a page at least. If the shares leave no room for it, a place is
-        // no help.
-        let asks = if self.refusal.is_last() {
-            next.max(PIECE)
-        } else {
-            0
-        };
-        let lacks_a_place = has_room && !self.leaves_a_place(asks);
-        let has_the_turn = to_stop::has_the_turn(self.slot);
+        // Here too. Whoever is refused it for want of a place is not charged for it.
+        let holds = || self.leaves_a_place(next) && self.hold(next);
+        let is_held = holds();
         let lacks = (held.addresses + next).saturating_sub(self.addresses + self.more.get());
+        // V8 does not always ask before its last try. What it asks for then is a page at least.
+        let asks = next.max(PIECE);
         let heap = lock();
         let (is_short, is_awaited) = (heap.is_short(lacks), heap.awaited > 0);
+        let more = (held.addresses + asks).saturating_sub(self.addresses);
+        let have_the_shares_room = more <= self.most_past(&heap);
         drop(heap);
+        // Once for each last try: what is in the way after that is not V8's. And a place is no help if the shares leave no room.
+        let lacks_a_place = is_full
+            && self.refusal.is_last()
+            && have_the_shares_room
+            && !self.leaves_a_place(asks)
+            && !self.is_emptied_for_a_place.replace(true);
+        let has_the_turn = to_stop::has_the_turn(self.slot);
         // The pages that V8 has just collected are nobody's now, and V8 would give them to any program. They can also be all that is in the way of a place.
         if is_short || (lacks_a_place && !has_the_turn) {
             empty_the_store_and_wait();
-            has_room = self.hold(next);
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.
-            if has_room && lock().is_short(0) {
+            if holds() && lock().is_short(0) {
                 ask_all(Question::Count);
             }
         } else if lacks_a_place
@@ -1626,7 +1638,7 @@ impl Share {
             CHANGED.notify_all();
         }
         kept_pages::pages_were_left();
-        has_room && self.leaves_a_place(next) && !is_past
+        (is_held || holds()) && !is_past
     }
 }
 
@@ -6731,14 +6743,13 @@ pub(crate) mod tests {
         assert_eq!(counts::counts().isolates, before);
     }
 
-    /// V8 can come to its limit, or find no place, and never ask before.
-    fn goes_on_if_only_kept_pages_were_in_the_way(has_the_turn: bool) {
-        let mut isolate = counts::isolate(v8::CreateParams::default());
-        let program = share(8 * MIB, Held::default());
-        // Nothing is refused before it runs. Many addresses and few bytes. The context is kept, and all of that with it.
-        let _inside = program.enter();
-        let _context = {
-            v8::scope!(let scope, &mut isolate);
+    /// For a program that has entered and does not run yet, so nothing is refused. Many addresses and few bytes. The context has all of that.
+    fn goes_past_its_share(
+        program: &Rc<Share>,
+        isolate: &mut v8::Isolate,
+    ) -> v8::Global<v8::Context> {
+        let context = {
+            v8::scope!(let scope, isolate);
             let context = counts::context(scope);
             let scope = &mut v8::ContextScope::new(scope, context);
             run(
@@ -6753,8 +6764,18 @@ pub(crate) mod tests {
             v8::Global::new(scope, context)
         };
         isolate.low_memory_notification();
-        program.run(&mut isolate);
-        assert!(program.measure(&mut isolate).addresses > program.addresses);
+        program.run(isolate);
+        assert!(program.measure(isolate).addresses > program.addresses);
+        assert!(program.hold(0));
+        context
+    }
+
+    /// V8 can come to its limit, or find no place, and never ask before.
+    fn goes_on_if_only_kept_pages_were_in_the_way(has_the_turn: bool) {
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        let _context = goes_past_its_share(&program, &mut isolate);
         leaves_no_place();
         when_the_store_is_empty(|| {
             for block in &OPEN[100..120] {
@@ -6781,6 +6802,96 @@ pub(crate) mod tests {
         ) {
             goes_on_if_only_kept_pages_were_in_the_way(false);
         }
+    }
+
+    /// Nobody asked then, and V8 collects up to seven times in a row.
+    #[test]
+    fn the_store_is_emptied_once_for_a_place_in_each_last_try() {
+        if !crate::run::tests::is_alone_with_flag(
+            "heap::tests::the_store_is_emptied_once_for_a_place_in_each_last_try",
+            "--memory-pool-timeout=3600",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        let _context = goes_past_its_share(&program, &mut isolate);
+        leaves_no_place();
+        let mut made = |is_full| {
+            let before = counts::counts().isolates;
+            assert!(program.count(&mut isolate, is_full), "it asks for nothing");
+            counts::counts().isolates - before
+        };
+        for _ in 0..2 {
+            assert!(!program.is_full(7 * MIB));
+            assert_eq!(made(false), 0, "all garbage is collected next");
+            assert_eq!([(); 7].map(|()| made(true)), [1, 0, 0, 0, 0, 0, 0]);
+        }
+        // Nothing helps if the shares leave no room.
+        let taken = std::mem::replace(&mut lock().taken, SHARED_HEAP_BYTES);
+        assert!(!program.is_full(7 * MIB));
+        assert!(!lock().is_short(PIECE));
+        assert_eq!(made(true), 0);
+        lock().taken = taken;
+    }
+
+    /// Others would be refused what it does not get.
+    #[test]
+    fn nobody_is_charged_for_a_piece_that_leaves_no_place() {
+        if !crate::run::tests::is_alone_with_flag(
+            "heap::tests::nobody_is_charged_for_a_piece_that_leaves_no_place",
+            "--memory-pool-timeout=3600",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        let _context = goes_past_its_share(&program, &mut isolate);
+        let (taken, more) = (lock().taken, program.more.get());
+        assert!(
+            program.is_within_limit(40 * MIB),
+            "it would be refused for that"
+        );
+        finds_no_place_for(&program, 40 * MIB);
+        assert_eq!((lock().taken, program.more.get()), (taken, more));
+        let meanwhile = Rc::new(Cell::new(0));
+        let sees = meanwhile.clone();
+        when_the_store_is_empty(move || sees.set(lock().taken));
+        assert!(!program.count(&mut isolate, true));
+        assert_eq!(meanwhile.get(), taken);
+        assert_eq!((lock().taken, program.more.get()), (taken, more));
+    }
+
+    /// There is a place for a page all the time, and not for that beside it.
+    #[test]
+    fn kept_pages_in_the_way_of_a_large_piece_are_given_back_too() {
+        if !crate::run::tests::is_alone_with_flag(
+            "heap::tests::kept_pages_in_the_way_of_a_large_piece_are_given_back_too",
+            "--memory-pool-timeout=3600",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        let _context = goes_past_its_share(&program, &mut isolate);
+        for block in &OPEN {
+            block.fetch_or(1, Ordering::SeqCst);
+        }
+        let open_a_place = |blocks| {
+            for block in &OPEN[100..100 + blocks] {
+                block.store(0, Ordering::SeqCst);
+            }
+        };
+        open_a_place(blocks_for_a_place(TO_STOP_ALONE));
+        assert!(!program.may_open(40 * MIB));
+        assert!(program.is_last_try());
+        when_the_store_is_empty(move || {
+            open_a_place(blocks_for_a_place(TO_STOP_ALONE + 40 * MIB));
+        });
+        assert!(program.count(&mut isolate, true));
     }
 
     #[test]
@@ -6816,19 +6927,21 @@ pub(crate) mod tests {
             mark_open(at..at + 1);
         }
         let asks_a_last_time = || {
-            program.refusal.last_try();
-            program.refused.set(PIECE);
+            // For something else than before.
+            program.refusal.granted();
+            assert!(!program.may_open(PIECE));
+            assert!(program.is_last_try());
         };
         asks_a_last_time();
         assert!(!lock().is_short(PIECE));
-        assert!(!program.count(&mut isolate, false), "there is no place");
+        assert!(!program.count(&mut isolate, true), "there is no place");
         when_the_store_is_empty(|| {
             for block in &OPEN[100..120] {
                 block.store(0, Ordering::SeqCst);
             }
         });
         asks_a_last_time();
-        assert!(program.count(&mut isolate, false));
+        assert!(program.count(&mut isolate, true));
         assert!(!program.account.is_over());
     }
 

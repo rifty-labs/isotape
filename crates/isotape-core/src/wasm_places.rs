@@ -1902,28 +1902,24 @@ mod tests {
         assert_eq!(has_the_store_emptied_in_its_turn_beside(module), [false; 2]);
     }
 
-    /// Its time to stop runs, and others wait for the turn.
-    #[test]
+    /// A program finds no place that it would leave, while another one makes a module. What V8 keeps for nobody can be in the way. Whether it
+    /// stands still for the module to have that back.
     #[cfg(feature = "ptrcomp")]
-    fn whoever_has_the_turn_waits_for_no_module_to_find_a_place() {
-        if !is_alone_with_flag(
-            "wasm_places::tests::whoever_has_the_turn_waits_for_no_module_to_find_a_place",
-            GC,
-        ) {
-            return;
-        }
+    fn waits_for_a_module_to_find_a_place(has_the_turn: bool) -> bool {
         let module = Call::module(1);
         leave_room_for(module.opens + 1);
         let neighbour = Mine::default();
         assert_eq!(neighbour.begin(1, module), Ok(()));
-        let has_waited = thread::scope(|threads| {
+        let waits = thread::scope(|threads| {
             let stops = threads.spawn(|| {
                 let (running, _hears) = running(2);
                 with_webassembly_in(&running, |scope, _| {
                     let share = isolate::watched(scope).share.clone();
                     crate::heap::tests::finds_no_place_for(&share, 200 << 20);
-                    share.gets_room_to_stop(0, true);
-                    assert!(to_stop::is_taken());
+                    if has_the_turn {
+                        share.gets_room_to_stop(0, true);
+                    }
+                    assert_eq!(to_stop::is_taken(), has_the_turn);
                     isolate::guarded(&running, || {
                         let full = v8::GarbageCollectionType::Full;
                         scope.request_garbage_collection_for_testing(full);
@@ -1931,13 +1927,38 @@ mod tests {
                 });
             });
             until(|| stops.is_finished() || WAITING.load(Ordering::SeqCst) == 1);
-            let has_waited = !stops.is_finished();
+            let waits = !stops.is_finished();
             this_thread_makes_none();
             stops.join().unwrap();
-            has_waited
+            waits
         });
-        assert!(!has_waited);
         neighbour.have_returned(1);
+        assert_eq!(HAVE_WAITED.load(Ordering::SeqCst) > 0, waits);
+        waits
+    }
+
+    /// Its time to stop runs, and others wait for the turn.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_waits_for_no_module_to_find_a_place() {
+        if is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_waits_for_no_module_to_find_a_place",
+            GC,
+        ) {
+            assert!(!waits_for_a_module_to_find_a_place(true));
+        }
+    }
+
+    /// Else it would be stopped for what is nobody's.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_no_turn_waits_for_a_module_to_find_a_place() {
+        if is_alone_with_flag(
+            "wasm_places::tests::whoever_has_no_turn_waits_for_a_module_to_find_a_place",
+            GC,
+        ) {
+            assert!(waits_for_a_module_to_find_a_place(false));
+        }
     }
 
     /// A program can stay as long as it likes in the middle of an instance. Nobody has to stand still for that.
