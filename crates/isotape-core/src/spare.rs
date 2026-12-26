@@ -570,7 +570,8 @@ pub(crate) fn give(job: Job) -> Option<Job> {
 }
 
 /// Goes when a run has come to its end, however it did. If the isolate that was made for the first run was not for that, it goes
-/// too. No other run need be like it, and without this each tenant with a single run would keep one.
+/// too: without this each tenant with a single run would keep one. It stays if the last two runs would have one made like it now,
+/// as after any other run, see [`State::fits_next`].
 pub(crate) struct RunIsOver;
 
 impl Drop for RunIsOver {
@@ -578,7 +579,9 @@ impl Drop for RunIsOver {
         if WAS_NOT_FOR_THE_FIRST.load(Ordering::Relaxed) {
             let mut state = lock();
             // Another one may have the place by now.
-            if WAS_NOT_FOR_THE_FIRST.swap(false, Ordering::Relaxed) {
+            if WAS_NOT_FOR_THE_FIRST.swap(false, Ordering::Relaxed)
+                && state.last_plain.that_came_again() != state.fits
+            {
                 state.drop_spare();
             }
         }
@@ -941,16 +944,16 @@ pub(crate) mod tests {
             });
         }
         for _ in 0..2 {
-            run_one();
+            run_one(Program::new("export default 1"));
             // It goes as soon as it is there.
             assert!(lock().place == Place::Unwanted);
         }
     }
 
     /// Returns when all of it is gone.
-    fn run_one() {
+    fn run_one(program: Program) {
         let (alive, gone) = mpsc::channel();
-        drop(crate::start(Program::new("export default 1"), Silent(alive)).unwrap());
+        drop(crate::start(program, Silent(alive)).unwrap());
         assert!(gone.recv().is_err());
     }
 
@@ -963,13 +966,38 @@ pub(crate) mod tests {
         }
         keep_a_spare(|_| std::process::abort());
         let reserved = reserve_for_the_first().unwrap();
-        run_one();
+        run_one(Program::new("export default 1"));
         assert_eq!(counts::counts().isolates, 1);
         assert!(lock().place == Place::Unwanted);
         // Its thread had not begun, so it makes nothing at all.
         assert!(reserved.make().is_none());
         assert_eq!(counts::counts().isolates, 1);
         assert!(!has_spare());
+    }
+
+    /// Two runs that are like it come while the process still warms up. After two that are the same one is kept for the next.
+    #[test]
+    fn what_comes_too_late_for_the_first_runs_stays_if_the_next_may_want_it() {
+        if !is_alone(
+            "spare::tests::what_comes_too_late_for_the_first_runs_stays_if_the_next_may_want_it",
+        ) {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        let reserved = reserve_for_the_first().unwrap();
+        // So that the second is there before the first is over.
+        let hold = heap::Hold::new();
+        let runs = [(); 2].map(|()| {
+            let (alive, gone) = mpsc::channel();
+            drop(crate::start(Program::new("export default 1"), Silent(alive)).unwrap());
+            gone
+        });
+        drop(hold);
+        for gone in runs {
+            assert!(gone.recv().is_err());
+        }
+        assert!(lock().place == Place::Making);
+        drop(reserved);
     }
 
     /// A state is wanted while the process still warms up. It is loaded as soon as the place is empty, if nothing came between.
@@ -1007,7 +1035,7 @@ pub(crate) mod tests {
 
         // A run of another kind, which makes it a wrong guess.
         let reserved = warms_up(&one);
-        run_one();
+        run_one(Program::new("export default 1"));
         assert!(lock().next.is_none());
         drop(reserved);
         assert!(reserve_next().is_none());
@@ -1034,6 +1062,27 @@ pub(crate) mod tests {
         assert!(bytes.upgrade().is_none());
         drop(reserved);
         assert!(reserve_next().is_none());
+    }
+
+    /// The first run is from the state that is wanted, and is over before the thread of the warm-up asks for that. The thread of
+    /// the run loads it for the next one then, and there is one place.
+    #[test]
+    fn a_state_that_a_run_has_seen_to_is_not_loaded_twice() {
+        if !is_alone("spare::tests::a_state_that_a_run_has_seen_to_is_not_loaded_twice") {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        let one = crate::snapshot::tests::large();
+        // As if the process had just begun.
+        lock().is_new = true;
+        let reserved = reserve_for_the_first().unwrap();
+        load_ahead(&one, &Limits::default()).unwrap();
+        drop(reserved);
+        let first = Program::new("export default 1").snapshot(&one);
+        run_one(first.keep_ready(KeepReady::Everything));
+        assert!(lock().place != Place::Empty && lock().next.is_some());
+        assert!(reserve_next().is_none());
+        assert!(lock().next.is_none());
     }
 
     #[test]

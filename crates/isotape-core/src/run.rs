@@ -239,7 +239,7 @@ fn held_by(program: &Program) -> Held {
 /// After [`keep_a_spare`](crate::keep_a_spare), and before any run, the isolate stays for the first run, if that has the
 /// [default](crate::Limits::default) `heap_bytes` and `array_buffer_bytes`, no [`Snapshot`], and not
 /// [`KeepReady::Nothing`](isotape_protocol::KeepReady::Nothing). It takes some 1 to 3 MB. If the first run is another one, it goes when a
-/// run is over, or before if a run needs the room. In all other cases it is gone when this is done.
+/// run is over, unless the last two without a [`Snapshot`] were like it, or before if a run needs the room. In all other cases it is gone when this is done.
 ///
 /// ```
 /// isotape_core::warm_up()?;
@@ -552,7 +552,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         mut program,
     } = job;
     // Goes before these two, and after the isolate.
-    let _over = spare::RunIsOver;
+    let over = spare::RunIsOver;
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
@@ -574,6 +574,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             counts::spare_dropped();
         }
         // The isolate goes after the outlet, for which others may wait.
+        drop(over);
         drop(program);
         drop(running);
         if let Some(spare) = spare {

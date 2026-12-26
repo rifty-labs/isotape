@@ -148,6 +148,10 @@ The idle process has one isolate ready too, without an environment and for the d
 takes 1.4 MiB of that process, as we measured. If the first run of a new tenant is like that, it need not make its own.
 If not, the isolate goes after that run. An environment that is loaded there takes its place.
 
+**Two kinds of service pay for that isolate and cannot use it:** one that sets a `heapMiB` or `buffersMiB` of its own
+for its runs, and one whose runs all start from a prepared environment. The 1.4 MiB are taken all the same, unless
+`'everything'` puts an environment in that place. That is [to change](https://github.com/rifty-labs/isotape/issues/404).
+
 With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever `keepReady` says. When the
 spare process starts and ends, and who gets it, is [there](neighbours.md#for-the-spare-process); what `'everything'` can
 take in all is [there](memory.md#what-does-keepready-everything-take).

@@ -115,7 +115,7 @@ worker makes an isolate, so that the first run does not pay for what V8 does onc
 messages are taken meanwhile. It stays for the first run, if that has 128 MiB each for heap and buffers, no environment, and may use
 what was made ahead. Otherwise it goes when a run is over, or before if the room is needed. The service may send an environment and
 `load-ahead` then. That environment takes the place of the isolate: it is loaded when that is gone.
-From then on it is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
+From the moment it is sent one, the process is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
 `--file` after these, descriptor 3 is [the file](#the-file).
 
