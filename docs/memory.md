@@ -1278,7 +1278,8 @@ swap is left.
   ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.
 - **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
   processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
-  what it has, another tenant's process can end. And if your service itself takes more than that thirty-second part in that
+  what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
+  because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
   time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
   service that took 200 at once, it ended the service in 3 of 200 tries on the three machines above. Without groups it did in 82 of
   120 with Linux 7.0, and in none of 80 with 6.8.
