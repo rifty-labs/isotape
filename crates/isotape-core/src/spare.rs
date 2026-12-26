@@ -318,7 +318,8 @@ impl State {
 /// [`heap_bytes`](crate::Limits::heap_bytes) and [`array_buffer_bytes`](crate::Limits::array_buffer_bytes), and both the same
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
-/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, or have less than 1 GiB free in one piece.
+/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, or have less than 1 GiB free in one piece. One
+/// with a state of more than 16 MiB goes too when a program has to go past its share to stop, however much is free.
 /// A run that finds no room waits until it is gone, but beside programs that go on no longer than for any other room: a quarter of a
 /// second, then it ends with [`Outcome::NoRoom`](isotape_protocol::Outcome::NoRoom).
 ///

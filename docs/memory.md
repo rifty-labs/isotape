@@ -1000,7 +1000,8 @@ keeps it until the process ends or its room is needed.
   service that has nothing left to do and did not call `close()` ends only when that is sent: mostly at once, and after
   some 30 seconds if the process hangs.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of
-  its process need the room for their heaps, whoever's they are: it never takes that from a run. Or when two runs in a
+  its process need the room for their heaps, whoever's they are: it never takes that from a run. One of more than 16 MiB
+  goes each time that a program [has to go past its part](#what-does-an-isolate-made-ahead-take). Or when two runs in a
   row came from another environment, or had another `heapMiB` or `buffersMiB`. So in `'shared-process'` it is there less
   often when that process is full. The next is loaded after a run that ends with room enough again. If memory that V8
   keeps of ended programs may be in the way, isotape has V8 give it back first. What all this can cost the other tenants

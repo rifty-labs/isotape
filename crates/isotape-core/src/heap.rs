@@ -4872,6 +4872,19 @@ pub(crate) mod tests {
         program.gets_room_to_stop(0, false);
         assert!(!is_emptied(scope, READ_ONLY));
         assert!(is_emptied(scope, READ_ONLY + PIECE));
+
+        // What it has past its share itself is nobody's too, and no reason to empty the store after each of its collections.
+        let taken = std::mem::replace(&mut lock().taken, SHARED_HEAP_BYTES);
+        finds(&program, program.addresses + 100 * MIB);
+        lock().taken = taken;
+        assert_eq!(program.beyond.get(), 100 * MIB);
+        let is_too_much = |others: usize| {
+            let open = CHARGED.load(Ordering::Relaxed) + 100 * MIB + others;
+            STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+            program.is_too_much_nobodys()
+        };
+        assert!(!is_too_much(READ_ONLY));
+        assert!(is_too_much(READ_ONLY + PIECE));
     }
 
     /// Others can need the turn to take machine code in the time that this one waits for another turn.
