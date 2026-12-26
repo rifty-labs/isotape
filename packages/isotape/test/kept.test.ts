@@ -622,8 +622,10 @@ function holdFirst(t: TestContext, file: string) {
   const opened = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const { open } = files;
+  const paths: string[] = [];
   let first = true;
   replaceInFiles(t, "open", async (path, ...more) => {
+    paths.push(String(path));
     const handle = await open(path, ...more);
     if (path === file && first) {
       first = false;
@@ -632,7 +634,7 @@ function holdFirst(t: TestContext, file: string) {
     }
     return handle;
   });
-  return { opened: opened.promise, resume: resume.resolve };
+  return { opened: opened.promise, resume: resume.resolve, paths };
 }
 
 test("a prepare begun after another pool replaced the file gets the new state", time, async (t) => {
@@ -863,7 +865,14 @@ test("callers that join after the access time changes share the next read", time
   assert.ok(opens <= 2 && buffers.size <= 2, `${opens} opens and ${buffers.size} buffers`);
 });
 
-test("a shared reread after a timestamp change can still recover from a read failure", time, async (t) => {
+test("a shared reread after a timestamp change can still recover from a read failure", time, (t) => rereadAfterTouch(t, "shared"));
+
+test("a lone caller rereading after a timestamp change keeps its retry", time, (t) => rereadAfterTouch(t, "alone"));
+
+test("a lone caller rereading after a failed metadata check keeps its retry", time, (t) => rereadAfterTouch(t, "independent"));
+
+async function rereadAfterTouch(t: TestContext, how: "shared" | "alone" | "independent") {
+  const callers = how === "shared" ? 2 : 1;
   const { directory, start, get } = keeper(t);
   const service = start();
   const prepare = () => get({}, () => {}, service);
@@ -879,7 +888,10 @@ test("a shared reread after a timestamp change can still recover from a read fai
   let checks = 0;
   replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
     const info = await lstat(path, options);
-    if (path === file && ++checks === 2) joined.resolve();
+    if (path === file && ++checks === callers) {
+      joined.resolve();
+      if (how === "independent") throw Object.assign(new Error("metadata unavailable"), { code: "EIO" });
+    }
     return info;
   }) as unknown as typeof lstat);
   let opens = 0;
@@ -903,16 +915,19 @@ test("a shared reread after a timestamp change can still recover from a read fai
   });
   const first = prepare();
   await closing.promise;
-  const next = Promise.all([prepare(), prepare()]);
+  const next = Promise.all(Array.from({ length: callers }, prepare));
   await joined.promise;
   resume.resolve();
   await reopening.promise;
-  rmSync(file);
-  assert.equal(await get(), "set up");
+  if (how === "shared") {
+    rmSync(file);
+    assert.equal(await get(), "set up");
+  }
   fail.resolve();
   assert.equal(await first, "kept");
-  assert.deepEqual(await next, ["kept", "kept"]);
-});
+  assert.deepEqual(await next, Array(callers).fill("kept"));
+  if (how !== "shared") assert.equal(opens, 3);
+}
 
 test("a waiter reading independently after two timestamp changes can retry the repair", time, async (t) => {
   const cacheDirectory = place(t);
@@ -1418,7 +1433,6 @@ test("a delayed caller keeps the build another caller verified during the shared
   const service = start();
   const prepare = () => get({}, () => {}, service);
   const file = fileIn(directory);
-  const opened = watchOpens(t);
   const read = holdFirst(t, file);
   const { lstat } = files;
   const joined = Promise.withResolvers<void>();
@@ -1442,7 +1456,7 @@ test("a delayed caller keeps the build another caller verified during the shared
   resume.resolve();
   assert.equal(await late, "kept");
   assert.equal(await prepare(), "kept");
-  assert.equal(opened.filter((path) => path === program).length, 2);
+  assert.equal(read.paths.filter((path) => path === program).length, 2);
 });
 
 test("a worker read error leaves the state read retry available after repair", time, async (t) => {

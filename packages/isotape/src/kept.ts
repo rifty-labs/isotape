@@ -223,6 +223,8 @@ export class Keeper {
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
     if (shared === NO_FILE_TO_RETRY || shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
+    // This caller already joined a read. Keep its retry even if nobody joins the next one.
+    if (retry === "if shared") retry = "once";
     // A touch for eviction can change the times for many callers at once. Share the next read too.
     if (current !== null && shareReplacement) return this.#read(file, key, worker, retry, false);
     try {
@@ -235,7 +237,7 @@ export class Keeper {
   /** A retry always opens the file directly. It cannot join another read or retry again. */
   async #retry(file: string, key: string, worker: WorkerBuild, retry: Retry, joined: boolean, error: unknown): Reading {
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
-    // A completed write already tells us there was a file to retry, even for a lone waiter.
+    // Only a first shared read needs to check whether there was a file to retry.
     if (retry === "if shared") {
       if (!joined) throw error;
       const info = await lstat(file).catch(unlessGone);

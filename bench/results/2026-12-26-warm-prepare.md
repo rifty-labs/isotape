@@ -71,6 +71,12 @@ attempts and ran one setup, versus four attempts and two setups on `1bbb1c43`. B
 six metadata checks. When the retry also failed, there were still only five attempts and
 the last caller ran its own setup.
 
+With two warm calls, the second caller joined just after the first updated the eviction time.
+One error opening the file again took three open attempts and no setup, versus two attempts
+and one setup on `a301d57b`. Both callers got the saved output. The same held when the
+second caller could not check the file name. A second error still stopped at three attempts
+and the last caller ran its own setup.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
