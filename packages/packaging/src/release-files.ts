@@ -9,19 +9,20 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
 import { rustNotices, thirdPartyNotices } from "./licences.ts";
-import { DOCUMENTS, withLinksOutside } from "./links.ts";
+import { DOCUMENTS, linksToOtherCommits, withLinksOutside } from "./links.ts";
 import { sbom } from "./sbom.ts";
-import { releaseVersion, REPOSITORY } from "./version.ts";
+import { releaseCommit, releaseVersion, REPOSITORY } from "./version.ts";
 
 const DIST = join(REPOSITORY, "packages/packaging/dist");
 const platforms = Object.values(WORKER_PACKAGES).map(({ name }) => name);
 
-/** What is wrong with one package. `read` gives a file of it, `notices` are those a platform package must have. */
+/** What is wrong with one package, made from `commit`. `read` gives a file of it, `notices` are those a platform package must have. */
 export function faultsOfPackage(
   name: string,
   version: string,
   read: (path: string) => string | undefined,
   notices: Readonly<Record<string, string>>,
+  commit: string,
 ): string[] {
   const wrong: string[] = [];
   const manifest = JSON.parse(read("package.json") ?? "{}");
@@ -38,8 +39,12 @@ export function faultsOfPackage(
   if (main) {
     for (const file of DOCUMENTS) {
       const text = read(file);
-      if (text === undefined) wrong.push(`${name} has no ${file}`);
-      else if (withLinksOutside(text, file, DOCUMENTS) !== text) wrong.push(`${file} of ${name} has a link to a file that is not in the package`);
+      if (text === undefined) {
+        wrong.push(`${name} has no ${file}`);
+        continue;
+      }
+      if (withLinksOutside(text, file, DOCUMENTS, commit) !== text) wrong.push(`${file} of ${name} has a link to a file that is not in the package`);
+      for (const link of linksToOtherCommits(text, commit)) wrong.push(`${file} of ${name} links to ${link}, and the package is made from ${commit}`);
     }
   } else {
     for (const [file, text] of Object.entries(notices)) if (read(file) !== text) wrong.push(`${name} has no ${file}, or an old one`);
@@ -49,6 +54,7 @@ export function faultsOfPackage(
 
 if (import.meta.main) {
   const version = releaseVersion();
+  const commit = releaseCommit();
   const tarball = (name: string): string => `${name.replace("@", "").replace("/", "-")}-${version}.tgz`;
   // The main package last: whoever installs it then finds the others. Yarn fails if only one of them is missing.
   const order = [...platforms, "isotape"].map(tarball);
@@ -62,7 +68,7 @@ if (import.meta.main) {
     const tar = (...args: string[]): string => execFileSync("tar", [...args], { encoding: "utf8", maxBuffer: 2 ** 28 });
     const files = tar("-tzf", file).split("\n");
     const read = (path: string) => (files.includes(`package/${path}`) ? tar("-xzOf", file, `package/${path}`) : undefined);
-    wrong.push(...faultsOfPackage(name, version, read, notices));
+    wrong.push(...faultsOfPackage(name, version, read, notices, commit));
   };
   look("isotape", {});
   for (const [system, { name }] of Object.entries(WORKER_PACKAGES)) {

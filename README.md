@@ -1,9 +1,5 @@
 # isotape
 
-> **This API is being built.** There is no package to install. The examples below run from this
-> repository. The text is what the code is being written to, and now is the right moment
-> to say that something reads badly.
-
 isotape runs JavaScript you did not write and do not trust, from inside your Node service. You give it
 a program; you get back its result, its error, or the limit it reached.
 
@@ -17,7 +13,7 @@ survive that and still answer quickly.
 npm install isotape
 ```
 
-(Not yet: nothing is published.) It needs one of
+It needs one of
 
 - **Linux on x64** with glibc 2.28 and kernel 4.18 or newer: Debian 10, Ubuntu 20.04, RHEL 8 and what came after them.
   Alpine has another C library and does not work, with `gcompat` neither. Docker's default settings are enough;

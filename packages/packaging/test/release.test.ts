@@ -8,6 +8,7 @@ import { versionOfV8 } from "../src/sbom.ts";
 import { faultsOfVersions, REPOSITORY } from "../src/version.ts";
 
 const WORKER = "@isotape/linux-x64-gnu";
+const COMMIT = "c7c9af8600000000000000000000000000000000";
 const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
 const DOCUMENTS = { "README.md": "[a](docs/api.md)", LICENSE: "MIT", "docs/api.md": "[a](#limits)", "docs/memory.md": "[a](api.md)", "docs/neighbours.md": "[a](memory.md)" };
 const main = {
@@ -19,7 +20,7 @@ const worker = { name: WORKER, version: "1.2.3" };
 
 function faults(name: string, manifest: object, files: Readonly<Record<string, string>> = {}): string {
   const all: Readonly<Record<string, string>> = { ...files, "package.json": JSON.stringify(manifest) };
-  return faultsOfPackage(name, "1.2.3", (path) => all[path], NOTICES).join("\n");
+  return faultsOfPackage(name, "1.2.3", (path) => all[path], NOTICES, COMMIT).join("\n");
 }
 
 test("a package that fits has no faults", () => {
@@ -54,6 +55,15 @@ test("the main package has its documents, and no link in them leads to a file th
   }
   const linked = { ...DOCUMENTS, "docs/api.md": "[a](../SECURITY.md)" };
   assert.equal(faults("isotape", main, linked), "docs/api.md of isotape has a link to a file that is not in the package");
+});
+
+test("no document of a release links to this repository as it is on main, or in another commit", () => {
+  const github = "https://github.com/rifty-labs/isotape";
+  const withLink = (link: string) => faults("isotape", main, { ...DOCUMENTS, "docs/memory.md": `[a](${link})` });
+  for (const place of ["blob/main/GOAL.md", "tree/main/bench", "blob/9b7c1e49/GOAL.md", `blob/${COMMIT}0/GOAL.md`]) {
+    assert.equal(withLink(`${github}/${place}`), `docs/memory.md of isotape links to ${github}/${place}, and the package is made from ${COMMIT}`);
+  }
+  for (const right of [`blob/${COMMIT}/GOAL.md#v8`, "blob/main/SECURITY.md", "issues/101", ""]) assert.equal(withLink(`${github}/${right}`), "");
 });
 
 test("the list of what is in a worker names V8 by its own version, which programs that know its holes look for", () => {
