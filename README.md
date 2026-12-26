@@ -279,6 +279,9 @@ the system then ends a worker process first, and your service usually goes on, i
   Kubernetes 1.32 on.
 - **Look for the warning `ISOTAPE_MEMORY_NOT_WATCHED`** on the error output of your service. It says that a safeguard cannot
   work on your system, or not fully, and why.
+- **With `'shared-process'`, set `vm.max_map_count` to 1048576 or more.** With less, hostile programs of one tenant can end the process with
+  the runs of all others in it, and the warning `ISOTAPE_FEW_MAPPINGS` says so. [How, and why that
+  many](docs/memory.md#how-many-mappings-can-a-process-have).
 
 On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
 [When memory runs out](docs/api.md#when-memory-runs-out).

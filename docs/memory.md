@@ -12,7 +12,8 @@ What there is, and how it is counted: [the sum for one process](#what-is-in-the-
 together](#what-can-all-processes-together-take) · [`maxProcesses`](#how-do-i-choose-maxprocesses) · [your
 service](#what-does-your-service-hold) · [threads](#how-many-processes-and-threads-can-there-be) · [open
 files](#how-many-files-does-isotape-open) · [heaps](#how-are-heaps-counted) ·
-[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) · [working
+[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) ·
+[mappings](#how-many-mappings-can-a-process-have) · [working
 memory](#what-is-working-memory) · [machine code](#who-gets-the-room-for-machine-code) · [small
 blocks](#what-are-the-small-blocks-that-threads-keep) · [what ended programs
 leave](#what-stays-when-a-program-has-ended)
@@ -638,13 +639,61 @@ process](neighbours.md#by-a-program-that-does-not-stop).
   WebAssembly memories do not count here.
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
-programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings is what can run out
-first, often 65,530 on Linux: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three,
-and `malloc` about 40,000 when the programs have taken all they get from it. In our test 32 programs that took all the
-memories and modules they could, 64 larger buffers each, and left holes in their heaps came to 56,655 with that. It is
-not the most there can be: a hole in a heap has up to two, and heaps full of them would come to 14,000. So with many
-programs that do all of it at once the limit can be reached, and then the process ends, with all runs in it. Some newer
-systems allow a million: `sysctl vm.max_map_count` says how many.
+programs that V8 has room for can reserve 1 TiB each, and that is half. What can run
+out first is [the number of mappings](#how-many-mappings-can-a-process-have).
+
+## How many mappings can a process have?
+
+**Short:** if you use `'shared-process'` on Linux, set `vm.max_map_count` to 1048576, or leave it if it is more. With less, hostile programs of one
+tenant can end the process, and the runs of all others in it are lost.
+
+A mapping is a piece of the addresses of a process that the system keeps apart from the rest. V8 needs more of them as programs take
+memory in many pieces. Linux allows each process only so many, often 65,530, on some newer systems 1,048,576. If it refuses
+V8 one, V8 usually ends the process, and its runs are `'lost'`. isotape does not count them, and ends nobody before that happens. In the default placement a tenant
+can only end its own runs like this.
+
+```sh
+sysctl vm.max_map_count                                                      # how many there are
+sudo sysctl -w vm.max_map_count=1048576                                      # until the next restart
+echo 'vm.max_map_count=1048576' | sudo tee /etc/sysctl.d/90-isotape.conf     # and after it
+```
+
+It is one number for the whole machine, so if your service is in a container, do this on the machine around it. With `'shared-process'` and
+fewer than that, your service hears the warning `ISOTAPE_FEW_MAPPINGS` once (`process.on('warning')`, by default on its error
+output), also if isotape cannot read the number. `--disable-warning=ISOTAPE_FEW_MAPPINGS` keeps it off that.
+
+**How near do programs come?** What hostile programs reached in our tests, 19 of them at once in one process, which is nearly
+as many as [fit](api.md#placement) with the default `heapMiB`:
+
+| Limits | Mappings |
+|---|---|
+| the default ones | 42,343 |
+| `cpuMs` and `wallMs` 100,000, the others as by default | 66,132 |
+
+So with 65,530 it takes more processor time than the default, as far as we have seen. In the second row the system allowed more, and nothing
+ended. 63 programs with a `heapMiB` of 8 had fewer. An older test with 20 programs and the default `heapMiB` came to 53,931, and we
+did not write down its time limits. We never came to 262,144.
+
+**Where 1,048,576 comes from.** It is a calculation: the most that 64 programs can have, as many as V8 has room for in a process.
+
+| What | How it is counted | Mappings at most |
+|---|---|---|
+| V8's tables of functions, if nearly all of the functions are gone and V8 has not cleared up yet | 512 MiB for each program, in segments of 64 KiB | 524,288 |
+| V8's tables of what else its objects need outside the heap | 2 for each 64 KiB of the heaps | 131,072 |
+| `malloc` | 16 GiB in pieces of 2 MiB, 6 each | 49,152 |
+| the heaps | 4 GiB in steps of 256 KiB, 3 each | 49,152 |
+| the C++ halves of objects | 3 GiB in pages of 128 KiB, 2 each | 49,152 |
+| WebAssembly modules | 256 for each program, 3 each | 49,152 |
+| WebAssembly memories and resizable buffers | 128 for each program, 3 each | 24,576 |
+| larger buffers | 5,056 for all, 3 each | 15,168 |
+| machine code of JavaScript | 512 MiB in steps of 256 KiB, 3 each | 6,144 |
+| the table of WebAssembly functions | 128 MiB in segments of 64 KiB | 2,048 |
+| threads, libraries and the rest | an estimate from what we measured | 2,048 |
+| together | | 901,952 |
+
+It is no guarantee. Into how many mappings a piece of a heap falls is measured, not enforced, and the last number is an estimate.
+[Shared bytes](api.md#shared-bytes) come on top, one mapping for each of them in each run that has them. On macOS there is no such setting,
+and we have not looked for a limit there.
 
 ## What is working memory?
 
