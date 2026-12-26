@@ -839,6 +839,15 @@ fn while_one_ends_for_the_service_the_others_go_on() {
     };
     let program = takes("go-on");
     let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
+    // Of files, such as those of Python. They count as left.
+    let files = || {
+        let text = read(group.join(WORKERS).join("memory.stat"));
+        let of = |what: &str| {
+            let line = text.lines().find_map(|line| line.strip_prefix(what));
+            line.unwrap().trim().parse::<u64>().unwrap()
+        };
+        of("file ") - of("shmem ")
+    };
     for _ in 0..3 {
         let mut starter = Starter::new(&program);
         let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
@@ -849,7 +858,7 @@ fn while_one_ends_for_the_service_the_others_go_on() {
         let mut has = vec![vec![1_u8; 100 * MIB as usize]];
         looks(&group, 2);
         // Then all may have some more than they have. And then the service takes that, and some of what is kept for it.
-        let more = bytes("memory.max") - bytes("memory.current") - 14 * MIB;
+        let more = bytes("memory.max") + files() - bytes("memory.current") - 14 * MIB;
         has.push(vec![1_u8; more as usize]);
         looks(&group, 2);
         has.push(vec![1_u8; 22 * MIB as usize]);
