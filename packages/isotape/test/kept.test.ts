@@ -295,7 +295,7 @@ test("only the same build of the worker gets it, wherever it lies", async (t) =>
 });
 
 /** Puts `instead` in the place of a function of `node:fs/promises`, until the test ends. */
-function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "readdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
+function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "lstat" | "readdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
   const { [name]: before } = files;
   files[name] = instead;
   syncBuiltinESMExports();
@@ -534,7 +534,7 @@ test("a write by the previous worker does not make equal calls set up twice on t
 });
 
 /** Hold the first state read until all callers have checked the worker and joined it. */
-function holdReads(t: TestContext, callers: number, fail = false) {
+function holdReads(t: TestContext, callers: number, fail: () => boolean = () => false) {
   const { stat, open } = files;
   const ready = Promise.withResolvers<void>();
   const missed = Promise.withResolvers<void>();
@@ -550,7 +550,7 @@ function holdReads(t: TestContext, callers: number, fail = false) {
     reads++;
     await ready.promise;
     try {
-      if (fail) throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+      if (fail()) throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
       return await open(path, ...more);
     } finally {
       setImmediate(missed.resolve);
@@ -691,11 +691,68 @@ test("a waiter retries after a failed write even with a stale read still open", 
   assert.equal(warnings.length, 1);
 });
 
+test("callers that join after the access time changes share the next read", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "globalThis.x = 42" });
+  (await prepare()).release();
+  const file = fileIn(cacheDirectory);
+  utimesSync(file, 1, 1);
+  const { open: openFile, lstat } = files;
+  const closing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let checks = 0;
+  let opens = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && ++checks === 7) setImmediate(joined.resolve);
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await openFile(path, ...more);
+    if (path === file && ++opens === 1) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        closing.resolve();
+        await resume.promise;
+        await close();
+      };
+    }
+    return handle;
+  });
+  const first = prepare();
+  await closing.promise;
+  const next = Array.from({ length: 7 }, prepare);
+  await joined.promise;
+  resume.resolve();
+  const all = await Promise.all([first, ...next]);
+  const buffers = new Set(all.map((env) => stateOf(env)!.bytes.buffer));
+  for (const env of all) env.release();
+  assert.ok(opens <= 2 && buffers.size <= 2, `${opens} opens and ${buffers.size} buffers`);
+});
+
+test("one read failure does not make every caller repeat a successful setup", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const starts = watchStarts(t);
+  let failed = false;
+  holdReads(t, 8, () => {
+    if (failed || starts.length === 0) return false;
+    failed = true;
+    return true;
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+});
+
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });
   const count = 6;
-  const { reads } = holdReads(t, count, true);
+  const { reads } = holdReads(t, count, () => true);
   const all = await Promise.all(Array.from({ length: count }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
   for (const environment of all) {
     assert.equal(environment.output.stdout, "42\n");

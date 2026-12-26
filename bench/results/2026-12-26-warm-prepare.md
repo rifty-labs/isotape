@@ -14,9 +14,11 @@ environments are live. It releases all but one and checks a run with the last. T
 many calls overlap. The file size depends on the worker and the file system.
 
 Each caller joining a read checks the current file with one `lstat` so it can notice a replacement by
-another pool. The probe counted 0, 15 and 31 such checks respectively, up from zero. A different file is
-read separately. The original read checks its open handle as before, now with full-size file numbers.
-Each pool with a cache adds a map, each read a promise for cleanup, and each hit a shallow copy of the output.
+another pool. The probe counted 0, 15 and 31 such checks respectively, up from zero. If the identity has changed, the callers can share a second read. In a probe where
+31 joined after the first reader updated the file times, the 32 callers used 61 metadata checks and
+14 pieces in two buffers. After another identity change a caller reads independently. A shared read
+that fails can also check for the file and retry once. The original read checks its open handle as before, now with full-size file numbers.
+Each pool with a cache adds a map, each read a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
 Equal calls share one small record until the last one ends. It tracks writes and reads set aside
 when a setup ends so a late reader can check for a replacement, even one from another pool.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.

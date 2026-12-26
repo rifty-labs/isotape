@@ -57,7 +57,7 @@ export class Keeper {
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
-  readonly #reading = new Map<string, ReturnType<typeof read>>();
+  readonly #reading = new Map<string, { joined: boolean; result: ReturnType<typeof read> }>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
   readonly #pending = new Map<string, { calls: number; changes: number; making?: Promise<string> }>();
   #hasWarned = false;
@@ -96,11 +96,13 @@ export class Keeper {
     pending.calls++;
     let ours: Promise<string> | undefined;
     let waited = false;
+    let failed = false;
     try {
       for (;;) {
         const { changes } = pending;
-        const found = await this.#find(file, key, worker);
-        if (found !== undefined) return found;
+        const found = await this.#find(file, key, worker, !failed);
+        if (found === "failed") failed = true;
+        else if (found !== undefined) return found;
         // Read a replacement before waiting for a setup that might replace it again for another worker.
         if (pending.changes !== changes) continue;
         // Writes can succeed while every read fails. Wait for only one setup of this worker.
@@ -142,23 +144,39 @@ export class Keeper {
     return prepared;
   }
 
-  async #find(file: string, key: string, worker: string): Promise<Prepared | undefined> {
+  async #read(file: string, retry: boolean): ReturnType<typeof read> {
+    const reading = this.#reading.get(file);
+    if (reading === undefined) {
+      const current = {
+        joined: false,
+        result: read(file)
+          .catch(async (error) => {
+            // One transient failure should not turn a shared read into a setup for every caller.
+            if (!current.joined || !retry || !isOfSystem(error) || this.#isCancelled) throw error;
+            const info = await lstat(file).catch(unlessGone);
+            if (!info?.isFile() || this.#isCancelled) throw error;
+            return read(file);
+          })
+          .finally(() => {
+            if (this.#reading.get(file) === current) this.#reading.delete(file);
+          }),
+      };
+      this.#reading.set(file, current);
+      return current.result;
+    }
+    reading.joined = true;
+    // Another pool can replace the file while this pool still has its old handle open.
+    const [shared, info] = await Promise.all([reading.result, lstat(file, { bigint: true }).catch(unlessGone)]);
+    if (shared?.identity === (info && identityOf(info))) return shared;
+    if (this.#isCancelled) return undefined;
+    // A touch for eviction can change the times for many callers at once. Share the next read too.
+    return retry ? this.#read(file, false) : read(file);
+  }
+
+  async #find(file: string, key: string, worker: string, retry: boolean): Promise<Prepared | "failed" | undefined> {
     if (this.#isCancelled) return undefined;
     try {
-      let reading = this.#reading.get(file);
-      let source;
-      if (reading === undefined) {
-        reading = read(file).finally(() => {
-          if (this.#reading.get(file) === reading) this.#reading.delete(file);
-        });
-        this.#reading.set(file, reading);
-        source = await reading;
-      } else {
-        // Another pool can replace the file while this pool still has its old handle open.
-        const [shared, info] = await Promise.all([reading, lstat(file, { bigint: true }).catch(unlessGone)]);
-        if (shared?.identity === (info && identityOf(info))) source = shared;
-        else if (!this.#isCancelled) source = await read(file);
-      }
+      const source = await this.#read(file, retry);
       const found = source?.found;
       if (found === undefined || found.head.key !== key) return undefined;
       if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
@@ -166,7 +184,7 @@ export class Keeper {
       return { bytes: found.state, output: { ...found.head.output } };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
-      if (isOfSystem(error)) return undefined;
+      if (isOfSystem(error)) return "failed";
       throw error;
     }
   }
