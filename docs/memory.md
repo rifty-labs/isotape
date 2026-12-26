@@ -153,7 +153,7 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   What V8 has open for itself and a small [isolate made ahead](#what-does-an-isolate-made-ahead-take) come off that, 2
   to 26 MiB. So does what V8 keeps for a moment when other programs collect garbage. isotape has V8 give that back just
   before the last try, but if they collect more right then, it can still be too little. In our tests beside programs that
-  did nothing but that, or ended one after the other, it was so once in 280 times. Others that need the room then [wait for their
+  did nothing but that, or ended one after the other, it was so about once in a hundred times. Others that need the room then [wait for their
   turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
   the 512 MiB for all else.
 
