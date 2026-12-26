@@ -45,7 +45,7 @@ const STAYS_MS = 15_000;
 /**
  * How long a thread may go on for a program that has stopped: to make compiled forms, and to give back what the program held. The
  * worker makes forms only from a small heap, so that takes far less than a second for usual programs, and the most that a program can
- * hold was gone after 0.4 seconds. V8 cannot be stopped in either, and nobody is at fault if the machine is slow: so this is
+ * hold was gone after about half a second. V8 cannot be stopped in either, and nobody is at fault if the machine is slow: so this is
  * long. Without an end a worker that a program has taken over could keep the places of all tenants for ever.
  */
 const AFTER_MS = 60_000;
@@ -89,6 +89,8 @@ interface Staying {
   readonly goesOn: boolean;
   /** It came to its result, and its thread makes the forms for the next runs. */
   readonly makesForms: boolean;
+  /** Its thread gives back what the program held. That can come after the forms. */
+  readonly clearsUp: boolean;
   /** When its end came. */
   readonly since: number;
   /** What the run had of the file, if the thread may still read there. It does so only if the program goes on. */
@@ -493,10 +495,13 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     for (const run of this.#runs.values()) if (now > run.deadline) return "A program in it did not stop.";
     // If it is leaving, those beside such a program have their 10 seconds from then.
     const most = this.#leavingSince === Infinity ? LATE_MS : STAYS_MS;
-    for (const { since, goesOn, makesForms } of this.#staying.values()) {
+    for (const { since, goesOn, makesForms, clearsUp } of this.#staying.values()) {
       if (now - since <= (goesOn ? most : AFTER_MS)) continue;
       if (goesOn) return "A program in it did not stop.";
-      return makesForms ? "It did not finish the compiled form of a program." : "It did not give back the memory of a program.";
+      if (!clearsUp) return "It did not finish the compiled form of a program.";
+      // Nobody knows which of the two it was at.
+      if (makesForms) return "It did not finish the compiled form of a program, or did not give back its memory.";
+      return "It did not give back the memory of a program.";
     }
     return undefined;
   }
@@ -735,7 +740,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     }
     const { stays: goesOn, makesForms, clearsUp } = message;
     if (goesOn || makesForms || clearsUp) {
-      this.#staying.set(run.id, { tenant: run.request.tenant, goesOn, makesForms, since: performance.now(), places: [] });
+      this.#staying.set(run.id, { tenant: run.request.tenant, goesOn, makesForms, clearsUp, since: performance.now(), places: [] });
     }
     if (run.unsent === 0) return this.#free(run);
     this.#moved();

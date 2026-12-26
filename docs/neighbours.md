@@ -49,10 +49,10 @@ A tenant can also be at its maximum because the memory of a large program that h
 back](memory.md#when-is-the-place-of-a-run-free-again). Nobody else waits for that, with one exception. If another
 tenant needs a process, and nothing else runs in that one, isotape ends it at once and starts a new one in its place: a
 process that has had a tenant never runs a program of another, but in `'shared-process'`. The exception: if a compiled
-form was made after the same run, the process stays, as above, until the memory is free too, 0.4 seconds more at the
-most that we have seen. In `'shared-process'` the next run of another tenant begins beside it. Only if the heaps of a
-process are full [does it wait](#for-a-program-that-does-not-stop) until such a program is gone, 0.4 seconds at the most
-that we have seen.
+form was made after the same run, the process stays, as above, until the memory is free too, about half a second more
+at the most that we have seen. In `'shared-process'` the next run of another tenant begins beside it. Only if the heaps
+of a process are full [does it wait](#for-a-program-that-does-not-stop) until such a program is gone, about half a
+second at the most that we have seen.
 
 Tenants with waiting runs take turns, whether places in `maxRuns` are short or processes. While a run is the next of its
 tenant, each other tenant gets ahead of it at most once with something it could have used. That is one run, or up to
