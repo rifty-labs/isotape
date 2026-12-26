@@ -585,7 +585,7 @@ impl Gate {
         Ok(())
     }
 
-    /// If it is refused, that is because of others. So it does not count for the program.
+    /// If it is refused, that is not for the bound of the program. So these do not count for it.
     fn take_places(&self, more: usize) -> Result<(), String> {
         let memory = &self.running.control.memory;
         let taken = memory.places.take(memory.tenant(), more);
@@ -599,8 +599,8 @@ impl Gate {
         }
         if taken.is_refused {
             return Err(
-                "no room for more WebAssembly functions: what all programs of this process share is used up. It takes no \
-                 new ones now, so if this program is run again it gets another process"
+                "no room for more WebAssembly functions in this process. It takes no new programs now, so \
+                 if this program is run again it gets another process"
                     .into(),
             );
         }

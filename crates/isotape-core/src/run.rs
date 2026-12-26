@@ -142,7 +142,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// that modules import.
     ///
     /// One kind is no leftover: the places for functions of WebAssembly, which come back when a program is gone. Then
-    /// those that run have too many for one of them to find room for its own, or V8 has more places open than it should. `by` is whose
+    /// those that run have too many for one of them to find room for what it needs, or V8 has more places open than it should. `by` is whose
     /// programs have the most of them now.
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
@@ -840,10 +840,11 @@ fn in_isolate(
             EncodeError::Refused(refusal) => End::error("TypeError", &refusal.to_string()),
         })
     });
+    // Nothing of the program runs any more. Before the service hears of the end, and may send the next one, and also if it has heard of it
+    // because the thread was late.
+    control.memory.places.give_back(running.tenant());
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     let mut finish = running.finish()?;
-    // Before the service hears of the end, and may send the next one.
-    control.memory.places.give_back(running.tenant());
     finish.clears_up = isolate::watched(scope).is_large();
     // Nothing of the program runs any more, so the number stays what it is.
     finish.calls_not_sent = host::not_sent(scope);

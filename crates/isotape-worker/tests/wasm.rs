@@ -528,7 +528,7 @@ fn the_functions_of_a_module_that_is_too_large_do_not_count() {
 
 /// About as many as the module with the most we know has. That one is refused for its size, 270 MiB, and not for its functions.
 #[test]
-fn a_module_with_as_many_functions_as_the_largest_we_know_works() {
+fn a_module_with_about_as_many_functions_as_the_largest_we_know_works() {
     run(&format!(
         "{CLAIMING}
          const {{ f }} = new WebAssembly.Instance(new WebAssembly.Module(having(617490))).exports;
@@ -587,8 +587,8 @@ fn programs_that_fill_the_table_of_functions_cost_their_neighbour_nothing() {
     );
     service.answer(&late.1, &Model::Undefined);
     assert_eq!(service.worn_out(), 2);
-    let full = "RangeError: no room for more WebAssembly functions: what all programs of this process share is used up. \
-                It takes no new ones now, so if this program is run again it gets another process";
+    let full = "RangeError: no room for more WebAssembly functions in this process. \
+                It takes no new programs now, so if this program is run again it gets another process";
     service
         .end_of(late.0)
         .assert_value(&format!(r#"["{full}","{full}"]"#));

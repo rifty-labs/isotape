@@ -365,10 +365,11 @@ its module, or its instance, is a `RangeError` then. No run ends by that, and is
 V8 can have more places open than programs have. So isotape also reads how much of the table V8 has open, and has two
 marks for it. At a bit more than a quarter, which is more than all programs can have, the process takes no new programs and
 is replaced; those in it still find what they can have. **Past half of the table nobody in the process gets any more, not even
-its own:** each such module or instance is a `RangeError`, and the runs go on.
+its own:** each such module or instance is a `RangeError`, and the runs go on. isotape looks when a program asks for places.
 
-In each of these cases the tenant whose programs have the most places at that moment, beyond those that are each program's
-own, counts as the one that wore the process out. It is named once for each process.
+In each of these cases one tenant counts as the one that wore the process out: the one whose programs have the most places at
+that moment, beyond those that are each program's own, with what is asked for just then. If nobody has any beyond those, it
+is the one that asks. It is named once for each process.
 
 ### By the memory of the process
 

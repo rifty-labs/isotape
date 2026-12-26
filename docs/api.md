@@ -1776,7 +1776,7 @@ It works as in a browser, with these differences:
   again at once. Five programs that each compile a module with 650,000 functions at the same time are too many for one
   process.
 - **V8 can have more places open than programs have.** isotape looks at that as well. When it is more than all programs
-  can have together, the process takes no new programs and is replaced. Those in it go on. Only if V8 then opens more
+  can have together, and one of them asks for more, the process takes no new programs and is replaced. Those in it go on. Only if V8 then opens more
   than half of its table does each further module with functions, and each instance with imports, get the same `RangeError`, also in a
   program that has places of its own left.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a

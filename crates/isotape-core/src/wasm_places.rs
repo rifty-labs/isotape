@@ -11,9 +11,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use crate::malloc;
-use crate::wasm::MAX_PROGRAMS;
+use crate::wasm::{MAX_IMPORTS, MAX_PROGRAMS};
 
 pub(crate) use table::is_known;
 
@@ -28,7 +30,8 @@ const OWN: usize = 16 * 1024;
 /// What programs have beyond that, all together.
 const SHARED: usize = 47 * 64 * 1024;
 
-/// How many segments V8 has to open for so many places of all programs together. The last one of each program can be nearly empty.
+/// How many segments V8 has to open for so many places of all programs together. And each
+/// thread can open one more while another one has taken all free places away to look for segments that it can close.
 const fn segments_for(places: usize) -> usize {
     places.div_ceil(table::PLACES_IN_A_SEGMENT) + MAX_PROGRAMS
 }
@@ -47,8 +50,8 @@ const CLOSED_AT: usize = WORN_OUT_AT + OPEN_FOR_ALL;
 const TO_SPARE: usize = 256;
 
 const _: () = assert!(
-    MAX_FUNCTIONS <= OWN + SHARED,
-    "a program that runs alone can have all that is its own bound"
+    MAX_FUNCTIONS + MAX_IMPORTS <= OWN + SHARED,
+    "a program that runs alone finds places for all that it can have"
 );
 const _: () = assert!(
     CLOSED_AT + OPEN_FOR_ALL + TO_SPARE <= table::SEGMENTS,
@@ -79,8 +82,7 @@ impl Places {
         let after = before.saturating_add(more);
         let shared = shared(after) - shared(before);
         let taken = if shared > 0 || table::open() > WORN_OUT_AT {
-            // Read once more under the lock: V8 has open by now what those had who have given back the places that this one may get.
-            with(|all| all.take(tenant, shared, table::open()))
+            Self::take_shared(tenant, shared)
         } else {
             Taken::default()
         };
@@ -88,6 +90,26 @@ impl Places {
             self.0.store(after, Ordering::Relaxed);
         }
         taken
+    }
+
+    fn take_shared(tenant: u32, more: usize) -> Taken {
+        /// How often to look again, and how long after the last time. V8 needs far less, unless its thread has to wait for a processor.
+        const LOOKS: usize = 10;
+        const PAUSE: Duration = Duration::from_micros(100);
+
+        let mut least = usize::MAX;
+        for _ in 0..LOOKS {
+            // Under the lock: V8 has open by now what those had who have given back the places that this one may get.
+            let taken = with(|all| {
+                least = least.min(table::open());
+                (least <= all.next_mark()).then(|| all.take(tenant, more, least))
+            });
+            if let Some(taken) = taken {
+                return taken;
+            }
+            thread::sleep(PAUSE);
+        }
+        with(|all| all.take(tenant, more, least.min(table::open())))
     }
 
     /// The program has come to its end, and takes no more. On its thread. V8 has its modules for a while yet, but what V8 has open counts
@@ -118,6 +140,15 @@ impl All {
         by_tenant: None,
         is_worn_out: false,
     };
+
+    /// Nothing changes for anybody before V8 has more open than that.
+    fn next_mark(&self) -> usize {
+        if self.is_worn_out {
+            CLOSED_AT
+        } else {
+            WORN_OUT_AT
+        }
+    }
 
     fn take(&mut self, tenant: u32, more: usize, open: usize) -> Taken {
         let by_tenant = self.by_tenant.get_or_insert_default();
@@ -190,12 +221,16 @@ mod table {
         fn table() -> *const [*const usize; 2];
     }
 
-    /// How many segments V8 has open. No lock, and no call.
+    /// How many segments V8 has open. No lock, and no call. Never too few, but far too many for a moment: when V8 divides a free part of the
+    /// table or puts two together, it takes it off the number first and adds it again after that.
     pub(super) fn open() -> usize {
         let free = FREE_BYTES
             .get()
             .expect("the process ends at its start if it is not known");
-        (TABLE_BYTES - free.load(Ordering::Relaxed).min(TABLE_BYTES)) / SEGMENT_BYTES
+        let open = (TABLE_BYTES - free.load(Ordering::Relaxed).min(TABLE_BYTES)) / SEGMENT_BYTES;
+        #[cfg(test)]
+        let open = super::tests::pretended().unwrap_or(open);
+        open
     }
 
     /// Whether the number is where we look for it. Once, when V8 has started.
@@ -209,12 +244,12 @@ mod table {
         /// Where the `VirtualAddressSpace` of `include/v8-platform.h` ends: the functions of C++, the sizes of a page and of what can be asked
         /// for, where the space begins, its size, and what it may be used for.
         const SPACE: usize = 6;
-        /// The allocator comes no later than so many words after that: before it are only two for the reservation, and a mutex, whose size depends
-        /// on the system.
+        /// The allocator comes no later than so many words after that: before it are only two for the reservation, and
+        /// a mutex.
         const MOST_BEFORE: usize = 16;
 
-        // SAFETY: V8 has started, and with it the table, which it never takes down. So the subspace is there for good, and it is aligned for
-        // words. In the version above it has `SPACE` words, two, those of the mutex, seven of the allocator that are compared here, and at
+        // SAFETY: V8 has started, and with it the table, which goes only with V8, and isotape never ends that. So the subspace is there for good,
+        // and it is aligned for words. In the version above it has `SPACE` words, two, that of the mutex, seven of the allocator that are compared here, and at
         // least 14 more in it: two sets and two functions. That is as much as is read here even if nothing is found. V8 writes none of the
         // seven later but the one we look for, and that one is read as an atomic from then on. Nobody has a module yet that would make V8
         // write now.
@@ -247,10 +282,27 @@ mod table {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    use isotape_protocol::Violation;
+
     use super::*;
     use crate::run::tests::is_alone;
     #[cfg(feature = "ptrcomp")]
     use crate::run::tests::{evaluate, with_webassembly};
+    use crate::{Lost, Outlet, Program, start};
+
+    thread_local! {
+        /// What [`table::open`] says on this thread, and how many times it still does.
+        static PRETENDED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn pretended() -> Option<usize> {
+        let (open, times) = PRETENDED.get();
+        PRETENDED.set((open, times.saturating_sub(1)));
+        (times > 0).then_some(open)
+    }
 
     fn refused(worn_out_by: Option<u32>) -> Taken {
         Taken {
@@ -334,6 +386,112 @@ mod tests {
         assert_eq!(other.take(2, SHARED - 1), Taken::default());
         other.give_back(2);
         assert_eq!(with(|all| all.places), 0);
+    }
+
+    /// Also those who need no more than their own.
+    #[test]
+    fn everyone_looks_at_what_v8_has_open() {
+        if !is_alone("wasm_places::tests::everyone_looks_at_what_v8_has_open") {
+            return;
+        }
+        let places = Places::default();
+        PRETENDED.set((WORN_OUT_AT, usize::MAX));
+        assert_eq!(places.take(7, 1), Taken::default());
+        PRETENDED.set((WORN_OUT_AT + 1, usize::MAX));
+        let worn_out = Taken {
+            is_refused: false,
+            worn_out_by: Some(7),
+        };
+        assert_eq!(places.take(7, 1), worn_out);
+        PRETENDED.set((CLOSED_AT, usize::MAX));
+        assert_eq!(places.take(7, 1), Taken::default());
+        PRETENDED.set((CLOSED_AT + 1, usize::MAX));
+        assert_eq!(places.take(7, 1), refused(None));
+    }
+
+    /// While V8 divides its free addresses or puts them together, it says for a moment that it has none.
+    #[test]
+    fn what_v8_says_for_a_moment_is_not_believed() {
+        if !is_alone("wasm_places::tests::what_v8_says_for_a_moment_is_not_believed") {
+            return;
+        }
+        for more in [1, OWN + 1] {
+            PRETENDED.set((table::SEGMENTS, 3));
+            assert_eq!(Places::default().take(7, more), Taken::default());
+        }
+        // Nor when the process is worn out already.
+        PRETENDED.set((WORN_OUT_AT + 1, usize::MAX));
+        assert_eq!(Places::default().take(7, 1).worn_out_by, Some(7));
+        PRETENDED.set((table::SEGMENTS, 3));
+        assert_eq!(Places::default().take(7, 1), Taken::default());
+    }
+
+    /// How many shared places are taken when the service hears something.
+    struct Hears(
+        mpsc::Sender<(&'static str, usize)>,
+        Mutex<mpsc::Receiver<()>>,
+    );
+
+    impl Hears {
+        fn say(&self, what: &'static str) {
+            self.0.send((what, with(|all| all.places))).unwrap();
+        }
+    }
+
+    impl Outlet for Hears {
+        /// Keeps the thread of the program, and V8 cannot stop it there.
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            self.say("call");
+            self.1.lock().unwrap().recv().unwrap();
+        }
+        fn leaving(&self, _: Lost) {
+            self.say("leaving");
+        }
+        fn worn_out(&self, _: u32) {
+            self.say("worn out");
+        }
+        fn ended(&self, _: Vec<u8>) {
+            self.say("ended");
+        }
+        fn back(&self) {
+            self.say("back");
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    #[test]
+    fn the_places_are_back_when_the_service_may_send_the_next_run() {
+        if !is_alone(
+            "wasm_places::tests::the_places_are_back_when_the_service_may_send_the_next_run",
+        ) {
+            return;
+        }
+        // 100,000 functions without code.
+        let takes = "const module = new Uint8Array(100021);
+             module.set([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 0xa3, 0x8d, 6, 0xa0, 0x8d, 6]);
+             try { new WebAssembly.Module(module) } catch {}";
+        let taken = 100_000 - OWN;
+        let begin = |end: &str| {
+            let (says, hears) = mpsc::channel();
+            let (go_on, waits) = mpsc::channel();
+            let program = Program::new(format!("{takes} export default (_, host) => {{ {end} }}"))
+                .host_function("call");
+            let run = start(program, Hears(says, Mutex::new(waits))).unwrap();
+            (run, hears, go_on)
+        };
+        for end in ["", "throw 1"] {
+            let (_run, hears, _go_on) = begin(end);
+            assert_eq!(hears.iter().next(), Some(("ended", 0)), "{end}");
+        }
+        // The end of this one is said before its thread is back.
+        let (run, hears, go_on) = begin("host.call()");
+        assert_eq!(hears.recv(), Ok(("call", taken)));
+        run.cancel();
+        assert_eq!(hears.recv(), Ok(("ended", taken)));
+        go_on.send(()).unwrap();
+        assert_eq!(hears.recv(), Ok(("back", 0)));
     }
 
     /// If V8 keeps the number elsewhere, nobody would be refused.
