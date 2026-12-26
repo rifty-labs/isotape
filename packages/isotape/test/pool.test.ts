@@ -997,7 +997,7 @@ test("idle processes do not keep the service alive", time, () => {
     const { value } = await isotape.run({ tenant: "a", code: "export default 7" });
     process.on("exit", () => console.log(value));
   `;
-  const args = ["--disable-warning=ISOTAPE_NO_MEMORY_GROUPS", "--input-type=module", "-e", script];
+  const args = ["--input-type=module", "-e", script];
   const { stdout, stderr, status, signal } = spawnSync(process.execPath, args, {
     encoding: "utf8",
     cwd: import.meta.dirname,

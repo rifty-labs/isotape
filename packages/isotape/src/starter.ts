@@ -80,16 +80,19 @@ export class Starter {
   readonly #binary: string;
   readonly #program: string;
   readonly #runs: number;
+  readonly #groups: boolean;
   #process: StarterProcess | undefined;
 
   /**
    * `binary` is the program of isotape, and `program` what it starts: the same but in tests. `runs` is how many one worker
-   * may have at a time. The starter ends one that has more threads than these can need.
+   * may have at a time. The starter ends one that has more threads than these can need. With
+   * `groups` it gives each worker a memory group, or says why it cannot.
    */
-  constructor(binary: string, program = binary, runs = 32) {
+  constructor(binary: string, program = binary, runs = 32, groups = false) {
     this.#binary = binary;
     this.#program = program;
     this.#runs = runs;
+    this.#groups = groups;
   }
 
   /**
@@ -99,7 +102,7 @@ export class Starter {
    */
   start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
-    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs));
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#groups));
     return this.#process.start(whom, asker, file);
   }
 
@@ -153,9 +156,9 @@ class StarterProcess {
   isGone = false;
   givesFiles = false;
 
-  constructor(binary: string, program: string, runs: number) {
+  constructor(binary: string, program: string, runs: number, groups: boolean) {
     this.#program = program;
-    const child = (this.#process = launch(binary, ["start", program, String(runs)], ["pipe", "ignore", "pipe", "ipc"]));
+    const child = (this.#process = launch(binary, ["start", program, String(runs), ...(groups ? ["--groups"] : [])], ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -345,10 +348,10 @@ const gaps = {
     "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
     "Use cgroups v2, and let the service see its groups in /sys/fs/cgroup",
 };
-/** What an ordinary container lacks. Apart from the others, and with a code of its own, so that who can live with it can turn it off. */
+/** Only for who has asked for groups. Apart from the others, and with a code of its own: an ordinary container lacks what they need. */
 const noGroups = {
   groups:
-    "isotape makes no memory groups for its worker processes here, so if memory runs out, Linux may end your service or the runs of other tenants, " +
+    "isotape makes no memory groups for its worker processes here, so if memory runs out, the system may end your service or the runs of other tenants, " +
     "and not only the process that took too much",
   group:
     "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",

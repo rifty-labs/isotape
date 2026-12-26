@@ -255,14 +255,15 @@ the system then ends a worker process first, and your service usually goes on, i
 
 - **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
   container. systemd gives up after 5 starts within 10 seconds, and a hostile program can cause them: `StartLimitIntervalSec=0` in the
-  `[Unit]` part turns that off. Without the groups below, Linux can end your service right after the worker process, before it has the memory of that one
+  `[Unit]` part turns that off. Without the groups below Linux can end your service right after the worker process, before it has the memory of that one
   back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
-- **Let isotape give each worker process [a memory group](docs/memory.md#a-memory-group-for-each-worker-process) below that limit.** It does so only below a limit within which nothing can go to swap. Then
-  a full one costs worker processes and, unless it takes very much at once itself, not your service, and one that takes all it can costs no other: `Delegate=yes` in the systemd unit, beside `MemoryMax=` and `MemorySwapMax=0`;
-  `--security-opt writable-cgroups=true` for Docker from version 28 on, with the same number for `--memory` and `--memory-swap`. The warning `ISOTAPE_NO_MEMORY_GROUPS` says what is missing.
+- **Think about [`memoryGroups: true`](docs/memory.md#a-memory-group-for-each-worker-process).** It gives each worker process a memory group below that limit. Then
+  a full one costs worker processes and, unless it takes very much at once itself, not your service. [In some cases](docs/memory.md#when-can-a-group-end-a-process-that-would-go-on-without) it
+  ends a process that would go on without, so it is off by default. It needs `Delegate=yes` in the systemd unit, beside `MemoryMax=` and `MemorySwapMax=0`, or
+  `--security-opt writable-cgroups=true` for Docker from version 28 on, with the same number for `--memory` and `--memory-swap`. If something is missing the warning `ISOTAPE_NO_MEMORY_GROUPS` says what.
 - **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
 - **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In

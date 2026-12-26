@@ -51,7 +51,7 @@ struct Starter {
     text: Vec<u8>,
     /// What it has said about the memory there is.
     total: Option<u64>,
-    /// Why it can give workers no groups. In most places where these tests run nobody lets it.
+    /// Why it can give workers no groups, if it was told to. In most places where these tests run nobody lets it.
     no_groups: Option<String>,
     /// Arrived, and the line about them not yet read.
     descriptors: Vec<OwnedFd>,
@@ -65,6 +65,11 @@ struct Worker {
 impl Starter {
     fn new(program: &str) -> Self {
         Self::with(program, &[])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_groups(program: &str) -> Self {
+        Self::with(program, &["--groups"])
     }
 
     fn with(program: &str, options: &[&str]) -> Self {

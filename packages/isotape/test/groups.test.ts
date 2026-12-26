@@ -66,7 +66,7 @@ const anyOfAll = "The worker process ended with signal SIGKILL\\. Often the syst
 function besideOneThatFills(name: string, work: string): { readonly hostile: string[]; readonly neighbour: string } {
   const { stdout, stderr } = serve(name, 700, `
     const { Isotape } = await import(${index});
-    const isotape = new Isotape();
+    const isotape = new Isotape({ memoryGroups: true });
     const begun = Promise.withResolvers();
     const answer = Promise.withResolvers();
     const host = { wait: () => (begun.resolve(), answer.promise) };

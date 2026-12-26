@@ -304,6 +304,51 @@ fn until(mut what: impl FnMut() -> bool) {
     }
 }
 
+/// Here they could be made.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn who_does_not_ask_for_groups_gets_none_and_no_file_of_theirs_is_opened() {
+    let name = "who_does_not_ask_for_groups_gets_none_and_no_file_of_theirs_is_opened";
+    let Some(group) = inside() else {
+        return Case::new("off", 400).run(name);
+    };
+    let path = CString::new(group.to_str().unwrap()).unwrap();
+    // SAFETY: the path ends with a zero, and the descriptor is new.
+    let mut seen = unsafe {
+        let seen = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+        assert!(seen >= 0, "{}", io::Error::last_os_error());
+        let what = libc::IN_OPEN | libc::IN_CREATE;
+        assert!(libc::inotify_add_watch(seen, path.as_ptr(), what) >= 0);
+        fs::File::from_raw_fd(seen)
+    };
+    let mut starter = Starter::new(WORKER);
+    let mut workers = [1, 2].map(|number| starter.start(number));
+    workers.iter_mut().for_each(Worker::greets);
+    // It looks at least four times a second.
+    thread::sleep(Duration::from_millis(600));
+    let mut names = std::collections::BTreeSet::new();
+    let mut room = [0; 4096];
+    while let Ok(length) = seen.read(&mut room) {
+        let mut rest = &room[..length];
+        while !rest.is_empty() {
+            let size = u32::from_ne_bytes(rest[12..16].try_into().unwrap()) as usize;
+            let name = rest[16..16 + size].split(|byte| *byte == 0).next();
+            names.insert(String::from_utf8(name.unwrap().to_vec()).unwrap());
+            rest = &rest[16 + size..];
+        }
+    }
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(names, ["memory.current", "memory.max", "memory.stat"]);
+    assert_eq!(starter.no_groups, None, "nobody has asked");
+    for one in ["isotape-groups\n", "isotape-next\n"] {
+        assert_eq!(child_of(&starter, one), None);
+    }
+    for id in [std::process::id(), workers[0].id, workers[1].id] {
+        assert_eq!(group_of(id), group);
+    }
+    assert!(children(&group).is_empty());
+}
+
 #[test]
 #[ignore = "needs in-groups.sh"]
 fn each_worker_has_a_group_and_the_service_another() {
@@ -311,7 +356,7 @@ fn each_worker_has_a_group_and_the_service_another() {
         let case = Case::new("each", 400);
         return case.run("each_worker_has_a_group_and_the_service_another");
     };
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let mut workers = [starter.start(1), starter.start(2)];
     for worker in &mut workers {
         worker.greets();
@@ -369,7 +414,7 @@ ls -l /proc/self/fd | grep cgroup && echo "did keep one"
 echo done
 read line"#,
     );
-    let mut starter = Starter::new(&tries);
+    let mut starter = Starter::with_groups(&tries);
     let mut worker = starter.start(1);
     let mut said = String::new();
     while !said.ends_with("done\n") {
@@ -394,7 +439,7 @@ fn the_next_worker_is_in_its_group_before_anybody_asks() {
     if inside().is_none() {
         return Case::new("next", 400).run(name);
     }
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let seat = seat_of(&starter);
     let place = group_of(seat);
     let mut worker = starter.start(1);
@@ -422,7 +467,7 @@ fn a_worker_that_cannot_get_a_group_of_its_own_is_not_in_that_of_the_service() {
     let Some(group) = inside() else {
         return Case::new("stopped", 400).run(name);
     };
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let seat = seat_of(&starter);
     // SAFETY: it is a child of the starter, which has not looked at its end.
     assert_eq!(unsafe { libc::kill(seat as i32, libc::SIGSTOP) }, 0);
@@ -449,7 +494,7 @@ fn a_worker_that_takes_all_it_can_costs_no_other() {
         return case.run(name);
     };
     let program = takes("takes-all");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut neighbour = start_taker(&mut starter, 1);
     // More than the one that hides what it has: the kernel would take this one for the largest.
     tell(&mut neighbour, 60, "own");
@@ -484,7 +529,7 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
         return Case::new("three", 1000).run(name);
     };
     let program = takes("three");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut workers = [1, 2, 3].map(|number| start_taker(&mut starter, number));
     for worker in &mut workers {
         tell(worker, 400, "own");
@@ -531,7 +576,7 @@ fn a_worker_costs_no_other_also_while_more_than_half_is_taken() {
     };
     for (service, neighbours, how) in cases {
         let has = vec![1_u8; service * MIB as usize + 1];
-        let mut starter = Starter::new(&program);
+        let mut starter = Starter::with_groups(&program);
         let mut neighbour = start_taker(&mut starter, 1);
         tell(&mut neighbour, neighbours, "own");
         hear(&mut neighbour);
@@ -562,7 +607,7 @@ fn what_workers_have_read_of_files_does_not_raise_their_limit() {
     };
     let program = takes("files");
     let has = vec![1_u8; 100 * MIB as usize];
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
     let files = [1, 2].map(|number| NotInMemory::new(number, 60));
     for (worker, file) in workers.iter_mut().zip(&files) {
@@ -623,7 +668,7 @@ fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() 
     };
     let program = takes("slowly");
     for how in ["hidden", "freed"] {
-        let mut starter = Starter::new(&program);
+        let mut starter = Starter::with_groups(&program);
         let mut worker = start_taker(&mut starter, 1);
         tell(&mut worker, 190, how);
         hear(&mut worker);
@@ -653,7 +698,7 @@ fn a_service_that_renews_what_it_had_before_ends_no_worker() {
     let piece = || vec![1_u8; 40 * MIB as usize];
     let mut has: Vec<_> = (0..4).map(|_| piece()).collect();
     let program = takes("renews");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 235, "hidden");
     hear(&mut worker);
@@ -677,13 +722,14 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
         return Case::new("names", 400).run(name);
     };
     let program = takes("names");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 30, "own");
     hear(&mut worker);
     // It is on a disk: of files in memory it keeps no name that is not there.
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let long = "x".repeat(200);
+    // By a number of its own: the names of an earlier round may still be there, for a group that is gone.
+    let long = format!("{}-{}", std::process::id(), "x".repeat(190));
     // They have little open, however many they are.
     let mut others: Vec<_> = (0..70)
         .map(|_| Command::new("/bin/sleep").arg("60").spawn().unwrap())
@@ -721,7 +767,7 @@ fn what_workers_have_open_does_not_count_as_left() {
         return case.run(name);
     };
     let program = takes("open");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let workers = [1, 2, 3, 4].map(|number| {
         let mut worker = start_taker(&mut starter, number);
         // It may have 16,384 files.
@@ -760,7 +806,7 @@ fn what_the_service_has_open_does_not_count_as_left() {
     }
     let sockets: Vec<_> = (0..15_000).map(|_| UnixStream::pair().unwrap()).collect();
     let program = takes("sockets");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 150, "hidden");
     hear(&mut worker);
@@ -782,7 +828,7 @@ fn where_there_may_be_swap_there_are_no_groups_and_all_that_is_missing_is_told_a
         "where_there_may_be_swap_there_are_no_groups_and_all_that_is_missing_is_told_at_once";
     if let Some(group) = inside() {
         let before = children(&group);
-        let mut starter = Starter::new(WORKER);
+        let mut starter = Starter::with_groups(WORKER);
         let mut worker = starter.start(1);
         assert_eq!(group_of(worker.id), group);
         worker.greets();
@@ -829,12 +875,12 @@ fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
         return case.run(name);
     };
     let program = takes("late-swap");
-    let mut first = Starter::new(&program);
+    let mut first = Starter::with_groups(&program);
     let mut worker = start_taker(&mut first, 1);
     tell(&mut worker, 60, "own");
     hear(&mut worker);
     fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
-    let mut second = Starter::new(&program);
+    let mut second = Starter::with_groups(&program);
     let mut next = start_taker(&mut second, 1);
     assert_eq!(second.no_groups, None);
     let workers = group.join(WORKERS);
@@ -915,7 +961,7 @@ os.read(0, 1)
         return;
     };
     let program = takes("around");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut workers = Vec::new();
     for number in [1, 2] {
         let mut worker = start_taker(&mut starter, number);
@@ -931,6 +977,44 @@ os.read(0, 1)
         .parse()
         .unwrap();
     assert!((190 * MIB..350 * MIB).contains(&most), "{most}");
+    fs::remove_file(program).unwrap();
+}
+
+/// What allows no swap has to stand in memory, and there is no more of that than what is around it may have.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_container_that_may_have_more_than_there_is_around_it_goes_by_what_there_is() {
+    let name = "a_container_that_may_have_more_than_there_is_around_it_goes_by_what_there_is";
+    let Some(group) = inside() else {
+        let around = Case::new("smaller", 500);
+        let _ = fs::write(
+            around.group.join("memory.swap.max"),
+            (400 * MIB).to_string(),
+        );
+        if !has_swap(&around.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        fs::write(around.group.join("cgroup.subtree_control"), "+memory +pids").unwrap();
+        let container = around.group.join("container");
+        fs::create_dir(&container).unwrap();
+        let case = Case::mark(container, 800);
+        case.run(name);
+        drop(case);
+        return;
+    };
+    let program = takes("smaller");
+    let mut starter = Starter::with_groups(&program);
+    let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
+    tell(&mut workers[0], 60, "own");
+    hear(&mut workers[0]);
+    looks(&group, 3);
+    let limit = |of: &Path| read(of.join("memory.max")).parse::<u64>().unwrap();
+    let all = limit(&group.join(WORKERS));
+    assert!((400 * MIB..500 * MIB).contains(&all), "{all}");
+    let one = limit(&group_of(workers[1].id));
+    assert!((250 * MIB..=all - 60 * MIB).contains(&one), "{one}");
+    assert!(workers.iter().all(is_alive));
     fs::remove_file(program).unwrap();
 }
 
@@ -950,7 +1034,7 @@ fn a_starter_that_finds_swap_beside_groups_makes_none_and_leaves_no_old_limit() 
         fs::write(&limit, "0").unwrap();
         return case.run(name);
     };
-    let mut first = Starter::new(WORKER);
+    let mut first = Starter::with_groups(WORKER);
     first.start(1).greets();
     assert_eq!(first.no_groups, None);
     drop(first);
@@ -958,7 +1042,7 @@ fn a_starter_that_finds_swap_beside_groups_makes_none_and_leaves_no_old_limit() 
     fs::write(group.join("memory.max"), (800 * MIB).to_string()).unwrap();
     // Its keeper removes its groups.
     until(|| children(&group.join(WORKERS)) == ["common"]);
-    let mut second = Starter::new(WORKER);
+    let mut second = Starter::with_groups(WORKER);
     let mut worker = second.start(1);
     worker.greets();
     let why = second.no_groups.take().expect("it says why");
@@ -990,7 +1074,7 @@ fn a_worker_may_have_what_one_that_has_just_ended_gave_back() {
         return Case::new("back", 500).run(name);
     };
     let program = takes("back");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     for number in [1, 3, 5, 7, 9] {
         let mut large = start_taker(&mut starter, number);
         let mut other = start_taker(&mut starter, number + 1);
@@ -1033,7 +1117,7 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
         &[(60, "own"), (150, "own"), (190, "hidden")],
     ];
     for (case, most) in cases.into_iter().zip([3, 3]) {
-        let mut starter = Starter::new(&program);
+        let mut starter = Starter::with_groups(&program);
         let mut workers = Vec::new();
         for (number, (mib, how)) in (1..).zip(case) {
             let mut worker = start_taker(&mut starter, number);
@@ -1067,7 +1151,7 @@ fn a_worker_that_starts_when_the_service_has_nearly_all_ends_and_not_the_service
         return case.run(name);
     };
     let program = takes("nearly");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let left = 14 * MIB;
     let used: u64 = read(group.join("memory.current")).parse().unwrap();
     let has = vec![1_u8; (400 * MIB - left - used) as usize];
@@ -1091,7 +1175,10 @@ fn a_worker_that_starts_while_there_is_too_little_costs_no_other() {
         return Case::new("meanwhile", 1000).run(name);
     };
     let program = takes("meanwhile");
-    let mut starters = [Starter::new(&program), Starter::new(&program)];
+    let mut starters = [
+        Starter::with_groups(&program),
+        Starter::with_groups(&program),
+    ];
     let mut worker = start_taker(&mut starters[0], 1);
     tell(&mut worker, 400, "own");
     hear(&mut worker);
@@ -1128,7 +1215,7 @@ fn a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another() {
         return Case::new("comes-late", 600).run(name);
     };
     let program = takes("comes-late");
-    let mut first = Starter::new(&program);
+    let mut first = Starter::with_groups(&program);
     let mut workers = [1, 2].map(|number| start_taker(&mut first, number));
     for worker in &mut workers {
         tell(worker, 150, "own");
@@ -1143,7 +1230,7 @@ fn a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another() {
     // 18 are kept for the service, and these leave 8 of them.
     let left = bytes("memory.max") - bytes("memory.current");
     let has = vec![1_u8; (left - 8 * MIB) as usize];
-    let _second = Starter::new(&program);
+    let _second = Starter::with_groups(&program);
     looks(&group, 2);
     assert!(workers.iter().all(is_alive));
     assert!(!was_all_full(&group));
@@ -1162,7 +1249,7 @@ fn what_a_small_worker_has_read_of_files_does_not_raise_its_limit() {
         return Case::new("small", 1000).run(name);
     };
     let program = takes("small");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut others = [1, 2].map(|number| start_taker(&mut starter, number));
     for other in &mut others {
         tell(other, 230, "own");
@@ -1200,7 +1287,7 @@ fn files_of_a_worker_that_has_ended_are_no_room_for_the_next_when_little_is_left
         return case.run(name);
     };
     let program = takes("left-files");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let used: u64 = read(group.join("memory.current")).parse().unwrap();
     let (mut first, _) = start_and_hear(&mut starter, 1);
     hear(&mut first);
@@ -1232,7 +1319,7 @@ fn a_small_worker_with_files_costs_no_other_when_all_have_much() {
         return Case::new("small-files", 1000).run(name);
     };
     let program = takes("small-files");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut others = [1, 2].map(|number| start_taker(&mut starter, number));
     let mut small = start_taker(&mut starter, 3);
     let file = NotInMemory::new(3, 22);
@@ -1274,7 +1361,7 @@ fn while_one_ends_for_the_service_the_others_go_on() {
     };
     let program = takes("go-on");
     let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
     for (worker, mib, how) in [(0, 200, "hidden"), (1, 60, "own"), (1, 2, "again")] {
         tell(&mut workers[worker], mib, how);
@@ -1307,7 +1394,7 @@ fn a_service_that_needs_all_gets_no_limit_below_what_the_next_worker_has() {
     // Before the starter comes, and after.
     for mib in [280, 200] {
         let mut has = vec![vec![1_u8; mib * MIB as usize]];
-        let starter = Starter::new(YES);
+        let starter = Starter::with_groups(YES);
         seat_of(&starter);
         has.push(vec![1_u8; (285 - mib) * MIB as usize]);
         looks(&group, 2);
@@ -1332,7 +1419,10 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
         return case.run(name);
     };
     let program = takes("whoever");
-    let mut starters = [Starter::new(&program), Starter::new(&program)];
+    let mut starters = [
+        Starter::with_groups(&program),
+        Starter::with_groups(&program),
+    ];
     let mut workers = Vec::new();
     for (starter, mib) in starters.iter_mut().zip([60, 150]) {
         let (mut worker, _) = start_and_hear(starter, 1);
@@ -1368,7 +1458,7 @@ fn a_new_limit_of_the_service_holds_also_without_a_worker() {
         let case = Case::new("raised", 300);
         return case.run("a_new_limit_of_the_service_holds_also_without_a_worker");
     };
-    let mut starter = Starter::new(YES);
+    let mut starter = Starter::with_groups(YES);
     let worker = starter.start(1);
     starter.order(KILL, 1);
     assert_eq!(starter.line(), r#"{"killed":1}"#);
@@ -1388,7 +1478,7 @@ fn a_starter_goes_by_a_limit_that_is_new_since_the_last_one() {
     };
     for mib in [300, 900, 200] {
         fs::write(group.join("memory.max"), (mib * MIB).to_string()).unwrap();
-        let mut starter = Starter::new(WORKER);
+        let mut starter = Starter::with_groups(WORKER);
         let mut worker = starter.start(1);
         worker.greets();
         assert_eq!(starter.total, Some(mib * MIB));
@@ -1412,7 +1502,7 @@ fn what_workers_have_read_of_files_takes_nothing_from_the_service() {
         return case.run(name);
     };
     let program = takes("kept");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let (mut worker, _) = start_and_hear(&mut starter, 1);
     hear(&mut worker);
     let file = NotInMemory::new(1, 60);
@@ -1439,7 +1529,7 @@ fn a_worker_may_have_half_of_a_new_limit() {
         return Case::new("half-new", 300).run(name);
     };
     let program = takes("half-new");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     fs::write(group.join("memory.max"), (900 * MIB).to_string()).unwrap();
     until(|| read(group.join(SERVICE).join("memory.max")) == (900 * MIB).to_string());
@@ -1465,7 +1555,7 @@ fn a_worker_that_has_ended_is_not_ended_again() {
         return Case::new("again", 500).run(name);
     };
     let program = takes("again");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = starter.start_without_answers(1);
     hear(&mut worker);
     let before = vec![1_u8; 40 * MIB as usize];
@@ -1517,7 +1607,7 @@ fn a_worker_that_fills_its_own_group_is_told_from_others() {
         return case.run("a_worker_that_fills_its_own_group_is_told_from_others");
     }
     let program = takes("fills");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 1000, "hidden");
     let line = starter.line();
@@ -1538,7 +1628,7 @@ fn a_worker_may_have_more_than_half_as_long_as_enough_is_left() {
         return case.run("a_worker_may_have_more_than_half_as_long_as_enough_is_left");
     }
     let program = takes("half");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     for _ in 0..7 {
         tell(&mut worker, 100, "own");
@@ -1561,7 +1651,7 @@ fn a_worker_may_have_more_than_half_as_long_as_enough_is_left() {
 fn the_group_of_a_worker_goes_with_it_and_all_with_the_service() {
     let name = "the_group_of_a_worker_goes_with_it_and_all_with_the_service";
     if let Some(group) = inside() {
-        let mut starter = Starter::new(YES);
+        let mut starter = Starter::with_groups(YES);
         let all = |count: usize| {
             let workers = group.join(WORKERS);
             // The next worker is in one, one is ready for the one after it, and one is common.
@@ -1591,7 +1681,7 @@ fn a_group_that_somebody_else_may_manage_is_left_alone() {
     let name = "a_group_that_somebody_else_may_manage_is_left_alone";
     if let Some(group) = inside() {
         let before = children(&group);
-        let mut starter = Starter::new(WORKER);
+        let mut starter = Starter::with_groups(WORKER);
         starter.start(1).greets();
         let why = starter.no_groups.take().expect("it says why");
         assert!(why.contains(&std::env::var("WHY").unwrap()), "{why}");
@@ -1671,7 +1761,7 @@ fn a_service_that_was_started_in_a_group_below_stays_there() {
         assert!(status.success(), "{status:?}");
         return;
     };
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let mut worker = starter.start(1);
     worker.greets();
     assert_eq!(starter.no_groups, None);
@@ -1689,7 +1779,7 @@ fn starters_that_come_at_the_same_moment_share_and_do_not_need_the_first() {
         let case = Case::new("share", 800);
         return case.run(name);
     };
-    let mut starters: Vec<Starter> = (0..6).map(|_| Starter::new(WORKER)).collect();
+    let mut starters: Vec<Starter> = (0..6).map(|_| Starter::with_groups(WORKER)).collect();
     for starter in &mut starters {
         starter.order(START, 1);
     }
@@ -1721,7 +1811,7 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
         Case::new("keeper", 400).run(name);
         return Case::new("keeper-stopped", 400).run(name);
     };
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let mut first = starter.start(1);
     first.greets();
     let keeper = keeper_of(&starter);
@@ -1775,7 +1865,7 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     assert_eq!(starter.line(), r#"{"killed":1}"#);
     assert!(starter.line().starts_with(r#"{"ended":1,"#));
     assert!(places[0].exists());
-    let mut next = Starter::new(YES);
+    let mut next = Starter::with_groups(YES);
     let other = next.start(1);
     assert!(is_alive(&other));
     assert_eq!(places.map(|place| place.exists()), [false, true]);
@@ -1790,7 +1880,7 @@ fn also_without_its_keeper_it_is_told_that_a_worker_has_filled_its_group() {
         return Case::new("filled-later", 400).run(name);
     }
     let program = takes("filled-later");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     // SAFETY: it is a child of the starter, which has not waited for it.
     let done = unsafe { libc::kill(keeper_of(&starter) as i32, libc::SIGKILL) };
@@ -1823,7 +1913,7 @@ fn a_worker_that_has_just_grown_does_not_end_because_another_starts() {
         return case.run("a_worker_that_has_just_grown_does_not_end_because_another_starts");
     };
     let program = takes("grown");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     for number in 2..6 {
         // It has less than half at some look, and more before the next one.
@@ -1855,7 +1945,7 @@ fn what_no_number_of_a_process_shows_does_not_lower_its_limit() {
         return case.run("what_no_number_of_a_process_shows_does_not_lower_its_limit");
     }
     let program = takes("shared");
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
     for how in ["hidden", "hidden", "hidden", "own", "own", "own", "own"] {
         tell(&mut worker, 100, how);
@@ -1880,7 +1970,7 @@ fn a_limit_that_another_starter_wrote_does_not_stay() {
         return case.run("a_limit_that_another_starter_wrote_does_not_stay");
     };
     let limit = group.join(WORKERS).join("memory.max");
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let mut worker = starter.start(1);
     worker.greets();
     // It writes less often once nothing changes.
@@ -1901,7 +1991,7 @@ fn a_starter_leaves_no_process_behind_that_somebody_has_to_wait_for() {
     // SAFETY: the call takes numbers.
     let done = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
     assert_eq!(done, 0);
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let mut worker = starter.start(1);
     worker.greets();
     seat_of(&starter);
@@ -1924,7 +2014,7 @@ fn a_worker_ends_with_its_pipes_though_the_next_one_waits() {
         let case = Case::new("copies", 400);
         return case.run("a_worker_ends_with_its_pipes_though_the_next_one_waits");
     }
-    let mut starter = Starter::new(WORKER);
+    let mut starter = Starter::with_groups(WORKER);
     let mut worker = starter.start(1);
     worker.greets();
     seat_of(&starter);
@@ -1943,7 +2033,7 @@ fn a_worker_that_gets_no_group_shares_one_and_the_next_may_have_one() {
         fs::write(case.group.join("cgroup.max.descendants"), "5").unwrap();
         return case.run(name);
     };
-    let mut starter = Starter::new(YES);
+    let mut starter = Starter::with_groups(YES);
     let own = [starter.start(1), starter.start(2)];
     starter.order(START, 3);
     assert_eq!(
@@ -1988,7 +2078,7 @@ os.read(0, 1)
 '"#,
     );
     // The first look comes after 125 ms at least. Most times that is time for more than 1000.
-    let mut starter = Starter::new(&program);
+    let mut starter = Starter::with_groups(&program);
     let _worker = starter.start(1);
     let line = starter.line();
     let threads = line

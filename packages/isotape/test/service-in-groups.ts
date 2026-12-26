@@ -22,7 +22,7 @@ process.on("warning", (warning) => {
 });
 
 // The second `Isotape` finds what the first has made, or does not warn again.
-const all = [new Isotape(), new Isotape()];
+const all = [new Isotape({ memoryGroups: true }), new Isotape({ memoryGroups: true })];
 let groups: string[] = [];
 const host = { look: () => (groups = groupsOfWorkers()) };
 for (const isotape of all) {

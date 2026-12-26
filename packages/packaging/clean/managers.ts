@@ -39,9 +39,6 @@ export const MANAGERS: readonly Manager[] = [
   { name: "yarn 4, Plug'n'Play", path: YARN4, add: ["yarn", "add", "isotape"], files: yarnrc("pnp"), node: ["yarn", "node"] },
 ];
 
-/** What the service hears in every container that hands no group down (docs/memory.md). Anything else it hears is a fault. */
-const noGroups = /^\(node:\d+\) \[ISOTAPE_NO_MEMORY_GROUPS\] Warning: .*\n\(Use `node --trace-warnings .*\n/m;
-
 export interface Ended {
   readonly code: unknown;
   readonly output: string;
@@ -79,8 +76,7 @@ export function newProject(manager: Manager, registry: string): Project {
       // On Windows npm is a script for its shell. No argument here has a space.
       const options = { cwd: folder, env, timeout: 120_000, shell: process.platform === "win32" };
       execFile(program!, args, options, (error, stdout, stderr) => {
-        const said = stderr.replace(noGroups, "");
-        done({ code: error === null ? 0 : (error.code ?? error.signal ?? error.message), output: stdout + said });
+        done({ code: error === null ? 0 : (error.code ?? error.signal ?? error.message), output: stdout + stderr });
       });
     });
   const does = async (...command: string[]): Promise<string> => {

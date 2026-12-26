@@ -352,7 +352,7 @@ Why like this:
 The service does not start workers itself. `isotape-worker start <program> <runs>` does: one for each `Isotape`,
 started with the first worker, ended by closing its descriptor 0. It runs no program of a guest and does not start V8,
 and no message of the protocol above passes through it. The service gives `<program>` as the same file; only tests
-give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. Tests alone also say `start <program> <runs> <MiB> <file> <checker>`, which stands in for half of the machine's memory,
+give another one. `<runs>` is how many runs one worker may have at a time, see "Threads" below. With `--groups` after them it gives workers memory groups, see "Groups" below. Tests alone also say `start <program> <runs> <MiB> <file> <checker>`, which stands in for half of the machine's memory,
 for the system's level, see "Memory on Linux" and "on macOS" below, and for the checker, see "The checker"; what comes last may be left out. MiB or runs that are no number end the starter with a
 line that says so.
 
@@ -422,7 +422,7 @@ says nothing of this. A program that has taken over the worker can end that one 
 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
-group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own.
+group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own, both only with `--groups`. On macOS `"groups"` always comes then.
 They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
@@ -485,7 +485,7 @@ that is read for the memory. On macOS it takes one more call for each worker (`p
 worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is
 refused, which ends that worker. With a group of its own a worker gets 16 more at most, so that the look still finds it.
 
-**Groups.** On Linux each worker gets a group (cgroup v2) of its own with `memory` and `pids`, where the group of the service
+**Groups.** With `--groups`, on Linux, each worker gets a group (cgroup v2) of its own with `memory` and `pids`, where the group of the service
 may be divided:
 
 ```text
@@ -505,7 +505,8 @@ the group of the service, such as a systemd unit or a container
   halfway is taken back; if only the keeper cannot start, the two groups stay.
 - *Which limits count.* A limit counts for the workers only if nothing within it can be moved to a disk. Else the kernel makes room there by what
   others have, a small rest says nothing, and an honest worker would end for it. So the machine and each group with a limit count if the machine has no swap; if it has, only those from the outermost
-  group with a `memory.swap.max` of 0 inwards. zram is swap, and so is what cannot be read. It is asked at each look: `SwapTotal` stands in the file that is read for the
+  group with a `memory.swap.max` of 0 inwards. None of these is larger than the smallest limit around it, the machine included, whether that counts or not: what cannot be moved
+  has to stand in memory, and others' use of that is not looked at. zram is swap, and so is what cannot be read. It is asked at each look: `SwapTotal` stands in the file that is read for the
   memory of the machine, and where that is not 0 `memory.swap.max` of the groups is read too, up to the first that is 0. If other levels count than before, what was
   known of the rest starts anew. If none counts, `memory.max` of all workers and of each one is `max`, and nobody ends for them.
 - *Not beside swap.* If no limit counts when the starter begins it makes no groups. Whether the machine has swap is `totalswap` of `sysinfo` there (`/proc/meminfo` may be made up in

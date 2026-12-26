@@ -27,7 +27,7 @@ pub fn most_memory() -> io::Result<u64> {
     let bytes: u64 = number(c"hw.memsize").map_err(of("how much memory the machine has"))?;
     memory_of(std::process::id()).map_err(of("how much memory a process has"))?;
     threads_of(std::process::id()).map_err(of("how many threads a process has"))?;
-    is_short_of_memory(None).map_err(of("whether it is short of memory"))?;
+    is_short_of_memory(None, false).map_err(of("whether it is short of memory"))?;
     Ok(bytes / 2)
 }
 
@@ -44,6 +44,10 @@ pub enum Fullest {
 }
 
 impl WorkerGroups {
+    pub fn new(_: u32, _: u64) -> Result<Self, String> {
+        Err("macOS has none".into())
+    }
+
     pub fn started(&mut self, _: u32, _: Place) {
         match *self {}
     }
@@ -80,7 +84,7 @@ pub fn sees_limits() -> io::Result<()> {
 
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
 /// `stand_in` is a file with the level, for tests.
-pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
+pub fn is_short_of_memory(stand_in: Option<&Path>, _: bool) -> io::Result<bool> {
     let level: c_int = match stand_in {
         None => number(LEVEL)?,
         Some(file) => fs::read_to_string(file)?

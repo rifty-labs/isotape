@@ -83,6 +83,12 @@ export interface IsotapeOptions {
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
+  /**
+   * On Linux: gives each worker process a memory group with a limit of its own, so that a full machine or container costs a
+   * worker process and not your service. Needs a system that lets your service do that: if it cannot be done, programs run as without, and your
+   * service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once. Can end a process that would go on without. Default false.
+   */
+  readonly memoryGroups?: boolean;
 }
 ```
 
@@ -98,6 +104,8 @@ export interface IsotapeOptions {
   under [Waiting for a place](#waiting-for-a-place).
 - **`maxProcesses`, `keepReady` and `idleProcessMs`** weigh memory against waiting for the start of a process: see
   [Processes and `keepReady`](#processes-and-keepready).
+- **`memoryGroups`** protects your service when memory runs out, on Linux: see [A limit around your
+  service](#a-limit-around-your-service).
 - **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
   [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
   processes.
@@ -971,9 +979,27 @@ has to cover swap too, or they can fill that.
 - **systemd:** `MemoryMax=6G` and `MemorySwapMax=0`.
 - **macOS:** run both in a virtual machine.
 
-On Linux let isotape divide that limit too, so that a full one costs a worker process and not your service: `Delegate=yes`
-for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
-others](memory.md#a-memory-group-for-each-worker-process). It does so only if the limit allows no swap, as above, or the machine has none.
+**On Linux isotape can divide that limit,** so that a full one costs a worker process and not your service. Each worker process gets a
+memory group of its own then. It is off unless you ask for it:
+
+```ts
+import { Isotape } from 'isotape';
+
+// If the limit around the service is reached, it costs a worker process and not the service.
+await using isotape = new Isotape({ memoryGroups: true });
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  code: 'export default (x) => x * 2',
+  input: 21,
+}); // result.value is 42
+```
+
+- Your system has to let your service do it: `Delegate=yes` for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
+  others](memory.md#a-memory-group-for-each-worker-process). The limit has to allow no swap, as above, or the machine has none.
+- If it cannot be done, on a Mac too, programs run as without, and your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing.
+- It can end a worker process that would go on without. Read [when](memory.md#when-can-a-group-end-a-process-that-would-go-on-without) before you switch it on.
+- Switch it on for each `Isotape` of a service or for none: the worker processes of one without count as part of your service for the others.
 
 An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more than a warning. So look before
 you rely on it: in the container, `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944
@@ -1595,14 +1621,14 @@ resort below can come first. Two things outside the worker process are a last re
 
 What you have to know:
 
-- **Your service can still end with it,** where isotape may not make [memory
-  groups](memory.md#a-memory-group-for-each-worker-process) for its worker processes. We have seen it, on Linux 7.0. In any case let something start it again: [Before you go
+- **Your service can still end with it,** if you have not switched on [memory
+  groups](memory.md#a-memory-group-for-each-worker-process), or the system allows none. We have seen it, on Linux 7.0. In any case let something start it again: [Before you go
   live](../README.md#before-you-go-live) has all that to set up.
 - **Which runs are lost may not be fair.** A tenant whose process grows fast, or many tenants together, can cost a
   neighbour with a larger process its runs. To keep one from costing another its runs, give each a service in a
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
-  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that there are no such groups, and what to change. They come by
+  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that you asked for such groups and there are none, and what to change. They come by
   `process.on('warning')`, by default on your service's error output. Programs run all the same.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).

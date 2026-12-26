@@ -76,9 +76,10 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `runs`: how many one of them may have at a time. `for_tests` stands in for what the system says: the MiB a worker may have while
+/// Ends all workers then. `runs`: how many one of them may have at a time. `in_groups`: whether each gets a
+/// memory group of its own, if that can be done. `for_tests` stands in for what the system says: the MiB a worker may have while
 /// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
-pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
+pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str]) -> ! {
     end_where_it_panics();
     let Ok(runs) = runs.parse::<u32>() else {
         end(&format!("{} is no number of runs", plain(runs)))
@@ -118,13 +119,9 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     // SAFETY: this process uses no other descriptors.
     let closed = unsafe { close_inherited(&keep) };
     let first_to_end = system::FirstToEnd::new();
-    // Also before the lock, which refuses to make one. Not where tests stand in for the system: the kernel knows nothing of that. And
-    // not if this process is not alone: it makes a copy of itself for them.
-    #[cfg(target_os = "linux")]
-    let groups = (for_tests.is_empty() && closed.is_ok())
-        .then(|| system::WorkerGroups::new(parent_id(), most_threads));
-    #[cfg(not(target_os = "linux"))]
-    let groups = None;
+    // Also before the lock, which refuses to make one. Not if this process is not alone: it makes a copy of itself for them.
+    let groups =
+        (in_groups && closed.is_ok()).then(|| system::WorkerGroups::new(parent_id(), most_threads));
     // After that: the group of the service may still have the limit that held for the last starter.
     let most_memory = most_for_tests.map_or_else(system::most_memory, Ok);
     // SAFETY: this process has one thread, and uses no environment.
@@ -533,7 +530,7 @@ impl Starter {
             if most_memory.as_ref().map_or(true, |most| bytes <= *most) {
                 continue;
             }
-            match system::is_short_of_memory(self.level.as_deref()) {
+            match system::is_short_of_memory(self.level.as_deref(), self.groups.is_some()) {
                 Ok(true) => {
                     worker.kill();
                     self.killed_here.insert(number);
@@ -709,7 +706,7 @@ impl Starter {
             ..
         } = order;
         // Nobody looks while there is no worker, so what they may have may be long out of date, and too little for a start.
-        if self.workers.is_empty() && self.looked.elapsed() > self.pause {
+        if self.groups.is_some() && self.workers.is_empty() && self.looked.elapsed() > self.pause {
             self.looked = Instant::now();
             if let Err(error) = self.bound_groups() {
                 self.cannot_look(&error)?;

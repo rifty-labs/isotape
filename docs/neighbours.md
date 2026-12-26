@@ -467,8 +467,8 @@ rare. Should a tenant in `'shared-process'` find a way to bring this about, then
 When the machine or the container runs out of memory, worker processes end, and those of a neighbour can be among them,
 also in the default placement. Which ones: [on Linux](memory.md#whose-runs-are-lost-then-on-linux), [on a
 Mac](memory.md#on-a-mac). On Linux [a memory group for each worker
-process](memory.md#a-memory-group-for-each-worker-process) keeps one that takes all it can from costing others theirs. Not
-every container lets isotape make them, and a warning says so.
+process](memory.md#a-memory-group-for-each-worker-process) keeps one that takes all it can from costing others theirs. It is an
+option, off unless you ask for it, and not every container allows it.
 
 ### By threads
 

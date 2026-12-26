@@ -17,6 +17,8 @@ import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { type Asker, Starter } from "../src/starter.ts";
+import { Isotape } from "../src/isotape.ts";
+import type { IsotapeOptions } from "../src/types.ts";
 import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
 import { starters, until, workers } from "./processes.ts";
@@ -530,10 +532,8 @@ test("workers run on if the kernel cannot be told to end them first, and a warni
     assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
     await pool.close(true);
   }
-  // Most machines that run this test let nobody make groups, and that is said too.
-  const others = warnings.filter(({ code }) => code !== "ISOTAPE_NO_MEMORY_GROUPS");
-  assert.deepEqual(others.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
-  assert.match(others[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
+  assert.match(warnings[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
 });
 
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
@@ -707,7 +707,7 @@ test("a service with too many files open is told so, and goes on when it has clo
     await isotape.close();
     console.log(JSON.stringify([error.code, error.message, status, there.status]));
   `;
-  const command = `ulimit -n 100; exec '${process.execPath}' --disable-warning=ISOTAPE_NO_MEMORY_GROUPS --input-type=module -e "$0"`;
+  const command = `ulimit -n 100; exec '${process.execPath}' --input-type=module -e "$0"`;
   const { stdout, stderr } = spawnSync("/bin/sh", ["-c", command, script], { cwd: import.meta.dirname, timeout: 20_000, encoding: "utf8" });
   assert.equal(stderr, "");
   assert.deepEqual(JSON.parse(stdout), [
@@ -865,7 +865,7 @@ test("what the caller that started it has in its context is not kept, in both wa
     await starter.close();
   `;
   for (const way of ["--async-context-frame", "--no-async-context-frame"]) {
-    const { stdout, stderr } = spawnSync(process.execPath, [way, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS", "--input-type=module", "-e", script], {
+    const { stdout, stderr } = spawnSync(process.execPath, [way, "--input-type=module", "-e", script], {
       cwd: import.meta.dirname,
       timeout: 20_000,
       encoding: "utf8",
@@ -901,22 +901,38 @@ test("one who throws when the starter has died does not keep the others from hea
   assert.deepEqual([stdout, status], ["first\nsecond\n", 0]);
 });
 
-test("where isotape may make no memory groups, a service hears once why and where to read on", { ...time, skip: isMac && "macOS has none" }, () => {
-  // Below a group of its own that this service has not made, nobody lets it make more.
+test("who asks for memory groups where there can be none hears once why and where to read on, and who does not ask hears nothing", time, () => {
+  // Below a group of its own that this service has not made, nobody lets it make more. On a Mac there are none at all.
   const script = `
     const { Isotape } = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
     for (let i = 0; i < 2; i++) {
-      const isotape = new Isotape();
+      const isotape = new Isotape(JSON.parse(process.env.OPTIONS));
       console.log((await isotape.run({ tenant: "a", code: "export default 1" })).status);
       await isotape.close();
     }
   `;
-  const said = (...options: string[]) => spawnSync(process.execPath, [...options, "--input-type=module", "-e", script], { encoding: "utf8" });
-  const { stdout, stderr } = said();
-  assert.equal(stdout, "ok\nok\n", stderr);
+  const said = (options: IsotapeOptions, ...flags: string[]) => {
+    const env = { ...process.env, OPTIONS: JSON.stringify(options) };
+    const { stdout, stderr } = spawnSync(process.execPath, [...flags, "--input-type=module", "-e", script], { encoding: "utf8", env });
+    assert.equal(stdout, "ok\nok\n", stderr);
+    return stderr;
+  };
+  const stderr = said({ memoryGroups: true });
   assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
-  assert.match(stderr, /Linux may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
+  assert.match(stderr, /the system may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
   // The reason is there to its end, which says what to do. With several of them it is long.
-  assert.match(stderr, / (Podman|for nothing else|hand that down)\. What to change: /);
-  assert.equal(said("--disable-warning=ISOTAPE_NO_MEMORY_GROUPS").stderr, "");
+  assert.match(stderr, isMac ? / Why: macOS has none\. / : / (Podman|for nothing else|hand that down)\. What to change: /);
+  assert.equal(said({ memoryGroups: true }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
+  assert.equal(said({ memoryGroups: false }), "");
+  assert.equal(said({}), "");
+});
+
+test("the example of docs/api.md for memory groups is a file, and runs also where there can be none", time, async (t) => {
+  const file = "../examples/memory-groups.ts";
+  const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
+  assert.ok(read("../../../docs/api.md").includes(`\`\`\`ts\n${read(file)}\`\`\`\n`));
+  const run = t.mock.method(Isotape.prototype, "run");
+  await import(file);
+  const result = await run.mock.calls[0]!.result!;
+  assert.equal(result.status === "ok" && result.value, 42);
 });

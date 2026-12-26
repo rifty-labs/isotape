@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use super::super::{Process, forget_workers, plain, send_with, wait};
 use super::limits::{Level, Limits, Reading, Rest, STILL, TO_BE_SURE};
 use super::{
-    Groups, Kept, Memory, groups, kept_by, limit_in, line, machine_by, number, own_groups,
+    Groups, Kept, Left, Memory, groups, kept_by, limit_in, line, machine_by, number, own_groups,
     status_in,
 };
 
@@ -564,7 +564,11 @@ impl Layout {
                 site.is_laid_out() == Ok(true)
                     && has_processes(&site.root.join(WORKERS)) == Some(true)
             });
-        let of_limits = missing_limits(system, swap_of_machine());
+        // Of a group that is not to be seen nobody knows what is missing.
+        let of_limits = (first.as_ref()).map_or_else(
+            |_| Vec::new(),
+            |site| site.missing_limits(swap_of_machine()),
+        );
         if !is_ours || !is_in_use && !of_limits.is_empty() {
             let mut missing = match &first {
                 Ok(site) => site.missing(service),
@@ -678,7 +682,7 @@ impl Layout {
     fn around_workers(&mut self) -> io::Result<Around> {
         let service = self.service.kept()?;
         let machine = self.machine.read()?.as_bytes();
-        let Memory { size, left } = machine_by(machine)?;
+        let Memory { size, left } = machine_by(machine, Left::Exactly)?;
         let has_swap = self.had_swap || number(machine, "SwapTotal") != Some(0);
         let allow_none = self.above.iter_mut().map(Above::allows_no_swap);
         let first = first_that_counts(has_swap, allow_none).unwrap_or(usize::MAX);
@@ -702,7 +706,11 @@ impl Layout {
                 let used = kept.without_names();
                 levels.push(Beside {
                     which,
-                    level: Level { size, used },
+                    // Nothing in it can move to a disk, so it never has more than what is around it may have in memory.
+                    level: Level {
+                        size: smallest,
+                        used,
+                    },
                     names: kept.names,
                 });
             }
@@ -927,6 +935,32 @@ impl Site {
         all.into_iter().filter_map(Result::err).collect()
     }
 
+    /// What to do if no limit counts, for people. What cannot be read counts as swap. `of_machine`: from [`swap_of_machine`].
+    fn missing_limits(&self, of_machine: Option<u64>) -> Vec<&'static str> {
+        let groups = &self.above;
+        let limit = |group: &PathBuf, name| limit_in(&fs::read_to_string(group.join(name)).ok()?);
+        let allow_none = groups
+            .iter()
+            .map(|group| limit(group, "memory.swap.max") == Some(0));
+        let first = first_that_counts(of_machine != Some(0), allow_none);
+        // Without any, the group of the service is the one to set both for.
+        let from = first
+            .map_or(groups.len(), |first| first.max(1))
+            .saturating_sub(1);
+        let has_limit = groups
+            .iter()
+            .skip(from)
+            .any(|group| limit(group, "memory.max").is_some());
+        let mut missing = Vec::new();
+        if first.is_none() {
+            missing.push(NO_SWAP);
+        }
+        if first != Some(0) && !has_limit {
+            missing.push(NO_LIMIT);
+        }
+        missing
+    }
+
     fn has_kinds(&self) -> Result<(), String> {
         let there = fs::read_to_string(self.root.join("cgroup.controllers"));
         let there = there.map_err(|error| cannot(&self.root, &error))?;
@@ -1054,33 +1088,6 @@ fn first_that_counts(has_swap: bool, mut allow_none: impl Iterator<Item = bool>)
         true => allow_none.position(|none| none).map(|at| at + 1),
         false => Some(0),
     }
-}
-
-/// What to do if no limit counts, for people. What cannot be read counts as swap. `of_machine`: from [`swap_of_machine`].
-fn missing_limits(system: &Groups<'_>, of_machine: Option<u64>) -> Vec<&'static str> {
-    let groups = own_groups(system.own).map(|own| groups(&own, system.root));
-    let groups = groups.unwrap_or_default();
-    let limit = |group: &PathBuf, name| limit_in(&fs::read_to_string(group.join(name)).ok()?);
-    let allow_none = groups
-        .iter()
-        .map(|group| limit(group, "memory.swap.max") == Some(0));
-    let first = first_that_counts(of_machine != Some(0), allow_none);
-    // Without any, the group of the service is the one to set both for.
-    let from = first
-        .map_or(groups.len(), |first| first.max(1))
-        .saturating_sub(1);
-    let has_limit = groups
-        .iter()
-        .skip(from)
-        .any(|group| limit(group, "memory.max").is_some());
-    let mut missing = Vec::new();
-    if first.is_none() {
-        missing.push(NO_SWAP);
-    }
-    if first != Some(0) && !has_limit {
-        missing.push(NO_LIMIT);
-    }
-    missing
 }
 
 /// By the kernel itself: some containers see a `/proc/meminfo` that another program makes up, and that can say none where there is some.
@@ -1569,13 +1576,13 @@ mod tests {
     fn what_limit_is_missing_is_said() {
         let root = std::env::temp_dir().join(format!("isotape-swap-{}", std::process::id()));
         fs::create_dir_all(root.join("outer/inner")).unwrap();
-        let own = root.join("own");
-        fs::write(&own, "0::/outer/inner\n").unwrap();
-        let system = Groups {
-            own: &own,
-            root: &root,
+        let site = Site {
+            root: root.join("outer/inner"),
+            above: groups("0::/outer/inner\n", &root),
+            leaf: None,
+            not_ours: None,
         };
-        let missing = |of_machine| missing_limits(&system, of_machine);
+        let missing = |of_machine| site.missing_limits(of_machine);
         assert!(missing(Some(0)).is_empty());
         assert_eq!(missing(Some(8)), [NO_SWAP, NO_LIMIT]);
         assert_eq!(missing(None), [NO_SWAP, NO_LIMIT]);
@@ -1610,6 +1617,34 @@ mod tests {
             [NO_SWAP],
             "what cannot be read may be a number"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The first starter has moved the service there, and only another one that makes groups renews the copy.
+    #[test]
+    fn the_copy_of_a_limit_is_none() {
+        let root = std::env::temp_dir().join(format!("isotape-copy-{}", std::process::id()));
+        let inner = root.join("inner");
+        for name in [SERVICE, WORKERS] {
+            fs::create_dir_all(inner.join(name)).unwrap();
+        }
+        let own = root.join("own");
+        fs::write(&own, format!("0::/inner/{SERVICE}\n")).unwrap();
+        for (file, text) in [
+            ("memory.max", "max\n"),
+            ("memory.swap.max", "0\n"),
+            ("isotape-service/cgroup.controllers", "memory pids\n"),
+            ("isotape-service/memory.max", "4096\n"),
+            ("isotape-service/memory.swap.max", "max\n"),
+        ] {
+            fs::write(inner.join(file), text).unwrap();
+        }
+        let system = Groups {
+            own: &own,
+            root: &root,
+        };
+        let site = Site::find(&system).unwrap();
+        assert_eq!(site.missing_limits(Some(8)), [NO_LIMIT]);
         fs::remove_dir_all(root).unwrap();
     }
 }

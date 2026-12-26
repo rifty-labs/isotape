@@ -48,7 +48,7 @@ pub fn most_memory() -> io::Result<u64> {
 }
 
 fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
-    let all = memory(groups)
+    let all = memory(groups, Left::About)
         .map_err(|error| io::Error::other(format!("how much memory there is: {error}")))?;
     Ok(half_of(&all))
 }
@@ -72,7 +72,7 @@ fn sees_limits_of(own: &str, root: &Path) -> io::Result<()> {
     if let Some(path) = old {
         // More than the machine has is no limit, and with none the kernel says a very large number.
         return match old_limit(path, &root.join("memory")) {
-            Some(limit) if limit >= machine()?.size => Ok(()),
+            Some(limit) if limit >= machine(Left::About)?.size => Ok(()),
             _ => Err(io::Error::other("its memory is in a group of cgroups v1")),
         };
     }
@@ -113,16 +113,21 @@ fn old_limit(path: &str, root: &Path) -> Option<u64> {
 }
 
 /// Whether little is left, of the machine or of a group this process is in, such as its container. `stand_in` is a file
-/// with a level, for tests: 1 as long as all is well.
-pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
+/// with a level, for tests: 1 as long as all is well. `in_groups`: see [`Left`].
+pub fn is_short_of_memory(stand_in: Option<&Path>, in_groups: bool) -> io::Result<bool> {
+    let left = if in_groups {
+        Left::Exactly
+    } else {
+        Left::About
+    };
     match stand_in {
-        None => is_short_in(&Groups::of_this_system()),
+        None => is_short_in(&Groups::of_this_system(), left),
         Some(file) => Ok(fs::read_to_string(file)?.trim() != "1"),
     }
 }
 
-fn is_short_in(groups: &Groups<'_>) -> io::Result<bool> {
-    Ok(is_any_short(&memory(groups)?))
+fn is_short_in(groups: &Groups<'_>, left: Left) -> io::Result<bool> {
+    Ok(is_any_short(&memory(groups, left)?))
 }
 
 /// What a process has.
@@ -192,6 +197,15 @@ fn is_marked_killed(about: &[u8]) -> bool {
         .is_some_and(|waiting| waiting & SIGKILL != 0)
 }
 
+/// How what is left is counted.
+#[derive(Clone, Copy, PartialEq)]
+enum Left {
+    /// All that the kernel calls files is.
+    About,
+    /// As [`kept_by`] says. Limits are set by that, so only where workers have groups: without, nothing is to change.
+    Exactly,
+}
+
 /// The memory of the machine, or what a group may have of it.
 #[derive(Debug, PartialEq)]
 struct Memory {
@@ -225,19 +239,26 @@ fn own_groups(file: &Path) -> io::Result<String> {
 }
 
 /// Of the machine, and of each group with a limit.
-fn memory(groups: &Groups<'_>) -> io::Result<Vec<Memory>> {
-    memory_in(&own_groups(groups.own)?, groups.root)
+fn memory(groups: &Groups<'_>, left: Left) -> io::Result<Vec<Memory>> {
+    memory_in(&own_groups(groups.own)?, groups.root, left)
 }
 
-fn machine() -> io::Result<Memory> {
-    machine_by(&fs::read("/proc/meminfo")?)
+fn machine(left: Left) -> io::Result<Memory> {
+    machine_by(&fs::read("/proc/meminfo")?, left)
 }
 
-fn machine_by(about: &[u8]) -> io::Result<Memory> {
+fn machine_by(about: &[u8], left: Left) -> io::Result<Memory> {
     let says = |name| {
         number(about, name)
             .ok_or_else(|| io::Error::other(format!("/proc/meminfo does not say {name}")))
     };
+    let memory = Memory {
+        size: says("MemTotal")?,
+        left: says("MemAvailable")?,
+    };
+    if left == Left::About {
+        return Ok(memory);
+    }
     let [active, inactive, cached, buffers, shared] = [
         "Active(file)",
         "Inactive(file)",
@@ -249,15 +270,15 @@ fn machine_by(about: &[u8]) -> io::Result<Memory> {
     // As in `kept_by`. The kernel says that all of the first two is available.
     let no_files = (active + inactive).saturating_sub((cached + buffers).saturating_sub(shared));
     Ok(Memory {
-        size: says("MemTotal")?,
-        left: says("MemAvailable")?.saturating_sub(no_files),
+        left: memory.left.saturating_sub(no_files),
+        ..memory
     })
 }
 
-fn memory_in(own: &str, root: &Path) -> io::Result<Vec<Memory>> {
-    let mut all = vec![machine()?];
+fn memory_in(own: &str, root: &Path, left: Left) -> io::Result<Vec<Memory>> {
+    let mut all = vec![machine(left)?];
     for group in groups(own, root) {
-        all.extend(of_group(&group)?);
+        all.extend(of_group(&group, left)?);
     }
     Ok(all)
 }
@@ -281,7 +302,7 @@ fn groups(own: &str, root: &Path) -> Vec<PathBuf> {
 }
 
 /// None if it has no limit, or is not to be seen from here.
-fn of_group(group: &Path) -> io::Result<Option<Memory>> {
+fn of_group(group: &Path, left: Left) -> io::Result<Option<Memory>> {
     let read = |name| match fs::read_to_string(group.join(name)) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -295,7 +316,7 @@ fn of_group(group: &Path) -> io::Result<Option<Memory>> {
         return Ok(None);
     };
     match limit_in(&most) {
-        Some(size) => group_by(size, &used, &kinds).map(Some),
+        Some(size) => group_by(size, &used, &kinds, left).map(Some),
         None => Ok(None),
     }
 }
@@ -306,9 +327,25 @@ fn limit_in(most: &str) -> Option<u64> {
 }
 
 /// By what its files say.
-fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
-    let left = size.saturating_sub(kept_by(used, kinds)?.without_names());
+fn group_by(size: u64, used: &str, kinds: &str, left: Left) -> io::Result<Memory> {
+    let taken = match left {
+        Left::About => {
+            let used: u64 = used.trim().parse().map_err(io::Error::other)?;
+            used.saturating_sub(says(kinds, "active_file") + says(kinds, "inactive_file"))
+        }
+        Left::Exactly => kept_by(used, kinds)?.without_names(),
+    };
+    let left = size.saturating_sub(taken);
     Ok(Memory { size, left })
+}
+
+/// A line of `memory.stat`.
+fn says(kinds: &str, name: &str) -> u64 {
+    let mut lines = kinds.lines().filter_map(|line| line.split_once(' '));
+    let bytes = lines.find(|(kind, _)| *kind == name);
+    bytes
+        .and_then(|(_, bytes)| bytes.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// What a group has beside files, which the kernel takes back when it needs memory.
@@ -334,13 +371,7 @@ impl Kept {
 /// memory only (`shmem`).
 fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
     let used: u64 = used.trim().parse().map_err(io::Error::other)?;
-    let says = |name: &str| {
-        let mut lines = kinds.lines().filter_map(|line| line.split_once(' '));
-        let bytes = lines.find(|(kind, _)| *kind == name);
-        bytes
-            .and_then(|(_, bytes)| bytes.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
+    let says = |name| says(kinds, name);
     let files = says("file").saturating_sub(says("shmem"));
     let left = files.min(says("active_file") + says("inactive_file"));
     Ok(Kept {
@@ -466,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_worker_may_have_half_of_the_machine_or_less_if_its_group_has_less() {
-        let machine = machine().unwrap().size;
+        let machine = machine(Left::About).unwrap().size;
         let most = most_memory().unwrap();
         assert!(most > 0 && most <= machine / 2, "{most} of {machine}");
     }
@@ -501,12 +532,7 @@ mod tests {
         let used = (500 * MIB).to_string();
         let kinds = |files: u64| {
             let files = files * MIB / 2;
-            format!(
-                "anon 1\nfile {}\nshmem 99999999\nactive_file {files}\ninactive_file {}\nslab_reclaimable {}\n",
-                99999999 + files + files / 2,
-                files / 2,
-                files / 2,
-            )
+            format!("anon 1\nfile 99999999\nactive_file {files}\ninactive_file {files}\n")
         };
         for (name, files, left) in [("full", 0, 12), ("files", 300, 312)] {
             let folder = group(
@@ -517,7 +543,7 @@ mod tests {
                     ("memory.stat", &kinds(files)),
                 ],
             );
-            let memory = of_group(&folder).unwrap().unwrap();
+            let memory = of_group(&folder, Left::About).unwrap().unwrap();
             let expected = Memory {
                 size: 512 * MIB,
                 left: left * MIB,
@@ -541,16 +567,24 @@ mod tests {
         assert_eq!(kept(90, 0), 5);
         assert_eq!(kept(0, 0), 95);
         assert_eq!(kept(80, 30), 45);
-        let left = |cached: u64| {
+        // Of 200, with a name of 5 that the kernel can take back.
+        let of = |left| {
+            let kinds = "file 80\nshmem 30\nactive_file 20\ninactive_file 70\nslab_reclaimable 5\n";
+            group_by(200, "100", kinds, left).unwrap().left
+        };
+        assert_eq!(of(Left::Exactly), 155);
+        assert_eq!(of(Left::About), 190, "without groups nothing changes");
+        let left = |cached: u64, left| {
             let about = format!(
                 "MemTotal: 1000 kB\nMemAvailable: 500 kB\nBuffers: 10 kB\nCached: {cached} kB\nShmem: 50 kB\n\
                  Active(file): 100 kB\nInactive(file): 200 kB\n"
             );
-            machine_by(about.as_bytes()).unwrap().left >> 10
+            machine_by(about.as_bytes(), left).unwrap().left >> 10
         };
-        assert_eq!(left(340), 500);
-        assert_eq!(left(140), 300);
-        assert_eq!(left(0), 200);
+        assert_eq!(left(340, Left::Exactly), 500);
+        assert_eq!(left(140, Left::Exactly), 300);
+        assert_eq!(left(0, Left::Exactly), 200);
+        assert_eq!(left(0, Left::About), 500);
     }
 
     /// From the files of the system to what the starter goes by. The machine alone would say something else: it has more than
@@ -571,7 +605,7 @@ mod tests {
             root: &root,
         };
         assert_eq!(most_memory_in(&groups).unwrap(), 32 * MIB);
-        assert!(is_short_in(&groups).unwrap());
+        assert!(is_short_in(&groups, Left::About).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -589,7 +623,7 @@ mod tests {
             )
             .unwrap();
             fs::write(root.join("memory.stat"), "").unwrap();
-            let all = memory_in("0::/inner\n", &root).unwrap();
+            let all = memory_in("0::/inner\n", &root, Left::About).unwrap();
             assert_eq!(all.len(), 2, "the machine and the container: {all:?}");
             assert_eq!(half_of(&all), 512 * MIB);
             // Whatever the machine that runs this test has.
@@ -597,7 +631,7 @@ mod tests {
                 size: 64 << 30,
                 left: 60 << 30,
             };
-            let all = [machine, of_group(&root).unwrap().unwrap()];
+            let all = [machine, of_group(&root, Left::About).unwrap().unwrap()];
             assert_eq!(is_any_short(&all), is_short, "{left} MiB are left");
         }
         fs::remove_dir_all(root).unwrap();
@@ -664,9 +698,9 @@ mod tests {
             ("memory.stat", ""),
         ];
         let folder = group("free", &files);
-        assert_eq!(of_group(&folder).unwrap(), None);
+        assert_eq!(of_group(&folder, Left::About).unwrap(), None);
         fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(of_group(&folder).unwrap(), None);
+        assert_eq!(of_group(&folder, Left::About).unwrap(), None);
     }
 
     /// Honest runs read the same shared bytes, each at a place of its own. The kernel counts them for each.
