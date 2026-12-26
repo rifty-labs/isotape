@@ -295,7 +295,7 @@ test("only the same build of the worker gets it, wherever it lies", async (t) =>
 });
 
 /** Puts `instead` in the place of a function of `node:fs/promises`, until the test ends. */
-function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "readdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
+function replaceInFiles<Name extends "open" | "mkdir" | "stat" | "lstat" | "readdir">(t: TestContext, name: Name, instead: (typeof files)[Name]): void {
   const { [name]: before } = files;
   files[name] = instead;
   syncBuiltinESMExports();
@@ -315,6 +315,1416 @@ function watchOpens(t: TestContext): string[] {
   });
   return opened;
 }
+
+/** Hold the file open until a second call has also looked at the worker and asked for the file. */
+function overlapReads(t: TestContext, file: string) {
+  const first = Promise.withResolvers<void>();
+  const both = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { open, stat } = files;
+  let looks = 0;
+  let opens = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    // The call asks for its file in the same turn.
+    if (++looks === 2) setImmediate(both.resolve);
+    return info;
+  }) as unknown as typeof stat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return open(path, ...more);
+    opens++;
+    const handle = await open(path, ...more);
+    first.resolve();
+    await resume.promise;
+    return handle;
+  });
+  return { first: first.promise, both: both.promise, resume: resume.resolve, opens: () => opens };
+}
+
+test("overlapping prepares read once, with their own output, keepReady and lifetime", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape, run } = open(t, { cacheDirectory });
+  const trustedCode = "console.log('ready'); globalThis.x = 42";
+  (await isotape.prepare({ trustedCode })).release();
+  const starts = watchStarts(t);
+  const read = overlapReads(t, fileIn(cacheDirectory));
+  const one = isotape.prepare({ trustedCode, keepReady: "nothing" });
+  const two = isotape.prepare({ trustedCode, keepReady: "everything" });
+  await read.both;
+  read.resume();
+  const [first, second] = await Promise.all([one, two]);
+  assert.equal(read.opens(), 1);
+  assert.equal(starts.length, 0);
+  const [a, b] = [stateOf(first)!, stateOf(second)!];
+  assert.equal(a.bytes.buffer, b.bytes.buffer);
+  assert.notEqual(a.id, b.id);
+  assert.deepEqual([a.keepReady, b.keepReady], ["nothing", "everything"]);
+  Object.assign(first.output, { stdout: "changed" });
+  assert.equal(second.output.stdout, "ready\n");
+  first.release();
+  await assert.rejects(run("a", { environment: first }), { code: "ISOTAPE_RELEASED" });
+  assert.equal(valueOf(await run("a", { environment: second, code: "export default x" })), 42);
+  second.release();
+  assert.ok(!a.state.isHeld && !b.state.isHeld);
+});
+
+test("each call checks the worker it saw, even when they read the same file", async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const read = overlapReads(t, fileIn(directory));
+  const one = prepare();
+  await read.first;
+  writeFileSync(program, "another build");
+  const two = prepare();
+  await read.both;
+  read.resume();
+  assert.deepEqual(await Promise.all([one, two]), ["kept", "set up"]);
+  assert.equal(read.opens(), 1);
+  assert.equal(await prepare(), "kept");
+  assert.equal(read.opens(), 2);
+});
+
+test("a shared read of a damaged file leads to one setup, and the waiter reads the repair", async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const read = overlapReads(t, file);
+  const calls = Promise.all([prepare(), prepare()]);
+  await read.both;
+  read.resume();
+  assert.deepEqual((await calls).sort(), ["kept", "set up"]);
+  assert.equal(read.opens(), 2);
+  rmSync(file);
+  assert.equal(await prepare(), "set up");
+  assert.equal(await prepare(), "kept");
+});
+
+/** Pause after checking the worker and before replacing the state file. */
+function pauseWrite(t: TestContext) {
+  const writing = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const { readdir } = files;
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    writing.resolve();
+    await proceed.promise;
+    return readdir(path);
+  }) as typeof readdir);
+  return { writing, proceed };
+}
+
+test("a new call after a repair sees the new file even while another still reads the old one", async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  assert.equal(await prepare(), "kept");
+  truncateSync(file, 100);
+  // Before the repair takes the place of the damaged file, start another read of it.
+  const { writing, proceed } = pauseWrite(t);
+  const repair = prepare();
+  await writing.promise;
+  const read = overlapReads(t, file);
+  const old = prepare();
+  await read.first;
+  proceed.resolve();
+  assert.equal(await repair, "set up");
+  const fresh = prepare();
+  await read.both;
+  const opens = read.opens();
+  read.resume();
+  assert.equal(await old, "kept");
+  assert.equal(await fresh, "kept");
+  assert.equal(opens, 2);
+});
+
+test("a completed repair is visible to its waiting reader before another worker writes", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const { writing, proceed } = pauseWrite(t);
+  const repair = prepare();
+  await writing.promise;
+  const read = holdFirst(t, file);
+  const old = prepare();
+  await read.opened;
+  proceed.resolve();
+  assert.equal(await repair, "set up");
+  writeFileSync(program, "new worker");
+  const began = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Prepared>();
+  const replacement = service.get(readPrepareOptions({ trustedCode: "one" }), () => {
+    began.resolve();
+    return finish.promise;
+  });
+  await began.promise;
+  read.resume();
+  // The old reader can use the completed repair without waiting for the new worker.
+  assert.equal(await old, "kept");
+  finish.resolve({ bytes, output });
+  await replacement;
+  assert.equal(await prepare(), "kept");
+});
+
+test("a read that spans the whole repair after a worker update uses the repaired file", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  writeFileSync(program, "new worker");
+  const hashing = Promise.withResolvers<void>();
+  const allowHash = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  const allowRead = Promise.withResolvers<void>();
+  const { open } = files;
+  let reads = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path === program) {
+      hashing.resolve();
+      await allowHash.promise;
+    } else if (path === file && ++reads === 2) {
+      opened.resolve();
+      await allowRead.promise;
+    }
+    return handle;
+  });
+  const first = prepare();
+  await hashing.promise;
+  const second = prepare();
+  await opened.promise;
+  allowHash.resolve();
+  assert.equal(await first, "set up");
+  // While the old reader is still there, deleting the replacement needs just one more setup.
+  rmSync(file);
+  const next = await Promise.all([prepare(), prepare()]);
+  allowRead.resolve();
+  assert.equal(await second, "kept");
+  assert.deepEqual(next.sort(), ["kept", "set up"]);
+});
+
+test("a write by the previous worker does not make equal calls set up twice on the new one", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const { writing, proceed } = pauseWrite(t);
+  const previous = prepare();
+  await writing.promise;
+  writeFileSync(program, "new worker");
+  const read = overlapReads(t, file);
+  const next = Promise.all([prepare(), prepare()]);
+  await Promise.all([read.first, read.both]);
+  proceed.resolve();
+  assert.equal(await previous, "set up");
+  read.resume();
+  assert.deepEqual((await next).sort(), ["kept", "set up"]);
+  assert.equal(await prepare(), "kept");
+});
+
+/** Hold the first state read until all callers have checked the worker and joined it. */
+function holdReads(t: TestContext, callers: number, fail: () => boolean = () => false) {
+  const { stat, open } = files;
+  const ready = Promise.withResolvers<void>();
+  const missed = Promise.withResolvers<void>();
+  let checks = 0;
+  let reads = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (++checks === callers) setImmediate(ready.resolve);
+    return info;
+  }) as unknown as typeof stat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return open(path, ...more);
+    reads++;
+    await ready.promise;
+    try {
+      if (fail()) throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+      return await open(path, ...more);
+    } finally {
+      setImmediate(missed.resolve);
+    }
+  });
+  return { missed: missed.promise, reads: () => reads };
+}
+
+function failFirstWrite(t: TestContext) {
+  const writing = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<void>();
+  const { readdir } = files;
+  let first = true;
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    if (!first) return readdir(path);
+    first = false;
+    writing.resolve();
+    await fail.promise;
+    throw Object.assign(new Error("cannot make room"), { code: "EIO" });
+  }) as typeof readdir);
+  return { writing, fail };
+}
+
+test("after a failed write, a waiting prepare uses the file another pool wrote", time, async (t) => {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    const initial = a.prepare(request);
+    await writing.promise;
+    const { missed } = holdReads(t, 2);
+    const { lstat } = files;
+    const checked = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    // One caller finishes the shared read. The other still awaits its own metadata.
+    replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+      try {
+        return await lstat(path, options);
+      } finally {
+        if (options?.bigint && path.endsWith(".state")) {
+          checked.resolve();
+          await resume.promise;
+        }
+      }
+    }) as unknown as typeof lstat);
+    const waiting = a.prepare(request);
+    const joining = a.prepare(request);
+    await Promise.all([missed, checked.promise]);
+    const saved = await b.prepare(request);
+    fail.resolve();
+    const original = await initial;
+    resume.resolve();
+    const [reused, alsoReused] = await Promise.all([waiting, joining]);
+    const later = await b.prepare(request);
+    assert.equal(starts.length, 2);
+    assert.deepEqual(reused.output, saved.output);
+    assert.deepEqual(alsoReused.output, saved.output);
+    assert.deepEqual(later.output, saved.output);
+    for (const environment of [original, reused, alsoReused, later, saved]) environment.release();
+  });
+  assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+});
+
+test("a lone waiter retries another pool's saved file after a failed write", time, (t) => retryOtherPool(t, "missing"));
+
+test("a lone waiter retries another pool's repair of an unreadable file", time, (t) => retryOtherPool(t, "unreadable"));
+
+test("a repair before the open error and failed write keeps its retry", time, (t) => retryOtherPool(t, "error first"));
+
+test("a repair before the failed write and open error keeps its retry", time, (t) => retryOtherPool(t, "write first"));
+
+async function retryOtherPool(t: TestContext, scenario: "missing" | "unreadable" | "error first" | "write first") {
+  const unreadable = scenario !== "missing";
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  if (unreadable) {
+    (await a.prepare(request)).release();
+    truncateSync(fileIn(cacheDirectory), 100);
+  }
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    const { open: openFile } = files;
+    const missed = Promise.withResolvers<void>();
+    const deliver = Promise.withResolvers<void>();
+    let openingOld = false;
+    // Also cover a setup which never got a handle on the damaged file.
+    let failNext = scenario === "write first";
+    replaceInFiles(t, "open", async (path, ...more) => {
+      if (!String(path).endsWith(".state")) return openFile(path, ...more);
+      if (openingOld) {
+        openingOld = false;
+        if (!unreadable) {
+          try {
+            return await openFile(path, ...more);
+          } finally {
+            setImmediate(missed.resolve);
+          }
+        }
+        missed.resolve();
+        await deliver.promise;
+        throw Object.assign(new Error("old file unreadable"), { code: "EACCES" });
+      }
+      if (!failNext) return openFile(path, ...more);
+      failNext = false;
+      throw Object.assign(new Error("cannot open state"), { code: "EACCES" });
+    });
+    const initial = a.prepare(request);
+    await writing.promise;
+    assert.equal(failNext, false);
+    openingOld = true;
+    const waiting = a.prepare(request);
+    await missed.promise;
+    const reportError = async () => {
+      deliver.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    if (scenario === "unreadable") await reportError();
+    const saved = await b.prepare(request);
+    failNext = true;
+    if (scenario === "error first") await reportError();
+    fail.resolve();
+    if (scenario === "write first") {
+      await initial;
+      deliver.resolve();
+    }
+    const [original, reused] = await Promise.all([initial, waiting]);
+    assert.equal(failNext, false);
+    const later = await b.prepare(request);
+    for (const env of [original, reused, saved, later]) env.release();
+    assert.equal(starts.length, 2);
+    assert.deepEqual(reused.output, saved.output);
+    assert.deepEqual(later.output, saved.output);
+  });
+  assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+}
+
+/** Only the first read is held. Another pool can replace the file under its open handle. */
+function holdFirst(t: TestContext, file: string) {
+  const opened = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { open } = files;
+  const paths: string[] = [];
+  let first = true;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    paths.push(String(path));
+    const handle = await open(path, ...more);
+    if (path === file && first) {
+      first = false;
+      opened.resolve();
+      await resume.promise;
+    }
+    return handle;
+  });
+  return { opened: opened.promise, resume: resume.resolve, paths };
+}
+
+test("a prepare begun after another pool replaced the file gets the new state", time, async (t) => {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const original = await a.prepare(request);
+  const file = fileIn(cacheDirectory);
+  const read = holdFirst(t, file);
+  const old = a.prepare(request);
+  await read.opened;
+  rmSync(file);
+  const replacement = await b.prepare(request);
+  const checked = Promise.withResolvers<void>();
+  const { stat } = files;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    setImmediate(checked.resolve);
+    return info;
+  }) as unknown as typeof stat);
+  const newer = a.prepare(request);
+  await checked.promise;
+  read.resume();
+  const [first, second] = await Promise.all([old, newer]);
+  assert.deepEqual(first.output, original.output);
+  assert.deepEqual(second.output, replacement.output);
+  for (const environment of [original, replacement, first, second]) environment.release();
+});
+
+test("a call after a replacement does not inherit a failed retry on the old file", time, (t) => replacementDuringRetry(t, false));
+
+test("a fresh caller joining a failed reread after setup gets the replacement", time, (t) => replacementDuringRetry(t, true));
+
+async function replacementDuringRetry(t: TestContext, afterSetup: boolean) {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await a.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const repair = afterSetup ? pauseWrite(t) : undefined;
+  if (repair) truncateSync(file, 100);
+  const first = repair ? a.prepare(request) : undefined;
+  if (repair) await repair.writing.promise;
+  const joined = Promise.withResolvers<void>();
+  const retry = Promise.withResolvers<void>();
+  const replaced = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<void>();
+  const { open: openFile, lstat } = files;
+  let attempts = 0;
+  let fresh = false;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file) (fresh ? checked : joined).resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return openFile(path, ...more);
+    if (++attempts === 1) {
+      if (repair) setImmediate(repair.proceed.resolve);
+      else await joined.promise;
+    } else if (attempts === 2) {
+      retry.resolve();
+      await replaced.promise;
+    } else {
+      const handle = await openFile(path, ...more);
+      if (fresh) checked.resolve();
+      return handle;
+    }
+    throw Object.assign(new Error("access denied to the old file"), { code: "EACCES" });
+  });
+  const old = Promise.all([first ?? a.prepare(request), a.prepare(request)]);
+  await retry.promise;
+  rmSync(file);
+  const saved = await b.prepare(request);
+  fresh = true;
+  const newer = a.prepare(request);
+  await checked.promise;
+  replaced.resolve();
+  const [originals, current] = await Promise.all([old, newer]);
+  assert.deepEqual(current.output, saved.output);
+  for (const environment of [...originals, current, saved]) environment.release();
+}
+
+test("a joining caller checks permissions even when the file times are unchanged", time, async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  const inspected = Promise.withResolvers<bigint>();
+  const checked = Promise.withResolvers<void>();
+  const { open, lstat } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path !== file) return handle;
+    const stat = handle.stat.bind(handle);
+    return Object.assign(handle, {
+      stat: async () => {
+        const info = await stat({ bigint: true });
+        inspected.resolve(info.ctimeNs);
+        await checked.promise;
+        return info;
+      },
+    });
+  });
+  const first = prepare();
+  const ctimeNs = await inspected.promise;
+  chmodSync(file, 0o640);
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path !== file || !options?.bigint) return info;
+    checked.resolve();
+    // On a file system with coarse timestamps the two checks can see the same change time.
+    return Object.assign(info, { ctimeNs });
+  }) as unknown as typeof lstat);
+  assert.deepEqual(await Promise.all([first, prepare()]), ["kept", "set up"]);
+  assert.equal(modeOf(file), "600");
+});
+
+test("a failed metadata check makes a joining caller open the state for itself", time, async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  const read = holdFirst(t, file);
+  const first = prepare();
+  await read.opened;
+  const { lstat } = files;
+  const checked = Promise.withResolvers<void>();
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path !== file) return lstat(path, options);
+    checked.resolve();
+    throw Object.assign(new Error("cannot check the name"), { code: "EIO" });
+  }) as unknown as typeof lstat);
+  const second = prepare();
+  await checked.promise;
+  read.resume();
+  assert.deepEqual(await Promise.all([first, second]), ["kept", "kept"]);
+});
+
+test("a waiter retries after a failed write even with a stale read still open", time, async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    const initial = prepare();
+    await writing.promise;
+    const { open } = files;
+    const missed = Promise.withResolvers<void>();
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let reads = 0;
+    replaceInFiles(t, "open", async (path, ...more) => {
+      const handle = await open(path, ...more);
+      if (path !== file) return handle;
+      if (++reads === 1) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          setImmediate(missed.resolve);
+        };
+      } else if (reads === 2) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return handle;
+    });
+    const waiting = prepare();
+    await missed.promise;
+    const late = prepare();
+    await paused.promise;
+    assert.equal(await get(), "set up");
+    fail.resolve();
+    assert.equal(await initial, "set up");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    resume.resolve();
+    assert.equal(await waiting, "kept");
+    assert.equal(await late, "kept");
+  });
+  assert.equal(warnings.length, 1);
+});
+
+test("callers that join after the access time changes share the next read", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "globalThis.x = 42" });
+  (await prepare()).release();
+  const file = fileIn(cacheDirectory);
+  utimesSync(file, 1, 1);
+  const { open: openFile, lstat } = files;
+  const closing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let checks = 0;
+  let opens = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && ++checks === 7) setImmediate(joined.resolve);
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await openFile(path, ...more);
+    if (path === file && ++opens === 1) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        closing.resolve();
+        await resume.promise;
+        await close();
+      };
+    }
+    return handle;
+  });
+  const first = prepare();
+  await closing.promise;
+  const next = Array.from({ length: 7 }, prepare);
+  await joined.promise;
+  resume.resolve();
+  const all = await Promise.all([first, ...next]);
+  const buffers = new Set(all.map((env) => stateOf(env)!.bytes.buffer));
+  for (const env of all) env.release();
+  assert.ok(opens <= 2 && buffers.size <= 2, `${opens} opens and ${buffers.size} buffers`);
+});
+
+test("a shared reread after a timestamp change can still recover from a read failure", time, (t) => rereadAfterTouch(t, "shared"));
+
+test("a lone caller rereading after a timestamp change keeps its retry", time, (t) => rereadAfterTouch(t, "alone"));
+
+test("a lone caller rereading after a failed metadata check keeps its retry", time, (t) => rereadAfterTouch(t, "independent"));
+
+async function rereadAfterTouch(t: TestContext, how: "shared" | "alone" | "independent") {
+  const callers = how === "shared" ? 2 : 1;
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  utimesSync(file, 1, 1);
+  const closing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const reopening = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<void>();
+  const { open, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  let checks = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && ++checks === callers) {
+      joined.resolve();
+      if (how === "independent") throw Object.assign(new Error("metadata unavailable"), { code: "EIO" });
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  let opens = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return open(path, ...more);
+    if (++opens === 2) {
+      reopening.resolve();
+      await fail.promise;
+      throw Object.assign(new Error("one failure"), { code: "EIO" });
+    }
+    const handle = await open(path, ...more);
+    if (opens === 1) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        closing.resolve();
+        await resume.promise;
+        await close();
+      };
+    }
+    return handle;
+  });
+  const first = prepare();
+  await closing.promise;
+  const next = Promise.all(Array.from({ length: callers }, prepare));
+  await joined.promise;
+  resume.resolve();
+  await reopening.promise;
+  if (how === "shared") {
+    rmSync(file);
+    assert.equal(await get(), "set up");
+  }
+  fail.resolve();
+  assert.equal(await first, "kept");
+  assert.deepEqual(await next, Array(callers).fill("kept"));
+  if (how !== "shared") assert.equal(opens, 3);
+}
+
+test("a waiter reading independently after two timestamp changes can retry the repair", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const initial = Promise.withResolvers<void>();
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const checkedFirst = Promise.withResolvers<void>();
+  const checkedSecond = Promise.withResolvers<void>();
+  let checks = 0;
+  let opens = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return openFile(path, ...more);
+    const attempt = ++opens;
+    if (attempt === 1) await initial.promise;
+    if (attempt === 4) throw Object.assign(new Error("one read error"), { code: "EIO" });
+    const handle = await openFile(path, ...more);
+    if (attempt === 2 || attempt === 3) {
+      const update = handle.utimes.bind(handle);
+      handle.utimes = async () => {
+        // Distinct times even on a file system with a coarse clock.
+        await update(attempt, attempt);
+        (attempt === 2 ? first : second).resolve();
+        await (attempt === 2 ? checkedFirst : checkedSecond).promise;
+      };
+    }
+    return handle;
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (!path.endsWith(".state") || !options?.bigint) return lstat(path, options);
+    const check = ++checks;
+    if (check === 3) initial.resolve();
+    // Two callers see the first touch. The last one also sees the second.
+    if (check === 4 || check === 5) await first.promise;
+    const info = await lstat(path, options);
+    if (check === 4) checkedFirst.resolve();
+    if (check === 5) await second.promise;
+    if (check === 6) checkedSecond.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  const all = await Promise.all(Array.from({ length: 4 }, () => isotape.prepare({ trustedCode: "console.log(Math.random())" })));
+  for (const env of all) env.release();
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(opens, 5);
+});
+
+test("one read failure does not make every caller repeat a successful setup", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const starts = watchStarts(t);
+  let failed = false;
+  holdReads(t, 8, () => {
+    if (failed || starts.length === 0) return false;
+    failed = true;
+    return true;
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+});
+
+test("a failed read of an old file leaves one retry for its replacement", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const previous = statSync(file, { bigint: true }).ino;
+  const starts = watchStarts(t);
+  let failed = false;
+  const { reads } = holdReads(t, 8, () => {
+    if (statSync(file, { bigint: true }).ino === previous) return true;
+    if (failed) return false;
+    failed = true;
+    return true;
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(reads(), 4, "one read and one retry for each file");
+});
+
+test("a state replaced by a link leaves one retry for the repaired file", time, (t) => repairLink(t, 8));
+
+test("a lone waiter retries the repaired file after one read error", time, (t) => repairLink(t, 2));
+
+async function repairLink(t: TestContext, callers: number) {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  renameSync(file, join(cacheDirectory, "old"));
+  symlinkSync("old", file);
+  const starts = watchStarts(t);
+  let failed = false;
+  const { reads } = holdReads(t, callers, () => {
+    if (failed || starts.length === 0) return false;
+    failed = true;
+    return true;
+  });
+  const all = await Promise.all(Array.from({ length: callers }, () => isotape.prepare(request)));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(reads(), 3, "one open of the link and two of the replacement");
+}
+
+test("separate failed reads can still share a retry of the repaired file", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(42)" });
+  (await prepare()).release();
+  const file = fileIn(cacheDirectory);
+  const previous = statSync(file, { bigint: true }).ino;
+  const starts = watchStarts(t);
+  const { writing, proceed } = pauseWrite(t);
+  const { open: openFile } = files;
+  let missed = Promise.withResolvers<void>();
+  let attempts = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return openFile(path, ...more);
+    if (statSync(file, { bigint: true }).ino === previous) setImmediate(missed.resolve);
+    else if (++attempts > 1) return openFile(path, ...more);
+    throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+  });
+  const jobs = [prepare()];
+  await writing.promise;
+  for (let i = 0; i < 3; i++) {
+    missed = Promise.withResolvers<void>();
+    jobs.push(prepare());
+    await missed.promise;
+  }
+  proceed.resolve();
+  for (const env of await Promise.all(jobs)) env.release();
+  assert.equal(starts.length, 1);
+  assert.equal(attempts, 2);
+});
+
+test("callers that saw a file before its removal can retry its replacement", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  let checks = 0;
+  let removed = false;
+  let failed = false;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint && ++checks === 7) joined.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === file && !removed) {
+      await joined.promise;
+      rmSync(file);
+      removed = true;
+      throw Object.assign(new Error("old file unreadable"), { code: "EACCES" });
+    }
+    if (path === file && existsSync(file) && !failed) {
+      failed = true;
+      throw Object.assign(new Error("one read error"), { code: "EACCES" });
+    }
+    return openFile(path, ...more);
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+});
+
+test("a shared open error still allows a retry on another pool's repair", time, (t) => sharedOpenError(t, true));
+
+test("a shared open error does not spend a repair retry on the unchanged file", time, (t) => sharedOpenError(t, false));
+
+test("a failed open on an absent file can retry another pool's repair", time, (t) => sharedOpenError(t, true, true));
+
+test("a failed open on an absent file and a failed write take two opens", time, (t) => sharedOpenError(t, false, true));
+
+test("eight waiters share the check after a missing file and failed write", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const { writing, fail } = failFirstWrite(t);
+  const { reads } = holdReads(t, 8, () => true);
+  const warnings = await warningsOf(async () => {
+    const calls = Promise.all(Array.from({ length: 8 }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
+    await writing.promise;
+    fail.resolve();
+    for (const env of await calls) {
+      assert.equal(env.output.stdout, "42\n");
+      env.release();
+    }
+    assert.equal(reads(), 2);
+  });
+  assert.equal(warnings.length, 1);
+});
+
+async function sharedOpenError(t: TestContext, repair: boolean, missing = false) {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  if (!missing) (await a.prepare(request)).release();
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    // Only an existing file gets a second attempt before setup.
+    const initial = missing ? 1 : 2;
+    let failures = initial + (repair ? 2 : 1);
+    const { reads } = holdReads(t, 2, () => failures-- > 0);
+    const pair = Promise.all([a.prepare(request), a.prepare(request)]);
+    await writing.promise;
+    const saved = repair ? await b.prepare(request) : undefined;
+    fail.resolve();
+    const both = await pair;
+    assert.equal(reads(), initial + (repair ? 3 : 1));
+    const next = await b.prepare(request);
+    for (const env of [...both, next]) env.release();
+    saved?.release();
+    assert.equal(starts.length, 2);
+    assert.ok(both.some((env) => env.output.stdout === next.output.stdout));
+    if (saved) assert.deepEqual(next.output, saved.output);
+  });
+  assert.equal(warnings.length, 1);
+}
+
+test("a file removed before callers check the name does not cost them another setup", time, (t) => removedBeforeCheck(t, false));
+
+test("a caller whose missing name check finishes after the write still gets that setup", time, (t) => removedBeforeCheck(t, true));
+
+async function removedBeforeCheck(t: TestContext, delayed: boolean) {
+  const callers = delayed ? 2 : 8;
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const removed = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let checks = 0;
+  let attempts = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    try {
+      return await lstat(path, options);
+    } finally {
+      if (path === file && options?.bigint && ++checks === callers - 1) {
+        joined.resolve();
+        if (delayed) await resume.promise;
+      }
+    }
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file || ++attempts > 2) return openFile(path, ...more);
+    if (attempts === 1) {
+      rmSync(file);
+      removed.resolve();
+      await joined.promise;
+    } else await resume.promise;
+    throw Object.assign(new Error("cannot open state"), { code: "EACCES" });
+  });
+  const first = isotape.prepare(request);
+  await removed.promise;
+  const jobs = [first, ...Array.from({ length: callers - 1 }, () => isotape.prepare(request))];
+  const winner = await Promise.race(jobs);
+  const saved = winner.output.stdout;
+  Object.assign(winner.output, { stdout: "changed" });
+  winner.release();
+  resume.resolve();
+  const all = await Promise.all(jobs);
+  for (const env of all) {
+    if (env === winner) continue;
+    assert.equal(env.output.stdout, saved);
+    env.release();
+  }
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output)).size, callers);
+  assert.equal(attempts, 2);
+  const later = await isotape.prepare(request);
+  assert.equal(attempts, 3);
+  assert.equal(later.output.stdout, saved);
+  later.release();
+}
+
+test("a setup already in progress reaches callers whose two name checks finish after it", time, (t) => inFlightRepair(t, "checks"));
+
+test("a setup already in progress reaches callers whose open error arrives after it", time, (t) => inFlightRepair(t, "open"));
+
+test("a later caller joining the failed retry cannot take the saved setup from earlier callers", time, (t) => inFlightRepair(t, "join"));
+
+async function inFlightRepair(t: TestContext, delay: "checks" | "open" | "join") {
+  const { isotape } = open(t, { cacheDirectory: place(t) });
+  const starts = watchStarts(t);
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
+  const { writing, proceed } = pauseWrite(t);
+  const first = prepare();
+  await writing.promise;
+  const { lstat, open: openFile } = files;
+  const checked = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const retrying = Promise.withResolvers<void>();
+  const laterJoined = Promise.withResolvers<void>();
+  let checks = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    try {
+      return await lstat(path, options);
+    } finally {
+      if (path.endsWith(".state") && options?.bigint) {
+        if (++checks === 1) joined.resolve();
+        if (checks === 3) laterJoined.resolve();
+        if (checks === (delay === "checks" ? 2 : 1)) checked.resolve();
+        if (delay === "checks" && checks <= 2) await resume.promise;
+      }
+    }
+  }) as unknown as typeof lstat);
+  let reads = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return openFile(path, ...more);
+    if (++reads === 1) await (delay === "checks" ? joined : resume).promise;
+    if (delay === "join" && reads === 2) {
+      retrying.resolve();
+      await laterJoined.promise;
+    }
+    if (reads > 3) return openFile(path, ...more);
+    throw Object.assign(new Error("cannot open state"), { code: "EIO" });
+  });
+  const pair = Promise.all([prepare(), prepare()]);
+  await checked.promise;
+  proceed.resolve();
+  const saved = await first;
+  resume.resolve();
+  if (delay === "join") {
+    await retrying.promise;
+    const later = await prepare();
+    later.release();
+  }
+  const both = await pair;
+  for (const env of [saved, ...both]) env.release();
+  for (const env of both) assert.deepEqual(env.output, saved.output);
+  assert.equal(starts.length, delay === "join" ? 2 : 1);
+  assert.equal(reads, delay === "join" ? 3 : 2);
+}
+
+for (const state of ["absent", "damaged", "unreadable"]) {
+  test(`two errors opening a local repair when the state was ${state} keep one setup`, time, async (t) => {
+    const cacheDirectory = place(t);
+    const { isotape } = open(t, { cacheDirectory });
+    const request = { trustedCode: "console.log(Math.random())" };
+    if (state !== "absent") {
+      (await isotape.prepare(request)).release();
+      if (state === "damaged") truncateSync(fileIn(cacheDirectory), 24);
+    }
+    const starts = watchStarts(t);
+    const initial = state === "unreadable" ? 2 : 1;
+    let attempt = 0;
+    const { reads } = holdReads(t, 8, () => {
+      if (++attempt <= initial) return state === "unreadable";
+      return attempt <= initial + 2;
+    });
+    const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+    for (const env of all) env.release();
+    assert.equal(reads(), initial + 2);
+    assert.equal(starts.length, 1);
+    assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+    assert.equal(new Set(all.map((env) => env.output)).size, 8);
+    const later = await isotape.prepare(request);
+    later.release();
+    assert.equal(reads(), initial + 3);
+    assert.deepEqual(later.output, all[0]!.output);
+  });
+}
+
+test("separate cold misses keep the setup they waited for after two read errors", time, async (t) => {
+  const { isotape } = open(t, { cacheDirectory: place(t) });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
+  const starts = watchStarts(t);
+  const { writing, proceed } = pauseWrite(t);
+  const calls = [prepare()];
+  await writing.promise;
+  const { open: openFile } = files;
+  let missed = Promise.withResolvers<void>();
+  let misses = 0;
+  let errors = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return openFile(path, ...more);
+    if (misses === 7 && errors++ < 2) throw Object.assign(new Error("cannot open repair"), { code: "EIO" });
+    try {
+      return await openFile(path, ...more);
+    } finally {
+      misses++;
+      setImmediate(missed.resolve);
+    }
+  });
+  for (let i = 1; i < 8; i++) {
+    missed = Promise.withResolvers<void>();
+    calls.push(prepare());
+    await missed.promise;
+  }
+  proceed.resolve();
+  const all = await Promise.all(calls);
+  for (const env of all) env.release();
+  assert.equal(errors, 2);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+});
+
+test("an old worker's write leaves the next setup available if its saved file cannot be opened", time, async (t) => {
+  const { program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  const { writing, proceed } = pauseWrite(t);
+  const old = prepare();
+  await writing.promise;
+  writeFileSync(program, "new build of the worker");
+  // A cold miss, then the previous worker's file. Only the new file gives errors.
+  let attempts = 0;
+  const { missed, reads } = holdReads(t, 8, () => ++attempts === 3 || attempts === 4);
+  const next = Promise.all(Array.from({ length: 8 }, prepare));
+  await missed;
+  proceed.resolve();
+  assert.equal(await old, "set up");
+  const results = await next;
+  assert.equal(reads(), 4);
+  assert.equal(results.filter((result) => result === "set up").length, 1);
+  assert.equal(await prepare(), "kept");
+});
+
+test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });
+  const count = 6;
+  const { reads } = holdReads(t, count, () => true);
+  const all = await Promise.all(Array.from({ length: count }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
+  for (const environment of all) {
+    assert.equal(environment.output.stdout, "42\n");
+    environment.release();
+  }
+  assert.equal(reads(), 2, "the initial read and one after the first setup");
+});
+
+test("failed writes cannot keep a caller rereading the same damaged file", time, (t) => failedWrites(t, "read-only"));
+
+test("failed writes do not cause repeated reads of an older build's state", time, (t) => failedWrites(t, "read-only", "old build"));
+
+test("failed writes do not cause repeated reads of a state under the wrong key", time, (t) => failedWrites(t, "read-only", "wrong key"));
+
+test("fresh callers share a setup when writes resume after two failures", time, (t) => failedWrites(t, "new setup"));
+
+test("a late caller uses a third write that succeeds after two failures", time, (t) => failedWrites(t, "pending setup"));
+
+test("a late caller uses the remaining write even if the last setup to start finished first", time, (t) => failedWrites(t, "earlier setup"));
+
+test("a late caller uses another pool's file when all three writes fail", time, (t) => failedWrites(t, "another pool"));
+
+test("a late caller sees another pool's repair when the last write fails during its second read", time, (t) => failedWrites(t, "second read"));
+
+test("a read error during the second failure does not hide another pool's repair", time, (t) => failedWrites(t, "read error"));
+
+test("two failed opens during failed writes do not hide another pool's repair", time, (t) => failedWrites(t, "open errors"));
+
+test("two failed opens are enough when failed writes leave the file unchanged", time, (t) => failedWrites(t, "read-only", "unreadable"));
+
+async function failedWrites(
+  t: TestContext,
+  recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool" | "second read" | "read error" | "open errors",
+  state: "damaged" | "old build" | "wrong key" | "unreadable" = "damaged",
+) {
+  const duringRead = recovery === "second read" || recovery === "read error" || recovery === "open errors";
+  const { directory, get, start, program } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  if (state === "damaged" || state === "unreadable") truncateSync(file, bytes.length);
+  if (state === "old build") writeFileSync(program, "another build");
+  if (state === "wrong key") {
+    rmSync(file);
+    await get({ trustedCode: "other" });
+    renameSync(fileIn(directory), file);
+  }
+  utimesSync(file, 1, 1);
+  const service = start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  const { open, lstat, readdir } = files;
+  let joined = Promise.withResolvers<void>();
+  let writable = false;
+  let closed = Promise.withResolvers<void>();
+  const secondClosed = Promise.withResolvers<void>();
+  let counting = false;
+  let reads = 0;
+  const failures: (() => Promise<Prepared>)[] = [];
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (counting && path === file) joined.resolve();
+    return lstat(path, options);
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    if (writable) return readdir(path);
+    throw Object.assign(new Error("read-only directory"), { code: "EROFS" });
+  }) as typeof readdir);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path !== file) return handle;
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      setImmediate(closed.resolve);
+      if (counting && reads === 2) setImmediate(secondClosed.resolve);
+    };
+    if (counting) {
+      reads++;
+      // Both fresh callers must join each read before the corresponding write fails.
+      if (recovery === "new setup" && failures.length > 0) {
+        await joined.promise;
+        joined = Promise.withResolvers<void>();
+      }
+      if (reads <= 2) {
+        const replacing = duringRead && reads === 2;
+        if (replacing) {
+          // The caller holds the old handle until the other pool has replaced the file.
+          writable = true;
+          assert.equal(await get(), "set up");
+          writable = false;
+        }
+        await failures.shift()?.();
+        if ((replacing && recovery === "read error") || recovery === "open errors" || state === "unreadable") {
+          await handle.close();
+          throw Object.assign(new Error("cannot read the old file"), { code: "EIO" });
+        }
+      }
+      if (recovery === "new setup" && failures.length === 0) writable = true;
+    }
+    return handle;
+  });
+  const call = async () => {
+    closed = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<Prepared>();
+    const result = service.get(request, () => {
+      failures.push(finish);
+      started.resolve();
+      return done.promise;
+    });
+    await closed.promise;
+    function finish() {
+      done.resolve({ bytes, output });
+      return result;
+    }
+    return { started: started.promise };
+  };
+  const warnings = await warningsOf(async () => {
+    const first = await call();
+    await first.started;
+    const others = [await call(), await call()];
+    if (recovery !== "new setup" && !duringRead) others.push(await call());
+    await failures.shift()!();
+    await Promise.all(others.map((other) => other.started));
+    // Each open by this late caller now overlaps a different failed write.
+    if (recovery === "earlier setup") failures.reverse();
+    counting = true;
+    const prepare = () => get({}, () => {}, service);
+    if (recovery === "new setup") {
+      assert.deepEqual((await Promise.all([prepare(), prepare()])).sort(), ["kept", "set up"]);
+      assert.equal(await prepare(), "kept");
+    } else if (duringRead) {
+      assert.equal(await prepare(), "kept");
+      assert.equal(await prepare(), "kept");
+    } else {
+      const late = prepare();
+      // Complete the last writer independently of whether the late caller opens the file again.
+      await secondClosed.promise;
+      writable = recovery !== "read-only";
+      if (recovery === "another pool") {
+        assert.equal(await get(), "set up");
+        writable = false;
+      }
+      await failures.shift()!();
+      if (recovery !== "read-only") {
+        assert.equal(await late, "kept");
+        assert.equal(await prepare(), "kept");
+      } else {
+        assert.equal(await late, "set up");
+        assert.ok(reads <= 2, `the same file was opened ${reads} times`);
+        assert.equal(statSync(file).mtimeMs, 1000, "a rejected state was not used");
+      }
+    }
+  });
+  assert.equal(warnings.length, 1);
+}
+
+test("a write during a failed reread cannot make a caller wait for another setup", time, async (t) => {
+  const service = keeper(t).start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  const { open } = files;
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let missed = Promise.withResolvers<void>();
+  let pause = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return open(path, ...more);
+    if (pause) {
+      pause = false;
+      paused.resolve();
+      await resume.promise;
+    }
+    setImmediate(missed.resolve);
+    throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+  });
+  const call = async () => {
+    missed = Promise.withResolvers<void>();
+    const began = Promise.withResolvers<void>();
+    const end = Promise.withResolvers<Prepared>();
+    let started = false;
+    const result = service.get(request, () => {
+      started = true;
+      began.resolve();
+      return end.promise;
+    });
+    await missed.promise;
+    return { began: began.promise, started: () => started, finish: () => end.resolve({ bytes, output }), result };
+  };
+  const first = await call();
+  const slow = await call();
+  const fast = await call();
+  first.finish();
+  await Promise.all([first.result, slow.began, fast.began]);
+  // Both fallbacks are running. The next caller waits for the last one that started.
+  const waiting = await call();
+  pause = true;
+  fast.finish();
+  await Promise.all([fast.result, paused.promise]);
+  slow.finish();
+  await slow.result;
+  const later = await call();
+  await later.began;
+  resume.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const started = waiting.started();
+  later.finish();
+  waiting.finish();
+  await Promise.all([later.result, waiting.result]);
+  assert.ok(started, "the caller had already waited for the fast setup");
+});
+
+test("callers checking a missing file when setup fails share the next setup", time, async (t) => {
+  const { start, get } = keeper(t);
+  const service = start();
+  const begun = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Prepared>();
+  const previous = service.get(readPrepareOptions({ trustedCode: "one" }), () => {
+    begun.resolve();
+    return finish.promise;
+  });
+  await begun.promise;
+  const { open, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (String(path).endsWith(".state")) await resume.promise;
+    return open(path, ...more);
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path.endsWith(".state")) joined.resolve();
+    return lstat(path, options);
+  }) as unknown as typeof lstat);
+  const prepare = () => get({}, () => {}, service);
+  const next = Promise.all([prepare(), prepare()]);
+  await joined.promise;
+  finish.reject(new Error("setup failed"));
+  await assert.rejects(previous, /setup failed/);
+  resume.resolve();
+  assert.deepEqual((await next).sort(), ["kept", "set up"]);
+});
+
+test("equal calls still share a setup when the previous worker leaves no file", time, async (t) => {
+  const { program, start, get } = keeper(t);
+  const service = start();
+  const begun = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Prepared>();
+  const previous = service.get(readPrepareOptions({ trustedCode: "one" }), () => {
+    begun.resolve();
+    return finish.promise;
+  });
+  await begun.promise;
+  writeFileSync(program, "new worker");
+  const { missed } = holdReads(t, 2);
+  const prepare = () => get({}, () => {}, service);
+  const next = Promise.all([prepare(), prepare()]);
+  await missed;
+  finish.resolve({ bytes, output });
+  await previous;
+  assert.deepEqual((await next).sort(), ["kept", "set up"]);
+});
+
+test("close with cancellation ends both prepares during a shared read", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  (await prepare()).release();
+  const starts = watchStarts(t);
+  const read = overlapReads(t, fileIn(cacheDirectory));
+  const ended = [prepare(), prepare()].map((call) => assert.rejects(call, { code: "ISOTAPE_CLOSED" }));
+  await read.both;
+  const closed = isotape.close({ cancelRuns: true });
+  read.resume();
+  await Promise.all([...ended, closed]);
+  assert.equal(read.opens(), 1);
+  assert.equal(starts.length, 0);
+});
 
 test("a file that changes while it is read never gives other bytes than those that were checked", async (t) => {
   const { directory, get } = keeper(t);
@@ -354,16 +1764,254 @@ test("a file that changes while it is read never gives other bytes than those th
   }
 });
 
+test("a caller keeps the build it verified when the next worker takes its place", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const service = start();
+  const prepare = (trustedCode = "one") => get({ trustedCode }, () => {}, service);
+  assert.equal(await prepare(), "kept");
+  const { open } = files;
+  const opened = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let hashes = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) hashes++;
+    const handle = await open(path, ...more);
+    if (path === file) {
+      opened.resolve();
+      await resume.promise;
+    }
+    return handle;
+  });
+  const previous = prepare();
+  await opened.promise;
+  writeFileSync(program, "another build");
+  assert.equal(await prepare("two"), "set up");
+  resume.resolve();
+  const result = await previous;
+  assert.equal(await prepare("three"), "set up");
+  assert.equal(result, "kept");
+  assert.equal(hashes, 1);
+});
+
+test("a delayed caller keeps the build another caller verified during the shared read", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const move = () => {
+    copyFileSync(program, join(at, "copy"));
+    utimesSync(join(at, "copy"), 1, 1);
+    renameSync(join(at, "copy"), program);
+  };
+  move();
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  const file = fileIn(directory);
+  const read = holdFirst(t, file);
+  const { lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint) {
+      joined.resolve();
+      await resume.promise;
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  const first = prepare();
+  await read.opened;
+  const late = prepare();
+  await joined.promise;
+  read.resume();
+  assert.equal(await first, "kept");
+  move();
+  assert.equal(await prepare(), "kept");
+  resume.resolve();
+  assert.equal(await late, "kept");
+  assert.equal(await prepare(), "kept");
+  assert.equal(read.paths.filter((path) => path === program).length, 2);
+});
+
+test("a worker read error leaves the state read retry available after repair", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  writeFileSync(program, "another build");
+  const service = start();
+  const { open, lstat } = files;
+  const joined = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let checks = 0;
+  let reads = 0;
+  let hashes = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint) {
+      // Four callers share the first read. Three wait for the repair.
+      if (++checks === 3) joined[0]!.resolve();
+      if (checks === 5) joined[1]!.resolve();
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program && ++hashes === 1) throw Object.assign(new Error("worker read failed"), { code: "EIO" });
+    if (path === file) {
+      const read = reads++;
+      await joined[read]?.promise;
+      if (read === 1) throw Object.assign(new Error("state read failed"), { code: "EIO" });
+    }
+    return open(path, ...more);
+  });
+  const results = await Promise.all(Array.from({ length: 4 }, () => get({}, () => {}, service)));
+  assert.equal(results.filter((how) => how === "set up").length, 1);
+  assert.equal(reads, 3);
+});
+
+test("both hits after a worker move see the updated eviction time", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  utimesSync(file, 1, 1);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const service = start();
+  const { open, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  let opens = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file) joined.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === file && ++opens === 1) await joined.promise;
+    return open(path, ...more);
+  });
+  const prepare = async () => {
+    assert.equal(await get({}, () => {}, service), "kept");
+    return statSync(file).mtimeMs;
+  };
+  const times = await Promise.all([prepare(), prepare()]);
+  assert.equal(opens, 2);
+  assert.ok(!times.includes(1000), times.join());
+});
+
+test("a relocated worker and its state need only one descriptor at a time", time, async (t) => {
+  const { directory, at, program, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const file = fileIn(directory);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const { open } = files;
+  let state: Awaited<ReturnType<typeof open>> | undefined;
+  let openAtHash: number | undefined;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) openAtHash = state?.fd;
+    const handle = await open(path, ...more);
+    if (path === file) state = handle;
+    return handle;
+  });
+  assert.equal(await get(), "kept");
+  assert.equal(openAtHash, -1, "the state was closed before hashing the worker");
+});
+
+test("only the first hit after moving a worker needs to reopen the state", time, async (t) => {
+  const { directory, at, program, start, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const file = fileIn(directory);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const service = start();
+  const opened = watchOpens(t);
+  for (let i = 0; i < 3; i++) {
+    utimesSync(file, 1, 1);
+    assert.equal(await get({}, () => {}, service), "kept");
+    assert.notEqual(statSync(file).mtimeMs, 1000);
+  }
+  assert.equal(opened.filter((path) => path === program).length, 1);
+  assert.ok(opened.filter((path) => path === file).length <= 4, opened.join());
+});
+
+test("a file replaced during a worker check keeps its own eviction time", time, async (t) => {
+  const { directory, at, program, get } = keeper(t);
+  assert.equal(await get(), "set up");
+  const file = fileIn(directory);
+  const copy = join(at, "copy");
+  copyFileSync(program, copy);
+  renameSync(copy, program);
+  const { open } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) {
+      copyFileSync(file, copy);
+      utimesSync(copy, 1, 1);
+      renameSync(copy, file);
+    }
+    return open(path, ...more);
+  });
+  assert.equal(await get(), "kept");
+  assert.equal(statSync(file).mtimeMs, 1000);
+});
+
+test("a worker read error does not retry the shared state read", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  const original = join(at, "original");
+  renameSync(program, original);
+  symlinkSync(original, program);
+  await get();
+  const file = fileIn(directory);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  rmSync(program);
+  writeFileSync(program, "a different build");
+  const { open, lstat } = files;
+  const opened = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let opens = 0;
+  let hashes = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) {
+      hashes++;
+      throw Object.assign(new Error("cannot read the worker"), { code: "EIO" });
+    }
+    const handle = await open(path, ...more);
+    if (path === file && ++opens === 1) {
+      opened.resolve();
+      await joined.promise;
+    }
+    return handle;
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file) joined.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  const warnings = await warningsOf(async () => {
+    const first = prepare();
+    await opened.promise;
+    rmSync(program);
+    symlinkSync(original, program);
+    assert.deepEqual(await Promise.all([first, prepare()]), ["set up", "kept"]);
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(opens <= 2, `${opens} state opens`);
+  assert.equal(hashes, 2, "one worker check and one attempt to save the setup");
+});
+
 test("the program of the worker is only read if it is another file than the last time", async (t) => {
-  const { at, program, get } = keeper(t);
+  const { at, directory, program, get } = keeper(t);
   assert.equal(await get(), "set up");
   const opened = watchOpens(t);
   assert.equal(await get(), "kept");
   assert.equal(opened.length, 1);
+  const file = fileIn(directory);
+  utimesSync(file, 1, 1);
   copyFileSync(program, join(at, "copy"));
   renameSync(join(at, "copy"), program);
   assert.equal(await get(), "kept");
   assert.equal(opened.filter((path) => path === program).length, 1);
+  assert.notEqual(statSync(file).mtimeMs, 1000, "the same build at another location still used the state");
 });
 
 test("nothing is kept if the worker was replaced during the setup, and the service sees the new one", async (t) => {

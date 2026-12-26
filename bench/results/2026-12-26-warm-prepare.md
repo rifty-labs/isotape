@@ -1,0 +1,164 @@
+# Overlapping calls of `prepare` with the file already there
+
+One pool on Linux x64, Node 24.16.0, the same release worker (V8 15.8.62.113-rusty) and machine on both sides.
+The setup leaves 750,000 numbers and prints one line. Its file was 6,409,128 bytes. These are counts only.
+
+| Calls together | Pieces read before → after | Bytes read before → after | State buffers before → after | Bytes held before → after | Distinct outputs on both sides |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 7 → 7 | 6,409,128 → 6,409,128 | 1 → 1 | 6,409,128 → 6,409,128 | 1 |
+| 16 | 112 → 7 | 102,546,048 → 6,409,128 | 16 → 1 | 102,546,048 → 6,409,128 | 16 |
+| 32 | 224 → 7 | 205,092,096 → 6,409,128 | 32 → 1 | 205,092,096 → 6,409,128 | 32 |
+
+The probe counts reads of the state file and sums the sizes of distinct backing buffers while all the
+environments are live. It releases all but one and checks a run with the last. The number of reads depends on how
+many calls overlap. The file size depends on the worker and the file system.
+
+Each caller joining a read checks the current file with one `lstat` so it can notice a replacement by
+another pool. The probe counted 0, 15 and 31 such checks respectively, up from zero. If the identity has changed, the callers can share a second read. In a probe where
+31 joined after the first reader updated the file times, the 32 callers used 61 metadata checks and
+14 pieces in two buffers. After another identity change a caller reads independently. A shared read
+that fails can also check for the file and retry once. The original read checks its open handle as before, now with full-size file numbers.
+Each pool with a cache adds a map, each read a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
+Equal calls share one small record until the last one ends. It counts successful writes separately from
+completed setups. A failed write prompts one fresh check for another pool's file. Repeated failed
+writes by the same worker do not each make that caller read the damaged file again.
+Only if several setups overlap does the pool allocate a set to track the earlier ones until they end.
+After two checks of a damaged file, each further failed write that overlaps the lookup can cost
+a metadata check. The caller reads a replacement in full, including one left by another pool.
+When the second write failed during the second read, a two-pool probe counted four starts and
+the next cache hit returned the other pool’s saved output. The same held for an I/O error during that read.
+Only a state accepted for the requested key and build has its eviction time updated. With three
+overlapping failed writes, a late caller opened a 6.4 MB state from an older build twice and read
+14 pieces, down from four opens and 28 pieces before this correction. An intact file under the
+wrong key gave the same counts.
+
+A changed worker is checked after closing the state file. With one file descriptor free and an
+identical worker installed at a new inode, the hit succeeded. Each independent read before the first hash finishes
+can reopen the state once to check its identity and update its eviction time. Four staggered
+reads took eight opens and one hash. Callers sharing a read wait for the same update.
+For 32 sequential hits after a move, the state took 33 opens and 33 handle checks, up from 32 of
+each. Both versions read the state 32 times and the program once. When checking the worker failed
+for one caller, the other caller could still use the shared state. The two callers together took
+two state opens, down from three before this correction.
+
+Callers that saw the same worker share a record of its identity and, when needed, its hash.
+A delayed caller can use a check that finished while it waited. Moving an identical worker twice
+during four hits took two program opens, down from five and one extra setup on `db473078`.
+A caller keeps the build it already verified. When another worker replaced a moved worker during
+a hit, that hit kept the saved output and the program took one open instead of four. A worker
+read error followed by an error reading the repaired state took one setup for four callers,
+down from four. The worker error leaves the retry of the state read available.
+
+With an unreadable state and one transient failure opening its replacement, eight callers got one
+setup and one output, down from eight of each on `db473078`. That took four state opens instead
+of three when the calls shared the old read, and ten instead of nine when they arrived separately.
+For each group the extra open was one retry of the replacement. With a link at the state path
+and one failure opening the replacement, eight callers also shared one setup and one output.
+This took three open attempts, up from two on `781c0f22`, which ran eight setups. The link
+was never followed. With all state opens failing even before a file exists, six synchronized
+callers still made only two attempts in total.
+
+After the pool saves a file, even one waiting caller can retry a failed read once. With two
+callers, a link and one error opening the replacement, there was one setup and one output
+instead of two of each on both main and `a97af405`. This took three opens, up from two on
+`a97af405`. With eight callers and a truncated state, delaying six metadata checks left one
+caller to read the repair. Again one extra open (four instead of three) avoided a second setup.
+The retry after a successful write needs no extra metadata check.
+
+With four cold calls and two successive changes to the eviction time, the last caller had
+to read the saved file independently. When that open failed, the group made five open
+attempts and ran one setup, versus four attempts and two setups on `1bbb1c43`. Both made
+six metadata checks. When the retry also failed, the same five attempts left one setup. The last caller
+used the result of the local write.
+
+With two warm calls, the second caller joined just after the first updated the eviction time.
+One error opening the file again took three open attempts and no setup, versus two attempts
+and one setup on `a301d57b`. Both callers got the saved output. The same held when the
+second caller could not check the file name. A second error still stopped at three attempts
+and the last caller ran its own setup.
+
+Two failed opens can overlap two failed writes. Before trying an unreadable file again,
+the caller checks its identity so it can notice a replacement during the open. In a two-pool
+probe with real permission errors, the late caller and the next hit used the other pool’s
+repair. This took eight state open attempts, five name checks and three attempts to write,
+versus seven, zero and four on `cc6ca0cd`, which overwrote that repair. With no replacement
+the probe still took six opens in total and added five name checks. In a separate test with
+three failed writes, the late caller tried the unchanged file twice, down from three times.
+
+When an unreadable state disappeared after seven callers had seen it, a transient error
+opening its replacement took four opens and one setup for all eight callers. On `66c8a037`
+two opens led to eight setups with distinct outputs. Both runs made 13 name checks.
+
+The pool remembers the file that prompted setup. If the setup had no handle after an open
+error, an arriving caller checks the name before opening it. With a failed local write and one
+failed open of another pool’s repair, six opens and two setups kept that repair. On `66c8a037`
+five opens and three setups overwrote it. Starting with an empty directory took no name checks
+on either revision. With an unreadable file it took two, up from one.
+
+When the other pool saved its repair before the old open error arrived, `b29ed602` still
+overwrote it. Delivering the local write failure before or after that error took one or two
+name checks respectively. Both orders now take two checks and keep the repair, even with
+the first check delayed. Eight callers arriving during setup with an empty directory still
+used two opens and 14 name checks on both revisions.
+
+With two callers sharing an open error, a failed local write and a transient error reading
+a second pool’s repair, the waiter and the next hit kept the repair. This took six opens,
+three name checks and two setups, versus five, two and three on `326f5db6`. Without a repair,
+the same probe took four opens and two setups on both versions, with one extra name check.
+
+When the state disappeared before any of seven joiners checked the name, the group made
+two open attempts and 14 name checks. On `326f5db6`, a second open error led to eight setups.
+Now the group uses one. If other calls for the key are still in progress when the
+pool saves a file, it keeps a reference to the private state bytes with a copy of the
+output fields and the number of calls in progress. A later write replaces that record.
+The last of those calls to finish releases it. New arrivals cannot use it or keep it
+alive. A single call needs no such record. This handoff copies no state bytes.
+
+A caller that saw a miss or shared a read failure still tries the saved file. If the
+open attempts fail, it can use the result of a write that overlapped the call, provided
+the worker and the latest write still match. Independent open errors alone do not
+qualify. Each caller gets its own output.
+
+With eight staggered cold calls and two permission errors opening the saved file,
+`91c9b509` started eight setups. Now the callers use one. Both versions made ten open
+attempts. When a previous worker saved a file while eight callers were already waiting
+on a new build, two errors opening the new file took nine setups on `91c9b509`. Now
+the group uses two, one for each build, in the same five open attempts. None of the
+eight got the previous build’s result. With one error both versions ran just one setup
+per build in both cases.
+
+With eight callers, the first setup saved the file but the next two opens got permission
+errors. The probe serialized opens after the write and restored read access after two
+denials. Starting with no file, a truncated file or an unreadable file gave the same
+result. Main started three setups in 15 open attempts. On `e987ab4c` the eight callers
+started eight setups. Now they start one and get the same result in eight separate output
+objects. On both PR revisions this took three opens in total with no file or a truncated
+file and four with an unreadable file.
+
+When a new caller joined a failed retry after the local write, the two callers that
+had waited for the write kept its result. The later caller had to run setup after
+three open errors. This took three opens and four name checks in total. With two
+errors the third open succeeded and all callers got the same result.
+
+With eight callers and delayed missing-file checks that finished together after the write,
+open attempts fell from four on `9d2a95cb` to two, name checks from 19 to 14 and setups
+from two to one. Delaying just one caller until the others had finished took three opens
+and one setup. If the file was missing and the local write failed too, the group made
+two open attempts instead of three and 15 name checks instead of 14. There was no saved
+result to share and all eight callers ran setup. With a repair by a second pool the same
+group kept the repair in four opens, again with one extra name check.
+
+Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
+If the header is large, each environment can still copy its state to let go of the header.
+
+To repeat from the repository root, use the same worker with the old and new TypeScript sources.
+
+```sh
+cargo build --release -p isotape-worker
+before=$(mktemp -d)
+git archive a8f09b30 packages/isotape | tar -x -C "$before"
+mkdir "$before/bench"
+cp bench/warm-prepare.ts "$before/bench/"
+node "$before/bench/warm-prepare.ts" "$PWD/target/release/isotape-worker"
+node bench/warm-prepare.ts "$PWD/target/release/isotape-worker"
+```
