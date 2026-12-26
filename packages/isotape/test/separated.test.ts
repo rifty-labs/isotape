@@ -1,4 +1,7 @@
-/** Who gets processes of its own after a process of all has come past the bound on its memory: docs/neighbours.md, "By the memory of the process". */
+/**
+ * Who gets processes of its own after a process of all has come past the bound on its memory, or was lost to a program that did not
+ * stop: docs/neighbours.md, "By the memory of the process" and "By a program that does not stop".
+ */
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";
@@ -254,5 +257,68 @@ test("a process of one tenant that says all had to go separates nobody", time, a
   t.after(() => pool.close(true));
   const result = await pool.run(readRunOptions({ tenant: "a", code: "" }));
   assert.equal(result.status, "limit");
+  assert.equal(pool.state.turns.separated.size, 0);
+});
+
+test("each tenant that loses a program in the process of all has processes of its own after that, and nobody else", time, async (t) => {
+  const { all, pool, run } = shared(t, "loses three");
+  const { separated } = pool.state.turns;
+  const [first, second, again, neighbour] = ["a", "b", "b", "neighbour"].map(run);
+  for (const { result } of [first!, second!, again!]) assert.equal((await result).status, "limit");
+  const lost = neighbour!.process()!;
+  assert.equal(separated.size, 2);
+  // At once, while the process is still there for the run in it.
+  const [own, others] = [run("a"), run("neighbour")].map(({ process }) => process()!);
+  assert.deepEqual([own!.isForOne, others!.isForOne], [true, false]);
+  assert.notEqual(others, lost, "it takes a run though it has lost a program");
+  neighbour!.abort.abort();
+  assert.equal((await neighbour!.result).status, "cancelled");
+  // And after it is gone.
+  await until(() => !all().includes(lost));
+  assert.ok(run("b").process()!.isForOne);
+  // Who proves to be harmless is free after a minute, also if it was two programs of one process.
+  const later = performance.now() + SOONEST_MS + 1000;
+  for (const tenant of ["a", "b"]) {
+    assert.ok(separated.has(numberOf(tenant), later));
+    separated.ranAlone(numberOf(tenant), true);
+    assert.ok(!separated.has(numberOf(tenant), later), tenant);
+  }
+});
+
+test("who loses a program with a process to itself is known, also if the run was cancelled", time, async (t) => {
+  const { all, pool, run } = shared(t, "loses a cancelled one");
+  const { separated } = pool.state.turns;
+  // The first time in a process of all, in which nobody else ever was.
+  for (const isForOne of [false, true]) {
+    const { result, process, abort } = run("a");
+    assert.equal(process()!.isForOne, isForOne);
+    await until(() => process()!.isReady);
+    abort.abort();
+    assert.equal((await result).status, "cancelled");
+    separated.ranAlone(numberOf("a"), true);
+    assert.ok(separated.has(numberOf("a"), performance.now() + SOONEST_MS + 1000), "it is free after a minute");
+    await until(() => all().length === 0);
+  }
+});
+
+for (const name of ["loses one, and is too full", "is too full, and loses one"]) {
+  test(`one process does not count twice for a tenant: ${name}`, time, async (t) => {
+    const { pool, run } = shared(t, name);
+    const { separated } = pool.state.turns;
+    const tenants = ["a", "b", "c"];
+    for (const { result } of tenants.map(run)) assert.equal((await result).status, "limit");
+    assert.equal(separated.size, 3);
+    const later = performance.now() + SOONEST_MS + 1000;
+    for (const tenant of tenants) {
+      separated.ranAlone(numberOf(tenant), true);
+      assert.ok(!separated.has(numberOf(tenant), later), tenant);
+    }
+  });
+}
+
+test("a process of one tenant that loses a program separates nobody", time, async (t) => {
+  const pool = new Pool(readPoolOptions({}), starterOf("goes on"));
+  t.after(() => pool.close(true));
+  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "" }))).status, "limit");
   assert.equal(pool.state.turns.separated.size, 0);
 });

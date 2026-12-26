@@ -277,7 +277,7 @@ export class Pool implements Owner, HeldOwner {
     this.update();
   }
 
-  allHaveToGo(tenants: Iterable<number>): void {
+  separate(tenants: Iterable<number>): void {
     if (this.#options.shared) this.#turns.separated.add(tenants);
   }
 

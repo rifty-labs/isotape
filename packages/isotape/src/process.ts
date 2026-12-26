@@ -161,11 +161,15 @@ export interface Owner extends HeldOwner {
   /** The process takes no more runs, since now or before, or `wornBy` is set. Those in it may still end. */
   leaving(process: WorkerProcess): void;
   /**
-   * The process holds too much memory, and all its runs have to stop. It is one of all tenants. `tenants`: whoever has ever had a run
-   * in it, as `numberOf` has them, for whoever filled it may be gone. Said once.
+   * These tenants, as `numberOf` has them, are to be kept from the others for a while. Either a program of theirs did not stop,
+   * and the process is lost to it. Or the process holds too much memory, and all its runs have to stop: then it is whoever has
+   * ever had a run in it, for whoever filled it may be gone. Once for each tenant.
    */
-  allHaveToGo(tenants: Iterable<number>): void;
-  /** A run of this tenant is over, and no other was ever in its process. `isWell`: that did not come near the bound on its memory. */
+  separate(tenants: Iterable<number>): void;
+  /**
+   * A run of this tenant is over, and no other was ever in its process. `isWell`: that did not come near the bound on its memory,
+   * and the program is not lost.
+   */
   ranAlone(tenant: string, isWell: boolean): void;
   /** Its `busyUntil` or its `isEnding` is another one now. */
   moved(): void;
@@ -228,6 +232,8 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   #wasNearBound = false;
   /** It has said so of all its runs. */
   #allHaveToGo = false;
+  /** Tenants of programs that did not stop here, as `numberOf` has them. */
+  readonly #haveLost = new Set<number>();
   /** Runs it was ever given. */
   #given = 0;
   /** Also those that were taken back before they were sent. */
@@ -725,20 +731,26 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   #ended(run: Run, message: Extract<WorkMessage, { readonly type: "ended" }>): void {
     const { type } = message.outcome;
     if (type === "no-room" || type === "not-begun") return this.#sentAway(run, type === "no-room");
+    const { stays: goesOn, makesForms, clearsUp } = message;
+    // Both before its end reaches the service, which may start the next run of any of them then.
     if (message.outcome.type === "limit" && message.outcome.limit === "process-memory-of-all" && !this.#allHaveToGo) {
       this.#allHaveToGo = true;
-      // Before its end reaches the service, which may start the next run of any of them then.
-      this.#owner.allHaveToGo(this.#everSent.values());
+      this.#owner.separate([...this.#everSent.values()].filter((tenant) => !this.#haveLost.has(tenant)));
+    }
+    const own = this.#tenants.get(run.request.tenant)!.own;
+    // In a process of all, a program that has not stopped by its end is lost, and this process with it: docs/protocol.md, "Leaving".
+    if (goesOn && !this.#allHaveToGo && !this.#haveLost.has(own)) {
+      this.#haveLost.add(own);
+      this.#owner.separate([own]);
     }
     run.end(message, this.#given === 1);
     // One that was stopped for working memory or machine code was chosen for what it had itself, so nobody has to be kept from it.
-    const isWell = !this.#wasNearBound && !(type === "limit" && message.outcome.limit === "process-memory-of-all");
-    // In a process of all it is known who filled it if nobody else was ever there. And one that was cancelled, or never began, has
+    const isWell = !goesOn && !this.#wasNearBound && !(type === "limit" && message.outcome.limit === "process-memory-of-all");
+    // In a process of all it is known who did it if nobody else was ever there. And one that was cancelled, or never began, has
     // proved nothing.
     if (isWell ? this.isForOne && ["ok", "error", "limit"].includes(type) : this.isForOne || this.#everSent.size === 1) {
       this.#owner.ranAlone(run.request.tenant, isWell);
     }
-    const { stays: goesOn, makesForms, clearsUp } = message;
     if (goesOn || makesForms || clearsUp) {
       this.#staying.set(run.id, { tenant: run.request.tenant, goesOn, makesForms, clearsUp, since: performance.now(), places: [] });
     }

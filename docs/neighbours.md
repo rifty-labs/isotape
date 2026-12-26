@@ -336,11 +336,28 @@ busy so that it does not stop when told, or fill its memory in one step. The pro
 that need more than the 10 seconds left are `'lost'`, see [Limits](api.md#programs-that-do-not-stop). No run waits for
 its thread: if that is not back one second after the stop, all next runs go to a new process. The others in the old one
 have 10 seconds to finish, but for [some cases](#by-programs-that-work-together); those that do not are `'lost'`. Those
-that have not begun go back to the queue. A tenant can do this again and again, and a program with a large full heap can
-do it without meaning to. Each time costs the others the start of a process, and a run that was handed back another
-turn.
+that have not begun go back to the queue. Each time costs the others the start of a process, and a run that was handed
+back another turn.
 
-Which programs do that is under [Programs that do not stop](api.md#programs-that-do-not-stop).
+**After that its tenant is separated for a while:** each of its next runs gets a process of its own, which takes no
+other run. If it does the same there, it harms only itself. If several tenants lose a program in one process, each of
+them is separated, and nobody else is. So under one name a tenant can do this to the others twice in about eleven
+minutes, each time in the processes in which it already has runs then. Under new names it can do it again and again.
+
+- *For how long.* As [after a process that has too much memory](#by-the-memory-of-the-process): one minute, if one of
+  its runs in that time has had its process to itself, came to an end, and did stop. Else 10 minutes. Also 10 minutes,
+  from the last time, if it does it again within ten, or if nobody else was ever in that process.
+- *What it costs.* Each of its runs waits for the start of a process, and compiles its program anew, which counts for
+  its `cpuMs` and `wallMs`. Its texts, prepared states and shared bytes are sent anew. It never waits for a process
+  because of this, and no run is lost for it.
+- *It can happen to a tenant that means no harm.* A program with a large full heap can need more than the second it has
+  to stop, and so can any program on a machine with too few processors. Rarely it is the doing of others: a program
+  that has to stop [gets its turn too late](memory.md#why-did-a-run-end-with-lost) beside others that collect garbage.
+  isotape cannot tell these from an attack.
+- *When nobody is separated.* If V8 finds an error in itself, or the system ends the process, all its runs are lost at
+  once, and nobody knows whose doing that was.
+
+Which programs do not stop is under [Programs that do not stop](api.md#programs-that-do-not-stop).
 
 ### By programs that work together
 
