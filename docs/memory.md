@@ -579,14 +579,16 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   only three fit where four would. `buffersMiB` does not count that, but [the whole
   process](api.md#a-whole-process-has-a-bound) does: it has 512 MiB for this and all else that no limit knows. If a
   program keeps very many of them, take one large buffer and cut it into parts.
-- **There are limits for their number too, which only a very high `buffersMiB` can reach.** All buffers of up to 960 KiB
-  in a process have 12 GiB of addresses together. Of larger ones a program can have 8,192 at a time, or its part of
+- **There are limits for the addresses they take, too.** An honest program reaches them only with a very high `buffersMiB`.
+  All buffers of up to 960 KiB in a process have 12 GiB of addresses together. Of larger ones a program can have 8,192 at a time, or its part of
   that if others run in the same process and there are more than 4,096 in all. For one more it gets the same
   `RangeError`. What that means [for neighbours](neighbours.md#by-the-addresses-for-buffers).
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
-holds too: a run has about 300 of them, and a larger buffer two.
+holds too: a run has about 300 of them, a larger buffer or a WebAssembly memory two, and `malloc` some 25,000 when it has
+taken all it gets. By that count twenty programs in a process stay below it if each takes the most it can of everything.
+With far more at once they could reach it, and then the process ends.
 
 ## What is working memory?
 
