@@ -199,6 +199,24 @@ test("a run is one message there and one back, in one write", time, async (t) =>
   assert.deepEqual(take(), { sent: ["start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
 });
 
+test("a run costs a message more if its program holds much at its end, and only then", time, async (t) => {
+  const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
+  const take = watch(t);
+  // A text of its own for each, so that none makes a form.
+  const holds = (mib: number) => run("a", { code: `globalThis.all = new Uint8Array(${mib} << 20); export default ${mib};` });
+  await holds(12);
+  assert.deepEqual(take().received, ["hello", "ended"]);
+  await holds(17);
+  const received: string[] = [];
+  await until(() => {
+    received.push(...take().received);
+    return received.length > 1;
+  });
+  assert.deepEqual(received, ["ended", "back"]);
+  await holds(1);
+  assert.deepEqual(take(), { sent: ["text", "start"], received: ["ended"], writes: 1, tenants: [numberOf("a")] });
+});
+
 test("a new tenant's first run in a spare process that is up is sent in one write, and its next one too", time, async (t) => {
   const { run } = open(t, { maxProcesses: 2 });
   const take = watch(t);
@@ -232,7 +250,8 @@ test("answers of 2 MiB together cost one message, which says that the program ha
   const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
   const calls = async (times: number, size: number) => {
     await run("a", { code, input: times, host: { get: () => "x".repeat(size) } });
-    return take().received.filter((kind) => kind !== "call" && kind !== "hello");
+    // A program that still holds an answer of 16 MiB when it ends costs a `back` too, now or later: see the test for that.
+    return take().received.filter((kind) => !["call", "hello", "back"].includes(kind));
   };
   const none = () => run("a", { code, input: 0, host: { get: () => 1 } });
   await none();

@@ -177,6 +177,34 @@ test("a setup that failed is not kept", time, async (t) => {
   assert.deepEqual(readdirSync(cacheDirectory), []);
 });
 
+test("equal calls at the same time run the setup once, and each has its own environment", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape, run } = open(t, { cacheDirectory });
+  const starts = watchStarts(t);
+  const prepare = (trustedCode: string) => isotape.prepare({ trustedCode });
+  const one = "console.log('once'); globalThis.x = Math.random()";
+  const [first, second, other] = await Promise.all([prepare(one), prepare(one), prepare(`${one} + 1`)]);
+  assert.equal(starts.length, 2);
+  assert.equal(second.output.stdout, "once\n");
+  first.release();
+  const [x, y] = await Promise.all([second, other].map((environment) => run("a", { code: "export default x", environment })));
+  assert.ok((valueOf(x!) as number) < 1 && (valueOf(y!) as number) >= 1);
+});
+
+test("a call that waited for an equal one that left no file sets up by itself, and has its own error", time, async (t) => {
+  const { start, get } = keeper(t);
+  const service = start();
+  const mistakes = [new Error("first"), new Error("second"), new Error("third")];
+  const setUp = t.mock.fn((mistake: Error) => Promise.reject(mistake));
+  const calls = mistakes.map((mistake) => service.get(readPrepareOptions({ trustedCode: "one" }), () => setUp(mistake)));
+  const ends = await Promise.allSettled(calls);
+  assert.deepEqual(ends.map((end) => end.status === "rejected" && end.reason), mistakes);
+  assert.equal(setUp.mock.callCount(), 3);
+  // Nobody waits for them any more.
+  assert.equal(await get({}, () => {}, service), "set up");
+  assert.equal(await get({}, () => {}, service), "kept");
+});
+
 test("another setup is another environment", async (t) => {
   const { directory, get } = keeper(t);
   const others: Partial<PrepareOptions>[] = [
