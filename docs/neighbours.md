@@ -507,7 +507,9 @@ without any bad intent too, such as after a program with a very large module is 
 
 Which tenant is named depends on the reason. isotape keeps two sums for each: the pieces that it **holds**, because its programs
 fill them or because they are kept for what it is making, and the pieces that it has **wasted**, opened beyond what its programs
-needed. What it holds goes with its programs, and what it has wasted counts until the process ends.
+needed. What it holds goes with its programs. What it has wasted stays, but is never more than all that is open in the process: isotape looks at that
+each time a program has made something, and forgets the rest. So an old sum goes when the pieces are closed, and no program can have
+it forgotten while its pieces are open.
 
 - **A module or an instance has found no room:** the tenant that has more of both than all others together. What was asked for just then does
   not count, since the program has got nothing.

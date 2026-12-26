@@ -266,6 +266,7 @@ impl Mine {
             amount.holds = amount.holds + fills - filled - promised;
             amount.wasted += opened.saturating_sub(needed);
         });
+        with(Amounts::forget_what_is_closed);
         !is_worn_out && open > most_open()
     }
 
@@ -510,20 +511,48 @@ fn whole(places: usize) -> usize {
 struct Amount {
     /// What its programs fill, and what their calls can still open that have begun. As long as they are there.
     holds: usize,
-    /// What its calls have opened beyond what their places need. As long as the process is there.
+    /// What its calls have opened beyond what their places need, but no more than is open: see [`Amounts::forget_what_is_closed`].
     wasted: usize,
 }
 
-static AMOUNTS: Mutex<Option<HashMap<u32, Amount>>> = Mutex::new(None);
+#[derive(Default)]
+struct Amounts {
+    /// Each tenant that has any.
+    of: HashMap<u32, Amount>,
+    /// Nobody has wasted more.
+    most_wasted: usize,
+}
+
+static AMOUNTS: Mutex<Option<Amounts>> = Mutex::new(None);
 
 fn change(tenant: u32, act: impl FnOnce(&mut Amount)) {
     with(|amounts| {
-        let amount = amounts.entry(tenant).or_default();
+        let amount = amounts.of.entry(tenant).or_default();
         act(amount);
+        amounts.most_wasted = amounts.most_wasted.max(amount.wasted);
         if *amount == Amount::default() {
-            amounts.remove(&tenant);
+            amounts.of.remove(&tenant);
         }
     });
+}
+
+impl Amounts {
+    /// Nobody can have wasted more than is open now. The rest of it was closed, and is forgotten.
+    ///
+    /// It does not ask whether more is open than programs need. Only what they say is known of that, and they can say too much: what a module
+    /// needs counts until its program ends, also if the module is gone. So one could have its waste forgotten while it is open.
+    fn forget_what_is_closed(&mut self) {
+        // Under the lock: whoever has added something to its waste had opened that before, so this number has it.
+        let open = table::open();
+        if self.most_wasted <= open {
+            return;
+        }
+        self.most_wasted = open;
+        self.of.retain(|_, amount| {
+            amount.wasted = amount.wasted.min(open);
+            *amount != Amount::default()
+        });
+    }
 }
 
 /// The process is to be replaced. Whom to name for it: who has more than all others together of what `counts`, or 0 for nobody. `None` if that
@@ -533,13 +562,14 @@ fn wear_out(counts: impl Fn(&Amount) -> usize) -> Option<u32> {
         return None;
     }
     with(|amounts| {
-        let all: usize = amounts.values().map(&counts).sum();
-        let most = amounts.iter().find(|(_, amount)| counts(amount) > all / 2);
+        amounts.forget_what_is_closed();
+        let all: usize = amounts.of.values().map(&counts).sum();
+        let most = (amounts.of.iter()).find(|(_, amount)| counts(amount) > all / 2);
         Some(most.map_or(0, |(&tenant, _)| tenant))
     })
 }
 
-fn with<T>(act: impl FnOnce(&mut HashMap<u32, Amount>) -> T) -> T {
+fn with<T>(act: impl FnOnce(&mut Amounts) -> T) -> T {
     // Others wait for the lock, and a program must not be lost with it.
     malloc::uncounted(|| {
         let mut amounts = AMOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -713,7 +743,7 @@ mod tests {
 
     /// Each tenant with what it holds and what it has wasted.
     fn amounts() -> Vec<(u32, usize, usize)> {
-        let mut amounts: Vec<_> = with(|amounts| amounts.clone())
+        let mut amounts: Vec<_> = with(|amounts| amounts.of.clone())
             .into_iter()
             .map(|(tenant, amount)| (tenant, amount.holds, amount.wasted))
             .collect();
@@ -1072,6 +1102,58 @@ mod tests {
         assert!(wastes.have_returned(2));
         assert_eq!(amounts(), [(1, 73, 0), (2, 0, 66)]);
         assert_eq!(Mine::wears_out(), Some(2));
+    }
+
+    /// A process can live for long, and what was open once can be closed since.
+    #[test]
+    fn waste_that_is_closed_is_forgotten() {
+        if !is_alone("wasm_places::tests::waste_that_is_closed_is_forgotten") {
+            return;
+        }
+        let wastes = |tenant, before, after| {
+            let mine = Mine::default();
+            has_open(before);
+            assert_eq!(mine.begin(tenant, Call::instance(100)), Ok(()));
+            has_open(after);
+            mine.have_returned(tenant);
+            mine.go(tenant);
+        };
+        for _ in 0..10 {
+            wastes(1, 0, 31);
+        }
+        // Each time all was closed before, but nobody has looked then.
+        assert_eq!(amounts(), [(1, 0, 31)]);
+        // Another one looks when only 2 are open.
+        wastes(3, 1, 2);
+        assert_eq!(amounts(), [(1, 0, 2)]);
+        wastes(2, 2, 2 + 67);
+        assert_eq!(amounts(), [(1, 0, 2), (2, 0, 66)]);
+        assert_eq!(Mine::wears_out(), Some(2));
+    }
+
+    /// Its module is gone, and still counts as needed until the program ends. So that says nothing of what is wasted.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_can_make_others_forget_what_it_still_has_open() {
+        if !is_alone("wasm_places::tests::nobody_can_make_others_forget_what_it_still_has_open") {
+            return;
+        }
+        with_webassembly(|scope, memory| {
+            let tenant = memory.tenant();
+            change(tenant, |amount| amount.wasted = 40);
+            has_open(40);
+            evaluate(scope, HAVING);
+            evaluate(
+                scope,
+                "let large = new WebAssembly.Module(having(1000000)); large = undefined; 0",
+            );
+            scope.low_memory_notification();
+            assert!(segments(PLACES.load(Ordering::Relaxed)) > 100);
+            for _ in 0..3 {
+                evaluate(scope, "new WebAssembly.Module(having(1)); 0");
+            }
+            assert_eq!(amounts(), [(tenant, 122, 40)]);
+        });
     }
 
     /// It could hide as much as it says it has functions.
