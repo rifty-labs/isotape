@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crate::{engine, malloc, sys};
+use crate::{engine, malloc, priority, sys};
 
 /// V8 lets JavaScript use just under 1 MiB of it; the rest is for V8's own and our calls.
 pub(crate) const STACK_BYTES: usize = 4 * 1024 * 1024;
@@ -35,6 +35,7 @@ pub(crate) fn run(job: Job) -> io::Result<()> {
         .name("isotape-run".into())
         .stack_size(STACK_BYTES)
         .spawn(move || {
+            priority::give_way();
             if let Err(error) = sys::guard_stack() {
                 engine::die(format_args!("the system refused to guard a stack: {error}"));
             }

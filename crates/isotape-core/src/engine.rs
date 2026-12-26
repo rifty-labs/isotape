@@ -4,10 +4,11 @@ use std::cell::Cell;
 use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
+use std::{panic, thread};
 
 use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, heap, isolate, malloc, platform, wasm_places};
+use crate::{counts, heap, isolate, malloc, platform, priority, wasm_places};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -94,6 +95,26 @@ pub const V8_FLAGS: &[&str] = &[
 /// V8 then takes [`set_late_flag`], which closes them.
 const KEEP_FLAGS_OPEN: &str = "--no-freeze-flags-after-init";
 
+/// V8's own threads help to collect the garbage of programs, so they [give way](priority) as those do: else programs with large heaps
+/// take many turns from the service through them. They inherit that from the thread that starts them, and this one has to
+/// keep what it has.
+fn start_platform() {
+    let start = || {
+        priority::give_way();
+        v8::V8::initialize_platform(platform::new());
+    };
+    let started = thread::Builder::new()
+        .name("isotape-start".into())
+        .stack_size(256 * 1024)
+        .spawn(start)
+        .map(|thread| thread.join());
+    match started {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => panic::resume_unwind(why),
+        Err(error) => die(format_args!("a thread cannot start: {error}")),
+    }
+}
+
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
 static UNCOUNTED_MALLOC: AtomicBool = AtomicBool::new(false);
@@ -117,12 +138,14 @@ pub fn allow_uncounted_malloc() {
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
     configure(flags, || {
-        v8::new_default_platform(platform::threads(), false).make_shared()
+        v8::V8::initialize_platform(
+            v8::new_default_platform(platform::threads(), false).make_shared(),
+        );
     });
 }
 
 /// The platform is apart because ours counts pages: that is isotape's own work.
-fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
+fn configure(flags: &[&str], start_platform: fn()) {
     // Before the platform, which starts V8's threads.
     if !malloc::cache_per_thread() {
         die(
@@ -142,7 +165,7 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
-    v8::V8::initialize_platform(platform());
+    start_platform();
     v8::V8::initialize();
     if flags.contains(&KEEP_FLAGS_OPEN) {
         set_late_flag();
@@ -196,7 +219,8 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
         heap::get_ready();
-        configure(V8_FLAGS, platform::new);
+        priority::remember();
+        configure(V8_FLAGS, start_platform);
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
@@ -395,7 +419,7 @@ mod tests {
                 set_up(V8_FLAGS);
             } else {
                 // Without the thread of our own that `start` adds.
-                configure(V8_FLAGS, platform::new);
+                configure(V8_FLAGS, start_platform);
             }
             println!("threads: {}.", threads() - before);
             return;

@@ -269,6 +269,25 @@ pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
     Ok((low, size))
 }
 
+/// The nice value of this thread. None if the system does not say.
+pub(crate) fn nice() -> Option<i32> {
+    // SAFETY: the pointer is to the number of the last error of this thread, which lives as long as that.
+    unsafe { *libc::__errno_location() = 0 };
+    // SAFETY: takes no pointers. 0 is this thread.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    // -1 is also a value.
+    let is_known = nice != -1 || io::Error::last_os_error().raw_os_error() == Some(0);
+    is_known.then_some(nice)
+}
+
+pub(crate) fn set_nice(nice: i32) -> io::Result<()> {
+    // SAFETY: takes no pointers. 0 is this thread.
+    match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::FileExt;

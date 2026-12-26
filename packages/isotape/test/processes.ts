@@ -99,6 +99,23 @@ function threads(id: number): string[] {
   }
 }
 
+/**
+ * The nice value of each thread of a process, by its name and id: the higher, the later its turn on a processor. Only on
+ * Linux, where each thread has its own.
+ */
+export function niceValues(id: number): { name: string; thread: number; nice: number }[] {
+  return readdirSync(`/proc/${id}/task`).flatMap((thread) => {
+    try {
+      const [, name, rest] = /^\d+ \((.*)\) (.*)$/s.exec(readFileSync(`/proc/${id}/task/${thread}/stat`, "utf8"))!;
+      // The state is the 3rd field of the file, this the 19th.
+      return [{ name: name!, thread: Number(thread), nice: Number(rest!.split(" ")[19 - 3]) }];
+    } catch (error) {
+      if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code!)) throw error;
+      return []; // It ended meanwhile.
+    }
+  });
+}
+
 /** On macOS no program of the system says the names, only a call: `proc_pidinfo` in `libproc.h`. */
 const THREADS = `
 import ctypes, sys

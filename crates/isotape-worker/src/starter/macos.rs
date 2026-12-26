@@ -81,6 +81,11 @@ impl WorkerGroups {
     }
 }
 
+/// Nothing gives way here: see `priority.rs` in isotape-core.
+pub fn may_give_way() -> io::Result<()> {
+    Ok(())
+}
+
 /// The machine is all there is here.
 pub fn sees_limits() -> io::Result<()> {
     Ok(())

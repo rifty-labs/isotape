@@ -143,11 +143,17 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
         );
         end(&why);
     }
+    // In the lock, which workers inherit.
+    let may_give_way = system::may_give_way();
     let level = for_tests.get(1).map(PathBuf::from);
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits, groups)
+        .and_then(|()| match &may_give_way {
+            Ok(()) => Ok(()),
+            Err(error) => starter.tell_gap("priority", error),
+        })
         .and_then(|()| starter.work(orders, ended));
     match worked {
         Ok(()) => {

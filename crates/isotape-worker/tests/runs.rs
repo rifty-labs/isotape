@@ -1131,8 +1131,22 @@ fn without_the_lock_nothing_runs() {
 
     let mut command = command();
     // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
-    unsafe { command.pre_exec(refuse_seccomp) };
+    unsafe { command.pre_exec(|| refuse(libc::SYS_seccomp)) };
     assert_refuses(command);
+}
+
+/// The starter has told the service. Also the threads of programs then have their turn as all others.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn programs_run_where_the_system_does_not_let_them_give_way() {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = command();
+    // SAFETY: as above.
+    unsafe { command.pre_exec(|| refuse(libc::SYS_setpriority)) };
+    let mut service = Service::with(command);
+    service.run(&Job::new("export default 1")).assert_value("1");
+    service.close().assert_quiet();
 }
 
 /// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
@@ -1425,7 +1439,7 @@ fn assert_unblocks_sigsys(status: &std::path::Path) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn refuse_seccomp() -> std::io::Result<()> {
+fn refuse(call: libc::c_long) -> std::io::Result<()> {
     const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter {
             code: code as u16,
@@ -1437,11 +1451,7 @@ fn refuse_seccomp() -> std::io::Result<()> {
     let mut steps = [
         // The number of the system call.
         step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-        step(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            1,
-            libc::SYS_seccomp as u32,
-        ),
+        step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, call as u32),
         step(
             libc::BPF_RET | libc::BPF_K,
             0,

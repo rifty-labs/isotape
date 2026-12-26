@@ -561,6 +561,21 @@ test("a service hears that its memory groups have no limit any more, with all of
   assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
 });
 
+test("a service hears once that the system gives its programs the same turn as itself, with what to do, and they run", time, async (t) => {
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const binary = script("says-priority", `echo '{"gap":"priority","why":"Operation not permitted (os error 1)"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3"`);
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_PRIORITY"]);
+  assert.match(warnings[0]!.message, /same right to the processor .* `setpriority`.* The system says: Operation not permitted \(os error 1\)\. More: docs\/api\.md, "Who has the processor first\?"\.$/);
+});
+
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
   // A service of its own, which may raise its number, and has two starters. A warning comes once for each process.
   const text = (name: string) => JSON.stringify(new URL(`../src/${name}.ts`, import.meta.url).href);

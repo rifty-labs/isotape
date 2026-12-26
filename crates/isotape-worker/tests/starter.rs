@@ -1387,6 +1387,21 @@ fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
     }
 }
 
+/// A container or a systemd unit may refuse the call. Programs then have the same turn on a processor as the service, which hears of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
+    let before = || refuse(libc::SYS_setpriority, 0, libc::PRIO_PROCESS);
+    let mut starter = Starter::under(before, WORKER, YES, &[]);
+    assert_eq!(
+        starter.line(),
+        r#"{"gap":"priority","why":"Operation not permitted (os error 1)"}"#
+    );
+    for number in 1..=2 {
+        starter.start(number);
+    }
+}
+
 /// Of a program that nobody may read, such as this copy, the system gives the files in `/proc` to root.
 #[cfg(target_os = "linux")]
 #[test]

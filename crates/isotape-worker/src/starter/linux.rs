@@ -53,6 +53,25 @@ fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
     Ok(half_of(&all))
 }
 
+/// Whether the system lets a thread change its own priority. The threads of programs make this call when they start, and go on if it is
+/// refused: they inherit all that could refuse it from this process. Here nothing changes by it.
+pub fn may_give_way() -> io::Result<()> {
+    // SAFETY: the pointer is to the number of the last error of this thread, which lives as long as that.
+    unsafe { *libc::__errno_location() = 0 };
+    // SAFETY: takes no pointers. 0 is this thread.
+    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    let error = io::Error::last_os_error();
+    // -1 is also a value.
+    if own == -1 && error.raw_os_error() != Some(0) {
+        return Err(error);
+    }
+    // SAFETY: as above.
+    match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, own) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
 pub fn sees_limits() -> io::Result<()> {

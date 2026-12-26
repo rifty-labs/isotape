@@ -130,6 +130,7 @@ mod output;
 mod own_script;
 mod pages;
 mod platform;
+mod priority;
 mod process;
 mod program;
 mod run;

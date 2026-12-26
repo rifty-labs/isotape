@@ -67,7 +67,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "priority"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -364,13 +364,20 @@ const noGroups = {
   group:
     "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",
 };
-const isOfGroups = (gap: keyof typeof gaps | keyof typeof noGroups): gap is keyof typeof noGroups => gap in noGroups;
+const noPriority =
+  "The programs of isotape have the same right to the processor as your service here, so while they compute your service may have to wait longer for its turn, about three times as long with many of them. " +
+  "Let the service and its processes make the system call `setpriority`: in a systemd unit it is part of `@resources` for `SystemCallFilter=`";
+const isOfGroups = (gap: string): gap is keyof typeof noGroups => gap in noGroups;
 const warned = new Set<string>();
 
 /** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
-function warn(gap: keyof typeof gaps | keyof typeof noGroups, why: string): void {
+function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority", why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
+  if (gap === "priority") {
+    process.emitWarning(`${noPriority}. The system says: ${why}. More: docs/api.md, "Who has the processor first?".`, { code: "ISOTAPE_NO_PRIORITY" });
+    return;
+  }
   if (isOfGroups(gap)) {
     process.emitWarning(`${noGroups[gap]}. Why: ${why}. What to change: docs/memory.md, "A memory group for each worker process".`, {
       code: "ISOTAPE_NO_MEMORY_GROUPS",
