@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use isotape_sandbox::Rules;
+
 use super::{NO_ROOM_TO_CHECK, NotShown, WORKS, wait};
 
 /// How often it looks how much memory each worker has.
@@ -174,6 +176,10 @@ impl FirstToEnd {
     }
 }
 
+/// Tells a worker that the rules of its sandbox come first on descriptor 0. To make them takes longer than all else that it does
+/// before its first program.
+pub const RULES: Option<&str> = Some("--rules");
+
 /// The process that says whether this macOS ends a process for what the sandbox forbids: `isotape-worker check`. It stands
 /// between this one and that: what it has to do with other processes ends with it, before any worker is used. Dropped, it is
 /// ended.
@@ -190,15 +196,26 @@ impl Checker {
         Some(Self(program.and_then(|program| {
             Command::new(program)
                 .arg("check")
+                .args(RULES)
                 .env_clear()
                 // As for a worker: Ctrl+C is not for it.
                 .process_group(0)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 // Not that of the starter: the service waits until everybody has closed it, and shows its last line.
                 .stderr(Stdio::null())
                 .spawn()
         })))
+    }
+
+    /// It tries out the rules that the workers have.
+    pub fn hear(&mut self, rules: &Rules) {
+        if let Ok(checker) = &mut self.0
+            && let Some(input) = checker.stdin.take()
+        {
+            // If it has ended, `verdict` says so.
+            let _ = rules.send(input);
+        }
     }
 
     /// Waits until it has said that all is well. Whatever else it says or does is a reason to use no worker.
@@ -270,7 +287,10 @@ impl Drop for Checker {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn a_worker_may_have_half_of_the_machine() {
@@ -293,5 +313,27 @@ mod tests {
         child.wait().unwrap();
         let error = super::memory_of(child.id()).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    /// Otherwise it would take the rest of them from what the service sends.
+    #[test]
+    #[expect(clippy::zombie_processes, reason = "`send_rules` waits for it")]
+    fn a_worker_that_does_not_get_all_rules_ends() {
+        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        for size in [1024, 1] {
+            while ours.write(&[7; 1024][..size]).is_ok() {}
+        }
+        // It ends with its input.
+        let cat = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut worker = super::super::Process::new(cat.id());
+        let rules = super::Rules::receive(&[1, 0, 0, 0, 7][..]).unwrap();
+        let sent = super::super::send_rules(&rules, &mut worker, &ours);
+        assert_eq!(sent.unwrap_err().kind(), ErrorKind::WouldBlock);
+        let end = worker.try_wait().unwrap().expect("it goes on");
+        assert_eq!(end.signal(), Some(libc::SIGKILL));
     }
 }

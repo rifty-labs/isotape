@@ -11,6 +11,7 @@ import { readValue, writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 import { pattern, patternOf, Random } from "./protocol/random.ts";
 import { writeWorkerValue } from "./protocol/worker-value.ts";
+import { skipRules } from "./skip-rules.ts";
 
 /** From so many bytes on an array has its place named in front of the value. */
 const LONG = 64 * 1024;
@@ -18,6 +19,7 @@ const LONG = 64 * 1024;
 const [, , seed] = process.argv;
 const { ppid } = process;
 const random = new Random(Number(seed) + process.pid);
+skipRules();
 const input = new Socket({ fd: 0, readable: true, writable: false });
 const output = new Socket({ fd: 1, readable: false, writable: true });
 for (const pipe of [input, output]) pipe.on("error", () => process.exit());

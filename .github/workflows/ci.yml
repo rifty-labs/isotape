@@ -105,6 +105,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - name: The image
+        run: packages/packaging/fetch-images.sh "$IMAGE"
       # What the C library does depends on the kernel too, and that is the one of the machine.
       - name: Which ones these are
         run: |

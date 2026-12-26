@@ -197,6 +197,8 @@ struct Starter {
     is_checked: bool,
     /// What shows it, if not this program.
     checker: Option<String>,
+    /// What every worker locks itself by, and the checker tries out. Made once, when the first of them are under way.
+    rules: Option<system::Rules>,
 }
 
 /// Why no worker may be used.
@@ -221,7 +223,7 @@ struct Order {
 }
 
 /// A worker, and the service's ends of its pipes.
-type Started = (Process, [OwnedFd; 3]);
+type Started = (Process, [UnixStream; 3]);
 
 /// The group it is in too, and why it got none of its own.
 type InGroup<Of = Started> = (io::Result<Of>, Option<system::Place>, Option<io::Error>);
@@ -303,6 +305,7 @@ impl Starter {
             answers: Vec::new(),
             is_checked: false,
             checker,
+            rules: None,
         }
     }
 
@@ -623,12 +626,12 @@ impl Starter {
             }
         }
         // Beside the first worker, and ready about as soon.
-        let checker = if self.is_checked {
+        let mut checker = if self.is_checked {
             None
         } else {
             system::Checker::start(self.checker.as_deref())
         };
-        let (spawned, place, no_group) = self.start(sort, file.as_ref())?;
+        let (mut spawned, place, no_group) = self.start(sort, file.as_ref())?;
         if let Some(error) = no_group {
             self.tell_gap("group", &error)?;
         }
@@ -639,8 +642,23 @@ impl Starter {
                 self.cannot_look(&error)?;
             }
         }
+        // They need them only when they have started, so the time to make them costs nothing.
+        let rules = self.rules.get_or_insert_with(system::Rules::make);
+        if let Some(checker) = &mut checker {
+            checker.hear(rules);
+        }
+        if let Ok((worker, [input, ..])) = &mut spawned
+            && let Err(error) = send_rules(rules, worker, input)
+        {
+            spawned = Err(error);
+        }
         // Also if there is no worker: the checker has to see its own processes end, and what it says is true for the next one.
         let is_shown = self.hear_checker(checker);
+        if (spawned.is_err() || !matches!(is_shown, Ok(true)))
+            && let Some(groups) = &mut self.groups
+        {
+            groups.ended(number);
+        }
         match spawned {
             Ok((mut worker, _)) if !matches!(is_shown, Ok(true)) => {
                 // It is in no list yet, and the service has not heard of it. The end comes at once.
@@ -675,7 +693,7 @@ impl Starter {
                         }
                         Err(error) => return Err(cannot_tell(&error)),
                     }
-                    self.under_way.push_back((number, end));
+                    self.under_way.push_back((number, end.into()));
                     message.clear();
                 }
                 Ok(None)
@@ -850,6 +868,7 @@ impl Starter {
             .arg("serve")
             .args(OPTIONS[usize::from(sort)])
             .args(file.map(|_| "--file"))
+            .args(system::RULES)
             .env_clear()
             .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")])
             // Ctrl+C in a terminal goes to the service, which may want to finish.
@@ -979,7 +998,7 @@ impl Starter {
 
 /// The service's ends of the three pipes of a worker, and its own. Nobody else has them, or will: they close by themselves where
 /// a program is started.
-fn pipes() -> io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
+fn pipes() -> io::Result<([UnixStream; 3], [OwnedFd; 3])> {
     // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
     let [input, output, errors] = [
         UnixStream::pair()?,
@@ -991,7 +1010,7 @@ fn pipes() -> io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
         ours.set_nonblocking(true)?;
     }
     Ok((
-        [input.0, output.0, errors.0].map(OwnedFd::from),
+        [input.0, output.0, errors.0],
         [input.1, output.1, errors.1].map(OwnedFd::from),
     ))
 }
@@ -1060,6 +1079,21 @@ fn allow_few_files() -> io::Result<impl FnMut() -> io::Result<()>> {
             _ => Err(io::Error::last_os_error()),
         },
     )
+}
+
+/// Before the service has this pipe, so they come first. A worker that did not get all of them ends here: it would take the
+/// rest from what the service sends.
+fn send_rules(rules: &system::Rules, worker: &mut Process, input: &UnixStream) -> io::Result<()> {
+    match rules.send(input) {
+        // It has ended, which is seen soon.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => {
+            worker.kill();
+            let _ = worker.wait();
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// One line, with a descriptor of ours beside it, which the service gets a copy of.

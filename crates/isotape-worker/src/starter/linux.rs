@@ -376,8 +376,28 @@ impl Checker {
         None
     }
 
+    pub fn hear(&mut self, _: &Rules) {
+        match *self {}
+    }
+
     pub fn verdict(self) -> Result<(), NotShown> {
         match self {}
+    }
+}
+
+/// Each worker makes its filter itself here, which takes next to nothing.
+pub struct Rules;
+
+/// Nothing tells a worker to wait for any.
+pub const RULES: Option<&str> = None;
+
+impl Rules {
+    pub fn make() -> Self {
+        Self
+    }
+
+    pub fn send(&self, _: impl io::Write) -> io::Result<()> {
+        Ok(())
     }
 }
 

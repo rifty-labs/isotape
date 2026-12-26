@@ -466,6 +466,14 @@ fn script(name: &str, text: &str) -> String {
     path.to_str().unwrap().into()
 }
 
+/// What a script that waits for a line does before that. On macOS the rules of the sandbox come first, behind their length. `dd`
+/// takes no byte more than it should.
+#[cfg(target_os = "macos")]
+const AFTER_THE_RULES: &str = "size=$(/bin/dd bs=1 count=4 2>/dev/null | /usr/bin/od -An -t u4)
+/bin/dd bs=1 count=$((size)) of=/dev/null 2>/dev/null\n";
+#[cfg(target_os = "linux")]
+const AFTER_THE_RULES: &str = "";
+
 #[test]
 fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
     let mut starter = Starter::new(WORKER);
@@ -1019,7 +1027,10 @@ os.read(0, 1)
 '"#;
     let cases = [("takes-memory", plain), ("hides-memory", hides)];
     for (name, takes) in cases {
-        let script = script(name, &format!("read line || exit\n{takes}"));
+        let script = script(
+            name,
+            &format!("{AFTER_THE_RULES}read line || exit\n{takes}"),
+        );
         let mut starter = Starter::with(&script, &["180", level.file()]);
         let stays = starter.start(1);
         // The first one has little, and is left alone at each level.
@@ -1061,7 +1072,10 @@ for _ in range(int(sys.argv[1]) - 1):
 os.write(1, b"up\n")
 os.read(0, 1)
 ' "$count""#;
-    let script = script("makes-threads", makes_threads);
+    let script = script(
+        "makes-threads",
+        &format!("{AFTER_THE_RULES}{makes_threads}"),
+    );
     let mut starter = Starter::new(&script);
     // 128, and 4 for its one run.
     let mut stays = starter.start(1);
@@ -1207,7 +1221,7 @@ ctypes.CDLL(None).syscall(SYS_exit, 0)
 #[test]
 fn a_worker_that_ended_by_itself_when_it_was_to_be_killed_did_not_end_for_its_memory() {
     let level = Level::new("just-over");
-    let script = script("just-ends", "read line\nexit 7");
+    let script = script("just-ends", &format!("{AFTER_THE_RULES}read line\nexit 7"));
     let mut starter = Starter::with(&script, &["0", level.file()]);
     let mut worker = starter.start(1);
     let mut asked = level.asked();
@@ -1223,7 +1237,10 @@ fn a_worker_that_ended_by_itself_when_it_was_to_be_killed_did_not_end_for_its_me
 #[test]
 fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
     let level = Level::new("over");
-    let script = script("ends-by-itself", "read line\nexit 7");
+    let script = script(
+        "ends-by-itself",
+        &format!("{AFTER_THE_RULES}read line\nexit 7"),
+    );
     // Any memory is too much.
     let mut starter = Starter::with(&script, &["0", level.file()]);
     let mut worker = starter.start_without_answers(1);
@@ -1427,6 +1444,37 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
     assert!(starter.line().contains("could not start: No such file"));
 }
 
+/// They are made once. What was tried out is what the workers have, and a worker has them before anything of the service.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_and_every_worker_get_the_same_rules_first() {
+    let level = Level::new("rules");
+    let heard = std::env::temp_dir().join(format!("isotape-heard-{}", std::process::id()));
+    let checker = script(
+        "checker-hears",
+        &format!("/bin/cat > '{}'; echo yes", heard.display()),
+    );
+    let worker = script("says-it-back", "exec /bin/cat");
+    let mut starter = Starter::with(&worker, &["400", level.file(), &checker]);
+    let mut rules = Vec::new();
+    isotape_sandbox::Rules::make().send(&mut rules).unwrap();
+    for (number, what) in [(1, 1), (2, 2), (3, 3)] {
+        starter.order(what, number);
+        let mut worker = starter.started(number);
+        worker.waiting("stdin").write_all(b"hello").unwrap();
+        drop(worker.pipes.remove("stdin"));
+        let mut said = Vec::new();
+        worker.waiting("stdout").read_to_end(&mut said).unwrap();
+        assert_eq!(said, [&rules[..], b"hello"].concat());
+        let ended = format!(r#"{{"ended":{number},"code":0,"signal":null}}"#);
+        assert_eq!(starter.line(), ended);
+    }
+    assert_eq!(fs::read(&heard).unwrap(), rules);
+    for file in [checker.into(), worker.into(), heard] {
+        fs::remove_file(file).unwrap();
+    }
+}
+
 /// The real checker, where a lock cannot work: inside another sandbox.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1440,6 +1488,24 @@ fn the_checker_says_why_the_sandbox_does_not_work() {
     let all = "(version 1)(allow default)";
     let said = check("/usr/bin/sandbox-exec", &["-p", all, WORKER, "check"]);
     assert!(said.contains("in a sandbox already"), "{said}");
+}
+
+/// The proof is about the rules that the workers have. These are of the right form, but no rules.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_tries_out_the_rules_that_it_was_sent() {
+    let mut checker = Command::new(WORKER)
+        .args(["check", "--rules"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let none = [&500_u32.to_le_bytes()[..], &[0; 500]].concat();
+    checker.stdin.take().unwrap().write_all(&none).unwrap();
+    let said = checker.wait_with_output().unwrap();
+    assert!(said.status.success(), "{said:?}");
+    let said = String::from_utf8(said.stdout).unwrap();
+    assert!(said.contains("macOS refused the rules"), "{said}");
 }
 
 /// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room. Once it
