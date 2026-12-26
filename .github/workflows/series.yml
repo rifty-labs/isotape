@@ -11,9 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         scenarios:
-          - empty,empty-after-pause,snapshot,function,function-after-pause,function-again,hot-functions,modules,value-there-and-back
-          - json-small,json-large,buffer-4k,buffer-1m,shared-bytes,heap-page,growing-array,growing-map,intl,wasm,host-call
-          - many-at-once,first-run,new-tenant,new-tenant-ready,memory-idle,memory-idle-all,memory-waiting,beside-30
+          - wasm,wasm-1000-functions
     timeout-minutes: 120
     env:
       RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda

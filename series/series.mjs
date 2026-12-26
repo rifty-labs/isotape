@@ -25,6 +25,18 @@ const calls = (count) => ({
 const sum = (shared) => ({ source: "export default (all) => JSON.stringify((all ?? []).reduce((sum, bytes) => sum + bytes[0], 0))", result: (shared * (shared + 1)) / 2, shared });
 const modules = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`m${i}`, `export const one${i} = (x) => x + ${i};`]));
 
+/** A module of 1000 functions that each give a number: one is exported and called. */
+const MANY_FUNCTIONS = `const leb = (n) => { const out = []; do { const low = n & 127; n >>>= 7; out.push(n ? low | 128 : low); } while (n); return out; };
+const section = (id, body) => [id, ...leb(body.length), ...body];
+const all = Array.from({ length: 1000 }, (_, i) => i);
+const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, ...section(1, [1, 96, 0, 1, 127]), ...section(3, [...leb(1000), ...all.map(() => 0)]),
+  ...section(7, [1, 1, 102, 0, ...leb(999)]), ...section(10, [...leb(1000), ...all.flatMap(() => [4, 0, 65, 7, 11])])]);
+`;
+const withModule = (count) => {
+  const { source, result } = loop("if (new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f() !== 7) throw new Error('another number')", count);
+  return { source: MANY_FUNCTIONS + source, result };
+};
+
 const SCENARIOS = {
   empty: { way: "run", program: EMPTY, warm: 30, take: 30 },
   "empty-after-pause": { way: "paused", program: EMPTY, warm: 30, take: 20 },
@@ -45,6 +57,7 @@ const SCENARIOS = {
   "growing-map": each(200_000, "(globalThis.kept ??= new Map()).set(i, i)"),
   intl: each(300, "new Intl.NumberFormat('de-DE', { minimumFractionDigits: i % 5 }).format(i)"),
   wasm: each(100, "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))"),
+  "wasm-1000-functions": { way: "paused", program: withModule(20), without: withModule(0), count: 20, take: 6 },
   "host-call": { way: "paused", callsHost: true, program: calls(3000), without: calls(0), count: 3000, take: 5 },
   "many-at-once": { way: "many", program: priceOrder, warm: 3, take: 5 },
   "first-run": { way: "first", program: ONE, warm: 3, take: 6 },
