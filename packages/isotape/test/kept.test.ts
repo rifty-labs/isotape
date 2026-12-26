@@ -432,7 +432,7 @@ test("a new call after a repair sees the new file even while another still reads
   await read.both;
   const opens = read.opens();
   read.resume();
-  await old;
+  assert.equal(await old, "kept");
   assert.equal(await fresh, "kept");
   assert.equal(opens, 2);
 });

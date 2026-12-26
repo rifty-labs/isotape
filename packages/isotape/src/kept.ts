@@ -91,9 +91,11 @@ export class Keeper {
     if (worker === undefined) return setUp();
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
+    // A repair can finish and leave the map while this call still reads the old file.
+    const repairing = this.#making.get(key);
     let found = await this.#find(file, key, worker);
     if (found !== undefined) return found;
-    const equal = this.#making.get(key);
+    const equal = this.#making.get(key) ?? repairing;
     if (equal !== undefined) {
       // Only once: a setup that takes long to fail would else keep all that are equal to it one after the other.
       await equal;
