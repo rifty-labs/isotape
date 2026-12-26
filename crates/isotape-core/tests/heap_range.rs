@@ -1456,7 +1456,7 @@ scenes! {
     }
 
     /// Texts of 135,000 characters fill half of their pieces, and those of 4000 move to new pages. Each program makes such
-    /// texts and drops them, again and again, inside of one call that does not end when it is told to.
+    /// texts inside of one call that does not end when it is told to: more than its heap has room for.
     fn stopped_programs_that_take_in_their_shares_again_and_again_leave_a_neighbour_its_room() {
         let fill = |mib: usize| format!("for (let i = 0; i < {mib} * 32; i++) {{
             const some = new Array(1000);
@@ -1477,11 +1477,11 @@ scenes! {
             const texts = (size, count) => new Array(count).fill('a'.repeat(size));
             const wave = texts(135_000, 150).concat(texts(4000, 20_000));
             for (const text of new Set(wave)) text.indexOf('b');
-            // Only functions of V8, so nobody looks for a stop between them. Each of these makes all texts of a wave again.
+            // Each of these makes all texts of a wave again. V8 looks for no stop from the first text of a wave to its last.
             const upper = call.bind(String.prototype.toUpperCase);
             const waves = new Array(10_000).fill(upper);
-            // It is inside of that call when it asks for the first one.
-            Object.defineProperty(waves, 0, {{ get() {{ host.go(); return upper }} }});
+            // V8 asks for this text inside of the first wave.
+            wave[0] = {{ toString() {{ host.go(); return 'a' }} }};
             await host.go(); return waves.forEach(call.bind(map, wave))", fill(85));
         let hostile: Vec<_> = (0..19).map(|_| Actor::start(128 * MIB, &code)).collect();
         let calls: Vec<_> = hostile.iter().map(|it| it.waits().unwrap()).collect();
@@ -1495,6 +1495,7 @@ scenes! {
             program.run.cancel();
         }
         let mut hostile: Vec<_> = hostile.into_iter().map(|it| (Some(it.run), it.says)).collect();
+        let all = hostile.len();
         // A thread that is said to be lost may still be at work.
         let (mut lost, mut rounds_after) = (0, 0);
         while rounds_after < 100 {
@@ -1516,8 +1517,7 @@ scenes! {
                 rounds_after += 1;
             }
         }
-        // V8 looks for a stop when a call of the host returns. So one that had just made its call can stop there.
-        assert!(lost > 9, "{lost} are lost");
+        assert_eq!(lost, all, "not all are lost");
     }
 
     /// V8 makes these pairs without a look at the order to stop. They are new objects first, in pages it has. It opens
