@@ -33,12 +33,18 @@ overlapping failed writes, a late caller opened a 6.4 MB state from an older bui
 wrong key gave the same counts.
 
 A changed worker is checked after closing the state file. With one file descriptor free and an
-identical worker installed at a new inode, the hit succeeded. The first hit can reopen the state
-once to check its identity and update its eviction time. The pool remembers the verified build.
+identical worker installed at a new inode, the hit succeeded. Each independent read before the first hash finishes
+can reopen the state once to check its identity and update its eviction time. Four staggered
+reads took eight opens and one hash. Callers sharing a read wait for the same update.
 For 32 sequential hits after a move, the state took 33 opens and 33 handle checks, up from 32 of
 each. Both versions read the state 32 times and the program once. When checking the worker failed
 for one caller, the other caller could still use the shared state. The two callers together took
 two state opens, down from three before this correction.
+
+A caller keeps the build it already verified. When another worker replaced a moved worker during
+a hit, that hit kept the saved output and the program took one open instead of four. A worker
+read error followed by an error reading the repaired state took one setup for four callers,
+down from four. The worker error leaves the retry of the state read available.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 

@@ -95,6 +95,8 @@ export class Keeper {
     const worker = await this.#lookAtWorker();
     // `setUp` will say what is wrong with it.
     if (worker === undefined) return setUp();
+    // Keep the build we verified for this worker even if another caller sees a new worker.
+    const knownBuild = this.#hashed?.worker === worker ? this.#hashed.value : undefined;
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
@@ -114,7 +116,7 @@ export class Keeper {
         const found: Prepared | string | undefined | null =
           miss !== null && !this.#isCancelled && (await stateIdentity(file)) === miss
             ? miss
-            : await this.#find(file, key, worker, retry);
+            : await this.#find(file, key, worker, knownBuild, retry);
         if (found === null) failed = true;
         else if (typeof found === "object") return found;
         // A successful write can replace the file even while we check a previous repair.
@@ -135,7 +137,7 @@ export class Keeper {
         waited = (await making) === worker;
         miss = rechecked && pending.writes === writes ? found : null;
       }
-      const made = this.#make(directory, file, key, worker, setUp);
+      const made = this.#make(directory, file, key, worker, knownBuild, setUp);
       ours = made.then(
         () => worker,
         () => worker,
@@ -158,10 +160,10 @@ export class Keeper {
   }
 
   /** Sets up, and writes the file. */
-  async #make(directory: string, file: string, key: string, worker: string, setUp: () => Promise<Prepared>): Promise<Prepared> {
+  async #make(directory: string, file: string, key: string, worker: string, knownBuild: string | undefined, setUp: () => Promise<Prepared>): Promise<Prepared> {
     const settingUp = setUp();
     // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
-    const hashing = this.#build(worker);
+    const hashing = knownBuild ?? this.#build(worker);
     const prepared = await settingUp;
     try {
       const build = await hashing;
@@ -175,8 +177,7 @@ export class Keeper {
     return prepared;
   }
 
-  async #read(file: string, key: string, worker: string, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
-    const knownBuild = this.#hashed?.worker === worker ? this.#hashed.value : undefined;
+  async #read(file: string, key: string, worker: string, knownBuild: string | undefined, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
     const reading = this.#reading.get(file);
     if (reading === undefined) {
       const current = {
@@ -206,31 +207,40 @@ export class Keeper {
     if (shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
-    if (current !== null && shareReplacement) return this.#read(file, key, worker, retryFailure, false);
+    if (current !== null && shareReplacement) return this.#read(file, key, worker, knownBuild, retryFailure, false);
     return read(file, key, worker, knownBuild);
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
-  async #find(file: string, key: string, worker: string, retry: boolean): Promise<Prepared | string | undefined | null> {
+  async #find(file: string, key: string, worker: string, knownBuild: string | undefined, retry: boolean): Promise<Prepared | string | undefined | null> {
     if (this.#isCancelled) return undefined;
+    let source;
     try {
-      const source = await this.#read(file, key, worker, retry);
-      if (!source?.found) return source?.identity;
-      const { found } = source;
-      // Hashing a changed worker needs its own descriptor. The shared read has already closed
-      // the state, and a worker error here belongs only to callers checking this worker.
-      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return source.identity;
-      if (!source.used && !this.#isCancelled) {
-        source.used = true;
-        await touchIfUnchanged(file, source.identity).catch(() => {});
-      }
-      // The bytes stay private and never change. The service can change its copy of the output.
-      return { bytes: found.state, output: { ...found.head.output } };
+      source = await this.#read(file, key, worker, knownBuild, retry);
     } catch (error) {
-      // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
       if (isOfSystem(error)) return null;
       throw error;
     }
+    if (!source?.found) return source?.identity;
+    const { found } = source;
+    // The state is closed before hashing. If the worker cannot be read, the identity of
+    // the state is still known and we have not used up a retry of the state read.
+    if (found.head.worker !== worker) {
+      let build = knownBuild;
+      if (build === undefined) {
+        try {
+          build = await this.#build(worker);
+        } catch (error) {
+          if (!isOfSystem(error)) throw error;
+        }
+      }
+      if (build === undefined || found.head.build !== build) return source.identity;
+    }
+    if (source.used !== true && !this.#isCancelled) {
+      await (source.used ||= touchIfUnchanged(file, source.identity).catch(() => {}));
+    }
+    // The bytes stay private and never change. The service can change its copy of the output.
+    return { bytes: found.state, output: { ...found.head.output } };
   }
 
   /** Changes whenever somebody writes to the file or puts another in its place: nobody can set the time of the last change. */
@@ -340,7 +350,7 @@ async function read(path: string, key: string, worker: string, knownBuild: strin
     // Only a hit counts as a use. A changed worker must pass its build check first.
     const used = found.head.worker === worker || (knownBuild !== undefined && found.head.build === knownBuild);
     if (used) await touch(file);
-    return { identity, found, used };
+    return { identity, found, used: used as boolean | Promise<void> };
   } finally {
     await file.close();
   }

@@ -1244,6 +1244,102 @@ test("a file that changes while it is read never gives other bytes than those th
   }
 });
 
+test("a caller keeps the build it verified when the next worker takes its place", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const service = start();
+  const prepare = (trustedCode = "one") => get({ trustedCode }, () => {}, service);
+  assert.equal(await prepare(), "kept");
+  const { open } = files;
+  const opened = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let hashes = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program) hashes++;
+    const handle = await open(path, ...more);
+    if (path === file) {
+      opened.resolve();
+      await resume.promise;
+    }
+    return handle;
+  });
+  const previous = prepare();
+  await opened.promise;
+  writeFileSync(program, "another build");
+  assert.equal(await prepare("two"), "set up");
+  resume.resolve();
+  const result = await previous;
+  assert.equal(await prepare("three"), "set up");
+  assert.equal(result, "kept");
+  assert.equal(hashes, 1);
+});
+
+test("a worker read error leaves the state read retry available after repair", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  writeFileSync(program, "another build");
+  const service = start();
+  const { open, lstat } = files;
+  const joined = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let checks = 0;
+  let reads = 0;
+  let hashes = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint) {
+      // Four callers share the first read. Three wait for the repair.
+      if (++checks === 3) joined[0]!.resolve();
+      if (checks === 5) joined[1]!.resolve();
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === program && ++hashes === 1) throw Object.assign(new Error("worker read failed"), { code: "EIO" });
+    if (path === file) {
+      const read = reads++;
+      await joined[read]?.promise;
+      if (read === 1) throw Object.assign(new Error("state read failed"), { code: "EIO" });
+    }
+    return open(path, ...more);
+  });
+  const results = await Promise.all(Array.from({ length: 4 }, () => get({}, () => {}, service)));
+  assert.equal(results.filter((how) => how === "set up").length, 1);
+  assert.equal(reads, 3);
+});
+
+test("both hits after a worker move see the updated eviction time", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  utimesSync(file, 1, 1);
+  copyFileSync(program, join(at, "copy"));
+  renameSync(join(at, "copy"), program);
+  const service = start();
+  const { open, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  let opens = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file) joined.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === file && ++opens === 1) await joined.promise;
+    return open(path, ...more);
+  });
+  const prepare = async () => {
+    assert.equal(await get({}, () => {}, service), "kept");
+    return statSync(file).mtimeMs;
+  };
+  const times = await Promise.all([prepare(), prepare()]);
+  assert.equal(opens, 2);
+  assert.ok(!times.includes(1000), times.join());
+});
+
 test("a relocated worker and its state need only one descriptor at a time", time, async (t) => {
   const { directory, at, program, get } = keeper(t);
   assert.equal(await get(), "set up");
