@@ -629,7 +629,7 @@ in our count.
 | 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
 | [Shared bytes](api.md#shared-bytes) in a run | 1 |
 | The process itself, with V8's table of WebAssembly functions | 4,096 |
-| Kept free for what comes between two looks | 4,096 |
+| Kept free for what comes while programs stop, and between two collections | 4,096 |
 
 What `malloc` may take has its place from the start. When the rest has more than what is left beside that, the difference
 counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and this

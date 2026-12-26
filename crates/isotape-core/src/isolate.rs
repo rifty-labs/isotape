@@ -84,6 +84,8 @@ impl Watched {
         mappings::are_many()
             && self.tables.is_worth_a_collection()
             && !self.running.control.garbage.may_take_long()
+            // What it has goes with its isolate, and that comes sooner without a collection.
+            && !self.running.control.is_stopped()
     }
 
     /// V8 gets its limit back if it is done with what it had another for.
