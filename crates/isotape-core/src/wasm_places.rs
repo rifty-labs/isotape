@@ -1949,6 +1949,36 @@ mod tests {
         }
     }
 
+    /// V8 collects several times for one last try.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_finds_a_place_once_a_module_is_made() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_finds_a_place_once_a_module_is_made",
+            GC,
+        ) {
+            return;
+        }
+        let module = Call::module(1);
+        leave_room_for(module.opens + 1);
+        let neighbour = Mine::default();
+        assert_eq!(neighbour.begin(1, module), Ok(()));
+        let has_collected = Barrier::new(2);
+        let is_made = Barrier::new(2);
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                crate::heap::tests::has_kept_pages_given_back_after_a_module(|| {
+                    has_collected.wait();
+                    is_made.wait();
+                });
+            });
+            has_collected.wait();
+            this_thread_makes_none();
+            neighbour.have_returned(1);
+            is_made.wait();
+        });
+    }
+
     /// Else it would be stopped for what is nobody's.
     #[test]
     #[cfg(feature = "ptrcomp")]
