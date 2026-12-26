@@ -601,6 +601,16 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     }
     assert_eq!(group_of(workers[2].id), common);
     assert!(is_alive(&first));
+    // Nobody removes a group of that keeper before a next starter comes, and then only what is empty.
+    let places = [group_of(first.id), group_of(workers[0].id)];
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert!(starter.line().starts_with(r#"{"ended":1,"#));
+    assert!(places[0].exists());
+    let mut next = Starter::new(YES);
+    let other = next.start(1);
+    assert!(is_alive(&other));
+    assert_eq!(places.map(|place| place.exists()), [false, true]);
 }
 
 /// Kubernetes lets a pod have 250.
