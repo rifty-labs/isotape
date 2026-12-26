@@ -674,6 +674,10 @@ happens at them:
 4. 3,072 later all runs end with `'process-memory'`. [What that means for
    neighbours](neighbours.md#by-the-addresses-for-buffers).
 
+That is the order when the rest makes the marks come earlier. If it has less than its place and `malloc` has taken much, steps
+1, 3 and 4 come by what `malloc` has taken alone. Step 2 always goes by both together, so then it comes later, even
+after step 3, or not at all.
+
 In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8 keeps
 of its objects outside the heaps, and what is open of its heap. And what `malloc` has taken for its buffers since step 1,
 also if it has given these back: `malloc` keeps that for ever. Not looked at are what was taken before that, addresses for

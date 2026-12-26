@@ -54,9 +54,9 @@ static ROOM: AtomicIsize = AtomicIsize::new(isize::MAX);
 ///
 /// When it is not far to `most`, [`Outlet::worn_out`](crate::Outlet::worn_out) comes. Later all programs of the [tenant](crate::Program::tenant) that
 /// has the most mappings end with the limit `process-memory`, if there are others and it has more than a small equal part. After that programs get no more
-/// buffers but larger ones, and no more memories and WebAssembly modules. If that is not enough, all of them end before `most` is reached, with the same
-/// limit, or with `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the process when the system
-/// refuses it a mapping.
+/// buffers but larger ones, and no more memories and WebAssembly modules. (If most of it is `malloc`'s, small buffers can be refused before a tenant
+/// goes.) If that is not enough, all of them end before `most` is reached, with the same limit, or with `process-memory-of-all`
+/// [among strangers](crate::Program::among_strangers). Without this call V8 ends the process when the system refuses it a mapping.
 ///
 /// We count what is known to make mappings, with the most that it can cost, and about 4,000 for the process itself. If yours has more of its own, take them off
 /// `most`. Without the feature `ptrcomp` this does nothing. On macOS there is no such limit: do not call this there.

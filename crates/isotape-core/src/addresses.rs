@@ -238,21 +238,25 @@ fn allocate_of_the_rest(
     if is_refused() {
         return ptr::null_mut();
     }
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     if is_refused() {
         return ptr::null_mut();
     }
     let before = malloc::pool_kept();
     let block = get();
+    // A block of this size needs no more than one.
+    let has_opened_one = malloc::pool_kept() > before;
     if REFUSES_NOBODY.get() {
         // Not by the piece: of several that load at once, one could open them all, and have nothing left when it begins.
         (taken.of_the_rest).fetch_add(FOR_EACH + 2 * len, Ordering::Relaxed);
-        return block;
-    }
-    // A block of this size needs no more than one.
-    if malloc::pool_kept() > before {
+    } else if has_opened_one {
         taken.of_the_rest.fetch_add(PIECE, Ordering::Relaxed);
         mappings::takes_for_ever(heap::slot());
+    }
+    drop(turn);
+    if has_opened_one {
+        // It can have passed a mark, and nothing else may be counted for long.
+        say_if_new();
     }
     block
 }
@@ -1285,7 +1289,7 @@ pub(crate) mod tests {
         };
         // As if programs that are gone had left these.
         let reaches_the_mark = || {
-            while used() < A_TENANT_GOES {
+            while past_the_mark_for_a_tenant().is_none() {
                 mappings::come(100);
             }
             looks_twice();
@@ -1297,7 +1301,7 @@ pub(crate) mod tests {
             assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
         }
         // Until their isolates are gone. Whoever comes to the mark after that wakes the watchdog again.
-        while used() >= A_TENANT_GOES {
+        while past_the_mark_for_a_tenant().is_some() {
             std::thread::yield_now();
         }
         looks_twice();
@@ -1359,6 +1363,33 @@ pub(crate) mod tests {
         other.0.answer(2, crate::Answer::Failed);
         let said = other.1.recv().unwrap();
         assert!(said.contains("still here"), "{said}");
+    }
+
+    /// Else nobody would look for a tenant until something else is counted.
+    #[test]
+    fn a_small_buffer_that_passes_the_mark_for_a_tenant_wakes_the_watchdog() {
+        if !is_alone(
+            "addresses::tests::a_small_buffer_that_passes_the_mark_for_a_tenant_wakes_the_watchdog",
+        ) {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        mappings::no_more_fit();
+        pretend(A_TENANT_GOES - PIECE);
+        let taken = Taken::default();
+        assert_eq!(past_the_mark_for_a_tenant(), None);
+        let mut kept = Vec::new();
+        while past_the_mark_for_a_tenant().is_none() {
+            assert!(!IS_ASKED.load(Ordering::SeqCst));
+            let block = malloc::uncounted(|| allocate(&taken, 900_000, false));
+            assert!(!block.is_null());
+            kept.push(block);
+        }
+        assert!(IS_ASKED.load(Ordering::SeqCst));
+        for block in kept {
+            // SAFETY: `allocate` gave it for the same `taken` and length, and nobody uses it.
+            unsafe { free(&taken, block, 900_000) };
+        }
     }
 
     /// The one that has the most is not told that it was chosen, if the watchdog comes too late for a choice.
