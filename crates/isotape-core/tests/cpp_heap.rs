@@ -167,10 +167,10 @@ fn a_program_that_keeps_many_and_drops_more_goes_on() {
 /// What has outlived one collection can be garbage at the next.
 #[test]
 fn a_program_that_drops_what_it_kept_goes_on() {
-    for buffers in [600_000, 900_000] {
+    for buffers in [400_000, 600_000] {
         let body = format!(
             "{} kept.length = 0; {}",
-            keeps(1_600_000, SMALL),
+            keeps(1_400_000, SMALL),
             keeps(buffers, "new ArrayBuffer(0)")
         );
         assert_goes_on(256, &body);

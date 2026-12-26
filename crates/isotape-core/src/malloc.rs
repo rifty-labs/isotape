@@ -17,6 +17,9 @@
 //! others cost little, a filter in front of the table knows most of them, and the size of a small
 //! block comes from [a list](Sizes). They write nothing that another thread reads.
 //!
+//! What counts is all that a block takes, and that is more than the room in it: see [`source::takes`]. Of the smallest it is four times
+//! as much.
+//!
 //! **Two marks.** Past [`STOP_AT`] the watchdog stops the program, like one whose time is over.
 //! While V8 compiles, it does not look whether it should stop. If it goes on past [`LOSE_AT`],
 //! the hook never returns: see [`isolate::lose_in_malloc`]. It cannot refuse instead, V8 would end
@@ -213,7 +216,7 @@ fn left_by_tenant() -> HashMap<u32, usize> {
                             continue;
                         }
                         let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
-                        found.push((account.tenant, weight(scatter(entry.address), size)));
+                        found.push((account.tenant, weight_of(entry.address, size)));
                     }
                 }
             });
@@ -974,7 +977,12 @@ fn scatter_by(secret: u64, address: usize) -> u64 {
 /// Odd, and with its bits well mixed.
 const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// What a block counts for: 0 if it is not looked at.
+/// What the block at `address` counts for, with room for `size` bytes.
+fn weight_of(address: usize, size: usize) -> usize {
+    weight(scatter(address), source::takes(size))
+}
+
+/// What a block that takes `size` bytes counts for: 0 if it is not looked at.
 fn weight(scattered: u64, size: usize) -> usize {
     if size >= GRAIN {
         size
@@ -1268,7 +1276,7 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
         }
         None => source::size(block),
     };
-    let weight = weight(scatter(block.addr()), size);
+    let weight = weight_of(block.addr(), size);
     if weight == 0 {
         return;
     }
@@ -1342,7 +1350,7 @@ fn freed(block: *mut c_void) {
         return;
     }
     // Before the lock, which is a write to memory that other threads use: most blocks make none.
-    let weight = weight(scatter(block.addr()), source::size(block));
+    let weight = weight_of(block.addr(), source::size(block));
     if weight == 0 {
         return;
     }
@@ -2565,6 +2573,65 @@ mod tests {
         }
     }
 
+    /// Blocks of `asked` bytes that lie in the same memory, and how far one is from the next: what each takes.
+    #[cfg(feature = "ptrcomp")]
+    fn in_a_row(blocks: usize, allocate: impl Fn() -> *mut c_void) -> (Vec<*mut c_void>, usize) {
+        let mut blocks: Vec<_> = (0..blocks).map(|_| black_box(allocate())).collect();
+        blocks.sort_unstable();
+        let apart = blocks.windows(2).map(|two| two[1].addr() - two[0].addr());
+        let least = apart.min().unwrap();
+        (blocks, least)
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn we_know_what_a_block_takes() {
+        assert!(install() && cache_per_thread());
+        for asked in (0..GRAIN - 64).step_by(4) {
+            // SAFETY: plain use of `malloc` and `calloc`.
+            for allocate in [&|| unsafe { libc::malloc(asked) }, &|| unsafe {
+                libc::calloc(asked, 1)
+            }] as [&dyn Fn() -> *mut c_void; 2]
+            {
+                let (blocks, each) = in_a_row(300, allocate);
+                assert_eq!(source::takes(source::size(blocks[0])), each, "{asked}");
+                // SAFETY: each is from `malloc` or `calloc`, and freed once.
+                blocks
+                    .into_iter()
+                    .for_each(|block| unsafe { libc::free(block) });
+            }
+        }
+    }
+
+    /// The allocator keeps some bytes of its own in each block. A program that takes many small ones takes those too, and its tenant
+    /// has left as much if it ends without giving them back.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_pays_for_all_that_its_blocks_take() {
+        assert!(install());
+        const TENANT: u32 = 2_000_000_000;
+        for asked in [1, 16, 33, 100, 1000] {
+            let account = Arc::new(Account::of(TENANT));
+            let owner = Owner::enter(account.clone());
+            // SAFETY: plain use of `malloc`.
+            let (blocks, each) =
+                in_a_row(16 * MIB / asked.max(32), || unsafe { libc::malloc(asked) });
+            // Our list of them counts too.
+            let held = account.held() - blocks.capacity() * size_of::<*mut c_void>();
+            let real = blocks.len() * each;
+            assert!(
+                held.abs_diff(real) < real / 6,
+                "{asked}: {held} for {real}, {each} each"
+            );
+            drop(owner);
+            assert_eq!(left_by_tenant()[&TENANT], account.held(), "{asked}");
+            // SAFETY: each is from `malloc`, and freed once.
+            blocks
+                .into_iter()
+                .for_each(|block| unsafe { libc::free(block) });
+        }
+    }
+
     /// Of allocators that we do not have.
     #[test]
     #[cfg(feature = "ptrcomp")]
@@ -2624,11 +2691,12 @@ mod tests {
                 black_box(libc::realloc(block, size)).expose_provenance()
             })
         }
-        /// All of `size`, or nearly.
+        /// All of `size`, or nearly. A block takes up to a quarter more than was asked for.
         fn assert_holds(account: &Account, size: usize) {
             let held = account.held();
             let expected = BLOCKS * size;
-            assert!(held.abs_diff(expected) < expected / 4, "{size}: {held}");
+            let most = expected / 3 * 4;
+            assert!((expected / 4 * 3..most).contains(&held), "{size}: {held}");
         }
 
         assert!(install());
