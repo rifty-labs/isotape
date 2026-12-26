@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::allocator::Budget;
 use crate::{addresses, code, heap, malloc, mappings};
 
-/// Buffers of this kind that one program can have at a time. Each takes up to two memory
-/// mappings, and Linux often allows a process only 65,530.
+/// Buffers of this kind that one program can have at a time. Each takes [some mappings](FOR_A_BUFFER), and Linux often allows a process only
+/// 65,530.
 pub(crate) const MAX_BUFFERS: usize = 128;
 
 /// Addresses that one program can reserve: 1 TiB. A process has 128, and a

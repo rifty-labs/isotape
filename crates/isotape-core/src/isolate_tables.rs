@@ -45,23 +45,20 @@ unsafe extern "C" {
 const WORTH: usize = 128;
 
 /// What V8 calls back for has to be there for as long. This is in a slot of the isolate, and those go before the isolate does.
-struct CallsBack {
-    isolate: v8::UnsafeRawIsolatePtr,
-    tables: Rc<Tables>,
-}
+struct CallsBack(Rc<Tables>);
 
 impl CallsBack {
     fn data(&self) -> *mut c_void {
-        Rc::as_ptr(&self.tables).cast_mut().cast()
+        Rc::as_ptr(&self.0).cast_mut().cast()
     }
 }
 
 impl Drop for CallsBack {
     fn drop(&mut self) {
         // V8 closes the heap before the tables, and what came since the last look counts with the heap.
-        self.tables.looks();
+        self.0.looks();
         // SAFETY: the isolate drops its slots on its own thread, while it is still there.
-        let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(self.isolate) };
+        let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(self.0.isolate) };
         isolate.remove_gc_prologue_callback(looks, self.data());
         isolate.remove_gc_epilogue_callback(looks_at_what_is_left, self.data());
     }
@@ -69,6 +66,8 @@ impl Drop for CallsBack {
 
 /// Whoever lets programs run in an isolate keeps this for longer than that: only when the isolate is gone the mappings are, too.
 pub(crate) struct Tables {
+    /// Only for [`CallsBack`], which is there for as long as the isolate at the most.
+    isolate: v8::UnsafeRawIsolatePtr,
     /// How many bytes of each table are not open, and how many it has. In objects of V8's that are there as long as the isolate. The first is that
     /// of functions.
     free_bytes: [(NonNull<AtomicUsize>, usize); TABLES],
@@ -92,17 +91,15 @@ impl Tables {
             )
         };
         let table = Rc::new(Self {
+            // SAFETY: only `CallsBack::drop` uses it, and the isolate is there then.
+            isolate: unsafe { isolate.as_raw_isolate_ptr() },
             free_bytes,
             counted: Cell::new(0),
             functions: Cell::new(0),
             left: Cell::new(0),
         });
         table.looks_at_what_is_left();
-        let calls_back = CallsBack {
-            // SAFETY: only `CallsBack::drop` uses it, and the isolate is there then.
-            isolate: unsafe { isolate.as_raw_isolate_ptr() },
-            tables: table,
-        };
+        let calls_back = CallsBack(table);
         let data = calls_back.data();
         isolate.add_gc_prologue_callback(looks, data, v8::GCType::kGCTypeAll);
         isolate.add_gc_epilogue_callback(looks_at_what_is_left, data, FULL_COLLECTION);
@@ -112,7 +109,7 @@ impl Tables {
     pub(crate) fn of(isolate: &v8::Isolate) -> Rc<Self> {
         let calls_back = isolate.get_slot::<CallsBack>();
         let calls_back = calls_back.expect("every isolate of ours has it");
-        calls_back.tables.clone()
+        calls_back.0.clone()
     }
 
     /// Whether most of that for functions can be for some that are gone. What a collection costs stays in proportion to what the program has made.
@@ -239,6 +236,7 @@ mod tests {
     fn a_collection_is_worth_it_when_most_can_be_garbage() {
         let is_worth_it = |left: usize, open: usize| {
             let table = Tables {
+                isolate: v8::UnsafeRawIsolatePtr::null(),
                 free_bytes: [(NonNull::dangling(), 0); TABLES],
                 counted: Cell::new(0),
                 functions: Cell::new(open),

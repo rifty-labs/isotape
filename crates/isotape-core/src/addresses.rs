@@ -798,8 +798,8 @@ pub(crate) mod tests {
     struct Says(mpsc::Sender<String>);
 
     impl Outlet for Says {
-        fn call(&self, _: u32, _: &mut Vec<u8>) {
-            unreachable!("no host functions");
+        fn call(&self, call: u32, _: &mut Vec<u8>) {
+            self.0.send(format!("call {call}")).unwrap();
         }
         fn leaving(&self, why: Lost) {
             self.0.send(format!("leaving: {}", why.name())).unwrap();
@@ -1118,12 +1118,15 @@ pub(crate) mod tests {
                 wall_time: Duration::from_secs(60),
                 ..Limits::default()
             };
-            let program = Program::new(code).limits(limits).tenant(7);
+            let program = Program::new(code)
+                .limits(limits)
+                .tenant(7)
+                .host_function("rests");
             crate::start(program, Says(says.clone())).unwrap()
         };
         let hears = || said.recv().unwrap();
         crate::bound_mappings(65_530);
-        const UNTIL_REFUSED: &str = "export default async () => {
+        const TAKES: &str = "export default async (_, { rests }) => {
             const module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
             const takes = [
               () => new Uint8Array(5000),
@@ -1131,24 +1134,17 @@ pub(crate) mod tests {
               () => new WebAssembly.Memory({ initial: 1 }),
               () => new WebAssembly.Module(module),
             ];
-            const refused = (take) => { try { take() } catch (error) { return error.name } };
-            for (;;) {
-              if (refused(takes[0])) {
-                const large = new Uint8Array(3e6).fill(1);
-                return `${takes.map(refused)}, and ${large.length} bytes`;
-              }
-              const others = takes.slice(1).map(refused).join('');
-              if (others) return `too early: ${others}`;
-              await new Promise((done) => setTimeout(done, 5));
-            }
+            const takes_all = () => takes.map((take) => { try { take(); return 'has' } catch (error) { return error.name } });
+            await rests().catch(() => 0);
+            const first = takes_all();
+            await rests().catch(() => 0);
+            const large = new Uint8Array(3e6).fill(1);
+            return `${first}, then ${takes_all()}, and ${large.length} bytes`;
           }";
-        let _first = start("export default new Promise((done) => setTimeout(done, 2_000_000))");
-        let _second = start(UNTIL_REFUSED);
+        let _waits = start("export default (_, { rests }) => rests()");
+        let takes = start(TAKES);
         // One that has not begun by then would go back.
-        while crate::watchdog::how_many_wait() < 2 {
-            assert!(said.try_recv().is_err(), "one has ended");
-            std::thread::yield_now();
-        }
+        assert_eq!([hears(), hears()], ["call 1", "call 1"]);
         // What two programs have is some hundred. As if others had these.
         mappings::come(38_000);
         assert!(stage() == 0 && said.try_recv().is_err());
@@ -1160,9 +1156,13 @@ pub(crate) mod tests {
             said.starts_with("ended: \u{8}"),
             "one more has begun: {said}"
         );
+        takes.answer(1, crate::Answer::Failed);
+        assert_eq!(hears(), "call 2");
         mappings::come(12_000);
+        takes.answer(2, crate::Answer::Failed);
         let said = hears();
-        let all = "RangeError,RangeError,RangeError,RangeError, and 3000000 bytes";
+        let all =
+            "has,has,has,has, then RangeError,RangeError,RangeError,RangeError, and 3000000 bytes";
         assert!(said.contains(all), "{said}");
         // Also if they are gone at once, because whoever wanted them was refused.
         drop(mappings::Counted::new(3_000));

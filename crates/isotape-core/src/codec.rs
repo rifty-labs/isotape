@@ -824,8 +824,9 @@ impl<'s> Sink for Maker<'_, 's, '_> {
         let bytes = self.shared_bytes.get(id).ok_or(NoRoom::UnknownBytes)?;
         let view = shared_bytes::view(self.scope, bytes).map_err(|error| {
             if addresses::are_used_up() {
-                // As all programs have to by now, also if nobody watches this one yet.
+                // As all programs have to by now, also if nobody watches this one yet. None may take the refusal for an error of the host.
                 self.control.memory.stop_with_all();
+                return NoRoom::Heap;
             }
             NoRoom::Unmappable(error)
         })?;

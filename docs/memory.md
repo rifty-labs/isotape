@@ -647,7 +647,8 @@ with 64. It is less if `malloc` has taken much.
   make the marks come earlier.
 - **With much less than 65,530** processes are replaced early: below about 39,000 as soon as 64 programs run, below 27,000 with
   a single one. Below about 24,000 with 64 programs, or 12,000 with one, all runs end with `'process-memory'`, also with
-  `alone: true`, though it is not the program's doing. Raise it then.
+  `alone: true`, though it is not the program's doing. A [prepared environment](api.md#prepared-environment) fails with an error as soon as
+  processes are replaced early for a single run. Raise it then.
 - **If the worker cannot read the limit,** as in a service of systemd with `ProcSubset=pid`, it takes it for 65,530.
 - **What your service sends counts, too:** each run maps each of its shared bytes, so 50 runs with 700 each are enough to
   have the process replaced.
