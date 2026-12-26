@@ -193,7 +193,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
   isNoted = false;
   /** When its tenant had it and it was up. */
   since = performance.now();
-  /** If it is worn out: the tenant whose programs have left the most in V8, or have the most functions of WebAssembly, as `numberOf` has it. Not set if the process names nobody. */
+  /** If it is worn out: the tenant whose programs have left the most in V8, or have most of what is open for functions of WebAssembly, as `numberOf` has it. Not set if the process names nobody. */
   wornBy: number | undefined;
   readonly isForOne: boolean;
 

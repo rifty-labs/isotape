@@ -28,7 +28,7 @@ use crate::isolate;
 use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
-use crate::wasm_places::MAX_FUNCTIONS;
+use crate::wasm_places::{Call, MAX_FUNCTIONS, MAX_IMPORTS_AT_ONCE, Mine};
 use crate::{malloc, spare, wasm_size};
 
 /// What V8 calls the script below. A program sees it in `error.stack`.
@@ -93,28 +93,26 @@ static OPENER: OwnScript = OwnScript::new(
     }
     return read;
   };
-  // How many instances have begun and are not made yet.
+  // How many modules and instances have begun and are not made yet.
   let begun = 0;
   // The end of one that began inside another: V8 goes on with that, unless the program has to stop. Then somebody is about to
   // end it, and it stays here until then.
   const goOn = (() => {
     while (countTagOrAsk(false));
   });
-  const makeModule = ((args, newTarget) => {
-    if (args.length > 1) args[1] = readOptions(args[0], args[1]);
-    try {
-      return construct(Module, args, newTarget);
-    } finally {
-      if (begun > 0) goOn();
-    }
-  });
-  const makeInstance = ((args, newTarget) => {
+  // With nothing to count or ask it says that none goes on any more.
+  const make = ((what, args, newTarget) => {
     begun++;
     try {
-      return construct(Instance, args, newTarget);
+      return construct(what, args, newTarget);
     } finally {
       if (--begun > 0) goOn();
+      else countTagOrAsk();
     }
+  });
+  const makeModule = ((args, newTarget) => {
+    if (args.length > 1) args[1] = readOptions(args[0], args[1]);
+    return make(Module, args, newTarget);
   });
   // V8 adds the type right after it has read the last one of its parameters. So that is when it counts: what the program does
   // for the others can be long, and it may have to stop meanwhile.
@@ -141,7 +139,7 @@ static OPENER: OwnScript = OwnScript::new(
   const inFront = freeze({
     __proto__: null,
     construct: ((target, args, newTarget) => {
-      if (target === Instance) return makeInstance(args, newTarget);
+      if (target === Instance) return make(Instance, args, newTarget);
       if (target === Module) return makeModule(args, newTarget);
       return makeTag(args, newTarget);
     }),
@@ -165,10 +163,10 @@ static OPENER: OwnScript = OwnScript::new(
       if (imports !== undefined && Object(imports) !== imports) {
         throw new TypeError("WebAssembly.instantiate(): Argument 1 must be an object");
       }
-      if (isModule(source)) return makeInstance([source, imports], Instance);
+      if (isModule(source)) return make(Instance, [source, imports], Instance);
       const module = makeModule([source, options], Module);
       await undefined;
-      return { module, instance: makeInstance([module, imports], Instance) };
+      return { module, instance: make(Instance, [module, imports], Instance) };
     },
     validate(bytes, options = undefined) {
       let read;
@@ -478,13 +476,16 @@ unsafe extern "C" fn has_paid(context: v8::Local<v8::Context>, _: v8::Local<v8::
         .is_some_and(|gate| gate.paid.replace(false))
 }
 
-/// With `true` it counts a tag, or throws. With `false` it says whether the program has to stop. One function for both: each run
-/// has to make it.
+/// With `true` it counts a tag, or throws. With `false` it says whether the program has to stop. With nothing it hears that no module and no
+/// instance is being made any more. One function for all three: each run has to make it.
 fn count_tag_or_ask(
     scope: &mut v8::PinScope<'_, '_>,
     arguments: v8::FunctionCallbackArguments,
     mut result: v8::ReturnValue,
 ) {
+    if arguments.length() == 0 {
+        return have_returned(scope);
+    }
     let counts = arguments.get(0).is_true();
     let counted = match scope.get_slot::<Gate>() {
         Some(gate) if !counts => {
@@ -500,6 +501,31 @@ fn count_tag_or_ask(
     };
     if let Err(message) = counted {
         throw(scope, message);
+    }
+}
+
+/// The outermost constructor of a module or an instance has returned, and with it all that began in it.
+fn have_returned(scope: &mut v8::PinScope<'_, '_>) {
+    let Some(gate) = scope.get_slot::<Gate>() else {
+        return;
+    };
+    let memory = &gate.running.control.memory;
+    if !memory.table.have_returned(memory.tenant()) || memory.is_over() {
+        return;
+    }
+    let running = gate.running.clone();
+    // The program pays for that, whoever has opened them. It is once, or what is open and empty is closed after it.
+    scope.low_memory_notification();
+    wear_out(&running, Mine::wears_out());
+}
+
+/// The next programs get another process. What is on its way here can still begin.
+fn wear_out(running: &Running, by: Option<u32>) {
+    if let Some(by) = by {
+        malloc::uncounted(|| {
+            running.outlet.worn_out(by);
+            spare::keep_none();
+        });
     }
 }
 
@@ -562,13 +588,18 @@ impl Gate {
     }
 
     fn count_imports(&self, more: usize) -> Result<(), String> {
+        if more > MAX_IMPORTS_AT_ONCE {
+            return Err(format!(
+                "too many WebAssembly imports: one instance can have {MAX_IMPORTS_AT_ONCE}"
+            ));
+        }
         let imports = self.imports.get().saturating_add(more);
         if imports > MAX_IMPORTS {
             return Err(format!(
                 "too many WebAssembly imports: all instances of a program together can have {MAX_IMPORTS}"
             ));
         }
-        self.take_places(more)?;
+        self.begin(Call::instance(more))?;
         self.imports.set(imports);
         Ok(())
     }
@@ -580,31 +611,24 @@ impl Gate {
                 "too many WebAssembly functions: all modules of a program together can have {MAX_FUNCTIONS}"
             ));
         }
-        self.take_places(more)?;
+        self.begin(Call::module(more))?;
         self.functions.set(functions);
         Ok(())
     }
 
-    /// If it is refused, that is not for the bound of the program. So these do not count for it.
-    fn take_places(&self, more: usize) -> Result<(), String> {
+    /// If it is refused, that is not for the bound of the program. So its places do not count for it.
+    fn begin(&self, call: Call) -> Result<(), String> {
         let memory = &self.running.control.memory;
-        let taken = memory.places.take(memory.tenant(), more);
-        if let Some(tenant) = taken.worn_out_by {
-            // It may stay full for long. So the next ones get another process. What is on its way here can still begin: it finds places of
-            // its own.
-            malloc::uncounted(|| {
-                self.running.outlet.worn_out(tenant);
-                spare::keep_none();
-            });
-        }
-        if taken.is_refused {
+        if let Err(refused) = memory.table.begin(memory.tenant(), call) {
+            wear_out(&self.running, refused.worn_out_by);
             return Err(
                 "no room for more WebAssembly functions in this process. It takes no new programs now, so \
                  if this program is run again it gets another process"
                     .into(),
             );
         }
-        Ok(())
+        // It can have waited.
+        self.refuse_if_over()
     }
 
     /// `seen_as`: what stands for the same types in `Added::sections`.

@@ -180,7 +180,7 @@ Nothing to do if they are green. If one is red, begin here.
 | V8 compares its version, its flags and the length of the text before it takes a compiled form, and compiles the text if one is wrong | `form` in `own_script.rs` | `a_form_that_v8_refuses_costs_a_compile_and_no_run` in `own_script.rs` |
 | V8 takes no groups of imports, so the front of the section says how many a module has. Else a program can have more than we count | `imports` in `wasm_size.rs` | `v8_takes_no_groups_of_imports` in `isotape-worker/tests/wasm.rs` |
 | V8's table of WebAssembly functions has 128 MiB for the whole process, opens it in pieces of 64 KiB, and says at one place of its memory how much is not open. If that place is another, the process ends at its start and says so | `table` in `wasm_places.rs` | `we_read_what_v8_has_open` in `wasm_places.rs`, which also shows that a place has 8 bytes |
-| A module takes one place there for each function it defines (`InitializeCodePointerTableHandles` in `src/wasm/wasm-code-manager.cc`), an instance at most one for each import (`WasmWrapperHandle`). Two others take some: V8's C API for WebAssembly (`GetOrCreateHandleForNativeFunction`), which nobody uses here, and what begins a stack of its own (`WasmStackEntryWrapperCache`), which is behind a flag that is off. Else programs have more than we count, and only what V8 has open says so | `count_functions` and `count_imports` in `wasm.rs` | none: look for who calls `AllocateUninitializedEntry` and `AllocateAndInitializeEntry` of `WasmCodePointerTable` |
+| A module takes one place there for each function it defines (`InitializeCodePointerTableHandles` in `src/wasm/wasm-code-manager.cc`), an instance at most one for each import (`WasmWrapperHandle`). Two others take some: V8's C API for WebAssembly (`GetOrCreateHandleForNativeFunction`), which nobody uses here, and what begins a stack of its own (`WasmStackEntryWrapperCache`), which is behind a flag that is off. Else V8 can open more of the table than isotape has kept room for | `count_functions` and `count_imports` in `wasm.rs` | none: look for who calls `AllocateUninitializedEntry` and `AllocateAndInitializeEntry` of `WasmCodePointerTable` |
 | What V8 keeps for an imported function takes 80 bytes or more when the program is gone. Else the table of them can be larger than there is room for | `NOTE` in `malloc.rs` | `a_note_for_an_import_stays` in `run.rs` |
 | V8 compiles a function in brackets together with the script around it, so that the function that opens `WebAssembly` is in the form. Else each run compiles it, which takes some 25 µs | `OPENER` in `wasm.rs` | `the_form_has_all_that_opening_needs` in `wasm.rs` |
 | V8 shows a program neither a strict function nor its receiver, in `caller` or in a stack trace, and V8's own functions are strict. Else it would find V8's own `JSON.parse` behind ours | `json.rs` | `a_program_finds_no_way_to_those_of_v8` in `json.rs` |
@@ -247,10 +247,19 @@ Nothing to do if they are green. If one is red, begin here.
       | words 2, 3 and 4 of the subspace, and `SPACE` 6 | `allocation_granularity_`, `base_`, `size_` and the end of `VirtualAddressSpace` in `include/v8-platform.h` |
       | the seven words that `find` looks for | `whole_region_`, `region_size_in_pages_`, `max_load_for_randomization_`, `free_size_` and `page_size_` of `RegionAllocator` in `src/base/region-allocator.h`. It is in `VirtualAddressSubspace` in `src/base/virtual-address-space.h`, behind the reservation and a mutex |
 
-      Look also whether `FreeListRemoveRegion` still comes before `FreeListAddRegion` where a region is divided or put together: so the number can be too
-      small for a moment and never too large, and `take_shared` counts on that. And whether `TryAllocateSegment` and `FreeTableSegment` still take and give back whole segments there, and whether
-      `AllocateAlignedRegion` still finds a single free one between two that are open. A process does not start if the seven
-      words are not there.
+      A process does not start if the seven words are not there. Look also at these. No test sees them, and the sum in `fits` counts on them:
+
+      - V8 writes `free_size_` as a plain number under its own lock, and isotape reads it as an atomic without that lock. That is fine as long
+        as it is one aligned word and nobody writes to it twice at a time. The state of a region that `find` compares has four bytes.
+      - `FreeListRemoveRegion` comes before `FreeListAddRegion` where a region is divided or put together. So more can seem to be open for a
+        moment than is, and never less.
+      - `TryAllocateSegment` and `FreeTableSegment` take and give back whole segments there (`src/sandbox/segmented-table.cc`), and
+        `AllocateAlignedRegion` still finds a single free one between two that are open.
+      - V8 opens at most one segment for each place it takes (`AllocateUninitializedEntry`). `SweepSegments`, in each full collection, takes the
+        whole list of free places away for a while. So an instance can open as many segments as it has imports. A module takes its places in
+        one loop with nothing else in it (`InitializeCodePointerTableHandles`), and opens one more than it needs for each such collection
+        that falls into the loop: [`TO_SPARE`](../crates/isotape-core/src/wasm_places.rs) is there for those.
+      - `SweepSegments` closes the segments in which no place is taken, so that `low_memory_notification` gives them back.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced

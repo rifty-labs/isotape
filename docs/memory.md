@@ -613,7 +613,7 @@ GiB of all, past which programs are stopped.
 
 V8 also holds memory that isotape cannot count, such as its own tables. One is for the [functions of WebAssembly
 modules](api.md#webassembly), with 8 bytes for each: at most 10.5 MiB for one program with all its imports, and
-isotape sees to it that it never has all of its 128 MiB. For [the whole
+isotape sees to it that never all of its 128 MiB are open. For [the whole
 process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512 MiB there with all else. The largest that
 one program can fill is that of its JavaScript functions, with 32 bytes for each on x64 and 16 on arm64. Three million functions took 94 MiB there on
 x64, beside some 440 MiB of the heap. So a program can have about a fifth more than `heapMiB` in that way. It is gone when

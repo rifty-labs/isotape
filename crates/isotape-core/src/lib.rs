@@ -63,8 +63,8 @@
 //! zone and the locale are those of the process.
 //!
 //! WebAssembly is compiled on the program's thread. A program can make 256 modules and 16,384 instances and
-//! define about 26,000 types or 1,008 tags. All its modules together can have 1,310,720 functions, and all its instances
-//! 65,536 imports. It gets a `RangeError` for one more, or if there is no room for more functions in the process. Attempts that fail
+//! define about 26,000 types or 1,008 tags. All its modules together can have 1,310,720 functions, one instance
+//! 1,500 imports, and all together 65,536. It gets a `RangeError` for one more, or if there is no room for more functions in the process. Attempts that fail
 //! count too. `WebAssembly.promising` and `Suspending` throw: we cannot suspend it yet. V8 keeps types until the process ends, see [`Outlet::worn_out`].
 //!
 //! ```

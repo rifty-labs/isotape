@@ -141,10 +141,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
     /// that modules import.
     ///
-    /// One kind is no leftover: the places for functions of WebAssembly, which come back when a program is gone. Then
-    /// those that run have too many for one of them to find room for what it needs, or V8 has more places open than it should. `by` is whose
-    /// programs have the most of them now beyond each program's own, with what is asked for just then. If nobody has any, it is the one
-    /// that asks.
+    /// One kind is no leftover of programs: V8's table of the functions of WebAssembly. Then one that runs has found no room there, or V8 has far
+    /// more of it open than programs need. `by` is who has to answer for more of that than all others together: with what its programs have,
+    /// with what is kept for what they are making, and with what they have opened beyond what they needed. If nobody has, `by` is 0.
     ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
@@ -841,9 +840,6 @@ fn in_isolate(
             EncodeError::Refused(refusal) => End::error("TypeError", &refusal.to_string()),
         })
     });
-    // Nothing of the program runs any more. Before the service hears of the end, and may send the next one, and also if it has heard of it
-    // because the thread was late.
-    control.memory.places.give_back(running.tenant());
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     let mut finish = running.finish()?;
     finish.clears_up = isolate::watched(scope).is_large();
@@ -1790,7 +1786,8 @@ pub(crate) mod tests {
         if !is_alone("run::tests::a_note_for_an_import_stays") {
             return;
         }
-        const NOTES: usize = 60_000;
+        /// From 30 instances, each with as many imports as one can have.
+        const NOTES: usize = 45_000;
         /// Hands on how the run has ended.
         struct Outcomes(mpsc::Sender<u8>);
         impl Outlet for Outcomes {
@@ -1810,13 +1807,14 @@ pub(crate) mod tests {
             let (ends, ended) = mpsc::channel();
             let code = format!(
                 "{MODULES}
-                 const module = new WebAssembly.Module(withImports(2000, {NOTES}, 8));
+                 const module = new WebAssembly.Module(withImports(1500, 1500, 8));
                  const names = Array.from({{ length: 30 }}, (_, i) => 'a' + i);
                  const all = names.map((_, i) => new Function(...names.slice(i), ''));
                  let count = 0;
-                 const next = () => all[Math.floor(count++ / 2000) % {functions}];
-                 export default new WebAssembly.Instance(module, {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }})
-                     instanceof WebAssembly.Instance;"
+                 const next = () => all[Math.floor(count++ / 1500) % {functions}];
+                 const from = {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }};
+                 for (const _ of names) new WebAssembly.Instance(module, from);
+                 export default true;"
             );
             start(Program::new(&*code), Outcomes(ends)).unwrap();
             assert_eq!(ended.iter().collect::<Vec<_>>(), [OK]);
@@ -1826,7 +1824,7 @@ pub(crate) mod tests {
         // The table has two places of 8 bytes for each note at the most, and that is no part of what stays of one.
         let notes = leaves(30).saturating_sub(16 * NOTES);
         assert!(
-            notes > malloc::NOTE * (NOTES - 2000),
+            notes > malloc::NOTE * (NOTES - 1500),
             "{} for each, {of_the_module}",
             notes / NOTES
         );
@@ -3505,12 +3503,12 @@ pub(crate) mod tests {
             evaluate(
                 scope,
                 "class None {}
-                 const small = new WebAssembly.Module(withImports(2000, 60000, 8));
+                 const small = new WebAssembly.Module(withImports(1500, 1500, 8));
                  const names = Array.from({ length: 30 }, (_, i) => 'a' + i);
                  const all = names.map((_, i) => new Function(...names.slice(i), ''));
                  let count = 0;
-                 const next = () => all[Math.floor(count++ / 2000)];
-                 for (let i = 0; i < 60000; i++) next();
+                 const next = () => all[Math.floor(count++ / 1500)];
+                 for (let i = 0; i < 45000; i++) next();
                  count = 0;
                  const one = { '': { get 0() { return next(); }, get ''() { return next(); } } };
                  let large = new WebAssembly.Module(withImports(1, 1, 9));
@@ -3526,7 +3524,10 @@ pub(crate) mod tests {
             };
             let (gate, import) = GATE_AND_IMPORT;
             // V8 keeps an entry for each type and number of parameters that an import really has.
-            let entry = takes(scope, "new WebAssembly.Instance(small, one); 0") / 60_000;
+            let entry = takes(
+                scope,
+                "for (const _ of names) new WebAssembly.Instance(small, one); 0",
+            ) / 45_000;
             // For a function that is not a usual one it also compiles a piece of machine code for each type.
             let mut most = (0, String::new());
             for (length, types) in LENGTHS {
@@ -3668,7 +3669,7 @@ pub(crate) mod tests {
                 with_webassembly(|scope, memory| {
                     // One script: to compile the next one the program needs large blocks too, which it cannot have then.
                     let code = format!(
-                        "const module = new WebAssembly.Module(withImports(1000, 1000, 8));
+                        "const module = new WebAssembly.Module(withImports(800, 800, 8));
                          const large = withImports(9000, 1, 7);
                          const none = () => {{}};
                          let isStopped = false, hadRoom = false;

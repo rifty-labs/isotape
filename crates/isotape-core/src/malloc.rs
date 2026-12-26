@@ -58,7 +58,7 @@ use crate::choose::{self, Holds};
 use crate::code::Code;
 use crate::isolate::AtWork;
 use crate::outcome::Limit;
-use crate::wasm_places::Places;
+use crate::wasm_places::Mine;
 use crate::{counts, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
@@ -239,8 +239,8 @@ pub(crate) struct Account {
     stage: AtomicU8,
     /// Its buffers, once it has an isolate.
     buffers: OnceLock<Arc<Budget>>,
-    /// Those of its functions of WebAssembly.
-    pub(crate) places: Places,
+    /// Of V8's table of WebAssembly functions.
+    pub(crate) table: Mine,
     /// The programs of the process may be of several tenants.
     is_among_strangers: bool,
     /// See [`lets_begin_a_module`](Self::lets_begin_a_module): the function of V8, and how much the program may hold in it.
@@ -307,6 +307,7 @@ impl Account {
 
     /// It is gone, with all that it had.
     pub(crate) fn isolate_goes(&self) {
+        self.table.go(self.tenant);
         let before = self.stage.fetch_and(!IS_HERE, Ordering::Relaxed);
         process::one_is_gone(before & HAS_ENDED != 0);
     }
@@ -812,7 +813,7 @@ pub(crate) fn from_here_uncounted() {
 /// - contents of `ArrayBuffer`s: `array_buffer_bytes` counts them (`allocator`)
 /// - the compiled form of a text, kept for the next run: some times the text, and a part of the bound of the process (`kept_text`)
 /// - hashes of the WebAssembly type sections seen: with the count of types, past which the process is replaced (`wasm`)
-/// - how many places each tenant has in V8's table of WebAssembly functions: a line for each program that runs (`wasm_places`)
+/// - how much of V8's table of WebAssembly functions each tenant has to answer for: a line for each that has to for any (`wasm_places`)
 /// - what goes with an isolate whose program has ended: gone with it (`isolate`)
 ///
 /// The rest is the service's, such as texts and states, or a few bytes under a lock.
