@@ -185,7 +185,9 @@ impl Calls {
                 held.push(Kind::Ended, self.run, &body);
                 // It is short, but can have a lot of memory, and that has to be free before the part is.
                 body = Vec::new();
-                outbox.send_frames(self.run, &mut held.frames, part);
+                // Nor does this memory stay: `back` may take the part along next.
+                let mut frames = std::mem::take(&mut held.frames);
+                outbox.send_frames(self.run, &mut frames, part);
             } else {
                 outbox.send_last(Kind::Ended, self.run, &mut body, part);
             }

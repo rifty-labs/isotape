@@ -172,8 +172,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// of this run. Those can be large, and a short one can have a lot of memory too: that of a `Vec` is its capacity. So keep the part
     /// until the last message has left the process and its memory is free. After that drop it soon: the next run has a part of its own.
     ///
-    /// If you do not write this method, the part is dropped before the message. A run whose thread is lost while it is at work keeps
-    /// its part for good, and its end comes with `ended`.
+    /// If you do not write this method, the part is dropped before the message. The end of a run whose thread is lost while it is at
+    /// work comes with `ended`: the process has to end then, and its part goes to nobody.
     ///
     /// ```
     /// use std::sync::mpsc;
@@ -190,6 +190,7 @@ pub trait Outlet: Send + Sync + 'static {
     ///     fn ended_with(&self, body: Vec<u8>, part: Part) {
     ///         self.0.send((body, Some(part))).unwrap();
     ///     }
+    ///     // Can come before the end. Then the writer has to keep the part until both are out.
     ///     fn back_with(&self, part: Part) {
     ///         self.0.send((Vec::new(), Some(part))).unwrap();
     ///     }
@@ -213,8 +214,8 @@ pub trait Outlet: Send + Sync + 'static {
         self.ended(body);
     }
 
-    /// Comes in place of [`back`](Self::back), which is always the last message of its run. Can come while [`ended`](Self::ended) has not
-    /// returned yet: then keep `part` until that message is out too. For the rest see [`ended_with`](Self::ended_with).
+    /// Comes in place of [`back`](Self::back). It can come before [`ended`](Self::ended) is called or has returned: then keep `part` until
+    /// that message is out too. For the rest see [`ended_with`](Self::ended_with).
     fn back_with(&self, part: Part) {
         drop(part);
         self.back();
@@ -385,22 +386,19 @@ impl Running {
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
         start_engine()?;
-        let place = if is_setup {
-            // It sends no value.
-            Place::take(&Limits {
-                value_bytes: 0,
-                ..limits.clone()
-            })
-        } else {
-            Place::take(limits)
-        };
+        // A setup sends no value.
+        let value_bytes = if is_setup { 0 } else { limits.value_bytes };
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Arc::new(outlet),
             is_setup,
-            place,
+            // After the claim: what is refused is no run.
+            place: Place::take(&Limits {
+                value_bytes,
+                ..limits.clone()
+            }),
             is_at_work: AtomicBool::new(false),
             is_awaited: AtomicBool::new(false),
         }))
