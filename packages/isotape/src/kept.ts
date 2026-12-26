@@ -51,6 +51,8 @@ export class Keeper {
   #hashed: { readonly worker: string; readonly build: Promise<string | undefined> } | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
+  /** By key, the setups that go on now. Each settles when its file is there, or there will be none, and never rejects. */
+  readonly #making = new Map<string, Promise<void>>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -66,7 +68,10 @@ export class Keeper {
     this.#isCancelled = true;
   }
 
-  /** What is kept of this setup. Or else what `setUp` gives, which is kept from then on. */
+  /**
+   * What is kept of this setup. Or else what `setUp` gives, which is kept from then on. If an equal one goes on, this waits for its
+   * file, and sets up by itself if there is none.
+   */
   async get(request: Prepare, setUp: () => Promise<Prepared>): Promise<Prepared> {
     const directory = await safeDirectory(this.#directory).catch((error) => {
       // It is not there and cannot be made now. Then nothing can be wrong with what is in it either.
@@ -79,8 +84,31 @@ export class Keeper {
     if (worker === undefined) return setUp();
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
-    const found = await this.#find(file, key, worker);
+    let found = await this.#find(file, key, worker);
     if (found !== undefined) return found;
+    const equal = this.#making.get(key);
+    if (equal !== undefined) {
+      // Only once: a setup that takes long to fail would else keep all that are equal to it one after the other.
+      await equal;
+      found = await this.#find(file, key, worker);
+      if (found !== undefined) return found;
+    }
+    const made = this.#make(directory, file, key, worker, setUp);
+    const over = made.then(
+      () => {},
+      () => {},
+    );
+    this.#making.set(key, over);
+    try {
+      return await made;
+    } finally {
+      // Not that of another one that waited for the same.
+      if (this.#making.get(key) === over) this.#making.delete(key);
+    }
+  }
+
+  /** Sets up, and writes the file. */
+  async #make(directory: string, file: string, key: string, worker: string, setUp: () => Promise<Prepared>): Promise<Prepared> {
     const settingUp = setUp();
     // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
     const hashing = this.#build(worker);

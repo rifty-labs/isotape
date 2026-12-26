@@ -221,6 +221,8 @@ pub(crate) struct Finish {
     pub(crate) usage: Usage,
     /// Host calls that still waited for room. Only the thread of the program can count them, and does it last.
     pub(crate) calls_not_sent: u32,
+    /// The program holds so much that its run keeps its place until the isolate is gone. The same goes for that.
+    pub(crate) clears_up: bool,
 }
 
 impl Finish {
@@ -707,6 +709,7 @@ impl State {
                 cpu_ms: ms(times.cpu),
             },
             calls_not_sent: 0,
+            clears_up: false,
         }
     }
 }

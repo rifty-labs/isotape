@@ -45,6 +45,15 @@ ahead of theirs. That goes also while a [compiled form](api.md#calling-the-same-
 others wait for that too, usually some milliseconds, and about a minute at most if a program has broken out of V8 and
 owns the process.
 
+A tenant can also be at its maximum because the memory of a large program that has ended [is still being given
+back](memory.md#when-is-the-place-of-a-run-free-again). Nobody else waits for that, with one exception. If another
+tenant needs a process, and nothing else runs in that one, isotape ends it at once and starts a new one in its place: a
+process that has had a tenant never runs a program of another, but in `'shared-process'`. The exception: if a compiled
+form was made after the same run, the process stays, as above, until the memory is free too, 0.4 seconds more at the
+most that we have seen. In `'shared-process'` the next run of another tenant begins beside it. Only if the heaps of a
+process are full [does it wait](#for-a-program-that-does-not-stop) until such a program is gone, 0.4 seconds at the most
+that we have seen.
+
 Tenants with waiting runs take turns, whether places in `maxRuns` are short or processes. While a run is the next of its
 tenant, each other tenant gets ahead of it at most once with something it could have used. That is one run, or up to
 `maxRunsPerTenant` at once if that tenant has just got a new process. Runs that take nothing the waiting one could use
@@ -258,7 +267,8 @@ ended: at once if no other run is in it, or else with the last of them, after 14
 `maxRunsPerTenant: 1` the next run of this tenant waits for that. In `'shared-process'` the others in the process can be
 those of other tenants, and it waits for 10 seconds at most, however long theirs may go on. Only a program that has
 broken out of V8 and owns the process can make that about 17, there also for a tenant that has done nothing. Or about a
-minute, if it says that a [compiled form](api.md#calling-the-same-function-many-times) is being made.
+minute, if it says that a [compiled form](api.md#calling-the-same-function-many-times) is being made, or that it still
+gives back memory.
 
 **A run that waits for such a thread** waits 4 seconds at most. Then it begins, or goes back to the queue for another
 process, where it may have to wait for a place. If it needs the heap of that program, it also waits until V8 has taken
@@ -268,8 +278,10 @@ thread](#by-a-program-that-does-not-stop).
 **Your service does not rely on the worker process to end a run.** One that does not end a run within about 10 seconds
 of its wall limit or of your cancel, or reads nothing for 30 seconds, is ended, and its runs are `'lost'`. After the
 wall limit it has 30 seconds more while it has not read all of the `input`, of the shared bytes in it or of the prepared
-state. A process that has not made a [compiled form](api.md#calling-the-same-function-many-times) within a minute is
-ended too.
+state. A process that has not made a [compiled form](api.md#calling-the-same-function-many-times) within a minute, or
+has not given back the memory of a program that has ended, is ended too. In `'shared-process'` the runs of others in it
+are `'lost'` then. A program can bring that about only if it has broken out of V8 and owns the process, and then it can
+end the process at once anyway. Else it takes a machine that hardly gets to it for a whole minute.
 
 ### For an isolate made ahead
 
