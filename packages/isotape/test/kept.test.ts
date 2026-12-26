@@ -645,13 +645,21 @@ test("a prepare begun after another pool replaced the file gets the new state", 
   for (const environment of [original, replacement, first, second]) environment.release();
 });
 
-test("a call after a replacement does not inherit a failed retry on the old file", time, async (t) => {
+test("a call after a replacement does not inherit a failed retry on the old file", time, (t) => replacementDuringRetry(t, false));
+
+test("a fresh caller joining a failed reread after setup gets the replacement", time, (t) => replacementDuringRetry(t, true));
+
+async function replacementDuringRetry(t: TestContext, afterSetup: boolean) {
   const cacheDirectory = place(t);
   const a = open(t, { cacheDirectory }).isotape;
   const b = open(t, { cacheDirectory }).isotape;
   const request = { trustedCode: "console.log(Math.random())" };
   (await a.prepare(request)).release();
   const file = fileIn(cacheDirectory);
+  const repair = afterSetup ? pauseWrite(t) : undefined;
+  if (repair) truncateSync(file, 100);
+  const first = repair ? a.prepare(request) : undefined;
+  if (repair) await repair.writing.promise;
   const joined = Promise.withResolvers<void>();
   const retry = Promise.withResolvers<void>();
   const replaced = Promise.withResolvers<void>();
@@ -666,8 +674,10 @@ test("a call after a replacement does not inherit a failed retry on the old file
   }) as unknown as typeof lstat);
   replaceInFiles(t, "open", async (path, ...more) => {
     if (path !== file) return openFile(path, ...more);
-    if (++attempts === 1) await joined.promise;
-    else if (attempts === 2) {
+    if (++attempts === 1) {
+      if (repair) setImmediate(repair.proceed.resolve);
+      else await joined.promise;
+    } else if (attempts === 2) {
       retry.resolve();
       await replaced.promise;
     } else {
@@ -677,7 +687,7 @@ test("a call after a replacement does not inherit a failed retry on the old file
     }
     throw Object.assign(new Error("access denied to the old file"), { code: "EACCES" });
   });
-  const old = Promise.all([a.prepare(request), a.prepare(request)]);
+  const old = Promise.all([first ?? a.prepare(request), a.prepare(request)]);
   await retry.promise;
   rmSync(file);
   const saved = await b.prepare(request);
@@ -688,7 +698,7 @@ test("a call after a replacement does not inherit a failed retry on the old file
   const [originals, current] = await Promise.all([old, newer]);
   assert.deepEqual(current.output, saved.output);
   for (const environment of [...originals, current, saved]) environment.release();
-});
+}
 
 test("a failed metadata check makes a joining caller open the state for itself", time, async (t) => {
   const { directory, start, get } = keeper(t);

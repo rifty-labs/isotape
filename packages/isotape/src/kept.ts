@@ -57,7 +57,7 @@ export class Keeper {
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
-  readonly #reading = new Map<string, { joined: boolean; result: ReturnType<typeof read> }>();
+  readonly #reading = new Map<string, { joined: boolean; retryFailure: boolean; result: ReturnType<typeof read> }>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
   readonly #pending = new Map<string, { calls: number; changes: number; making?: Promise<string> }>();
   #hasWarned = false;
@@ -149,6 +149,7 @@ export class Keeper {
     if (reading === undefined) {
       const current = {
         joined: false,
+        retryFailure,
         result: read(file)
           // Retry only for the original callers. Later ones may already have a readable replacement.
           .finally(() => {
@@ -156,7 +157,7 @@ export class Keeper {
           })
           .catch(async (error) => {
             // One transient failure should not turn a shared read into a setup for every caller.
-            if (!current.joined || !retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
+            if (!current.joined || !current.retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
             if (!info?.isFile() || this.#isCancelled) throw error;
             return read(file);
@@ -166,6 +167,8 @@ export class Keeper {
       return current.result;
     }
     reading.joined = true;
+    // A caller on its first read can still retry even if the one it joined already failed once.
+    reading.retryFailure ||= retryFailure;
     // Another pool can replace the file while this pool still has its old handle open.
     const identity = lstat(file, { bigint: true }).then(identityOf, (error: unknown) => {
       if (!isOfSystem(error)) throw error;
