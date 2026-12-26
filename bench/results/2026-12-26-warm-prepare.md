@@ -58,6 +58,13 @@ This took three open attempts, up from two on `781c0f22`, which ran eight setups
 was never followed. With all state opens failing even before a file exists, six synchronized
 callers still made only two attempts in total.
 
+After the pool saves a file, even one waiting caller can retry a failed read once. With two
+callers, a link and one error opening the replacement, there was one setup and one output
+instead of two of each on both main and `a97af405`. This took three opens, up from two on
+`a97af405`. With eight callers and a truncated state, delaying six metadata checks left one
+caller to read the repair. Again one extra open (four instead of three) avoided a second setup.
+The retry after a successful write needs no extra metadata check.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
