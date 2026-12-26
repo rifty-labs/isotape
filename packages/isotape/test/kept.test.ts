@@ -2574,6 +2574,58 @@ test("a second read of the same file cannot use the worker check of its repair",
   assert.equal(hashes, 3);
 });
 
+test("a delayed hit uses a repair saved by an identical copy of its worker", time, async (t) => {
+  const { cacheDirectory, worker, install, service } = workerCopies(t);
+  const seed = service();
+  await seed();
+  const file = fileIn(cacheDirectory);
+  const prepare = service();
+  const starts = watchStarts(t);
+  const checked = Promise.withResolvers<void>();
+  const reading = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { stat, lstat, open } = files;
+  let checks = 0;
+  let hashes = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === worker && ++checks === 1) {
+      checked.resolve();
+      await reading.promise;
+    }
+    return info;
+  }) as unknown as typeof stat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path === worker && ++hashes === 1) await handle.close();
+    if (path === file) {
+      reading.resolve();
+      await joined.promise;
+    }
+    return handle;
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint) {
+      joined.resolve();
+      await resume.promise;
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  // The first caller saw the original worker and is still checking the name
+  // when the copy finishes replacing the file.
+  const delayed = prepare();
+  await checked.promise;
+  install();
+  const repair = await prepare();
+  resume.resolve();
+  assert.deepEqual(await delayed, repair);
+  assert.deepEqual(await prepare(), repair);
+  assert.equal(starts.length, 1);
+  assert.equal(hashes, 2);
+});
+
 test("a failed worker check covers every version read while another pool writes", time, async (t) => {
   const { cacheDirectory, worker, service } = workerCopies(t);
   const writing = Promise.withResolvers<void>();

@@ -76,7 +76,12 @@ interface SharedRead {
   readonly result: Reading;
 }
 type StateIdentity = string | undefined | null;
-type Lookup = Prepared | StateIdentity | FailedRead;
+interface SavedState {
+  readonly head: Head;
+  readonly state: Uint8Array;
+  readonly digest: Buffer;
+}
+type Lookup = SavedState | StateIdentity | FailedRead;
 
 interface Head {
   /** Of the setup. Also the name of the file, which anyone who moves files about can change. */
@@ -111,7 +116,7 @@ export class Keeper {
     reads: FileReads;
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
-    /** Only calls in progress when we saved or recovered this file can use the result if reading it fails. */
+    /** Only calls already in progress can use this result after a failed read or a hit on the old file. */
     saved?: Prepared & { worker: string; build: string; remaining: number; readFailedTwice: boolean };
     making?: Promise<string>;
     earlier?: Set<Promise<string>>;
@@ -203,7 +208,15 @@ export class Keeper {
         // An ordinary miss or a shared failure can wait for a local repair.
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
-        if (found && typeof found === "object" && !("failed" in found)) return found;
+        if (found && typeof found === "object" && !("failed" in found)) {
+          // A different copy of the same program may have repaired this file
+          // while we checked its old contents. A different build has its own state.
+          const repair = pending.writes !== writes ? pending.saved : undefined;
+          if (repair && repair.build === found.head.build && !this.#isCancelled) {
+            return { bytes: repair.bytes, output: { ...repair.output } };
+          }
+          return { bytes: found.state, output: { ...found.head.output } };
+        }
         // A saved file may have been evicted before its waiters could open it.
         // A file we actually checked and rejected still requires a new setup.
         if (saved && typeof found !== "string" && pending.writes === writes && !this.#isCancelled) {
@@ -430,8 +443,7 @@ export class Keeper {
     if (source.used !== true && !this.#isCancelled) {
       await (source.used ||= touchIfUnchanged(reads.file, source.identity).catch(() => {}));
     }
-    // The bytes stay private and never change. The service can change its copy of the output.
-    return { bytes: found.state, output: { ...found.head.output } };
+    return found;
   }
 
   /** A worker stat can return after other prepares have checked another build and finished. */
@@ -670,7 +682,7 @@ function touch(file: FileHandle): Promise<void> {
   return file.utimes(now, now).catch(() => {});
 }
 
-async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array; readonly digest: Buffer } | undefined> {
+async function contents(file: FileHandle, info: BigIntStats): Promise<SavedState | undefined> {
   const size = Number(info.size);
   if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
   // What is checked are the bytes in memory, which V8 gets. The file may change.

@@ -257,6 +257,20 @@ one setup in ten opens. Both runs hashed the original program and the copy once 
 A different build still needs its own setup. When another write finished during the
 hash, all seven callers got the newer result. Cancellation during the hash ended all seven.
 
+An earlier caller can finish checking a hit after another copy of the worker
+has saved a repair. On `044172c5` that caller returned the old output even
+when both programs were identical. Here a hit that overlaps a completed
+local write compares the build in the checked file with the saved build.
+If they match, it takes the saved result with its own copy of the output.
+There is no extra hash, open or copy of the state. With two callers, one
+failed program read and the next hit, both revisions made three state opens,
+two worker opens and one write. With three callers and two failed program
+opens, both made four state opens, three worker opens and one write.
+After an actual upgrade the earlier caller still got its original state
+in both cases. Removing the repair before the delayed caller resumed did
+not cost it a setup. The next call had to run one. Cancelling the delayed
+caller still gave `ISOTAPE_CLOSED` and the next call used the repair.
+
 A caller that saw a miss or shared a read failure still tries the saved file. If the
 open attempts fail, it can use the result of a write that overlapped the call, provided
 the worker and the latest write still match. Independent open errors alone do not

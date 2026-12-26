@@ -1037,8 +1037,10 @@ hashing at the start of your service, and a slower first start.
   Each environment has its own output and can be released separately. Shared state bytes stay in the service
   until the last environment using them is released and its runs have finished. A call after the read finishes
   reads the file again.
-- **When a saved file cannot be read.** If other calls for the same setup are in progress when the pool saves
-  the file, it keeps a reference to the state until those calls finish or another write replaces it. A caller that
+- **When a write overlaps a read.** If other calls for the same setup are in progress when an `Isotape` saves
+  the file, it keeps a reference to the state until those calls finish or another write replaces it.
+  A call still checking an older file can use the new state if the worker builds match, even when the
+  two calls saw different copies of the worker. A caller that
   saw a cache miss or shared a failed read before the write can use that result if the file has been evicted
   or a read fails, provided the worker build still matches. This also works after a failed metadata check
   or a failed retry of the shared read.
