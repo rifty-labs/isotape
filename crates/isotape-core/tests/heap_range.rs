@@ -2761,8 +2761,11 @@ scenes! {
             assert_eq!(program.end_for_good(), ended(many));
         }
         let some_left = "all[i] = new Array(1 << 17).fill(1.5); all[i].length = 50_000;";
-        let program = Actor::start(128 * MIB, &cuts("150", 10, some_left));
-        assert_eq!(program.end_for_good(), ended("150"));
+        let program = || Actor::start(128 * MIB, &cuts("150", 10, some_left));
+        assert_eq!(program().end_for_good(), ended("150"));
+        let others = all_others(3584 - 128 - 48);
+        assert_eq!(program().end_for_good(), ended("150"), "beside full shares");
+        others.into_iter().for_each(Actor::stop);
     }
 
     fn an_array_that_needs_far_more_than_its_share_keeps_the_thread() {

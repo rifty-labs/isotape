@@ -1599,8 +1599,8 @@ impl Share {
         let heap = lock();
         let (is_short, is_awaited) = (heap.is_short(lacks), heap.awaited > 0);
         drop(heap);
-        // The pages that V8 has just collected are nobody's now, and V8 would give them to any program.
-        if is_short {
+        // The pages that V8 has just collected are nobody's now, and V8 would give them to any program. They can also be all that is in the way of a place.
+        if is_short || !self.leaves_a_place(next) {
             empty_the_store_and_wait();
             is_held = holds();
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.
@@ -6658,6 +6658,44 @@ pub(crate) mod tests {
         assert!(!program.is_full(64 * MIB), "nobody stops it before");
         assert!(program.may_open(20 * MIB));
         assert!(program.account.is_over());
+    }
+
+    #[test]
+    fn nobody_is_stopped_for_a_place_that_kept_pages_are_in() {
+        if !crate::run::tests::is_alone_with_flag(
+            "heap::tests::nobody_is_stopped_for_a_place_that_kept_pages_are_in",
+            "--memory-pool-timeout=3600",
+        ) {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let program = share(8 * MIB, Held::default());
+        let _inside = program.enter();
+        program.run(&mut isolate);
+        {
+            v8::scope!(let scope, &mut isolate);
+            let context = counts::context(scope);
+            fill(&mut v8::ContextScope::new(scope, context));
+        }
+        assert!(program.measure(&mut isolate).addresses > program.addresses);
+        for at in (0..OWNERS.len()).step_by(TO_STOP_ALONE / PIECE) {
+            mark_open(at..at + 1);
+        }
+        let asks_a_last_time = || {
+            program.refusal.last_try();
+            program.refused.set(PIECE);
+        };
+        asks_a_last_time();
+        assert!(!lock().is_short(PIECE));
+        assert!(!program.count(&mut isolate, false), "there is no place");
+        when_the_store_is_empty(|| {
+            for block in &OPEN[100..120] {
+                block.store(0, Ordering::SeqCst);
+            }
+        });
+        asks_a_last_time();
+        assert!(program.count(&mut isolate, false));
+        assert!(!program.account.is_over());
     }
 
     #[test]
