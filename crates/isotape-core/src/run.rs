@@ -78,7 +78,7 @@ pub trait Outlet: Send + Sync + 'static {
 
     /// Comes after [`Self::waits`], when nothing is there for the program yet: whether [`Self::reads`] is to come next. That saves the
     /// wake-up from the thread that would read the answers otherwise. If not, the program sleeps until [`Run::answer`] or `until`.
-    /// Is called under a lock of the run: it must neither wait nor take memory.
+    /// Is called under a lock of the run, so it must not wait. Its memory is counted by nobody.
     fn takes_over(&self, until: Option<Instant>) -> bool {
         let _ = until;
         false

@@ -689,7 +689,8 @@ impl Control {
             // Also if it is due: a program with a timer that always is would never hear of its answers otherwise.
             if let Some(outlet) = outlet
                 && !(is_due && has_looked)
-                && outlet.takes_over(due)
+                // Out of memory here, the thread would keep the lock. On macOS the first use of a lock may take some.
+                && malloc::uncounted(|| outlet.takes_over(due))
             {
                 self.is_waiting.store(!is_due, Ordering::Relaxed);
                 // From here on whoever has news rings. What came before was seen above.
@@ -706,7 +707,6 @@ impl Control {
                     if state.answers.is_empty() {
                         state.answers = answers;
                     } else {
-                        // Out of memory here, the thread would keep the lock.
                         malloc::uncounted(|| state.answers.append(&mut answers));
                     }
                 }
@@ -893,6 +893,8 @@ pub(crate) mod tests {
             panic!("{violation}")
         }
         fn takes_over(&self, _: Option<Instant>) -> bool {
+            // As the first use of a lock may on macOS.
+            std::hint::black_box(Box::new(0));
             true
         }
         fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
@@ -933,6 +935,8 @@ pub(crate) mod tests {
             brings: Mutex::new(vec![1, 2]),
             ..Reads::default()
         });
+        // On macOS the first use of a lock may take memory: nobody waits for it then.
+        drop(control.lock());
         let news =
             crate::malloc::without_room(&control.memory, || control.wait_on(None, Some(&outlet)));
         assert_eq!(calls(news), [1, 2]);
