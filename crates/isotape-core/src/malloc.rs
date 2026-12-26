@@ -25,7 +25,8 @@
 //! **What stays when a program is gone** are tables of V8 for the whole process. They are on nobody's account then,
 //! so they add up, and when it is too much the process is replaced: see [`too_much_left`]. But a table that grows
 //! is copied into a new block, and all of that is charged to the program that adds the one entry too many, until it is
-//! gone. That can be 100 MiB and more, and nothing of ours bounds it. The next one that needs much itself can be stopped for it.
+//! gone. That can be 100 MiB and more. The next one that needs much itself can be stopped for it. For the largest of them there is
+//! a bound: see [`ROOM_FOR_NOTES`].
 //!
 //! What V8 allocates on its own threads belongs to nobody and is not counted. Nor is what it takes to
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
@@ -92,14 +93,29 @@ const LARGE: usize = 8 * 1024;
 const SMALL_MORE: usize = 64 * MIB;
 
 /// The most that V8 needs to make one WebAssembly instance, whatever is in it. The program can hold all that it can have elsewhere when V8
-/// comes to it, so inside of that call its bound is as much higher. We know no way to more than about 155 MiB on x64. On top we count on
-/// 107 for a table of the whole process that has to grow just then, and 6 for V8's copy of the imports: see the test
-/// `the_most_expensive_instance_we_know_fits`, which holds all of it on ARM too. A limit that stays: the 107 are no bound, nothing of ours
-/// sets one. So a program can still be lost in there, and others of the process may then not get the time to finish.
+/// comes to it, so inside of that call its bound is as much higher. On top of what the instance needs itself there are [`ROOM_FOR_NOTES`],
+/// if that table has to grow just then: see the test `the_most_expensive_instance_we_know_fits`, which holds both on ARM too.
 ///
 /// While V8 compiles a piece of code for a type it takes much more for a moment, 324 MiB for the worst we know. A program can be lost there, but V8
 /// holds no lock then.
 pub(crate) const MOST_OF_AN_INSTANCE: usize = 320 * MIB;
+
+/// V8 remembers for each function that an instance imports which code calls it, in one table for the whole process, and never forgets a
+/// note. The program that adds the one too many pays for the whole new table. So this is how large that can get.
+pub(crate) const ROOM_FOR_NOTES: usize = 128 * MIB;
+
+/// A full table is copied into one with twice as many places, 8 bytes each.
+pub(crate) const NOTES_THAT_FIT: usize = ROOM_FOR_NOTES / 16;
+
+/// What stays of a note when its program is gone, at the least. It is some 96 bytes: see the test `a_note_for_an_import_stays`.
+pub(crate) const NOTE: usize = 80;
+
+/// When ended programs have left more than this, nothing begins any more in the process, not even what it has accepted. So those that run
+/// are the last to add notes, and each only [so many](crate::wasm::MAX_IMPORTS).
+const NOTHING_BEGINS_AT: isize = MOST_LEFT + 64 * MIB as isize;
+
+/// The most notes of ended programs in a process in which something can still begin.
+pub(crate) const MOST_NOTES_LEFT: usize = NOTHING_BEGINS_AT.cast_unsigned() / NOTE;
 
 /// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a
 /// lock that it needs to stop any program, so nobody may be lost there.
@@ -141,6 +157,13 @@ const MOST_LEFT: isize = STOP_AT as isize;
 pub(crate) fn too_much_left() -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);
     LEFT.load(Ordering::Relaxed) > MOST_LEFT && !SAID.swap(true, Ordering::Relaxed)
+}
+
+/// Whether they have left so much that nothing may begin any more. Says so once. Only the end of a program adds to it. The process has
+/// been [worn out](too_much_left) before, or is now.
+pub(crate) fn nothing_may_begin() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    LEFT.load(Ordering::Relaxed) > NOTHING_BEGINS_AT && !SAID.swap(true, Ordering::Relaxed)
 }
 
 /// The tenant whose programs have left the most, those that are gone all together. `None` if nothing is left.

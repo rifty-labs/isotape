@@ -14,6 +14,8 @@
 //! - V8 keeps the types of all modules for the whole process and never forgets one. Two million fit,
 //!   and one more ends the process. So each program can add a few only, and when many have been added the
 //!   process takes no new programs: see [`WORN_OUT_AT`].
+//! - V8 keeps a note for imports too, and never forgets one. So each program can have only so many over all its
+//!   instances: see [`MAX_IMPORTS`].
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -260,6 +262,14 @@ const MAX_MODULES: u32 = 256;
 /// once the heap is full. With 140,000 of them a program did not stop within `STOP_GRACE`.
 const MAX_INSTANCES: u32 = 16 * 1024;
 
+/// Imports that all instances of one program can have together, those that are gone and those that failed included. For each function
+/// among them V8 can keep a note for the whole process, in a table that has to be copied to grow. `malloc` has room for that while
+/// a program is in the middle of an instance: see [`malloc::ROOM_FOR_NOTES`]. The largest module we know has 834.
+pub(crate) const MAX_IMPORTS: usize = 64 * 1024;
+
+const _: () =
+    assert!(malloc::MOST_NOTES_LEFT + MAX_PROGRAMS * MAX_IMPORTS <= malloc::NOTES_THAT_FIT);
+
 /// The types one program can define, by [`wasm_size::type_weight`]: about 26,000 small ones.
 pub(crate) const MAX_TYPES: usize = 1024 * 1024;
 
@@ -286,6 +296,7 @@ struct Gate {
     context: v8::Global<v8::Context>,
     modules: Cell<u32>,
     instances: Cell<u32>,
+    imports: Cell<usize>,
     types: Cell<usize>,
     paid: Cell<bool>,
 }
@@ -309,6 +320,7 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         context,
         modules: Cell::new(0),
         instances: Cell::new(0),
+        imports: Cell::new(0),
         types: Cell::new(0),
         paid: Cell::new(false),
     });
@@ -342,10 +354,11 @@ unsafe extern "C" fn gate(isolate: v8::UnsafeRawIsolatePtr, source: v8::Local<v8
     }
 }
 
-/// V8 calls this first of all in the constructor `WebAssembly.Instance`. True: we threw.
+/// V8 calls this first of all in the constructor `WebAssembly.Instance`, with its first argument. Every instance comes from there.
+/// True: we threw.
 unsafe extern "C" fn count_instance(
     isolate: v8::UnsafeRawIsolatePtr,
-    _: v8::Local<v8::Value>,
+    module: v8::Local<v8::Value>,
 ) -> bool {
     // SAFETY: as in `gate`.
     unsafe {
@@ -358,6 +371,11 @@ unsafe extern "C" fn count_instance(
                 ));
             }
             gate.instances.set(gate.instances.get() + 1);
+            // Whatever is no module V8 refuses by itself.
+            if let Ok(module) = module.try_cast::<v8::WasmModuleObject>() {
+                let module = module.get_compiled_module();
+                gate.count_imports(wasm_size::imports(module.get_wire_bytes_ref()))?;
+            }
             // What it needs depends on the functions it is given. There is room for the most expensive one we know: see the test
             // `the_most_expensive_instance_we_know_fits`.
             gate.running.control.memory.lets_begin_an_instance();
@@ -534,6 +552,17 @@ impl Gate {
         if self.running.control.memory.is_over() {
             return Err("the program has to stop, so it can use no more of WebAssembly".into());
         }
+        Ok(())
+    }
+
+    fn count_imports(&self, more: usize) -> Result<(), String> {
+        let imports = self.imports.get().saturating_add(more);
+        if imports > MAX_IMPORTS {
+            return Err(format!(
+                "too many WebAssembly imports: all instances of a program together can have {MAX_IMPORTS}"
+            ));
+        }
+        self.imports.set(imports);
         Ok(())
     }
 

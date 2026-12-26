@@ -63,9 +63,9 @@
 //! zone and the locale are those of the process.
 //!
 //! WebAssembly is compiled on the program's thread. A program can make 256 modules and 16,384 instances and
-//! define about 26,000 types or 1,008 tags, and gets a `RangeError` for one more. Attempts that fail count too.
-//! `WebAssembly.promising` and `Suspending` throw: we cannot suspend it yet. V8 keeps types until the process
-//! ends, see [`Outlet::worn_out`].
+//! define about 26,000 types or 1,008 tags, and all its instances together can have 65,536 imports. It gets a
+//! `RangeError` for one more. Attempts that fail count too. `WebAssembly.promising` and `Suspending` throw: we
+//! cannot suspend it yet. V8 keeps types until the process ends, see [`Outlet::worn_out`].
 //!
 //! ```
 //! # use std::sync::mpsc;
