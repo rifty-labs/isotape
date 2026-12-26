@@ -103,7 +103,7 @@ be.
 
 ## Why did a run end with `'process-memory'`?
 
-**Short:** the programs of a process share three bounds, and together they had passed one of them. The
+**Short:** the programs of a process share four bounds, and together they had passed one of them. The
 [reference](api.md#a-run-that-was-stopped-for-its-process) says what to do for each value of `alone`.
 
 - **[Working memory of V8](#what-is-working-memory):** 2 GiB.
@@ -111,6 +111,7 @@ be.
   was still free.
 - **[All memory of the process](#how-does-isotape-hold-the-bound-of-a-process):** the sum for the runs that it had at
   that moment.
+- **[Addresses](#how-are-buffers-counted):** 13 of the 16 GiB that V8's own blocks and buffers of up to 960 KiB lie in.
 
 ## Why did a run end with `'lost'`?
 
@@ -579,6 +580,24 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   only three fit where four would. `buffersMiB` does not count that, but [the whole
   process](api.md#a-whole-process-has-a-bound) does: it has 512 MiB for this and all else that no limit knows. If a
   program keeps very many of them, take one large buffer and cut it into parts.
+- **There are limits for the addresses they take, too.** An honest program rarely reaches
+  them. Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the buffers have
+  taken 8 GiB of addresses in a process, each program there gets an equal part of the next 4 GiB, and then no new buffer
+  of that size. What buffers have taken stays taken, also when they are gone. Larger ones have addresses of their own
+  and give them back. A program can have 1,024 of them at a time. If others run in the same process, it can have up to an
+  equal part of that, less if others have more, and 64 in any case. For one more it gets the same `RangeError`. The
+  buffers of a prepared environment count too, and it [may leave](api.md#prepared-environment) only as many as each run
+  has room for. What that means [for neighbours](neighbours.md#by-the-addresses-for-buffers). Resizable buffers and
+  WebAssembly memories do not count here.
+
+**Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
+programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings is what can run out
+first, often 65,530 on Linux: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three,
+and `malloc` about 40,000 when the programs have taken all they get from it. In our test 32 programs that took all the
+memories and modules they could, 64 larger buffers each, and left holes in their heaps came to 56,655 with that. It is
+not the most there can be: a hole in a heap has up to two, and heaps full of them would come to 14,000. So with many
+programs that do all of it at once the limit can be reached, and then the process ends, with all runs in it. Some newer
+systems allow a million: `sysctl vm.max_map_count` says how many.
 
 ## What is working memory?
 
@@ -867,9 +886,7 @@ again with new programs, in its own process.
 `'everything'` is named.
 
 Without an environment we measured 1 to 3 MB. With one it is what the environment takes in memory, at most 64 MiB, and
-working memory of V8 on top. Mostly that is little. The most we measured was with 405,000 `ArrayBuffer`s of one byte and
-a large array: about 145 MiB in all. That would be 9 GiB for 64 processes and 36 GiB for 256, if all have run from such
-an environment within the same half minute. While the environment is being loaded it [can be more for a
+working memory of V8 on top. Mostly that is little. While the environment is being loaded it [can be more for a
 moment](#what-does-a-prepared-environment-take). These are hints from one machine.
 
 An isolate with an environment that no run comes for goes 15 to 30 seconds after it was made, and V8 may keep some of
@@ -939,8 +956,7 @@ own copy inside its `heapMiB` and `buffersMiB`. V8 needs working memory for it, 
 that starts.
 
 For a few large strings, arrays of whole numbers and `ArrayBuffer`s that is less than 1 MiB. For many small things it
-goes by their number. The most we measured while a state loads was 5.3 times its size, for 4 million empty objects. The
-most that stayed afterwards was 2.8 times its size, for 410,000 `ArrayBuffer`s of one byte.
+goes by their number. The most we measured while a state loads was 5.3 times its size, for 4 million empty objects.
 
 ## How does an environment stay loaded?
 

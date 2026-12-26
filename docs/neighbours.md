@@ -391,6 +391,36 @@ ends with it. Whoever filled it may have ended just before the others had to. Wh
 
 An honest program can end for this too: [two cases](memory.md#can-an-honest-program-end-for-what-others-left).
 
+### By the addresses for buffers
+
+A process has 16 GiB of addresses for all buffers of up to about 960 KiB and for V8's own blocks. What is taken of them is
+never given back, also when the memory is, but for what V8's own blocks of more than 960 KiB have. Programs can take
+many with little memory in them. Without a rule the process would crash when the last ones are gone. **In
+`'shared-process'` one tenant can use them up for all.** What that costs the others, step by step:
+
+- *When half of them are taken,* the process takes no more runs and is replaced. Those inside go on. The others lose
+  the start of a process, as [before the bound](#by-the-memory-of-the-process).
+- *From then on* each program there has an equal part of the next 4 GiB, with eight at once 512 MiB. One that has used
+  up its part gets a `RangeError` for each new buffer of up to 960 KiB, as long as the 8 GiB are taken, which mostly is
+  until it ends. It takes addresses in pieces of 2 MiB, and **a piece counts for the program that opens it,** also if
+  others use the rest of it. So beside others a program can get fewer buffers out of its part than alone: with buffers
+  of 900 KiB we measured half as many. The buffers of a prepared environment count by their size instead. A piece that
+  V8 takes for itself on another thread at the same moment can count for the program, too: then its part is used up
+  sooner, though much of the 4 GiB is left. An honest program notices only if it uses up its part in the time it has
+  left, or if V8 takes many blocks for itself, for whomever.
+- *If V8's own blocks go on taking them,* which nobody can refuse, all runs of the process end with `'process-memory'`
+  at 13 GiB, and each tenant that had a run there is [separated](#by-the-memory-of-the-process) for a while. So here,
+  too, a hostile tenant can end the runs of all others in its process once, and under new names again.
+
+In the default placement a tenant can do all this only to itself.
+
+**Larger buffers** have addresses of their own and give them back. A program that is alone can have 1,024 of them at a
+time. If there are several, each can have an equal part of that, with eight at once 128. **What each program can have for
+certain is 64,** whatever the others have: one that was there first can keep more than its part until it ends.
+
+**Runs from a [prepared environment](api.md#prepared-environment)** always have room for its buffers, whatever the others
+hold. For that `prepare` takes no environment that leaves more than each program can have for certain.
+
 ### By working memory, machine code or heaps
 
 **Working memory.** In `'shared-process'` a tenant who did nothing wrong can lose a program for it. One program of

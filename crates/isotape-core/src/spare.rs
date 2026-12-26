@@ -42,7 +42,7 @@ use crate::{
 const LARGEST_STATE: usize = 64 * 1024 * 1024;
 
 /// Nor one that is stored in more than this. That bounds the working memory of V8 for it, which [`Snapshot::takes`] does not
-/// know: the most that stayed was 2.8 times what is stored.
+/// know: the most that stayed was 2.8 times what is stored, for a state with more buffers than one can have now.
 ///
 /// With [`KeepReady::Everything`] only the room for heaps bounds a state, see [`heap::can_be_ahead`]. The rest is memory, and the
 /// service has asked for that.
