@@ -138,9 +138,12 @@ impl Calls {
     /// The program has the [turn](crate::turns), and waits for its answers.
     pub fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
         let turns = &self.worker.turns;
-        let has_come = turns.wait_for_news(until);
-        let is_for_others = has_come && turns.reading().answers_for(self.worker, self.run, answers);
-        turns.let_go(is_for_others);
+        if turns.wait_for_news(until) {
+            let is_for_others = turns.reading().answers_for(self.worker, self.run, answers);
+            turns.let_go(is_for_others);
+        } else {
+            turns.let_go_without_news();
+        }
     }
 
     /// The program was given an answer. The service holds back what comes after so many bytes, so it has to hear of it,
