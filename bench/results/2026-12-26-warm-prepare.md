@@ -77,6 +77,14 @@ and one setup on `a301d57b`. Both callers got the saved output. The same held wh
 second caller could not check the file name. A second error still stopped at three attempts
 and the last caller ran its own setup.
 
+Two failed opens can overlap two failed writes. Before trying an unreadable file again,
+the caller checks its identity so it can notice a replacement during the open. In a two-pool
+probe with real permission errors, the late caller and the next hit used the other pool’s
+repair. This took eight state open attempts, three name checks and three attempts to write,
+versus seven, zero and four on `cc6ca0cd`, which overwrote that repair. With no replacement
+the probe still took six opens in total and added three name checks. In a separate test with
+three failed writes, the late caller tried the unchanged file twice, down from three times.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 

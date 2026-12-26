@@ -1105,16 +1105,20 @@ test("a late caller sees another pool's repair when the last write fails during 
 
 test("a read error during the second failure does not hide another pool's repair", time, (t) => failedWrites(t, "read error"));
 
+test("two failed opens during failed writes do not hide another pool's repair", time, (t) => failedWrites(t, "open errors"));
+
+test("two failed opens are enough when failed writes leave the file unchanged", time, (t) => failedWrites(t, "read-only", "unreadable"));
+
 async function failedWrites(
   t: TestContext,
-  recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool" | "second read" | "read error",
-  state: "damaged" | "old build" | "wrong key" = "damaged",
+  recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool" | "second read" | "read error" | "open errors",
+  state: "damaged" | "old build" | "wrong key" | "unreadable" = "damaged",
 ) {
-  const duringRead = recovery === "second read" || recovery === "read error";
+  const duringRead = recovery === "second read" || recovery === "read error" || recovery === "open errors";
   const { directory, get, start, program } = keeper(t);
   await get();
   const file = fileIn(directory);
-  if (state === "damaged") truncateSync(file, bytes.length);
+  if (state === "damaged" || state === "unreadable") truncateSync(file, bytes.length);
   if (state === "old build") writeFileSync(program, "another build");
   if (state === "wrong key") {
     rmSync(file);
@@ -1165,7 +1169,7 @@ async function failedWrites(
           writable = false;
         }
         await failures.shift()?.();
-        if (replacing && recovery === "read error") {
+        if ((replacing && recovery === "read error") || recovery === "open errors" || state === "unreadable") {
           await handle.close();
           throw Object.assign(new Error("cannot read the old file"), { code: "EIO" });
         }

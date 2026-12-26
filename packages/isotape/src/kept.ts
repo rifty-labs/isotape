@@ -46,7 +46,8 @@ interface WorkerBuild {
 const NO_FILE_TO_RETRY = Symbol();
 type Retry = "never" | "if shared" | "once";
 type Reading = Promise<Awaited<ReturnType<typeof read>> | typeof NO_FILE_TO_RETRY>;
-type Lookup = Prepared | string | undefined | null | typeof NO_FILE_TO_RETRY;
+type StateIdentity = string | undefined | null;
+type Lookup = Prepared | StateIdentity | typeof NO_FILE_TO_RETRY;
 
 interface Head {
   /** Of the setup. Also the name of the file, which anyone who moves files about can change. */
@@ -120,28 +121,28 @@ export class Keeper {
     let waited = false;
     let rechecked = false;
     let retryRead: Retry = "if shared";
-    let failed = false;
-    let miss: string | undefined | null = null;
+    let writesAtReadError: number | undefined;
+    let miss: StateIdentity = null;
     try {
       for (;;) {
         const { completed, writes } = pending;
-        const retry = !failed;
+        const afterError = writesAtReadError === writes;
         // After another caller wrote a file, even a lone waiter can avoid repeating its setup.
         if (writes !== initialWrites && retryRead === "if shared") retryRead = "once";
-        // After repeated failed writes, check the name before reading the same damaged file
-        // again. A replacement by another pool still needs a full read.
-        let found: Lookup =
-          miss !== null && !this.#isCancelled && (await stateIdentity(file)) === miss
-            ? miss
-            : await this.#find(file, key, worker, retryRead);
+        // An open error gives us no handle. Before trying again, remember the name's
+        // identity so a second error cannot hide a replacement made during that open.
+        const before: StateIdentity = (miss !== null || afterError) && !this.#isCancelled ? await stateIdentity(file) : null;
+        let found: Lookup = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
         // If even opening a missing file failed, allow just the read after setup.
         // Otherwise errors on the old file do not spend the retry of its replacement.
         if (found === NO_FILE_TO_RETRY) {
           retryRead = "never";
           found = null;
         }
-        if (found === null) failed = true;
-        else if (typeof found === "object") return found;
+        if (found === null) {
+          writesAtReadError = writes;
+          found = before;
+        } else if (typeof found === "object") return found;
         // A successful write can replace the file even while we check a previous repair.
         if (pending.writes !== writes) {
           miss = null;
@@ -149,7 +150,7 @@ export class Keeper {
         }
         // Look again after an overlapping failure without using up the wait for an active
         // setup. Without a file identity, retry a read error only once.
-        if (pending.completed !== completed && !this.#isCancelled && (found !== null || retry)) {
+        if (pending.completed !== completed && !this.#isCancelled && (found !== null || !afterError)) {
           miss = rechecked || waited ? found : null;
           rechecked = true;
           continue;
