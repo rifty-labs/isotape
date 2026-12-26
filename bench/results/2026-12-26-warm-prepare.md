@@ -23,9 +23,10 @@ Equal calls share one small record until the last one ends. It counts successful
 completed setups. A failed write prompts one fresh check for another pool's file. Repeated failed
 writes by the same worker do not each make that caller read the damaged file again.
 Only if several setups overlap does the pool allocate a set to track the earlier ones until they end.
-If a caller has already checked twice and the setup it waited for also failed to save its file, one
-metadata check can avoid another read of the same damaged file. A successful repair costs a read of
-the new file instead of another setup.
+After two checks of a damaged file, each further failed write that overlaps the lookup can cost
+a metadata check. The caller reads a replacement in full, including one left by another pool.
+When the second write failed during the second read, a two-pool probe counted four starts and
+the next cache hit returned the other pool’s saved output. The same held for an I/O error during that read.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 

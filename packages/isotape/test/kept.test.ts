@@ -953,7 +953,15 @@ test("a late caller uses the remaining write even if the last setup to start fin
 
 test("a late caller uses another pool's file when all three writes fail", time, (t) => failedWrites(t, "another pool"));
 
-async function failedWrites(t: TestContext, recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool") {
+test("a late caller sees another pool's repair when the last write fails during its second read", time, (t) => failedWrites(t, "second read"));
+
+test("a read error during the second failure does not hide another pool's repair", time, (t) => failedWrites(t, "read error"));
+
+async function failedWrites(
+  t: TestContext,
+  recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool" | "second read" | "read error",
+) {
+  const duringRead = recovery === "second read" || recovery === "read error";
   const { directory, get, start } = keeper(t);
   await get();
   const file = fileIn(directory);
@@ -992,7 +1000,20 @@ async function failedWrites(t: TestContext, recovery: "read-only" | "new setup" 
         await joined.promise;
         joined = Promise.withResolvers<void>();
       }
-      if (reads <= 2) await failures.shift()?.();
+      if (reads <= 2) {
+        const replacing = duringRead && reads === 2;
+        if (replacing) {
+          // The caller holds the old handle until the other pool has replaced the file.
+          writable = true;
+          assert.equal(await get(), "set up");
+          writable = false;
+        }
+        await failures.shift()?.();
+        if (replacing && recovery === "read error") {
+          await handle.close();
+          throw Object.assign(new Error("cannot read the old file"), { code: "EIO" });
+        }
+      }
       if (recovery === "new setup" && failures.length === 0) writable = true;
     }
     return handle;
@@ -1017,7 +1038,7 @@ async function failedWrites(t: TestContext, recovery: "read-only" | "new setup" 
     const first = await call();
     await first.started;
     const others = [await call(), await call()];
-    if (recovery !== "new setup") others.push(await call());
+    if (recovery !== "new setup" && !duringRead) others.push(await call());
     await failures.shift()!();
     await Promise.all(others.map((other) => other.started));
     // Each open by this late caller now overlaps a different failed write.
@@ -1026,6 +1047,9 @@ async function failedWrites(t: TestContext, recovery: "read-only" | "new setup" 
     const prepare = () => get({}, () => {}, service);
     if (recovery === "new setup") {
       assert.deepEqual((await Promise.all([prepare(), prepare()])).sort(), ["kept", "set up"]);
+      assert.equal(await prepare(), "kept");
+    } else if (duringRead) {
+      assert.equal(await prepare(), "kept");
       assert.equal(await prepare(), "kept");
     } else {
       const late = prepare();

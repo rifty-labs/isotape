@@ -104,30 +104,36 @@ export class Keeper {
     let waited = false;
     let rechecked = false;
     let failed = false;
+    let miss: string | undefined | null = null;
     try {
       for (;;) {
         const { completed, writes } = pending;
-        const found = await this.#find(file, key, worker, !failed);
+        const retry = !failed;
+        // After repeated failed writes, check the name before reading the same damaged file
+        // again. A replacement by another pool still needs a full read.
+        const found: Prepared | string | undefined | null =
+          miss !== null && !this.#isCancelled && (await stateIdentity(file)) === miss
+            ? miss
+            : await this.#find(file, key, worker, retry);
         if (found === null) failed = true;
         else if (typeof found === "object") return found;
         // A successful write can replace the file even while we check a previous repair.
-        if (pending.writes !== writes) continue;
-        if (waited) break;
-        // If a setup ended without writing, look once for a file from another pool. This
-        // does not use up the wait for the next setup if the file is still missing.
-        if (pending.completed !== completed && !rechecked) {
+        if (pending.writes !== writes) {
+          miss = null;
+          continue;
+        }
+        // Look again after an overlapping failure without using up the wait for an active
+        // setup. Without a file identity, retry a read error only once.
+        if (pending.completed !== completed && !this.#isCancelled && (found !== null || retry)) {
+          miss = rechecked || waited ? found : null;
           rechecked = true;
           continue;
         }
+        if (waited) break;
         const making = pending.making ?? pending.earlier?.values().next().value;
         if (making === undefined) break;
         waited = (await making) === worker;
-        // If we already checked twice, do not hash the same damaged file again. Another pool
-        // may have replaced it while our last writer was trying to save its own state.
-        if (waited && rechecked && pending.writes === writes && found !== null && !this.#isCancelled) {
-          const current = await stateIdentity(file);
-          if (current === found && pending.writes === writes) break;
-        }
+        miss = rechecked && pending.writes === writes ? found : null;
       }
       const made = this.#make(directory, file, key, worker, setUp);
       ours = made.then(
