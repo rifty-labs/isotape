@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::addresses;
 use crate::code;
 use crate::control::Look;
 use crate::garbage;
@@ -20,12 +21,15 @@ struct Watched {
     wakes: Option<Instant>,
     /// When a program last came while there was none.
     began: Option<Instant>,
+    /// All programs had to stop for the addresses, see [`addresses`]. It was said before, so whoever comes later may end for it, too.
+    all_have_to_go: bool,
 }
 
 static WATCHED: Mutex<Watched> = Mutex::new(Watched {
     runs: Vec::new(),
     wakes: None,
     began: None,
+    all_have_to_go: false,
 });
 static THREAD: OnceLock<Thread> = OnceLock::new();
 
@@ -66,6 +70,9 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
     }
     // Others wait for the lock.
     malloc::uncounted(|| watched.runs.push(run.clone()));
+    if watched.all_have_to_go {
+        run.control.memory.stop_with_all();
+    }
     let look = match run.control.look(now) {
         Look::Later(at) => Some(at),
         _ => None,
@@ -77,6 +84,17 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
 
 pub(crate) fn forget(run: &Arc<Running>) {
     lock().runs.retain(|other| !Arc::ptr_eq(other, run));
+}
+
+/// For tests: as if all had to stop for the addresses.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn pretend_all_have_to_go() {
+    lock().all_have_to_go = true;
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn have_all_to_go() -> bool {
+    lock().all_have_to_go
 }
 
 /// How many programs wait for an answer or a timer.
@@ -163,6 +181,7 @@ fn watch() {
         let Found {
             stuck,
             overdue,
+            speaks,
             worn_out,
             for_code,
             mut next,
@@ -170,16 +189,16 @@ fn watch() {
         // Reporting takes locks of others, who may be waiting for ours.
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
-        if let Some((run, WornOut { all_go })) = worn_out {
-            // Nobody knows whose doing it is.
-            run.wear_out(0);
-            if all_go {
-                for run in &lock().runs {
-                    run.control.memory.stop_with_all();
+        // It is let go of here: this thread may sleep for long after that.
+        if let Some(run) = speaks {
+            if let Some(WornOut { all_go }) = worn_out {
+                // Nobody knows whose doing it is.
+                run.wear_out(0);
+                if all_go {
+                    stop_all(&lock());
                 }
-                // They are told at the next look.
-                next = Some(Instant::now());
             }
+            say_news_of_addresses(&run);
         }
         // Before `say_overdue`: this may keep the process from one more run that would be handed back.
         for run in stuck {
@@ -206,6 +225,27 @@ fn watch() {
     }
 }
 
+/// They are told at the next look, which is soon.
+fn stop_all(watched: &Watched) {
+    for run in &watched.runs {
+        run.control.memory.stop_with_all();
+    }
+    wake();
+}
+
+/// Has `run` say what [`addresses`] has to say. The thread does that only while it watches somebody, and a run can end before that, or before
+/// the thread has looked. So each run asks before it says its end.
+pub(crate) fn say_news_of_addresses(run: &Running) {
+    addresses::tell_if_new(|all_go| {
+        run.wear_out(0);
+        if all_go {
+            let mut watched = lock();
+            watched.all_have_to_go = true;
+            stop_all(&watched);
+        }
+    });
+}
+
 /// While all programs together hold too much, or have news without end. Another one may pass the first in the meantime.
 const OFTEN: Duration = Duration::from_millis(5);
 
@@ -216,8 +256,10 @@ struct Found {
     stuck: Runs,
     /// Their end is to be said though their thread may come back.
     overdue: Runs,
-    /// Nothing may begin here any more. Any of the runs can say it.
-    worn_out: Option<(Arc<Running>, WornOut)>,
+    /// Any of them, for what the service has to know of the process.
+    speaks: Option<Arc<Running>>,
+    /// Nothing may begin here any more.
+    worn_out: Option<WornOut>,
     /// It is to collect its garbage, for the room for machine code.
     for_code: Option<Arc<Running>>,
     /// When to look again.
@@ -235,7 +277,7 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let (process, worn_out) = looked.map_or((None, None), |looked| {
         process::act(looked, &accounts, watched.began, now)
     });
-    let worn_out = watched.runs.first().cloned().zip(worn_out);
+    let speaks = watched.runs.first().cloned();
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
@@ -264,6 +306,7 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     Found {
         stuck,
         overdue,
+        speaks,
         worn_out,
         for_code: code.asks,
         next,
@@ -290,6 +333,7 @@ mod tests {
                 runs: vec![run.clone()],
                 wakes: None,
                 began: None,
+                all_have_to_go: false,
             };
             let found = look_at_all(&mut watched, None, &LeftBy::default());
             let is_soon = (found.next).is_some_and(|next| next <= Instant::now() + OFTEN);
