@@ -94,7 +94,9 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
                 .kept
                 .saturating_add(entries * if id == ELEMENTS { SEGMENT } else { ENTRY });
             if id == FUNCTIONS {
-                size.functions = size.functions.saturating_add(entries);
+                // Each takes a byte. V8 refuses a module that says it has more, and gives those no place.
+                let functions = entries.min(section.len());
+                size.functions = size.functions.saturating_add(functions);
             }
             per_byte(id)
         };
@@ -357,8 +359,7 @@ mod tests {
         assert!(claimed(b"\xc0\x84\x3d") >= MOST_ENTRIES);
         let functions = |section: &[u8]| size(&module(&[(FUNCTIONS, section)])).functions;
         assert_eq!(functions(b"\x03\0\0\0"), 3);
-        assert_eq!(functions(b"\xc0\x84\x3d"), MOST_ENTRIES);
-        assert_eq!(functions(b"\xff\xff\xff\xff\x0f"), MOST_ENTRIES);
+        assert_eq!(functions(b"\xc0\x84\x3d"), 3);
         assert!(claimed(b"\xff\xff\xff\xff\x0f") < MOST_ENTRIES + 1000);
     }
 

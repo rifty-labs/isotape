@@ -627,6 +627,9 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             }
         };
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
+        // Before the next one can begin.
+        let memory = &running.control.memory;
+        memory.places.give_back(memory.tenant());
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);

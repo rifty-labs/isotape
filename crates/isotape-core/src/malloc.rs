@@ -307,7 +307,6 @@ impl Account {
 
     /// It is gone, with all that it had.
     pub(crate) fn isolate_goes(&self) {
-        self.places.give_back(self.tenant);
         let before = self.stage.fetch_and(!IS_HERE, Ordering::Relaxed);
         process::one_is_gone(before & HAS_ENDED != 0);
     }
@@ -813,6 +812,7 @@ pub(crate) fn from_here_uncounted() {
 /// - contents of `ArrayBuffer`s: `array_buffer_bytes` counts them (`allocator`)
 /// - the compiled form of a text, kept for the next run: some times the text, and a part of the bound of the process (`kept_text`)
 /// - hashes of the WebAssembly type sections seen: with the count of types, past which the process is replaced (`wasm`)
+/// - how many places each tenant has in V8's table of WebAssembly functions: a line for each program that runs (`wasm_places`)
 /// - what goes with an isolate whose program has ended: gone with it (`isolate`)
 ///
 /// The rest is the service's, such as texts and states, or a few bytes under a lock.

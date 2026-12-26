@@ -28,8 +28,8 @@ use crate::isolate;
 use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
-use crate::wasm_places::{Full, MAX_FUNCTIONS};
-use crate::{malloc, wasm_size};
+use crate::wasm_places::MAX_FUNCTIONS;
+use crate::{malloc, spare, wasm_size};
 
 /// What V8 calls the script below. A program sees it in `error.stack`.
 pub(crate) const SCRIPT: &str = "isotape/WebAssembly";
@@ -568,8 +568,9 @@ impl Gate {
                 "too many WebAssembly imports: all instances of a program together can have {MAX_IMPORTS}"
             ));
         }
+        self.take_places(more)?;
         self.imports.set(imports);
-        self.take_places(more)
+        Ok(())
     }
 
     fn count_functions(&self, more: usize) -> Result<(), String> {
@@ -579,21 +580,31 @@ impl Gate {
                 "too many WebAssembly functions: all modules of a program together can have {MAX_FUNCTIONS}"
             ));
         }
+        self.take_places(more)?;
         self.functions.set(functions);
-        self.take_places(more)
+        Ok(())
     }
 
+    /// If it is refused, that is because of others. So it does not count for the program.
     fn take_places(&self, more: usize) -> Result<(), String> {
         let memory = &self.running.control.memory;
-        memory.places.take(memory.tenant(), more).map_err(|Full { by }| {
-            // Those that run may have it full for long. So the next ones get another process.
-            if let Some(tenant) = by {
-                malloc::uncounted(|| self.running.wear_out(tenant));
-            }
-            "no room for more WebAssembly functions: all programs of this process together have too many. It takes no \
-             new ones now, so if this program is run again it gets another process"
-                .into()
-        })
+        let taken = memory.places.take(memory.tenant(), more);
+        if let Some(tenant) = taken.worn_out_by {
+            // Those that run may have it full for long. So the next ones get another process. What is on its way here can still begin: it
+            // finds places of its own.
+            malloc::uncounted(|| {
+                self.running.outlet.worn_out(tenant);
+                spare::keep_none();
+            });
+        }
+        if taken.is_refused {
+            return Err(
+                "no room for more WebAssembly functions: all programs of this process together have too many. It takes no \
+                 new ones now, so if this program is run again it gets another process"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// `seen_as`: what stands for the same types in `Added::sections`.
