@@ -159,12 +159,23 @@ one further permission error on the repair, the waiter and the next hit both use
 the saved result. This took five opens, three name checks and two setups. On
 `26ed23a7`, four opens, three checks and three setups overwrote the repair.
 The same counts held when neither caller could check the name before the write.
-A check that finishes before the original read fails can identify an unchanged
-file and avoid another open. A later check may already see a repair. With the
-repair arriving either during the failed retry check or after it, the waiter
-and the next hit kept the repair in five opens and two setups. On `018eb0a2`
-both orders took four opens and three setups and overwrote the repair.
-A late check can now cost one extra open even if the file did not change.
+With the repair arriving either during the failed retry check or after it, the
+waiter and the next hit kept the repair in five opens and two setups. On
+`018eb0a2` both orders took four opens and three setups and overwrote the repair.
+
+A denied open can reach JavaScript after another pool has saved a new file.
+The pool remembers the path, device, inode and creation time of its last successful
+write, using the existing permission check on the handle with full-size numbers.
+This costs one small record per write and one reference per read, with no extra
+file operation. The record can avoid a retry on an unchanged file. It cannot
+authorize a hit. When the creation time is unavailable or the pool does not
+recognize the file, a failed metadata check can cost one more open.
+
+When the file changed before the original denial arrived, the waiter and the
+next hit used the repair in three local opens, three checks and one local write
+attempt. On `d3ea5016` two opens, three checks and two local write attempts
+overwrote it. The file system reused the inode in this probe. The creation times
+differed. The same recovery also passed with a simulated missing creation time.
 
 A shared error can leave the file identity unknown. With eight callers, a denied open,
 a denied name check and two denied opens on the repair, the group used one setup

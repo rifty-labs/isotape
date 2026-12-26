@@ -1037,11 +1037,13 @@ hashing at the start of your service, and a slower first start.
   Each environment has its own output and can be released separately. Shared state bytes stay in the service
   until the last environment using them is released and its runs have finished. A call after the read finishes
   reads the file again.
-- **When a saved file cannot be opened.** If other calls for the same setup are in progress when the pool saves
+- **When a saved file cannot be read.** If other calls for the same setup are in progress when the pool saves
   the file, it keeps a reference to the state until those calls finish or another write replaces it. A caller that
-  saw a cache miss or shared a failed read before the write can use that result if opening the saved file fails
+  saw a cache miss or shared a failed read before the write can use that result if opening or reading the file fails
   and the worker build still matches. This holds even when a metadata check or a retry of the shared read failed.
   Keeping the reference copies no state bytes. Later calls cannot use the reference or extend its life.
+  To decide whether to retry a failed open, the pool also remembers the path, device, inode and creation
+  time of the last file it saved. This record holds no state bytes or output.
 - **Large setup output.** Even when the file is read once, each environment can copy the state to avoid
   holding on to a large file header or the setup’s printed output. This happens when the rest of the buffer
   takes more than one eighth of the size of the state.

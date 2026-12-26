@@ -52,7 +52,11 @@ interface FailedRead {
 /** After a shared failure retry only a different file. */
 type Retry = "never" | "if shared" | "once" | FailedRead;
 type Reading = Promise<Awaited<ReturnType<typeof read>> | FailedRead>;
+/** A hint for retries only. A hit always checks the opened file. */
+type WrittenFile = Pick<BigIntStats, "dev" | "ino" | "birthtimeNs"> & { path: string };
+
 interface SharedRead {
+  readonly previous?: WrittenFile;
   /** Number of successful writes when a second caller joined this read. */
   joinedAt?: number;
   retry: Retry;
@@ -80,6 +84,7 @@ export class Keeper {
   readonly #worker: string;
   readonly #mostBytes: number;
   #current: WorkerBuild | undefined;
+  #lastSaved?: WrittenFile;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
@@ -252,6 +257,7 @@ export class Keeper {
 
   #startRead(file: string, key: string, worker: WorkerBuild, retry: Retry): SharedRead {
     const current: SharedRead = {
+      previous: this.#lastSaved,
       retry,
       result: read(file, key, worker)
         // Retry only for the original callers. Later ones may already have a readable replacement.
@@ -273,17 +279,21 @@ export class Keeper {
       if (retry === "if shared") reading.retry = retry;
       else if (typeof retry === "object" && retry.identity !== reading.retry.identity) reading.retry = "once";
     }
-    // The read is already running. Its entry is removed before the retry
-    // starts. A name check that finishes later could be seeing a repair
-    // that nobody has tried to open yet.
-    const current = await stateIdentity(file);
-    const beforeFailure = this.#reading.get(file) === reading ? current : null;
+    const info = await stateInfo(file);
+    const current = info && stateIdentityOf(info);
     let shared;
     try {
       shared = await reading.result;
     } catch (error) {
       if (!isOfSystem(error)) throw error;
-      return { failed: true, identity: error instanceof ReadError ? error.identity : beforeFailure };
+      if (error instanceof ReadError) return { failed: true, identity: error.identity };
+      // The denial can reach us after another pool has replaced the file.
+      // Only skip a retry if we recognize a file saved before this open.
+      const prior = reading.previous;
+      // Inodes can be reused. Without a creation time the file is unknown.
+      const known = info && prior?.path === file && prior.dev === info.dev && prior.ino === info.ino
+        && prior.birthtimeNs > 0n && prior.birthtimeNs === info.birthtimeNs;
+      return { failed: true, identity: known ? current : null };
     }
     // A local write during a failed read sends all the original callers back to
     // check the saved file. Otherwise they must have seen the same file or absence.
@@ -423,7 +433,7 @@ export class Keeper {
         // Before, so that services which are killed while they write do not leave more and more.
         await this.#makeRoom(directory, HEAD + text.length + state.length);
         if (this.#isCancelled) return;
-        await write(file, text, state);
+        this.#lastSaved = await write(file, text, state);
         const pending = this.#pending.get(head.key)!;
         pending.writes++;
         // Replace the previous write even when the worker changed between setups.
@@ -473,11 +483,16 @@ export class Keeper {
 }
 
 /** An absent file can match a miss. An unknown one must be opened independently. */
-function stateIdentity(file: string) {
-  return lstat(file, { bigint: true }).then(stateIdentityOf, (error: unknown) => {
+function stateInfo(file: string) {
+  return lstat(file, { bigint: true }).catch((error: unknown) => {
     if (!isOfSystem(error)) throw error;
     return error.code === "ENOENT" ? undefined : null;
   });
+}
+
+async function stateIdentity(file: string) {
+  const info = await stateInfo(file);
+  return info && stateIdentityOf(info);
 }
 
 /** The owner or permissions can change within one tick of the file system clock. */
@@ -560,7 +575,7 @@ async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly
 }
 
 /** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
-async function write(path: string, text: Buffer, state: Uint8Array): Promise<void> {
+async function write(path: string, text: Buffer, state: Uint8Array): Promise<WrittenFile> {
   const start = Buffer.alloc(HEAD);
   MARK.copy(start);
   start.writeUInt32LE(text.length, HASHED);
@@ -568,11 +583,12 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
   const unfinished = `${path}.${randomUUID()}${UNFINISHED}`;
   const file = await open(unfinished, "wx", 0o600);
   try {
+    let info: BigIntStats;
     try {
-      const info = await file.stat();
+      info = await file.stat({ bigint: true });
       if (!isPrivate(info)) {
         // `read` would not take it, at any start.
-        const mode = (info.mode & 0o7777).toString(8);
+        const mode = (Number(info.mode) & 0o7777).toString(8);
         throw new Error(
           `A file that isotape makes there has the mode ${mode}, and belongs to the user ${info.uid}. It has to have the mode 600 and ` +
             `belong to ${process.geteuid!()}. If the file system takes both from its mount, mount it that way, or take another one.`,
@@ -590,6 +606,7 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
       await file.close();
     }
     await rename(unfinished, path);
+    return { path, dev: info.dev, ino: info.ino, birthtimeNs: info.birthtimeNs };
   } catch (error) {
     await unlink(unfinished).catch(() => {});
     throw error;

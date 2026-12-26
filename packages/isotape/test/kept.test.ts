@@ -1305,6 +1305,77 @@ async function failedHandle(t: TestContext, failChecks: boolean) {
   assert.equal(attempts, 3);
 }
 
+test("a delayed denial cannot be charged to a repair that a joining caller already sees", time, (t) => delayedDenial(t, true));
+
+test("a delayed denial without a previous local write leaves the repair its retry", time, (t) => delayedDenial(t, false));
+
+test("a delayed denial cannot identify a reused inode without a creation time", time, (t) => delayedDenial(t, true, true));
+
+async function delayedDenial(t: TestContext, local: boolean, reused = false) {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  let file: string;
+  const { open: openFile, lstat } = files;
+  const denied = Promise.withResolvers<void>();
+  const observed = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  const unavailable = () => Object.assign(new Error("cannot access the state"), { code: "EACCES" });
+  let reads = 0;
+  let checks = 0;
+  let other = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (reused && String(path).endsWith(".new")) {
+      const handle = await openFile(path, ...more);
+      const stat = handle.stat.bind(handle);
+      return Object.assign(handle, {
+        stat: async () => Object.assign(await stat({ bigint: true }), { ino: 1n, birthtimeNs: 0n }),
+      });
+    }
+    if (path !== file || other) return openFile(path, ...more);
+    if (++reads === 1) {
+      denied.resolve();
+      await deliver.promise;
+    }
+    if (reads <= 2) throw unavailable();
+    return openFile(path, ...more);
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path !== file || other || !options?.bigint) return lstat(path, options);
+    if (++checks === 2) throw unavailable();
+    const info = await lstat(path, options);
+    setImmediate(observed.resolve);
+    return reused ? Object.assign(info, { ino: 1n, birthtimeNs: 0n }) : info;
+  }) as unknown as typeof lstat);
+  (await (local ? a : b).prepare(request)).release();
+  file = fileIn(cacheDirectory);
+  const first = a.prepare(request);
+  await denied.promise;
+  other = true;
+  rmSync(file);
+  const repair = await b.prepare(request);
+  other = false;
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    const second = a.prepare(request);
+    await observed.promise;
+    deliver.resolve();
+    await writing.promise;
+    fail.resolve();
+    const both = await Promise.all([first, second]);
+    other = true;
+    const next = await b.prepare(request);
+    for (const env of [repair, ...both, next]) env.release();
+    assert.deepEqual(both[1].output, repair.output);
+    assert.deepEqual(next.output, repair.output);
+    assert.equal(starts.length, 1);
+    assert.equal(reads, 3);
+  });
+  assert.equal(warnings.length, 1);
+}
+
 test("a joiner seeing the repair after the retry check failed can retry that repair", time, (t) =>
   lateCheck(t, false));
 
