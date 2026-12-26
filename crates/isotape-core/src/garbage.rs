@@ -13,7 +13,9 @@
 //!
 //! **Who can have garbage:** whoever holds more than was left after its last full collection, or later if it was less
 //! then. What it begins with, its input too, counts as left. The difference is the most that can be garbage; the program may
-//! need all of it. It is asked if that is at least [`WORTH`], and at least as much as was left. So before a program is asked
+//! need all of it. The part of the heap for new objects is not in it: that has 16 MiB at most, and the next small collection takes what is
+//! dropped there for much less. A full one makes that part small, so a program that fills it again each time would be asked each time.
+//! It is asked if that is at least [`WORTH`], and at least as much as was left. So before a program is asked
 //! again it has taken that much itself, and what this costs it stays in proportion to what it takes. One with more than
 //! [`LARGEST`] on its heap is not asked, nor one that had a [`SLOW`] full collection.
 //!
@@ -65,8 +67,10 @@ pub(crate) struct Garbage {
     /// On the heap after the last collection, a small one too, or when the program began, or when it was last about to collect
     /// because it was asked.
     heap: AtomicUsize,
-    /// What was left after the last full collection, or what it began with, or the least that was seen since. V8 frees buffers
-    /// on a thread of its own after a collection.
+    /// The same without the part for new objects.
+    old: AtomicUsize,
+    /// What was left after the last full collection, or what it began with, or the least that was seen since. Without the part for new
+    /// objects. V8 frees buffers on a thread of its own after a collection.
     left: AtomicUsize,
     /// How many nanoseconds its longest full collection took, see [`SLOW`].
     longest: AtomicU64,
@@ -74,20 +78,27 @@ pub(crate) struct Garbage {
     told: AtomicUsize,
 }
 
+/// What is on the heap of a program, in bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct OnHeap {
+    pub(crate) all: usize,
+    /// How much of it is the part for new objects. Without large ones: V8 has no bound for those.
+    pub(crate) young: usize,
+}
+
 impl Garbage {
     /// The program begins with `heap` bytes on its heap. How much that is is news later, when it first [tells](Self::tell):
     /// others of its tenant may have garbage.
-    pub(crate) fn begin(&self, heap: usize, buffers: &Arc<Budget>) {
+    pub(crate) fn begin(&self, heap: OnHeap, buffers: &Arc<Budget>) {
         let _ = self.buffers.set(buffers.clone());
         self.is_left(heap);
         self.told.store(0, Ordering::Relaxed);
     }
 
-    fn is_left(&self, heap: usize) {
-        self.heap.store(heap, Ordering::Relaxed);
-        let holds = self.holds();
-        self.left.store(holds, Ordering::Relaxed);
-        self.told.store(holds, Ordering::Relaxed);
+    fn is_left(&self, heap: OnHeap) {
+        self.grown(heap);
+        self.left.store(self.lasts(), Ordering::Relaxed);
+        self.told.store(self.holds(), Ordering::Relaxed);
     }
 
     fn in_buffers(&self) -> usize {
@@ -100,20 +111,21 @@ impl Garbage {
     }
 
     /// V8 has collected garbage, all of it if `is_full`, and `heap` bytes are on the heap now. On the thread of the program.
-    pub(crate) fn collected(&self, heap: usize, is_full: bool) {
+    pub(crate) fn collected(&self, heap: OnHeap, is_full: bool) {
         if is_full {
             self.is_left(heap);
             // Others may have some too.
             watchdog::news();
             return;
         }
-        self.heap.store(heap, Ordering::Relaxed);
+        self.grown(heap);
         self.tell();
     }
 
     /// `heap` bytes are on the heap now, though V8 may have collected nothing.
-    pub(crate) fn grown(&self, heap: usize) {
-        self.heap.store(heap, Ordering::Relaxed);
+    pub(crate) fn grown(&self, heap: OnHeap) {
+        self.heap.store(heap.all, Ordering::Relaxed);
+        self.old.store(heap.all - heap.young, Ordering::Relaxed);
     }
 
     /// Wakes the watchdog if the program holds much more than when it last did. Also for before it waits: it may hold
@@ -126,7 +138,7 @@ impl Garbage {
 
     fn has_news(&self) -> bool {
         let holds = self.holds();
-        self.left.fetch_min(holds, Ordering::Relaxed);
+        self.left.fetch_min(self.lasts(), Ordering::Relaxed);
         let told = self.told.load(Ordering::Relaxed);
         let has = holds >= told + STEP;
         if has || holds < told {
@@ -145,11 +157,16 @@ impl Garbage {
         self.heap.load(Ordering::Relaxed) + self.in_buffers()
     }
 
+    /// What of that small collections do not take.
+    fn lasts(&self) -> usize {
+        self.old.load(Ordering::Relaxed) + self.in_buffers()
+    }
+
     /// The most of it that can be garbage. 0 if that is not worth a full collection, or one could take too long.
     pub(crate) fn worth(&self) -> usize {
-        let holds = self.holds();
-        let left = self.left.fetch_min(holds, Ordering::Relaxed).min(holds);
-        let garbage = holds - left;
+        let lasts = self.lasts();
+        let left = self.left.fetch_min(lasts, Ordering::Relaxed).min(lasts);
+        let garbage = lasts - left;
         if garbage >= WORTH.max(left) && !self.may_take_long() {
             garbage
         } else {
@@ -206,41 +223,67 @@ fn ask_one(runs: &[Arc<Running>], now: Instant) -> Option<Instant> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::control::Stop;
     use crate::outcome::GuestError;
     use crate::run::tests::running;
 
+    /// Nothing of it is new.
+    pub(crate) fn old(all: usize) -> OnHeap {
+        OnHeap { all, young: 0 }
+    }
+
     fn begun(heap: usize) -> (Garbage, Arc<Budget>) {
         let (garbage, buffers) = (Garbage::default(), Budget::new(usize::MAX));
-        garbage.begin(heap, &buffers);
+        garbage.begin(old(heap), &buffers);
         (garbage, buffers)
     }
 
     fn holding(tenant: u32, mib: usize) -> Arc<Running> {
         let (run, _) = running(tenant);
         let garbage = &run.control.garbage;
-        garbage.begin(0, &Budget::new(usize::MAX));
-        garbage.collected(mib * MIB, false);
+        garbage.begin(old(0), &Budget::new(usize::MAX));
+        garbage.collected(old(mib * MIB), false);
         run
     }
 
     #[test]
     fn a_program_is_asked_again_only_after_it_has_taken_as_much_as_was_left() {
         let (garbage, _) = begun(3 * MIB);
-        garbage.collected(3 * MIB + WORTH - 1, false);
+        garbage.collected(old(3 * MIB + WORTH - 1), false);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(3 * MIB + WORTH, false);
+        garbage.collected(old(3 * MIB + WORTH), false);
         assert_eq!(garbage.worth(), WORTH);
         // It needed all of it.
         garbage.took(SLOW);
-        garbage.collected(60 * MIB, true);
+        garbage.collected(old(60 * MIB), true);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(119 * MIB, false);
+        garbage.collected(old(119 * MIB), false);
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(120 * MIB, false);
+        garbage.collected(old(120 * MIB), false);
         assert_eq!(garbage.worth(), 60 * MIB);
+    }
+
+    /// It still counts for how much all of a tenant hold, and for how long a collection can take.
+    #[test]
+    fn new_objects_are_no_garbage_for_a_full_collection() {
+        let (garbage, _) = begun(3 * MIB);
+        let on_heap = |old, young| OnHeap {
+            all: old + young,
+            young,
+        };
+        garbage.collected(on_heap(3 * MIB + WORTH - 1, WORTH), false);
+        assert_eq!(garbage.worth(), 0);
+        assert_eq!(garbage.holds(), 3 * MIB + 2 * WORTH - 1);
+        garbage.collected(on_heap(3 * MIB + WORTH, WORTH), false);
+        assert_eq!(garbage.worth(), WORTH);
+        // Nor do they count as left.
+        garbage.collected(on_heap(3 * MIB, WORTH), true);
+        garbage.collected(old(3 * MIB + WORTH), false);
+        assert_eq!(garbage.worth(), WORTH);
+        garbage.grown(on_heap(LARGEST - WORTH + 1, WORTH));
+        assert_eq!(garbage.worth(), 0);
     }
 
     /// Buffers take V8 no time, however large they are.
@@ -248,9 +291,9 @@ mod tests {
     fn a_program_with_a_large_heap_is_not_asked() {
         let (garbage, buffers) = begun(MIB);
         assert!(buffers.charge(1000 * MIB));
-        garbage.collected(LARGEST, false);
+        garbage.collected(old(LARGEST), false);
         assert_eq!(garbage.worth(), 1127 * MIB);
-        garbage.collected(LARGEST + 1, false);
+        garbage.collected(old(LARGEST + 1), false);
         assert_eq!(garbage.worth(), 0);
     }
 
@@ -258,15 +301,15 @@ mod tests {
     fn whoever_was_slow_is_not_asked_again() {
         let (garbage, buffers) = begun(MIB);
         garbage.took(SLOW + Duration::from_nanos(1));
-        garbage.collected(MIB, true);
+        garbage.collected(old(MIB), true);
         assert!(buffers.charge(1000 * MIB));
         assert_eq!(garbage.worth(), 0);
-        garbage.collected(2 * MIB, false);
+        garbage.collected(old(2 * MIB), false);
         assert_eq!(garbage.worth(), 0);
         // Nor if V8 has collected of its own accord since, and quickly.
         buffers.release(1000 * MIB);
         garbage.took(SLOW);
-        garbage.collected(MIB, true);
+        garbage.collected(old(MIB), true);
         assert!(buffers.charge(1000 * MIB));
         assert_eq!(garbage.worth(), 0);
     }
@@ -275,8 +318,8 @@ mod tests {
     #[test]
     fn what_a_program_begins_with_is_no_garbage_and_is_news() {
         let (garbage, buffers) = (Garbage::default(), Budget::new(usize::MAX));
-        garbage.collected(70 * MIB, false);
-        garbage.begin(70 * MIB, &buffers);
+        garbage.collected(old(70 * MIB), false);
+        garbage.begin(old(70 * MIB), &buffers);
         assert_eq!(garbage.worth(), 0);
         // Another one of its tenant may have some.
         assert!(garbage.has_news());
@@ -352,7 +395,7 @@ mod tests {
         let (garbage, buffers) = begun(2 * MIB);
         assert!(buffers.charge(60 * MIB));
         assert_eq!(garbage.worth(), 60 * MIB);
-        garbage.collected(2 * MIB, true);
+        garbage.collected(old(2 * MIB), true);
         assert_eq!(garbage.worth(), 0);
         // V8 frees them after the collection, on its own thread.
         buffers.release(50 * MIB);
@@ -360,7 +403,7 @@ mod tests {
         assert!(buffers.charge(16 * MIB));
         assert_eq!(garbage.worth(), 16 * MIB);
         // What the program gives back itself counts too, also if nobody asks for it at that time.
-        garbage.collected(2 * MIB, true);
+        garbage.collected(old(2 * MIB), true);
         buffers.release(20 * MIB);
         garbage.tell();
         assert!(buffers.charge(20 * MIB));

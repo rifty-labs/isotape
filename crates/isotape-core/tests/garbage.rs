@@ -317,17 +317,21 @@ fn a_program_is_not_asked_each_time_for_what_it_has_just_dropped() {
     let before = collected();
     let drops = Actor::start(
         1,
-        "const make = () => Array.from({ length: 80_000 }, (_, i) => ({ a: i, b: [i, i + 1] }));
+        "const make = () => Array.from({ length: 4_000 }, (_, i) => ({ a: i, b: [i, i + 1] }));
         let n = 0;
-        for (let i = 0; i < 200; i++) { n += make().length; await host.go(); }
+        for (let i = 0; i < 200; i++) {
+            for (let k = 0; k < 20; k++) n += make().length;
+            await host.go();
+        }
         return n",
     );
     for _ in 0..200 {
         drops.go(drops.waits());
     }
     drops.assert_ends_with("16000000");
-    // Two. If all it has made before each wait counted, more than 60. With other sizes it can be asked about 60 times anyway:
-    // when a small collection comes while all of it is alive, each time.
+    // If all it has made before each wait counted, more than 40. Of each 80,000 objects no more than 4,000 are alive at one time, so
+    // however often a small collection comes while they are, little gets old by that. What is alive then all at once does:
+    // `what_small_collections_take_is_no_reason_to_ask` in `run.rs` is about that.
     let asked = collected() - before;
     assert!(asked < 20, "{asked}");
     holds.go(call);

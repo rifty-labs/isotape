@@ -535,8 +535,9 @@ isotape asks V8 to look through the whole heap when the programs of one tenant h
 process, heaps and buffers: first the program that can have the most garbage. The program stands still meanwhile, and
 that counts for its `cpuMs` and `wallMs`.
 
-It is asked only if it holds at least 16 MiB more than was left the last time, and at least twice what was left then; if
-isotape has seen it hold less since, that counts as what was left. Before the first time, what the program began with
+It is asked only if it holds at least 16 MiB more than was left the last time, and at least twice what was left then,
+without [the part for new objects](#the-programs-own-doing), which V8 cleans often and for little. If isotape has seen it
+hold less since, that counts as what was left. Before the first time, what the program began with
 counts so, its `input` too. So a program that drops nothing is asked each time it has doubled, and one that no longer
 grows is not asked again. isotape looks each time a program has grown by 8 MiB.
 

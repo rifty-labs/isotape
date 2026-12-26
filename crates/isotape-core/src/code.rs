@@ -815,6 +815,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::allocator::Budget;
     use crate::control::Stop;
+    use crate::garbage::tests::old;
     use crate::heap::Hold;
     use crate::lost::Lost;
     use crate::outcome::GuestError;
@@ -902,8 +903,8 @@ pub(crate) mod tests {
         // Whoever gives it up tells somebody.
         std::mem::forget(hears);
         let control = &run.control;
-        control.garbage.begin(0, &Budget::new(usize::MAX));
-        control.garbage.grown(heap * MIB);
+        control.garbage.begin(old(0), &Budget::new(usize::MAX));
+        control.garbage.grown(old(heap * MIB));
         // Not one of the first: those the tests give out themselves.
         static SLOT: AtomicUsize = AtomicUsize::new(SLOTS / 2);
         let slot = SLOT.fetch_add(1, Ordering::Relaxed);
@@ -1064,7 +1065,7 @@ pub(crate) mod tests {
         code_of(&runs[1]).has_collected();
         assert_eq!(asks(&runs), Some(2));
         // It finds out by itself that its heap is large.
-        runs[2].control.garbage.grown(300 * MIB);
+        runs[2].control.garbage.grown(old(300 * MIB));
         code_of(&runs[2]).cannot_collect();
         assert_eq!(asks(&runs), Some(3));
         code_of(&runs[3]).has_collected();

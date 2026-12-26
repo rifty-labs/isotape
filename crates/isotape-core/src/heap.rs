@@ -51,6 +51,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::allocator::Refusal;
+use crate::garbage::OnHeap;
 use crate::limits::{HEAP_CUSHION, old_heap_of};
 use crate::malloc::{self, Account};
 use crate::setup::MOST_IN_OBJECTS;
@@ -650,6 +651,7 @@ impl Claim {
             slot,
             // What a state says need not be true.
             known_new: Cell::new(0),
+            known_young: Cell::new(0),
             known_bytes: Cell::new(self.held.bytes.min(self.heap_bytes)),
             known_code: Cell::new(0),
             known_addresses: Cell::new(self.held.addresses.min(addresses)),
@@ -739,6 +741,8 @@ pub(crate) struct Share {
     known_bytes: Cell<usize>,
     /// How much of that is the space for new objects.
     known_new: Cell<usize>,
+    /// The same without large ones, for which V8 has no bound.
+    known_young: Cell<usize>,
     /// The machine code it held then. It is not in the range, and V8 counts it against the limit.
     known_code: Cell<usize>,
     known_addresses: Cell<usize>,
@@ -842,6 +846,14 @@ impl Share {
     /// The same, and what V8 has opened since. The pages it has taken from those it keeps are missing.
     pub(crate) fn counted(&self) -> usize {
         self.known() + self.since.get()
+    }
+
+    /// What is [`known`](Self::known), for `garbage`.
+    pub(crate) fn on_heap(&self) -> OnHeap {
+        OnHeap {
+            all: self.known(),
+            young: self.known_young.get(),
+        }
     }
 
     /// For its isolate, and what the state brings.
@@ -1295,9 +1307,10 @@ impl Share {
         self.spaces(isolate).0
     }
 
-    /// What [`held`](Self::held) says, and the bytes of machine code: in pages for many functions, and in large ones.
-    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, usize, [usize; 2]) {
-        let (mut bytes, mut new, mut large, mut code) = (0, 0, 0, [0; 2]);
+    /// What [`held`](Self::held) says, and how much of it is for new objects: in pages for many of them, and large ones. And the bytes of
+    /// machine code: in pages for many functions, and in large ones.
+    fn spaces(&self, isolate: &mut v8::Isolate) -> (Held, [usize; 2], [usize; 2]) {
+        let (mut bytes, mut new, mut large, mut code) = (0, [0; 2], 0, [0; 2]);
         for index in 0..isolate.number_of_heap_spaces() {
             let Some(space) = isolate.get_heap_space_statistics(index) else {
                 continue;
@@ -1314,9 +1327,9 @@ impl Share {
                 }
                 // Shared by all.
                 b"read_only_space" => continue,
-                b"new_space" => new += space.space_size(),
+                b"new_space" => new[0] += space.space_size(),
                 b"new_large_object_space" => {
-                    new += space.space_size();
+                    new[1] += space.space_size();
                     large += space.space_size();
                 }
                 b"large_object_space" | b"trusted_large_object_space" => {
@@ -1338,7 +1351,8 @@ impl Share {
         counts::heap_counted();
         let (held, new, code) = self.spaces(isolate);
         self.known_bytes.set(held.bytes);
-        self.known_new.set(new);
+        self.known_new.set(new.iter().sum());
+        self.known_young.set(new[0]);
         let [small, large] = code;
         self.known_code.set(small + large);
         self.account.javascript.count(self.slot, small, large);

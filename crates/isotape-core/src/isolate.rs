@@ -15,6 +15,7 @@ use crate::codec::Walking;
 use crate::control::Stop;
 use crate::counts;
 use crate::engine;
+use crate::garbage::OnHeap;
 use crate::heap::{self, After, Share};
 use crate::limits::Limits;
 use crate::lost::Lost;
@@ -96,7 +97,12 @@ pub(crate) fn begin(isolate: &mut v8::Isolate) {
 pub(crate) fn starts(isolate: &v8::Isolate) {
     let watched = watched(isolate);
     let garbage = &watched.running.control.garbage;
-    garbage.begin(watched.share.counted(), &watched.array_buffers);
+    // What is new counts as old here: nobody has looked since it came.
+    let heap = OnHeap {
+        all: watched.share.counted(),
+        young: 0,
+    };
+    garbage.begin(heap, &watched.array_buffers);
 }
 
 /// An isolate with its limits that is no run's yet.
@@ -473,7 +479,7 @@ unsafe extern "C" fn collected(
     } else if flags & last_resort != last_resort {
         watched.lower_limit(&mut isolate);
     }
-    garbage.collected(watched.share.known(), was_full);
+    garbage.collected(watched.share.on_heap(), was_full);
     if is_full {
         watched.running.control.collection_ends();
     }
@@ -494,7 +500,7 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
         // Much can come without any collection, and too much is a reason not to. V8 is asked, since we do not see it all: not
         // the pages V8 has kept of others, nor machine code.
         heap::count(isolate, false);
-        control.garbage.grown(watched.share.known());
+        control.garbage.grown(watched.share.on_heap());
         if is_for_code && control.garbage.may_take_long() {
             is_for_code = false;
             javascript.cannot_collect();
