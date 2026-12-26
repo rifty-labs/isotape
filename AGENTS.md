@@ -38,7 +38,7 @@ in `GOAL.md`. A conflict between the two is the user's to decide.
   been given.
 
 ## Tests
-
+- [Focused Rust tests and repeated sleep-and-tail waits](docs/protocol.md#running-one-rust-test).
 - Found a bug: a failing test first, then the fix. Never edit a test to make code pass.
 - No mock of what we build. Real V8, real processes, real pipes.
 - A red stays red: no re-run into green. A red the diff does not explain gets an issue.
