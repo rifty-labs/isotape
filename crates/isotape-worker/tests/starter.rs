@@ -1478,6 +1478,24 @@ fn the_checker_says_why_the_sandbox_does_not_work() {
     assert!(said.contains("in a sandbox already"), "{said}");
 }
 
+/// The proof is about the rules that the workers have. These are of the right form, but no rules.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_tries_out_the_rules_that_it_was_sent() {
+    let mut checker = Command::new(WORKER)
+        .args(["check", "--rules"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let none = [&500_u32.to_le_bytes()[..], &[0; 500]].concat();
+    checker.stdin.take().unwrap().write_all(&none).unwrap();
+    let said = checker.wait_with_output().unwrap();
+    assert!(said.status.success(), "{said:?}");
+    let said = String::from_utf8(said.stdout).unwrap();
+    assert!(said.contains("macOS refused the rules"), "{said}");
+}
+
 /// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room. Once it
 /// is shown, nobody asks again.
 #[cfg(target_os = "macos")]
