@@ -1601,6 +1601,9 @@ points an honest one can cause the same without meaning to.
 - make a run of another that keeps its own limits end with
   [`'process-memory'`](neighbours.md#by-working-memory-machine-code-or-heaps), or in rare cases with
   [`'memory'`](memory.md#others-had-a-part-in-it);
+- end all runs of the process by using up [the memory mappings](neighbours.md#by-the-memory-mappings-of-the-process) that
+  Linux allows it, unless `vm.max_map_count` is 1048576 or more. With less your service hears the warning
+  `ISOTAPE_FEW_MAPPINGS`;
 - [wear out processes](neighbours.md#can-a-tenant-wear-out-processes) in which others are at work, or have the process
   of all replaced, and make another tenant pay for that with starts of processes;
 - end all runs of the process again and again where [memory is short](memory.md#whose-runs-are-lost-then-on-linux), also

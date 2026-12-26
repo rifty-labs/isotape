@@ -14,7 +14,8 @@ tenants,** and gets around most of what is said here. So bound how many names on
 - [Can a tenant end the runs of others?](#can-a-tenant-end-the-runs-of-others) By [not
   stopping](#by-a-program-that-does-not-stop), by programs that [work together](#by-programs-that-work-together), by the
   [memory of the process](#by-the-memory-of-the-process), by [working memory, machine code or
-  heaps](#by-working-memory-machine-code-or-heaps), by the [memory of the machine](#by-the-memory-of-the-machine), by
+  heaps](#by-working-memory-machine-code-or-heaps), by its [memory
+  mappings](#by-the-memory-mappings-of-the-process), by the [memory of the machine](#by-the-memory-of-the-machine), by
   [threads](#by-threads), by [the starter](#by-the-starter)
 - [Can a tenant wear out processes?](#can-a-tenant-wear-out-processes)
 - [Can a tenant slow others down?](#can-a-tenant-slow-others-down) By [texts](#by-pushing-out-their-source-texts), by
@@ -496,6 +497,13 @@ default placement where that must not be.
 A process can also end because V8 finds [no place for an empty isolate](memory.md#why-did-a-run-end-with-lost). That is
 rare. Should a tenant in `'shared-process'` find a way to bring this about, then each time costs the others what a
 [program that does not stop](#by-a-program-that-does-not-stop) costs them.
+
+### By the memory mappings of the process
+
+Linux allows each process only so many [memory mappings](memory.md#how-many-mappings-can-a-process-have), often 65,530. In
+`'shared-process'` hostile programs of one tenant can use them up. Then the process ends, and the runs of all tenants in it are
+`'lost'`. In our tests that took a larger `cpuMs` than the default. With `vm.max_map_count` at 1048576 there are enough, by our
+calculation. With less, your service hears the warning `ISOTAPE_FEW_MAPPINGS`.
 
 ### By the memory of the machine
 
