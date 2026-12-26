@@ -26,6 +26,18 @@ const MOST_ENTRIES: usize = 1_000_000;
 /// The same for the name of a function: 48 for a place in a map, and 8 to 32 in a list that V8 makes of it, depending on how far apart the
 /// numbers of the functions are. That can be 80, and then what a program may have past its bound for a moment covers the rest.
 const NAME: usize = 64;
+/// What V8 needs for a name at the most, once an error has been made in the module: see [`Size::later`]. The same for the place of a name
+/// that it copies.
+pub(crate) const MOST_OF_A_NAME: usize = 80;
+
+/// What V8 needs for a moment for each byte of the longest name in the section `name`, when it makes a string of it: it writes the name into
+/// a place of twice the size, and decodes it from there to two bytes for each if it is not all Latin-1. See `GetWasmFunctionDebugName` in
+/// its `src/debug/debug-wasm-objects.cc` and `Factory::InternalizeUtf8String`.
+const LONGEST_NAME: usize = 4;
+
+/// For each byte of a name that V8 copies: one that stays, and up to five for a moment. It decodes the name to two bytes for each, and
+/// writes it into a place that doubles. See `NamesProvider::ComputeExportName` in its `src/wasm/names-provider.cc`.
+const COPIED_NAME: usize = 6;
 
 /// What V8 keeps for each byte of a section. The entries of most kinds can be tiny.
 fn per_byte(section: u8) -> usize {
@@ -62,6 +74,10 @@ pub(crate) struct Size {
     pub(crate) types: usize,
     /// Those that it defines. V8 has a [place](crate::wasm_places) for each.
     pub(crate) functions: usize,
+    /// Bytes that V8 can need for names when an error is made in a function of the module, long after it has made the module. isotape
+    /// asks for the names of the functions that an error came through. For the first one, V8 makes a map of all names of functions in the
+    /// section `name`. If the function has none there, it also copies the names of all functions that the module imports or exports.
+    pub(crate) later: usize,
 }
 
 /// V8 keeps types for the whole process, and for ever: 40 for each and one for each byte of its
@@ -90,13 +106,21 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
         // V8 reads a section that is longer than the module up to its end.
         let section = rest.take(len as usize);
         let kept = if id == CUSTOM {
-            custom(section)
+            let (kept, later) = custom(section);
+            size.later = size.later.saturating_add(later);
+            kept
         } else {
             let entries = Reader(section).number().unwrap_or(0) as usize;
             let entries = entries.min(MOST_ENTRIES);
             size.kept = size
                 .kept
                 .saturating_add(entries * if id == ELEMENTS { SEGMENT } else { ENTRY });
+            if matches!(id, IMPORTS | EXPORTS) {
+                // Whatever they are, and all bytes as if they were names.
+                let places = entries.min(section.len()).saturating_mul(MOST_OF_A_NAME);
+                let names = section.len().saturating_mul(COPIED_NAME);
+                size.later = size.later.saturating_add(places).saturating_add(names);
+            }
             if id == FUNCTIONS {
                 // Each takes a byte. V8 refuses a module that says it has more, and gives those no place.
                 let functions = entries.min(section.len());
@@ -131,42 +155,54 @@ pub(crate) fn imports(module: &[u8]) -> usize {
     0
 }
 
-/// What V8 keeps of a section for tools. It makes tables from the names of functions and from hints for the compiler. Others, such as
-/// what debuggers need, stay bytes.
+/// What V8 keeps of a section for tools, and what it needs [later](Size::later). It makes tables from the names of functions and from
+/// hints for the compiler. Others, such as what debuggers need, stay bytes.
 ///
 /// Of hints it keeps a map for each function that has a part of its own there, also if that is empty. In a section with more than some
 /// thousand functions such a part has 4 bytes or more, and takes some 100. That is so for hints about branches, the only ones that V8 reads
 /// without `--wasm-compilation-hints`. The targets of calls would need some 40 for each byte.
-fn custom(section: &[u8]) -> usize {
+fn custom(section: &[u8]) -> (usize, usize) {
     let mut reader = Reader(section);
     let len = reader.number().unwrap_or(0) as usize;
     let name = reader.take(len);
     if name == b"name" {
-        section
-            .len()
-            .saturating_add(count_names(reader).saturating_mul(NAME))
+        let (names, longest) = read_names(reader);
+        let kept = section.len().saturating_add(names.saturating_mul(NAME));
+        let later = names.saturating_mul(MOST_OF_A_NAME);
+        (
+            kept,
+            later.saturating_add(longest.saturating_mul(LONGEST_NAME)),
+        )
     } else if name.starts_with(b"metadata.") {
-        section.len().saturating_mul(32)
+        (section.len().saturating_mul(32), 0)
     } else {
-        section.len()
+        (section.len(), 0)
     }
 }
 
-/// How many names of functions there are, or more, if we do not understand it. V8 makes a map of them at the first `stack` of an error that
-/// has a function of the module in it. It takes the first part with such names, and reads on to the end of the section, whatever length the
-/// part says it has. See `DecodeFunctionNames` in its `src/wasm/module-decoder.cc`.
-fn count_names(mut reader: Reader) -> usize {
+/// How many names of functions there are, or more, if we do not understand it, and how long the longest is. It takes the first part with such
+/// names, and reads on to the end of the section, whatever length the part says it has. See `DecodeFunctionNames` in V8's
+/// `src/wasm/module-decoder.cc`.
+fn read_names(mut reader: Reader) -> (usize, usize) {
     const OF_FUNCTIONS: u8 = 1;
     while let Some(kind) = reader.byte() {
         let Some(len) = reader.number() else { break };
         if kind == OF_FUNCTIONS {
             let claimed = reader.number().unwrap_or(0) as usize;
             // Each has a number and a length.
-            return claimed.min(reader.0.len() / 2);
+            let names = claimed.min(reader.0.len() / 2);
+            let mut longest = 0;
+            for _ in 0..names {
+                let (Some(_), Some(len)) = (reader.number(), reader.number()) else {
+                    break;
+                };
+                longest = longest.max(reader.take(len as usize).len());
+            }
+            return (names, longest);
         }
         reader.take(len as usize);
     }
-    0
+    (0, 0)
 }
 
 /// How many types the section defines, and for how many bytes more they count than they have. If we do not understand it, as many types
@@ -311,6 +347,30 @@ mod tests {
         assert_eq!(count_types(b"\x01\x5d\x00\x00\x00\x00"), (3, 0));
         assert_eq!(count_types(b"\x05\x5f\x00\x5f\x00"), (2, 0));
         assert_eq!(count_types(b"\x01\x5f\x00\x5f\x00"), (2, 0));
+    }
+
+    #[test]
+    fn names_count_for_what_v8_makes_of_them_later() {
+        let later = |id: u8, section: &[u8]| size(&module(&[(id, section)])).later;
+        let own = |names: &[u8]| later(CUSTOM, &[b"\x04name", names].concat());
+        assert_eq!(own(b"\x00\x02\x01m"), 0);
+        let two = 2 * MOST_OF_A_NAME;
+        assert_eq!(
+            own(b"\x01\x00\x02\x00\x03abc\x01\x01d"),
+            two + 3 * LONGEST_NAME
+        );
+        // The second says it is longer than there is room for.
+        assert_eq!(
+            own(b"\x01\x00\x02\x00\x01a\x01\x7fbcde"),
+            two + 4 * LONGEST_NAME
+        );
+        for id in [IMPORTS, EXPORTS] {
+            let section = b"\x02\x01a\x01b\x00\x00\x01a\x01c\x00\x00";
+            assert_eq!(later(id, section), two + section.len() * COPIED_NAME);
+            // More than there can be.
+            assert_eq!(later(id, b"\x7f\x00"), two + 2 * COPIED_NAME);
+        }
+        assert_eq!(later(FUNCTIONS, b"\x01\x00"), 0);
     }
 
     #[test]

@@ -393,41 +393,57 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
     });
 }
 
-/// V8 makes a map of the names of functions when an error is first asked for its `stack` with such a function in it, long after it has
-/// made the module.
+/// `named(n, step, len)`: a module with `n` empty names of functions, whose numbers are `step` apart. `len`: what the part with them says
+/// it has. It exports `f`, which calls its import.
+const NAMED: &str = "
+    const named = (n, step, len = 'names.length') => {
+      const all = new Uint8Array(5 * n);
+      let at = 0;
+      for (let i = 0; i < n; i++) {
+        let rest = Math.floor(i * step);
+        for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+        all[at++] = rest;
+        // An empty name.
+        at++;
+      }
+      const names = cat(leb(n), all.subarray(0, at));
+      return wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [1, 1, 102, 0, 1]),
+        section(10, [1, 4, 0, 0x10, 0, 0x0b]),
+        section(0, [4, 110, 97, 109, 101, 1], leb(len === 'names.length' ? names.length : len), names));
+    };
+    const link = (module, f) => new WebAssembly.Instance(module, { '': { '': f } }).exports.f;
+    let stack;
+    const get = () => { stack = new Error('x').stack };
+    // These take a good part of what a program may have beside the names.
+    const kept = [];
+    const fill = (n) => { for (let i = 0; i < n; i++) kept.push(new ArrayBuffer(1)) };
+    ";
+const TOO_MANY_NAMES: &str = "RangeError: too many or too long names in WebAssembly modules: those of the functions in all modules \
+    of a program together can take 120 MiB. Names of imports and exports count too. A module without the section `name` needs less, \
+    and so do fewer or shorter names";
+
+/// V8 makes a map of the names of functions when an error is made with such a function in its stack, long after it has made the module.
 #[test]
 fn names_of_functions_cost_no_thread() {
     // V8 reads all of them, whatever length the part with them says it has.
     let cases = [
-        (6e6, "names.length", true),
-        (6e6, "0", true),
-        (3.4e6, "names.length", false),
+        ("6e6, 1", true),
+        ("6e6, 1, 0", true),
+        ("1.6e6, 1", true),
+        ("1.5e6, 1", false),
+        // V8 needs the most when they are just so far apart.
+        ("1.5e6, 4", false),
+        ("1.5e6, 4.1", false),
     ];
-    for (names, len, is_refused) in cases {
+    for (names, is_refused) in cases {
         let source = script(&format!(
-            "const all = new Uint8Array(5 * {names});
-             let at = 0;
-             for (let i = 0; i < {names}; i++) {{
-               let rest = i;
-               for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
-               all[at++] = rest;
-               // An empty name.
-               at++;
-             }}
-             const names = cat(leb({names}), all.subarray(0, at));
-             const module = attempt(() => new WebAssembly.Module(wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]),
-               section(7, [1, 1, 102, 0, 1]), section(10, [1, 4, 0, 0x10, 0, 0x0b]),
-               section(0, [4, 110, 97, 109, 101, 1], leb({len}), names))));
+            "{NAMED}
+             const module = attempt(() => new WebAssembly.Module(named({names})));
              if (typeof module === 'string') {{
                module.split(':')[0];
              }} else {{
-               let stack;
-               const get = () => {{ stack = new Error('x').stack }};
-               const {{ exports }} = new WebAssembly.Instance(module, {{ '': {{ '': get }} }});
-               // These take a good part of what a program may have beside the names.
-               const kept = [];
-               for (let i = 0; i < 6e5; i++) kept.push(new ArrayBuffer(1));
-               exports.f();
+               fill(6e5);
+               link(module, get)();
                typeof stack;
              }}"
         ));
@@ -440,11 +456,88 @@ fn names_of_functions_cost_no_thread() {
         if is_refused {
             ended.assert_value(r#""RangeError""#);
         } else {
-            let is_fine = match &ended.outcome {
-                Outcome::Ok(kind) => *kind == string("string"),
-                outcome => *outcome == Outcome::Limit("memory"),
-            };
-            assert!(is_fine, "{ended:?}");
+            assert_is_text_or_memory(&ended);
+        }
+    }
+}
+
+fn assert_is_text_or_memory(ended: &Ended) {
+    let is_fine = match &ended.outcome {
+        Outcome::Ok(kind) => *kind == string("string"),
+        outcome => *outcome == Outcome::Limit("memory"),
+    };
+    assert!(is_fine, "{ended:?}");
+}
+
+/// One error can come through many modules. A module that is refused does not count, so a smaller one still fits.
+#[test]
+fn names_of_functions_count_together_for_all_modules() {
+    run(&format!(
+        "{NAMED}
+         const large = named(5e5, 1), small = named(6e4, 1);
+         const [made, error] = count(() => new WebAssembly.Module(large));
+         [made, error, count(() => WebAssembly.validate(small))[0]]"
+    ))
+    .assert_value(&format!(r#"[3,"{TOO_MANY_NAMES}",1]"#));
+
+    // As many as fit, beside much else.
+    for step in [1.0, 4.0, 4.1] {
+        let source = script(&format!(
+            "{NAMED}
+             const all = [];
+             for (let i = 0; i < 3; i++) all.push(new WebAssembly.Module(named(5e5 + i, {step})));
+             fill(1.2e6);
+             all.reduce((f, module) => link(module, f), get)();
+             typeof stack"
+        ));
+        assert_is_text_or_memory(&hostile_job(&Job {
+            heap_mib: 1000,
+            buffers_mib: 1000,
+            ..Job::script(&source)
+        }));
+    }
+}
+
+/// V8 copies the names of all functions that a module imports or exports, if one without a name of its own is in the stack of an error, and
+/// it makes a string of a name.
+#[test]
+fn long_names_count_together_for_all_modules_too() {
+    let import =
+        "wasm(T0, section(2, [1], leb(len), long, leb(len), long, [0, 0]), section(3, [1, 0]),
+        section(7, [1, 1, 102, 0, 1]), code)";
+    let export = "wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [2], leb(len), long, [0, 1], [1, 102, 0, 1]), code)";
+    let own = "cat(wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [1, 1, 102, 0, 1]), code),
+        section(0, [4, 110, 97, 109, 101, 1, 0, 1, 1], leb(len), wide))";
+    for (module, len, fit) in [
+        (import, 5e5, 20),
+        (export, 1e6, 20),
+        (own, 4e6, 7),
+        (own, 3e7, 1),
+    ] {
+        for buffers in [0.0, 6e5] {
+            let source = script(&format!(
+                "{NAMED}
+                 const len = {len}, long = new Uint8Array(len).fill(97), code = section(10, [1, 4, 0, 0x10, 0, 0x0b]);
+                 // One character that is not Latin-1, so V8 needs the most for it.
+                 const wide = long.slice();
+                 wide.set([0xc4, 0x81]);
+                 const all = [];
+                 const error = attempt(() => {{ for (;;) all.push(new WebAssembly.Module({module})) }});
+                 fill({buffers});
+                 const name = String.fromCharCode(...long.subarray(0, 1)).repeat(len);
+                 const from = (f) => ({{ '': {{ '': f }}, [name]: {{ [name]: f }} }});
+                 all.reduce((f, module) => new WebAssembly.Instance(module, from(f)).exports.f, get)();
+                 [all.length, error, typeof stack]"
+            ));
+            // It fails if the process has gone.
+            let ended = hostile_job(&Job {
+                heap_mib: 1000,
+                buffers_mib: 1000,
+                ..Job::script(&source)
+            });
+            if ended.outcome != Outcome::Limit("memory") || buffers == 0.0 {
+                ended.assert_value(&format!(r#"[{fit},"{TOO_MANY_NAMES}","string"]"#));
+            }
         }
     }
 }

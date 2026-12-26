@@ -99,6 +99,10 @@ const PART: usize = 16;
 /// 128 MiB. Else a program that lives close to the bound collects most of the time, and is lost if it is told to stop then.
 const PART_IF_SLOW: usize = 2;
 
+/// What V8 may take at most in one step that it cannot be stopped in, if the program has heard before it that it has to collect. One that
+/// comes out of another such step can stand higher.
+pub(crate) const MOST_IN_ONE_STEP: usize = LOSE_AT - STOP_AT - STOP_AT / PART_IF_SLOW;
+
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
 ///

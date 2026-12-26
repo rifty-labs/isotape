@@ -292,6 +292,13 @@ const _: () = assert!(
         && (MAX_PROGRAMS + 1) * (crate::Limits::MIN_HEAP_BYTES + crate::HEAP_CUSHION) > 3584 << 20
 );
 
+/// What V8 can need for the names in all modules of one program, those that are gone included: see [`wasm_size::Size::later`]. Room for one and
+/// a half million names. One error can come through many modules, and V8 makes all of it in one step.
+const MAX_LATER: usize = 120 << 20;
+const _: () = assert!(
+    MAX_FUNCTIONS * wasm_size::MOST_OF_A_NAME < MAX_LATER && MAX_LATER < malloc::MOST_IN_ONE_STEP
+);
+
 /// What a tag counts for: a type with the most parameters V8 allows, a byte for each. So a program can make
 /// 1,008.
 const TAG: usize = wasm_size::type_weight(1, 1000);
@@ -305,6 +312,7 @@ struct Gate {
     instances: Cell<u32>,
     imports: Cell<usize>,
     functions: Cell<usize>,
+    later: Cell<usize>,
     types: Cell<usize>,
     paid: Cell<bool>,
 }
@@ -330,6 +338,7 @@ pub(crate) fn guard(scope: &mut v8::PinScope<'_, '_>, running: Arc<Running>) {
         instances: Cell::new(0),
         imports: Cell::new(0),
         functions: Cell::new(0),
+        later: Cell::new(0),
         types: Cell::new(0),
         paid: Cell::new(false),
     });
@@ -468,7 +477,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     }
     let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
     // Not before: V8 never sees one that is too large, so that one takes no place.
-    gate.count_functions(size.functions)?;
+    gate.count_functions(size.functions, size.later)?;
     gate.paid.set(true);
     (gate.running.control.memory).lets_begin_a_module(size.kept);
     Ok(())
@@ -642,15 +651,25 @@ impl Gate {
         Ok(())
     }
 
-    fn count_functions(&self, more: usize) -> Result<(), String> {
+    fn count_functions(&self, more: usize, more_later: usize) -> Result<(), String> {
         let functions = self.functions.get().saturating_add(more);
         if functions > MAX_FUNCTIONS {
             return Err(format!(
                 "too many WebAssembly functions: all modules of a program together can have {MAX_FUNCTIONS}"
             ));
         }
+        let later = self.later.get().saturating_add(more_later);
+        if later > MAX_LATER {
+            return Err(
+                "too many or too long names in WebAssembly modules: those of the functions in all modules of a program \
+                 together can take 120 MiB. Names of imports and exports count too. A module without the section `name` \
+                 needs less, and so do fewer or shorter names"
+                    .into(),
+            );
+        }
         self.begin(Call::module(more))?;
         self.functions.set(functions);
+        self.later.set(later);
         Ok(())
     }
 
