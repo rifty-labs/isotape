@@ -541,7 +541,8 @@ the group of the service, such as a systemd unit or a container
   with that number; in `common` it is the process that has most by its own numbers. Not if the kernel can still move as much to swap: a container
   that may use it is full all the time. It kills no other while one is still ending, and none if the largest is that of another starter, which
   sees the same. All limits stay as they were meanwhile, because the kernel would end one after the other until the memory of the first is
-  back. Between two looks, a quarter of a second at most, the service can take what is kept for it. If it takes more while the workers have all
+  back; only a worker that has just started gets one that leaves it what it has. If there is no worker yet, the limit of all falls to 8 MiB, so that
+  the next one ends and not the service. Between two looks, a quarter of a second at most, the service can take what is kept for it. If it takes more while the workers have all
   they may, the group above is full, and the kernel chooses among all as without groups.
 - *The other limits.* `memory.swap.max` is half of all for each worker, and `pids.max` 16 more than the starter allows. `memory.oom.group` stays 0,
   and that of the container does not count for a limit further in.
@@ -549,7 +550,7 @@ the group of the service, such as a systemd unit or a container
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
 - *What it costs.* For a start, some 40 system calls more in the starter and one for each other worker, and 15 in the keeper, which nobody waits for, with 3 more when
   the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit and one of each other, two files of the service, two files of all workers twice, the two limits that `isotape-service` has a copy of, one file for each worker, a write for all, and one for each worker whose limit
-  has changed. For a worker with more than 1/32 of all, two files more. If the limit of all falls below what they have, with files, one more. If the service has just given back more than 4 MiB of what it had before the workers came, the files of the groups with a limit, of the service and of all workers are read up to eight times. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
+  has changed. For a worker with more than 1/32 of all, and for each when no more than 2/32 are left for all, one file more. If the limit of all falls below what they have, with files, one more. If the service has just given back more than 4 MiB of what it had before the workers came, the files of the groups with a limit, of the service and of all workers are read up to eight times. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 
 **Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before
 the worker is a program, so it cannot raise it). It would inherit the number of the service otherwise, which can be a million, and the kernel has

@@ -575,18 +575,25 @@ impl Starter {
             return Ok(());
         };
         // Its number stays its own until `look` has told the service, so here nobody asks how it ended.
-        let is_ending = |(number, one): (&u32, &Process)| {
-            self.killed_here.contains(number)
-                || system::was_killed(one.id)
-                || system::held_by(one.id)
-                    .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+        let has_ended = |id: u32| {
+            system::held_by(id).is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
         };
-        if self.workers.iter().any(is_ending) {
+        // Until it has ended its memory is on its way back.
+        let is_ending = |number: Option<&u32>, id: u32| {
+            let was_killed = number.is_some_and(|number| self.killed_here.contains(number));
+            (was_killed || system::was_killed(id)) && !has_ended(id)
+        };
+        let mut own = self.workers.iter();
+        if own.any(|(number, one)| is_ending(Some(number), one.id)) {
             return Ok(());
         }
         let fullest = match groups.fullest()? {
             system::Fullest::Worker(number, bytes) => Some((number, bytes)),
             system::Fullest::Common(processes) => {
+                // Also those of other starters.
+                if processes.iter().any(|id| is_ending(None, *id)) {
+                    return Ok(());
+                }
                 let bytes = |id: u32| system::held_by(id).ok()?.bytes;
                 let all = processes
                     .into_iter()
@@ -599,8 +606,10 @@ impl Starter {
             }
             system::Fullest::Other => None,
         };
+        // One that has ended is no reason to end it, nor any other.
         if let Some((number, bytes)) = fullest
             && let Some(worker) = self.workers.get_mut(&number)
+            && !has_ended(worker.id)
         {
             worker.kill();
             self.killed_here.insert(number);

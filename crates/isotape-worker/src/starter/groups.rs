@@ -248,13 +248,14 @@ impl WorkerGroups {
         self.is_too_much = limits.is_too_much;
         self.most = limits.most;
         let mut done = Ok(());
-        // What those have that have little, with files. That is one call for each and not three, and there may be hundreds. What of it is
-        // files shows in the sum.
+        // What those have that have little, with files, as long as much is left. That is one call for each and not two, and there may be
+        // hundreds. What of it is files shows in the sum, and they have no more of them than there is room for.
+        let is_room = have.bytes + 2 * limits.little < limits.for_all;
         let (mut of_small, mut of_large) = (0, 0);
         let mut files = have.files;
         for group in self.of.values_mut() {
             let had = match group.has.all() {
-                Ok(all) if all <= limits.little => {
+                Ok(all) if is_room && all <= limits.little => {
                     of_small += all;
                     Ok(all)
                 }
@@ -270,8 +271,10 @@ impl WorkerGroups {
         // The rest is in the common group, or belongs to other starters.
         let all = have.bytes.max(of_large + of_small.saturating_sub(files));
         // If it is too much all stays as it was until one has ended. With lower limits the kernel would end others beside it, as soon as
-        // they want more, or again what they had just given back.
-        if self.is_too_much && self.for_all.is_some() {
+        // they want more, or again what they had just given back. Not if there is nobody who could end, and one that has just started has no
+        // limit by what is left yet.
+        if self.is_too_much && self.for_all.is_some() && have.bytes > STILL {
+            done = done.and(self.bound_each(&limits, all, |group| group.set.is_none()));
             return done.and(self.layout.repeat_limits());
         }
         // The first time there is no limit yet. Then, and where there is a disk to move things to, never less than they have.
@@ -291,7 +294,7 @@ impl WorkerGroups {
         // A limit that falls falls first for each one, and one that rises rises first for all.
         let falls = for_all < self.for_all;
         if falls {
-            done = done.and(self.bound_each(&limits, all));
+            done = done.and(self.bound_each(&limits, all, |_| true));
         }
         if let Some(for_all) = for_all {
             let set = put(&self.layout.limit, for_all);
@@ -301,14 +304,19 @@ impl WorkerGroups {
             done = done.and(set);
         }
         if !falls {
-            done = done.and(self.bound_each(&limits, all));
+            done = done.and(self.bound_each(&limits, all, |_| true));
         }
         done.and(self.layout.repeat_limits())
     }
 
-    fn bound_each(&mut self, limits: &Limits, all: u64) -> io::Result<()> {
+    fn bound_each(
+        &mut self,
+        limits: &Limits,
+        all: u64,
+        which: impl Fn(&Group) -> bool,
+    ) -> io::Result<()> {
         let mut done = Ok(());
-        for group in self.of.values_mut() {
+        for group in self.of.values_mut().filter(|group| which(group)) {
             if let Some(had) = group.had {
                 let limit = limits.for_one(had, all.saturating_sub(had));
                 done = done.and(group.allow(limit, limits.most));
@@ -352,8 +360,8 @@ impl WorkerGroups {
     }
 }
 
-/// The machine or a group with a limit, what it has of names, and how many groups of [`Layout::above`] it takes to get there.
-type Beside = (Level, u64, usize);
+/// The machine or a group with a limit, and what it has of names.
+type Beside = (Level, u64);
 
 /// What was read at one look.
 struct Now {
@@ -596,7 +604,7 @@ impl Layout {
             used: size.saturating_sub(left),
             is_own: false,
         };
-        let mut levels = vec![(machine, 0, 0)];
+        let mut levels = vec![(machine, 0)];
         let own = self.above.len();
         for (group, depth) in self.above.iter_mut().zip(1..) {
             if let Some(size) = limit_in(group.most.read()?) {
@@ -606,7 +614,7 @@ impl Layout {
                     used: kept.without_names(),
                     is_own: depth == own,
                 };
-                levels.push((level, kept.names, depth));
+                levels.push((level, kept.names));
             }
         }
         Ok((service, levels))
@@ -627,19 +635,16 @@ impl Layout {
         };
         // The names of what is open cannot be taken back. The workers may have many files open, and hardly any other name: a program could
         // hide that much there. So all of theirs count as taken, and of the others as many as are open.
-        let names = levels.iter().map(|(_, names, _)| *names).max();
+        let names = levels.iter().map(|(_, names)| *names).max();
         let names = names.unwrap_or(0).saturating_sub(have.names);
         // Of fewer it makes no difference, and it takes some calls to find out.
-        let some = levels.iter().map(|(level, ..)| level.size / 512).min();
+        let some = levels.iter().map(|(level, _)| level.size / 512).min();
         let open = if Some(names) > some {
             self.held_by_open().min(names)
         } else {
             0
         };
-        let (levels, depths): (Vec<_>, Vec<_>) = levels
-            .into_iter()
-            .map(|(level, _, depth)| (level, depth))
-            .unzip();
+        let levels = levels.into_iter().map(|(level, _)| level).collect();
         let all = rest.see(&Reading {
             // Between the two, for the others were read between them.
             have: before.without_names().midpoint(after.without_names()),
@@ -652,13 +657,7 @@ impl Layout {
         if !limits.is_too_much {
             return Ok(Now { have, limits });
         }
-        // The one furthest in that is full.
-        let full = all.iter().zip(depths).rev();
-        let depth = full
-            .filter(|(one, _)| Limits::new(&[**one], have.bytes, 0).is_too_much)
-            .map(|(_, depth)| depth)
-            .next();
-        let swap = self.swap_left(depth.unwrap_or(0))?;
+        let swap = self.swap_left()?;
         let limits = Limits::new(&all, have.bytes, swap);
         Ok(Now { have, limits })
     }
@@ -689,9 +688,9 @@ impl Layout {
 
     /// What the kernel can still move to the disk of a group so far in, or of the machine if that is 0: no more than each one around it
     /// may have there.
-    fn swap_left(&mut self, depth: usize) -> io::Result<u64> {
+    fn swap_left(&mut self) -> io::Result<u64> {
         let mut left = number(self.machine.read()?.as_bytes(), "SwapFree").unwrap_or(0);
-        for group in &mut self.above[..depth] {
+        for group in &mut self.above {
             if let Some((most, has)) = &mut group.swap
                 && let Some(most) = limit_in(most.read()?)
             {

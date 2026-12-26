@@ -53,6 +53,8 @@ pub struct Rest(Vec<Known>);
 #[derive(Default)]
 struct Known {
     bytes: u64,
+    /// The workers had about the same before and after it was read. Else the next reading counts instead.
+    is_sure: bool,
     /// The last readings, if this is the own level.
     last: VecDeque<u64>,
 }
@@ -60,8 +62,7 @@ struct Known {
 impl Rest {
     /// The sizes, each with what is left there for all workers together.
     pub fn see(&mut self, reading: &Reading) -> Vec<(u64, u64)> {
-        let is_first = self.0.len() != reading.levels.len();
-        if is_first {
+        if self.0.len() != reading.levels.len() {
             self.0.clear();
             self.0.resize_with(reading.levels.len(), Known::default);
         }
@@ -70,8 +71,9 @@ impl Rest {
             .map(|(known, level)| {
                 let others = reading.have + reading.service;
                 let bytes = level.used.saturating_sub(others);
-                if is_first {
+                if !known.is_sure {
                     known.bytes = bytes;
+                    known.is_sure = reading.is_steady;
                 } else if reading.is_steady {
                     known.add(bytes, level.is_own);
                 }
@@ -142,7 +144,9 @@ impl Limits {
         Self {
             for_all: smallest(&|size, left| left.saturating_sub(margin(size))),
             most: smallest(&|size, _| size) / 2,
-            is_too_much: smallest(&|size, left| (left + swap).saturating_sub(margin(size))) < have,
+            is_too_much: smallest(&|size, left| {
+                left.saturating_add(swap).saturating_sub(margin(size))
+            }) < have,
             with_an_eighth: smallest(&|size, left| left.saturating_sub(size / SHORT_PART)),
             before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
             little: smallest(&|size, _| margin(size)),
@@ -221,6 +225,15 @@ mod tests {
         assert!(!rest.is_in_doubt());
         left(&mut rest, &reading(90, 0, 104, true));
         assert!(!rest.is_in_doubt(), "it is hardly another one");
+    }
+
+    /// Such as when a second starter comes while a worker takes and gives back memory all the time.
+    #[test]
+    fn a_first_reading_that_is_not_steady_counts_until_the_next_one() {
+        let mut rest = Rest::default();
+        assert_eq!(left(&mut rest, &reading(60, 200, 150, false)), 440);
+        assert_eq!(left(&mut rest, &reading(60, 200, 300, true)), 400);
+        assert_eq!(left(&mut rest, &reading(60, 200, 150, false)), 400);
     }
 
     #[test]

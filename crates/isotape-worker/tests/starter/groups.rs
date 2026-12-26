@@ -185,8 +185,15 @@ fn inside() -> Option<PathBuf> {
     std::env::var_os(INSIDE).map(PathBuf::from)
 }
 
+/// Runs it once, so that the files it needs count for the service, also if nobody on this machine has read them before.
 fn takes(name: &str) -> String {
-    script(name, TAKES)
+    let program = script(name, TAKES);
+    let once = Command::new(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+    assert!(once.unwrap().success());
+    program
 }
 
 /// A worker that takes memory when it is told to.
@@ -218,6 +225,12 @@ fn hear(worker: &mut Worker) {
 fn tell(worker: &mut Worker, mib: u64, how: &str) {
     let line = format!("{mib} {how}\n");
     worker.waiting("stdin").write_all(line.as_bytes()).unwrap();
+}
+
+/// Whether all workers together have met their limit. Then the kernel has ended the largest of them, whoever wanted more.
+fn was_all_full(group: &Path) -> bool {
+    let events = read(group.join(WORKERS).join("memory.events.local"));
+    !events.lines().any(|line| line == "oom 0")
 }
 
 fn is_alive(worker: &Worker) -> bool {
@@ -864,6 +877,102 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
     fs::remove_file(program).unwrap();
 }
 
+/// Then there is no worker that could end for it, and the next one must not take what is left.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_starts_when_the_service_has_nearly_all_ends_and_not_the_service() {
+    let name = "a_worker_that_starts_when_the_service_has_nearly_all_ends_and_not_the_service";
+    let Some(group) = inside() else {
+        return Case::new("nearly", 400).run(name);
+    };
+    let program = takes("nearly");
+    let mut starter = Starter::new(&program);
+    seat_of(&starter);
+    let left = 14 * MIB;
+    let used: u64 = read(group.join("memory.current")).parse().unwrap();
+    let has = vec![1_u8; (400 * MIB - left - used) as usize];
+    looks(&group, 2);
+    let mut worker = starter.start_without_answers(1);
+    // It ends before it has said anything, or for the first that it takes.
+    let _ = worker.waiting("stdin").write_all(b"200 hidden\n");
+    let mut said = Vec::new();
+    let _ = worker.waiting("stdout").read_to_end(&mut said);
+    assert_ne!(said, b"up\nok\n");
+    assert_eq!(has[1], 1);
+    fs::remove_file(program).unwrap();
+}
+
+/// While one has to end for the service the limits of the others stay as they were. One that has just started has none yet.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_starts_while_there_is_too_little_costs_no_other() {
+    let name = "a_worker_that_starts_while_there_is_too_little_costs_no_other";
+    let Some(group) = inside() else {
+        return Case::new("meanwhile", 1000).run(name);
+    };
+    let program = takes("meanwhile");
+    let mut starters = [Starter::new(&program), Starter::new(&program)];
+    let mut worker = start_taker(&mut starters[0], 1);
+    tell(&mut worker, 400, "own");
+    hear(&mut worker);
+    seat_of(&starters[1]);
+    looks(&group, 2);
+    let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
+    // 31 are kept for the service. Then all may have 20 more than they have.
+    let more = bytes("memory.max") - bytes("memory.current") - 20 * MIB;
+    let mut has = vec![vec![1_u8; more as usize]];
+    looks(&group, 2);
+    // The one that would end for the service cannot say so for a while: its starter stands still.
+    let first = starters[0].process.id() as i32;
+    // SAFETY: it is a child that nobody has waited for.
+    assert_eq!(unsafe { libc::kill(first, libc::SIGSTOP) }, 0);
+    has.push(vec![1_u8; 28 * MIB as usize]);
+    let mut new = starters[1].start_without_answers(1);
+    let _ = new.waiting("stdin").write_all(b"200 hidden\n");
+    let mut said = Vec::new();
+    let _ = new.waiting("stdout").read_to_end(&mut said);
+    assert_ne!(said, b"up\nok\n");
+    assert!(!was_all_full(&group));
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(first, libc::SIGCONT) }, 0);
+    assert!(has.iter().all(|piece| piece[0] == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// The kernel gives those back when the worker takes other memory, so that its group stays as large as it was.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_a_small_worker_has_read_of_files_does_not_raise_its_limit() {
+    let name = "what_a_small_worker_has_read_of_files_does_not_raise_its_limit";
+    let Some(group) = inside() else {
+        return Case::new("small", 1000).run(name);
+    };
+    let program = takes("small");
+    let mut starter = Starter::new(&program);
+    let mut others = [1, 2].map(|number| start_taker(&mut starter, number));
+    for other in &mut others {
+        tell(other, 230, "own");
+        hear(other);
+    }
+    let mut small = start_taker(&mut starter, 3);
+    let file = NotInMemory::new(3, 16);
+    tell(&mut small, 16, file.0.to_str().unwrap());
+    hear(&mut small);
+    looks(&group, 2);
+    let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
+    // Then all may have 12 MiB more than they have without the file.
+    let more = bytes("memory.max") - (bytes("memory.current") - 16 * MIB) - 12 * MIB;
+    let has = vec![1_u8; more as usize];
+    looks(&group, 2);
+    tell(&mut small, 60, "hidden");
+    let line = starter.line();
+    assert!(line.starts_with(r#"{"ended":3,"#), "{line}");
+    assert!(!was_all_full(&group));
+    assert!(others.iter().all(is_alive));
+    assert_eq!(has[1], 1);
+    fs::remove_file(program).unwrap();
+}
+
 /// Until the memory of the one that ends is back the others go on as before. With a lower limit for all the kernel would end one that
 /// takes something then.
 #[test]
@@ -883,9 +992,6 @@ fn while_one_ends_for_the_service_the_others_go_on() {
             hear(&mut workers[worker]);
         }
         let mut has = vec![vec![1_u8; 100 * MIB as usize]];
-        // What the kernel has of files and their names, such as those of Python, it would give back in the middle of this. It cannot give
-        // back as much as it is asked for.
-        let _ = fs::write(group.join(WORKERS).join("memory.reclaim"), "400M");
         looks(&group, 2);
         // Then all may have some more than they have. And then the service takes that, and some of what is kept for it.
         let more = bytes("memory.max") - bytes("memory.current") - 14 * MIB;
