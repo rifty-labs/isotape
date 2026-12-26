@@ -237,6 +237,81 @@ const attacks: Record<string, () => void> = {
     onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), { stays: true }));
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
+  /** Its first run goes on until it is cancelled. Of any other it says that its program goes on, and that it is back. Never that it takes no more. */
+  "goes on and is back": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) return;
+      ended(run, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.back, run);
+    });
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(3)));
+  },
+  /** With its fourth run it loses the programs of the first three, as a real one says it. The fourth goes on until it is cancelled. */
+  "loses three": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 4) return;
+      ended(1, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.leaving, 0);
+      for (const other of [2, 3]) ended(other, Uint8Array.of(2, 1), { stays: true });
+    });
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(3)));
+  },
+  /** Loses the program of any run when it is cancelled. */
+  "loses a cancelled one": () => {
+    send(Kind.hello, 0, writeHello);
+    on(Kind.cancel, (run) => {
+      output.cork();
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the programs of three at once when the last of them is cancelled. */
+  "loses three cancelled ones": () => {
+    send(Kind.hello, 0, writeHello);
+    const lost: number[] = [];
+    on(Kind.cancel, (run) => {
+      if (lost.push(run) < 3) return;
+      output.cork();
+      send(Kind.leaving, 0);
+      for (const one of lost) ended(one, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the program of a cancelled run, and its second run ends at once. */
+  "loses a cancelled one, and ends the second": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 2 && ended(run, ok));
+    on(Kind.cancel, (run) => {
+      output.cork();
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the program of its first run, and then the other two have to go for the memory of the process. */
+  "loses one, and is too full": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 3) return;
+      ended(1, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.leaving, 0);
+      for (const other of [2, 3]) ended(other, Uint8Array.of(2, 5));
+    });
+  },
+  /** Is too full for its three runs, and the program of the last does not stop then. */
+  "is too full, and loses one": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 3) return;
+      wearOut(0);
+      for (const one of [1, 2]) ended(one, Uint8Array.of(2, 5));
+      ended(3, Uint8Array.of(2, 5), { stays: true });
+      send(Kind.leaving, 0);
+    });
+  },
   /** The same first program, but it is back when the second run is cancelled. */
   "comes back": () => {
     send(Kind.hello, 0, writeHello);
