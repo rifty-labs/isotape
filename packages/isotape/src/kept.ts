@@ -42,7 +42,7 @@ interface WorkerBuild {
   value?: string;
 }
 
-/** A shared open failed even though there was no regular file to read. */
+/** A shared open failed and the name was absent when checked. */
 const NO_FILE_TO_RETRY = Symbol();
 type Reading = Promise<Awaited<ReturnType<typeof read>> | typeof NO_FILE_TO_RETRY>;
 type Lookup = Prepared | string | undefined | null | typeof NO_FILE_TO_RETRY;
@@ -211,8 +211,8 @@ export class Keeper {
             // One transient failure should not turn a shared read into a setup for every caller.
             if (!current.joined || !current.retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
-            if (!info?.isFile()) return NO_FILE_TO_RETRY;
-            if (this.#isCancelled) throw error;
+            if (info === undefined) return NO_FILE_TO_RETRY;
+            if (!info.isFile() || this.#isCancelled) throw error;
             return read(file, key, worker);
           }),
       };

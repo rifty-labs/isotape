@@ -953,6 +953,29 @@ test("a failed read of an old file leaves one retry for its replacement", time, 
   assert.equal(reads(), 4, "one read and one retry for each file");
 });
 
+test("a state replaced by a link leaves one retry for the repaired file", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  renameSync(file, join(cacheDirectory, "old"));
+  symlinkSync("old", file);
+  const starts = watchStarts(t);
+  let failed = false;
+  const { reads } = holdReads(t, 8, () => {
+    if (failed || starts.length === 0) return false;
+    failed = true;
+    return true;
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(reads(), 3, "one open of the link and two of the replacement");
+});
+
 test("separate failed reads can still share a retry of the repaired file", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });

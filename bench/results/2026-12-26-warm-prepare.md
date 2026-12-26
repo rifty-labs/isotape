@@ -52,8 +52,11 @@ down from four. The worker error leaves the retry of the state read available.
 With an unreadable state and one transient failure opening its replacement, eight callers got one
 setup and one output, down from eight of each on `db473078`. That took four state opens instead
 of three when the calls shared the old read, and ten instead of nine when they arrived separately.
-For each group the extra open was one retry of the replacement. With all state opens failing
-even before a file exists, six synchronized callers still made only two attempts in total.
+For each group the extra open was one retry of the replacement. With a link at the state path
+and one failure opening the replacement, eight callers also shared one setup and one output.
+This took three open attempts, up from two on `781c0f22`, which ran eight setups. The link
+was never followed. With all state opens failing even before a file exists, six synchronized
+callers still made only two attempts in total.
 
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
