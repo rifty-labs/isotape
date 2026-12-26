@@ -17,9 +17,9 @@ use serve::Task;
 const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
-usage: isotape-worker serve [--ahead | --shared-process] [--file]
+usage: isotape-worker serve [--ahead | --shared-process] [--file] [--rules]
        isotape-worker start <program> <runs> [<MiB> [<file> [<checker>]]]
-       isotape-worker check [<act>]
+       isotape-worker check [--rules | <act>]
        isotape-worker --version
        isotape-worker --v8
 
@@ -35,6 +35,8 @@ so many <runs> at a time can need, or more than half of the machine's memory whi
 give other <MiB>, a <file> with the system's level, and another program for `check`.
 `check` is only there on macOS. The starter runs it once: it says whether the system ends a process that does what the
 sandbox forbids. For that it starts itself again, once for each <act>.
+--rules is only there on macOS too: the starter makes the rules of the sandbox once, and sends them first on descriptor 0.
+Without it `serve` and `check` make them. An <act> always gets them there.
 `--v8` says as JSON which V8 it is linked with, and how it starts it. The bench asks that.";
 
 fn v8() -> String {
@@ -64,7 +66,9 @@ fn main() -> ExitCode {
             starter::start(program.into(), runs, for_tests)
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        ["check"] => check::check(),
+        ["check"] => check::check(false),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ["check", "--rules"] => check::check(true),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["check", act] if let Some(act) = isotape_sandbox::Act::named(act) => check::try_act(act),
         ["--version"] => println!(

@@ -1627,7 +1627,7 @@ A newer version is not refused, but tried out:
 - **Once for each `Isotape`,** beside its first worker process: three short processes lock themselves in as a worker
   does, and each does one thing that is forbidden, a system call, a call to the Mach part of the kernel and a message to
   it. macOS has to refuse it and to end the process. Only the first run of an `Isotape` waits for that. That took [about
-  12 ms](memory.md#what-does-a-run-cost-in-detail) on one machine. The files of isotape must not be replaced while your
+  9 ms](memory.md#what-does-a-run-cost-in-detail) on one machine. The files of isotape must not be replaced while your
   service runs: worker processes that start later would be of the new version, which nobody has tried out.
 - **At each start of a worker process,** in it: that sockets are refused and that threads work.
 
