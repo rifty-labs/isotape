@@ -1307,6 +1307,10 @@ const result = await isotape.run({
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
+- **Equal calls at the same time** on one `Isotape` run the setup once: the others wait for its file. If there is none in
+  the end, since the setup failed or the file cannot be written, each of them runs the setup itself. Without
+  `cacheDirectory` each call runs its own setup, with a clock and randomness of its own: call `prepare` once, and give
+  the environment to all who need it. Several services that start together also run it once each.
 - With a file there, `prepare` starts no process. So if worker processes cannot start on this machine, it is the first
   `run` that says so.
 
