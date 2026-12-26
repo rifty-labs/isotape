@@ -341,8 +341,8 @@ is enough. In the default placement only runs of the same tenant are in that pro
 import, for the whole process, and copies it when it has to grow. So that a program always has room for that, there are
 two bounds: one program can have [65,536 imports](api.md#webassembly) over all its instances, and when ended programs
 have left more than 320 MiB in V8, nothing begins any more in the process, also no run that was on its way to it. It
-takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So the list stays below 128 MiB, whoever fills
-it.
+takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So a longer list never takes more than 128 MiB,
+whoever fills it.
 
 ### By the memory of the process
 

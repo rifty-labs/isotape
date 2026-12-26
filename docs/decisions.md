@@ -57,7 +57,7 @@ make 256 modules, 16,384 instances and about 26,000 types, and a process in whic
 replaced. The number of instances is there because V8 looks after each of them in every garbage collection:
 with 140,000 in a full heap a program did not stop in time, and its process was lost. All instances of a program together
 can have 65,536 imports, because V8 also keeps a note for each kind of imported function in one list for the whole process, which it copies
-to make it longer: so that list stays below 128 MiB, and a program always has room for the copy. V8 also does not collect
+to make it longer: so that copy takes 128 MiB at the most, and a program always has room for it. V8 also does not collect
 machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
 Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too, as do 256 MiB of
 working memory that programs left when they ended; from 320 on nothing begins in it any more. Cost: a program waits

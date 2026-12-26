@@ -1427,7 +1427,7 @@ memory and fewer starts of processes.
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
 | [Working memory of V8](memory.md#what-is-working-memory), 2 GiB for a process, and [the bound of the whole process](#a-whole-process-has-a-bound) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | [Machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all in it, and each run has a part that is its own: one with more can end with `'process-memory'` because of another tenant's |
-| What V8 keeps for [imports of WebAssembly](#webassembly), 128 MiB for a process at the most | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports, so none can use up the room of another |
+| V8's list of the [functions that WebAssembly imports](#webassembly) | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports. The one that makes the list grow is [charged for the whole longer list](memory.md#others-had-a-part-in-it), up to 128 MiB, also if others filled it |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 

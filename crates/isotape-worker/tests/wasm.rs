@@ -443,10 +443,13 @@ fn all_instances_of_a_program_have_only_so_many_imports() {
     .assert_value(r#"["RangeError","TypeError:","RangeError","TypeError:","RangeError"]"#);
 }
 
-/// V8 takes a lock of the whole process while it writes down what a program imports.
+/// V8 keeps something of each import for the whole process, in which other tenants have programs.
 #[test]
 fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
-    let mut service = Service::new();
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
     let beside = service.start(&Job {
         tenant: 1,
         ..waits(
@@ -455,18 +458,19 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
         )
     });
     let call = service.call_of(beside);
-    // Each time functions with other numbers of parameters, so that V8 can use nothing again.
-    let source = format!(
-        "{IMPORTING}
-         const module = new WebAssembly.Module(importing(1000));
-         for (let n = 0;; ) {{
-           const all = {{ get ''() {{ return new Function(...Array.from({{ length: n++ % 60000 }}, (_, i) => 'a' + i), '') }} }};
-           new WebAssembly.Instance(module, {{ '': n < 200 ? all : from[''] }});
-         }}"
-    );
+    // A thousand types, and each instance gets a function with another number of parameters. So all of it is new to V8.
+    let source = "
+        const kinds = [0x7f, 0x7e, 0x7d, 0x7c], types = [], imports = [];
+        for (let i = 0; i < 1000; i++) {
+          types.push(0x60, 5, ...[0, 1, 2, 3, 4].map((k) => kinds[i >> 2 * k & 3]), 0);
+          imports.push(0, 0, 0, ...leb(i));
+        }
+        const module = new WebAssembly.Module(wasm(section(1, leb(1000), types), section(2, leb(1000), imports)));
+        const names = [];
+        for (;; names.push('a' + names.length)) new WebAssembly.Instance(module, { '': { '': new Function(...names, '') } });";
     let ended = service.run(&Job {
         tenant: 2,
-        ..job(&source)
+        ..job(source)
     });
     let Outcome::Error(error) = &ended.outcome else {
         panic!("{ended:?}");

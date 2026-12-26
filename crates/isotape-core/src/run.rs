@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
@@ -646,6 +646,12 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
 
 /// Tells the service if programs that are gone have left too much.
 fn say_if_worn_out(running: &Running) {
+    /// Whoever comes second goes on only when the service has been told: a run may be handed back right after that.
+    static SAYS: Mutex<()> = Mutex::new(());
+    if !malloc::is_too_much_left() && !pages::is_too_much_code_left() {
+        return;
+    }
+    let says = SAYS.lock().unwrap_or_else(PoisonError::into_inner);
     // Not when the next one starts: maybe none does, and the process would keep it all. Those that wait for this share
     // begin all the same, unlike after `wear_out`: they were accepted, and there is room for what they leave, up to a point. Else a
     // tenant could have the run of another handed back by one process after the other. If there is nobody to name, none begins.
@@ -663,6 +669,7 @@ fn say_if_worn_out(running: &Running) {
             // The service ends a process that names a tenant it was never sent, and any number could be one.
             None => running.leave(Lost::UnknownOwner),
         }
+        drop(says);
         spare::keep_none();
     }
 }
@@ -1588,6 +1595,64 @@ pub(crate) mod tests {
         assert!(heap::is_leaving());
     }
 
+    /// The service takes a run that has not begun only from a process that has said why. One program can bring the first mark, and before that is
+    /// said another one the second.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn nobody_hears_that_nothing_begins_before_the_process_is_said_to_be_worn_out() {
+        static IS_SAID: AtomicBool = AtomicBool::new(false);
+        /// Says that the process is worn out only when another run has brought the second mark.
+        struct SaysItLate(mpsc::Sender<std::thread::JoinHandle<bool>>);
+        impl Outlet for SaysItLate {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {
+                malloc::pretend_left(40 << 20);
+                let (said, _) = mpsc::channel();
+                start(Program::new(""), Quiet(said)).unwrap();
+                while !heap::is_leaving() {
+                    std::thread::yield_now();
+                }
+                let waits = &heap::tests::WAIT_TO_BE_SAID;
+                let before = waits.load(Ordering::Relaxed);
+                let hears = std::thread::spawn(|| {
+                    heap::wait_until_it_is_said(|| false);
+                    IS_SAID.load(Ordering::SeqCst)
+                });
+                while waits.load(Ordering::Relaxed) == before && !hears.is_finished() {
+                    std::thread::yield_now();
+                }
+                self.0.send(hears).unwrap();
+                IS_SAID.store(true, Ordering::SeqCst);
+            }
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        struct Quiet(mpsc::Sender<()>);
+        impl Outlet for Quiet {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                _ = self.0.send(());
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone(
+            "run::tests::nobody_hears_that_nothing_begins_before_the_process_is_said_to_be_worn_out",
+        ) {
+            return;
+        }
+        malloc::pretend_left(290 << 20);
+        let (hands_over, hears) = mpsc::channel();
+        start(Program::new(""), SaysItLate(hands_over)).unwrap();
+        assert!(hears.recv().unwrap().join().unwrap(), "it was not said yet");
+    }
+
     /// The bound on all notes of a process counts on it. Notes that are there already add nothing, so an honest module that is run again and
     /// again wears nothing out.
     #[test]
@@ -1597,9 +1662,23 @@ pub(crate) mod tests {
             return;
         }
         const NOTES: usize = 60_000;
+        /// Hands on how the run has ended.
+        struct Outcomes(mpsc::Sender<u8>);
+        impl Outlet for Outcomes {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, body: Vec<u8>) {
+                self.0.send(body[0]).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        const OK: u8 = 0;
         let leaves = |functions: usize| {
             let before = malloc::left();
-            let (said, hears) = mpsc::channel();
+            let (ends, ended) = mpsc::channel();
             let code = format!(
                 "{MODULES}
                  const module = new WebAssembly.Module(withImports(2000, {NOTES}, 8));
@@ -1610,8 +1689,8 @@ pub(crate) mod tests {
                  export default new WebAssembly.Instance(module, {{ '': {{ get 0() {{ return next(); }}, get ''() {{ return next(); }} }} }})
                      instanceof WebAssembly.Instance;"
             );
-            start(Program::new(&*code), Line(said)).unwrap();
-            assert_eq!(hears.iter().collect::<Vec<_>>(), ["ended"]);
+            start(Program::new(&*code), Outcomes(ends)).unwrap();
+            assert_eq!(ended.iter().collect::<Vec<_>>(), [OK]);
             malloc::left().saturating_sub(before)
         };
         let of_the_module = leaves(1);

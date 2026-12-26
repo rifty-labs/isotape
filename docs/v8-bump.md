@@ -238,7 +238,9 @@ Nothing to do if they are green. If one is red, begin here.
       `compile`, `instantiate` and `validate`: see the head of `isotape-core/src/wasm.rs`. Look in `src/wasm/wasm-js.cc` of
       the new version for another way in, and in `src/wasm/canonical-types.h` whether `kMaxCanonicalTypes` is still the
       number in `V8S_TYPES`. Look in `wasm-import-wrapper-cache` whether what V8 keeps for imports is still one table for the
-      process, with 8 bytes for a place and twice as many places when it is full: `NOTES_THAT_FIT` in `malloc.rs` counts on it.
+      process, a `std::unordered_map`, and in `__hash_table`
+      of the libc++ that V8 brings along whether a full one still gets about twice as many places of 8 bytes: `NOTES_THAT_FIT` in
+      `malloc.rs` counts on both.
 - [ ] **The build stops with "another V8" in `views.rs` and `snapshot.rs`** at every other version of V8, also if only the last
       of its four numbers is another.
       For `views.rs`: compare its line in the next table, and look in `src/objects/js-array-buffer.h` whether a view still
