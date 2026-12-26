@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -53,22 +54,28 @@ fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
     Ok(half_of(&all))
 }
 
-/// Whether the system lets a thread change its own priority. The threads of programs make this call when they start, and go on if it is
-/// refused: they inherit all that could refuse it from this process. Here nothing changes by it.
+/// Whether the threads of programs may have their turn after the service, or why not. A child tries it, for the rules
+/// that a service was started under may end whoever makes the call. Workers inherit those, and all else that could refuse it.
 pub fn may_give_way() -> io::Result<()> {
-    // SAFETY: the pointer is to the number of the last error of this thread, which lives as long as that.
-    unsafe { *libc::__errno_location() = 0 };
-    // SAFETY: takes no pointers. 0 is this thread.
-    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-    let error = io::Error::last_os_error();
-    // -1 is also a value.
-    if own == -1 && error.raw_os_error() != Some(0) {
-        return Err(error);
-    }
-    // SAFETY: as above.
-    match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, own) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    // SAFETY: this process has one thread, so nothing is in the middle of anything.
+    let mut child = match unsafe { libc::fork() } {
+        -1 => return Err(io::Error::last_os_error()),
+        0 => crate::end::exit(match isotape_core::programs_give_way() {
+            Ok(()) => 0,
+            Err(error) => error.raw_os_error().unwrap_or(libc::EIO),
+        }),
+        id => super::Process::new(id as u32),
+    };
+    child.wait()?;
+    match child.ended.map(|status| (status.code(), status.signal())) {
+        Some((Some(0), _)) => Ok(()),
+        Some((Some(number), _)) => Err(io::Error::from_raw_os_error(number)),
+        Some((_, Some(libc::SIGSYS))) => Err(io::Error::other(
+            "a rule for system calls ends each process that makes this one (SIGSYS)",
+        )),
+        ended => Err(io::Error::other(format!(
+            "the process that tried it ended in another way: {ended:?}"
+        ))),
     }
 }
 

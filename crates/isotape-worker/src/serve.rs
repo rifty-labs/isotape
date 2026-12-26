@@ -179,6 +179,9 @@ pub struct Task {
     bound: Option<(isize, isize)>,
     /// There is a file at [`FILE`].
     has_file: bool,
+    /// Programs have the same turn on a processor as the service: the starter has found out that the system lets them have no later
+    /// one. On a Mac they always do.
+    same_turn: bool,
     /// The starter sends the rules of the sandbox, in front of all that the service sends.
     has_rules: bool,
 }
@@ -203,6 +206,10 @@ impl Task {
             ),
             _ => (options, None),
         };
+        let (options, same_turn) = match options {
+            [options @ .., "--same-turn"] => (options, true),
+            _ => (options, cfg!(not(target_os = "linux"))),
+        };
         let whom = match options {
             [] => For::Tenant,
             ["--ahead"] => For::Later,
@@ -213,6 +220,7 @@ impl Task {
             whom,
             bound,
             has_file,
+            same_turn,
             has_rules,
         })
     }
@@ -223,6 +231,7 @@ pub fn serve(
         whom,
         bound,
         has_file,
+        same_turn,
         has_rules,
     }: Task,
 ) -> ! {
@@ -247,6 +256,11 @@ pub fn serve(
     // Nothing has looked at the environment. The file is needed no more: its mapping stays, and by that nobody can write
     // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
+    if !same_turn && let Err(error) = isotape_core::programs_give_way() {
+        end(&format!(
+            "programs cannot have their turn on a processor after the service: {error}"
+        ));
+    }
     isotape_core::start_v8(end);
     // It reads how many processors there are, and the lock forbids to open files.
     static WORKER: OnceLock<&'static Worker> = OnceLock::new();

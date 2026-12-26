@@ -17,7 +17,7 @@ use serve::Task;
 const USAGE: &str = "\
 Runs JavaScript for the npm package `isotape`, which starts this program by itself.
 
-usage: isotape-worker serve [--ahead | --shared-process] [--file] [--rules]
+usage: isotape-worker serve [--ahead | --shared-process] [--same-turn] [--file] [--rules]
        isotape-worker start <program> <runs> --groups
        isotape-worker start <program> <runs> [<MiB> [<file> [<checker>]]]
        isotape-worker check [--rules | <act>]
@@ -28,7 +28,8 @@ usage: isotape-worker serve [--ahead | --shared-process] [--file] [--rules]
 descriptor 1. When it has to end, one line on descriptor 2 says why. With --ahead it is
 started before anybody needs it, and does at once what else the first program would wait for.
 With --shared-process it runs programs of several tenants: their clocks go in steps of 0.1 ms, and
-none waits for one that does not stop. With --file descriptor 3 is a file in memory, open for
+none waits for one that does not stop. On Linux programs have their turn on a processor after
+the service, but not with --same-turn. With --file descriptor 3 is a file in memory, open for
 reading only, by which long bytes come: see docs/protocol.md, \"The file\".
 `start` starts <program> with `serve` whenever the service asks for a worker, and tells it when
 one ends. See docs/protocol.md, \"The starter\". It ends a worker that has more threads than one with

@@ -1042,8 +1042,8 @@ program gets about a third of what a thread of your service gets, so that your s
 compute without end. There is nothing to set up. If the processors are not all busy, nothing changes.
 
 isotape does that with the *nice value* of Linux: the higher it is, the less a thread gets. Programs have 5 more than your
-service, whatever it has, and 19 at most. What holds programs to their limits, reads their messages or ends their process
-keeps the value of your service.
+service, whatever it has, and 19 at most. What holds programs to their limits and ends their processes keeps the value of
+your service.
 
 **It has a price if something else keeps all processors busy too,** in the same container or systemd unit. Programs then stand
 back behind that as well. Both sides, measured on GitHub's runners with 4 processors, as a hint:
@@ -1061,20 +1061,28 @@ back behind that as well. Both sides, measured on GitHub's runners with 4 proces
 | A new tenant's first run, which starts a process, takes | 0.02 to 0.09 s | 0.04 to 0.14 s |
 | A program is stopped after its `wallMs` at most so much later | 0.1 s | 0.13 s; with 24 programs at a time 0.3 s |
 
-So an honest program can come near the 10 seconds that `wallMs` is by default, or above them if more is going on. If that
-is how your service lives, do one of these:
+So an honest program can come near the 10 seconds that `wallMs` is by default, or above them if more is going on. And what is
+said of [a small part of a processor](#programs-that-do-not-stop) is true there sooner: a stopped program with a large full heap may not
+be back in time, and then its process ends. If that is how your service lives, do one of these:
 
 - **Give your service a container or a systemd unit of its own,** without the other work. Linux then shares the processors
   between the two first, and only inside of each by nice value, so programs do not stand back behind strangers. In a systemd unit
-  write `CPUWeight=100`: that is the usual weight, but only written down does it make sure that systemd shares this way.
-- **Set `wallMs` higher.** `cpuMs` bounds what a program computes, however long it waits for its turns.
+  write `CPUWeight=100`: that is the usual weight, but only written down does it make sure that systemd shares this way. In Kubernetes give
+  each container a request for the processor (`requests.cpu`): one without gets next to nothing beside others.
+- **Set `wallMs` higher.** `cpuMs` bounds what a program computes, however long it waits for its turns. This does not lengthen the
+  time a stopped program has to come back.
+
+**A limit on processor time makes the gain smaller:** `limits.cpu` in Kubernetes, `--cpus` of Docker, `CPUQuota=` of systemd. When
+it is used up, all in the container stand still until the next tenth of a second, your service too. With a limit of 2 of the 4 processors and 32
+programs without end, half of the requests took at most 19 to 60 ms and not 64 to 93, but one in a hundred still 57 ms or more. If your service has to
+answer quickly, give it a share (a request, or `CPUWeight=`) and no such limit.
 
 **Where Linux shares by session, neither side of the table holds.** Many systems do that for whatever is in no container and in no
 systemd unit with a share of its own (`/proc/sys/kernel/sched_autogroup_enabled` is 1). The worker processes are a session of their
 own, and so is your service: all programs together get as much as your service, and the request above took 5 to 6 ms, with the nice
 value and without. Programs did not stand back behind other sessions either.
 
-If the system does not let threads change their nice value, as a strict `SystemCallFilter=` in a systemd unit may, programs have the
+If the system does not let threads change their nice value, as a `SystemCallFilter=` without `@resources` in a systemd unit, programs have the
 same turn as your service, and it hears the warning `ISOTAPE_NO_PRIORITY` once. It says what to change.
 
 On macOS all have the same turn. Of what the system offers there, the milder ways changed nothing, and the strong one had honest

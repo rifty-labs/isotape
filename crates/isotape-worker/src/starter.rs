@@ -143,17 +143,13 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
         );
         end(&why);
     }
-    // In the lock, which workers inherit.
-    let may_give_way = system::may_give_way();
     let level = for_tests.get(1).map(PathBuf::from);
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
         .bound(first_to_end, most_memory, sees_limits, groups)
-        .and_then(|()| match &may_give_way {
-            Ok(()) => Ok(()),
-            Err(error) => starter.tell_gap("priority", error),
-        })
+        // In the lock, which workers inherit. If there is no room to try it, the first start does.
+        .and_then(|()| starter.look_who_has_the_turn().map(drop))
         .and_then(|()| starter.work(orders, ended));
     match worked {
         Ok(()) => {
@@ -218,6 +214,9 @@ struct Starter {
     is_checked: bool,
     /// What shows it, if not this program.
     checker: Option<String>,
+    /// Whether programs have the same turn on a processor as the service, because the system lets them have no later one.
+    /// None until that was tried.
+    same_turn: Option<bool>,
     /// What every worker locks itself by, and the checker tries out. Made once, when the first of them are under way.
     rules: Option<system::Rules>,
 }
@@ -328,6 +327,7 @@ impl Starter {
             answers: Vec::new(),
             is_checked: false,
             checker,
+            same_turn: None,
             rules: None,
         }
     }
@@ -434,7 +434,7 @@ impl Starter {
         loop {
             // While nobody waits.
             #[cfg(target_os = "linux")]
-            if self.seat.is_none() && !self.no_seat {
+            if self.seat.is_none() && !self.no_seat && self.same_turn.is_some() {
                 let seat = self.new_seat()?;
                 self.no_seat = matches!(seat, Some(Err(_)));
                 self.seat = seat.and_then(Result::ok);
@@ -830,8 +830,28 @@ impl Starter {
         }
     }
 
+    /// Tries once whether programs can have their turn on a processor after the service, and tells it if not. An error if the
+    /// system has no room for the process that tries it, as for any other: then the next call does.
+    fn look_who_has_the_turn(&mut self) -> Result<io::Result<()>, String> {
+        if self.same_turn.is_some() {
+            return Ok(Ok(()));
+        }
+        let refused = match system::may_give_way() {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::ENOMEM)) => {
+                return Ok(Err(error));
+            }
+            tried => tried.err(),
+        };
+        self.same_turn = Some(refused.is_some());
+        refused.map_or(Ok(()), |error| self.tell_gap("priority", &error))?;
+        Ok(Ok(()))
+    }
+
     /// Starts a worker, in a group of its own if there can be one, and says why if not. The service gets its ends of the pipes.
     fn start(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
+        if let Err(no_room) = self.look_who_has_the_turn()? {
+            return Ok((Err(no_room), None, None));
+        }
         match pipes() {
             Ok((ours, theirs)) => {
                 let (worker, place, no_group) = self.start_in_group(sort, theirs, file)?;
@@ -1000,6 +1020,7 @@ impl Starter {
         command
             .arg("serve")
             .args(OPTIONS[usize::from(sort)])
+            .args((self.same_turn == Some(true)).then_some("--same-turn"))
             .args(file.map(|_| "--file"))
             .args(system::RULES)
             .env_clear()

@@ -17,6 +17,8 @@ const FOR_PROGRAMS = ["isotape-run", "V8 DefaultWorke"];
 /** The first is the one that reads what the service says. */
 const ALL = ["isotape-worker", "isotape-watch", "isotape-pages", "isotape-lost", "isotape-write", "isotape-late", "isotape-leave", ...FOR_PROGRAMS];
 
+const RUNS = 6;
+
 /**
  * A service of its own, because nobody can take back a nice value that was raised. It looks while its programs run. A thread
  * that has just started has the name and the value of another one for a moment, so it looks until all
@@ -41,7 +43,7 @@ function look(own: number, theirs: number): { starter: Thread[]; workers: Thread
     };
     // Garbage, so that V8's own threads have work.
     const code = "export default async (_, { look }) => { for (let i = 0; i < 300; i++) new Array(10_000).fill({}); await look(); }";
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < ${RUNS}; i++) {
       const { status } = await isotape.run({ tenant: "a", code, host: { look } });
       if (status !== "ok") throw new Error(status);
     }
@@ -55,7 +57,8 @@ function look(own: number, theirs: number): { starter: Thread[]; workers: Thread
 
 // This process may itself have been given a higher one.
 const usual = getPriority();
-for (const [own, theirs] of [[usual, Math.min(usual + 5, 19)], [Math.max(usual, 10), Math.min(Math.max(usual, 10) + 5, 19)], [19, 19]] as const) {
+for (const own of new Set([usual, Math.max(usual, 10), 19])) {
+  const theirs = Math.min(own + 5, 19);
   test(`programs have their turn after a service with the nice value ${own}, and what holds them to their limits does not`, onLinux, () => {
     const { starter, workers, stderr } = look(own, theirs);
     assert.deepEqual(new Set(starter.map(({ nice }) => nice)), new Set([own]));
@@ -67,9 +70,9 @@ for (const [own, theirs] of [[usual, Math.min(usual + 5, 19)], [Math.max(usual, 
       const wrong = threads.filter(({ name, nice }) => nice !== (FOR_PROGRAMS.includes(name) ? theirs : own));
       assert.deepEqual(wrong, []);
     }
-    // One thread had more than one of these runs, and is as it was.
-    const ids = workers.map((threads) => threads.filter(({ name }) => name === "isotape-run").map(({ thread }) => thread));
-    assert.ok(ids[2]!.some((id) => ids[0]!.includes(id)), JSON.stringify(ids));
+    // They stay, so if there are fewer than there were runs, one had more than one run, and is as it was.
+    const forRuns = workers.at(-1)!.filter(({ name }) => name === "isotape-run");
+    assert.ok(forRuns.length < RUNS, JSON.stringify(forRuns));
     assert.doesNotMatch(stderr, /ISOTAPE_NO_PRIORITY/);
   });
 }

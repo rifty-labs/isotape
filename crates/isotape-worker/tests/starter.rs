@@ -715,6 +715,13 @@ fn refuse_the_lock_of_a_worker() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 /// This call is an error from now on if the argument at this place is this number.
 fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    answer_with(refused, call, place, number)
+}
+
+/// `how`: what the system does then.
+#[cfg(target_os = "linux")]
+fn answer_with(how: u32, call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
     let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
         code: code as u16,
         jt: 0,
@@ -730,7 +737,7 @@ fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
         step(equal, 3, call as u32),
         step(load, 0, 16 + 8 * place),
         step(equal, 1, number),
-        step(answer, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        step(answer, 0, how),
         step(answer, 0, libc::SECCOMP_RET_ALLOW),
     ];
     let program = libc::sock_fprog {
@@ -1387,18 +1394,33 @@ fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
     }
 }
 
-/// A container or a systemd unit may refuse the call. Programs then have the same turn on a processor as the service, which hears of it.
+/// A container may refuse the call, and a systemd unit may end whoever makes it. Programs then have the same turn on a processor as
+/// the service, which hears of it.
 #[cfg(target_os = "linux")]
 #[test]
 fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
-    let before = || refuse(libc::SYS_setpriority, 0, libc::PRIO_PROCESS);
-    let mut starter = Starter::under(before, WORKER, YES, &[]);
-    assert_eq!(
-        starter.line(),
-        r#"{"gap":"priority","why":"Operation not permitted (os error 1)"}"#
-    );
-    for number in 1..=2 {
-        starter.start(number);
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let ends = "a rule for system calls ends each process that makes this one (SIGSYS)";
+    for (how, why) in [
+        (None, None),
+        (Some(refused), Some("Operation not permitted (os error 1)")),
+        (Some(libc::SECCOMP_RET_KILL_PROCESS), Some(ends)),
+    ] {
+        let before = move || match how {
+            None => Ok(()),
+            Some(how) => answer_with(how, libc::SYS_setpriority, 0, libc::PRIO_PROCESS),
+        };
+        let mut starter = Starter::under(before, WORKER, WORKER, &[]);
+        if let Some(why) = why {
+            let line = format!(r#"{{"gap":"priority","why":"{why}"}}"#);
+            assert_eq!(starter.line(), line);
+        }
+        for number in 1..=2 {
+            let worker = starter.start(number);
+            let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
+            let is_told = line.split('\0').any(|word| word == "--same-turn");
+            assert_eq!(is_told, why.is_some(), "{line}");
+        }
     }
 }
 

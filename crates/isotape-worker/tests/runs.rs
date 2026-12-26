@@ -1131,22 +1131,39 @@ fn without_the_lock_nothing_runs() {
 
     let mut command = command();
     // SAFETY: between fork and exec this makes two system calls and touches only its own stack.
-    unsafe { command.pre_exec(|| refuse(libc::SYS_seccomp)) };
+    unsafe {
+        command.pre_exec(|| {
+            refuse(
+                libc::SYS_seccomp,
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            )
+        });
+    }
     assert_refuses(command);
 }
 
-/// The starter has told the service. Also the threads of programs then have their turn as all others.
+/// The rules that the service was started under may end whoever makes this call. The starter finds that out, and starts
+/// workers with the option.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn programs_run_where_the_system_does_not_let_them_give_way() {
+fn programs_do_not_give_way_if_the_worker_was_told_so() {
     use std::os::unix::process::CommandExt;
 
-    let mut command = command();
-    // SAFETY: as above.
-    unsafe { command.pre_exec(|| refuse(libc::SYS_setpriority)) };
-    let mut service = Service::with(command);
-    service.run(&Job::new("export default 1")).assert_value("1");
-    service.close().assert_quiet();
+    let service = |options: &[&str], how: u32| {
+        let mut command = command();
+        command.args(options);
+        // SAFETY: as above.
+        unsafe { command.pre_exec(move || refuse(libc::SYS_setpriority, how)) };
+        Service::with(command)
+    };
+    let mut told = service(&["--same-turn"], libc::SECCOMP_RET_KILL_PROCESS);
+    told.run(&Job::new("export default 1")).assert_value("1");
+    told.close().assert_quiet();
+
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let why =
+        "programs cannot have their turn on a processor after the service: Operation not permitted";
+    service(&[], refused).end().assert_said(1, why);
 }
 
 /// macOS takes no second sandbox: here the first one allows everything, in an app it has rules.
@@ -1439,7 +1456,8 @@ fn assert_unblocks_sigsys(status: &std::path::Path) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn refuse(call: libc::c_long) -> std::io::Result<()> {
+/// `how`: what the system does then, and with which error.
+fn refuse(call: libc::c_long, how: u32) -> std::io::Result<()> {
     const fn step(code: u32, jump: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter {
             code: code as u16,
@@ -1452,11 +1470,7 @@ fn refuse(call: libc::c_long) -> std::io::Result<()> {
         // The number of the system call.
         step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
         step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, call as u32),
-        step(
-            libc::BPF_RET | libc::BPF_K,
-            0,
-            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, how),
         step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
     ];
     let program = libc::sock_fprog {

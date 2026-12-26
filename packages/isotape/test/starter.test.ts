@@ -561,7 +561,7 @@ test("a service hears that its memory groups have no limit any more, with all of
   assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
 });
 
-test("a service hears once that the system gives its programs the same turn as itself, with what to do, and they run", time, async (t) => {
+test("a service hears once that its programs have the same turn as itself, with what to do, and they run", time, async (t) => {
   const warnings: (Error & { code?: string })[] = [];
   const note = (warning: Error) => void warnings.push(warning);
   process.on("warning", note);

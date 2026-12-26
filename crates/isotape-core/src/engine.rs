@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
-use std::{panic, thread};
 
 use crate::lost::Lost;
 use crate::sys;
@@ -95,26 +94,6 @@ pub const V8_FLAGS: &[&str] = &[
 /// V8 then takes [`set_late_flag`], which closes them.
 const KEEP_FLAGS_OPEN: &str = "--no-freeze-flags-after-init";
 
-/// V8's own threads help to collect the garbage of programs, so they [give way](priority) as those do: else programs with large heaps
-/// take many turns from the service through them. They inherit that from the thread that starts them, and this one has to
-/// keep what it has.
-fn start_platform() {
-    let start = || {
-        priority::give_way();
-        v8::V8::initialize_platform(platform::new());
-    };
-    let started = thread::Builder::new()
-        .name("isotape-start".into())
-        .stack_size(256 * 1024)
-        .spawn(start)
-        .map(|thread| thread.join());
-    match started {
-        Ok(Ok(())) => {}
-        Ok(Err(why)) => panic::resume_unwind(why),
-        Err(error) => die(format_args!("a thread cannot start: {error}")),
-    }
-}
-
 static DIE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
 static UNCOUNTED_MALLOC: AtomicBool = AtomicBool::new(false);
@@ -138,14 +117,12 @@ pub fn allow_uncounted_malloc() {
 #[doc(hidden)]
 pub fn set_up(flags: &[&str]) {
     configure(flags, || {
-        v8::V8::initialize_platform(
-            v8::new_default_platform(platform::threads(), false).make_shared(),
-        );
+        v8::new_default_platform(platform::threads(), false).make_shared()
     });
 }
 
 /// The platform is apart because ours counts pages: that is isotape's own work.
-fn configure(flags: &[&str], start_platform: fn()) {
+fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
     // Before the platform, which starts V8's threads.
     if !malloc::cache_per_thread() {
         die(
@@ -165,7 +142,7 @@ fn configure(flags: &[&str], start_platform: fn()) {
     for flag in flags {
         v8::V8::set_flags_from_string(flag);
     }
-    start_platform();
+    v8::V8::initialize_platform(platform());
     v8::V8::initialize();
     if flags.contains(&KEEP_FLAGS_OPEN) {
         set_late_flag();
@@ -219,8 +196,12 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
         heap::get_ready();
-        priority::remember();
-        configure(V8_FLAGS, start_platform);
+        let start = || configure(V8_FLAGS, platform::new);
+        if let Err(error) = priority::with_threads_that_give_way(start) {
+            die(&format!(
+                "the system does not let the threads of V8 have their turn after the service: {error}"
+            ));
+        }
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
@@ -412,29 +393,14 @@ mod tests {
     #[test]
     fn the_baseline_has_as_many_threads_of_v8() {
         const SIDE: &str = "ISOTAPE_TEST_SIDE";
-        // The system lists a thread for a moment after `join` has returned for it. Such a one has this flag, the kernel's
-        // `PF_EXITING`, from before that.
-        const ENDS: u32 = 4;
-        let is_there = |task: std::io::Result<std::fs::DirEntry>| {
-            let stat = std::fs::read_to_string(task.unwrap().path().join("stat"));
-            stat.is_ok_and(|stat| {
-                // The name can have blanks. Behind it the flags are the 7th.
-                let (_, behind) = stat.rsplit_once(") ").unwrap();
-                let flags: u32 = behind.split(' ').nth(6).unwrap().parse().unwrap();
-                flags & ENDS == 0
-            })
-        };
-        let threads = || {
-            let tasks = std::fs::read_dir("/proc/self/task").unwrap();
-            tasks.map(is_there).filter(|&is_there| is_there).count()
-        };
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
         if let Some(side) = std::env::var_os(SIDE) {
             let before = threads();
             if side == "baseline" {
                 set_up(V8_FLAGS);
             } else {
                 // Without the thread of our own that `start` adds.
-                configure(V8_FLAGS, start_platform);
+                configure(V8_FLAGS, platform::new);
             }
             println!("threads: {}.", threads() - before);
             return;

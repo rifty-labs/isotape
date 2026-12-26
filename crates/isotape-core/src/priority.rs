@@ -7,31 +7,84 @@
 //! macOS has nothing that does this: of its classes for threads the default one and "utility" changed nothing, and with
 //! "background" honest runs ended by their time.
 
+use std::io;
+
+#[cfg(target_os = "linux")]
+use {
+    crate::sys,
+    std::{collections::HashSet, sync::OnceLock},
+};
+
 /// So much more than the service has. With 10 an honest run of 0.9 s took more than 10 s beside other programs that take all
-/// processors, and ended by its time; with 5 it took 4 to 5 s, and 1.3 to 1.9 s as things were before. The figures are in docs/api.md, "Who
-/// has the processor first?".
+/// processors, and ended by its time. The figures for 5 are in docs/api.md, "Who has the processor first?".
 #[cfg(target_os = "linux")]
 const MORE: i32 = 5;
 
-/// What the thread had that started V8. A lock may forbid to ask later.
+/// The highest there is.
 #[cfg(target_os = "linux")]
-static USUAL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+const MOST: i32 = 19;
 
-/// Remembers what this thread has as the usual. Before the first [`give_way`].
-pub(crate) fn remember() {
+/// What threads that work for programs get. Empty if they have their turn as all others.
+#[cfg(target_os = "linux")]
+static THEIRS: OnceLock<i32> = OnceLock::new();
+
+/// From the next [`start_v8`](crate::start_v8) on, programs have their turn on a processor after the rest of this process, and after other
+/// processes with the nice value that this thread has now: theirs is 5 higher, 19 at most. The same holds for V8's own threads, which
+/// collect their garbage. Without this call they have their turn as all others do.
+///
+/// Call it before anything else of isotape, and start no threads during `start_v8`: they could be taken for V8's.
+///
+/// An error says why the system does not let threads do that, and then nothing changes. Only on Linux threads can.
+///
+/// ```
+/// if let Err(why) = isotape_core::programs_give_way() {
+///     eprintln!("programs have the same turn on a processor as this service: {why}");
+/// }
+/// isotape_core::start_v8(|why| panic!("{why}"));
+/// ```
+pub fn programs_give_way() -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if let Some(nice) = crate::sys::nice() {
-        USUAL.get_or_init(|| nice);
+    {
+        let own = sys::nice()?;
+        // Changes nothing, and is what each thread for programs asks of the system later.
+        sys::set_nice(own)?;
+        sys::threads()?;
+        THEIRS.get_or_init(|| (own + MORE).min(MOST));
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "only on Linux a thread has a nice value of its own",
+    ))
+}
+
+/// From now on this thread has its turn after those of the service. Calling it again changes nothing.
+pub(crate) fn give_way() {
+    #[cfg(target_os = "linux")]
+    if let Some(&theirs) = THEIRS.get() {
+        // The system has let this process do so before. The lock of a worker allows it.
+        let _ = sys::set_nice(theirs);
     }
 }
 
-/// From now on this thread, and each it starts, has its turn after those of the service. Calling it again changes nothing.
+/// Runs `start_v8`, and has the threads that it leaves behind give way: they collect the garbage of programs, and those with large
+/// heaps would else take many turns from the service through them.
 ///
-/// If the system refuses, all goes on as without. The starter has tried the same call before there was any worker, and has told the service.
-pub(crate) fn give_way() {
+/// They could inherit it from a thread that starts V8 and has given way. But where a processor has keys for memory, V8 wants
+/// all threads that use it to come from the one that has started it.
+pub(crate) fn with_threads_that_give_way(start_v8: impl FnOnce()) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if let Some(usual) = USUAL.get() {
-        // The system takes what is above its most, 19, for that.
-        let _ = crate::sys::set_nice(usual + MORE);
+    if let Some(&theirs) = THEIRS.get() {
+        let before: HashSet<_> = sys::threads()?.into_iter().collect();
+        start_v8();
+        for thread in sys::threads()? {
+            if !before.contains(&thread) {
+                sys::set_nice_of(thread, theirs)?;
+            }
+        }
+        return Ok(());
     }
+    start_v8();
+    Ok(())
 }
