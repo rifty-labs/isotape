@@ -1391,6 +1391,8 @@ impl Share {
 
     /// The isolate is gone, and its machine code with it. The rest is kept until this goes.
     pub(crate) fn has_no_isolate_any_more(&self) {
+        // What it had past its share is closed. Whoever has the turn next looks at that at once.
+        self.charge(self.charged.get());
         to_stop::is_over(self.slot);
         self.account.javascript.end(self.slot);
     }
@@ -4921,6 +4923,23 @@ pub(crate) mod tests {
         assert!(to_stop::has_the_turn(program.slot));
         program.has_no_isolate_any_more();
         assert!(!to_stop::has_the_turn(program.slot));
+        drop(program);
+
+        let ([first, second], _rest) = two_that_stop();
+        STEPS.store(
+            (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(asks_in_its_turn(&first, 200 * MIB));
+        STEPS.fetch_sub(
+            ((first.addresses + 200 * MIB) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        first.has_no_isolate_any_more();
+        assert!(
+            asks_in_its_turn(&second, 200 * MIB),
+            "it has no use of its turn"
+        );
     }
 
     /// No turn has so much. Those behind it need less, and the turn of the one before it is long over.
