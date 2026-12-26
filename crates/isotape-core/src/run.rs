@@ -2392,6 +2392,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever hears `back` sends the next run of the tenant. It must find its share of the heap free. And if programs have left so much
+    /// that nothing more should come here, that has to be known by then.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_large_program_is_back_after_its_share_and_after_the_process_is_worn_out() {
+        /// What is said, and how much of the heap the runs have then.
+        struct SharesOfTheHeap(mpsc::Sender<(&'static str, bool)>);
+        impl SharesOfTheHeap {
+            fn say(&self, what: &'static str) {
+                self.0.send((what, heap::heap_sums().0 > 0)).unwrap();
+            }
+        }
+        impl Outlet for SharesOfTheHeap {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {
+                self.say("leaving");
+            }
+            fn worn_out(&self, _: u32) {
+                self.say("worn out");
+            }
+            fn ended(&self, _: Vec<u8>) {
+                self.say("ended");
+            }
+            fn back(&self) {
+                self.say("back");
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone(
+            "run::tests::a_large_program_is_back_after_its_share_and_after_the_process_is_worn_out",
+        ) {
+            return;
+        }
+        malloc::pretend_left(290 << 20);
+        let (says, hears) = mpsc::channel();
+        let program = Program::new("globalThis.all = new Uint8Array(20 << 20); export default 1");
+        drop(start(program, SharesOfTheHeap(says)).unwrap());
+        assert_eq!(
+            hears.iter().collect::<Vec<_>>(),
+            [("ended", true), ("worn out", true), ("back", false)]
+        );
+    }
+
     /// Its end is said while it is still at work. Then the size does not matter: `back` comes in any case.
     #[test]
     fn a_late_program_keeps_its_place_until_its_isolate_is_gone() {
