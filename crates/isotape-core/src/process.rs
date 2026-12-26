@@ -42,8 +42,8 @@ const MIB: usize = 1024 * 1024;
 
 /// For what no line of the table is for: V8's own tables, stacks, what `malloc` keeps for the next block, and the gaps that
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
-/// of it. What a stopped program can get past its share comes from here too: 17 MiB for each, and [`TO_STOP_ALONE`] for one at a time, but no more than
-/// that for all together. That is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE)
+/// of it. What a stopped program can get past its share comes from here too: 16 MiB for each, and [`TO_STOP_ALONE`] for one at a time, but no more than
+/// that for all together, and beside it 1 MiB for each in small pieces. That is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE)
 /// before that is over.
 const REST: usize = 512 * MIB;
 

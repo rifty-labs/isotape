@@ -2711,6 +2711,22 @@ scenes! {
         assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
     }
 
+    /// What the shares leave is enough for one of them, and it is still free while V8 collects the garbage of that one. So the
+    /// others wait all the same.
+    fn what_the_shares_leave_is_not_promised_to_all_that_stop() {
+        let others = all_others(3584 - 256 - 3 * 176);
+        let grows = format!("await host.go(); {}", GROWS_FAR[1].1);
+        let maps = [1, 2, 3].map(|tenant| Actor::of(program(128 * MIB, &grows).tenant(tenant).among_strangers()));
+        let calls = maps.each_ref().map(|map| map.waits().unwrap());
+        for (map, call) in maps.iter().zip(calls) {
+            map.go(call);
+        }
+        for map in maps {
+            assert_eq!(map.end_for_good(), ended("memory"));
+        }
+        others.into_iter().for_each(Actor::stop);
+    }
+
     /// The first one gets what it needs to stop, and does not stop: V8 goes on inside a call of its own code for ever. So its thread is
     /// lost, and it keeps what it has. The turn of the next one comes, but there is no room for it, and its thread is lost too. Their
     /// neighbour still gets all of its share.
