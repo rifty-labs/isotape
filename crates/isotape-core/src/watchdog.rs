@@ -136,6 +136,12 @@ pub(crate) fn news() {
     }
 }
 
+/// Takes what there is, where no watchdog does.
+#[cfg(test)]
+pub(crate) fn take_news() -> bool {
+    NEWS.swap(false, Ordering::Relaxed)
+}
+
 /// When the thread last heard of news.
 #[derive(Default)]
 struct Heard(Option<Instant>);

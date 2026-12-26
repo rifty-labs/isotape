@@ -408,11 +408,10 @@ impl Account {
     fn add(&self, bytes: usize) {
         let held = self.held.fetch_add(bytes * 2, Ordering::Relaxed) / 2 + bytes;
         let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes + left();
-        let is_new = if held > STOP_AT {
-            self.set_over(OVER_ITS_OWN)
-        } else {
-            self.has_to_collect(held)
-        };
+        let is_new = held > STOP_AT && self.set_over(OVER_ITS_OWN);
+        if held <= STOP_AT && self.has_to_collect(held) {
+            watchdog::news();
+        }
         // The watchdog comes back by itself as long as there is too much in all.
         if is_new || total > PROCESS_STOP_AT && total - bytes <= PROCESS_STOP_AT {
             watchdog::wake();
@@ -447,7 +446,7 @@ impl Account {
     fn add_page(&self, bytes: usize) {
         self.pages.fetch_add(bytes, Ordering::Relaxed);
         if self.has_to_collect(self.held()) {
-            watchdog::wake();
+            watchdog::news();
         }
     }
 
@@ -1757,6 +1756,26 @@ mod tests {
         account.add_page(12 * MIB);
         assert!(!account.has_room(LARGE));
         account.take_off(200 * MIB);
+    }
+
+    /// One just below the mark can pass it and come back without end, and the watchdog looks at every run of every tenant when it is
+    /// woken. So this is only news to it.
+    #[test]
+    fn whoever_has_to_collect_does_not_wake_the_watchdog_each_time() {
+        if !is_alone("malloc::tests::whoever_has_to_collect_does_not_wake_the_watchdog_each_time") {
+            return;
+        }
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        assert!(!watchdog::take_news());
+        for _ in 0..2 {
+            account.add(100 * MIB);
+            assert!(watchdog::take_news());
+            account.take_off(100 * MIB);
+            assert!(!account.wants());
+        }
+        account.add_page(100 * MIB);
+        assert!(watchdog::take_news());
     }
 
     #[test]
