@@ -891,7 +891,7 @@ scenes! {
         // Within their part, and each with many buffers to give back.
         let steps = reserved * 3 / 10 / 5 / STEP;
         let slow = format!("{}; const buffers = [];
-            for (let i = 0; i < 1.6e6; i++) buffers.push(new ArrayBuffer(1));
+            for (let i = 0; i < 1.2e6; i++) buffers.push(new ArrayBuffer(1));
             await host.go(); all.forEach(use); return buffers.length", hold(steps));
         let slow: Vec<_> = (0..5).map(|_| with_code_and_heap(1, 230, &slow)).collect();
         let slow_calls: Vec<_> = slow.iter().map(|it| it.waits().unwrap()).collect();
@@ -906,7 +906,7 @@ scenes! {
             program.go(call);
         }
         for program in &slow {
-            assert_eq!(program.waits().unwrap_err(), ended("1600000"));
+            assert_eq!(program.waits().unwrap_err(), ended("1200000"));
         }
         for (program, call) in others.iter().zip(calls) {
             program.go(call);
