@@ -20,7 +20,8 @@ pub(super) fn run() -> Result<(), Unavailable> {
     a_socket_is_refused()?;
     let works = std::thread::Builder::new()
         .spawn(|| {
-            std::thread::sleep(Duration::from_millis(1));
+            // As short as it can be: macOS lets a sleep of 1 ms take up to 5. The routine of the kernel is the same.
+            std::thread::sleep(Duration::from_micros(1));
             comes_back_from_a_fault()
         })
         .is_ok_and(|thread| thread.join().unwrap_or(false));
