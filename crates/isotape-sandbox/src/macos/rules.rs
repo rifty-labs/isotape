@@ -6,6 +6,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Unavailable;
 
@@ -18,6 +19,8 @@ const TEXT: &str = concat!(include_str!("profile.sb"), "\0");
 /// Far more than the rules take, which is less than 1 KiB. And not more than finds room in a new pipe or socket, which is 8 KiB
 /// here: the starter does not wait until a worker has read them.
 const MOST: usize = 4 * 1024;
+
+static TIMES_MADE: AtomicU32 = AtomicU32::new(0);
 
 /// What a process may do under the lock, for [`lock_down_by`](crate::lock_down_by).
 ///
@@ -83,7 +86,14 @@ impl Rules {
     /// Makes the rules. If this macOS does not let us do it apart from the lock, these are [`MADE_BY_EACH`](Self::MADE_BY_EACH):
     /// the lock is the same, only slower, and says what is wrong if something is.
     pub fn make() -> Self {
+        TIMES_MADE.fetch_add(1, Ordering::Relaxed);
         Self(Library::load().and_then(Self::compile))
+    }
+
+    /// For tests: how often this process has called [`make`](Self::make).
+    #[doc(hidden)]
+    pub fn times_made() -> u32 {
+        TIMES_MADE.load(Ordering::Relaxed)
     }
 
     fn compile(library: Library) -> Option<Vec<u8>> {
@@ -95,8 +105,13 @@ impl Rules {
             if made.is_null() {
                 return None;
             }
-            let Profile { data, size, .. } = *made;
-            let is_known = !data.is_null() && (1..=MOST).contains(&size);
+            let Profile {
+                builtin,
+                data,
+                size,
+            } = *made;
+            // `apply` passes on the bytes alone. If there is a name too, they are not all of the rules.
+            let is_known = builtin.is_null() && !data.is_null() && (1..=MOST).contains(&size);
             let bytes = is_known.then(|| std::slice::from_raw_parts(data, size).to_vec());
             (library.free)(made);
             bytes
@@ -230,14 +245,23 @@ mod tests {
         ) -> *mut Profile {
             std::ptr::null_mut()
         }
-        unsafe extern "C" fn gives<const HAS_DATA: bool, const SIZE: usize>(
+        unsafe extern "C" fn gives<
+            const HAS_NAME: bool,
+            const HAS_DATA: bool,
+            const SIZE: usize,
+        >(
             _: *const c_char,
             _: *mut c_void,
             _: *mut *mut c_char,
         ) -> *mut Profile {
             static BYTE: u8 = 0;
             Box::into_raw(Box::new(Profile {
-                builtin: std::ptr::null_mut(),
+                // Nobody writes there, nor reads it.
+                builtin: if HAS_NAME {
+                    c"name".as_ptr().cast_mut()
+                } else {
+                    std::ptr::null_mut()
+                },
                 data: if HAS_DATA { &BYTE } else { std::ptr::null() },
                 size: SIZE,
             }))
@@ -256,12 +280,13 @@ mod tests {
                 free,
             })
         };
-        assert_eq!(made(gives::<true, 1>), Some(vec![0]));
+        assert_eq!(made(gives::<false, true, 1>), Some(vec![0]));
         for compile in [
             nothing as Compile,
-            gives::<true, 0>,
-            gives::<false, 1>,
-            gives::<true, { MOST + 1 }>,
+            gives::<false, true, 0>,
+            gives::<false, false, 1>,
+            gives::<false, true, { MOST + 1 }>,
+            gives::<true, true, 1>,
         ] {
             assert_eq!(made(compile), None);
         }
