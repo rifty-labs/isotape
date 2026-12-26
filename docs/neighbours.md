@@ -401,13 +401,13 @@ many with little memory in them. Without a rule the process would crash when the
 - *When half of them are taken,* the process takes no more runs and is replaced. Those inside go on. The others lose
   the start of a process, as [before the bound](#by-the-memory-of-the-process).
 - *From then on* each program there has an equal part of the next 4 GiB, with eight at once 512 MiB. One that has used
-  up its part gets a `RangeError` for each new buffer of up to 960 KiB until it ends. It takes addresses in pieces of 2
-  MiB, and **a piece counts for the program that opens it,** also if others use the rest of it. So beside others a
-  program can get fewer buffers out of its part than alone: with buffers of 900 KiB we measured half as many. The
-  buffers of a prepared environment count by their size instead. A piece that V8 takes for itself on another thread at
-  the same moment can count for the program, too: then its part is used up sooner, though much of the 4 GiB is left. An
-  honest program notices only if it uses up its part in the time it has left, or if V8 takes many blocks for itself, for
-  whomever.
+  up its part gets a `RangeError` for each new buffer of up to 960 KiB, as long as the 8 GiB are taken, which mostly is
+  until it ends. It takes addresses in pieces of 2 MiB, and **a piece counts for the program that opens it,** also if
+  others use the rest of it. So beside others a program can get fewer buffers out of its part than alone: with buffers
+  of 900 KiB we measured half as many. The buffers of a prepared environment count by their size instead. A piece that
+  V8 takes for itself on another thread at the same moment can count for the program, too: then its part is used up
+  sooner, though much of the 4 GiB is left. An honest program notices only if it uses up its part in the time it has
+  left, or if V8 takes many blocks for itself, for whomever.
 - *If V8's own blocks go on taking them,* which nobody can refuse, all runs of the process end with `'process-memory'`
   at 13 GiB, and each tenant that had a run there is [separated](#by-the-memory-of-the-process) for a while. So here,
   too, a hostile tenant can end the runs of all others in its process once, and under new names again.

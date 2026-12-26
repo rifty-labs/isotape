@@ -457,6 +457,7 @@ impl Outlet for Proof {
         let _ = self.0.send(Said::Leaving(why));
     }
 
+    /// Nobody need hear it: the process ends after its setup.
     fn worn_out(&self, _: u32) {}
 
     fn ended(&self, body: Vec<u8>) {

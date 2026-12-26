@@ -519,8 +519,12 @@ impl Running {
     /// Nothing of the program is here any more, or so little that the next run need not wait for it.
     pub(crate) fn say_back_if_awaited(&self) {
         if self.is_awaited.swap(false, Ordering::Relaxed) {
-            self.place.is_free();
-            malloc::uncounted(|| self.outlet.back());
+            malloc::uncounted(|| {
+                // As at the end. Its thread went on after that, and can have used them up.
+                watchdog::say_news_of_addresses(self);
+                self.place.is_free();
+                self.outlet.back();
+            });
         }
     }
 

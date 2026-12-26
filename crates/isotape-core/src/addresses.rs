@@ -227,12 +227,15 @@ pub(crate) fn say_if_new() {
 /// comes second returns when that is done.
 pub(crate) fn tell_if_new(tell: impl FnOnce(bool)) {
     static ONE_TELLS: Mutex<()> = Mutex::new(());
-    if stage() <= SAID.load(Ordering::Acquire) {
+    /// The most that anybody has begun to tell. What is taken can become less meanwhile, when V8 gives back large blocks.
+    static BEGUN: AtomicU8 = AtomicU8::new(0);
+    if stage().max(BEGUN.load(Ordering::Acquire)) <= SAID.load(Ordering::Acquire) {
         return;
     }
     let _turn = ONE_TELLS.lock().unwrap_or_else(PoisonError::into_inner);
     let stage = stage();
     if stage > SAID.load(Ordering::Relaxed) {
+        BEGUN.store(stage, Ordering::Release);
         tell(stage == ALL_HAVE_TO_GO);
         SAID.store(stage, Ordering::Release);
     }
@@ -251,7 +254,7 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// Measured with `malloc` filled nearly to [`ALL_GO`], which is 39,000 of them, and 32 programs with [`FEW`] buffers, all the memories and
 /// modules they can have, and holes in their heaps: the process had 56,655 of the 65,530 that Linux often allows. If V8's `malloc` maps such a
 /// buffer, that needs six. So up to 32 programs can need no more than they could if all came from there: 16 GiB with six for each 2 MiB are
-/// 49,152, and [`ALL_GO`] with 960 + 32 * 64 buffers 48,960.
+/// 49,152, and so are [`ALL_GO`] with 960 + 33 * 64 buffers, those of an isolate made ahead among them. If V8 takes still more before all have stopped, it can be more.
 const MOST: usize = 1024;
 const FEW: usize = 64;
 
@@ -357,6 +360,7 @@ pub(crate) mod tests {
     use isotape_protocol::Violation;
 
     use super::*;
+    use crate::control::Stop;
     use crate::malloc::{Account, PRETENDED_OF_POOL};
     use crate::process::Place;
     use crate::run::tests::{is_alone, is_alone_with, running_with};
@@ -746,8 +750,8 @@ pub(crate) mod tests {
         }
         let for_a_buffer = (maps() - before).div_ceil(buffers.len() / 2);
 
-        // An isolate, its WebAssembly memories, and its modules: docs/memory.md. That is far more than 16 programs had when we measured
-        // it, so the holes in the heaps are not in this sum: see `MOST`.
+        // An isolate, its WebAssembly memories, and its modules: docs/memory.md. The holes in the heaps are not in this sum, see `MOST`
+        // for a measurement with them.
         const FOR_A_PROGRAM: usize = 312 + 256 * 3;
         let sum = at_first
             + for_malloc
@@ -793,11 +797,11 @@ pub(crate) mod tests {
             return;
         }
         let (says, said) = mpsc::channel();
-        let sleeps = "export default await new Promise((done) => setTimeout(done, 20_000))";
-        // The watchdog looks by itself when one of them may be over: long after the program has ended.
+        let sleeps = "export default await new Promise((done) => setTimeout(done, 2_000_000))";
+        // The watchdog looks by itself when one of them may be over, or the timer: so late that only a wake can end the program.
         let limits = Limits {
-            cpu_time: Duration::from_secs(60),
-            wall_time: Duration::from_secs(60),
+            cpu_time: Duration::from_secs(6_000),
+            wall_time: Duration::from_secs(6_000),
             ..Limits::default()
         };
         let _run = crate::start(Program::new(sleeps).limits(limits), Says(says)).unwrap();
@@ -974,6 +978,8 @@ pub(crate) mod tests {
                 self.0.leaving(why);
             }
             fn worn_out(&self, by: u32) {
+                // V8 gives back a large block of its own.
+                PRETENDED_OF_POOL.store(0, Ordering::Relaxed);
                 SECOND_COMES.wait();
                 // It has all the time it needs to come first.
                 for _ in 0..10_000 {
@@ -1018,6 +1024,47 @@ pub(crate) mod tests {
         });
         assert_eq!(said.recv().unwrap(), "worn out by 0");
         assert_eq!(said.recv().unwrap(), "ended: ");
+    }
+
+    /// Its end was said before its thread was done, and what that did since then can have used them up.
+    #[test]
+    fn a_run_says_that_the_addresses_are_used_up_before_it_is_back() {
+        if !is_alone(
+            "addresses::tests::a_run_says_that_the_addresses_are_used_up_before_it_is_back",
+        ) {
+            return;
+        }
+        struct IsBack(Says);
+        impl Outlet for IsBack {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("nothing runs");
+            }
+            fn leaving(&self, why: Lost) {
+                self.0.leaving(why);
+            }
+            fn worn_out(&self, by: u32) {
+                self.0.worn_out(by);
+            }
+            fn ended(&self, _: Vec<u8>) {
+                self.0.0.send("ended".into()).unwrap();
+            }
+            fn back(&self) {
+                self.0.0.send("back".into()).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                self.0.broken(violation)
+            }
+        }
+        let (says, said) = mpsc::channel();
+        let run = running_with(&Limits::default(), 7, IsBack(Says(says)));
+        run.control.stop(Stop::Cancelled);
+        run.say_overdue();
+        assert_eq!(said.recv().unwrap(), "ended");
+        assert!(run.finish().is_none());
+        pretend(NO_MORE_RUNS);
+        run.say_back_if_awaited();
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        assert_eq!(said.recv().unwrap(), "back");
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

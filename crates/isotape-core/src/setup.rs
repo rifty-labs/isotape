@@ -138,7 +138,8 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
                 // The next isolates have the same memory. The end is said when they are gone too.
                 drop(share);
                 running.claim.release();
-                // If the setup has used up the addresses, nothing begins here from now on, however late the watchdog is.
+                // If the setup has used up the addresses, nothing begins here from now on, however late the watchdog is. If it is in time, no test
+                // notices the loss of this.
                 malloc::uncounted(|| watchdog::say_news_of_addresses(running));
                 Snapshot::prove(&blob.ok_or("V8 gave no state")?)
             });
