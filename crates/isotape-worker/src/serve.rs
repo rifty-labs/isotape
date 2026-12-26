@@ -256,7 +256,11 @@ pub fn serve(
     // Nothing has looked at the environment. The file is needed no more: its mapping stays, and by that nobody can write
     // to it.
     let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) };
-    if !same_turn && let Err(error) = isotape_core::programs_give_way() {
+    // Without `/proc` the lock below says what is wrong.
+    if closed.is_ok()
+        && !same_turn
+        && let Err(error) = isotape_core::programs_give_way()
+    {
         end(&format!(
             "programs cannot have their turn on a processor after the service: {error}"
         ));

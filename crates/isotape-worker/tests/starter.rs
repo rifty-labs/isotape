@@ -716,18 +716,19 @@ fn refuse_the_lock_of_a_worker() -> io::Result<()> {
 /// This call is an error from now on if the argument at this place is this number.
 fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
     let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
-    answer_with(refused, call, place, number)
+    answer_with(refused, call, place, true, number)
 }
 
-/// `how`: what the system does then.
+/// `how`: what the system does then. `is`: whether the argument is this number, or any other.
 #[cfg(target_os = "linux")]
-fn answer_with(how: u32, call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
-    let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
+fn answer_with(how: u32, call: libc::c_long, place: u32, is: bool, number: u32) -> io::Result<()> {
+    let jump = |code: u32, if_so: u8, if_not: u8, value: u32| libc::sock_filter {
         code: code as u16,
-        jt: 0,
-        jf: jump_else,
+        jt: if_so,
+        jf: if_not,
         k: value,
     };
+    let step = |code: u32, if_not: u8, value: u32| jump(code, 0, if_not, value);
     let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
     let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
     let answer = libc::BPF_RET | libc::BPF_K;
@@ -736,7 +737,7 @@ fn answer_with(how: u32, call: libc::c_long, place: u32, number: u32) -> io::Res
         step(load, 0, 0),
         step(equal, 3, call as u32),
         step(load, 0, 16 + 8 * place),
-        step(equal, 1, number),
+        jump(equal, u8::from(!is), u8::from(is), number),
         step(answer, 0, how),
         step(answer, 0, libc::SECCOMP_RET_ALLOW),
     ];
@@ -1401,14 +1402,19 @@ fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
 fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
     let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let ends = "a rule for system calls ends each process that makes this one (SIGSYS)";
-    for (how, why) in [
+    let kills = libc::SECCOMP_RET_KILL_PROCESS;
+    let says_so = Some("Operation not permitted (os error 1)");
+    // The second argument is the thread, 0 for the one that asks. V8's threads are lowered by another one.
+    for (rule, why) in [
         (None, None),
-        (Some(refused), Some("Operation not permitted (os error 1)")),
-        (Some(libc::SECCOMP_RET_KILL_PROCESS), Some(ends)),
+        (Some((refused, 0, true)), says_so),
+        (Some((kills, 0, true)), Some(ends)),
+        (Some((refused, 1, false)), says_so),
+        (Some((kills, 1, false)), Some(ends)),
     ] {
-        let before = move || match how {
+        let before = move || match rule {
             None => Ok(()),
-            Some(how) => answer_with(how, libc::SYS_setpriority, 0, libc::PRIO_PROCESS),
+            Some((how, place, is)) => answer_with(how, libc::SYS_setpriority, place, is, 0),
         };
         let mut starter = Starter::under(before, WORKER, WORKER, &[]);
         if let Some(why) = why {
@@ -1422,6 +1428,44 @@ fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
             assert_eq!(is_told, why.is_some(), "{line}");
         }
     }
+}
+
+/// The first start tries then whether programs can give way, and says nothing of it if there is still no room.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_starter_without_room_at_first_finds_out_later_whether_programs_can_give_way() {
+    // SAFETY: has no requirement.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("the system has no such bound for root");
+        return;
+    }
+    let mut own = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the call fills `own`.
+    let asked = unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &raw mut own) };
+    assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+    let before = move || {
+        let none = libc::rlimit { rlim_cur: 0, ..own };
+        // SAFETY: the call reads `none`.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut starter = Starter::under(before, WORKER, WORKER, &[]);
+    starter.order(START, 1);
+    starter.order(KILL, 1);
+    assert_eq!(
+        starter.line(),
+        format!(r#"{{"refused":1,"error":{NO_ROOM}}}"#)
+    );
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    starter.allow_tasks(own.rlim_cur);
+    let worker = starter.start(2);
+    let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
+    assert!(!line.contains("--same-turn"), "{line}");
 }
 
 /// Threads have other numbers in that `/proc`, which could be those of other processes. So nobody goes by them.

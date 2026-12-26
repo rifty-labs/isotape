@@ -117,7 +117,7 @@ what was made ahead. Otherwise it goes when a run is over, or before if the room
 `load-ahead` then. That environment takes the place of the isolate: it is loaded when that is gone.
 From the moment it is sent one, the process is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
-`--file` after these, descriptor 3 is [the file](#the-file).
+`--same-turn` after these its programs [do not give way](#which-threads-give-way), and with `--file` after that, descriptor 3 is [the file](#the-file).
 
 **The rules of the sandbox.** Only on macOS. To make them out of their text takes the system longer than all else that a
 worker does before its `hello`. So the starter makes them once, when the first worker is under way, and starts each with
@@ -425,7 +425,7 @@ same of the second. `"service"`: the kernel may end the service before a worker.
 group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own, and `"unlimited"`: the groups are there and no limit counts for them any more, all three only with `--groups`. On macOS `"groups"` always comes then.
 `"priority"`: the system lets no thread change its nice value, so the programs of all workers have [the same turn on a
 processor](api.md#who-has-the-processor-first) as the service, see [Which threads give way](#which-threads-give-way).
-They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
+They can come at any time, and each at most once from one starter, which tries again all the same, but for `"priority"`. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
 `{"total":bytes}` comes once before the first worker, on Linux: the memory of the machine, or the smallest limit of the groups

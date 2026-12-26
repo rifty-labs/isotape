@@ -50,8 +50,8 @@ function look(own: number, theirs: number): { starter: Thread[]; workers: Thread
     console.log(JSON.stringify({ starter: niceValues(starters()[0]), workers: seen }));
     await isotape.close();
   `;
-  const { stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", service], { encoding: "utf8" });
-  assert.notEqual(stdout, "", stderr);
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", service], { encoding: "utf8" });
+  assert.equal(status, 0, stderr);
   return { ...JSON.parse(stdout), stderr };
 }
 

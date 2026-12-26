@@ -47,9 +47,12 @@ pub fn programs_give_way() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let own = sys::nice()?;
-        // Changes nothing, and is what each thread for programs asks of the system later.
+        let thread = sys::own_thread();
+        // These change nothing, and are what is asked of the system later, by each thread for programs and for those of V8. Rules may
+        // allow the first alone.
         sys::set_nice(own)?;
-        if !sys::threads()?.contains(&sys::own_thread()) {
+        sys::set_nice_of(thread, own)?;
+        if !sys::threads()?.contains(&thread) {
             return Err(io::Error::other(
                 "/proc is that of another process namespace, and has other numbers for the threads of this process; \
                  mount one of its own",
@@ -85,8 +88,13 @@ pub(crate) fn with_threads_that_give_way(start_v8: impl FnOnce()) -> io::Result<
         let before: HashSet<_> = sys::threads()?.into_iter().collect();
         start_v8();
         for thread in sys::threads()? {
-            if !before.contains(&thread) {
-                sys::set_nice_of(thread, theirs)?;
+            if before.contains(&thread) {
+                continue;
+            }
+            match sys::set_nice_of(thread, theirs) {
+                // One of the caller's that has ended meanwhile: V8's stay.
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                done => done?,
             }
         }
         return Ok(());
