@@ -730,6 +730,39 @@ without waiting, a thread sends them after a millisecond, or two if it has just 
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
 reads together wake their program once.
 
+## Who reads the pipe in the worker
+
+A thread of its own reads all messages, the *reader*. To wake the program's thread for an answer takes it a third of the
+time of a small host call. So the program reads its answers itself while it waits, if it is the only run of its process.
+With `--shared-process` it never does.
+
+One thread at a time has the *turn*. Only that one touches the pipe, its buffer of 16 KiB, and what the messages have
+brought so far.
+
+| Who has the turn | Meanwhile | It ends |
+|---|---|---|
+| the reader, as at the start | it waits in `read` | It has read an answer that fits the buffer, nothing else is in the buffer, and there is one run, which goes on: then nobody has it. That is said under the lock of the run, in one step with handing over the answer. In all other cases the reader goes on |
+| nobody | the program computes, and may wait again soon | The program waits: it has the turn, under the lock of its run too. Or 250 µs pass without that, or the run ends: the reader has it |
+| the program | it waits in `poll` for the pipe and for the *bell*, a pipe of the process to itself | see below |
+
+When `poll` returns, the program reads the pipe once if something is there. It takes the answers for its own run that are
+whole in the buffer, by the same checks as the reader. Then nobody has the turn. But if something else is there, it has
+the reader's turn come and wakes it: part of a message, any other message, the end of the pipe or an error. The bytes stay
+in the buffer, so none is lost or read twice.
+
+- **Who has other news for the program rings the bell**: a stop by any limit or by `cancel`, or that it is to collect its
+  garbage. That is under the lock of the run, and the program said under the same lock that it goes to `poll`. When it is
+  not there, it is woken as every waiting thread is.
+- **A program with a timer that is due** does not wait, but looks once whether an answer is there. Such a look does not
+  keep the reader away, so after 250 µs the reader has the turn again.
+- **A program never has the turn while its JavaScript runs.** So a thread that is lost there does not keep it, and a
+  message for others, such as a `cancel` or a `start`, lies in the pipe for 250 µs at most, and what the system takes to
+  run a thread.
+- **Any other wait of the program is as without all this**: it sleeps, and the reader wakes it. So it is beside another
+  run, after a longer answer, and on macOS when a timer is due within a millisecond: `poll` cannot wait for less there.
+
+Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
+
 ## The seam to V8
 
 `isotape-protocol` does not know V8. The core gives it two traits. `Source` tells the shape of a

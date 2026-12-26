@@ -120,7 +120,7 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<Answered>,
-    /// The program is in [`Outlet::reads`], or about to be: it does not hear of `news` there.
+    /// The program is in [`Outlet::reads`], and does not hear of `news` there.
     reads: Option<Arc<dyn Outlet>>,
     /// When the program was asked to collect its garbage, until it has.
     asked: Option<Instant>,
@@ -671,11 +671,8 @@ impl Control {
     }
 
     /// The same. `outlet` may read the answers meanwhile, on this thread.
-    pub(crate) fn wait_on(
-        &self,
-        due: Option<Instant>,
-        mut outlet: Option<&Arc<dyn Outlet>>,
-    ) -> News {
+    pub(crate) fn wait_on(&self, due: Option<Instant>, outlet: Option<&Arc<dyn Outlet>>) -> News {
+        let mut has_looked = false;
         let mut state = self.lock();
         loop {
             if !matches!(state.phase, Phase::Running) {
@@ -688,27 +685,33 @@ impl Control {
                 return News::Answers(std::mem::take(&mut state.answers));
             }
             let left = due.map(|due| due.saturating_duration_since(Instant::now()));
-            if left == Some(Duration::ZERO) {
-                return News::Due;
-            }
-            self.is_waiting.store(true, Ordering::Relaxed);
-            if let Some(reads) = outlet {
-                // From here on whoever has news rings, and what came before was seen above.
-                state.reads = Some(reads.clone());
+            let is_due = left == Some(Duration::ZERO);
+            // Also if it is due: a program with a timer that always is would never hear of its answers otherwise.
+            if let Some(outlet) = outlet
+                && !(is_due && has_looked)
+                && outlet.takes_over(due)
+            {
+                self.is_waiting.store(!is_due, Ordering::Relaxed);
+                // From here on whoever has news rings. What came before was seen above.
+                state.reads = Some(outlet.clone());
                 drop(state);
                 let mut answers = VecDeque::new();
-                if !malloc::uncounted(|| reads.reads(due, &mut answers)) {
-                    outlet = None;
-                }
+                malloc::uncounted(|| outlet.reads(due, &mut answers));
+                has_looked = true;
                 state = self.lock();
                 state.reads = None;
                 self.is_waiting.store(false, Ordering::Relaxed);
                 if !answers.is_empty() {
                     counts::answers_are_handed();
-                    state.answers.append(&mut answers);
+                    // Out of memory here, the thread would keep the lock.
+                    malloc::uncounted(|| state.answers.append(&mut answers));
                 }
                 continue;
             }
+            if is_due {
+                return News::Due;
+            }
+            self.is_waiting.store(true, Ordering::Relaxed);
             state = match left {
                 None => self
                     .news
@@ -864,6 +867,132 @@ pub(crate) mod tests {
         assert!(stops.is_stopped() && fails.is_stopped());
         // The last one made goes first.
         isolates.into_iter().rev().for_each(drop);
+    }
+
+    /// Reads on the thread of the program, until it is rung or has what is in `brings`.
+    #[derive(Default)]
+    struct Reads {
+        brings: Mutex<Vec<u32>>,
+        rung: Mutex<bool>,
+        bell: Condvar,
+        /// How often it was in `reads`.
+        times: AtomicU32,
+    }
+
+    impl Outlet for Reads {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {}
+        fn leaving(&self, _: crate::Lost) {}
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, _: Vec<u8>) {}
+        fn broken(&self, violation: isotape_protocol::Violation) -> ! {
+            panic!("{violation}")
+        }
+        fn takes_over(&self, _: Option<Instant>) -> bool {
+            true
+        }
+        fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
+            self.times.fetch_add(1, Ordering::Relaxed);
+            answers.extend(self.brings.lock().unwrap().drain(..).map(answered));
+            if until.is_none() && answers.is_empty() {
+                let rung = self.rung.lock().unwrap();
+                *self.bell.wait_while(rung, |rung| !*rung).unwrap() = false;
+            }
+        }
+        fn ring(&self) {
+            *self.rung.lock().unwrap() = true;
+            self.bell.notify_all();
+        }
+    }
+
+    fn answered(call: u32) -> Answered {
+        Answered {
+            call,
+            answer: crate::Answer::Failed,
+            bytes: 0,
+        }
+    }
+
+    fn calls(news: News) -> Vec<u32> {
+        let News::Answers(answers) = news else {
+            panic!("no answers");
+        };
+        answers.into_iter().map(|answer| answer.call).collect()
+    }
+
+    /// Whoever wants to stop the run would wait for the lock of a thread that is out of memory.
+    #[test]
+    fn a_program_that_read_its_answers_takes_no_memory_for_them_while_it_holds_its_lock() {
+        crate::engine::start(crate::engine::abort);
+        let control = endless();
+        let outlet: Arc<dyn Outlet> = Arc::new(Reads {
+            brings: Mutex::new(vec![1, 2]),
+            ..Reads::default()
+        });
+        let news =
+            crate::malloc::without_room(&control.memory, || control.wait_on(None, Some(&outlet)));
+        assert_eq!(calls(news), [1, 2]);
+    }
+
+    /// A program with `setTimeout(f, 0)` in a loop has one that is due at each wait.
+    #[test]
+    fn a_program_with_a_timer_that_is_due_looks_once_for_answers() {
+        let reads = Arc::new(Reads::default());
+        let outlet: Arc<dyn Outlet> = reads.clone();
+        let control = endless();
+        for times in 1..=2 {
+            let news = control.wait_on(Some(Instant::now()), Some(&outlet));
+            assert!(matches!(news, News::Due));
+            assert_eq!(reads.times.load(Ordering::Relaxed), times);
+        }
+        reads.brings.lock().unwrap().push(5);
+        let news = control.wait_on(Some(Instant::now()), Some(&outlet));
+        assert_eq!(calls(news), [5]);
+    }
+
+    #[test]
+    fn a_program_that_reads_its_answers_hears_of_everything_else() {
+        type Tell = fn(&Control);
+        type Hears = fn(News) -> bool;
+        let all: [(Tell, Hears); 4] = [
+            (
+                |control| {
+                    control.stop(Stop::Cancelled);
+                },
+                |news| matches!(news, News::Stopped),
+            ),
+            (
+                |control| {
+                    control.stop(Stop::Limit(Limit::Wall));
+                },
+                |news| matches!(news, News::Stopped),
+            ),
+            (
+                |control| {
+                    control.ask_to_collect(Instant::now());
+                },
+                |news| matches!(news, News::Collect),
+            ),
+            (
+                |control| control.answer([answered(7)]),
+                |news| calls(news) == [7],
+            ),
+        ];
+        for (tell, hears) in all {
+            // Before it reads, or while it does: both have to work, whichever it is.
+            for waits_for_it in [true, false] {
+                let reads = Arc::new(Reads::default());
+                let outlet: Arc<dyn Outlet> = reads.clone();
+                let control = endless();
+                std::thread::scope(|scope| {
+                    let program = scope.spawn(|| hears(control.wait_on(None, Some(&outlet))));
+                    while waits_for_it && reads.times.load(Ordering::Relaxed) == 0 {
+                        std::thread::yield_now();
+                    }
+                    tell(&control);
+                    assert!(program.join().unwrap());
+                });
+            }
+        }
     }
 
     /// The watchdog looks a moment later than a limit is over, and the program may have come to its end by then.

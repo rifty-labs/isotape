@@ -30,14 +30,17 @@ pub enum Holder {
 
 struct Turn {
     holder: Holder,
-    /// Counts up each time the program takes it or lets it go.
+    /// Counts up each time the program begins to wait with it, and when it has.
     changes: u64,
+    /// The program only looks what is there, and goes on. That must not keep the reader away.
+    looks: bool,
     /// The reader waits without a limit of time, until the program lets go.
     sleeps: bool,
     /// The reader has to have it as soon as the program lets go.
     is_wanted: bool,
 }
 
+/// Its lock is the last one that a thread takes, and nobody waits for anything else with it.
 pub struct Turns {
     turn: Mutex<Turn>,
     news: Condvar,
@@ -53,6 +56,7 @@ impl Turns {
             turn: Mutex::new(Turn {
                 holder: Holder::Reader,
                 changes: 0,
+                looks: false,
                 sleeps: false,
                 is_wanted: false,
             }),
@@ -61,6 +65,11 @@ impl Turns {
             reading: Mutex::new(Reading::new(input, file)),
             bell,
         }
+    }
+
+    #[cfg(test)]
+    pub fn holder(&self) -> Holder {
+        self.lock().holder
     }
 
     fn lock(&self) -> MutexGuard<'_, Turn> {
@@ -72,7 +81,7 @@ impl Turns {
         self.reading.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The reader lets go. Before it gives the program its answer: that must not find it still taken when it waits again.
+    /// The reader lets go. Under the lock of the run that is to read, in one step with its answers.
     pub fn rest(&self) {
         self.lock().holder = Holder::Nobody;
     }
@@ -82,9 +91,9 @@ impl Turns {
         let mut turn = self.lock();
         while turn.holder != Holder::Reader {
             let before = turn.changes;
-            let (after, _) =
-                (self.news.wait_timeout(turn, REST)).unwrap_or_else(PoisonError::into_inner);
-            turn = after;
+            turn = (self.news.wait_timeout(turn, REST))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
             if turn.changes != before {
                 continue;
             }
@@ -101,22 +110,32 @@ impl Turns {
         }
     }
 
-    /// The program waits. False if it has to sleep, and the reader reads.
-    pub fn take(&self) -> bool {
+    /// The program is about to wait, or only to look if `until` is over. False if it has to sleep, and the reader reads.
+    /// Under the lock of its run, while that goes on: a thread that comes late cannot have the turn of the next one.
+    pub fn take(&self, until: Option<Instant>) -> bool {
         let mut turn = self.lock();
         if turn.holder != Holder::Nobody {
             return false;
         }
+        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left < SHORTEST && !left.is_zero()) {
+            turn.holder = Holder::Reader;
+            drop(turn);
+            self.news.notify_one();
+            return false;
+        }
         turn.holder = Holder::Program;
-        turn.changes += 1;
+        turn.looks = left == Some(Duration::ZERO);
+        turn.changes += u64::from(!turn.looks);
         true
     }
 
     /// The program has the turn, and lets go. `to_reader`: there is something in the buffer or the pipe that is not for it.
     pub fn let_go(&self, to_reader: bool) {
         let mut turn = self.lock();
-        turn.changes += 1;
-        let to_reader = to_reader || std::mem::take(&mut turn.is_wanted);
+        turn.changes += u64::from(!turn.looks);
+        let is_wanted = std::mem::take(&mut turn.is_wanted);
+        let to_reader = to_reader || is_wanted;
         turn.holder = if to_reader {
             Holder::Reader
         } else {
@@ -168,6 +187,12 @@ impl Turns {
     }
 }
 
+/// The shortest time that [`poll`] can wait. A program that wants less sleeps, and the reader reads.
+#[cfg(target_os = "linux")]
+const SHORTEST: Duration = Duration::from_nanos(1);
+#[cfg(not(target_os = "linux"))]
+const SHORTEST: Duration = Duration::from_millis(1);
+
 /// Returns early for any reason: whoever calls looks what there is.
 fn poll(entries: &mut [libc::pollfd; 2], most: Option<Duration>) {
     #[cfg(target_os = "linux")]
@@ -182,10 +207,8 @@ fn poll(entries: &mut [libc::pollfd; 2], most: Option<Duration>) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // Not before it is time: whoever waits for a timer would come here again and again.
-        let ms = most.map_or(-1, |most| {
-            most.as_nanos().div_ceil(1_000_000).min(1 << 30) as libc::c_int
-        });
+        // Rounded down: the rest of a millisecond is slept elsewhere, see [`SHORTEST`].
+        let ms = most.map_or(-1, |most| most.as_millis().min(1 << 30) as libc::c_int);
         // SAFETY: two valid entries.
         unsafe { libc::poll(entries.as_mut_ptr(), 2, ms) };
     }
@@ -214,5 +237,132 @@ impl Bell {
 
     fn is_heard(&self) {
         let _ = (&self.hears).read(&mut [0; 64]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::thread;
+
+    use super::*;
+
+    fn turns() -> (Turns, PipeWriter) {
+        let (reader, writer) = io::pipe().unwrap();
+        let turns = Turns::new(
+            File::from(OwnedFd::from(reader)),
+            None,
+            Bell::new().unwrap(),
+        );
+        (turns, writer)
+    }
+
+    #[test]
+    fn one_has_the_turn_at_a_time() {
+        let (turns, _writer) = turns();
+        assert!(!turns.take(None), "the reader has it");
+        turns.rest();
+        assert!(turns.take(None));
+        assert!(!turns.take(None), "a late thread has it");
+        turns.let_go(false);
+        assert_eq!(turns.holder(), Holder::Nobody);
+        assert!(turns.take(None));
+        turns.let_go(true);
+        assert!(!turns.take(None), "there is something for the reader");
+    }
+
+    #[test]
+    fn the_reader_has_the_turn_after_the_end_of_a_program() {
+        let (turns, _writer) = turns();
+        turns.is_over();
+        assert_eq!(turns.holder(), Holder::Reader);
+        turns.rest();
+        turns.is_over();
+        assert_eq!(turns.holder(), Holder::Reader);
+        for to_reader in [false, true] {
+            turns.rest();
+            assert!(turns.take(None));
+            turns.is_over();
+            assert_eq!(turns.holder(), Holder::Program, "it has not let go");
+            turns.let_go(to_reader);
+            assert_eq!(turns.holder(), Holder::Reader);
+            // The next program is not that one.
+            turns.rest();
+            assert!(turns.take(None));
+            turns.let_go(false);
+            assert_eq!(turns.holder(), Holder::Nobody);
+        }
+    }
+
+    #[test]
+    fn the_reader_takes_the_turn_if_the_program_computes_and_gets_it_from_one_that_waited() {
+        let (turns, _writer) = turns();
+        turns.rest();
+        turns.wait_for_turn();
+        assert_eq!(turns.holder(), Holder::Reader);
+
+        for to_reader in [false, true] {
+            turns.rest();
+            assert!(turns.take(None));
+            thread::scope(|scope| {
+                let reader = scope.spawn(|| turns.wait_for_turn());
+                while !turns.lock().sleeps {
+                    thread::yield_now();
+                }
+                assert!(!reader.is_finished() && turns.holder() == Holder::Program);
+                turns.let_go(to_reader);
+            });
+            assert_eq!(turns.holder(), Holder::Reader);
+        }
+    }
+
+    /// Else a program with a timer that is always due would keep the messages for others in the pipe.
+    #[test]
+    fn a_program_that_only_looks_does_not_keep_the_reader_away() {
+        let (turns, _writer) = turns();
+        turns.rest();
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| turns.wait_for_turn());
+            while turns.take(Some(Instant::now())) {
+                assert!(!turns.wait_for_news(Some(Instant::now())));
+                turns.let_go(false);
+            }
+            reader.join().unwrap();
+        });
+        assert_eq!(turns.holder(), Holder::Reader);
+    }
+
+    #[test]
+    fn a_program_that_reads_wakes_for_the_pipe_the_bell_and_its_timer() {
+        let (turns, mut writer) = turns();
+        turns.ring();
+        turns.ring();
+        assert!(!turns.wait_for_news(None), "it has rung before");
+        assert!(
+            (&turns.bell.hears).read(&mut [0]).is_err(),
+            "nothing is left of that"
+        );
+        thread::scope(|scope| {
+            let waits = scope.spawn(|| turns.wait_for_news(None));
+            turns.ring();
+            assert!(!waits.join().unwrap());
+        });
+        assert!(!turns.wait_for_news(Some(Instant::now())));
+        writer.write_all(b"x").unwrap();
+        assert!(turns.wait_for_news(None));
+        assert!(turns.wait_for_news(Some(Instant::now())));
+        drop(writer);
+        assert!(turns.wait_for_news(None), "the end is news too");
+    }
+
+    /// Nobody empties it for a program that does not wait.
+    #[test]
+    fn a_full_bell_holds_up_nobody() {
+        let (turns, _writer) = turns();
+        for _ in 0..100_000 {
+            turns.ring();
+        }
+        assert!(!turns.wait_for_news(None));
     }
 }

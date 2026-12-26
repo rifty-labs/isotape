@@ -9,6 +9,8 @@ use crate::{ReadError, Violation};
 pub const HEADER_BYTES: usize = 12;
 /// Where a longer message is cut, so that with its header a frame is 64 KiB.
 pub const MAX_PAYLOAD: usize = 64 * 1024 - HEADER_BYTES;
+/// The most that [`FrameReader`] reads ahead.
+pub const READ_BYTES: usize = 16 * 1024;
 
 /// Up to here [`FrameReader::body`] makes room for a whole message at its first frame. Memory nobody has
 /// written to costs next to nothing, but each time a message grows it is copied to memory that is new, and
@@ -113,7 +115,7 @@ impl<R: Read> FrameReader<R> {
     /// Reads from `pipe` through a buffer of its own; large payloads go around it.
     pub fn new(pipe: R) -> Self {
         Self {
-            pipe: BufReader::with_capacity(16 * 1024, pipe),
+            pipe: BufReader::with_capacity(READ_BYTES, pipe),
             left: 0,
             parts: HashMap::new(),
             body: Vec::new(),
@@ -223,7 +225,16 @@ impl<R: Read> FrameReader<R> {
 
     /// Reads once from the pipe if [`Self::is_empty`]. False if it has ended.
     pub fn fill(&mut self) -> io::Result<bool> {
-        Ok(self.left > 0 || !self.pipe.fill_buf()?.is_empty())
+        if self.left > 0 {
+            return Ok(true);
+        }
+        loop {
+            match self.pipe.fill_buf() {
+                Ok(buffered) => return Ok(!buffered.is_empty()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Takes the payload of the frame `header`, the one [`Self::next_frame`] just gave. Gives the

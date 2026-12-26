@@ -797,6 +797,11 @@ Whole numbers:
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's
   own background threads, which do most of the work of collecting garbage, are not in it.
+- **Host calls count toward `cpuMs`** with what they take on the program's thread, also while it waits: there it reads the
+  answer itself if it is the only run of its process. One call after another took 9 to 23 µs of `cpuMs` each on Linux, and
+  10 to 19 µs on macOS. If your function takes longer than about 0.25 ms, the thread has slept, and a call took 16 to 41
+  µs on Linux, and 70 to 100 µs on macOS. So a program that makes 10,000 calls one after another needs 0.1 to 1 second for
+  them. Measured on small virtual machines.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or `buffersMiB` too
   small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least that works.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 2032: what it stores, no larger than the two,

@@ -76,17 +76,23 @@ pub trait Outlet: Send + Sync + 'static {
     /// held back has to go out now: the program may wait for its answer.
     fn waits(&self) {}
 
-    /// Comes after [`Self::waits`], when nothing is there for the program yet. Whoever reads the answers may do so here, on the thread
-    /// of the program, and save the wake-up from another one. False if another one does: the thread sleeps then until
-    /// [`Run::answer`]. True if this has waited: until answers came, which are in `answers`, or [`Self::ring`], or `until`, or for
-    /// less. Then the thread looks what there is, and comes again. What this does is on the program's processor time.
-    fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) -> bool {
-        let _ = (until, answers);
+    /// Comes after [`Self::waits`], when nothing is there for the program yet: whether [`Self::reads`] is to come next. That saves the
+    /// wake-up from the thread that would read the answers otherwise. If not, the program sleeps until [`Run::answer`] or `until`.
+    /// Is called under a lock of the run: it must neither wait nor take memory.
+    fn takes_over(&self, until: Option<Instant>) -> bool {
+        let _ = until;
         false
     }
 
-    /// There is something else for a program that may be in [`Self::reads`], which has to return soon. Can come at any time after
-    /// that too. Is called under a lock of the run: it must neither wait nor take memory.
+    /// Follows a [`Self::takes_over`] that was true, on the thread of the program. Waits for answers and puts them into `answers`.
+    /// Returns once there are some, at `until`, which may be over, after a [`Self::ring`], or earlier. Its memory is counted by
+    /// nobody, but its processor time is the program's.
+    fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
+        let _ = (until, answers);
+    }
+
+    /// There is something else for the program: its [`Self::reads`] has to return soon, or the next one if it was about to. Is called
+    /// under a lock of the run: it must neither wait nor take memory.
     fn ring(&self) {}
 
     /// The program was given an answer that [took](Answered::bytes) `bytes` until now. An answer waits here for as
