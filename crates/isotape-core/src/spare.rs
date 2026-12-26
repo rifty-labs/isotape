@@ -11,7 +11,8 @@
 //!   gone. Nobody waits for it: a run that comes meanwhile makes its own isolate as always. And only if the last
 //!   two runs of its kind, plain or from a state, had the same limits and state. So runs that always change cause no work.
 //!   Nor while the programs at work leave no processor for it: it would take one from them. See [`is_busy`].
-//!   [`load_ahead`] makes the first one of a process before any run, on a thread of its own, if the service asks for that.
+//!   [`warm_up`](crate::warm_up) and [`load_ahead`] make the first one of a process before any run, on a thread of its own. That is a
+//!   guess: an empty one that the first run cannot use goes when a run is over, so that no run is slower for it.
 //! - **How many.** One, or one that is being made. So for each run that ends there is at most one more isolate.
 //! - **When it goes.** It has no share of the heap, so it keeps no run from being accepted. It is made only if there is
 //!   room for more than it needs, see [`Room::ahead`], and a place for any large object beside it, see [`heap::has_a_place`]. It is the
@@ -21,6 +22,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -101,7 +103,7 @@ struct Fits {
     array_buffer_bytes: usize,
     /// [`Snapshot::number`]
     state: Option<u64>,
-    /// It is not forgotten if no run comes: [`KeepReady::Everything`].
+    /// The state is not forgotten if no run comes: [`KeepReady::Everything`]. One without a state is the same for all that want one.
     stays: bool,
 }
 
@@ -132,7 +134,7 @@ impl Fits {
             heap_bytes: limits.heap_bytes,
             array_buffer_bytes: limits.array_buffer_bytes,
             state,
-            stays: keep_ready == KeepReady::Everything,
+            stays: state.is_some() && keep_ready == KeepReady::Everything,
         })
     }
 
@@ -196,10 +198,12 @@ struct State {
     is_state_seen: bool,
     /// The isolate was ready then already.
     is_spare_seen: bool,
-    /// The isolate was made by [`load_ahead`], and no run was accepted since.
+    /// The isolate was made by [`reserve_for_the_first`] or [`load_ahead`], and no run was accepted since.
     is_for_the_first: bool,
-    /// No run was ever accepted, nor anything loaded for the first.
+    /// No run was ever accepted, nor a state loaded for the first.
     is_new: bool,
+    /// What [`load_ahead`] was asked for while the isolate without a state had the place. The thread of that makes it next.
+    next: Option<Asked>,
     /// V8 lost a thread, and the process is leaving. If it was the one with the isolate, that never goes. If not, its thread may
     /// wait for a lock of the lost one, but most likely it goes as always. After this nobody waits for that any more.
     goes_by: Option<Instant>,
@@ -218,9 +222,20 @@ static STATE: Mutex<State> = Mutex::new(State {
     is_spare_seen: false,
     is_for_the_first: false,
     is_new: true,
+    next: None,
     goes_by: None,
 });
 static CHANGED: Condvar = Condvar::new();
+
+/// The isolate that was made for the first run is not for that run. It goes when a run is over, see [`RunIsOver`]. Written with
+/// the lock, and read without it after each run.
+static WAS_NOT_FOR_THE_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// A state to load.
+struct Asked {
+    fits: Fits,
+    snapshot: Option<Snapshot>,
+}
 
 /// Who hears that the process has to end because of an isolate that no run waited for.
 static LEAVING: OnceLock<Box<dyn Fn(Lost) + Send + Sync>> = OnceLock::new();
@@ -245,6 +260,23 @@ impl State {
         let kinds = [&self.last_from_a_state, &self.last_plain];
         (kinds.into_iter().filter_map(Last::that_came_again))
             .find(|fits| fits.state.is_none() || fits.state == state)
+    }
+
+    /// The place has to be empty.
+    fn reserve(&mut self, Asked { fits, snapshot }: Asked) -> Reserved {
+        self.place = Place::Making;
+        self.fits = Some(fits);
+        self.is_spare_seen = false;
+        Reserved { fits, snapshot }
+    }
+
+    /// Nobody waits for that state any more. To be dropped without the lock: it can be large.
+    fn forget_next(&mut self) -> Option<Asked> {
+        let next = self.next.take();
+        if next.is_some() {
+            CHANGED.notify_all();
+        }
+        next
     }
 
     fn drop_spare(&mut self) {
@@ -434,8 +466,12 @@ pub(crate) fn get_ready() {
 
 /// No program can start from this state any more.
 pub(crate) fn state_is_gone(number: u64) {
+    let _next;
     let mut state = lock();
     let is_it = |fits: Option<Fits>| fits.is_some_and(|fits| fits.state == Some(number));
+    if is_it(state.next.as_ref().map(|next| next.fits)) {
+        _next = state.forget_next();
+    }
     if is_it(state.last_from_a_state.fits) {
         state.forget_state();
     }
@@ -469,11 +505,27 @@ pub(crate) fn may_forget_a_state() -> bool {
 /// Hands the run to the spare isolate. Gives it back if there is none for it.
 pub(crate) fn give(job: Job) -> Option<Job> {
     let fits = Fits::of(&job.program);
+    let _next;
     let mut state = lock();
     state.is_new = false;
     // It was a guess, and no other run of this process need be like it either.
-    if std::mem::take(&mut state.is_for_the_first) && state.fits != fits {
-        state.drop_spare();
+    if std::mem::take(&mut state.is_for_the_first) {
+        if state
+            .next
+            .as_ref()
+            .is_some_and(|next| Some(next.fits) != fits)
+        {
+            _next = state.forget_next();
+        }
+        let finds_it = state.fits == fits;
+        if state.state().is_some() {
+            if !finds_it {
+                state.drop_spare();
+            }
+        } else if state.place == Place::Making || state.place == Place::Ready && !finds_it {
+            // Not now: V8 would take it down beside this run, and make that slower.
+            WAS_NOT_FOR_THE_FIRST.store(true, Ordering::Relaxed);
+        }
     }
     let Some(fits) = fits else {
         return Some(job);
@@ -517,10 +569,44 @@ pub(crate) fn give(job: Job) -> Option<Job> {
     job
 }
 
+/// Goes when a run has come to its end, however it did. If the isolate that was made for the first run was not for that, it goes
+/// too. No other run need be like it, and without this each tenant with a single run would keep one.
+pub(crate) struct RunIsOver;
+
+impl Drop for RunIsOver {
+    fn drop(&mut self) {
+        if WAS_NOT_FOR_THE_FIRST.load(Ordering::Relaxed) {
+            let mut state = lock();
+            // Another one may have the place by now.
+            if WAS_NOT_FOR_THE_FIRST.swap(false, Ordering::Relaxed) {
+                state.drop_spare();
+            }
+        }
+    }
+}
+
+/// The place for an isolate without a state, for a first run with the usual [`Limits`]. `None` if there was a run already, or a
+/// state is loaded for the first, or none is wanted.
+pub(crate) fn reserve_for_the_first() -> Option<Reserved> {
+    let fits = Fits::with(&Limits::default(), None, KeepReady::Auto)?;
+    let mut state = lock();
+    if !state.is_wanted || !state.is_new || state.place != Place::Empty {
+        return None;
+    }
+    // It counts as no run. So after a single one none is made.
+    state.is_for_the_first = true;
+    Some(state.reserve(Asked {
+        fits,
+        snapshot: None,
+    }))
+}
+
 /// Loads this state now, in a process that has had no run yet, for a first run from it with these limits. That run then finds its
 /// isolate there, if it does not come before the state is loaded. A first run that differs in one of the two, or in its
 /// [`KeepReady`], which is [`Everything`](KeepReady::Everything) here, does not wait for the load: it makes its own isolate, and
 /// this one goes.
+///
+/// The isolate of [`warm_up`](crate::warm_up) goes first, if that was called before.
 ///
 /// Returns at once. Loads nothing without [`keep_a_spare`], after any run, after a call of this that did load a state, or if the
 /// state is too large for it or the limits are too small, see [`Program::keep_ready`].
@@ -541,25 +627,42 @@ pub fn load_ahead(snapshot: &Snapshot, limits: &Limits) -> Result<(), Error> {
     let Some(fits) = Fits::with(limits, Some(snapshot), KeepReady::Everything) else {
         return Ok(());
     };
-    {
+    let asked = Asked {
+        fits,
+        snapshot: Some(snapshot.for_a_spare()),
+    };
+    let reserved = {
         let mut state = lock();
         if !state.is_wanted || !state.is_new {
             return Ok(());
         }
-        // As long as no run has come, nothing else makes one.
-        debug_assert!(state.place == Place::Empty);
         state.is_new = false;
         state.is_for_the_first = true;
-        state.place = Place::Making;
-        state.fits = Some(fits);
         // Counts as one run from it, so the next one is loaded after the first run already.
         state.last_from_a_state.note(fits);
-    }
-    let reserved = Reserved {
-        fits,
-        snapshot: Some(snapshot.for_a_spare()),
+        if state.place == Place::Empty {
+            state.reserve(asked)
+        } else {
+            // As long as no run has come, that can only be the one without a state.
+            state.next = Some(asked);
+            state.drop_spare();
+            return Ok(());
+        }
     };
     run::on_a_thread_ahead(reserved)
+}
+
+/// The place for the state that was asked for meanwhile. The thread of the isolate without one asks, once that is gone. If a run
+/// took the place since, it knows better what is needed, and the state is forgotten.
+pub(crate) fn reserve_next() -> Option<Reserved> {
+    let _next;
+    let mut state = lock();
+    if state.place == Place::Empty && state.is_wanted && state.goes_by.is_none() {
+        let asked = state.next.take()?;
+        return Some(state.reserve(asked));
+    }
+    _next = state.forget_next();
+    None
 }
 
 /// The place for a spare one, which this thread will make. It is free again when this goes.
@@ -583,15 +686,11 @@ pub(crate) fn reserve(snapshot: Option<&Snapshot>) -> Option<Reserved> {
     }
     let mut state = lock();
     let fits = state.fits_next(number)?;
-    state.place = Place::Making;
-    state.fits = Some(fits);
-    state.is_spare_seen = false;
-    drop(state);
     let snapshot = snapshot.filter(|_| fits.state.is_some());
-    Some(Reserved {
+    Some(state.reserve(Asked {
         fits,
         snapshot: snapshot.map(Snapshot::for_a_spare),
-    })
+    }))
 }
 
 impl Reserved {
@@ -618,6 +717,7 @@ impl Drop for Reserved {
         }
         state.place = Place::Empty;
         state.fits = None;
+        WAS_NOT_FOR_THE_FIRST.store(false, Ordering::Relaxed);
         CHANGED.notify_all();
         drop(state);
         if had_to_go {
@@ -746,7 +846,7 @@ unsafe extern "C" fn is_near(is_full: *mut c_void, _: usize, initial: usize) -> 
 #[doc(hidden)]
 pub fn has_spare() -> bool {
     let mut state = lock();
-    while !matches!(state.place, Place::Empty | Place::Ready) {
+    while state.next.is_some() || !matches!(state.place, Place::Empty | Place::Ready) {
         state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
     state.place == Place::Ready
@@ -834,14 +934,106 @@ pub(crate) mod tests {
             state.is_new = false;
             state.is_for_the_first = true;
             state.place = Place::Making;
+            state.fits = Some(Fits {
+                state: Some(u64::MAX),
+                stays: true,
+                ..Fits::of(&Program::new("")).unwrap()
+            });
         }
         for _ in 0..2 {
-            let (alive, gone) = mpsc::channel();
-            drop(crate::start(Program::new("export default 1"), Silent(alive)).unwrap());
-            assert!(gone.recv().is_err());
+            run_one();
             // It goes as soon as it is there.
             assert!(lock().place == Place::Unwanted);
         }
+    }
+
+    /// Returns when all of it is gone.
+    fn run_one() {
+        let (alive, gone) = mpsc::channel();
+        drop(crate::start(Program::new("export default 1"), Silent(alive)).unwrap());
+        assert!(gone.recv().is_err());
+    }
+
+    /// The first run comes while the process still warms up. It is like the isolate that is made there, but does not wait for it.
+    /// Nobody else need come for that.
+    #[test]
+    fn what_comes_too_late_for_the_first_run_goes_after_it() {
+        if !is_alone("spare::tests::what_comes_too_late_for_the_first_run_goes_after_it") {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        let reserved = reserve_for_the_first().unwrap();
+        run_one();
+        assert_eq!(counts::counts().isolates, 1);
+        assert!(lock().place == Place::Unwanted);
+        // Its thread had not begun, so it makes nothing at all.
+        assert!(reserved.make().is_none());
+        assert_eq!(counts::counts().isolates, 1);
+        assert!(!has_spare());
+    }
+
+    /// A state is wanted while the process still warms up. It is loaded as soon as the place is empty, if nothing came between.
+    #[test]
+    fn a_state_waits_for_its_place_as_long_as_somebody_may_want_it() {
+        if !is_alone("spare::tests::a_state_waits_for_its_place_as_long_as_somebody_may_want_it") {
+            return;
+        }
+        keep_a_spare(|_| std::process::abort());
+        let one = crate::snapshot::tests::large();
+        let bytes = one.address();
+        // As if the process had just begun.
+        let warms_up = |snapshot: &Snapshot| {
+            {
+                let mut state = lock();
+                assert!(state.place == Place::Empty && state.next.is_none());
+                state.is_new = true;
+                state.goes_by = None;
+            }
+            let reserved = reserve_for_the_first().unwrap();
+            load_ahead(snapshot, &Limits::default()).unwrap();
+            let state = lock();
+            assert!(state.place == Place::Unwanted && state.next.is_some());
+            reserved
+        };
+        let number = one.number();
+
+        // Nothing came between.
+        let reserved = warms_up(&one);
+        drop(reserved);
+        let next = reserve_next().expect("somebody may want it");
+        assert!(lock().place == Place::Making && next.fits.state == number);
+        assert!(lock().next.is_none());
+        drop(next);
+
+        // A run of another kind, which makes it a wrong guess.
+        let reserved = warms_up(&one);
+        run_one();
+        assert!(lock().next.is_none());
+        drop(reserved);
+        assert!(reserve_next().is_none());
+
+        // A lost thread: the process is leaving.
+        let reserved = warms_up(&one);
+        a_thread_is_lost();
+        drop(reserved);
+        assert!(reserve_next().is_none());
+        assert!(!has_spare());
+
+        // Nothing new should begin here.
+        let reserved = warms_up(&one);
+        keep_none();
+        drop(reserved);
+        assert!(reserve_next().is_none());
+        assert!(!has_spare());
+        lock().is_wanted = true;
+
+        // The service takes the state back, and its bytes go then, not when the place is empty.
+        let reserved = warms_up(&one);
+        drop(one);
+        assert!(lock().next.is_none());
+        assert!(bytes.upgrade().is_none());
+        drop(reserved);
+        assert!(reserve_next().is_none());
     }
 
     #[test]

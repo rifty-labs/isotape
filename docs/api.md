@@ -144,6 +144,10 @@ What to choose for `keepReady`, and what it costs:
 | `'nothing'` | none: each tenant without a process waits for a start | none: each run makes its isolate and loads its environment itself | the machine has no room for one more process |
 | `'everything'` | one idle process, with one environment loaded | the same as with `'auto'`, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top. It stays until the process ends, unless [others need its place](memory.md#how-does-an-environment-stay-loaded) | nearly every run needs the same large environment |
 
+The idle process has one isolate ready too, without an environment and for the default `heapMiB` and `buffersMiB`. It
+takes 1.3 MiB of that process, as we measured. If the first run of a new tenant is like that, it need not make its own.
+If not, the isolate goes after that run. An environment that is loaded there takes its place.
+
 With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever `keepReady` says. When the
 spare process starts and ends, and who gets it, is [there](neighbours.md#for-the-spare-process); what `'everything'` can
 take in all is [there](memory.md#what-does-keepready-everything-take).
@@ -1859,6 +1863,8 @@ run in that isolate. `wallMs` and `cpuMs` begin with the program, as always.
   large environment loaded too.
 - It is made when a run has ended, for a next run that is like the last two of its kind: with the same `heapMiB` and
   `buffersMiB`, and the same environment or none. Runs that always change get none.
+- The first run of a new tenant can find one too, in the [spare process](#processes-and-keepready): if it has the
+  default `heapMiB` and `buffersMiB` and no prepared environment.
 - **It helps a service with gaps between its runs, not a burst.** When many runs come to one process at once, nearly all
   make their own.
 - An environment that takes more than 64 MiB in memory, or of which isotape stores more than 32 MiB, is not loaded

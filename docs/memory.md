@@ -814,7 +814,13 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
 
 ### When is one made?
 
-- It is made when a run has ended and its result is on its way, if the last two of its kind, with an environment or
+- **Before the first run** the [spare process](api.md#processes-and-keepready) makes one as it starts, for a run without
+  an environment and with the default `heapMiB` and `buffersMiB`. Any run like that finds it, until the first run in the
+  process is over, or if several go on at once, the first of them to end. Then it goes if nobody took it. It took 1.3 MiB
+  as we measured, in that one process. A tenant whose first run is of another kind has that much more in its process
+  while it goes on, not in the limits of the run. If the spare process [loads an
+  environment](#how-does-an-environment-stay-loaded), that takes its place.
+- **Later** it is made when a run has ended and its result is on its way, if the last two of its kind, with an environment or
   without, had the same `heapMiB` and `buffersMiB`, and the same environment if they have one. Runs for which none is
   made at all do not count: those from an environment that is [too large for it](#and-with-an-environment), or with
   limits too small for theirs. Two calls of `prepare` make two environments, also from the same code. It serves one run

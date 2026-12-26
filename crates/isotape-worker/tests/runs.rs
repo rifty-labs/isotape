@@ -1261,6 +1261,102 @@ fn a_process_started_ahead_takes_runs_at_once() {
     }
 }
 
+/// It made one to warm up, and that is for the first run. One of another kind gets a thread of its own meanwhile.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_started_ahead_keeps_an_isolate_for_the_first_run() {
+    let mut command = service::command();
+    command.arg("--ahead");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let threads = format!("/proc/{}/task", service.id());
+    let states = || -> Vec<_> {
+        let threads = std::fs::read_dir(&threads).unwrap().map(|it| it.unwrap());
+        threads
+            .filter_map(|thread| std::fs::read_to_string(thread.path().join("stat")).ok())
+            .filter_map(|stat| Some(stat.split_once("(isotape-run) ")?.1.starts_with('S')))
+            .collect()
+    };
+    // Once it is warm. A thread can sleep for a moment before that, so once in a while this would not see that no isolate is
+    // kept. It is never red without a reason.
+    let latest = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while states() != [true] {
+        assert!(std::time::Instant::now() < latest, "it does not warm up");
+        std::thread::yield_now();
+    }
+    let run = service.start(&Job {
+        heap_mib: 65,
+        host: &["ask"],
+        ..Job::new("export default (_, { ask }) => ask()")
+    });
+    let Message::Call(call) = service.next() else {
+        panic!("no call");
+    };
+    assert_eq!(states().len(), 2, "the thread that warmed up was free");
+    service.answer(&call, &Model::Null);
+    service.end_of(run).assert_value("null");
+    service.close().assert_quiet();
+}
+
+/// The service has no need for it any more: before it is up, while it warms up, or while a state is to take the place of its
+/// isolate.
+#[test]
+fn a_process_started_ahead_ends_at_any_moment() {
+    let mut setup = Service::new();
+    let state = setup.prepare(&Job::new("globalThis.one = 1"));
+    let Outcome::Environment(state) = setup.end_of(state).outcome else {
+        panic!("no state");
+    };
+    for round in 0..12 {
+        let mut command = service::command();
+        command.arg("--ahead");
+        let mut service = Service::with(command);
+        if round % 3 > 0 {
+            assert!(matches!(service.next(), Message::Hello));
+        }
+        if round % 3 > 1 {
+            let environment = service.environment(&state);
+            let job = Job {
+                environment,
+                keep_ready: 2,
+                ..Job::new("export default one")
+            };
+            service.load_ahead(environment, &job);
+            // Or it is taken back first.
+            if round % 2 == 1 {
+                service.release(environment);
+            }
+        }
+        service.close().assert_quiet();
+    }
+}
+
+/// The service sends that as soon as such a process is up, so mostly while it still warms up.
+#[test]
+fn a_process_started_ahead_loads_the_state_it_is_sent() {
+    let mut setup = Service::new();
+    let state = setup.prepare(&Job::new("globalThis.one = 1"));
+    let Outcome::Environment(state) = setup.end_of(state).outcome else {
+        panic!("no state");
+    };
+    for _ in 0..5 {
+        let mut command = service::command();
+        command.arg("--ahead");
+        let mut service = Service::with(command);
+        assert!(matches!(service.next(), Message::Hello));
+        let environment = service.environment(&state);
+        let job = Job {
+            environment,
+            keep_ready: 2,
+            ..Job::new("export default one")
+        };
+        service.load_ahead(environment, &job);
+        service.run(&job).assert_value("1");
+        service.run(&Job::new("export default 1")).assert_value("1");
+        service.close().assert_quiet();
+    }
+}
+
 #[test]
 fn an_option_nobody_knows_starts_nothing() {
     for options in [&["--later"][..], &["--ahead", "--shared-process"]] {
