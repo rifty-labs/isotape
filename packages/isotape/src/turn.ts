@@ -2,7 +2,7 @@
 const TURN_MS = 4;
 /** What Node reads from a pipe at once. If it gets that much, it reads on, up to 32 times, before anything else has its turn. */
 const FULL_PIECE = 64 * 1024;
-/** Reading less than a full piece begins a turn only if it took this long. So ordinary messages ask for no `setImmediate`. */
+/** Reading less than full pieces begins a turn only once it took this long together. So a small message asks for no `setImmediate`. */
 const WORTH_MS = 0.25;
 
 /**
@@ -10,6 +10,11 @@ const WORTH_MS = 0.25;
  * while there is nothing to count.
  */
 let since: number | undefined;
+/**
+ * How long the pieces took that began no turn, since the last one began. Whether others had their turn between them is not
+ * known here, and to find out costs more than one turn too many for each `WORTH_MS`.
+ */
+let uncounted = 0;
 /** When the piece began that is read now, or was read last. */
 let begun = 0;
 /** Those that have a piece to read, in this order. */
@@ -87,9 +92,13 @@ export class InTurn {
     const rest = this.#read(piece, isOver);
     const took = performance.now() - begun;
     this.#spent += took;
-    if (since === undefined && (piece.length >= FULL_PIECE || took >= WORTH_MS)) {
-      since = begun;
-      askForTurn();
+    if (since === undefined) {
+      uncounted += took;
+      if (piece.length >= FULL_PIECE || uncounted >= WORTH_MS) {
+        uncounted = 0;
+        since = begun;
+        askForTurn();
+      }
     }
     if (rest !== undefined) this.#wait(rest);
   }
