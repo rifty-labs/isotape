@@ -270,11 +270,13 @@ impl WorkerGroups {
         }
         // The rest is in the common group, or belongs to other starters.
         let all = have.bytes.max(of_large + of_small.saturating_sub(files));
-        // If it is too much it stays as it was until one has ended: with a lower one the kernel would end others beside it, as soon as
-        // they want more. The first time there is none yet. Then, and where there is a disk to move things to, never less than they have.
-        let for_all = if self.is_too_much && self.for_all.is_some() {
-            None
-        } else if limits.for_all < have.bytes {
+        // If it is too much all stays as it was until one has ended. With lower limits the kernel would end others beside it, as soon as
+        // they want more, or again what they had just given back.
+        if self.is_too_much && self.for_all.is_some() {
+            return done.and(self.layout.repeat_limits());
+        }
+        // The first time there is no limit yet. Then, and where there is a disk to move things to, never less than they have.
+        let for_all = if limits.for_all < have.bytes {
             match self.layout.have.all() {
                 Ok(all) => Some(limits.for_all.max(all)),
                 Err(error) => {

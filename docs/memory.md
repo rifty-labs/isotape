@@ -1263,9 +1263,9 @@ a service that yours starts. They stay when the first one closes.
 
 **How much a worker process may have:** half of all there is, or more as long as an eighth of all stays free. isotape goes by
 that without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the memory is
-made of. When only a sixteenth of all is left, 32 to 512 MiB, no process gets more than it has: so the one that wants more ends,
-and not a larger one beside it. All worker processes together may have what your service leaves, but for a thirty-second part of
-all, 16 to 256 MiB. If your service grows into that part, isotape ends the worker process that has most, also one that takes nothing
+made of. All worker processes together may have what your service leaves, but for a thirty-second part of all, 16 to 256 MiB.
+When they come within the same distance of that, each may still take half of what is left until there: so the one that wants
+more ends, and not a larger one beside it. If your service grows into that part, isotape ends the worker process that has most, also one that takes nothing
 more, and the next one only when that did not help. What Linux keeps of files and of their names counts as left here,
 because it gives that back when it is needed. Not the names of what is open, such as sockets: those it
 cannot give back. If the container may use swap, Linux moves memory there first, and isotape ends a process for your service only when no

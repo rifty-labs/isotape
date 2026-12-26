@@ -517,7 +517,7 @@ the group of the service, such as a systemd unit or a container
   | kept for the service | 1/32 of the size, 16 to 256 MiB |
   | left for the workers | the size, less what the service has, less what the rest there has |
   | all workers together | what is left for them, less what is kept for the service |
-  | one worker | what is left but for 1/8 of the size, less what the *others* have; no less than half of the size; but never so much that all together would come nearer to their own limit than what is kept for the service; and no less than it has |
+  | one worker | what is left but for 1/8 of the size, less what the *others* have; no less than half of the size; but never so much that all together would come nearer to their own limit than what is kept for the service. Near that limit it is what the worker has and half of what is left for all. And no less than it has |
 
   So one that takes everything meets its own limit before that of all, also with memory that the kernel does not see when it looks for the
   largest process. A worker with no more than 1/32 of all gets a limit that is rounded down, so that it is not written each time.
@@ -529,7 +529,7 @@ the group of the service, such as a systemd unit or a container
   together. What the service has is a number of its own and always counts. What the rest has, which is all beside the service and the workers, is
   worked out from the others. So it counts only if the workers had the same before and after, to within 8 MiB; that is tried up to four times, and
   else the last one stays. In the group that was divided the rest hardly changes, and there a new one counts only as far as eight readings in a
-  row agree on it. What the worker itself has does not raise its limit, except that it may keep it.
+  row agree on it. What the worker itself has raises its limit only near that of all, where it may keep what it has and take half of what is left.
 - *The order.* Limits that fall fall for each worker first and then for all, and those that rise rise the other way round. The starter never
   writes the limit of all below what they have. If that of one falls below what it has by then, the kernel takes the rest back or ends that worker;
   before Linux 6.16 the starter waits for that. With two starters in one service each writes the limits of its own workers and the one of all.
@@ -539,7 +539,7 @@ the group of the service, such as a systemd unit or a container
   of the container. So if the workers have some of what is kept for the service, the starter kills the one whose group has most, and says `memory`
   with that number; in `common` it is the process that has most by its own numbers. Not if the kernel can still move as much to swap: a container
   that may use it is full all the time. It kills no other while one is still ending, and none if the largest is that of another starter, which
-  sees the same. The limit of all stays as it was meanwhile, because the kernel would end one after the other until the memory of the first is
+  sees the same. All limits stay as they were meanwhile, because the kernel would end one after the other until the memory of the first is
   back. Between two looks, a quarter of a second at most, the service can take what is kept for it. If it takes more while the workers have all
   they may, the group above is full, and the kernel chooses among all as without groups.
 - *The other limits.* `memory.swap.max` is half of all for each worker, and `pids.max` 16 more than the starter allows. `memory.oom.group` stays 0,

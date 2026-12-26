@@ -140,7 +140,10 @@ impl Limits {
     /// One that has so much, while the others have `others`. Never less than it has: one that takes nothing more goes on.
     pub fn for_one(&self, has: u64, others: u64) -> u64 {
         let limit = self.most.max(self.with_an_eighth.saturating_sub(others));
-        let limit = limit.min(self.before_all.saturating_sub(others));
+        // What an honest one has goes down and up again all the time. So near the limit of all each may still take half of what is left
+        // until there.
+        let half_way = has + self.for_all.saturating_sub(has + others) / 2;
+        let limit = limit.min(self.before_all.saturating_sub(others).max(half_way));
         // What is left is never quite the same, and each new limit is a call.
         let step = if has <= self.little {
             self.little / 16
@@ -237,7 +240,22 @@ mod tests {
         let others = 200 * MIB;
         let limit = |has: u64| limits.for_one(has * MIB, others) / MIB;
         assert_eq!([limit(0), limit(50), limit(100), limit(150)], [188; 4]);
-        assert_eq!(limit(195), 195, "it may keep it");
+        assert_eq!(
+            limit(195),
+            199,
+            "it may keep it, and half of what is left for all"
+        );
+    }
+
+    /// An honest worker gives memory back and takes it again.
+    #[test]
+    fn near_the_limit_of_all_each_may_take_half_of_what_is_left() {
+        // For all it is 384.
+        let limits = Limits::new(&[(500 * MIB, 400 * MIB)], 370 * MIB, 0);
+        assert_eq!(limits.for_one(170 * MIB, 200 * MIB), 177 * MIB);
+        assert_eq!(limits.for_one(184 * MIB, 200 * MIB), 184 * MIB);
+        // More than half of all it gets only as long as an eighth stays free.
+        assert_eq!(limits.for_one(300 * MIB, 70 * MIB), 300 * MIB);
     }
 
     /// A container that may use the disk is full all the time.
