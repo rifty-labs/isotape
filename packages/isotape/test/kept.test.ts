@@ -1306,7 +1306,9 @@ test("a setup already in progress reaches callers whose two name checks finish a
 
 test("a setup already in progress reaches callers whose open error arrives after it", time, (t) => inFlightRepair(t, "open"));
 
-async function inFlightRepair(t: TestContext, delay: "checks" | "open") {
+test("a later caller joining the failed retry cannot take the saved setup from earlier callers", time, (t) => inFlightRepair(t, "join"));
+
+async function inFlightRepair(t: TestContext, delay: "checks" | "open" | "join") {
   const { isotape } = open(t, { cacheDirectory: place(t) });
   const starts = watchStarts(t);
   const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
@@ -1317,6 +1319,8 @@ async function inFlightRepair(t: TestContext, delay: "checks" | "open") {
   const checked = Promise.withResolvers<void>();
   const joined = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
+  const retrying = Promise.withResolvers<void>();
+  const laterJoined = Promise.withResolvers<void>();
   let checks = 0;
   replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
     try {
@@ -1324,6 +1328,7 @@ async function inFlightRepair(t: TestContext, delay: "checks" | "open") {
     } finally {
       if (path.endsWith(".state") && options?.bigint) {
         if (++checks === 1) joined.resolve();
+        if (checks === 3) laterJoined.resolve();
         if (checks === (delay === "checks" ? 2 : 1)) checked.resolve();
         if (delay === "checks" && checks <= 2) await resume.promise;
       }
@@ -1332,7 +1337,12 @@ async function inFlightRepair(t: TestContext, delay: "checks" | "open") {
   let reads = 0;
   replaceInFiles(t, "open", async (path, ...more) => {
     if (!String(path).endsWith(".state")) return openFile(path, ...more);
-    if (++reads === 1) await (delay === "open" ? resume : joined).promise;
+    if (++reads === 1) await (delay === "checks" ? joined : resume).promise;
+    if (delay === "join" && reads === 2) {
+      retrying.resolve();
+      await laterJoined.promise;
+    }
+    if (reads > 3) return openFile(path, ...more);
     throw Object.assign(new Error("cannot open state"), { code: "EIO" });
   });
   const pair = Promise.all([prepare(), prepare()]);
@@ -1340,11 +1350,45 @@ async function inFlightRepair(t: TestContext, delay: "checks" | "open") {
   proceed.resolve();
   const saved = await first;
   resume.resolve();
+  if (delay === "join") {
+    await retrying.promise;
+    const later = await prepare();
+    later.release();
+  }
   const both = await pair;
   for (const env of [saved, ...both]) env.release();
-  assert.equal(starts.length, 1);
-  assert.equal(reads, 2);
   for (const env of both) assert.deepEqual(env.output, saved.output);
+  assert.equal(starts.length, delay === "join" ? 2 : 1);
+  assert.equal(reads, delay === "join" ? 3 : 2);
+}
+
+for (const state of ["absent", "damaged", "unreadable"]) {
+  test(`two errors opening a local repair when the state was ${state} keep one setup`, time, async (t) => {
+    const cacheDirectory = place(t);
+    const { isotape } = open(t, { cacheDirectory });
+    const request = { trustedCode: "console.log(Math.random())" };
+    if (state !== "absent") {
+      (await isotape.prepare(request)).release();
+      if (state === "damaged") truncateSync(fileIn(cacheDirectory), 24);
+    }
+    const starts = watchStarts(t);
+    const initial = state === "unreadable" ? 2 : 1;
+    let attempt = 0;
+    const { reads } = holdReads(t, 8, () => {
+      if (++attempt <= initial) return state === "unreadable";
+      return attempt <= initial + 2;
+    });
+    const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+    for (const env of all) env.release();
+    assert.equal(reads(), initial + 2);
+    assert.equal(starts.length, 1);
+    assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+    assert.equal(new Set(all.map((env) => env.output)).size, 8);
+    const later = await isotape.prepare(request);
+    later.release();
+    assert.equal(reads(), initial + 3);
+    assert.deepEqual(later.output, all[0]!.output);
+  });
 }
 
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {

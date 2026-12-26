@@ -46,11 +46,11 @@ interface WorkerBuild {
 interface FailedRead {
   readonly failed: true;
   readonly identity: string | undefined;
-  readonly waitingForWrite?: WaitingForWrite;
 }
 
-/** A shared open that fails can overlap the next successful local write. */
+/** Callers that shared a read can still finish together if opening the repair fails. */
 interface WaitingForWrite {
+  shared?: true;
   saved?: Prepared & { worker: string; write: number };
 }
 
@@ -139,6 +139,7 @@ export class Keeper {
     let ours: Promise<string> | undefined;
     let waited = false;
     let rechecked = false;
+    const waiting = (pending.waitingForWrite ??= {});
     let failedRead: FailedRead | undefined;
     let writesAtReadError: number | undefined;
     let beforeError: StateIdentity = null;
@@ -157,28 +158,31 @@ export class Keeper {
         // Another pool can save a replacement even if our write failed.
         const changed: boolean = beforeError !== null && before !== null && before !== beforeError;
         const canRetryAlone: boolean = writes !== initialWrites || (completed !== initialCompleted && (!afterError || changed));
-        const saved = failedRead?.waitingForWrite?.saved;
+        const saved = waiting.saved;
         const useSaved = saved?.write === writes && saved.worker === worker.identity;
-        const retryRead: Retry = useSaved ? "never" : canRetryAlone ? "once" : failedRead ?? "if shared";
+        // A failed open on a missing file already spent one attempt. An ordinary
+        // miss leaves both the open and its retry for the replacement.
+        const lastAttempt = useSaved && failedRead && failedRead.identity === undefined;
+        const retryRead: Retry = lastAttempt ? "never" : canRetryAlone ? "once" : failedRead ?? "if shared";
         if (!afterError && retryRead === "if shared" && !this.#isCancelled && (pending.making || pending.earlier?.size)) {
           // Use the file that prompted the setup. If it could not be opened,
           // check the name before opening it ourselves. An error can arrive after a repair.
           beforeError = pending.making && pending.replacing !== null ? pending.replacing : await stateIdentity(file);
         }
         found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
-        if (found !== null && typeof found === "object") {
-          if (!("failed" in found)) return found;
-          failedRead = found;
-          beforeError = found.identity;
-          writesAtReadError = writes;
-          found = found.identity;
-        }
-        if (found === null) {
+        // A fresh caller can join the retry and turn a lone error into a
+        // shared one. Either way, the original callers keep their setup.
+        if (typeof found === "object") {
+          if (found && !("failed" in found)) return found;
           if (useSaved && pending.writes === writes && !this.#isCancelled) {
             return { bytes: saved.bytes, output: { ...saved.output } };
           }
           writesAtReadError = writes;
-          found = before;
+          if (found) {
+            failedRead = found;
+            beforeError = found.identity;
+            found = found.identity;
+          } else found = before;
         }
         // A successful write can replace the file even while we check a previous repair.
         if (pending.writes !== writes) {
@@ -259,6 +263,7 @@ export class Keeper {
     if (!reading.waiting) {
       const pending = this.#pending.get(key)!;
       reading.waiting = (pending.waitingForWrite ??= {});
+      reading.waiting.shared = true;
     }
     // One fresh caller is enough to allow the group a retry.
     if (reading.retry === "never" || retry === "once") reading.retry = retry;
@@ -270,7 +275,7 @@ export class Keeper {
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
     // A local write during a failed read sends all the original callers back to
     // check the saved file. Otherwise they must have seen the same file or absence.
-    if (shared?.identity === current || (shared && "failed" in shared && shared.waitingForWrite?.saved)) return shared;
+    if (shared?.identity === current || (shared && "failed" in shared && reading.waiting.saved)) return shared;
     if (this.#isCancelled) return undefined;
     // This caller already joined a read. Keep its retry even if nobody joins the next one.
     if (retry === "if shared") retry = "once";
@@ -297,14 +302,14 @@ export class Keeper {
       if (retry === "if shared" && !waiting) throw error;
       // If the write has already happened, leave the one read of it to the callers.
       const info = waiting?.saved ? undefined : await lstat(file, { bigint: true }).catch(unlessGone);
-      if (waiting?.saved || info === undefined) return { failed: true, identity: undefined, waitingForWrite: waiting };
+      if (waiting?.saved || info === undefined) return { failed: true, identity: undefined };
       if (typeof retry === "object" && retry.identity === stateIdentityOf(info)) return retry;
       if (!info.isFile() || this.#isCancelled) throw error;
       try {
         return await read(file, key, worker);
       } catch (again) {
         if (!isOfSystem(again)) throw again;
-        if (waiting?.saved) return { failed: true, identity: undefined, waitingForWrite: waiting };
+        if (waiting?.saved) return { failed: true, identity: undefined };
         return { failed: true, identity: stateIdentityOf(info) };
       }
     }
@@ -383,11 +388,11 @@ export class Keeper {
         await write(file, text, state);
         const pending = this.#pending.get(head.key)!;
         pending.writes++;
-        if (pending.waitingForWrite) {
-          // Detach immediately. New callers must check the file for themselves.
+        if (pending.waitingForWrite?.shared && pending.calls > 1) {
           pending.waitingForWrite.saved = { worker: head.worker, write: pending.writes, bytes: state, output: { ...head.output } };
-          delete pending.waitingForWrite;
         }
+        // Detach immediately. New callers must check the file for themselves.
+        delete pending.waitingForWrite;
       });
       this.#lastWrite = written.catch(() => {});
       return written;

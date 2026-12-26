@@ -68,8 +68,8 @@ The retry after a successful write needs no extra metadata check.
 With four cold calls and two successive changes to the eviction time, the last caller had
 to read the saved file independently. When that open failed, the group made five open
 attempts and ran one setup, versus four attempts and two setups on `1bbb1c43`. Both made
-six metadata checks. When the retry also failed, there were still only five attempts and
-the last caller ran its own setup.
+six metadata checks. When the retry also failed, the same five attempts left one setup. The last caller
+used the result of the local write.
 
 With two warm calls, the second caller joined just after the first updated the eviction time.
 One error opening the file again took three open attempts and no setup, versus two attempts
@@ -108,12 +108,26 @@ the same probe took four opens and two setups on both versions, with one extra n
 
 When the state disappeared before any of seven joiners checked the name, the group made
 two open attempts and 14 name checks. On `326f5db6`, a second open error led to eight setups.
-Now the group uses one. The first caller to join reserves one small record for the next
-successful local write. The write copies the output fields, shares a reference to the
-private state bytes and drops the pool’s reference to the record. If the file was missing
-or the write overlapped the failed read, the original callers can use that result after
-a second open error. The worker identity and write must still match. Each caller gets
-its own output. The handoff copies no state bytes.
+Now the group uses one. Each active key has a small record for the next write, even with
+a single caller. The first join marks the record. When the pool saves a file after callers
+shared a read and other calls are still active, the write copies the output fields and
+shares a reference to the private state bytes. It detaches the record immediately. The
+original callers can use that setup if they cannot open the saved file after their usual
+attempts. The worker identity and write must still match. Each caller gets its own
+output. The handoff copies no state bytes.
+
+With eight callers, the first setup saved the file but the next two opens got permission
+errors. The probe serialized opens after the write and restored read access after two
+denials. Starting with no file, a truncated file or an unreadable file gave the same
+result. Main started three setups in 15 open attempts. On `e987ab4c` the eight callers
+started eight setups. Now they start one and get the same result in eight separate output
+objects. On both PR revisions this took three opens in total with no file or a truncated
+file and four with an unreadable file.
+
+When a new caller joined a failed retry after the local write, the two callers that
+had waited for the write kept its result. The later caller had to run setup after
+three open errors. This took three opens and four name checks in total. With two
+errors the third open succeeded and all callers got the same result.
 
 With eight callers and delayed missing-file checks that finished together after the write,
 open attempts fell from four on `9d2a95cb` to two, name checks from 19 to 14 and setups
