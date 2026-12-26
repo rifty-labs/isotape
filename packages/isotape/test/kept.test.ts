@@ -645,6 +645,51 @@ test("a prepare begun after another pool replaced the file gets the new state", 
   for (const environment of [original, replacement, first, second]) environment.release();
 });
 
+test("a call after a replacement does not inherit a failed retry on the old file", time, async (t) => {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await a.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const joined = Promise.withResolvers<void>();
+  const retry = Promise.withResolvers<void>();
+  const replaced = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<void>();
+  const { open: openFile, lstat } = files;
+  let attempts = 0;
+  let fresh = false;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file) (fresh ? checked : joined).resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return openFile(path, ...more);
+    if (++attempts === 1) await joined.promise;
+    else if (attempts === 2) {
+      retry.resolve();
+      await replaced.promise;
+    } else {
+      const handle = await openFile(path, ...more);
+      if (fresh) checked.resolve();
+      return handle;
+    }
+    throw Object.assign(new Error("access denied to the old file"), { code: "EACCES" });
+  });
+  const old = Promise.all([a.prepare(request), a.prepare(request)]);
+  await retry.promise;
+  rmSync(file);
+  const saved = await b.prepare(request);
+  fresh = true;
+  const newer = a.prepare(request);
+  await checked.promise;
+  replaced.resolve();
+  const [originals, current] = await Promise.all([old, newer]);
+  assert.deepEqual(current.output, saved.output);
+  for (const environment of [...originals, current, saved]) environment.release();
+});
+
 test("a failed metadata check makes a joining caller open the state for itself", time, async (t) => {
   const { directory, start, get } = keeper(t);
   const service = start();

@@ -150,15 +150,16 @@ export class Keeper {
       const current = {
         joined: false,
         result: read(file)
+          // Retry only for the original callers. Later ones may already have a readable replacement.
+          .finally(() => {
+            if (this.#reading.get(file) === current) this.#reading.delete(file);
+          })
           .catch(async (error) => {
             // One transient failure should not turn a shared read into a setup for every caller.
             if (!current.joined || !retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
             if (!info?.isFile() || this.#isCancelled) throw error;
             return read(file);
-          })
-          .finally(() => {
-            if (this.#reading.get(file) === current) this.#reading.delete(file);
           }),
       };
       this.#reading.set(file, current);
