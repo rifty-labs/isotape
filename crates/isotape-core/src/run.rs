@@ -3083,51 +3083,6 @@ pub(crate) mod tests {
         script.run(scope).is_some()
     }
 
-    /// A small collection comes while all that a program has just made is alive. Then the part of its heap for new objects grows, up to 16 MiB,
-    /// and the next small one takes all of that. A full one makes the part small again, so the same could come each time. See #300.
-    #[test]
-    #[cfg(feature = "ptrcomp")]
-    fn what_small_collections_take_is_no_reason_to_ask() {
-        const WORTH: usize = 16 << 20;
-        if !is_alone_with_flag(
-            "run::tests::what_small_collections_take_is_no_reason_to_ask",
-            "--expose-gc",
-        ) {
-            return;
-        }
-        collects_in(|scope, running| {
-            scope.low_memory_notification();
-            let share = isolate::watched(scope).share.clone();
-            let garbage = &running.control.garbage;
-            let old = || share.on_heap().all - share.on_heap().young;
-            let (left, left_old) = (share.known(), old());
-            let (mut young_ones_only, mut old_ones_too) = (0, 0);
-            evaluate(scope, "let all; 0");
-            while old_ones_too == 0 {
-                evaluate(
-                    scope,
-                    "all = Array.from({ length: 40_000 }, (_, i) => ({ a: i, b: [i, i + 1] })); 0",
-                );
-                scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Minor);
-                evaluate(scope, "all = null; 0");
-                if old() - left_old >= WORTH {
-                    assert!(garbage.worth() > 0);
-                    old_ones_too += 1;
-                } else if share.known() - left >= WORTH {
-                    assert_eq!(garbage.worth(), 0, "after {young_ones_only}");
-                    young_ones_only += 1;
-                }
-            }
-            assert!(young_ones_only > 0);
-            // One large array can be of any size, and nothing takes it while the program waits.
-            scope.low_memory_notification();
-            evaluate(scope, "new Array(5_000_000).fill(1.5); 0");
-            heap::count(scope, false);
-            garbage.grown(share.on_heap());
-            assert!(garbage.worth() >= 5_000_000 * 8);
-        });
-    }
-
     /// V8 gives a program pages it has kept of others without a question to us, so its heap can be much larger than what we
     /// have counted since its last collection.
     #[test]

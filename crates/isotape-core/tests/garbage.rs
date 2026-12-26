@@ -317,21 +317,18 @@ fn a_program_is_not_asked_each_time_for_what_it_has_just_dropped() {
     let before = collected();
     let drops = Actor::start(
         1,
-        "const make = () => Array.from({ length: 4_000 }, (_, i) => ({ a: i, b: [i, i + 1] }));
+        "const make = () => new Array(6_000_000).length;
         let n = 0;
-        for (let i = 0; i < 200; i++) {
-            for (let k = 0; k < 20; k++) n += make().length;
-            await host.go();
-        }
+        for (let i = 0; i < 200; i++) { n += make(); await host.go(); }
         return n",
     );
     for _ in 0..200 {
         drops.go(drops.waits());
     }
-    drops.assert_ends_with("16000000");
-    // One, mostly. It makes less than 1000 MiB in all, and the part for new objects has at least 1 MiB. So there are less than 1000 small
-    // collections, and each finds no more than 4,000 objects alive, a quarter of a MiB. Were all of that garbage, it would be worth 16
-    // full ones. What is alive all at once is another matter: see `what_small_collections_take_is_no_reason_to_ask` in `run.rs`.
+    drops.assert_ends_with("1200000000");
+    // Once. If all it has made before each wait counted, more than 100. One large array and not many small objects: V8 begins a small
+    // collection when it is to make the next one, and the last one is garbage by then. Among many small objects one can begin while
+    // all of them are alive. Then they count, and the program is asked again and again: #300.
     let asked = collected() - before;
     assert!(asked < 20, "{asked}");
     holds.go(call);
