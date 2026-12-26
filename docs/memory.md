@@ -596,14 +596,14 @@ programs that V8 has room for can reserve 1 TiB each, and that is half. What can
 
 ## How many mappings can a process have?
 
-**Short:** Linux often allows a process 65,530. isotape counts what programs can have at the most. When it gets short,
+**Short:** Linux often allows a process 65,530. isotape counts what is known to make them. When it gets short,
 the process is replaced, and before they run out its runs end with `'process-memory'`. Real programs do not come near.
 
 A mapping is a piece of the addresses of a process that the system keeps apart from the others. When the system refuses V8
 one more, V8 ends the process, with all runs in it.
 
-So a worker process asks at its start how many the system allows, and keeps count itself: of each thing before it is there, and with
-the most mappings that it can cost. The real number is mostly far below: 32 programs with ordinary work had 2,250, and 13,700
+So a worker process asks at its start how many the system allows, and keeps count itself: of each thing in this table before it is there,
+and with the most mappings that it can cost. The real number is mostly far below: 32 programs with ordinary work had 2,250, and 13,700
 in our count.
 
 | What | Counts for |

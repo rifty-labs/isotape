@@ -2,7 +2,7 @@
 //! 65,530, and V8 ends the process when it gets no more.
 //!
 //! The system says how many there are only in a long text, which takes 100 ms when programs map much meanwhile. So we count ourselves, and
-//! that is a bound, no exact number: each thing [counts](come) for the most mappings that it can cost, before it is there. The
+//! that is no exact number: each thing that we know of [counts](come) for the most mappings that it can cost, before it is there. The
 //! system can put neighbours together, and then there are fewer. What programs can bring about:
 //!
 //! - each piece of `malloc`, with [`FOR_A_PIECE`];
@@ -54,7 +54,7 @@ static ROOM: AtomicIsize = AtomicIsize::new(isize::MAX);
 /// `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the process when the system
 /// refuses it a mapping.
 ///
-/// We count at least as many as there are, and about 4,000 for the process itself. If yours has more of its own, take them off
+/// We count what is known to make mappings, with the most that it can cost, and about 4,000 for the process itself. If yours has more of its own, take them off
 /// `most`. Without the feature `ptrcomp` this does nothing. On macOS there is no such limit: do not call this there.
 ///
 /// ```
