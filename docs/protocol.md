@@ -539,8 +539,9 @@ the group of the service, such as a systemd unit or a container
 - *When the service needs more.* Workers that take nothing more would keep all they have, and a service that grows slowly would meet the limit
   of the container. So if the workers have some of what is kept for the service, the starter kills the one whose group has most, and says `memory`
   with that number; in `common` it is the process that has most by its own numbers. Not if the kernel can still move as much to swap: a container
-  that may use it is full all the time. It kills no other while one is still ending, and none if the largest is that of another starter, which
-  sees the same. All limits stay as they were meanwhile, because the kernel would end one after the other until the memory of the first is
+  that may use it is full all the time. Then all workers may take what they have and as much as can still move, and one of them no more than half
+  of the size. It kills no other while one is still ending, and none if the largest is that of another starter, which
+  sees the same. Right before it does, it looks once more whether it is still too much: that one may have ended meanwhile. All limits stay as they were meanwhile, because the kernel would end one after the other until the memory of the first is
   back; only a worker that has just started gets one that leaves it what it has. If there is no worker yet, the limit of all falls to 8 MiB, so that
   the next one ends and not the service. Between two looks, a quarter of a second at most, the service can take what is kept for it. If it takes more while the workers have all
   they may, the group above is full, and the kernel chooses among all as without groups.

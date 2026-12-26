@@ -185,9 +185,15 @@ fn inside() -> Option<PathBuf> {
     std::env::var_os(INSIDE).map(PathBuf::from)
 }
 
-/// Runs it once, so that the files it needs count for the service, also if nobody on this machine has read them before.
+/// Runs it once, so that the files it needs count for the service, also if nobody on this machine has read them before. Before that the
+/// kernel gives up what it keeps of others, such as the 130 MiB of this program with all that a debugger needs: near the limit of the
+/// container it could be busy with those for longer than a test waits.
 fn takes(name: &str) -> String {
     let program = script(name, TAKES);
+    if let Some(group) = inside() {
+        // It has less, and says so. Older kernels do not have it.
+        let _ = fs::write(group.join("memory.reclaim"), "400M");
+    }
     let once = Command::new(&program)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

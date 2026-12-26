@@ -250,7 +250,7 @@ impl WorkerGroups {
         let mut done = Ok(());
         // What those have that have little, with files, as long as much is left. That is one call for each and not two, and there may be
         // hundreds. What of it is files shows in the sum, and they have no more of them than there is room for.
-        let is_room = have.bytes + 2 * limits.little < limits.for_all;
+        let is_room = limits.is_room(have.bytes);
         let (mut of_small, mut of_large) = (0, 0);
         let mut files = have.files;
         for group in self.of.values_mut() {
@@ -277,7 +277,7 @@ impl WorkerGroups {
             done = done.and(self.bound_each(&limits, all, |group| group.set.is_none()));
             return done.and(self.layout.repeat_limits());
         }
-        // The first time there is no limit yet. Then, and where there is a disk to move things to, never less than they have.
+        // The first time there is no limit yet. Then never less than they have.
         let for_all = if limits.for_all < have.bytes {
             match self.layout.have.all() {
                 Ok(all) => Some(limits.for_all.max(all)),
@@ -329,6 +329,10 @@ impl WorkerGroups {
     /// would meet the limit of the machine or container.
     pub fn is_too_much(&self) -> bool {
         self.is_too_much
+    }
+
+    pub fn is_still_too_much(&mut self) -> io::Result<bool> {
+        Ok(self.layout.read(&mut self.rest)?.limits.is_too_much)
     }
 
     /// Also by memory that no number of a process shows.
@@ -654,7 +658,7 @@ impl Layout {
             is_steady,
         });
         let limits = Limits::new(&all, have.bytes, 0);
-        if !limits.is_too_much {
+        if limits.is_room(have.bytes) {
             return Ok(Now { have, limits });
         }
         let swap = self.swap_left()?;

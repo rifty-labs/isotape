@@ -135,22 +135,38 @@ pub struct Limits {
 
 impl Limits {
     /// `all`: from [`Rest::see`]. `swap`: what the kernel could still move to the disk. Then a group is full all the time, as it would be
-    /// without this, and nobody has to end for it.
+    /// without this. Nobody has to end for it, and the workers may take as much more.
     pub fn new(all: &[(u64, u64)], have: u64, swap: u64) -> Self {
+        // Without any it is as if this were not there.
+        let on_disk = |kept: u64| {
+            if swap == 0 {
+                0
+            } else {
+                (have + swap).saturating_sub(kept)
+            }
+        };
+        let little = all.iter().map(|(size, _)| margin(*size)).min().unwrap_or(0);
         let smallest = |of: &dyn Fn(u64, u64) -> u64| {
             let each = all.iter().map(|(size, left)| of(*size, *left));
             each.min().unwrap_or(0)
         };
         Self {
-            for_all: smallest(&|size, left| left.saturating_sub(margin(size))),
+            for_all: smallest(&|size, left| left.saturating_sub(margin(size))).max(on_disk(0)),
             most: smallest(&|size, _| size) / 2,
             is_too_much: smallest(&|size, left| {
                 left.saturating_add(swap).saturating_sub(margin(size))
             }) < have,
             with_an_eighth: smallest(&|size, left| left.saturating_sub(size / SHORT_PART)),
-            before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
-            little: smallest(&|size, _| margin(size)),
+            before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size)))
+                .max(on_disk(little)),
+            little,
         }
+    }
+
+    /// Whether there is so much more for all that it does not matter what of what they have is files, nor whether something could move to
+    /// the disk.
+    pub fn is_room(&self, have: u64) -> bool {
+        have + 2 * self.little < self.for_all
     }
 
     /// One that has so much, while the others have `others`. Never less than it has: one that takes nothing more goes on.
@@ -298,6 +314,19 @@ mod tests {
         assert_eq!(limits.for_one(184 * MIB, 200 * MIB), 184 * MIB);
         // More than half of all it gets only as long as an eighth stays free.
         assert_eq!(limits.for_one(300 * MIB, 70 * MIB), 300 * MIB);
+    }
+
+    /// Then the kernel makes room there. With a limit at what it has it might end the worker before it has done so.
+    #[test]
+    fn while_something_can_move_to_the_disk_a_worker_may_take_more() {
+        // The service has taken nearly all.
+        let limits = |swap: u64| Limits::new(&[(400 * MIB, 60 * MIB)], 60 * MIB, swap * MIB);
+        let one = |swap| limits(swap).for_one(50 * MIB, 10 * MIB) / MIB;
+        assert_eq!(one(0), 50);
+        assert_eq!(one(20), 60);
+        assert_eq!(one(100), 134);
+        assert_eq!(one(400), 200, "half of all, as ever");
+        assert_eq!(limits(100).for_all, 160 * MIB);
     }
 
     /// A container that may use the disk is full all the time.

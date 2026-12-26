@@ -606,10 +606,13 @@ impl Starter {
             }
             system::Fullest::Other => None,
         };
-        // One that has ended is no reason to end it, nor any other.
+        // One that has ended is no reason to end it, nor any other. And one of another starter may have ended since this one looked, so that
+        // it is not among them any more.
         if let Some((number, bytes)) = fullest
             && let Some(worker) = self.workers.get_mut(&number)
             && !has_ended(worker.id)
+            && let Some(groups) = &mut self.groups
+            && groups.is_still_too_much()?
         {
             worker.kill();
             self.killed_here.insert(number);
