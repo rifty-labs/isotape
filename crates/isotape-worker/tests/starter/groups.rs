@@ -880,6 +880,8 @@ fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
     tell(&mut worker, 60, "own");
     hear(&mut worker);
     let mut idle = Starter::with_groups(&program);
+    // Then it has its groups, and waits for orders.
+    seat_of(&idle);
     fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
     let mut second = Starter::with_groups(&program);
     // Nothing protects the service then, so it hears that, once. With the first start: a service may be over before a look.
