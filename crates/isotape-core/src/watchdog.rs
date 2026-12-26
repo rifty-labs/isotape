@@ -11,6 +11,7 @@ use crate::code;
 use crate::control::Look;
 use crate::garbage;
 use crate::malloc::{self, Account, LeftBy};
+use crate::mappings;
 use crate::process::{self, Looked, WornOut};
 use crate::run::Running;
 
@@ -273,7 +274,8 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let counts: Vec<&Account> = accounts.iter().map(|account| &***account).collect();
     let is_too_much = malloc::stop_largest(&counts, left);
     let code = code::look(&watched.runs, now);
-    let mut next = (is_too_much || code.is_too_much).then_some(now + OFTEN);
+    let are_short = mappings::stop_a_tenant(&watched.runs);
+    let mut next = (is_too_much || code.is_too_much || are_short).then_some(now + OFTEN);
     let (process, worn_out) = looked.map_or((None, None), |looked| {
         process::act(looked, &accounts, watched.began, now)
     });

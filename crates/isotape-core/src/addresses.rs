@@ -21,7 +21,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::malloc::{self, PIECE, POOL};
@@ -32,6 +32,10 @@ pub(crate) const NO_MORE_BUFFERS: usize = POOL / 4 * 3;
 /// Between this and the end is as much as all programs together may have of V8's working memory before they are lost. Blocks just over 960 KiB
 /// take twice as many addresses as they have bytes, and we know of nothing in V8 that takes thousands of those.
 pub(crate) const ALL_GO: usize = POOL / 16 * 13;
+
+/// From here on the tenant that has the most mappings goes, if those are the reason for it. Before [`ALL_GO`] by as much as programs can take until
+/// they have stopped: they hear of it a few milliseconds later. We saw twelve that did nothing else take 5,000 until then, and there is room for 9,000.
+const A_TENANT_GOES: usize = POOL / 16 * 10;
 
 /// What counts for the marks.
 fn used() -> usize {
@@ -52,6 +56,23 @@ pub(crate) fn are_short() -> bool {
 /// a few that cut their large arrays short would bring all others to their end.
 pub(crate) fn are_for_shares_only() -> bool {
     mappings_reach(NO_MORE_RUNS)
+}
+
+/// The watchdog has been asked to look for a tenant that has to go, and there have not been fewer since.
+static IS_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// How many mappings there are past the mark at which a tenant has to go. `None` before it: then the watchdog is woken at the mark. Else it has to
+/// look again by itself.
+pub(crate) fn too_many_for_a_tenant() -> Option<usize> {
+    if !IS_ASKED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Before the look: whoever passes the mark after it asks once more.
+    IS_ASKED.store(false, Ordering::SeqCst);
+    let is_reached = mappings_reach(A_TENANT_GOES);
+    IS_ASKED.fetch_or(is_reached, Ordering::SeqCst);
+    let more = used().saturating_sub(A_TENANT_GOES);
+    is_reached.then_some((more / PIECE + 1) * mappings::FOR_A_PIECE)
 }
 
 fn mappings_reach(mark: usize) -> bool {
@@ -256,6 +277,13 @@ pub(crate) fn say_if_new() {
     let stage = stage();
     if stage > SAID.load(Ordering::Relaxed) {
         REACHED.fetch_max(stage, Ordering::Release);
+        watchdog::wake();
+    }
+    if stage > 0
+        && !IS_ASKED.load(Ordering::SeqCst)
+        && mappings_reach(A_TENANT_GOES)
+        && !IS_ASKED.swap(true, Ordering::SeqCst)
+    {
         watchdog::wake();
     }
 }
@@ -1180,6 +1208,86 @@ pub(crate) mod tests {
         let said = hears();
         // A limit, and that is the memory of the process.
         assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+    }
+
+    /// Most of what there is can be nobody's any more. So who has done it goes before all have to.
+    #[test]
+    fn the_tenant_with_the_most_mappings_goes_before_all_others() {
+        if !is_alone("addresses::tests::the_tenant_with_the_most_mappings_goes_before_all_others") {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let start = |tenant, code: &str| {
+            let limits = Limits {
+                cpu_time: Duration::from_secs(60),
+                wall_time: Duration::from_secs(60),
+                ..Limits::default()
+            };
+            let program = Program::new(code).limits(limits).tenant(tenant);
+            let (says, said) = mpsc::channel();
+            let program = program.host_function("rests");
+            (crate::start(program, Says(says)).unwrap(), said)
+        };
+        // Whoever comes first, and has as much of the heap as each other one.
+        let other = start(
+            1,
+            "export default async (_, { rests }) => {
+              const kept = Array.from({ length: 300 }, () => new Array(10_000).fill(1.1));
+              return `${await rests().catch(() => 'still')} here with ${kept.length}`;
+            }",
+        );
+        let hostile = [(); 4].map(|()| {
+            start(
+                2,
+                "export default async (_, { rests }) => {
+                  const module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 0x0b);
+                  const kept = [];
+                  for (let i = 0; i < 120; i++) kept.push(new WebAssembly.Memory({ initial: 1 }), new WebAssembly.Module(module));
+                  return `${await rests().catch(() => 'still')} here with ${kept.length}`;
+                }",
+            )
+        });
+        for (_, said) in hostile.iter().chain([&other]) {
+            assert_eq!(said.recv().unwrap(), "call 1");
+        }
+        let looks_twice = || {
+            let before = crate::watchdog::looks();
+            while crate::watchdog::looks() < before + 2 {
+                crate::watchdog::look_by(std::time::Instant::now());
+                std::thread::yield_now();
+            }
+        };
+        let answers = |(run, said): &(crate::Run, mpsc::Receiver<String>)| {
+            run.answer(1, crate::Answer::Failed);
+            loop {
+                let said = said.recv().unwrap();
+                if !said.starts_with("worn out") {
+                    break said;
+                }
+            }
+        };
+        // As if programs that are gone had left these.
+        let reaches_the_mark = || {
+            while used() < A_TENANT_GOES {
+                mappings::come(100);
+            }
+            looks_twice();
+        };
+        reaches_the_mark();
+        for run in &hostile {
+            let said = answers(run);
+            // A limit, and that is the memory of the process.
+            assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+        }
+        // Until their isolates are gone. Whoever comes to the mark after that wakes the watchdog again.
+        while used() >= A_TENANT_GOES {
+            std::thread::yield_now();
+        }
+        looks_twice();
+        assert!(!IS_ASKED.load(Ordering::SeqCst));
+        reaches_the_mark();
+        let said = answers(&other);
+        assert!(said.contains("still here with 300"), "{said}");
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

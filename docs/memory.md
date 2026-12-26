@@ -539,8 +539,8 @@ The `heapMiB` of a program and 48 MiB more of these addresses are its part. Befo
 stopped, V8 collects all of its garbage, for one program of the process after another. In `'shared-process'` it can wait
 there for the programs of [other tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps
 to its part does not wait there. It is not stopped because others need these addresses, but in [rare
-cases](#others-had-a-part-in-it) it finds no place among them. When a process [is replaced for its
-mappings](#how-many-mappings-can-a-process-have), its programs get no more than their parts from then on.
+cases](#others-had-a-part-in-it) it finds no place among them. While a process is short of
+[mappings](#how-many-mappings-can-a-process-have), a program gets no more addresses past its part.
 
 A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free, and one
 at a time up to 256 MiB. If that is not enough, its process may have to end with it: see [A full heap beside
@@ -635,12 +635,18 @@ What `malloc` may take has its place from the start. When the rest has more than
 counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and this
 happens at them:
 
-1. The process takes no more runs and is replaced. Those inside go on, but no heap gets more [addresses than its
-   part](#how-are-heaps-counted): a program that needs more ends with `'memory'`.
-2. 12,288 mappings later programs get no more small buffers, and also no more memories, resizable buffers and modules: a
+1. The process takes no more runs and is replaced. Those inside go on. But as long as there are so many, no heap gets
+   more [addresses than its part](#how-are-heaps-counted): a program that needs more ends with `'memory'`.
+2. 6,144 mappings later, if programs of several tenants are there: all programs of the tenant that has the most end with
+   `'process-memory'`. Not if it has no more than an equal part of 3,072, with two tenants 1,536.
+3. 6,144 later programs get no more small buffers, and also no more memories, resizable buffers and modules: a
    `RangeError`. Larger buffers they still get.
-3. 3,072 later all runs end with `'process-memory'`. [What that means for
+4. 3,072 later all runs end with `'process-memory'`. [What that means for
    neighbours](neighbours.md#by-the-addresses-for-buffers).
+
+In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8 keeps
+of its objects outside the heaps, and what is open of its heap. Not what `malloc` keeps for ever, nor the addresses for
+heaps that have been used once: those are nobody's.
 
 With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000
 with 64. It is less if `malloc` has taken much.

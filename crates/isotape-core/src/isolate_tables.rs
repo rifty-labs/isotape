@@ -21,8 +21,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::isolate::FULL_COLLECTION;
-use crate::mappings;
 use crate::wasm_places::table::{SEGMENT_BYTES, find};
+use crate::{heap, mappings};
 
 /// `kJSDispatchTableEntrySize` in V8's `src/common/globals.h`: what the table has for each function.
 const PLACE_BYTES: usize = if cfg!(target_arch = "x86_64") { 32 } else { 16 };
@@ -133,7 +133,7 @@ impl Tables {
         self.functions.set(open[0]);
         // Each that is open, and what is closed behind it.
         let is = 2 * open.iter().sum::<usize>();
-        mappings::changes(self.counted.replace(is), is);
+        mappings::changes_for(heap::slot(), self.counted.replace(is), is);
     }
 
     /// The same after a full collection.

@@ -454,6 +454,10 @@ impl Code {
             .store(guaranteed(heap_bytes), Ordering::Relaxed);
     }
 
+    pub(crate) fn slot(&self) -> usize {
+        self.slot.load(Ordering::Relaxed)
+    }
+
     /// V8 says that the program has `small` bytes in pages for many functions, and `large` in functions with steps of
     /// their own. On the thread of the program, not while V8 opens pages for it.
     pub(crate) fn count(&self, slot: usize, small: usize, large: usize) {

@@ -1611,6 +1611,7 @@ impl Drop for Share {
         self.charge(0);
         to_stop::is_over(self.slot);
         self.account.javascript.end(self.slot);
+        mappings::has_gone(self.slot);
         let mut heap = lock();
         let gone = heap.tenants[self.slot].take();
         heap.all_gone += u64::from(heap.tenants.iter().all(Option::is_none));
@@ -1995,6 +1996,24 @@ pub(crate) fn is_known() -> bool {
 pub fn heap_sums() -> (usize, usize) {
     let heap = lock();
     (heap.taken, nobodys())
+}
+
+/// The slot of the program on this thread.
+pub(crate) fn slot() -> Option<usize> {
+    SLOT.get()
+}
+
+/// By slot, how many mappings of the range go with each program, as far as we know which steps are its own: not of pages that V8 has opened while it
+/// collected garbage. Reads the whole table, so it is for the watchdog when they are short.
+pub(crate) fn mappings_of_programs() -> [usize; SLOTS] {
+    let mut of = [0; SLOTS];
+    for (step, owner) in OWNERS.iter().enumerate() {
+        let slot = slot_of(owner.load(Ordering::Relaxed));
+        if let Some(of) = slot.and_then(|slot| of.get_mut(slot)) {
+            *of += SHAPE.goes_with(step);
+        }
+    }
+    of
 }
 
 /// Where the range starts and how much of it is open. For tests.
@@ -3134,7 +3153,6 @@ pub(crate) mod tests {
         assert_eq!(CHARGED.load(Ordering::Relaxed), 0);
     }
 
-    /// Nobody begins or grows while that and what is nobody's do not fit together.
     /// Else a few programs that need little memory for it could bring the process to the mark at which all have to end.
     #[cfg(feature = "ptrcomp")]
     #[test]
@@ -3159,6 +3177,7 @@ pub(crate) mod tests {
         assert!(program.hold(PIECE));
     }
 
+    /// Nobody begins or grows while that and what is nobody's do not fit together.
     #[test]
     fn a_share_grows_only_beside_what_is_nobodys() {
         if !is_alone("heap::tests::a_share_grows_only_beside_what_is_nobodys") {

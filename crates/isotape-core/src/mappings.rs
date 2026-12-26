@@ -20,10 +20,13 @@
 //!
 //! What to do when they get short is in [`addresses`]: what the others have too many of counts there as if `malloc` had taken it.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
 use crate::malloc::{self, PIECE};
+use crate::run::Running;
 use crate::{addresses, heap, process, wasm_places};
 #[cfg(doc)]
 use crate::{cpp_heap, isolate_tables};
@@ -50,7 +53,8 @@ static ROOM: AtomicIsize = AtomicIsize::new(isize::MAX);
 /// allows, on Linux `vm.max_map_count`. It costs nothing to call this with a number that is never reached.
 ///
 /// When it is not far to `most`, [`Outlet::worn_out`](crate::Outlet::worn_out) comes. Later programs get no more buffers but larger ones, and no more
-/// memories and WebAssembly modules, and before `most` is reached all of them end with the limit `process-memory`, or
+/// memories and WebAssembly modules. Those of the [tenant](crate::Program::tenant) that has the most mappings end with the limit `process-memory`, if there
+/// are others. If that is not enough, all of them end before `most` is reached, with the same limit, or with
 /// `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the process when the system
 /// refuses it a mapping.
 ///
@@ -104,13 +108,88 @@ pub(crate) fn go(count: usize) {
     }
 }
 
-/// There now, and `was` before.
-pub(crate) fn changes(was: usize, is: usize) {
-    if is > was {
-        come(is - was);
-    } else {
-        go(was - is);
+/// By slot, what each program has that goes with it, but for its [heap](heap::mappings_of_programs). Not its larger buffers, which count for each alike,
+/// nor its shared bytes, which it has from the service. A little less if its isolate was made ahead.
+static OF_PROGRAMS: [AtomicIsize; heap::SLOTS] = [const { AtomicIsize::new(0) }; heap::SLOTS];
+
+/// As [`come`], and `slot` is that of the program they are for, if there is one.
+pub(crate) fn come_for(slot: Option<usize>, count: usize) {
+    if let Some(slot) = slot {
+        OF_PROGRAMS[slot].fetch_add(count as isize, Ordering::Relaxed);
     }
+    come(count);
+}
+
+pub(crate) fn go_for(slot: Option<usize>, count: usize) {
+    if let Some(slot) = slot {
+        OF_PROGRAMS[slot].fetch_sub(count as isize, Ordering::Relaxed);
+    }
+    go(count);
+}
+
+/// There now, and `was` before.
+pub(crate) fn changes_for(slot: Option<usize>, was: usize, is: usize) {
+    if is > was {
+        come_for(slot, is - was);
+    } else if is < was {
+        go_for(slot, was - is);
+    }
+}
+
+/// Another program can have its slot from now on.
+pub(crate) fn has_gone(slot: usize) {
+    OF_PROGRAMS[slot].store(0, Ordering::Relaxed);
+}
+
+/// If they are so short that a tenant has to go, stops all programs of the one that has the most. So who does nothing for it keeps its runs,
+/// though what there is stays near the mark: most of it can be what `malloc` keeps for ever. Returns whether to look again soon.
+pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
+    let Some(too_many) = addresses::too_many_for_a_tenant() else {
+        return false;
+    };
+    let mut have = heap::mappings_of_programs();
+    for (has, others) in have.iter_mut().zip(&OF_PROGRAMS) {
+        *has += others.load(Ordering::Relaxed).max(0) as usize;
+    }
+    let mut programs = Vec::with_capacity(running.len());
+    let mut goes = 0;
+    for run in running {
+        let account = &run.control.memory;
+        let has = std::mem::take(&mut have[account.javascript.slot()]);
+        if account.is_leaving() || run.control.is_stopped() {
+            goes += has;
+        } else {
+            programs.push((account.tenant(), has));
+        }
+    }
+    // Of programs that have ended, whose isolates are not gone yet.
+    goes += have.iter().sum::<usize>();
+    let tenant = who_goes(&programs, goes, too_many);
+    for run in running {
+        if tenant == Some(run.control.memory.tenant()) {
+            run.control.memory.stop_for_all();
+        }
+    }
+    true
+}
+
+/// Of these programs the tenant that has the most, if there are `too_many` also without what `goes` anyway.
+///
+/// Not if that is no more than an equal part of what comes between the last two marks: at the first of these a program is refused all that can be
+/// refused, so with no more than that in all nobody gets the process to the last one. And nobody if there is only one, for then all others are its
+/// own.
+fn who_goes(programs: &[(u32, usize)], goes: usize, too_many: usize) -> Option<u32> {
+    const SHARED: usize = (addresses::ALL_GO - addresses::NO_MORE_BUFFERS) / PIECE * FOR_A_PIECE;
+    let mut tenants: HashMap<u32, usize> = HashMap::new();
+    for (tenant, has) in programs {
+        *tenants.entry(*tenant).or_default() += has;
+    }
+    if too_many <= goes || tenants.len() < 2 {
+        return None;
+    }
+    let part = SHARED / tenants.len();
+    let (tenant, most) = tenants.into_iter().max_by_key(|(_, has)| *has)?;
+    (most > part).then_some(tenant)
 }
 
 /// By how much the marks have to come earlier, in bytes of `malloc`: as if it had taken already what the others have too many of.
@@ -210,6 +289,12 @@ impl<const WORDS: usize> Shape<WORDS> {
         self.change(steps, |word, bits| word & !(bits << CUT | bits << WHOLE));
     }
 
+    /// What this step counts for no more once it is closed.
+    pub(crate) fn goes_with(&self, step: usize) -> usize {
+        let bits = self.0[step / STEPS].load(Ordering::Relaxed) >> (step % STEPS);
+        (2 * (bits >> CUT & 1) + (bits >> WHOLE & 1)) as usize
+    }
+
     fn is_cut_at(&self, end: usize) {
         if !end.is_multiple_of(heap::PIECE) {
             let step = end / heap::PIECE;
@@ -281,6 +366,7 @@ fn ends(word: u64) -> usize {
 #[cfg(all(test, feature = "ptrcomp"))]
 mod tests {
     use super::*;
+    use crate::run::tests::{evaluate, is_alone, running, with_webassembly_in};
 
     #[test]
     fn the_marks_come_earlier_by_what_does_not_fit() {
@@ -294,6 +380,81 @@ mod tests {
         assert_eq!(pieces(1 << 40, isize::MIN), malloc::POOL / PIECE);
         // Nobody has said how many it allows.
         assert_eq!(pieces(1 << 40, isize::MAX), 0);
+    }
+
+    #[test]
+    fn the_tenant_with_the_most_goes_if_that_is_more_than_its_part() {
+        let hostile = [(1, 300); 7];
+        let with = |other, goes| who_goes(&[&hostile[..], &[other]].concat(), goes, 100);
+        // No program of the first has as many as that of the second.
+        assert_eq!(with((2, 2_000), 0), Some(1));
+        assert_eq!(with((2, 2_200), 0), Some(2));
+        assert_eq!(with((2, 2_000), 99), Some(1));
+        assert_eq!(with((2, 2_000), 100), None);
+        // The others are its own.
+        assert_eq!(who_goes(&[(1, 9_000), (1, 100)], 0, 100), None);
+        // Nobody has much. An equal part is 1,536.
+        assert_eq!(who_goes(&[(1, 1_000), (2, 1_536)], 0, 100), None);
+    }
+
+    /// Else another tenant could have to go for it, or nobody.
+    #[test]
+    fn what_goes_with_a_program_counts_for_it() {
+        if !is_alone("mappings::tests::what_goes_with_a_program_counts_for_it") {
+            return;
+        }
+        let (running, _hears) = running(1);
+        let mut had_slot = usize::MAX;
+        with_webassembly_in(&running, |scope, account| {
+            let slot = account.javascript.slot();
+            let has = || {
+                let others = OF_PROGRAMS[slot].load(Ordering::Relaxed);
+                heap::mappings_of_programs()[slot] as isize + others
+            };
+            evaluate(
+                scope,
+                "const kept = [], module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 0x0b); 0",
+            );
+            for (least, make) in [
+                (
+                    300,
+                    "for (let i = 0; i < 100; i++) kept.push(new WebAssembly.Memory({ initial: 1 }))",
+                ),
+                (
+                    200,
+                    "for (let i = 0; i < 100; i++) kept.push(new WebAssembly.Module(module))",
+                ),
+                (
+                    200,
+                    "for (let i = 0; i < 200_000; i++) kept.push(new Temporal.Duration(1))",
+                ),
+                // 400,000 functions. Their pages of the heap are fewer than 190.
+                (
+                    190,
+                    "for (let i = 0; i < 100; i++) kept.push((0, eval)(`[${'() => 1,'.repeat(4000)}${i}]`))",
+                ),
+                (
+                    600,
+                    "for (let i = 0; i < 300; i++) { kept.push(new Array(20_000).fill(1.1)); kept.at(-1).length = 1 }",
+                ),
+            ] {
+                scope.low_memory_notification();
+                let (had, counted) = (has(), count());
+                evaluate(scope, &format!("{make}; 0"));
+                scope.low_memory_notification();
+                let (more, all) = (has() - had, count() - counted);
+                assert!(more >= least && more <= all, "{more} of {all}: {make}");
+                evaluate(scope, "kept.length = 0; 0");
+                for _ in 0..3 {
+                    scope.low_memory_notification();
+                }
+                let left = has() - had;
+                assert!(left < least / 4, "{left} of {more} are left: {make}");
+            }
+            had_slot = slot;
+        });
+        // Another one can have the slot.
+        assert_eq!(OF_PROGRAMS[had_slot].load(Ordering::Relaxed), 0);
     }
 
     /// Else a program could have a count far above what is there, and end the runs of all others with little.

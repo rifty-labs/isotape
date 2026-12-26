@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::mappings;
+use crate::{heap, mappings};
 
 /// `kCagedHeapMaxReservationSize` in V8's `include/cppgc/internal/api-constants.h`.
 const RANGE_BYTES: usize = 16 << 30;
@@ -51,7 +51,7 @@ fn is_inside(start: usize) -> bool {
 pub(crate) fn opens(start: usize) -> bool {
     let is_inside = is_inside(start);
     if is_inside {
-        mappings::come(FOR_A_PAGE);
+        mappings::come_for(heap::slot(), FOR_A_PAGE);
     }
     is_inside
 }
@@ -59,7 +59,7 @@ pub(crate) fn opens(start: usize) -> bool {
 /// V8 has closed the page that it had opened there, if it is one of this range.
 pub(crate) fn closed(start: usize) {
     if is_inside(start) {
-        mappings::go(FOR_A_PAGE);
+        mappings::go_for(heap::slot(), FOR_A_PAGE);
     }
 }
 

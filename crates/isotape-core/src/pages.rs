@@ -55,6 +55,8 @@ struct Buffer {
     owner: *const Budget,
     /// Whose program had V8 reserve it, if one ran. For machine code only.
     tenant: Option<u32>,
+    /// That of the owner's program, see [`heap::slot`].
+    program: Option<usize>,
     /// In its bucket, or among the free slots.
     next: Link,
 }
@@ -103,6 +105,7 @@ impl Table {
                         charged: 0,
                         owner: ptr::null(),
                         tenant: None,
+                        program: None,
                         next: 0,
                     }
                 }; SLOTS],
@@ -182,8 +185,8 @@ impl Entries {
         None
     }
 
-    /// Takes the buffer out. Returns its owner, how much it was charged for, and its length.
-    fn remove(&mut self, start: usize) -> Option<(*const Budget, usize, usize)> {
+    /// Takes the buffer out. Returns its owner, how much it was charged for, its length, and the slot of its program.
+    fn remove(&mut self, start: usize) -> Option<(*const Budget, usize, usize, Option<usize>)> {
         let bucket = bucket(start);
         let mut before: Link = 0;
         let mut link = self.buckets[bucket];
@@ -195,7 +198,7 @@ impl Entries {
                 link = next;
                 continue;
             }
-            let found = (slot.owner, slot.charged, slot.len);
+            let found = (slot.owner, slot.charged, slot.len, slot.program);
             match self.slot(before) {
                 Some(slot) => slot.next = next,
                 None => self.buckets[bucket] = next,
@@ -268,7 +271,7 @@ pub(crate) fn may_reserve(len: usize) -> bool {
     };
     match slot {
         Some(slot) => {
-            mappings::come(FOR_A_BUFFER);
+            mappings::come_for(heap::slot(), FOR_A_BUFFER);
             PENDING.set(slot);
         }
         None => owner.refused(),
@@ -284,7 +287,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
     };
     if start == 0 {
         BUFFERS.lock().give_slot(pending);
-        mappings::go(FOR_A_BUFFER);
+        mappings::go_for(heap::slot(), FOR_A_BUFFER);
         owner.release_addresses(len);
         owner.refused();
         return;
@@ -302,6 +305,7 @@ pub(crate) fn reserved(start: usize, len: usize) {
             charged: 0,
             owner,
             tenant: None,
+            program: heap::slot(),
             next: 0,
         },
     );
@@ -384,7 +388,7 @@ pub(crate) fn who_left_the_most_code() -> Option<Option<u32>> {
 /// Without an owner it is V8's own range, one for the process. It is set aside there.
 pub(crate) fn reserves_for_code() {
     if owner().is_some() {
-        mappings::come(FOR_CODE);
+        mappings::come_for(heap::slot(), FOR_CODE);
     }
 }
 
@@ -392,7 +396,7 @@ pub(crate) fn reserves_for_code() {
 pub(crate) fn reserved_for_code(start: usize, len: usize) {
     if start == 0 {
         if owner().is_some() {
-            mappings::go(FOR_CODE);
+            mappings::go_for(heap::slot(), FOR_CODE);
         }
         return;
     }
@@ -420,6 +424,7 @@ pub(crate) fn reserved_for_code(start: usize, len: usize) {
             charged: 0,
             owner,
             tenant: malloc::tenant(),
+            program: heap::slot(),
             next: 0,
         },
     );
@@ -441,9 +446,9 @@ pub(crate) fn freed(start: usize) {
     let found = BUFFERS
         .lock_unless_empty()
         .and_then(|mut buffers| buffers.remove(start));
-    if let Some((owner, charged, len)) = found {
+    if let Some((owner, charged, len, program)) = found {
         BUFFERS.len.fetch_sub(1, Ordering::Relaxed);
-        mappings::go(FOR_A_BUFFER);
+        mappings::go_for(program, FOR_A_BUFFER);
         // SAFETY: this is the count that `reserved` took, given back once: the buffer has just
         // left the table.
         let owner = unsafe { Arc::from_raw(owner) };
@@ -454,16 +459,14 @@ pub(crate) fn freed(start: usize) {
     let Some(mut entries) = CODE.lock_unless_empty() else {
         return;
     };
-    if let Some((owner, _, len)) = entries.remove(start) {
+    if let Some((owner, _, len, program)) = entries.remove(start) {
         CODE.len.fetch_sub(1, Ordering::Relaxed);
-        mappings::go(FOR_CODE);
         // SAFETY: as above, with the count that `reserved_for_code` took.
         let owner = unsafe { Arc::from_raw(owner) };
-        let count = if owner.is_gone.load(Ordering::Relaxed) {
-            &CODE_LEFT
-        } else {
-            &owner.code
-        };
+        let is_gone = owner.is_gone.load(Ordering::Relaxed);
+        // Another program can have the slot by then.
+        mappings::go_for(program.filter(|_| !is_gone), FOR_CODE);
+        let count = if is_gone { &CODE_LEFT } else { &owner.code };
         count.fetch_sub(len, Ordering::Relaxed);
         // Before the owner goes, which may give back memory.
         drop(entries);

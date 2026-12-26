@@ -305,7 +305,7 @@ fn a_program_that_cuts_its_arrays_short_ends_no_other() {
         }
     };
     println!("{length}: {most} mappings, and we count {most_counted}");
-    println!("{:?}", end.map(|it| it.outcome));
+    end.expect("it ends before it rests").assert_limit("memory");
     assert!(most > 10_000, "{most}");
     other.answer(call, Answer::Value(input(&string("still here"))));
     its.recv().unwrap().unwrap().assert_value("\"still here\"");
