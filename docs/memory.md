@@ -915,8 +915,8 @@ keeps it until the process ends or its room is needed.
 
 ## What does `cacheDirectory` cost?
 
-**Short:** up to 4 GiB of files, and more for a while if several services write there at the same time, some hashing at
-the start of your service, and a slower first start.
+**Short:** up to 4 GiB of files, and more for a while if several `Isotape` objects write there at the same time, some
+hashing at the start of your service, and a slower first start.
 
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the
   setup runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets

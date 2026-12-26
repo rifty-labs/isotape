@@ -134,8 +134,8 @@ exception](api.md#macos).
 ### For the spare process
 
 **Short:** no tenant has a right to it, and as a rule nobody waits longer than with `keepReady: 'nothing'`: only a
-tenant whose spare process does not start waits some seconds more, or for its next turn if all of `maxProcesses` are
-taken.
+tenant whose spare process does not start waits some seconds more, and then also for its next turn if all of
+`maxProcesses` are taken.
 
 - **Who gets it.** No program has run in it. The tenant that gets it keeps it like any other, and it never becomes the
   spare one again. If several new tenants come at once, one gets it and the others wait for a start. If all of
@@ -167,9 +167,9 @@ taken.
 
 **In `'shared-process'` a run waits for others to end, for want of heap, only if `maxProcesses` is below `maxRuns`.**
 Otherwise there is a further process for each run that has room in none. Before that it may wait [a quarter of a
-second](#for-room-in-the-heaps-because-of-a-program-that-goes-on). With fewer it waits when there may be no more, and
-later runs that have room go ahead of it. With `maxProcesses: 1` there is one for all, but for those that take no more
-runs and those for one run alone.
+second](#for-room-in-the-heaps-because-of-a-program-that-goes-on) in each of two processes. With a `maxProcesses` below
+`maxRuns` it waits when there may be no more processes, and later runs that have room go ahead of it. With
+`maxProcesses: 1` there is one for all, but for those that take no more runs and those for one run alone.
 
 Two rules see to it that nobody waits for ever, and that runs of up to 1440 `heapMiB` do not wait for one tenant alone:
 
@@ -213,9 +213,10 @@ up to its `wallMs` if they need a process one after another. So do not let one c
 
 ### For room in the heaps, because of a program that goes on
 
-**Short:** the run does not wait for that program to end. A process that has no room for it sends it back after a
-quarter of a second at most: so long it may wait for memory that V8 may be about to free, or for an isolate made ahead
-that has to go. After two such processes at most it gets one of its own.
+**Short:** the run does not wait for that program to end. If a process has no room for it, it may wait there until
+programs are gone that had ended before it came, and then for a quarter of a second at most: for memory that V8 may be
+about to free, or for an isolate made ahead that has to go. Then the process sends it back. After two such processes at
+most it gets one of its own.
 
 Programs can hold more of the heap than isotape plans with, and stay within their `heapMiB`: with [large strings and
 arrays](memory.md#how-are-heaps-counted) they take twice that, and many times that with arrays that they have made
@@ -331,12 +332,13 @@ Which programs do that is under [Programs that do not stop](api.md#programs-that
 
 **In `'shared-process'` programs that work together can take the 10 seconds to finish from their neighbours too.** If
 many programs use WebAssembly with very many imports, V8 may be unable to go on with one of them just while that one
-holds something that all programs in the process share. The process then has to end. A neighbour that needs it, for
-example to make an instance of WebAssembly, then stands still until the process ends, and its run is `'lost'`, however
-little it had left to do. One that does not need it has its 10 seconds as always. One tenant with several runs at once
-is enough, and isotape has no limit against it yet ([#396](https://github.com/rifty-labs/isotape/issues/396)). It can
-happen too when all in the process hold [more than 3 GiB of working memory](memory.md#past-3-gib-of-working-memory). In
-the default placement only runs of the same tenant are in that process: use it where that matters.
+holds something that all programs in the process share. The process then has to end. A neighbour that needs the same
+thing, for example to make an instance of WebAssembly, then stands still until the process ends, and its run is
+`'lost'`, however little it had left to do. One that does not need it has its 10 seconds as always. One tenant with
+several runs at once is enough, and isotape has no limit against it yet
+([#396](https://github.com/rifty-labs/isotape/issues/396)). It can happen too when all in the process hold [more than 3
+GiB of working memory](memory.md#past-3-gib-of-working-memory). In the default placement only runs of the same tenant
+are in that process: use it where that matters.
 
 ### By the memory of the process
 
@@ -587,7 +589,8 @@ Nothing bounds this wait but the limits of the program itself: the order is not 
 come again. The wait counts for `wallMs`. A program that is stopped meanwhile, by a limit or by its `signal`, still ends
 as told under [Programs that do not stop](api.md#programs-that-do-not-stop). But if its turn does not come within the
 second that it has to stop, its process is [given up](memory.md#why-did-a-run-end-with-lost) with it, and the other runs
-in it have 10 seconds to finish. A program within its part never waits for this.
+in it have 10 seconds to finish, but for [some cases](#by-programs-that-work-together). A program within its part never
+waits for this.
 
 ### By your event loop
 

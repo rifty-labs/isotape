@@ -264,10 +264,11 @@ again](#when-memory-runs-out).
   what one such process may take, `heapMiB + buffersMiB + 1.8 GiB`, and take one off. If less than 1 is left, the
   machine cannot hold this sum, and only the [limit around the service](#a-limit-around-your-service) holds against
   hostile programs. For programs you trust, choose `maxRuns` then by what an honest one needs, as in the point before.
-  That limit is also what holds programs that do not stop, which the sum leaves out. In the default placement the runs
-  at work take no more than this sum either. But idle processes come on top, up to `maxProcesses` together with the busy
-  ones: [what each place costs](memory.md#how-do-i-choose-maxprocesses). And programs that do not stop can be [many
-  more](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks) there.
+  The limit around the service is also what holds programs that do not stop, which the sum leaves out. In the default
+  placement the runs at work take no more than this sum either. But idle processes come on top, up to `maxProcesses`
+  together with the busy ones, and the [spare one](#processes-and-keepready): [what each place
+  costs](memory.md#how-do-i-choose-maxprocesses). Programs that do not stop come on top here too: [how
+  many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
   not toward `maxRuns`, or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant`
   programs in memory, and all together can have more than `maxRuns`: [how
@@ -678,8 +679,9 @@ not are `'lost'`.
 
 `'lost'` means that the process ended under the program, and what the program had done by then is unknown. In the
 default placement only this tenant's programs were in the process. In `'shared-process'` any tenant's program may have
-caused it, also one that had finished. As a rule the others have 10 seconds to finish then, but [in some
-cases](neighbours.md#by-programs-that-work-together) also a run that needs only a second is lost. Only `alone: true`
+caused it, also one that had finished. If a program could not be stopped, the others as a rule have 10 seconds to
+finish, but in [some cases](neighbours.md#by-programs-that-work-together) also a run that needs only a second is lost.
+If V8 found an error in itself, or the process was ended from outside, all its runs are lost at once. Only `alone: true`
 says that it was no other program in that process.
 
 isotape never repeats a lost run by itself, because the program may already have called your functions. Repeat it only
@@ -1811,7 +1813,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before, it may be the second cause: call again, for that process takes no more runs |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, it may be the second cause: call again, for that process takes no more runs |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
