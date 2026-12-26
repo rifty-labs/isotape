@@ -24,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::super::{plain, send_with, wait};
+use super::super::{Process, plain, send_with, wait};
 use super::{Groups, Memory, group_by, groups, limit_in, machine_by, own_groups};
 
 const SERVICE: &str = "isotape-service";
@@ -46,6 +46,10 @@ const PATIENCE: Duration = Duration::from_millis(500);
 /// How often it is tried again whether the last process has left a group, and how many times.
 const AGAIN: Duration = Duration::from_millis(10);
 const TIMES: u32 = 1000;
+/// So long the starter waits for the end of the keeper before its own, and how often it looks: half a second. The keeper waits for
+/// the last worker, which the kernel may take a while to end.
+const SHORTLY: Duration = Duration::from_millis(1);
+const TIMES_TO_LEAVE: u32 = 500;
 
 /// If the workers have so many bytes more or less than a moment ago, it is read again what is left, and so many times at
 /// most. Half of the smallest [`margin`].
@@ -73,6 +77,7 @@ pub struct WorkerGroups {
 /// A group of one worker.
 struct Group {
     number: u32,
+    have: Again,
     limit: File,
     set: u64,
 }
@@ -86,7 +91,8 @@ pub struct Place {
 
 impl WorkerGroups {
     /// Before the lock, while this process has one thread. `service` is its parent. The error is for people: why there can be
-    /// no groups, and nothing has changed then.
+    /// no groups. If only the last steps fail, after [`Site::lay_out`], those for the service and for all workers stay, and nobody
+    /// uses the second.
     pub fn new(service: u32, threads: u64, most: u64) -> Result<Self, String> {
         let layout = Layout::new(&Groups::of_this_system(), service)?;
         let limits = Limits {
@@ -102,22 +108,24 @@ impl WorkerGroups {
             of: HashMap::new(),
         };
         groups
-            .bound(&HashMap::new())
+            .bound()
             .map_err(|error| format!("their limit cannot be set: {error}"))?;
         Ok(groups)
     }
 
     /// Where the next worker starts. With an error, for people, if that is not a group of its own.
     pub fn next(&mut self) -> io::Result<(Place, Option<io::Error>)> {
-        let made = match &mut self.keeper {
-            Some(keeper) => keeper.next(),
+        let (made, keeper_id) = match &mut self.keeper {
+            Some(keeper) => (keeper.next(), keeper.process.id),
             // It was told when that happened.
-            None => Err(gone()),
+            None => (Err(gone()), 0),
         };
         match made {
             Ok((number, entry, limit)) => {
+                let folder = self.layout.workers.join(name(keeper_id, number));
                 let group = Group {
                     number,
+                    have: Again::open(&folder.join("memory.current"))?,
                     limit,
                     set: self.most,
                 };
@@ -160,7 +168,7 @@ impl WorkerGroups {
     /// for that.
     pub fn ended(&mut self, worker: u32) -> Option<u64> {
         let group = self.of.remove(&worker)?;
-        let keeper = self.keeper.as_ref()?.id;
+        let keeper = self.keeper.as_ref()?.process.id;
         let events = self
             .layout
             .workers
@@ -181,7 +189,7 @@ impl WorkerGroups {
         }
     }
 
-    /// Bounds the workers anew, by what is left now. `held` is what each has, as far as that is known.
+    /// Bounds the workers anew, by what is left now.
     ///
     /// All together may take what is left but for a small part, so that they meet their own limit before the service meets that
     /// of the machine or container. One may have half of all, or more as long as an eighth of all stays free: as the starter
@@ -189,18 +197,36 @@ impl WorkerGroups {
     ///
     /// The eighth is more than the small part, so one that takes all it can meets its own limit first, whatever it is made of.
     /// That matters for memory that no number of a process shows: the kernel would not find it when it looks for the largest
-    /// process in the group of all, and end others. By `held` such a process has little, so what it hides is taken off what it
-    /// may have.
-    pub fn bound(&mut self, held: &HashMap<u32, u64>) -> io::Result<()> {
+    /// process in the group of all, and end others.
+    pub fn bound(&mut self) -> io::Result<()> {
         let (have, all) = self.layout.have_and_left()?;
-        self.layout.allow(have + left_beyond(&all, margin))?;
+        put(&self.layout.limit, have + left_beyond(&all, margin))?;
         self.layout.repeat_limits()?;
         let beyond = left_beyond(&all, |size| size / SHORT_PART);
-        for (worker, group) in &mut self.of {
-            let has = held.get(worker).copied().unwrap_or(0);
+        for group in self.of.values_mut() {
+            // After what is left. If it has grown in between, that is a little too much and not an end for nothing.
+            let has = group.have.number()?;
             group.allow(self.most.max(has.saturating_add(beyond)))?;
         }
         Ok(())
+    }
+
+    /// When all workers have ended or are about to. Nobody else may be there to ask how the keeper ended: Node as process 1 of a
+    /// container collects only what it has started.
+    pub fn leave(self) {
+        if let Some(Keeper {
+            mut process,
+            socket,
+        }) = self.keeper
+        {
+            drop(socket);
+            for _ in 0..TIMES_TO_LEAVE {
+                if !matches!(process.try_wait(), Ok(None)) {
+                    return;
+                }
+                let _ = wait([], Some(SHORTLY));
+            }
+        }
     }
 }
 
@@ -248,7 +274,6 @@ struct Layout {
     /// `workers`, for the keeper.
     folder: File,
     limit: File,
-    allowed: u64,
     have: Again,
     common: File,
     machine: Again,
@@ -360,7 +385,6 @@ impl Layout {
         Ok(Self {
             folder: File::open(&workers)?,
             limit: to_write(&workers.join("memory.max"))?,
-            allowed: 0,
             common: to_write(&common.join("cgroup.procs"))?,
             repeated,
             above,
@@ -397,14 +421,6 @@ impl Layout {
         // They take or give back all the time. Rather too much until the next look than an end for nothing.
         let all = self.memory()?;
         Ok((self.have.number()?.max(before), all))
-    }
-
-    fn allow(&mut self, bytes: u64) -> io::Result<()> {
-        if bytes.abs_diff(self.allowed) >= MIB {
-            put(&self.limit, bytes)?;
-            self.allowed = bytes;
-        }
-        Ok(())
     }
 
     /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
@@ -714,7 +730,7 @@ struct Limits {
 
 /// What the starter has of the keeper.
 struct Keeper {
-    id: u32,
+    process: Process,
     socket: UnixStream,
 }
 
@@ -733,7 +749,7 @@ impl Keeper {
             -1 => Err(io::Error::last_os_error()),
             0 => keep(folder.as_fd(), &theirs, limits),
             id => Ok(Self {
-                id: id as u32,
+                process: Process::new(id as u32),
                 socket,
             }),
         }
@@ -760,9 +776,7 @@ impl Keeper {
             (Some((MADE, number)), Ok([entry, limit])) => Ok((number, entry.into(), limit.into())),
             (Some((FAILED, error)), _) => Err(io::Error::from_raw_os_error(error as i32)),
             _ => {
-                // Its end was not waited for, so the number is still its own.
-                // SAFETY: the call takes two numbers and a null pointer.
-                unsafe { libc::waitpid(self.id as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                let _ = self.process.try_wait();
                 Err(gone())
             }
         }

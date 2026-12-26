@@ -1,6 +1,5 @@
 //! What the starter asks this system about a worker, and about its memory.
 
-use std::collections::HashMap;
 use std::ffi::{CStr, c_int};
 use std::fs;
 use std::io::{self, Read};
@@ -44,7 +43,7 @@ impl WorkerGroups {
         match *self {}
     }
 
-    pub fn bound(&mut self, _: &HashMap<u32, u64>) -> io::Result<()> {
+    pub fn bound(&mut self) -> io::Result<()> {
         match *self {}
     }
 }

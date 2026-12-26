@@ -681,6 +681,126 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     assert_eq!(places.map(|place| place.exists()), [false, true]);
 }
 
+/// The limit of one goes by what it has at that moment. Else a tenant could end the runs of another by starting one of its own.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_has_just_grown_does_not_end_because_another_starts() {
+    if inside().is_none() {
+        let case = Case::new("grown", 1000);
+        return case.run("a_worker_that_has_just_grown_does_not_end_because_another_starts");
+    }
+    let program = takes("grown");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    for number in 2..6 {
+        // It has less than half at some look, and more before the next one.
+        tell(&mut worker, 400, "own");
+        hear(&mut worker);
+        thread::sleep(Duration::from_millis(300));
+        tell(&mut worker, 350, "own");
+        hear(&mut worker);
+        let _other = start_taker(&mut starter, number * 10);
+        // The kernel looks at a lower limit when more is taken.
+        tell(&mut worker, 1, "own");
+        hear(&mut worker);
+        starter.order(KILL, number * 10);
+        starter.order(KILL, number - 1);
+        for _ in 0..4 {
+            starter.line();
+        }
+        worker = start_taker(&mut starter, number);
+    }
+    fs::remove_file(program).unwrap();
+}
+
+/// Such as shared bytes: the numbers of a process leave them out, and its group counts them.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_no_number_of_a_process_shows_does_not_lower_its_limit() {
+    if inside().is_none() {
+        let case = Case::new("shared", 1000);
+        return case.run("what_no_number_of_a_process_shows_does_not_lower_its_limit");
+    }
+    let program = takes("shared");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    for how in ["hidden", "hidden", "hidden", "own", "own", "own", "own"] {
+        tell(&mut worker, 100, how);
+        hear(&mut worker);
+        // Such looks as there would be if it took longer.
+        let other = start_taker(&mut starter, 2);
+        starter.order(KILL, 2);
+        assert_eq!(starter.line(), r#"{"killed":2}"#);
+        assert!(starter.line().starts_with(r#"{"ended":2,"#));
+        drop(other);
+    }
+    assert!(is_alive(&worker));
+    fs::remove_file(program).unwrap();
+}
+
+/// Several starters write the one limit of all workers. Here the test is the other one, which was wrong.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_limit_that_another_starter_wrote_does_not_stay() {
+    let Some(group) = inside() else {
+        let case = Case::new("other", 400);
+        return case.run("a_limit_that_another_starter_wrote_does_not_stay");
+    };
+    let limit = group.join(WORKERS).join("memory.max");
+    let mut starter = Starter::new(WORKER);
+    let mut worker = starter.start(1);
+    worker.greets();
+    // It writes less often once nothing changes.
+    thread::sleep(Duration::from_millis(600));
+    fs::write(&limit, (100 * MIB).to_string()).unwrap();
+    until(|| {
+        // Looking takes memory too, and a change of that is what the starter may be waiting for.
+        thread::sleep(Duration::from_millis(500));
+        read(limit.clone()).parse::<u64>().unwrap() > 300 * MIB
+    });
+}
+
+/// Node as process 1 of a container collects only what it has started itself.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_starter_leaves_no_process_behind_that_somebody_has_to_wait_for() {
+    if inside().is_none() {
+        let case = Case::new("behind", 400);
+        return case.run("a_starter_leaves_no_process_behind_that_somebody_has_to_wait_for");
+    }
+    // SAFETY: the call takes numbers.
+    let done = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    assert_eq!(done, 0);
+    let mut starter = Starter::new(WORKER);
+    starter.start(1).greets();
+    seat_of(&starter);
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert!(starter.line().starts_with(r#"{"ended":1,"#));
+    // As `close()` does it.
+    drop(starter.orders.take());
+    assert!(starter.process.wait().unwrap().success());
+    for task in fs::read_dir("/proc/self/task").unwrap() {
+        assert_eq!(read(task.unwrap().path().join("children")), "");
+    }
+}
+
+/// The next worker is a copy of the starter, and not of what that has open for the one before.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_ends_with_its_pipes_though_the_next_one_waits() {
+    if inside().is_none() {
+        let case = Case::new("copies", 400);
+        return case.run("a_worker_ends_with_its_pipes_though_the_next_one_waits");
+    }
+    let mut starter = Starter::new(WORKER);
+    let mut worker = starter.start(1);
+    worker.greets();
+    seat_of(&starter);
+    worker.pipes.clear();
+    until(|| !is_alive(&worker));
+}
+
 /// Kubernetes lets a pod have 250.
 #[test]
 #[ignore = "needs in-groups.sh"]

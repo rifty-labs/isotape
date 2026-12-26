@@ -139,11 +139,11 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
         .and_then(|()| starter.work(orders, ended));
     match worked {
         Ok(()) => {
-            starter.kill_all();
+            starter.leave();
             exit(0)
         }
         Err(why) => {
-            starter.kill_all();
+            starter.leave();
             end(&why)
         }
     }
@@ -174,8 +174,6 @@ struct Starter {
     most_memory: Option<u64>,
     /// What says whether it is, if not the system.
     level: Option<PathBuf>,
-    /// What they had then, as far as their numbers show it.
-    held: HashMap<u32, u64>,
     /// When it last looked how much they have.
     looked: Instant,
     /// And how long after that it looks again.
@@ -295,7 +293,6 @@ impl Starter {
             seat: None,
             most_memory: None,
             level,
-            held: HashMap::new(),
             looked: Instant::now(),
             pause: pause(),
             out_of_control: HashMap::new(),
@@ -470,7 +467,6 @@ impl Starter {
             .as_ref()
             .err()
             .map(|error| io::Error::other(error.to_string()));
-        let mut held_by_each = HashMap::new();
         for (&number, worker) in &mut self.workers {
             // It is on its way out, and the reason for that is known.
             if self.killed_here.contains(&number) {
@@ -505,7 +501,6 @@ impl Starter {
             let Some(bytes) = held.bytes else {
                 continue;
             };
-            held_by_each.insert(number, bytes);
             if most_memory.as_ref().map_or(true, |most| bytes <= *most) {
                 continue;
             }
@@ -523,7 +518,6 @@ impl Starter {
                 }
             }
         }
-        self.held = held_by_each;
         if let Err(error) = self.bound_groups() {
             failed.get_or_insert(error);
         }
@@ -536,7 +530,7 @@ impl Starter {
             return Ok(());
         };
         groups
-            .bound(&self.held)
+            .bound()
             .map_err(|error| io::Error::other(format!("how much the workers may have: {error}")))
     }
 
@@ -878,7 +872,6 @@ impl Starter {
             .collect();
         for (number, status) in ended {
             self.workers.remove(&number);
-            self.held.remove(&number);
             let filled = self.groups.as_mut().and_then(|one| one.ended(number));
             let or_null = |code: Option<i32>| code.map_or("null".into(), |code| code.to_string());
             let (code, signal) = (or_null(status.code()), or_null(status.signal()));
@@ -962,6 +955,20 @@ impl Starter {
                 self.killed_here.insert(number);
             }
             worker.kill();
+        }
+    }
+
+    /// Nothing that this process has started for itself is left after that.
+    fn leave(mut self) {
+        self.kill_all();
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(seat) = self.seat {
+                seat.leave();
+            }
+            if let Some(groups) = self.groups {
+                groups.leave();
+            }
         }
     }
 

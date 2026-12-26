@@ -1151,6 +1151,8 @@ fills all it can, small programs in place of the three, 12 times with memory of 
 | without groups, Linux 6.8 | never | in 7 and 8 of 12 |
 | with groups, all three | never | never |
 
+A service that takes much more at once than that can still end, see the end of this section.
+
 **Whether you have it:** if not, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with the reason.
 Programs run all the same, as described above. If you can live with that, start Node with
 `--disable-warning=ISOTAPE_NO_MEMORY_GROUPS`.
@@ -1196,14 +1198,16 @@ memory is made of. All worker processes together may have what your service leav
 256 MiB.
 
 - **So a process that takes nearly everything ends earlier than without groups.** One program that had 448, 940 and 1932 MiB
-  in containers with 500, 1000 and 2000 before Linux ended it, had 380, 812 and 1684 with groups.
+  in containers with 500, 1000 and 2000 before Linux ended it, had 380, 816 and 1684 with groups.
 - **The reason tells the two apart.** "It wanted more memory than one process may have here" is about this process alone.
   "Often the system does that because no memory is left" means that all together had too much, though none of them more than
   it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
   ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.
 - **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
   processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
-  what it has, another tenant's process can end. Your service does not.
+  what it has, another tenant's process can end. And if your service itself takes more than that thirty-second part in that
+  time, while the worker processes have all they may, Linux chooses among all again: with 500 MiB and a service that took 200 at
+  once it ended the service in 3 of 76 tries, and without groups in 14 of 16.
 
 ### Whose runs are lost then, on Linux?
 

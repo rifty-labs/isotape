@@ -7,8 +7,10 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+
+use isotape_sandbox::close_inherited;
 
 use super::system::{Place, receive};
 use super::{Process, end_with, send_with};
@@ -110,6 +112,16 @@ fn sit(
         // Ctrl+C in a terminal goes to the service, which may want to finish.
         libc::setpgid(0, 0);
     }
+    // Such as ends of the pipes of others, which are on their way to the service: they are to close when the service closes them.
+    // Descriptor 3 and those before it have to be in use, see `Starter::command`.
+    let kept = [0, 1, 2, 3].map(|number| {
+        // SAFETY: the starter keeps these four open as long as it lives, and nobody closes the copies here.
+        unsafe { BorrowedFd::borrow_raw(number) }
+    });
+    let kept = [&kept[..], &[entry.as_fd(), socket.as_fd()]].concat();
+    // SAFETY: from here on this process uses no other descriptors, and no environment. It is a copy of one with one thread, and it
+    // ends without dropping what it does not use.
+    unsafe { close_inherited(&kept) }.map_err(|error| io::Error::other(error.to_string()))?;
     // Zero is whoever writes it. Before it is a worker, so that all a worker ever takes counts there.
     entry.write_all(b"0")?;
     let mut sort = [0];
