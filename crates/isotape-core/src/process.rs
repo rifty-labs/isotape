@@ -310,6 +310,12 @@ pub(crate) fn places() -> (usize, usize) {
     (RUNS.load(Ordering::Relaxed), LIMITS.load(Ordering::Relaxed))
 }
 
+/// Isolates that are there and whose program has ended.
+#[cfg(test)]
+pub(crate) fn leaving() -> isize {
+    LEAVING.load(Ordering::Acquire)
+}
+
 /// The program of an isolate that is there has ended.
 pub(crate) fn one_leaves() {
     LEAVING.fetch_add(1, Ordering::Relaxed);

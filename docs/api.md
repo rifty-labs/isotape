@@ -61,8 +61,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
-   * form is being made. Others wait. At least 1. Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, those whose compiled form
+   * is being made, and large ones whose memory is still being given back. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
@@ -280,8 +280,10 @@ again](#when-memory-runs-out).
   costs](memory.md#how-do-i-choose-maxprocesses). Programs that do not stop come on top here too: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
-  not toward `maxRuns`, or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant`
-  programs in memory, and all together can have more than `maxRuns`: [how
+  not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for one that held 16 MiB or more at
+  its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, 0.4 seconds
+  at the most that we have seen. So a tenant never has more than `maxRunsPerTenant` programs in memory, but for small
+  ones that are about to be gone, and all together can have more than `maxRuns`: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - If you run hostile code, lower `maxRuns`, `maxRunsPerTenant` and the limits of the runs to what your machine has, do
   not let one customer come under many names, and put [one limit around the service](#a-limit-around-your-service).
@@ -806,7 +808,8 @@ Whole numbers:
   stopped.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's
-  own background threads, which do most of the work of collecting garbage, are not in it.
+  own background threads, which do most of the work of collecting garbage, are not in it: [how much that can
+  be](memory.md#what-can-a-tenant-use-beyond-cpums).
 - **Host calls count toward `cpuMs`,** also what the program's thread does to wait and to read the answer. It reads it
   itself if it is the only run of its process, but never in `'shared-process'`. If it does, the copy of an answer of
   up to 16 KiB counts too. Of a longer one only the beginning can, up to as much; another thread copies the rest.
@@ -1313,6 +1316,10 @@ const result = await isotape.run({
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
+- **Equal calls at the same time** on one `Isotape` run the setup once: the others wait for its file. If there is none in
+  the end, since the setup failed or the file cannot be written, each of them runs the setup itself. Without
+  `cacheDirectory` each call runs its own setup, with a clock and randomness of its own: call `prepare` once, and give
+  the environment to all who need it. Several services that start together also run it once each.
 - With a file there, `prepare` starts no process. So if worker processes cannot start on this machine, it is the first
   `run` that says so.
 
@@ -1672,8 +1679,9 @@ export interface CloseOptions {
 - **Start.** Processes start when needed, and by default one [ahead of time](#processes-and-keepready). A worker process
   that waits for runs does not keep your service alive. A program that [has not stopped](#programs-that-do-not-stop)
   when its run ended does, until it stops or its process ends. So does the making of a [compiled
-  form](#calling-the-same-function-many-times), usually some milliseconds. `close()` does not wait for it, unless a run
-  does.
+  form](#calling-the-same-function-many-times), usually some milliseconds, and [the memory of a large
+  program](memory.md#when-is-the-place-of-a-run-free-again) until it is free. `close()` waits for none of these, unless a
+  run does.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. So your service starts a process only once. The starter never sees a
   program, an input or a result, stays until `close()`, and does not keep your service alive. If it ends, all its

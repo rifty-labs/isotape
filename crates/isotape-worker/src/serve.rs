@@ -733,9 +733,9 @@ impl Objects {
         match &self.file {
             // SAFETY: the service writes a place before it names it, and never makes the file shorter. It uses the place
             // again after it has read the end of the run, and `back` too if that says that the program did not stop. The worker
-            // says these after `Outlet::ended` and `Outlet::back` were called. A program that came to its result reads no value
-            // any more, also while its thread makes forms. All this is in docs/protocol.md, "The
-            // file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
+            // says these after `Outlet::ended` and `Outlet::back` were called. A program that has stopped reads no value any
+            // more, whatever it ended with, also while its thread makes forms or its isolate goes. All this is in
+            // docs/protocol.md, "The file", and nobody else writes to this pipe. Who else can write to the file is there too: no program can, and
             // other processes of the service's user are trusted not to.
             Some(file) => unsafe { value.file(file) },
             None => value,
@@ -859,6 +859,8 @@ mod tests {
         worker: &'static Worker,
         input: ManuallyDrop<PipeWriter>,
         output: ManuallyDrop<FrameReader<PipeReader>>,
+        /// The runs of which `back` was read.
+        back: Vec<u32>,
     }
 
     /// Calls again and again, whatever comes back.
@@ -877,6 +879,7 @@ mod tests {
                 worker,
                 input: ManuallyDrop::new(input),
                 output: ManuallyDrop::new(FrameReader::new(output)),
+                back: Vec::new(),
             };
             played.send(Kind::Hello, 0, &write_hello());
             played
@@ -914,6 +917,9 @@ mod tests {
                 if *byte < 0x80 {
                     break;
                 }
+            }
+            if header.kind == Kind::Back as u16 {
+                self.back.push(header.id);
             }
             (header.kind, header.id, number)
         }
@@ -1337,6 +1343,37 @@ mod tests {
                 said.recv().unwrap();
             }
         }
+    }
+
+    /// It keeps its place until its isolate is gone. The service may start the next one before that if there is another place.
+    #[test]
+    fn a_program_reads_itself_while_the_isolate_of_a_large_one_goes() {
+        let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut played = Played::new(false);
+        // Freeing so many blocks takes much longer than to start a small program, but a busy machine may do that late.
+        let large = "const all = Array.from({ length: 200_000 }, () => new Uint8Array(100));
+            export default async (_, { f }) => { for (;;) try { await f() } catch (e) { if (e.message[0] === 'x') return } }";
+        for run in (1..100).step_by(2) {
+            played.start(run, large);
+            let call = played.call_of(run);
+            // It has the turn at its end, or had it just before.
+            let call = played.until_it_reads(run, call);
+            played.send(Kind::Answer, run, &error_of(call, 100));
+            played.end_of(run);
+            played.start(run + 1, CALLS);
+            let call = played.call_of(run + 1);
+            played.until_it_reads(run + 1, call);
+            let was_there = !played.back.contains(&run);
+            played.send(Kind::Cancel, run + 1, &[]);
+            played.end_of(run + 1);
+            while !played.back.contains(&run) {
+                played.next();
+            }
+            if was_there {
+                return;
+            }
+        }
+        panic!("the isolate was always gone before");
     }
 
     /// Else it would do the work for others, on its own processor time.
