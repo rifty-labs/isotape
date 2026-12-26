@@ -227,10 +227,10 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     ] {
         lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
     }
-    // The runs beside it leave no room for the piece.
+    // V8 needs 768 MiB for this at once, and the runs beside it leave no room for that. With less it could go on until its time is over.
     let job = Job {
         wall_ms: LONG,
-        ..Job::script(ONE_PIECE)
+        ..Job::script("'\\u0400'.repeat(3 * 2 ** 27).indexOf('b')")
     };
     lost_beside(&[2048, 1024, 128], &job, OUT_OF_MEMORY).assert_limit("memory");
 }
@@ -246,13 +246,17 @@ fn a_leaked_program_keeps_what_it_wrote() {
     assert_eq!(report.stdout, b"before");
 }
 
-/// Flattening the string needs 256 MiB of heap in the middle of the write.
-const WRITE_TOO_LONG: &str = "isotape.write('stdout', 'before');
-    const long = 'ab'.repeat(2 ** 27), a = [];
-    for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
-    isotape.write('stdout', long)";
+/// Flattening the string needs so many MiB of heap in the middle of the write.
+fn write_too_long(mib: usize) -> String {
+    format!(
+        "isotape.write('stdout', 'before');
+        const long = 'ab'.repeat({mib} * 2 ** 19), a = [];
+        for (let i = 0; i < 55; i++) {{ a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }}
+        isotape.write('stdout', long)"
+    )
+}
 
-/// The runs beside it leave no room for the string, so V8 runs out of heap inside the write. The handler
+/// The runs beside it leave no room for the string, which is larger than what a program gets to stop in, so V8 runs out of heap inside the write. The handler
 /// for that takes the output too: a lock held by the write would hang the caller.
 #[test]
 fn running_out_of_heap_inside_a_write_ends_the_run() {
@@ -260,7 +264,7 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
         &[2048, 1024, 128],
         &Job {
             wall_ms: LONG,
-            ..Job::script(WRITE_TOO_LONG)
+            ..Job::script(&write_too_long(500))
         },
         OUT_OF_MEMORY,
     );
@@ -272,7 +276,7 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
 #[cfg(feature = "ptrcomp")]
 #[test]
 fn reaching_the_heap_limit_inside_a_write_stops_the_program_alone() {
-    let report = hostile(LONG, WRITE_TOO_LONG);
+    let report = hostile(LONG, &write_too_long(256));
     report.assert_limit("memory");
     assert!(report.stdout.starts_with(b"beforeabab"));
 }
