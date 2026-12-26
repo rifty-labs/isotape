@@ -20,7 +20,7 @@ the same processor, a commit without local changes, no `config.toml` for cargo b
 (such as `~/.cargo/config.toml`, or `.cargo/config.toml` above the repository), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
 agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
-scenarios, prints the table and writes it to `results/`. That takes well over 20 minutes; about 19 of them are the
+scenarios, prints the table and writes it to `results/`. That takes well over half an hour; about 29 minutes of it are the
 [pauses](#after-a-pause).
 
 ```sh
@@ -51,14 +51,15 @@ how many isolates were made for nothing. It works on any machine, so the times a
 `isotape-core` in the table of scenarios is without it, so that both sides do the same work. `isotape from Node` has it, as
 a service does: of runs that come right after each other some find one, and after a pause each does.
 
-### The first run of a new tenant
+### The first run of a new tenant from an environment
 
 ```sh
 cargo build --release -p isotape-worker
 node bench/new-tenant.ts target/release/isotape-worker
 ```
 
-A tenant that is new gets the process that stands ready. This says how long its first run takes from four prepared environments, with
+A tenant that is new gets the process that stands ready. How long its first run takes without an environment is in the
+[scenarios](#the-scenarios) `new-tenant` and `new-tenant-ready`. This says how long its first run takes from four prepared environments, with
 `keepReady: 'everything'`, which has them loaded there already, and with `'auto'`. It works on any machine, so the times are never valid.
 
 ## Read a line
@@ -133,6 +134,8 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted. There is a [pause](#after-a-pause) before each of the two |
 | `shared-bytes` | An array of 512 KiB of shared bytes made visible and one byte of it read, out of 64; and the unmapping, but not on the two lines that end with the result. Both sides call the program with them | The isolate and the pauses, as above; storing the bytes, once per process; the garbage collection V8 with its default flags starts when a run of the bare engine holds more than about 64 MiB of buffers; isotape avoids it |
 | `first-run` | Starting the process, V8 and isotape, up to the result of `1 + 1`. From Node: the first run of a new `Isotape`, which starts the process that starts workers, and then the worker. A service pays for the first of these once | The end of the process. From Node also the start of Node, which a service has behind it |
+| `new-tenant` | The first run of a tenant of an `Isotape` that has just run the first one of another, up to the result of `1 + 1`. No process is ready for it, so one is started, with V8, isotape and the sandbox. Bare V8 and `isotape-core` know no tenants: there it is a run in the process they have, so the overhead of `isotape from Node` is what a process of its own costs | The run of the other tenant, and the end of both processes |
+| `new-tenant-ready` | The same when the process for the next tenant is ready: with the default `keepReady` it starts when the first run of the one before is over. There is a [pause](#after-a-pause) before each run | The start of that process |
 
 Two more are measured only by `try` with their names, since they would make a full run far longer. So there are no valid
 figures of them; `check` runs them.
@@ -150,9 +153,11 @@ How long a run takes from Node depends on what came just before it. A worker pro
 - **`empty`, `function`, `snapshot`**: one run right after the other. The isolate made ahead is ready for some of the runs only. So the
   starts differ more from each other here, and the spread is larger. `bare V8 to its result` makes every isolate within its
   time here, so **the overhead of `isotape from Node` can come out too small**. That holds for every scenario
-  without a pause but `first-run`, for which none is made ahead. The fair comparison is the one after a pause.
+  without a pause but `first-run` and `new-tenant`, for which none is made ahead. The fair comparison is the one after a pause.
 - **`empty-after-pause`, `function-after-pause`**: a service with gaps between its runs. The isolate is ready, and the run does not wait
   for it.
+- **`new-tenant-ready`**: a service that gets a new tenant now and then. Before each run the engine for `isotape from Node` waits until the
+  process is ready, and 0.1 s more, in which that makes its isolate. That is on top of the pause that all sides have.
 
 `native-call` and `shared-bytes` subtract one run from another. There is a pause before each of the two, so that either
 both find an isolate ready or both make one, and it drops out of the difference.

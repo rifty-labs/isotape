@@ -122,7 +122,11 @@ impl<S: Side> Sampler<S> {
             program: make(&scenario.program),
             without: match &scenario.measure {
                 Measure::PerOperation { without, .. } => Some(make(without)),
-                Measure::Run | Measure::RunAfterPause | Measure::NewProcess => None,
+                Measure::Run
+                | Measure::RunAfterPause
+                | Measure::NewProcess
+                | Measure::NewTenant
+                | Measure::NewTenantAfterPause => None,
             },
             ended: None,
         }
