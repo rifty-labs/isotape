@@ -114,6 +114,14 @@ output fields and the number of calls in progress. A later write replaces that r
 The last of those calls to finish releases it. New arrivals cannot use it or keep it
 alive. A single call needs no such record. This handoff copies no state bytes.
 
+The record also keeps the build hash already computed for the file. If only the worker’s
+location changed, callers can check that hash after a failed read. With a byte-identical
+copy installed during a write, seven later callers saw no file and then two denied opens.
+On `081a4238`, the eight callers started two setups in eleven opens. They now start
+one setup in ten opens. Both runs hashed the original program and the copy once each.
+A different build still needs its own setup. When another write finished during the
+hash, all seven callers got the newer result. Cancellation during the hash ended all seven.
+
 A caller that saw a miss or shared a read failure still tries the saved file. If the
 open attempts fail, it can use the result of a write that overlapped the call, provided
 the worker and the latest write still match. Independent open errors alone do not
@@ -134,6 +142,10 @@ result. Main started three setups in 15 open attempts. On `e987ab4c` the eight c
 started eight setups. Now they start one and get the same result in eight separate output
 objects. On both PR revisions this took three opens in total with no file or a truncated
 file and four with an unreadable file.
+
+With a link at the state path and two permission errors on the replacement, eight callers
+ran three setups in 15 opens on main and eight setups in three opens on `081a4238`.
+Counting the link as a shared miss gives one setup in three opens without following it.
 
 When a new caller joined a failed retry after the local write, the two callers that
 had waited for the write kept its result. The later caller had to run setup after

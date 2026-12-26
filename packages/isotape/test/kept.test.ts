@@ -1096,7 +1096,9 @@ test("a state replaced by a link leaves one retry for the repaired file", time, 
 
 test("a lone waiter retries the repaired file after one read error", time, (t) => repairLink(t, 2));
 
-async function repairLink(t: TestContext, callers: number) {
+test("callers that shared a link error keep the local setup after two denied opens", time, (t) => repairLink(t, 8, 2));
+
+async function repairLink(t: TestContext, callers: number, errors = 1) {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });
   const request = { trustedCode: "console.log(Math.random())" };
@@ -1105,18 +1107,44 @@ async function repairLink(t: TestContext, callers: number) {
   renameSync(file, join(cacheDirectory, "old"));
   symlinkSync("old", file);
   const starts = watchStarts(t);
-  let failed = false;
+  let failed = 0;
   const { reads } = holdReads(t, callers, () => {
-    if (failed || starts.length === 0) return false;
-    failed = true;
+    if (failed === errors || starts.length === 0) return false;
+    failed++;
     return true;
   });
   const all = await Promise.all(Array.from({ length: callers }, () => isotape.prepare(request)));
   for (const env of all) env.release();
-  assert.ok(failed);
+  assert.equal(failed, errors);
   assert.equal(starts.length, 1);
   assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
   assert.equal(reads(), 3, "one open of the link and two of the replacement");
+}
+
+test("after a worker move the saved setup can still serve callers denied both opens", time, (t) => movedRepair(t, false));
+
+test("after a worker upgrade the saved setup cannot serve callers denied both opens", time, (t) => movedRepair(t, true));
+
+async function movedRepair(t: TestContext, upgrade: boolean) {
+  const { program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  const { writing, proceed } = pauseWrite(t);
+  const first = prepare();
+  await writing.promise;
+  renameSync(program, program + ".old");
+  if (upgrade) writeFileSync(program, "another build");
+  else copyFileSync(program + ".old", program);
+  let attempts = 0;
+  const { missed } = holdReads(t, 7, () => ++attempts === 2 || attempts === 3);
+  const next = Promise.all(Array.from({ length: 7 }, prepare));
+  await missed;
+  proceed.resolve();
+  assert.equal(await first, "set up");
+  const results = await next;
+  assert.ok(attempts >= 3);
+  assert.equal(results.filter((result) => result === "set up").length, upgrade ? 1 : 0);
+  assert.equal(await prepare(), "kept");
 }
 
 test("separate failed reads can still share a retry of the repaired file", time, async (t) => {

@@ -91,7 +91,7 @@ export class Keeper {
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
     /** Only calls in progress when we saved this file can use the result if reading it fails. */
-    saved?: Prepared & { worker: string; remaining: number };
+    saved?: Prepared & { worker: string; build: string; remaining: number };
     making?: Promise<string>;
     earlier?: Set<Promise<string>>;
   }>();
@@ -155,10 +155,10 @@ export class Keeper {
         const changed: boolean = beforeError !== null && before !== null && before !== beforeError;
         const canRetryAlone: boolean = writes !== initialWrites || (completed !== initialCompleted && (!afterError || changed));
         const saved = waitingForRepair && writes !== initialWrites ? pending.saved : undefined;
-        const useSaved = saved?.worker === worker.identity;
+        const sameWorker = saved?.worker === worker.identity;
         // A failed open on a missing file already spent one attempt. An ordinary
         // miss leaves both the open and its retry for the replacement.
-        const lastAttempt = useSaved && failedRead && failedRead.identity === undefined;
+        const lastAttempt = sameWorker && failedRead && failedRead.identity === undefined;
         const retryRead: Retry = lastAttempt ? "never" : canRetryAlone ? "once" : failedRead ?? "if shared";
         if (!afterError && retryRead === "if shared" && !this.#isCancelled && (pending.making || pending.earlier?.size)) {
           // Use the file that prompted the setup. If it could not be opened,
@@ -173,8 +173,13 @@ export class Keeper {
         // shared one. Either way, the original callers keep their setup.
         if (typeof found === "object") {
           if (found && !("failed" in found)) return found;
-          if (useSaved && pending.writes === writes && !this.#isCancelled) {
-            return { bytes: saved.bytes, output: { ...saved.output } };
+          if (saved && pending.writes === writes && !this.#isCancelled) {
+            // A moved worker can still have the same build. The file can be
+            // replaced and the pool can close while the program is being hashed.
+            const matches = sameWorker || saved.build === (worker.value ?? await this.#checkedBuild(worker));
+            if (matches && pending.writes === writes && !this.#isCancelled) {
+              return { bytes: saved.bytes, output: { ...saved.output } };
+            }
           }
           writesAtReadError = writes;
           if (found) {
@@ -301,7 +306,9 @@ export class Keeper {
       const info = pending?.writes !== joinedAt ? undefined : await lstat(file, { bigint: true }).catch(unlessGone);
       if (pending?.writes !== joinedAt || info === undefined) return { failed: true, identity: undefined };
       if (typeof retry === "object" && retry.identity === stateIdentityOf(info)) return retry;
-      if (!info.isFile() || this.#isCancelled) throw error;
+      if (this.#isCancelled) throw error;
+      // A link is a shared miss too. Never follow it or retry it as a file.
+      if (!info.isFile()) return { failed: true, identity: stateIdentityOf(info) };
       try {
         return await read(file, key, worker);
       } catch (again) {
@@ -329,14 +336,7 @@ export class Keeper {
     // The state is closed before hashing. If the worker cannot be read, the identity of
     // the state is still known and we have not used up a retry of the state read.
     if (found.head.worker !== worker.identity) {
-      let build = worker.value;
-      if (build === undefined) {
-        try {
-          build = await this.#build(worker);
-        } catch (error) {
-          if (!isOfSystem(error)) throw error;
-        }
-      }
+      const build = worker.value ?? await this.#checkedBuild(worker);
       if (build === undefined || found.head.build !== build) return source.identity;
     }
     if (source.used !== true && !this.#isCancelled) {
@@ -351,6 +351,16 @@ export class Keeper {
     try {
       return identityOf(await stat(this.#worker, { bigint: true }));
     } catch {
+      return undefined;
+    }
+  }
+
+  /** An unreadable program cannot confirm a hit, from disk or from a local write. */
+  async #checkedBuild(worker: WorkerBuild): Promise<string | undefined> {
+    try {
+      return await this.#build(worker);
+    } catch (error) {
+      if (!isOfSystem(error)) throw error;
       return undefined;
     }
   }
@@ -388,7 +398,7 @@ export class Keeper {
         // Replace the previous write even when the worker changed between setups.
         // A single caller already has the result and needs no copy.
         if (pending.calls > 1) {
-          pending.saved = { worker: head.worker, remaining: pending.calls, bytes: state, output: { ...head.output } };
+          pending.saved = { worker: head.worker, build: head.build, remaining: pending.calls, bytes: state, output: { ...head.output } };
         }
       });
       this.#lastWrite = written.catch(() => {});
