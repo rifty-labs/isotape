@@ -461,8 +461,11 @@ impl Running {
     pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
         let finish = self.control.finish();
         watchdog::forget(self);
-        if matches!(finish, Err(Late::Back)) {
-            self.is_awaited.store(true, Ordering::Relaxed);
+        match &finish {
+            Err(Late::Back) => self.is_awaited.store(true, Ordering::Relaxed),
+            // The process has to end, and what the run has sent can still wait here. So its part stays until then.
+            Err(Late::Lost) => std::mem::forget(self.place.hand_on()),
+            Ok(_) => {}
         }
         finish.ok()
     }
@@ -2717,6 +2720,8 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok(("leaving", 1)));
         assert_eq!(hears.recv(), Ok(("ended", 1)));
         assert!(lost.finish().is_none());
+        // Its thread came to its end after all. What it has sent can still wait, and the process has to end in any case.
+        drop(lost);
         assert_eq!(process::places().0, 1);
     }
 

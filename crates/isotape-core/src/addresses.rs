@@ -362,7 +362,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::control::Stop;
     use crate::malloc::{Account, PRETENDED_OF_POOL};
-    use crate::process::{Part, Place};
+    use crate::process::Place;
     use crate::run::tests::{is_alone, is_alone_with, running_with};
     use crate::{Limits, Lost, Outlet, Program};
 
@@ -1049,7 +1049,7 @@ pub(crate) mod tests {
             fn ended(&self, _: Vec<u8>) {
                 self.0.0.send("ended".into()).unwrap();
             }
-            fn back_with(&self, _: Part) {
+            fn back(&self) {
                 self.0.0.send("back".into()).unwrap();
             }
             fn broken(&self, violation: Violation) -> ! {
