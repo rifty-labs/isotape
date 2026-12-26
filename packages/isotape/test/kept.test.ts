@@ -541,6 +541,60 @@ test("when files can be written but never read, equal calls wait for only one se
   assert.equal(reads(), 2, "the initial read and one after the first setup");
 });
 
+test("a write during a failed reread cannot make a caller wait for another setup", time, async (t) => {
+  const service = keeper(t).start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  const { open } = files;
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let missed = Promise.withResolvers<void>();
+  let pause = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return open(path, ...more);
+    if (pause) {
+      pause = false;
+      paused.resolve();
+      await resume.promise;
+    }
+    setImmediate(missed.resolve);
+    throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+  });
+  const call = async () => {
+    missed = Promise.withResolvers<void>();
+    const began = Promise.withResolvers<void>();
+    const end = Promise.withResolvers<Prepared>();
+    let started = false;
+    const result = service.get(request, () => {
+      started = true;
+      began.resolve();
+      return end.promise;
+    });
+    await missed.promise;
+    return { began: began.promise, started: () => started, finish: () => end.resolve({ bytes, output }), result };
+  };
+  const first = await call();
+  const slow = await call();
+  const fast = await call();
+  first.finish();
+  await Promise.all([first.result, slow.began, fast.began]);
+  // Both fallbacks are running. The next caller waits for the last one that started.
+  const waiting = await call();
+  pause = true;
+  fast.finish();
+  await Promise.all([fast.result, paused.promise]);
+  slow.finish();
+  await slow.result;
+  const later = await call();
+  await later.began;
+  resume.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const started = waiting.started();
+  later.finish();
+  waiting.finish();
+  await Promise.all([later.result, waiting.result]);
+  assert.ok(started, "the caller had already waited for the fast setup");
+});
+
 test("equal calls still share a setup when the previous worker leaves no file", time, async (t) => {
   const { program, start, get } = keeper(t);
   const service = start();

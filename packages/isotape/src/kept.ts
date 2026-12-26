@@ -103,8 +103,7 @@ export class Keeper {
         if (found !== undefined) return found;
         // A file system can accept writes but fail every read. Wait for just one equal setup
         // in that case, or every caller would have to wait for all those ahead of it.
-        if (waited && pending.writes === writes) break;
-        if (pending.making !== undefined) {
+        if (!waited && pending.making !== undefined) {
           // A previous worker's setup says nothing about this one.
           if ((await pending.making) !== worker) continue;
           waited = true;
