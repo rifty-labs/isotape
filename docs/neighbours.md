@@ -604,8 +604,13 @@ whatever else waits on your event loop has its turn before your service reads on
 value is read in one go, so a high `valueBytes` lets one program hold your event loop for longer. As a hint, on GitHub's
 runners the slowest kinds, objects whose names or numeric keys are all different, took 3 to 5 ms for each MiB of
 `valueBytes`: about 40 ms for one value with the default, and by that seconds with 1 GiB. Several programs that send at
-the same time do not hold it for longer than one, but each of them, and your own, waits for the others. The output of a
-program becomes text in one go too, up to `outputBytes`.
+the same time do not hold it for longer than one, but each of them, and your own, waits for the others: about those 4 ms
+and one piece from each process that sends, each time. A piece has at most 64 KiB, but the last one of a large value
+takes as long as the whole value does. The output of a program becomes text in one go too, up to `outputBytes`.
+
+Of small messages only the time counts that isotape itself takes to read them. Your host functions run between them, and
+so does what Node does for each. So if many programs call a host function that computes before it returns, all of those
+calls that have come can hold your event loop one after another.
 
 In `'shared-process'` one thread sends the [calls](api.md#host-functions) of all programs that go on computing. It looks
 at them once a millisecond and waits for no program, so a tenant cannot keep back the calls of another. What it finds

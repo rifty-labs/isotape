@@ -837,12 +837,26 @@ test("what another service is still writing does not go, however little room the
   assert.equal(readdirSync(directory).length, 2);
   assert.ok(existsSync(unfinished));
   // Nobody has written there for a minute, or the clock was set back since.
-  for (const seconds of [-61, 61]) {
+  for (const seconds of [-61, 3600]) {
     writeFileSync(unfinished, bytes);
     const then = Date.now() / 1000 + seconds;
     utimesSync(unfinished, then, then);
     await get({ trustedCode: `${seconds}` });
     assert.ok(!existsSync(unfinished), `${seconds}`);
+  }
+  // It goes before any that is whole, also one that was not used for longer.
+  for (const file of readdirSync(directory)) rmSync(join(directory, file));
+  await get({ trustedCode: "whole" });
+  const [whole] = readdirSync(directory).map((file) => join(directory, file));
+  for (const seconds of [-120, 3600]) {
+    const now = Date.now() / 1000;
+    utimesSync(whole!, now - 600, now - 600);
+    writeFileSync(unfinished, bytes);
+    utimesSync(unfinished, now + seconds, now + seconds);
+    const next = keeper(t, { at, mostBytes: bytes.length * 2.5 });
+    await next.get({ trustedCode: `after ${seconds}` });
+    assert.deepEqual([existsSync(whole!), existsSync(unfinished)], [true, false], `${seconds}`);
+    for (const file of readdirSync(directory)) if (join(directory, file) !== whole) rmSync(join(directory, file));
   }
 });
 

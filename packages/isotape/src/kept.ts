@@ -168,9 +168,11 @@ export class Keeper {
       const info = await lstat(path).catch(unlessGone);
       if (!info?.isFile()) continue;
       const { size, mtimeMs: used } = info;
+      if (!name.endsWith(UNFINISHED)) files.push({ path, size, used });
       // In both directions: the clock may have been set back.
-      if (name.endsWith(UNFINISHED) && Math.abs(now - used) < WRITES_MS) bytes += size;
-      else files.push({ path, size, used });
+      else if (Math.abs(now - used) < WRITES_MS) bytes += size;
+      // Nobody will ever use it, so it goes before all that are whole.
+      else files.push({ path, size, used: 0 });
     }
     files.sort((one, other) => other.used - one.used);
     for (const { path, size } of files) {

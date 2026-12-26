@@ -58,14 +58,18 @@ type Read = (piece: Buffer, isOver: () => boolean) => Buffer | undefined;
 /**
  * Reads what comes from one pipe, and no longer than `TURN_MS` at a time together with all others. A piece that comes
  * after that waits, and its pipe with it. The first that waits is read first. A pipe goes behind the others once it has
- * taken `TURN_MS`: so one whose pieces take no time does not wait each time for all whose pieces take long.
+ * taken its share of `TURN_MS`: so one whose pieces take no time does not wait each time for all whose pieces take long,
+ * and when it does wait, the others together have about one turn and a piece each, not a whole turn each.
  */
 export class InTurn {
   readonly #pipe: Pipe;
   readonly #read: Read;
   #piece: Buffer | undefined;
-  /** How long its pieces took since it last went behind the others. */
-  #spent = 0;
+  /**
+   * How long its pieces took since it last went behind the others. A new one goes there when it first waits: otherwise
+   * one new process after another could keep a pipe waiting for ever.
+   */
+  #spent = TURN_MS;
 
   constructor(pipe: Pipe, read: Read) {
     this.#pipe = pipe;
@@ -111,7 +115,7 @@ export class InTurn {
   #wait(piece: Buffer): void {
     this.#piece = piece;
     this.#pipe.pause();
-    if (this.#spent < TURN_MS) waiting.unshift(this);
+    if (this.#spent < TURN_MS / (waiting.length + 1)) waiting.unshift(this);
     else {
       this.#spent = 0;
       waiting.push(this);

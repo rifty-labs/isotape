@@ -457,12 +457,13 @@ All of them come back whole, so code that has broken out of V8 can hide memory i
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
 
-**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`. A worker cannot be kept from starting
+**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`, and counts at most 64 runs. A worker cannot be kept from starting
 threads, and all processes and threads of the user, or of the container, count toward one number. When that is reached
 no worker of anybody starts. We count at most 87 in an honest worker beside its runs: 16 of V8, the first one, 6 of isotape, and 64 on which the isolate of a run
 that is over is still taken down, because the heap of a process has a place for so many. Each run needs one more. Threads for runs
 wait for the next one and do not end. The rest is there so that no honest worker comes near the bound. The service says
-`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less. On Linux the number stands in the file
+`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less, and never more than 64: so many have room in the
+heap of a process. On Linux the number stands in the file
 that is read for the memory. On macOS it takes one more call for each worker (`proc_pidinfo`). What stays open: between two looks a
 worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is
 refused, which ends that worker. Only a group of its own for each worker would rule that out (#183).
