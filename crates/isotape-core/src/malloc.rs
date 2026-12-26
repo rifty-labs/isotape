@@ -434,18 +434,18 @@ impl Account {
         if working <= STOP_AT {
             return false;
         }
-        // See `wants`: one of the two threads sees what the other has written.
-        fence(Ordering::SeqCst);
-        if self.wants.load(Ordering::Relaxed) {
-            return false;
-        }
         let left = self.left.load(Ordering::Relaxed);
         let part = if self.is_slow.load(Ordering::Relaxed) {
             PART_IF_SLOW
         } else {
             PART
         };
-        working.saturating_sub(left) >= left / part && !self.wants.swap(true, Ordering::Relaxed)
+        if working.saturating_sub(left) < left / part {
+            return false;
+        }
+        // See `wants`: one of the two threads sees what the other has written.
+        fence(Ordering::SeqCst);
+        !self.wants.load(Ordering::Relaxed) && !self.wants.swap(true, Ordering::Relaxed)
     }
 
     /// V8 has opened a page for C++ halves. On the thread of the program.
@@ -1300,7 +1300,7 @@ unsafe fn enter(owner: *const Account, address: usize, count: impl FnOnce(&Accou
 
 /// V8 is about to open a page for C++ halves, see [`cpp_heap`]. If a program runs on this thread, it is one of its own. Does not return if
 /// that is too much, as for a large block of `malloc`: V8 holds no lock here but one of the isolate. So one that takes little else is lost here,
-/// and not at a small block, for which there is [`SMALL_MORE`] and the limit that stays there.
+/// and not at a small block, for which there is [`SMALL_MORE`]. A limit stays, see [`LARGE`].
 pub(crate) fn page_opens(start: usize, bytes: usize) {
     let owner = admit(bytes);
     if owner.is_null() || start == 0 {

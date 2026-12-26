@@ -654,7 +654,8 @@ keep numbers or texts, and make the objects when it works with them.
   there it is lost past 512 MiB, like one that takes any other working memory.
 - **It does not hear that it has to stop while it collects,** and on a busy machine many such programs at once make that
   long. In `'shared-process'` this can [cost all tenants in the process their
-  process](neighbours.md#by-a-program-that-does-not-stop).
+  process](neighbours.md#by-a-program-that-does-not-stop). Close to the bound each new module of WebAssembly can have it
+  collect, too.
 - **For the 2 and 3 GiB of all programs together these pages do not count,** only the rest of such objects does. What [the whole
   process](api.md#a-whole-process-has-a-bound) may have includes them, as it includes all memory.
 
@@ -1099,9 +1100,11 @@ a busy machine or one with a single processor, the form can be made a run or a f
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
   small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more
   than 160 MiB of [working memory](#what-is-working-memory) then: V8 needs some for the form, and could not go on
-  without it. A program that always has more is compiled in each run, as if it were new. Nor is a form made while the
-  programs of the process fill more than half of the room for [machine code](#who-gets-the-room-for-machine-code); a
-  later run makes it then. A form that is there is used, whatever a run has on its heap.
+  without it. Objects that the program has dropped can still be in it, such as those of
+  [`Temporal`](#what-do-objects-of-temporal-take). A program that always has more is compiled in each run, as if it were
+  new. Nor is a form made while the programs of the process fill more than half of the room for [machine
+  code](#who-gets-the-room-for-machine-code); a later run makes it then. A form that is there is used, whatever a run has
+  on its heap.
 - **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the
   same text from others compile it each time, until you release that environment. If a text takes turns between two from
   the start, there may be no form.
