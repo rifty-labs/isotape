@@ -4,11 +4,7 @@ mod common;
 
 use std::sync::{Arc, mpsc};
 
-use common::{
-    Ended,
-    model::{self, Model},
-    small, try_run,
-};
+use common::{Ended, small, try_run};
 use isotape_core::{
     Answer, Error, Input, Limits, Lost, Outlet, Program, Run, SharedBytes, SharedBytesById,
 };
@@ -468,8 +464,8 @@ fn bytes_the_system_cannot_map_are_an_error_that_says_so() {
     );
     // The second has 20 MiB of text before them, which is on the heap by then: so its place is not free at once.
     let mut much = vec![10, 2];
-    let text = Model::String(vec![b'a'.into(); 20 << 20]);
-    much.extend(model::encode(&text, u32::MAX).unwrap());
+    let text = common::model::Model::String(vec![b'a'.into(); 20 << 20]);
+    much.extend(common::model::encode(&text, u32::MAX).unwrap());
     much.extend([12, 1]);
     let much = Input::in_message(&Arc::new(much), 0).shared_bytes(&by_id);
     for (input, clears_up) in [(array_of(&[1], &by_id), false), (much, true)] {
