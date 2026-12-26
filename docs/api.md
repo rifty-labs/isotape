@@ -144,6 +144,14 @@ What to choose for `keepReady`, and what it costs:
 | `'nothing'` | none: each tenant without a process waits for a start | none: each run makes its isolate and loads its environment itself | the machine has no room for one more process |
 | `'everything'` | one idle process, with one environment loaded | the same as with `'auto'`, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top. It stays until the process ends, unless [others need its place](memory.md#how-does-an-environment-stay-loaded) | nearly every run needs the same large environment |
 
+The idle process has one isolate ready too, without an environment and for the default `heapMiB` and `buffersMiB`. It
+takes 1.4 MiB of that process, as we measured. If the first run of a new tenant is like that, it need not make its own.
+If not, the isolate goes after that run. An environment that is loaded there takes its place.
+
+**Two kinds of service pay for that isolate and cannot use it:** one that sets a `heapMiB` or `buffersMiB` of its own
+for its runs, and one whose runs all start from a prepared environment. The 1.4 MiB are taken all the same, unless
+`'everything'` puts an environment in that place. That is [to change](https://github.com/rifty-labs/isotape/issues/404).
+
 With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever `keepReady` says. When the
 spare process starts and ends, and who gets it, is [there](neighbours.md#for-the-spare-process); what `'everything'` can
 take in all is [there](memory.md#what-does-keepready-everything-take).
@@ -190,13 +198,14 @@ For one worker process, with programs that use all they may, and the defaults:
 |---|---|---|---|---|
 | Heaps | `heapMiB` + 48 MiB for each run at once | 0.2 GiB | 1.4 GiB | 3.4 GiB |
 | Buffers | `buffersMiB` for each run at once | 0.1 GiB | 1 GiB | 2.5 GiB |
+| Output, and values on their way to your service | 2 × (`outputBytes` + `valueBytes`) for each run at once | 0.0 GiB | 0.1 GiB | 0.4 GiB |
 | [Working memory of V8](memory.md#what-is-working-memory) | 576 MiB for each run at once, and 3 GiB at most, with [one exception](memory.md#past-3-gib-of-working-memory) | 0.6 GiB | 3 GiB | 3 GiB |
 | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB | 0.5 GiB |
 | [Small blocks that threads keep](memory.md#what-are-the-small-blocks-that-threads-keep), with the memory around them | 31 MiB for each run at once, and 109 MiB for V8's own threads, on a Mac with an Apple chip 116 | 0.1 GiB | 0.3 GiB | 0.7 GiB |
 | All else: gaps that freed buffers leave, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB | 0.5 GiB |
-| **Together** | | **2.0 GiB** | **6.7 GiB** | **10.6 GiB** |
+| **Together** | | **2.0 GiB** | **6.9 GiB** | **11.0 GiB** |
 
-On a Mac with an Apple chip it is 1.8, 6.5 and 10.4 GiB.
+On a Mac with an Apple chip it is 1.8, 6.6 and 10.8 GiB.
 
 The line for small blocks counts the runs at work. In the default placement the threads of runs that have just ended,
 and of those that wait in the process for room, can keep such blocks too: for one tenant up to 870 MiB in all with the
@@ -216,7 +225,7 @@ grows by as much, so no run ends for these. Honest programs take far less: the l
 hostile ones. More: [What is in the sum for one process?](memory.md#what-is-in-the-sum-for-one-process)
 
 **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB`
-+ 79 MiB, 335 MiB with the defaults, and below six runs up to 576 MiB more:
++ 2 × (`outputBytes` + `valueBytes`) + 79 MiB, 353 MiB with the defaults, and below six runs up to 576 MiB more:
 
 - In the default placement there are at most `maxRunsPerTenant`, and never more than `maxRuns` or than
   [fit](#placement).
@@ -229,7 +238,7 @@ hostile ones. More: [What is in the sum for one process?](memory.md#what-is-in-t
   be there beside them.
 
 An example, a server with 8 GB, which can be as little as 7.4 GiB. 6 GiB are for the service and its workers, the rest
-is for the system. With `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 335 MiB +
+is for the system. With `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 353 MiB +
 4 × 576 MiB + 1.1 GiB = 4.7 GiB, which leaves 1.3 GiB for the service and all that comes on top. Here `maxRuns` and
 `maxRunsPerTenant` may be equal: in the default placement the one process belongs to one tenant at a time. The tenants
 then take turns with it, and a turn can last up to the `wallMs` of its runs, and longer if the process has to start or
@@ -256,7 +265,8 @@ again](#when-memory-runs-out).
 - In `'shared-process'`, once a process of all has come past its bound and the tenants have [processes of their
   own](neighbours.md#by-the-memory-of-the-process), all together can take
   `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default `maxRuns` of 32 that is 66 GiB, with 4 it is 10
-  GiB. That takes a hostile program in each process. For an honest one count `heapMiB` + `buffersMiB`, the process
+  GiB. The 1.8 GiB are for the default `outputBytes` and `valueBytes`: add twice what you raise them by. It takes a
+  hostile program in each process to reach that sum. For an honest one count `heapMiB` + `buffersMiB`, the process
   itself, and the working memory it needs, as a rule far below 100 MiB. If many hostile tenants attack with programs
   that do not stop, it can be [more](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks): 113
   GiB with the defaults, for the heaps and buffers alone.
@@ -812,6 +822,7 @@ Whole numbers:
   them is nearly full. And [the memory to plan for](#memory-to-plan-for) grows with both.
 - **`hostCalls`:** lower, if your functions return [large values](#host-functions).
 - **`valueBytes`:** higher only if results have to be larger: your service [decodes them](#values-and-your-event-loop).
+  [The memory to plan for](#memory-to-plan-for) grows by twice what you add here or to `outputBytes`, for each run.
 
 ### Memory of a program
 
@@ -910,7 +921,7 @@ too.
 ### A whole process has a bound
 
 The bound is what the table under [Memory to plan for](#memory-to-plan-for) adds up to for the runs that it has at that
-moment, and what you have given it. With the defaults that is 2.0 GiB for one run, 6.7 for 8 and 10.6 for 20. isotape
+moment, and what you have given it. With the defaults that is 2.0 GiB for one run, 6.9 for 8 and 11.0 for 20. isotape
 holds against it what the system says that the process has, whatever it is. If that is more, for two looks in a row,
 programs end with `'process-memory'`.
 
@@ -1427,6 +1438,7 @@ memory and fewer starts of processes.
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
 | [Working memory of V8](memory.md#what-is-working-memory), 2 GiB for a process, and [the bound of the whole process](#a-whole-process-has-a-bound) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | [Machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all in it, and each run has a part that is its own: one with more can end with `'process-memory'` because of another tenant's |
+| V8's list of the [functions that WebAssembly imports](#webassembly) | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports. The one that makes the list grow is [charged for the whole longer list](memory.md#others-had-a-part-in-it), up to 128 MiB, also if others filled it |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1537,8 +1549,8 @@ operating system, and side channels of the processor: see [the README](../README
 ### When memory runs out
 
 The [limits](#limits) hold in the worker process, and a program that has broken out of V8 can pass them. Honest runs can
-also need more together than there is, and the bound of one process, [6.7 GiB](#memory-to-plan-for) with the defaults,
-lies above half of the memory of a machine that has less than about 14 GiB (21 with `'shared-process'`): there the last
+also need more together than there is, and the bound of one process, [6.9 GiB](#memory-to-plan-for) with the defaults,
+lies above half of the memory of a machine that has less than about 14 GiB (22 with `'shared-process'`): there the last
 resort below can come first. Two things outside the worker process are a last resort then, and no limit to plan with:
 
 - **Linux ends worker processes before every other program,** the largest first, and as a rule your service stays, if
@@ -1613,7 +1625,7 @@ A newer version is not refused, but tried out:
 - **Once for each `Isotape`,** beside its first worker process: three short processes lock themselves in as a worker
   does, and each does one thing that is forbidden, a system call, a call to the Mach part of the kernel and a message to
   it. macOS has to refuse it and to end the process. Only the first run of an `Isotape` waits for that. That took [about
-  12 ms](memory.md#what-does-a-run-cost-in-detail) on one machine. The files of isotape must not be replaced while your
+  9 ms](memory.md#what-does-a-run-cost-in-detail) on one machine. The files of isotape must not be replaced while your
   service runs: worker processes that start later would be of the new version, which nobody has tried out.
 - **At each start of a worker process,** in it: that sockets are refused and that threads work.
 
@@ -1734,6 +1746,10 @@ It works as in a browser, with these differences:
   Attempts count: `WebAssembly.validate` as compiling, a module or an instance that failed, and those that are gone. The
   types of a module count each time it is compiled. A `WebAssembly.Tag` counts as 25 types, so a program that defines
   nothing else can make 1,008.
+- **All instances of a program together can have 65,536 imports**, of any kind. One instance more than fits is a
+  `RangeError` that says so, and those that failed or are gone count too. So a program can make 78 instances of a module
+  with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as sql.js has. The bound is
+  there for the [neighbours](neighbours.md#by-programs-that-work-together) in a process.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
@@ -1859,6 +1875,8 @@ run in that isolate. `wallMs` and `cpuMs` begin with the program, as always.
   large environment loaded too.
 - It is made when a run has ended, for a next run that is like the last two of its kind: with the same `heapMiB` and
   `buffersMiB`, and the same environment or none. Runs that always change get none.
+- The first run of a new tenant can find one too, in the [spare process](#processes-and-keepready): if it has the
+  default `heapMiB` and `buffersMiB` and no prepared environment.
 - **It helps a service with gaps between its runs, not a burst.** When many runs come to one process at once, nearly all
   make their own.
 - An environment that takes more than 64 MiB in memory, or of which isotape stores more than 32 MiB, is not loaded

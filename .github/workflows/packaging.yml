@@ -134,6 +134,9 @@ jobs:
         with:
           name: packages
           path: packages/packaging/dist
+      # Before all tests, so that a registry without an answer does not look like a package that cannot be installed.
+      - name: The images
+        run: packages/packaging/clean/run.sh fetch
       - run: packages/packaging/clean/run.sh
 
   # The systems that have no containers, and two without a worker, where the error has to say so.
