@@ -464,12 +464,13 @@ All of them come back whole, so code that has broken out of V8 can hide memory i
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
 
-**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`. A worker cannot be kept from starting
+**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`, and counts at most 64 runs. A worker cannot be kept from starting
 threads, and all processes and threads of the user, or of the container, count toward one number. When that is reached
 no worker of anybody starts. We count at most 87 in an honest worker beside its runs: 16 of V8, the first one, 6 of isotape, and 64 on which the isolate of a run
 that is over is still taken down, because the heap of a process has a place for so many. Each run needs one more. Threads for runs
 wait for the next one and do not end. The rest is there so that no honest worker comes near the bound. The service says
-`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less. On Linux the number stands in the file
+`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less, and never more than 64: so many have room in the
+heap of a process. On Linux the number stands in the file
 that is read for the memory. On macOS it takes one more call for each worker (`proc_pidinfo`). What stays open: between two looks a
 worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is
 refused, which ends that worker. Only a group of its own for each worker would rule that out (#183).
@@ -747,7 +748,45 @@ waits, so that calls made together are two writes if they may all be in flight a
 64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
 without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
-reads together wake their program once.
+reads together wake their program once, or twice if the program reads itself and one read of the pipe does not bring them
+all. After that the reader reads for a while.
+
+## Who reads the pipe in the worker
+
+A thread of its own reads all messages, the *reader*. To wake the program's thread for an answer takes it a third of the
+time of a small host call. So the program reads its answers itself while it waits, if it is the only run of its process.
+A run counts until its `ended`, not until the `back` that may follow.
+With `--shared-process` it never does.
+
+One thread at a time has the *turn*. Only that one touches the pipe, its buffer of 16 KiB, and what the messages have
+brought so far.
+
+| Who has the turn | Meanwhile | It ends |
+|---|---|---|
+| the reader, as at the start | it waits in `read` | It has read answers, and one read of the pipe brought each of them whole. If one did not, the reader goes on until that was so 16 times in a row. Nothing else is in the buffer, no message has come in part, and there is one run, which goes on: then nobody has it. That is said under the lock of the run, in one step with handing over the answer. In all other cases the reader goes on |
+| nobody | the program computes, and may wait again soon | The program waits: it has the turn, under the lock of its run too. Or the reader finds, after 250 µs, that the program has not waited meanwhile, or the run ends: the reader has it |
+| the program | it waits in `poll` for the pipe and for the *bell*, a pipe of the process to itself | see below |
+
+When `poll` returns, the program reads the pipe once if something is there. If that is nothing but whole answers for its own
+run, it takes them, by the same checks as the reader. Then nobody has the turn. But if something else is there, it has
+the reader's turn come and wakes it: part of a message, any other message, the end of the pipe or an error. The bytes stay
+in the buffer, so none is lost or read twice, and the reader gives the program the answers that came before them: it sees
+first whether a `cancel` came along.
+
+- **Who has other news for the program rings the bell**: a stop by any limit or by `cancel`, or that it is to collect its
+  garbage. That is under the lock of the run, and the program said under the same lock that it goes to `poll`. When it is
+  not there, it is woken as every waiting thread is.
+- **A program with a timer that is due** does not wait, but looks once whether an answer is there. Such a look does not
+  keep the reader away.
+- **A program never has the turn while its JavaScript runs.** So a thread that is lost there does not keep it, and a
+  message for others, such as a `cancel` or a `start`, lies in the pipe for half a millisecond at most, and what the system
+  takes to run a thread: the reader may begin its 250 µs anew once, if the program has waited in the first ones.
+- **Any other wait of the program is as without all this**: it sleeps, and the reader wakes it. So it is beside
+  another run, for a while after answers that one read did not bring whole, when no call waits for an answer, and on
+  macOS when a timer is due within a millisecond: `poll` cannot wait for less there. After such a wait the reader keeps
+  the turn until the program has waited for longer.
+
+Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
 
 ## The seam to V8
 

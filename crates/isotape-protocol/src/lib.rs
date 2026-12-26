@@ -14,7 +14,7 @@ mod value;
 mod wire;
 
 pub use error::{ReadError, Violation};
-pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, frames};
+pub use frame::{Frame, FrameReader, HEADER_BYTES, Header, MAX_PAYLOAD, READ_BYTES, frames};
 pub use message::{
     Answer, Code, Ended, ErrorText, HeapLimits, KeepReady, Kind, Limit, Outcome,
     PREPARE_OUTPUT_BYTES, PROTOCOL_VERSION, Prepare, SetupLimits, Start, TAKEN_STEP, ToWorker,
