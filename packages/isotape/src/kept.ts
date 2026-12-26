@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type BigIntStats, constants, type Stats } from "node:fs";
-import { lstat, mkdir, open, readdir, readlink, rename, stat, unlink } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readdir, readlink, rename, stat, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { badOption, IsotapeError } from "./errors.ts";
 import { inNoContext } from "./launch.ts";
@@ -59,7 +59,7 @@ export class Keeper {
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, ReturnType<typeof read>>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
-  readonly #pending = new Map<string, { calls: number; writes: number; making?: Promise<string> }>();
+  readonly #pending = new Map<string, { calls: number; changes: number; making?: Promise<string> }>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -92,17 +92,17 @@ export class Keeper {
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
-    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0 }));
+    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, changes: 0 }));
     pending.calls++;
     let ours: Promise<string> | undefined;
     let waited = false;
     try {
       for (;;) {
-        const { writes } = pending;
+        const { changes } = pending;
         const found = await this.#find(file, key, worker);
         if (found !== undefined) return found;
         // Read a replacement before waiting for a setup that might replace it again for another worker.
-        if (pending.writes !== writes) continue;
+        if (pending.changes !== changes) continue;
         // Writes can succeed while every read fails. Wait for only one setup of this worker.
         if (waited || pending.making === undefined) break;
         if ((await pending.making) !== worker) continue;
@@ -117,6 +117,8 @@ export class Keeper {
       pending.making = ours;
       return await made;
     } finally {
+      // Even if our write failed, a waiter needs a fresh look for another pool's file.
+      if (ours !== undefined && this.#reading.delete(file)) pending.changes++;
       if (--pending.calls === 0) this.#pending.delete(key);
       else if (ours !== undefined && pending.making === ours) delete pending.making;
     }
@@ -144,13 +146,20 @@ export class Keeper {
     if (this.#isCancelled) return undefined;
     try {
       let reading = this.#reading.get(file);
+      let source;
       if (reading === undefined) {
         reading = read(file).finally(() => {
           if (this.#reading.get(file) === reading) this.#reading.delete(file);
         });
         this.#reading.set(file, reading);
+        source = await reading;
+      } else {
+        // Another pool can replace the file while this pool still has its old handle open.
+        const [shared, info] = await Promise.all([reading, lstat(file, { bigint: true }).catch(unlessGone)]);
+        if (shared?.identity === (info && identityOf(info))) source = shared;
+        else if (!this.#isCancelled) source = await read(file);
       }
-      const found = await reading;
+      const found = source?.found;
       if (found === undefined || found.head.key !== key) return undefined;
       if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
       // The bytes stay private and never change. The service can change its copy of the output.
@@ -198,7 +207,7 @@ export class Keeper {
         await write(file, text, state);
         // A call waiting for this write must not join a read of the old file.
         this.#reading.delete(file);
-        this.#pending.get(head.key)!.writes++;
+        this.#pending.get(head.key)!.changes++;
       });
       this.#lastWrite = written.catch(() => {});
       return written;
@@ -240,34 +249,39 @@ export class Keeper {
   }
 }
 
-/** Undefined for one that is not whole, or that somebody else could have written or changed. */
-async function read(path: string): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {
+/** The identity of the file actually opened, even when its contents are unusable. */
+async function read(path: string) {
   // Something else may be there. No link is followed, and a pipe does not wait for a writer.
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(unlessGone);
+  if (file === undefined) return undefined;
   try {
-    const info = await file.stat();
-    const { size } = info;
-    if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
-    // What is checked are the bytes in memory, which V8 gets. The file may change.
-    const bytes = Buffer.allocUnsafeSlow(size);
-    const hash = createHash("sha256");
-    for (let at = 0; at < size; ) {
-      const { bytesRead } = await file.read(bytes, at, Math.min(PIECE, size - at), at);
-      if (bytesRead === 0) return undefined;
-      hash.update(bytes.subarray(Math.max(at, HASHED), Math.max(at + bytesRead, HASHED)));
-      at += bytesRead;
-    }
-    if (!bytes.subarray(0, MARK.length).equals(MARK)) return undefined;
-    if (!bytes.subarray(MARK.length, HASHED).equals(hash.digest())) return undefined;
-    const end = HEAD + bytes.readUInt32LE(HASHED);
-    const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
-    // It was used last now. If that cannot be written, it only goes earlier.
-    const now = new Date();
-    await file.utimes(now, now).catch(() => {});
-    return { head, state: bytes.subarray(end) };
+    const info = await file.stat({ bigint: true });
+    return { identity: identityOf(info), found: await contents(file, info) };
   } finally {
     await file.close();
   }
+}
+
+async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {
+  const size = Number(info.size);
+  if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
+  // What is checked are the bytes in memory, which V8 gets. The file may change.
+  const bytes = Buffer.allocUnsafeSlow(size);
+  const hash = createHash("sha256");
+  for (let at = 0; at < size; ) {
+    const { bytesRead } = await file.read(bytes, at, Math.min(PIECE, size - at), at);
+    if (bytesRead === 0) return undefined;
+    hash.update(bytes.subarray(Math.max(at, HASHED), Math.max(at + bytesRead, HASHED)));
+    at += bytesRead;
+  }
+  if (!bytes.subarray(0, MARK.length).equals(MARK)) return undefined;
+  if (!bytes.subarray(MARK.length, HASHED).equals(hash.digest())) return undefined;
+  const end = HEAD + bytes.readUInt32LE(HASHED);
+  const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
+  // It was used last now. If that cannot be written, it only goes earlier.
+  const now = new Date();
+  await file.utimes(now, now).catch(() => {});
+  return { head, state: bytes.subarray(end) };
 }
 
 /** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
@@ -308,8 +322,8 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
 }
 
 /** Nobody else could have written or read it. */
-function isPrivate({ uid, mode }: Stats): boolean {
-  return uid === process.geteuid!() && (mode & 0o077) === 0;
+function isPrivate({ uid, mode }: Stats | BigIntStats): boolean {
+  return Number(uid) === process.geteuid!() && (Number(mode) & 0o077) === 0;
 }
 
 /** Undefined if the file is not the one that `identity` stands for, or was written to meanwhile. */

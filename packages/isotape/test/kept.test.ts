@@ -453,21 +453,9 @@ test("a completed repair is visible to its waiting reader before another worker 
   const { writing, proceed } = pauseWrite(t);
   const repair = prepare();
   await writing.promise;
-  const paused = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const { open } = files;
-  let hold = true;
-  replaceInFiles(t, "open", async (path, ...more) => {
-    const handle = await open(path, ...more);
-    if (path === file && hold) {
-      hold = false;
-      paused.resolve();
-      await resume.promise;
-    }
-    return handle;
-  });
+  const read = holdFirst(t, file);
   const old = prepare();
-  await paused.promise;
+  await read.opened;
   proceed.resolve();
   assert.equal(await repair, "set up");
   writeFileSync(program, "new worker");
@@ -478,7 +466,7 @@ test("a completed repair is visible to its waiting reader before another worker 
     return finish.promise;
   });
   await began.promise;
-  resume.resolve();
+  read.resume();
   // The old reader can use the completed repair without waiting for the new worker.
   assert.equal(await old, "kept");
   finish.resolve({ bytes, output });
@@ -571,12 +559,7 @@ function holdReads(t: TestContext, callers: number, fail = false) {
   return { missed: missed.promise, reads: () => reads };
 }
 
-test("after a failed write, a waiting prepare uses the file another pool wrote", time, async (t) => {
-  const cacheDirectory = place(t);
-  const a = open(t, { cacheDirectory }).isotape;
-  const b = open(t, { cacheDirectory }).isotape;
-  const request = { trustedCode: "console.log(Math.random())" };
-  const starts = watchStarts(t);
+function failFirstWrite(t: TestContext) {
   const writing = Promise.withResolvers<void>();
   const fail = Promise.withResolvers<void>();
   const { readdir } = files;
@@ -588,6 +571,16 @@ test("after a failed write, a waiting prepare uses the file another pool wrote",
     await fail.promise;
     throw Object.assign(new Error("cannot make room"), { code: "EIO" });
   }) as typeof readdir);
+  return { writing, fail };
+}
+
+test("after a failed write, a waiting prepare uses the file another pool wrote", time, async (t) => {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
   const warnings = await warningsOf(async () => {
     const initial = a.prepare(request);
     await writing.promise;
@@ -604,6 +597,98 @@ test("after a failed write, a waiting prepare uses the file another pool wrote",
     for (const environment of [original, reused, later, saved]) environment.release();
   });
   assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+});
+
+/** Only the first read is held. Another pool can replace the file under its open handle. */
+function holdFirst(t: TestContext, file: string) {
+  const opened = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { open } = files;
+  let first = true;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path === file && first) {
+      first = false;
+      opened.resolve();
+      await resume.promise;
+    }
+    return handle;
+  });
+  return { opened: opened.promise, resume: resume.resolve };
+}
+
+test("a prepare begun after another pool replaced the file gets the new state", time, async (t) => {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const original = await a.prepare(request);
+  const file = fileIn(cacheDirectory);
+  const read = holdFirst(t, file);
+  const old = a.prepare(request);
+  await read.opened;
+  rmSync(file);
+  const replacement = await b.prepare(request);
+  const checked = Promise.withResolvers<void>();
+  const { stat } = files;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    setImmediate(checked.resolve);
+    return info;
+  }) as unknown as typeof stat);
+  const newer = a.prepare(request);
+  await checked.promise;
+  read.resume();
+  const [first, second] = await Promise.all([old, newer]);
+  assert.deepEqual(first.output, original.output);
+  assert.deepEqual(second.output, replacement.output);
+  for (const environment of [original, replacement, first, second]) environment.release();
+});
+
+test("a waiter retries after a failed write even with a stale read still open", time, async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    const initial = prepare();
+    await writing.promise;
+    const { open } = files;
+    const missed = Promise.withResolvers<void>();
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let reads = 0;
+    replaceInFiles(t, "open", async (path, ...more) => {
+      const handle = await open(path, ...more);
+      if (path !== file) return handle;
+      if (++reads === 1) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          setImmediate(missed.resolve);
+        };
+      } else if (reads === 2) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return handle;
+    });
+    const waiting = prepare();
+    await missed.promise;
+    const late = prepare();
+    await paused.promise;
+    assert.equal(await get(), "set up");
+    fail.resolve();
+    assert.equal(await initial, "set up");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    resume.resolve();
+    assert.equal(await waiting, "kept");
+    assert.equal(await late, "kept");
+  });
+  assert.equal(warnings.length, 1);
 });
 
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {

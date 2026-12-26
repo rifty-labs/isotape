@@ -1032,7 +1032,8 @@ hashing at the start of your service, and a slower first start.
   isotape also hashes that, 50 MB, once for each `Isotape`. It does so at every start until the state is made again:
   delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at a time.
 - **Overlapping reads.** When several calls of `prepare` on one `Isotape` read the same file at once, they
-  [read and hash it once](../bench/results/2026-12-26-warm-prepare.md). Each environment has its own output and can
+  [read and hash it once](../bench/results/2026-12-26-warm-prepare.md). A call joining the read checks the file
+  metadata and reads separately if it changed. Each environment has its own output and can
   be released separately. Shared state bytes stay in the service until the last environment using them is released
   and its runs have finished. A call after the read finishes reads the file again.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it

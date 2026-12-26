@@ -21,13 +21,18 @@ const request = readPrepareOptions({
   trustedCode: "globalThis.all = Array.from({ length: 750000 }, (_, i) => i + 0.5); console.log('ready');",
   limits: { heapMiB: 256, wallMs: 60_000, cpuMs: 60_000 },
 });
-const { open } = files;
+const { open, lstat } = files;
 try {
   (await pool.prepare(request)).release();
   const names = await files.readdir(cacheDirectory);
   assert.equal(names.length, 1);
   const file = join(cacheDirectory, names[0]!);
   console.log(`State file: ${(await files.stat(file)).size} bytes`);
+  let checks = 0;
+  files.lstat = ((...args: Parameters<typeof lstat>) => {
+    if (args[0] === file) checks++;
+    return lstat(...args);
+  }) as typeof lstat;
   let pieces = 0;
   let bytes = 0;
   files.open = async (path, ...more) => {
@@ -44,12 +49,12 @@ try {
   };
   syncBuiltinESMExports();
   for (const calls of [1, 16, 32]) {
-    pieces = bytes = 0;
+    checks = pieces = bytes = 0;
     const environments = await Promise.all(Array.from({ length: calls }, () => pool.prepare(request)));
     const buffers = new Set(environments.map((environment) => stateOf(environment)!.bytes.buffer));
     const retained = [...buffers].reduce((sum, buffer) => sum + buffer.byteLength, 0);
     const outputs = new Set(environments.map((environment) => environment.output));
-    console.log({ calls, pieces, bytes, buffers: buffers.size, retained, outputs: outputs.size });
+    console.log({ calls, checks, pieces, bytes, buffers: buffers.size, retained, outputs: outputs.size });
     assert.equal(outputs.size, calls);
     const [environment, ...others] = environments;
     for (const other of others) other.release();
@@ -59,6 +64,7 @@ try {
   }
 } finally {
   files.open = open;
+  files.lstat = lstat;
   syncBuiltinESMExports();
   await pool.close(true);
   await files.rm(cacheDirectory, { recursive: true });

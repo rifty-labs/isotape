@@ -13,9 +13,12 @@ The probe counts reads of the state file and sums the sizes of distinct backing 
 environments are live. It releases all but one and checks a run with the last. The number of reads depends on how
 many calls overlap. The file size depends on the worker and the file system.
 
+Each caller joining a read checks the current file with one `lstat` so it can notice a replacement by
+another pool. The probe counted 0, 15 and 31 such checks respectively, up from zero. A different file is
+read separately. The original read checks its open handle as before, now with full-size file numbers.
 Each pool with a cache adds a map, each read a promise for cleanup, and each hit a shallow copy of the output.
-Equal calls share one small record until the last one ends. It counts successful writes so a late reader can
-recognize that its file was replaced, even if the whole repair took place during the read.
+Equal calls share one small record until the last one ends. It tracks writes and reads set aside
+when a setup ends so a late reader can check for a replacement, even one from another pool.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
@@ -24,7 +27,7 @@ To repeat from the repository root, use the same worker with the old and new Typ
 ```sh
 cargo build --release -p isotape-worker
 before=$(mktemp -d)
-git archive 4f9bbbae packages/isotape | tar -x -C "$before"
+git archive a8f09b30 packages/isotape | tar -x -C "$before"
 mkdir "$before/bench"
 cp bench/warm-prepare.ts "$before/bench/"
 node "$before/bench/warm-prepare.ts" "$PWD/target/release/isotape-worker"
