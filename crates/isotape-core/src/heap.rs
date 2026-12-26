@@ -656,6 +656,7 @@ impl Claim {
         account
             .javascript
             .begin(slot, account.tenant(), self.heap_bytes);
+        mappings::begins(slot, account.tenant());
         if is_tight {
             spare::let_go();
         }
@@ -6706,7 +6707,7 @@ pub(crate) mod tests {
         assert_eq!(CHARGED.load(Ordering::Relaxed), before);
         // Else another tenant could stay for what is gone.
         #[cfg(feature = "ptrcomp")]
-        assert_eq!(mappings::of_program(program.slot), (0, 0));
+        assert_eq!(mappings::of_program(program.slot), 0);
     }
 
     /// What is free can be in pieces too small, also if it is enough in all. Without any it needs that rather than room on the heap.

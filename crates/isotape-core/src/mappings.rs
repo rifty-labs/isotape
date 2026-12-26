@@ -20,10 +20,10 @@
 //!
 //! What to do when they get short is in [`addresses`]: what the others have too many of counts there as if `malloc` had taken it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::malloc::{self, PIECE};
 use crate::run::Running;
@@ -111,9 +111,20 @@ pub(crate) fn go(count: usize) {
 /// By slot, what each program has that goes with it, but for its [heap](heap::mappings_of_programs). Not its larger buffers, which count for each alike,
 /// nor its shared bytes, which it has from the service. A little less if its isolate was made ahead.
 static OF_PROGRAMS: [AtomicIsize; heap::SLOTS] = [const { AtomicIsize::new(0) }; heap::SLOTS];
-/// By slot, those that each program has taken past the first mark and that do not go with it. They are why the process is near its end, whatever else a
-/// program has.
-static FOR_EVER: [AtomicUsize; heap::SLOTS] = [const { AtomicUsize::new(0) }; heap::SLOTS];
+/// By slot, the tenant of the program that has it, or had it last.
+static TENANTS: [AtomicU32; heap::SLOTS] = [const { AtomicU32::new(0) }; heap::SLOTS];
+/// What the programs of each tenant have taken past the first mark that does not go with them, also those that are gone. It is why the process is near its
+/// end, whatever else they have. Hardly any program begins that late, so there are few tenants.
+static FOR_EVER: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+fn for_ever() -> MutexGuard<'static, BTreeMap<u32, usize>> {
+    FOR_EVER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A program of this tenant has this slot from now on.
+pub(crate) fn begins(slot: usize, tenant: u32) {
+    TENANTS[slot].store(tenant, Ordering::Relaxed);
+}
 
 /// As [`come`], and `slot` is that of the program they are for, if there is one.
 pub(crate) fn come_for(slot: Option<usize>, count: usize) {
@@ -139,10 +150,12 @@ pub(crate) fn changes_for(slot: Option<usize>, was: usize, is: usize) {
     }
 }
 
-/// The program in this slot made `malloc` open a piece, past the first mark. It never gives that back.
+/// The program in this slot made `malloc` open a piece, past the first mark. It never gives that back. Only where no program can be lost: see
+/// [`malloc::uncounted`].
 pub(crate) fn takes_for_ever(slot: Option<usize>) {
     if let Some(slot) = slot {
-        FOR_EVER[slot].fetch_add(FOR_A_PIECE, Ordering::Relaxed);
+        let tenant = TENANTS[slot].load(Ordering::Relaxed);
+        *for_ever().entry(tenant).or_default() += FOR_A_PIECE;
     }
 }
 
@@ -154,10 +167,9 @@ pub(crate) fn are_of(slot: usize, count: usize) {
 /// Another program can have its slot from now on. Also as soon as its isolate is gone: else what is no longer there would seem to go soon.
 pub(crate) fn has_gone(slot: usize) {
     OF_PROGRAMS[slot].store(0, Ordering::Relaxed);
-    FOR_EVER[slot].store(0, Ordering::Relaxed);
 }
 
-/// If they are so short that a tenant has to go, stops all programs of the one that has the most, with what they took for ever. So who does nothing for it keeps its runs,
+/// If they are so short that a tenant has to go, stops all programs of the one that has the most, with what its programs took for ever. So who does nothing for it keeps its runs,
 /// though what there is stays near the mark: most of it can be what `malloc` keeps for ever. Returns whether to look again soon.
 pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
     // Else the programs of one tenant would end with another reason than all others, who go with them.
@@ -185,13 +197,12 @@ pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
         if account.is_leaving() || run.control.is_stopped() {
             goes += has;
         } else {
-            let for_ever = FOR_EVER[account.javascript.slot()].load(Ordering::Relaxed);
-            programs.push((account.tenant(), has + for_ever));
+            programs.push((account.tenant(), has));
         }
     }
     // Of programs that have ended, whose isolates are not gone yet.
     goes += have.iter().sum::<usize>();
-    let tenant = who_goes(&programs, goes, too_many);
+    let tenant = who_goes(&programs, &for_ever(), goes, too_many);
     for run in running {
         if tenant == Some(run.control.memory.tenant()) {
             run.control.memory.stop_for_all();
@@ -200,7 +211,7 @@ pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
     true
 }
 
-/// Of these programs the tenant that has the most, if there are `too_many` also without what `goes` anyway.
+/// Of these programs the tenant that has the most, with what is there `for_ever` of each, if there are `too_many` also without what `goes` anyway.
 ///
 /// But what goes takes its time, and the others grow meanwhile. So a third of the way to where all have to go, the next tenant does not wait for
 /// that any more. Else a few tenants that grow together would get there.
@@ -208,12 +219,18 @@ pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
 /// Not if that is no more than an equal part of what comes between the last two marks: at the first of these a program is refused all that can be
 /// refused, so with no more than that in all nobody gets the process to the last one. And nobody if there is only one, for then all others are its
 /// own.
-fn who_goes(programs: &[(u32, usize)], goes: usize, too_many: usize) -> Option<u32> {
+fn who_goes(
+    programs: &[(u32, usize)],
+    for_ever: &BTreeMap<u32, usize>,
+    goes: usize,
+    too_many: usize,
+) -> Option<u32> {
     const SHARED: usize = (addresses::ALL_GO - addresses::NO_MORE_BUFFERS) / PIECE * FOR_A_PIECE;
     const IN_TIME: usize = (addresses::ALL_GO - addresses::A_TENANT_GOES) / PIECE / 3 * FOR_A_PIECE;
     let mut tenants: HashMap<u32, usize> = HashMap::new();
     for (tenant, has) in programs {
-        *tenants.entry(*tenant).or_default() += has;
+        let of_tenant = tenants.entry(*tenant);
+        *of_tenant.or_insert_with(|| for_ever.get(tenant).copied().unwrap_or(0)) += has;
     }
     if too_many <= goes.min(IN_TIME) || tenants.len() < 2 {
         return None;
@@ -262,11 +279,10 @@ pub(crate) fn so_many_more_fit(more: isize) {
     ROOM.store(count() + more, Ordering::Relaxed);
 }
 
-/// What counts for the program in this slot, but for its heap: what goes with it, and what it took for ever.
+/// What goes with the program in this slot, but for its heap.
 #[cfg(all(test, feature = "ptrcomp"))]
-pub(crate) fn of_program(slot: usize) -> (isize, usize) {
-    let for_ever = FOR_EVER[slot].load(Ordering::Relaxed);
-    (OF_PROGRAMS[slot].load(Ordering::Relaxed), for_ever)
+pub(crate) fn of_program(slot: usize) -> isize {
+    OF_PROGRAMS[slot].load(Ordering::Relaxed)
 }
 
 /// The most that the process can have now, and how many of these are set aside for the process itself and for larger buffers that nobody has yet.
@@ -347,7 +363,7 @@ impl<const WORDS: usize> Shape<WORDS> {
     pub(crate) fn closes(&self, start: usize, end: usize) {
         self.is_cut_at(start);
         self.is_cut_at(end);
-        // A large object can be cut short there.
+        // A large object can be cut short there. V8 never closes the front of one and keeps the rest: its header is there.
         if start.is_multiple_of(heap::PIECE) {
             self.can_end_at(start / heap::PIECE);
         }
@@ -456,6 +472,8 @@ mod tests {
     #[test]
     fn the_tenant_with_the_most_goes_if_that_is_more_than_its_part() {
         let hostile = [(1, 300); 7];
+        let who_goes =
+            |programs: &[_], goes, too_many| who_goes(programs, &BTreeMap::new(), goes, too_many);
         let with = |other, goes| who_goes(&[&hostile[..], &[other]].concat(), goes, 100);
         // No program of the first has as many as that of the second.
         assert_eq!(with((2, 2_000), 0), Some(1));
@@ -471,6 +489,18 @@ mod tests {
         assert_eq!(who_goes(&[(1, 9_000), (1, 100)], 0, 100), None);
         // Nobody has much. An equal part is 1,536.
         assert_eq!(who_goes(&[(1, 1_000), (2, 1_536)], 0, 100), None);
+    }
+
+    /// Once for a tenant, however many programs it has. The third has none there any more, so nobody would go.
+    #[test]
+    fn what_a_tenant_took_for_ever_counts_with_what_its_programs_have() {
+        let programs = [(1, 100), (1, 100), (2, 2_000)];
+        let with = |of_the_first| {
+            let for_ever = BTreeMap::from([(1, of_the_first), (3, 9_000)]);
+            super::who_goes(&programs, &for_ever, 0, 100)
+        };
+        assert_eq!(with(1_790), Some(2));
+        assert_eq!(with(1_810), Some(1));
     }
 
     /// Else another tenant could have to go for it, or nobody.
@@ -527,12 +557,10 @@ mod tests {
                 let left = has() - had;
                 assert!(left < least / 4, "{left} of {more} are left: {make}");
             }
-            takes_for_ever(Some(slot));
-            assert_eq!(of_program(slot).1, FOR_A_PIECE);
             had_slot = slot;
         });
         // Another one can have the slot.
-        assert_eq!(of_program(had_slot), (0, 0));
+        assert_eq!(of_program(had_slot), 0);
     }
 
     /// Else a program could have a count far above what is there, and end the runs of all others with little.

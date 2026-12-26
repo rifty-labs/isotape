@@ -1321,22 +1321,8 @@ pub(crate) mod tests {
             return;
         }
         crate::bound_mappings(65_530);
-        let start = |tenant| {
-            let code = "export default async (_, { rests }) => {
-                await rests().catch(() => 0);
-                let gone = [];
-                for (let i = 0; i < 140; i++) gone.push(new ArrayBuffer(900_000));
-                gone = null;
-                return `${await rests().catch(() => 'still')} here`;
-            }";
-            let (says, said) = mpsc::channel();
-            let program = Program::new(code).tenant(tenant).host_function("rests");
-            let run = crate::start(program, Says(says)).unwrap();
-            assert_eq!(said.recv().unwrap(), "call 1");
-            (run, said)
-        };
-        let other = start(1);
-        let hostile = [(); 4].map(|()| start(2));
+        let other = fills_malloc_after_a_rest(1);
+        let hostile = [(); 4].map(|()| fills_malloc_after_a_rest(2));
         pretend(NO_MORE_RUNS);
         for (run, said) in &hostile {
             run.answer(1, crate::Answer::Failed);
@@ -1362,6 +1348,65 @@ pub(crate) mod tests {
         let _ = other.1.iter().find(|said| said == "call 2").unwrap();
         other.0.answer(2, crate::Answer::Failed);
         let said = other.1.recv().unwrap();
+        assert!(said.contains("still here"), "{said}");
+    }
+
+    /// A program that keeps nothing. It rests before, and once more after it.
+    fn fills_malloc_after_a_rest(tenant: u32) -> (crate::Run, mpsc::Receiver<String>) {
+        let code = "export default async (_, { rests }) => {
+            await rests().catch(() => 0);
+            let gone = [];
+            for (let i = 0; i < 140; i++) gone.push(new ArrayBuffer(900_000));
+            gone = null;
+            return `${await rests().catch(() => 'still')} here`;
+        }";
+        let (says, said) = mpsc::channel();
+        let program = Program::new(code).tenant(tenant).host_function("rests");
+        let run = crate::start(program, Says(says)).unwrap();
+        assert_eq!(said.recv().unwrap(), "call 1");
+        (run, said)
+    }
+
+    /// Else those that fill `malloc` could end by themselves, and one more of their tenant would have a neighbour go for that.
+    #[test]
+    fn what_ended_programs_took_of_the_rest_counts_for_those_of_their_tenant() {
+        if !is_alone(
+            "addresses::tests::what_ended_programs_took_of_the_rest_counts_for_those_of_their_tenant",
+        ) {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let other = fills_malloc_after_a_rest(1);
+        let rests = fills_malloc_after_a_rest(2);
+        let hostile = [(); 4].map(|()| fills_malloc_after_a_rest(2));
+        pretend(NO_MORE_RUNS);
+        for (run, said) in &hostile {
+            run.answer(1, crate::Answer::Failed);
+            let _ = said.iter().find(|said| said == "call 2").unwrap();
+        }
+        // Only now: else the next would get what the one before it gave back.
+        for (run, said) in hostile {
+            run.answer(2, crate::Answer::Failed);
+            drop(run);
+            let last = said.iter().last().unwrap();
+            assert!(last.contains("still here"), "{last}");
+        }
+        {
+            let _it_cannot_look = crate::watchdog::lock_for_tests();
+            let slot = other.0.0.control.memory.javascript.slot();
+            mappings::come_for(Some(slot), 1_600);
+            mappings::so_many_more_fit(300);
+            pretend(A_TENANT_GOES + 64 * PIECE);
+        }
+        mappings::come(1);
+        let said = (rests.1.iter()).find(|said| said.starts_with("ended"));
+        let said = said.unwrap();
+        assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+        other.0.answer(1, crate::Answer::Failed);
+        let _ = other.1.iter().find(|said| said == "call 2").unwrap();
+        other.0.answer(2, crate::Answer::Failed);
+        let said = other.1.iter().find(|said| said.starts_with("ended"));
+        let said = said.unwrap();
         assert!(said.contains("still here"), "{said}");
     }
 

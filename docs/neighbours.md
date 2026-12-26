@@ -475,8 +475,11 @@ together: then one of these tenants went after the other.
 - *A neighbour that has the most itself goes first,* though others have brought the process there. All programs of the
   tenant count together, and it goes if they have more than an equal part of 3,072 mappings. With two tenants that is
   1,536, with 32 it is 96. A program with ordinary work has a hundred or two. So beside many tenants an honest one can be
-  the one that goes. What others took of `malloc` since the process takes no more runs counts for them, but not what they
-  took before.
+  the one that goes. What others took of `malloc` since the process takes no more runs counts for them, also when
+  they have ended, but not what they took before.
+- *Pieces of `malloc` count for the program that opens them,* as above, also if others use the rest. With buffers of
+  680 KB, of which two fit in a piece, we let a neighbour open 263 of 273 pieces, though the others made more buffers
+  than it did. That alone is 1,578 mappings.
 - *If programs of many tenants grow at the same moment,* all can still end before enough of them have stopped.
 - *One call of V8's own code cannot be stopped half way.* If all programs of a tenant make very much in such a call at the
   same moment, as with `JSON.parse`, they can come nearer to the end than anything else we have seen.

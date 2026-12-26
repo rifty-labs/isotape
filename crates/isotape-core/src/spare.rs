@@ -979,9 +979,9 @@ pub(crate) mod tests {
         }
         let spare = isolate::for_no_run(|| Spare::make(about_to_make_one())).unwrap();
         let share = heap::tests::share(64 << 20, heap::Held::default());
-        assert_eq!(mappings::of_program(share.slot()).0, 0);
+        assert_eq!(mappings::of_program(share.slot()), 0);
         let given = spare.give_to(&share);
-        let has = mappings::of_program(share.slot()).0;
+        let has = mappings::of_program(share.slot());
         // A segment of each of the three at least.
         assert!(has >= 3 * 2, "{has}");
         drop(given);
