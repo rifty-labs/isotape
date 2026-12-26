@@ -19,8 +19,8 @@ It needs one of
   Alpine has another C library and does not work, with `gcompat` neither. Docker's default settings are enough;
 - **macOS 15.8** or newer on Apple silicon;
 
-and Node 24 from 24.14.1 on, or 25.8.2 or newer. With an older Node a program can choose strings that make your
-service slow (CVE-2025-27209, CVE-2026-21717), so `new Isotape()` refuses it.
+and Node 24 from 24.14.1 on, or 25.8.2 or newer. In some older versions a program can choose strings that make
+your service slow (CVE-2025-27209, CVE-2026-21717), and isotape is not tested on the others, so `new Isotape()` refuses them.
 
 There is no compiler, no install script and no download but from your registry. The worker comes in a package of its own
 for each system. It takes about 50 MB: 40 for V8, the JavaScript engine of Chrome and Node, 11 for its tables of languages
@@ -342,13 +342,14 @@ Chrome.
 - How memory is counted, and why a run ended: [`docs/memory.md`](docs/memory.md).
 - How to report a hole: [`SECURITY.md`](SECURITY.md).
 
-The goal of the project is in [`GOAL.md`](GOAL.md), the state of the work in
+The goal of the project is in [`GOAL.md`](GOAL.md), the stages of the work in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), the rules for coding agents in [`AGENTS.md`](AGENTS.md). `prototype/`
-holds the experiment this grew from; it is not the product. MIT license.
+in the repository holds the experiment this grew from; it is not the product. MIT license.
 
 ## Build and test
 
-Needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer (in
+This is for a checkout of [the repository](https://github.com/rifty-labs/isotape); the npm package has none of these files.
+It needs linux-x64 with glibc or macOS 15.8 or newer on Apple silicon, [rustup](https://rustup.rs), Node 24.14.1 or newer (in
 the 25 line 25.8.2) and pnpm. The first build downloads [our V8](docs/v8-bump.md#our-own-build-of-v8), about 40 MB; no C++ compiler builds it. The first
 `pnpm test` downloads its sources, about 32 MB. The tests run
 hostile programs, on macOS too in the worker with its sandbox; those of `isotape-core` have none, so on a

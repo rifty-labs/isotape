@@ -29,7 +29,8 @@ export function withLinksOutside(text: string, document: string, packed: readonl
 
 /** The links of a packed document to files of this repository at another place than `commit`, such as `main`. */
 export function linksToOtherCommits(text: string, commit: string): string[] {
-  const links = text.match(/https:\/\/github\.com\/rifty-labs\/isotape\/(?:blob|tree|raw)\/[^)\s"'>]+/g) ?? [];
-  const right = [`${GITHUB}/${commit}/`, ...ALWAYS_NEWEST.map((file) => `${GITHUB}/main/${file}`)];
-  return links.filter((link) => !right.some((start) => link.startsWith(start)));
+  // Whatever the server is called, and `blame` and `commits` too. What is no file has no commit.
+  const links = text.match(/https?:\/\/[^/\s]+\/rifty-labs\/isotape\/(?!(?:issues|pull|releases|security)\b)[^)\s"'>]+/g) ?? [];
+  const newest = ALWAYS_NEWEST.map((file) => `${GITHUB}/main/${file}`);
+  return links.filter((link) => !link.startsWith(`${GITHUB}/${commit}/`) && !newest.includes(link.replace(/#.*/, "")));
 }

@@ -13,9 +13,9 @@ The two are optional dependencies of the first, in exactly its version. A packag
 `binary.ts` looks for the worker and refuses, by name, a system without one (`ISOTAPE_UNSUPPORTED_PLATFORM`) and a
 package that is missing, of another version, or may not be executed (`ISOTAPE_BROKEN_INSTALL`).
 
-The first has the README and `docs/` that a user needs. A link from them to another file here leads to that file in the
-commit the package is made from, so that it fits the version one has. Only `SECURITY.md` is always the newest.
-`release-files.ts` fails on any other.
+The first has the README and `docs/` that a user needs. A link from them to a file that is not in the package leads
+to that file in the commit the package is made from, so that it fits the version one has. Only `SECURITY.md` is always the
+newest. `release-files.ts` fails on a link to any other place in the files of this repository.
 
 `packages/packaging` makes them, and publishes nothing.
 
@@ -158,7 +158,8 @@ the protection of `main` in step 3 are done, nothing else, and no name is reserv
 9. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
    first version to npm, with provenance, and you approve it. Then a last pull request: the first paragraph of `SECURITY.md`
    says which version gets the fixes, in place of "There is no release of isotape yet", and here and in `release.yml` it no longer says
-   that nothing is published and that `hand-in` is off.
+   that nothing is published, that no name is reserved and that `hand-in` is off. What is marked as not tried or not seen yet
+   says what came of it: `npm trust` in step 6, and reading the environment in `hand-in`.
 
 ### Who could publish without that
 

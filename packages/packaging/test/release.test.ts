@@ -60,10 +60,13 @@ test("the main package has its documents, and no link in them leads to a file th
 test("no document of a release links to this repository as it is on main, or in another commit", () => {
   const github = "https://github.com/rifty-labs/isotape";
   const withLink = (link: string) => faults("isotape", main, { ...DOCUMENTS, "docs/memory.md": `[a](${link})` });
-  for (const place of ["blob/main/GOAL.md", "tree/main/bench", "blob/9b7c1e49/GOAL.md", `blob/${COMMIT}0/GOAL.md`]) {
-    assert.equal(withLink(`${github}/${place}`), `docs/memory.md of isotape links to ${github}/${place}, and the package is made from ${COMMIT}`);
+  const wrong = (link: string) => `docs/memory.md of isotape links to ${link}, and the package is made from ${COMMIT}`;
+  for (const place of ["blob/main/GOAL.md", "tree/main/bench", "blame/main/GOAL.md", "blob/main/SECURITY.md5", "blob/9b7c1e49/GOAL.md", `blob/${COMMIT}0/GOAL.md`]) {
+    assert.equal(withLink(`${github}/${place}`), wrong(`${github}/${place}`));
   }
-  for (const right of [`blob/${COMMIT}/GOAL.md#v8`, "blob/main/SECURITY.md", "issues/101", ""]) assert.equal(withLink(`${github}/${right}`), "");
+  const raw = "https://raw.githubusercontent.com/rifty-labs/isotape/main/GOAL.md";
+  assert.equal(withLink(raw), wrong(raw));
+  for (const right of [`blob/${COMMIT}/GOAL.md#v8`, "blob/main/SECURITY.md#report-a-hole", "issues/101", ""]) assert.equal(withLink(`${github}/${right}`), "");
 });
 
 test("the list of what is in a worker names V8 by its own version, which programs that know its holes look for", () => {
