@@ -108,6 +108,20 @@ pub(crate) fn of(module: &[u8], types: &mut impl Hasher) -> Size {
     size
 }
 
+/// How many imports a module has that V8 has accepted. V8 takes no more than the section says: see the test
+/// `v8_takes_no_groups_of_imports`.
+pub(crate) fn imports(module: &[u8]) -> usize {
+    let mut rest = Reader(module.get(8..).unwrap_or_default());
+    while let Some(id) = rest.byte() {
+        let Some(len) = rest.number() else { break };
+        let section = rest.take(len as usize);
+        if id == IMPORTS {
+            return Reader(section).number().unwrap_or(0) as usize;
+        }
+    }
+    0
+}
+
 /// V8 makes tables from the names of functions and from hints for the compiler. Others, such as
 /// what debuggers need, stay bytes.
 fn custom(section: &[u8]) -> usize {
@@ -318,6 +332,17 @@ mod tests {
             (TYPES, b"\x5f\x00\x5f\x00\x5f\x00"),
         ]);
         assert_ne!(known_as(&whole), known_as(&cut));
+    }
+
+    #[test]
+    fn imports_are_found_behind_other_sections() {
+        let types: (u8, &[u8]) = (TYPES, b"\x01\x60\x00\x00");
+        let imports_of = |sections: &[(u8, &[u8])]| imports(&module(sections));
+        assert_eq!(imports_of(&[]), 0);
+        assert_eq!(imports_of(&[types, (FUNCTIONS, b"\x01\x00")]), 0);
+        let long = [&b"\x01x"[..], &[IMPORTS; 200]].concat();
+        let two = [(CUSTOM, &long[..]), types, (IMPORTS, b"\x80\x02\x00")];
+        assert_eq!(imports_of(&two), 256);
     }
 
     #[test]
