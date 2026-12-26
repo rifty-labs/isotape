@@ -258,9 +258,12 @@ fn add_up_to(count: &AtomicUsize, more: usize, limit: usize) -> bool {
 /// An allocator for one isolate that writes down what buffers there are, freed ones too.
 pub(crate) fn measuring(measured: Arc<Measured>) -> v8::UniqueRef<v8::Allocator> {
     unsafe extern "C" fn allocate(measured: &Measured, len: usize) -> *mut c_void {
-        let mut buffers = (measured.buffers.lock()).unwrap_or_else(PoisonError::into_inner);
-        buffers.add(len);
-        measured.budget.allocate(len, true)
+        let data = measured.budget.allocate(len, true);
+        if !data.is_null() {
+            let mut buffers = (measured.buffers.lock()).unwrap_or_else(PoisonError::into_inner);
+            buffers.add(len);
+        }
+        data
     }
     unsafe extern "C" fn free(measured: &Measured, data: *mut c_void, len: usize) {
         // SAFETY: as in `bounded`.

@@ -561,6 +561,7 @@ pub(crate) mod tests {
         for (count, len, may) in [
             (64, LARGE, true),
             (65, LARGE, false),
+            (65, 960 << 10, false),
             (16_384, 1, true),
             (16_385, 1, false),
             (48, SMALL, true),
@@ -575,11 +576,15 @@ pub(crate) mod tests {
             }
             assert_eq!(ended[0], 7, "{count} of {len}");
             let why = String::from_utf8_lossy(&ended);
-            let (large, small) = if len == LARGE { (count, 0) } else { (0, count) };
+            let (large, small) = if len >= 960 << 10 {
+                (count, 0)
+            } else {
+                (0, count)
+            };
             let kib = (small * len).div_ceil(1024);
             assert!(
                 why.contains(&format!(
-                    "too many ArrayBuffers: {large} of more than 960 KiB, and {small} smaller ones with {kib} KiB"
+                    "too many ArrayBuffers: {large} of 960 KiB or more, and {small} smaller ones with {kib} KiB"
                 )),
                 "{why}"
             );

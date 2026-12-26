@@ -7,7 +7,7 @@
 //!
 //! - from [`NO_MORE_RUNS`] on the process takes no more runs, and it is replaced when those that are there have ended;
 //! - from there to [`NO_MORE_BUFFERS`] is for the programs that are still there, for each the same [part](part_of_the_rest). Whoever has
-//!   used up its own gets no more such buffers, and the others do not notice;
+//!   used up its own gets no more such buffers. A piece counts for the program that opens it, also if others use the rest;
 //! - the rest is for V8 itself and for the service, whose blocks nobody can refuse. If it comes to [`ALL_GO`], the programs have
 //!   to stop, with the limit for the memory of the process.
 //!
@@ -51,8 +51,8 @@ thread_local! {
     static REFUSES_NOBODY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. That is
-/// no more than its program could have anyway, see [`OfAState`]. No code of a program runs in `body`.
+/// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. What that
+/// can take is bounded by [`OfAState`]. No code of a program runs in `body`.
 pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
     struct Before(bool);
     impl Drop for Before {
@@ -64,14 +64,15 @@ pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
     body()
 }
 
-/// The most that a state may have, which is checked when it is made. So it takes no more than its program can have in any case: of the larger
+/// The most that a state may have, which is checked when it is made. So what counts for it is no more than its program can have in any case: of the larger
 /// ones the [`FEW`], of the others its part, also beside 63 programs. It is loaded before its program can take anything.
 const MOST_SMALL: usize = 16 * 1024;
 const MOST_SMALL_BYTES: usize = 24 << 20;
 /// V8 has blocks of its own for each buffer, however small: we measured 226 bytes for one with a single byte, that one included.
 const FOR_EACH: usize = 256;
 
-// Buffers of all sizes together take less than twice their bytes, with what stays unused at the end of a piece.
+// Buffers of all sizes together take about twice their bytes at most, with what stays unused at the end of a piece. So much counts for the
+// program when its state is loaded.
 const _: () = assert!(
     MOST_SMALL * FOR_EACH + 2 * MOST_SMALL_BYTES <= (NO_MORE_BUFFERS - NO_MORE_RUNS) / heap::SLOTS
 );
@@ -109,8 +110,8 @@ impl OfAState {
             return Ok(());
         }
         Err(format!(
-            "The setup left too many ArrayBuffers: {large} of more than 960 KiB, and {small} smaller ones with {} KiB together. An \
-             environment can have {FEW} of more than 960 KiB, and {MOST_SMALL} smaller ones with {} KiB together. Make one large \
+            "The setup left too many ArrayBuffers: {large} of 960 KiB or more, and {small} smaller ones with {} KiB together. An \
+             environment can have {FEW} of 960 KiB or more, and {MOST_SMALL} smaller ones with {} KiB together. Make one large \
              ArrayBuffer instead, and cut it into parts: `new Uint8Array(buffer, offset, length)`.",
             small_bytes.div_ceil(1024),
             MOST_SMALL_BYTES / 1024,
@@ -127,7 +128,7 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
         // The hot path: that was four loads. `Budget::allocate` has one more.
         return malloc::block_or_null(len, is_zeroed);
     }
-    let block = allocate_of_the_rest(taken, || malloc::block_or_null(len, false));
+    let block = allocate_of_the_rest(taken, len, || malloc::block_or_null(len, false));
     if is_zeroed && !block.is_null() {
         // Here and not above, so that nobody has to wait for it.
         // SAFETY: `len` bytes that are ours, and nobody else knows them yet.
@@ -151,7 +152,11 @@ pub(crate) unsafe fn free(taken: &Taken, data: *mut c_void, len: usize) {
 }
 
 #[cold]
-fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mut c_void {
+fn allocate_of_the_rest(
+    taken: &Taken,
+    len: usize,
+    get: impl FnOnce() -> *mut c_void,
+) -> *mut c_void {
     /// One after the other: else what one takes would count for all that ask at the same moment, and one program could use up the
     /// parts of the others. No program is lost in here, see [`malloc::uncounted`].
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -171,6 +176,11 @@ fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mu
     }
     let before = malloc::pool_kept();
     let block = get();
+    if REFUSES_NOBODY.get() {
+        // Not by the piece: of several that load at once, one could open them all, and have nothing left when it begins.
+        (taken.of_the_rest).fetch_add(FOR_EACH + 2 * len, Ordering::Relaxed);
+        return block;
+    }
     // A block of this size needs no more than one.
     if malloc::pool_kept() > before {
         taken.of_the_rest.fetch_add(PIECE, Ordering::Relaxed);
@@ -182,7 +192,8 @@ fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mu
 /// have ended could have their parts, and one that is still there not its own.
 fn part_of_the_rest() -> usize {
     static MOST: AtomicUsize = AtomicUsize::new(1);
-    let runs = process::runs();
+    // No more can take anything at once. The others are over, and only their isolates are still there.
+    let runs = process::runs().min(heap::SLOTS);
     let most = MOST.fetch_max(runs, Ordering::Relaxed).max(runs);
     // In whole pieces: else the first ones would each have one more, and the last what is left.
     (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / most * PIECE
@@ -211,7 +222,7 @@ pub(crate) fn say_if_new() {
     }
 }
 
-/// For the watchdog, once for each step: the process takes no more runs. `Some(true)` if those that are there have to stop, too.
+/// For whoever tells the service, once for each step: the process takes no more runs. `Some(true)` if those that are there have to stop, too.
 pub(crate) fn news() -> Option<bool> {
     let stage = stage();
     (stage > SAID.fetch_max(stage, Ordering::Relaxed)).then_some(stage == ALL_HAVE_TO_GO)
@@ -227,14 +238,15 @@ pub(crate) fn all_have_to_go() -> bool {
 /// The mappings of all programs, but for the first [`FEW`] of each.
 static SHARED: AtomicUsize = AtomicUsize::new(0);
 
-/// As many has a program that is alone. If there are several, each can have an equal part, and [`FEW`] in any case. The system counts two or
+/// As many has a program that is alone. If there are several, each can have an equal part, and [`FEW`] in any case, also when others have
+/// all the rest: so a process can have up to [`FEW`] more for each further program. The system counts two or
 /// three for each: the memory, and the closed pages around it, which can be one with those of the next. `malloc` has six for each piece.
 /// docs/memory.md has the sum, and a test.
 ///
 /// Measured with `malloc` filled to 12 GiB, which is 37,000 of them, and 16 programs at the most they can have of buffers, no two of them side
 /// by side, of memories and of modules: the process had 44,963 of the 65,530 that Linux often allows.
 /// Not in that, by calculation: 3,072 more of `malloc` up to [`ALL_GO`], and the holes in the heaps, two for each 512 KiB of 3.5 GiB: 14,336.
-/// With these it is 62,371.
+/// With these it is 62,371. If one program had its [`MOST`] before 15 others came, those have [`FEW`] each on top: 65,251.
 const MOST: usize = 1536;
 const FEW: usize = 64;
 
@@ -506,7 +518,7 @@ pub(crate) mod tests {
                 PRETENDED_OF_POOL.fetch_add(PIECE, Ordering::Relaxed);
                 ptr::dangling_mut()
             };
-            let one = || allocate_of_the_rest(taken, get);
+            let one = || allocate_of_the_rest(taken, 1, get);
             (0..).take_while(|_| !one().is_null()).count()
         };
         let mut places: Vec<_> = (0..4).map(|_| Place::take(&Limits::default())).collect();
@@ -529,6 +541,12 @@ pub(crate) mod tests {
         for _ in 0..20 {
             assert_eq!(takes_all(&Taken::default()), part);
         }
+
+        // Of so many most are over, and their isolates on their way out.
+        pretend(NO_MORE_RUNS);
+        let _more: Vec<_> = (0..100).map(|_| Place::take(&Limits::default())).collect();
+        let part = (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / heap::SLOTS;
+        assert_eq!(takes_all(&Taken::default()), part);
     }
 
     /// Also to one that asks at the same moment, and keeps nothing.
@@ -553,7 +571,7 @@ pub(crate) mod tests {
                 };
                 scope.spawn(move || {
                     for _ in 0..200 {
-                        assert!(!allocate_of_the_rest(taken, get).is_null());
+                        assert!(!allocate_of_the_rest(taken, 1, get).is_null());
                     }
                 });
             }
@@ -572,7 +590,7 @@ pub(crate) mod tests {
         // What V8 has for itself at that moment, on another thread: a large block, which goes back, and pieces that stay.
         let one = Taken::default();
         let mut large = ptr::null_mut();
-        allocate_of_the_rest(&one, || {
+        allocate_of_the_rest(&one, 1, || {
             large = malloc::block_or_null(100 * MIB, false);
             ptr::dangling_mut()
         });
@@ -580,7 +598,7 @@ pub(crate) mod tests {
         // SAFETY: just taken.
         unsafe { libc::free(large) };
         assert_eq!(one.of_the_rest.load(Ordering::Relaxed), 0);
-        allocate_of_the_rest(&one, || {
+        allocate_of_the_rest(&one, 1, || {
             PRETENDED_OF_POOL.fetch_add(5 * PIECE, Ordering::Relaxed);
             ptr::dangling_mut()
         });
@@ -719,8 +737,10 @@ pub(crate) mod tests {
         // An isolate, its WebAssembly memories, and its modules: docs/memory.md. That is far more than 16 programs had when we measured
         // it, so the holes in the heaps are not in this sum: see `MOST`.
         const FOR_A_PROGRAM: usize = 312 + 256 * 3;
-        let sum =
-            at_first + for_malloc + MOST * for_a_buffer + 16 * (FEW * for_a_buffer + FOR_A_PROGRAM);
+        let sum = at_first
+            + for_malloc
+            + (MOST - FEW) * for_a_buffer
+            + 16 * (FEW * for_a_buffer + FOR_A_PROGRAM);
         assert!(
             sum <= 65_530,
             "{sum}: {for_malloc} for malloc, {for_a_buffer} for a buffer"
@@ -840,6 +860,33 @@ pub(crate) mod tests {
         assert!(end.contains("64 and a RangeError"), "{end}");
     }
 
+    /// Three blocks of this size fit into a piece, so the first of three programs opens each.
+    #[test]
+    fn each_of_several_states_that_load_at_once_counts_for_its_own_program() {
+        if !is_alone(
+            "addresses::tests::each_of_several_states_that_load_at_once_counts_for_its_own_program",
+        ) {
+            return;
+        }
+        const LEN: usize = 512 << 10;
+        let programs: [Taken; 3] = Default::default();
+        pretend(NO_MORE_RUNS);
+        let before = malloc::pool_kept();
+        // They stay until this process ends.
+        refuses_nobody(|| {
+            for _ in 0..MOST_SMALL_BYTES / LEN {
+                for taken in &programs {
+                    assert!(!allocate(taken, LEN, false).is_null());
+                }
+            }
+        });
+        let took = malloc::pool_kept() - before;
+        let counted = programs.map(|taken| taken.of_the_rest.into_inner());
+        let part = (NO_MORE_BUFFERS - NO_MORE_RUNS) / heap::SLOTS;
+        assert!(counted.iter().all(|counted| *counted < part), "{counted:?}");
+        assert!(took <= counted.iter().sum(), "{took} of {counted:?}");
+    }
+
     /// With what V8 has for each buffer.
     #[test]
     fn a_state_with_the_most_small_buffers_fits_into_the_part_of_each_of_64() {
@@ -876,6 +923,25 @@ pub(crate) mod tests {
         assert!(took > 3 * MOST_SMALL_BYTES, "{took}");
         let part = (NO_MORE_BUFFERS - NO_MORE_RUNS) / heap::SLOTS;
         assert!(took <= runs.len() * part, "{took}");
+    }
+
+    /// It ends before the watchdog knows it, and there may never be another one here that lives longer.
+    #[test]
+    fn a_run_that_has_no_room_for_its_input_says_that_the_addresses_are_used_up() {
+        if !is_alone(
+            "addresses::tests::a_run_that_has_no_room_for_its_input_says_that_the_addresses_are_used_up",
+        ) {
+            return;
+        }
+        let (says, said) = mpsc::channel();
+        pretend(ALL_GO);
+        // One byte in a `Uint8Array`.
+        let input = crate::Input::in_message(&std::sync::Arc::new(vec![9, 1, 42]), 0);
+        let _run = crate::start(Program::new("").input(input), Says(says)).unwrap();
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        let said = said.recv().unwrap();
+        assert!(said.starts_with("ended: \u{4}"), "{said}");
+        assert!(crate::watchdog::have_all_to_go());
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

@@ -660,6 +660,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
+            // Before the end: whoever hears of that may start the next run at once, and it has to go to another process.
+            watchdog::say_news_of_addresses(&running);
             running.say_end(body);
         }
         true

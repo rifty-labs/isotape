@@ -189,15 +189,8 @@ fn watch() {
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
         if let Some((run, WornOut { all_go })) = worn_out {
-            // Nobody knows whose doing it is.
-            run.wear_out(0);
+            wear_out(&run, all_go);
             if all_go {
-                let mut watched = lock();
-                watched.all_have_to_go |= addresses::all_have_to_go();
-                for run in &watched.runs {
-                    run.control.memory.stop_with_all();
-                }
-                drop(watched);
                 // They are told at the next look.
                 next = Some(Instant::now());
             }
@@ -224,6 +217,29 @@ fn watch() {
             None => thread::park(),
             Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
         }
+    }
+}
+
+/// Tells the service that nothing may begin here any more, and stops all programs if `all_go`.
+fn wear_out(run: &Running, all_go: bool) {
+    // Nobody knows whose doing it is.
+    run.wear_out(0);
+    if all_go {
+        let mut watched = lock();
+        watched.all_have_to_go |= addresses::all_have_to_go();
+        for run in &watched.runs {
+            run.control.memory.stop_with_all();
+        }
+    }
+}
+
+/// Says for `run`, which is about to end, what [`addresses`] has to say. The thread does that only while it watches somebody, and a run can
+/// end before that, or before the thread has looked.
+pub(crate) fn say_news_of_addresses(run: &Running) {
+    if let Some(all_go) = addresses::news() {
+        wear_out(run, all_go);
+        // Those that had to stop are told at the next look.
+        wake();
     }
 }
 

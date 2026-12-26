@@ -593,11 +593,13 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
 holds too: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three, and `malloc` about
-37,000 when the programs have taken all they get from it. In our test 16 programs that took all the buffers, memories and
-modules they could came to 44,963 with that. Two things come on top, by calculation. V8's own blocks can take `malloc` to
-13 GiB before all programs stop: about 3,000 more. And each hole that garbage leaves in a heap has up to two, about
-14,000 for all heaps of a process if every second place is a hole. That makes about 62,000. With far more programs at once they could reach the limit, and then the
-process ends.
+37,000 when the programs have taken all they get from it. In our test 16 programs that took all the buffers, memories
+and modules they could came to 44,963 with that. Three things come on top, by calculation. V8's own blocks can take
+`malloc` to 13 GiB before all programs stop: about 3,000 more. And each hole that garbage leaves in a heap has up to
+two, about 14,000 for all heaps of a process if every second place is a hole. And if one program took its 1,536 buffers
+while it was alone, 15 that come later still have 64 each: about 3,000 more. That makes about 65,000, if all of it comes
+together. So 16 programs that do all of this at once come close to the limit, and more of them, or holes in the machine
+code too, could pass it. Then the process ends.
 
 ## What is working memory?
 
@@ -881,9 +883,7 @@ again with new programs, in its own process.
 `'everything'` is named.
 
 Without an environment we measured 1 to 3 MB. With one it is what the environment takes in memory, at most 64 MiB, and
-working memory of V8 on top. Mostly that is little. The most we measured was with 405,000 `ArrayBuffer`s of one byte and
-a large array: about 145 MiB in all. That would be 9 GiB for 64 processes and 36 GiB for 256, if all have run from such
-an environment within the same half minute. While the environment is being loaded it [can be more for a
+working memory of V8 on top. Mostly that is little. While the environment is being loaded it [can be more for a
 moment](#what-does-a-prepared-environment-take). These are hints from one machine.
 
 An isolate with an environment that no run comes for goes 15 to 30 seconds after it was made, and V8 may keep some of
