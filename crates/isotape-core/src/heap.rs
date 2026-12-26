@@ -1271,10 +1271,12 @@ impl Share {
         // An object that grows within the last step it has opens nothing: that costs nobody anything.
         let is_granted = self.is_within_limit(len)
             && (len == 0
-                || if self.hold(len) {
+                || if self.leaves_a_place(len) && self.hold(len) {
                     open_for_program(len)
                 } else {
-                    self.takes_what_is_free(len) || self.goes_on_to_stop(len)
+                    self.takes_what_is_free(len)
+                        || self.goes_on_to_stop(len)
+                        || self.takes_of_the_place(len)
                 });
         if is_granted {
             self.refusal.granted();
@@ -1366,21 +1368,41 @@ impl Share {
         may
     }
 
+    /// Whether the range has a place left for what a [turn](to_stop) gives, if the program opens a piece of `len` past its share. It can leave
+    /// holes everywhere long before the sum of all is used up. V8 does not ask us for a piece that it finds no place for, so its thread would be lost.
+    /// What it gets to stop is not refused for that.
+    fn leaves_a_place(&self, len: usize) -> bool {
+        let has = self.known_addresses.get() + self.since.get();
+        if len == 0 || has + len <= self.addresses || self.account.is_over() {
+            return true;
+        }
+        // A small one fills up a hole, or takes a step of the place. A large one could be all of it.
+        let large = if len > PIECE {
+            len.min(LARGEST_OBJECT)
+        } else {
+            0
+        };
+        has_a_place_for(TO_STOP_ALONE + large)
+    }
+
+    /// It is the last try, and there is room, but no [place](Self::leaves_a_place) that it would leave. V8 cannot go on without the piece, and may never
+    /// have asked before. So the program gets it, and is stopped with that. Whether it does; then that is open.
+    fn takes_of_the_place(&self, len: usize) -> bool {
+        let may = self.refusal.is_last() && self.hold(len) && open_for_program(len);
+        if may {
+            self.account.stop();
+        }
+        may
+    }
+
     /// The program needs `next` on top of the addresses it has. False if they are more than its share and there is
     /// no rest.
-    ///
-    /// Or if the range has no place left for what a [turn](to_stop) gives. A program can leave holes everywhere long before the rest is used up. V8
-    /// does not ask us for a piece that it finds no place for, so its thread would be lost, and a neighbour could lack a place within its share. What
-    /// it gets to stop is not refused for that.
     fn hold(&self, next: usize) -> bool {
         let has = self.known_addresses.get() + self.since.get();
         let more = (has + next).saturating_sub(self.addresses);
         let had = self.more.get();
         if more == had || (next > 0 && more < had) {
             return true;
-        }
-        if next > 0 && !self.account.is_over() && !has_a_place_for(TO_STOP_ALONE) {
-            return false;
         }
         let mut heap = lock();
         let others = heap.taken - had;
@@ -1571,7 +1593,8 @@ impl Share {
             0
         };
         // Here too.
-        let mut is_held = self.hold(next);
+        let holds = || self.leaves_a_place(next) && self.hold(next);
+        let mut is_held = holds();
         let lacks = (held.addresses + next).saturating_sub(self.addresses + self.more.get());
         let heap = lock();
         let (is_short, is_awaited) = (heap.is_short(lacks), heap.awaited > 0);
@@ -1579,7 +1602,7 @@ impl Share {
         // The pages that V8 has just collected are nobody's now, and V8 would give them to any program.
         if is_short {
             empty_the_store_and_wait();
-            is_held = self.hold(next);
+            is_held = holds();
             // One that has too much itself asks nobody. Two of them would keep each other counting for ever.
             if is_held && lock().is_short(0) {
                 ask_all(Question::Count);
@@ -6596,21 +6619,65 @@ pub(crate) mod tests {
         assert!(!has_a_place_for(TO_STOP_ALONE));
         assert!(!program.may_open(PIECE));
         assert!(!program.account.is_over(), "some of it may be garbage");
-        // What it has already is no reason to stop it.
-        assert!(program.hold(0));
+        // What it has already is no reason to stop it, also if V8 has opened that and asked nobody.
+        has(&program, program.addresses + 2 * PIECE);
+        assert!(program.leaves_a_place(0) && program.hold(0));
 
         // The other one has all of its share, and goes on past that if it is told to stop.
         has(&stopped, stopped.addresses - PIECE);
         assert!(stopped.may_open(PIECE));
         assert!(!stopped.may_open(PIECE));
         stopped.account.stop();
-        assert!(stopped.may_open(PIECE));
+        // More than the few steps that it gets whoever has the room.
+        assert!(stopped.may_open(2 * PIECE));
 
         // The turn is for the place itself.
         program.gets_room_to_stop(0, false);
         program.refusal.last_try();
         assert!(program.may_open(100 * MIB));
         assert!(program.account.is_over());
+    }
+
+    /// V8 can come to its limit, or find no place, and never ask before. And nobody waits for the turn for ever.
+    #[test]
+    fn who_finds_no_place_left_is_stopped_with_its_last_try_and_not_lost() {
+        if !is_alone(
+            "heap::tests::who_finds_no_place_left_is_stopped_with_its_last_try_and_not_lost",
+        ) {
+            return;
+        }
+        let program = share(64 * MIB, Held::default());
+        finds(&program, program.addresses);
+        program.known_bytes.set(10 * MIB);
+        for at in (0..OWNERS.len()).step_by(TO_STOP_ALONE / PIECE) {
+            mark_open(at..at + 1);
+        }
+        to_stop::tests::has_the_turn_for_long(SLOTS - 1);
+        program.time_to_wait_to_stop.set(Duration::ZERO);
+        program.gets_room_to_stop(64 * MIB, false);
+        assert!(!program.is_full(64 * MIB), "nobody stops it before");
+        assert!(program.may_open(20 * MIB));
+        assert!(program.account.is_over());
+    }
+
+    #[test]
+    fn a_large_piece_past_the_share_leaves_a_place_too() {
+        if !is_alone("heap::tests::a_large_piece_past_the_share_leaves_a_place_too") {
+            return;
+        }
+        let program = share(512 * MIB, Held::default());
+        finds(&program, program.addresses);
+        program.known_bytes.set(10 * MIB);
+        // The only place has 512 MiB.
+        for at in (0..OWNERS.len()).step_by(TO_STOP_ALONE / PIECE) {
+            if at != 4 * TO_STOP_ALONE / PIECE {
+                mark_open(at..at + 1);
+            }
+        }
+        assert!(has_a_place_for(TO_STOP_ALONE + 200 * MIB));
+        assert!(!program.may_open(300 * MIB));
+        assert!(!program.account.is_over(), "some of it may be garbage");
+        assert!(program.may_open(200 * MIB));
     }
 
     /// V8 has no limit for the request it has come to its own for.

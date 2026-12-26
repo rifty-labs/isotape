@@ -535,10 +535,10 @@ hold large objects. So a program with hundreds of them beside many small objects
 takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
 
 The `heapMiB` of a program and 48 MiB more of these addresses are its part. **It can have more as long as no other
-program needs it,** and as long as 256 MiB are left free in one place: that is what a stopped program may need, and a large
-object of a neighbour too. Arrays that were made shorter can use up the places long before the 4 GiB are full, because
-what they gave back lies between them. A program that needs still more then ends with `'memory'`. Within its part a
-program is not stopped for that.
+program needs it,** and as long as about 290 MiB are free in one place, or that much beside a large object that it asks
+for: a stopped program may need up to 256. Arrays that were made shorter can use up the places long before the 4 GiB
+are full, because what they gave back lies between them. A program that needs still more then ends with `'memory'`.
+Within its part a program is not stopped for that.
 
 Before a program with more than its part is stopped, V8 collects all of its garbage, for one program of the process
 after another. In `'shared-process'` it can wait there for the programs of [other

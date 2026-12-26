@@ -2725,8 +2725,8 @@ scenes! {
         others.into_iter().for_each(Actor::stop);
     }
 
-    /// Nobody else needs the rest of the range, so a program can go on there past its share. It stops while there is a place for what it needs to stop,
-    /// and for the large objects of its neighbour.
+    /// Nobody else needs the rest of the range, so a program can go on there past its share. It stops while there is a place for what it needs to stop.
+    /// So the process goes on, and with it the neighbour.
     fn a_program_that_leaves_holes_past_its_share_keeps_its_thread() {
         let neighbour = Actor::start(256 * MIB, "for (;;) { await host.go(); new Array(25 << 20).fill(1.5) }");
         let mut call = neighbour.waits().unwrap();
