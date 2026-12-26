@@ -433,7 +433,7 @@ test("no value within the largest limit has more names than V8 bears in one obje
 
 test("a value that meets the end of the buffer is written whole", () => {
   const short = ["", "a", "é".repeat(23), "Ω", "Ω".repeat(23), "a".repeat(24), "Ω".repeat(24)];
-  const values = [undefined, true, -1, 2 ** 31 - 1, 0.5, 2n ** 64n, new Date(1), new Uint8Array(9), [1], { é: 1, Ω: 2 }, ...short];
+  const values = [undefined, true, -1, 2 ** 31 - 1, 0.5, [1n, -2n], 2n ** 64n, new Date(1), new Uint8Array(9), [1], { é: 1, Ω: 2 }, ...short];
   for (const value of values) {
     const expected = Buffer.from(encode(value));
     // An even and an odd place in the message: UTF-16 is padded in one of them.
@@ -518,6 +518,7 @@ test("the buffer of a large message is not kept", async (t) => {
   });
   const writer = new Writer();
   const large = new Array(100_000).fill(0.5);
+  large.push(1n); // A view used to write the last word must go away with the buffer too.
   const write = () => {
     writer.begin();
     writeValue(writer, large, () => undefined);
@@ -547,6 +548,39 @@ test("bytes have their real length, whatever `length` says", () => {
     const raw = Object.defineProperty(new Uint8Array([4, 5, 6]), "length", { value: length });
     assert.equal(encode(raw).toString("hex"), "0903040506");
   }
+});
+
+test("a bigint has a sign and the fewest whole words, least significant byte first", () => {
+  const limit = 1n << 64n;
+  const values = [0n, -1n, 0x8070605040302010n, limit - 1n, -(limit - 1n), limit, -limit];
+  assert.deepEqual(encode(values), hex(
+    "0a 07 06 00 06 03 0100000000000000 06 02 1020304050607080 " +
+    "06 02 ffffffffffffffff 06 03 ffffffffffffffff " +
+    "06 04 0000000000000000 0100000000000000 06 05 0000000000000000 0100000000000000",
+  ));
+});
+
+test("zero and one-word bigints go straight into the message", (t) => {
+  const values = [0n, 1n, -1n, (1n << 64n) - 1n, 1n - (1n << 64n)];
+  const text = t.mock.method(BigInt.prototype, "toString");
+  const buffers = t.mock.method(Buffer, "from");
+  const bytes = encode(values);
+  t.mock.restoreAll();
+  assert.equal(text.mock.callCount(), 0);
+  assert.equal(buffers.mock.callCount(), 0);
+  assert.deepEqual(decode(bytes), values);
+});
+
+test("one view per buffer suffices for 40,000 one-word bigints", (t) => {
+  const values = Array.from({ length: 40_000 }, (_, i) => (1n << 60n) + BigInt(i));
+  const views = t.mock.method(globalThis, "DataView");
+  const writer = new Writer();
+  writer.begin();
+  writeValue(writer, values, () => undefined);
+  const bytes = writer.finish().subarray(HEADER_BYTES);
+  t.mock.restoreAll();
+  assert.ok(views.mock.callCount() <= 4); // 64, 128, 256 and 512 KiB.
+  assert.deepEqual(decode(bytes), values);
 });
 
 test("a bigint is not read by way of text, which takes six times its size", (t) => {
