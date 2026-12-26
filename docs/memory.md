@@ -91,13 +91,14 @@ but does not set the place aside. The more is in use, the likelier this is:
   that can change later.
 - *Others take more than their parts* where isotape cannot refuse it: many that are stopped at the same moment and need
   [a little more](#how-are-heaps-counted) for that, many whose garbage V8 collects at the same moment, or one with a
-  very large heap. Nobody has to have stopped those in the middle: V8 collects by itself when a program needs room, and
+  very large heap. Those in the middle need not have been stopped: V8 collects by itself when a program needs room, and
   moves objects to new pages for that before the old ones are free.
 
-The program then ends at once, and its process takes no new runs. The others there have 10 seconds to finish, and those
-that do not are `'lost'`. Fewer programs at once (`maxRuns` or `maxRunsPerTenant`) or a smaller `heapMiB` make it rarer,
-and so does `slice` instead of making a large array shorter. In `'shared-process'` one tenant can do this to the others:
-use the default placement where that must not be.
+The program then ends at once, and its process takes no new runs. The others there have 10 seconds to finish, but for
+[some cases](neighbours.md#by-programs-that-work-together), and those that do not are `'lost'`. Fewer programs at once
+(`maxRuns` or `maxRunsPerTenant`) or a smaller `heapMiB` make it rarer, and so does `slice` instead of making a large
+array shorter. In `'shared-process'` one tenant can do this to the others: use the default placement where that must not
+be.
 
 ## Why did a run end with `'process-memory'`?
 
@@ -135,20 +136,13 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
 - **Past 3 GiB of [working memory](#what-is-working-memory) in all, a program that was told to stop cannot go on** if it
   asks for more, and the process ends the same way (64 MiB later if it asks for small pieces). Here everything counts
   that is still held. It does not matter why the program was told: for memory, for its time or by your cancel. That
-  stays the reason its run reports. There is one exception: V8 cannot stop while it collects garbage, or makes a
-  WebAssembly module or instance. A program that was in the middle of that when it was told may finish it (a collection
-  also if it begins later), up to a bound for all that it holds then: 576 MiB, for a module only what it had before,
-  what isotape has foreseen for the module and 64 MiB, if that is less, and 896 for an instance, or for a collection
-  once the program has begun to make an instance. So with many such programs at once all together can have more than 3
-  GiB. That counts toward [the bound of the whole process](api.md#a-whole-process-has-a-bound), which has no room of its
-  own for it and ends them if it is too much. After it was told, a program can make no new module, instance or tag: it
-  gets a `RangeError`. Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds
-  to finish and end as `'lost'`.
+  stays the reason its run reports. [What V8 cannot stop](#past-3-gib-of-working-memory) is an exception.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory (576 if it does
-  so in small pieces or for a collection, and 896 in an instance, or in a collection once it has begun one) inside one
-  of them cannot go on. Nor can one that has more than 576 when an instance is made, if it asks for more before it has
-  stopped. Neither needs 3 GiB in all. Its run reports `'memory'`, unless it had been stopped for another reason before,
-  and its process ends the same way in any case.
+  so in small pieces or while V8 collects garbage, and 896 while V8 makes a WebAssembly instance, or collects garbage
+  after the program has begun to make one) inside one of them cannot go on. Nor can one that still has more than 576
+  once its instance has been made, if it asks for more before it has stopped. Neither needs 3 GiB in all. Its run
+  reports `'memory'`, unless it had been stopped for another reason before, and its process ends the same way in any
+  case.
 - **A full heap beside others.** When a program is stopped, V8 often needs a few pieces more until the program sees
   that. If all its garbage is collected and that is not enough, it gets a tenth of its part of the heaps (`heapMiB` and
   48 MiB) on top, once and at most 16 MiB, **but only if that much is free**, with 128 MiB to spare: isotape keeps
@@ -177,6 +171,24 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   process can end at once, and the runs in it are `'lost'` then, if the system itself refuses V8 memory or addresses for
   an isolate, or if no other run is at work in the process.
 
+### Past 3 GiB of working memory
+
+V8 cannot stop while it collects garbage, or makes a WebAssembly module or instance. A program that was in the middle of
+that when it was told to stop may finish it, and a collection of garbage also if it begins later. What the program may
+hold in all until then has a bound:
+
+- 576 MiB as a rule;
+- for a module what it had before, what isotape has foreseen for the module and 64 MiB, if that is less than 576;
+- 896 MiB for an instance, and for a collection of garbage once the program has begun to make an instance.
+
+So with many such programs at once all together can have more than 3 GiB. That counts toward [the bound of the whole
+process](api.md#a-whole-process-has-a-bound), which does not grow for it: if it is too much, programs end with
+`'process-memory'`. After it was told to stop, a program can make no new module, instance or tag: it gets a
+`RangeError`.
+
+Past 3 GiB it can also happen that the other programs in the process do not get their 10 seconds to finish and end as
+`'lost'`.
+
 ## What is in the sum for one process?
 
 **Short:** the [table](api.md#memory-to-plan-for) adds up the most that the runs may take, and what you give the process
@@ -189,10 +201,10 @@ made. Only the sum counts, not each line of the table: while other programs leav
 theirs, up to 4 GiB for all in the process: by a very long string or array, or by [many large
 ones](#how-are-heaps-counted). Two lines of the table have a bound of their own besides. Of working memory programs are
 stopped at 2 GiB, and past 3 the process [ends](#why-did-a-run-end-with-lost) as soon as one of those asks for more,
-unless V8 is at something that it [cannot stop](#why-did-a-run-end-with-lost). While V8 makes a WebAssembly instance,
+unless V8 is at something that it [cannot stop](#past-3-gib-of-working-memory). While V8 makes a WebAssembly instance,
 and in collections after that, a hostile program can have 320 MiB more than its 576. It is told to stop then, but what
-it holds is there until it has. The bound of the process does not grow with that. For machine code they are stopped when
-[little of its room](#who-gets-the-room-for-machine-code) is free.
+it holds is there until it has. The bound of the process does not grow with that. For machine code programs are stopped
+when [little of its room](#who-gets-the-room-for-machine-code) is free.
 
 To this add what you give the process: the texts and prepared states it keeps, with their compiled forms, its shared
 bytes, in full for each run that gets them, and the environment that it keeps [loaded for the next
@@ -211,8 +223,9 @@ for [large bytes](api.md#large-bytes).
 Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
 the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a
 second and more often near the sum, and until they have stopped. A hostile tenant can keep it above for [some
-seconds](#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256, with one exception that is
-told there.
+seconds](#how-far-can-a-process-be-above-it), by some 512 MiB, in `'shared-process'` by 256. In [one
+case](#how-far-can-a-process-be-above-it) a tenant can keep it above for as long as it likes, and we know no bound for
+how much.
 
 ## What can all processes together take?
 
@@ -238,7 +251,7 @@ On top come:
 - all shared bytes that a process has used, until you have released them and the last run that needs them has ended, so
   for a while the old and the new table if you replace one;
 - the shared bytes that runs write to, up to `byteLength` for each handle in each run, in whole memory pages;
-- the working memory of V8, up to 576 MiB for a program, in one case [896](#why-did-a-run-end-with-lost), and rarely
+- the working memory of V8, up to 576 MiB for a program, in one case [896](#past-3-gib-of-working-memory), and rarely
   more than a few;
 - small blocks that were [freed and are kept](#what-are-the-small-blocks-that-threads-keep), usually well below 1 MiB
   for a program;
@@ -505,8 +518,8 @@ there for the programs of [other tenants](neighbours.md#by-large-strings-and-arr
 to its part does not wait there. It is not stopped because others need these addresses, but in [rare
 cases](#others-had-a-part-in-it) it finds no place among them.
 
-When it is stopped, it can get a little more, a tenth of that and at most 16 MiB, if that much is free. If not, its
-process may have to end with it: see [A full heap beside others](#why-did-a-run-end-with-lost).
+A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free. If not,
+its process may have to end with it: see [A full heap beside others](#why-did-a-run-end-with-lost).
 
 ## When does what a program has dropped go?
 
@@ -582,8 +595,8 @@ small things and many runs begin from it at once: loading it can take 5.3 times 
 What V8 works out for `Intl`, such as tables of dates for a calendar, stays in the process after the program that asked
 for it has ended. So does some of what it needs for WebAssembly. When programs have left more than 256 MiB, isotape
 replaces the process; for the runs in it see [Can a tenant wear out
-processes?](neighbours.md#can-a-tenant-wear-out-processes) Those may leave more before they end, within the 2 GiB of
-all.
+processes?](neighbours.md#can-a-tenant-wear-out-processes) Those may leave more before they end. It counts toward the 2
+GiB of all, past which programs are stopped.
 
 V8 also holds memory that isotape cannot count, such as its own tables. For [the whole
 process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512 MiB there with all else.
@@ -632,7 +645,7 @@ it that can take a second. What such programs keep counts for their tenant: its 
 **The gaps.** If what such a program keeps and the parts of the others do not fit together, or if what is free is in
 pieces too small for a long function, a program can end with `'memory'` within its part, and its process ends as after
 any program that cannot be stopped. The same can happen to a program that finds no room when its own heap is full or
-nearly full: it is told to stop and does not wait. Full means all but [the part for new
+nearly full: it is told to stop and does not wait. A heap is full here when all of it is taken but [the part for new
 objects](#the-programs-own-doing), and large strings and arrays count with the whole of their memory pages. And it can
 happen if a program compiles a regular expression with many MiB of machine code, or several do at the same moment: one
 can need more than 80 MiB in one piece, and V8 does not hear while it compiles one.
@@ -742,7 +755,7 @@ left](#how-far-can-a-process-be-above-it), but not past those 12.
 `'shared-process'` by 256, and what its programs take in less than half a second.** That is on top of the bound for the
 most runs it had meanwhile: when some of them end, the bound falls, and what they leave can be there a little longer.
 More than the sum under [Memory to plan for](api.md#memory-to-plan-for) and this it is never, except in the case at the
-end of this section: for what ended programs can leave there we know no bound.
+end of this section: for what ended programs can leave in the process we know no bound.
 
 What programs take in that half second can be more than the 512 MiB. In our test on Linux one program alone, with the
 default `heapMiB` and `buffersMiB` but 30 seconds of `cpuMs`, first left gaps between small buffers until its process
@@ -758,12 +771,15 @@ break. In a break within the bound, or without a program for some 0.3 seconds or
 times as slowly as they went. So with breaks it can be more, and whoever stays within the bound for four fifths of the
 time can be past it for the rest, for as long as it likes.
 
-**It can be more only if the process has no program at all again and again.** isotape does not look at such times. A
-short one counts as what the next look finds, and after some 0.3 seconds what it found before does not count for the
-next program: that one is not to pay for others. So if each program ends within a few hundredths of a second, before a
-second look, and the next one comes only after such a longer break, nobody has to stop, and the process is not replaced
-for its memory as a whole, also if it is past its bound all the time because of what stays there when they are gone. It
-can do so again with new programs, in its own process.
+**One case has no such bound: a process that has no program at all again and again.** isotape does not look at the
+memory of a process while no program runs there. If that time is short, it counts as what the next look finds. After
+some 0.3 seconds or longer, what isotape found before does not count for the next program, because that one is not to
+pay for others.
+
+So a tenant can start programs that each end within a few hundredths of a second, before a second look, and start the
+next one only after such a longer break. Then nobody has to stop, and the process is not replaced for its memory as a
+whole, also if it is past its bound all the time because of what ended programs have left in it. The tenant can do so
+again with new programs, in its own process.
 
 ### Can an honest program end for what others left?
 
@@ -899,8 +915,8 @@ keeps it until the process ends or its room is needed.
 
 ## What does `cacheDirectory` cost?
 
-**Short:** up to 4 GiB of files, for moments more if services share the directory, some hashing at the start of your
-service, and a slower first start.
+**Short:** up to 4 GiB of files, and more for a while if several services write there at the same time, some hashing at
+the start of your service, and a slower first start.
 
 - **A file that is cut short, damaged, of another build, or that others could have written or read** counts as none: the
   setup runs, and its file takes the place of the old one. isotape checks a file as a whole before a worker process gets
@@ -914,7 +930,7 @@ service, and a slower first start.
   deletes those that were not used for the longest time, also what a service has left that was killed while it wrote. A
   file is a little larger than its state, at most about 2 GiB. You may delete files at any time. Several services of the
   same user can share a directory. While they write at the same time, the files can be over the 4 GiB by one file for
-  each service, until one of them writes again.
+  each `Isotape` that writes, until one of them writes again.
 - **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does
   not look at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where
   a network file system gives every file the mode of its mount, unless only this user has rights by it, as with 600. You
@@ -973,7 +989,7 @@ form](api.md#calling-the-same-function-many-times) is there.
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for; none if the [spare process](api.md#an-environment-that-stays-loaded) has that already, which was sent two for it | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service; with `cacheDirectory` once more into a file |
 | `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service |
-| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of more than 4 MiB together](#how-much-can-the-answers-to-one-run-take) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
+| each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of 4 MiB and more together](#how-much-can-the-answers-to-one-run-take) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
 | `console`, clock, randomness, timers | none | output goes back with the result |
