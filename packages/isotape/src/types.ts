@@ -7,8 +7,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
-   * form is being made. Others wait. At least 1. Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, those whose compiled form
+   * is being made, and large ones whose memory is still being given back. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**

@@ -591,6 +591,8 @@ fn a_tenant_who_fills_the_process_pays_for_it_and_not_the_neighbour() {
                 waiting.remove(&run);
                 stopped += 1;
             }
+            // The memory of the one that was stopped is free.
+            Message::Back(run) => assert_ne!(run, neighbour),
             other => panic!("{other:?}"),
         }
     }
