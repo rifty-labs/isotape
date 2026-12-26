@@ -546,8 +546,8 @@ export function watchSteps(t: TestContext): Seen {
     seen.look();
     return rest;
   };
-  Pool.prototype.update = function () {
-    update.call(this);
+  Pool.prototype.update = function (changed) {
+    update.call(this, changed);
     note(this);
     if (!this.state.isUpdating) for (const process of this.state.processes) busyUntil.set(process, process.busyUntil);
   };

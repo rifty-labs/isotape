@@ -231,7 +231,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   }
 
   /** It is new, or its process has handed it back. Its place among those of its tenant is that of its `order`. */
-  wait(run: R): void {
+  wait(run: R): Tenant<R> {
     const name = run.request.tenant;
     let tenant = this.tenants.get(name);
     if (tenant === undefined) this.tenants.set(name, (tenant = new Member(name)));
@@ -240,7 +240,8 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
       if (tenant.running === 0) tenant.since = this.starts;
     }
     tenant.waiting.set(run, run.order);
-    this.#look(tenant);
+    if (tenant.next === run) this.#look(tenant);
+    return tenant;
   }
 
   /** It waits no more, and has not started. */
