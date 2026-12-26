@@ -669,10 +669,15 @@ happen if a program compiles a regular expression with many MiB of machine code,
 can need more than 80 MiB in one piece, and V8 does not hear while it compiles one.
 
 **How long a program waits for room.** Each time that a program finds no room, now and then also for something else on
-its heap, it waits up to half a second for those that were told to stop, or for one that takes its room first, also for
-another tenant's. Once it is told to stop, it gets no new half second for the next piece, only what it has not yet
-waited. That counts for its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait
-so for faster code of its JavaScript, each time that V8 tries to make some, though it could do without.
+its heap, it waits up to half a second for those that were told to stop or have just ended, or for one that takes its
+room first, also for another tenant's. As soon as more than half of the room is taken it also waits if there is enough
+in all, while somebody has just ended or was told to stop for this room: what is free can be in pieces too small, and it
+has only one try. It does that for 50 milliseconds from the first time that there was enough, however often other
+tenants' programs end or fill the room again, and then takes the next room there is. V8 can try a few times for one
+piece, and each time that the room was filled meanwhile, the 50 milliseconds begin anew within the same half second.
+Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for
+its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster code of
+its JavaScript, each time that V8 tries to make some, though it could do without.
 
 And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count
 with up to twice what it has left, and be ended for that.
@@ -1133,8 +1138,9 @@ goes through the pipe, slower and with the same result.
   pipe, if the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of
   modules and host functions are in that message too. So give large bytes alone, or with little beside them.
 - **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does.
-  Through the pipe large bytes that come alone cost none. The copy of an `input` counts toward no limit: it comes before
-  the time of the run begins, and is in `usage.waitedMs`.
+  Through the pipe large bytes that come alone cost none, or that of their first 16 KiB at most if the program [reads
+  its answers itself](api.md#limits). The copy of an `input` counts toward no limit: it comes before the time of the run
+  begins, and is in `usage.waitedMs`.
 - A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## What happens when the machine runs out of memory?
