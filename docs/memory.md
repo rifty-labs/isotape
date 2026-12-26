@@ -72,8 +72,9 @@ They can be programs that have ended, too.
 - **Kinds of functions in WebAssembly.** What V8 keeps of ended programs for `Intl` and for WebAssembly is charged to no
   other run, with two exceptions: this one and the next. V8 has one list of the kinds of functions that WebAssembly
   modules import, for the whole process, and when it is full it makes a longer one. The run that adds the next kind is
-  charged for all of that until it ends, 100 MiB or more once programs have imported millions of kinds. If it needs much
-  working memory itself, it can end with `'memory'` for what other programs did, and passes if you repeat it.
+  charged for all of that until it ends, 100 MiB or more once programs have imported millions of kinds, and never more
+  than [128](neighbours.md#by-programs-that-work-together). If it needs much working memory itself, it can end with
+  `'memory'` for what other programs did, and passes if you repeat it.
 - **Types that programs left** can take [about 1 MiB](api.md#webassembly) from the heap of a program that uses
   WebAssembly and has hardly any left.
 - **Machine code.** Others hold so much of [the room for it](#who-gets-the-room-for-machine-code) that a regular
@@ -214,11 +215,12 @@ run](api.md#what-a-run-costs), with its `ArrayBuffer`s: none with
 environment is in the line for working memory.
 
 What has no line of its own in the table takes room from the others: what ended programs have [left in
-V8](#what-stays-when-a-program-has-ended), messages, and small blocks that threads keep after their run, which are few
-unless a program sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8
-keeps the heaps of programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the
-process comes near its bound, isotape has V8 give them back at once. Once for all processes together come the 256 MiB
-for [large bytes](api.md#large-bytes).
+V8](#what-stays-when-a-program-has-ended), what your service has not read yet of the results of runs that have ended,
+answers on their way to programs, and small blocks that threads keep after their run, which are few unless a program
+sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8 keeps the heaps
+of programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the process comes near
+its bound, isotape has V8 give them back at once. Once for all processes together come the 256 MiB for [large
+bytes](api.md#large-bytes).
 
 Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
 the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a
@@ -246,7 +248,9 @@ On top come:
 - for each tenant one run that has ended, whose heap and buffers stay until its compiled forms are made;
 - answers of host functions that a program has not taken yet, because it computes, up to 4 MiB and one answer for each
   run;
-- the output a run has collected, up to `outputBytes`, and the values it is sending, up to twice `valueBytes`;
+- the output a run has collected and the values it is sending, up to `2 × (outputBytes + valueBytes)`: arguments can be
+  on their way while the program sends its result, and the message with that has a copy of the output. While a message
+  is copied to a larger place, which takes a moment, the old one is there too, up to `valueBytes` more;
 - the rest of a message whose large `Uint8Array` the program keeps, up to a sixteenth of that;
 - all shared bytes that a process has used, until you have released them and the last run that needs them has ended, so
   for a while the old and the new table if you replace one;
@@ -280,9 +284,10 @@ names can bring that about for all tenants. Then there are up to `maxRuns + 1` p
 Each has a single run, and so, but for [moments](#how-far-can-a-process-be-above-it), at most what the
 [table](api.md#memory-to-plan-for) has for one: `heapMiB` + `buffersMiB` + 1.8 GiB, 2.0 GiB with the defaults, and its
 copy of the shared bytes. So all together take up to `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the
-default `maxRuns` of 32 that is 66 GiB, with 4 it is 10 GiB. That takes a hostile program in each of them. For an honest
-one count `heapMiB` + `buffersMiB`, the process itself, and the working memory it needs, as a rule far below 100 MiB.
-Programs that do not stop are not in this sum: [with them it can be
+default `maxRuns` of 32 that is 66 GiB, with 4 it is 10 GiB. The 1.8 GiB are for the default `outputBytes` and
+`valueBytes`: add twice what you raise them by. It takes a hostile program in each process to reach that sum. For an
+honest one count `heapMiB` + `buffersMiB`, the process itself, and the working memory it needs, as a rule far below 100
+MiB. Programs that do not stop are not in this sum: [with them it can be
 more](#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 
 **A program that [does not stop](api.md#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,**
@@ -716,7 +721,7 @@ that means for the neighbours: [Can a tenant wear out processes?](neighbours.md#
 runs](api.md#memory-to-plan-for) for two looks in a row, programs end with `'process-memory'`: in the default placement
 one after the other, in `'shared-process'` all.
 
-With the defaults that is 2.0 GiB for one run, 6.7 for 8 and 10.6 for 20. Which programs end depends on whose they are,
+With the defaults that is 2.0 GiB for one run, 6.9 for 8 and 11.0 for 20. Which programs end depends on whose they are,
 because nobody can say whose a gap is: one program takes and lets go, another keeps a block between, and neither may
 know.
 
@@ -793,9 +798,8 @@ again with new programs, in its own process.
   or `maxRunsPerTenant`), or in the program one large buffer that it cuts into parts.
 - **If its neighbours have left much in V8.** What programs [leave there](#what-stays-when-a-program-has-ended) stays
   when they are gone, but the bound falls to that of the runs that go on. In `'shared-process'` isotape sends a process
-  with more than 256 MiB of that no more runs, but those inside can leave more before they end. In our test 18 programs
-  left so much, each with a WebAssembly module of 20,000 imports, that an honest one with 120 MiB of buffers and a
-  little of everything else ended, 18 MiB past its 2.0 GiB. The same helps against it, and a smaller `cpuMs`.
+  with more than 256 MiB of that no more runs, but those inside can leave more before they end. So an honest one
+  near its own bounds can end. The same helps against it, and a smaller `cpuMs`.
 
 ## What does an isolate made ahead take?
 
@@ -1081,8 +1085,8 @@ is short. Neither is a limit to plan with.
 
 The [limits](api.md#limits) hold in the worker process, those of each program and that of the whole process, and a
 program that has broken out of V8 can pass them. Honest runs can also need more together than there is, and the bound of
-one process, [6.7 GiB](api.md#memory-to-plan-for) with the defaults, lies above half of the memory of a machine that has
-less than about 14 GiB (21 with `'shared-process'`): there a last resort can come first. Two things outside the worker
+one process, [6.9 GiB](api.md#memory-to-plan-for) with the defaults, lies above half of the memory of a machine that has
+less than about 14 GiB (22 with `'shared-process'`): there a last resort can come first. Two things outside the worker
 process are that last resort, and no limit to plan with.
 
 ### On Linux

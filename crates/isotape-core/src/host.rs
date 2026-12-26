@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use isotape_protocol::{Code, DecodeError, EncodeError, Violation, write_call};
+use isotape_protocol::{Code, DecodeError, EncodeError, MAX_PAYLOAD, Violation, write_call};
 
 use crate::codec::{self, NoRoom, Walking};
 use crate::control::{Control, Stop};
@@ -66,6 +66,10 @@ mod entry {
     /// The message, in strings of one byte a character.
     pub(super) const MESSAGE: u32 = 5;
 }
+
+/// The most room that stays for the next message. The outlet leaves none that is longer than one frame, and room that grew by
+/// doubling is less than twice that.
+const MOST_KEPT: usize = 2 * MAX_PAYLOAD;
 
 /// V8 has a longest string, and a message may be longer.
 const PIECE: usize = 64 * 1024 * 1024;
@@ -207,8 +211,11 @@ impl Calls {
         Ok(())
     }
 
+    /// For the next message. No limit of the program counts the room of a large one, so that goes at once.
     fn keep(&self, body: Vec<u8>) {
-        self.state.borrow_mut().body = body;
+        if body.capacity() <= MOST_KEPT {
+            self.state.borrow_mut().body = body;
+        }
     }
 
     fn has_room(&self, size: u32) -> bool {

@@ -126,7 +126,7 @@ form that only this version of macOS knows. A length of 0 means that this macOS 
 then each worker does that for itself. The starter writes them before it gives the pipe away, so nothing of the service
 can come before them. The worker reads just that much before its lock, and the first message after it. More than 4 KiB,
 or an end in the middle, ends it with a line. If they do not find room in the pipe, the starter ends the worker and
-refuses the order: a worker would take what is missing from what the service sends.
+refuses the order at once, with `ENOBUFS`: a worker would take what is missing from what the service sends.
 
 Descriptor 2 is for people, one line about why the process ends. The service reads it as hostile text, and kills a
 process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
@@ -349,7 +349,7 @@ the numbers of the workers up and uses none again.
 | | Order | Answer |
 |---|---|---|
 | 0 | kill the worker, if it has not ended | `{"killed":n}` |
-| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p,"file":f}` and its pipes, or `{"refused":n,"error":errno}` |
+| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p,"file":f}` and its pipes, or `{"refused":n,"error":errno}`, with 0 for an error that has no number |
 
 Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
 missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything

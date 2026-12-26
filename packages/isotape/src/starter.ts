@@ -258,7 +258,8 @@ class StarterProcess {
       entry.asker.started(message.file);
     } else {
       this.#unanswered.delete(message.refused);
-      const error = getSystemErrorName(-message.error);
+      // Node has no name for 0, and throws.
+      const error = message.error === 0 ? "failed, and the system gave no number for the error" : getSystemErrorName(-message.error);
       const reason = `spawn ${this.#program} ${error}`;
       this.#take(message.refused).asker.failed(error === "EAGAIN" ? `${reason}. ${NO_TASKS}` : reason, undefined);
     }

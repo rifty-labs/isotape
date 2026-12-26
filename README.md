@@ -248,7 +248,7 @@ Nothing else in your code changes between the two.
 
 ## Before you go live
 
-isotape bounds what a whole worker process takes, whatever a program does inside V8. It can be above that for some seconds, and in [one case](docs/memory.md#how-far-can-a-process-be-above-it) for as long as a hostile tenant likes. [Plan with about 6.7 GiB with the
+isotape bounds what a whole worker process takes, whatever a program does inside V8. It can be above that for some seconds, and in [one case](docs/memory.md#how-far-can-a-process-be-above-it) for as long as a hostile tenant likes. [Plan with about 6.9 GiB with the
 defaults](docs/api.md#memory-to-plan-for), and what you share with it. The same section says how to set isotape up on a machine with less. Many processes together can still take more than there
 is, and code that has broken out of V8 is bound by no limit in its process. On Linux
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
@@ -287,7 +287,7 @@ In both placements a program cannot:
   machine, or of a limit around them and your service, see [Before you go live](#before-you-go-live); or if what programs
   send and what your own functions answer fill [the memory of your service](docs/memory.md#what-does-your-service-hold);
 - run forever, or take memory without end. Its limits end that, and its whole worker process is held to
-  [a sum that you can plan for](docs/api.md#memory-to-plan-for): with the defaults 2.0 GiB for a program that is alone there, 6.7 GiB
+  [a sum that you can plan for](docs/api.md#memory-to-plan-for): with the defaults 2.0 GiB for a program that is alone there, 6.9 GiB
   for eight of one tenant, and on top what you give the process. It can be [above that](docs/memory.md#how-far-can-a-process-be-above-it) for some seconds, and in one case that is told there for as long as a hostile tenant likes;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);

@@ -1123,7 +1123,11 @@ fn send_rules(rules: &system::Rules, worker: &mut Process, input: &UnixStream) -
         Err(error) => {
             worker.kill();
             let _ = worker.wait();
-            Err(error)
+            // `EAGAIN` says of a start that there may be no more processes now, and then it is tried again.
+            Err(match error.kind() {
+                io::ErrorKind::WouldBlock => io::Error::from_raw_os_error(libc::ENOBUFS),
+                _ => error,
+            })
         }
         Ok(()) => Ok(()),
     }

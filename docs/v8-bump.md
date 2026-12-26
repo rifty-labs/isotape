@@ -178,6 +178,8 @@ Nothing to do if they are green. If one is red, begin here.
 | V8 does not copy a function into the one that calls it if its bytecode is longer than 100 bytes in Maglev and 460 in Turbofan (`max_maglev_inlined_bytecode_size` and `max_inlined_bytecode_size` in `src/flags/flag-definitions.h`; ours have more than 900), and looks for a stop when it calls it. Else a program that works through much JSON runs on after its limit, and in `'shared-process'` that costs its neighbours their runs. If the test is red, make the lists in `SOURCE` longer | `SOURCE` in `json.rs` | `v8_looks_for_a_stop_at_each_call` in `json.rs`, and with whole programs `packages/isotape/test/json.test.ts` |
 | `JSON` has no functions but those we know, and the two take no more parameters than ours hand on: `parse` two, `stringify` three. If there is a new function, see whether V8 looks for a stop in a loop of it, and else name it in `docs/api.md`, "Programs that do not stop". For a new parameter no test is red: look at `src/builtins/builtins-json.cc` | `SOURCE` in `json.rs` | `they_do_what_those_of_v8_do` in `json.rs`, for the functions |
 | V8 compares its version, its flags and the length of the text before it takes a compiled form, and compiles the text if one is wrong | `form` in `own_script.rs` | `a_form_that_v8_refuses_costs_a_compile_and_no_run` in `own_script.rs` |
+| V8 takes no groups of imports, so the front of the section says how many a module has. Else a program can have more than we count | `imports` in `wasm_size.rs` | `v8_takes_no_groups_of_imports` in `isotape-worker/tests/wasm.rs` |
+| What V8 keeps for an imported function takes 80 bytes or more when the program is gone. Else the table of them can be larger than there is room for | `NOTE` in `malloc.rs` | `a_note_for_an_import_stays` in `run.rs` |
 | V8 compiles a function in brackets together with the script around it, so that the function that opens `WebAssembly` is in the form. Else each run compiles it, which takes some 25 µs | `OPENER` in `wasm.rs` | `the_form_has_all_that_opening_needs` in `wasm.rs` |
 | V8 shows a program neither a strict function nor its receiver, in `caller` or in a stack trace, and V8's own functions are strict. Else it would find V8's own `JSON.parse` behind ours | `json.rs` | `a_program_finds_no_way_to_those_of_v8` in `json.rs` |
 | No way to V8's own `Atomics.waitAsync`, which takes memory under that lock without end | `close_wait_async` in `ops.rs` | `isotape-core/tests/snapshots.rs`, `isotape-worker/tests/hostile.rs` |
@@ -236,7 +238,10 @@ Nothing to do if they are green. If one is red, begin here.
 - [ ] **The ways to V8's compiler of WebAssembly.** isotape has one gate, in front of `WebAssembly.Module`, and has replaced
       `compile`, `instantiate` and `validate`: see the head of `isotape-core/src/wasm.rs`. Look in `src/wasm/wasm-js.cc` of
       the new version for another way in, and in `src/wasm/canonical-types.h` whether `kMaxCanonicalTypes` is still the
-      number in `V8S_TYPES`.
+      number in `V8S_TYPES`. Look in `wasm-import-wrapper-cache` whether what V8 keeps for imports is still one table for the
+      process, a `std::unordered_map`, and in `__hash_table`
+      of the libc++ that V8 brings along whether a full one still gets about twice as many places of 8 bytes: `NOTES_THAT_FIT` in
+      `malloc.rs` counts on both.
 - [ ] **The build stops with "another V8" in `views.rs` and `snapshot.rs`** at every other version of V8, also if only the last
       of its four numbers is another.
       For `views.rs`: compare its line in the next table, and look in `src/objects/js-array-buffer.h` whether a view still
