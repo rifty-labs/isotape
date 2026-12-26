@@ -1339,10 +1339,16 @@ fn a_worker_that_has_ended_is_not_ended_again() {
     let mut starter = Starter::new(&program);
     let mut worker = starter.start_without_answers(1);
     hear(&mut worker);
+    looks(&group, 2);
+    let limit: u64 = read(group_of(worker.id).join("memory.max"))
+        .parse()
+        .unwrap();
     tell(&mut worker, 500, "hidden");
     until(|| worker.state() == Some('Z'));
-    let has = vec![1_u8; 485 * MIB as usize];
-    // There is too little for the service at each of them.
+    // First less than half of what it could have, and then so much that there is too little for the service at each look.
+    let mut has = vec![vec![1_u8; 200 * MIB as usize]];
+    looks(&group, 2);
+    has.push(vec![1_u8; 285 * MIB as usize]);
     looks(&group, 3);
     assert_eq!(worker.state(), Some('Z'));
     for _ in 0..3 {
@@ -1353,8 +1359,8 @@ fn a_worker_that_has_ended_is_not_ended_again() {
         .strip_prefix(r#"{"ended":1,"code":null,"signal":9,"unasked":true,"filled":"#)
         .and_then(|rest| rest.strip_suffix('}')?.parse::<u64>().ok());
     let filled = filled.unwrap_or_else(|| panic!("{line}"));
-    assert!(filled >= 200 * MIB, "{filled}");
-    assert!(has.iter().all(|byte| *byte == 1));
+    assert_eq!(filled, limit);
+    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 

@@ -338,7 +338,7 @@ impl WorkerGroups {
                 };
                 let mut limit = limits.for_one(least, all.saturating_sub(least));
                 limit.in_memory = limit.in_memory.max(had.bytes);
-                done = done.and(group.allow(&limit, limits.most));
+                done = done.and(group.allow(least, &limit, limits.most));
             }
         }
         done
@@ -406,11 +406,11 @@ impl Group {
         bytes.trim().parse().map_err(io::Error::other)
     }
 
-    fn allow(&mut self, limit: &One, most: u64) -> io::Result<()> {
+    fn allow(&mut self, has: u64, limit: &One, most: u64) -> io::Result<()> {
         let bytes = limit.in_memory;
-        // What it could have when it ended is told to the service, which may take a while.
-        let falls_far = self.set.is_some_and(|set| bytes < set / 2);
-        if falls_far && self.is_empty() {
+        // What it could have when it ended is told to the service, which may take a while. Its memory is back by then.
+        let falls = self.set.is_some_and(|set| bytes < set);
+        if falls && has <= STILL && self.is_empty() {
             return Ok(());
         }
         if self.set != Some(bytes) {
