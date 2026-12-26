@@ -281,9 +281,9 @@ again](#when-memory-runs-out).
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
   not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for one that held 16 MiB or more at
-  its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, 0.4 seconds
-  at the most that we have seen. So a tenant never has more than `maxRunsPerTenant` programs in memory, but for small
-  ones that are about to be gone, and all together can have more than `maxRuns`: [how
+  its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, about half a
+  second at the most that we have seen. So a tenant never has more than `maxRunsPerTenant` programs in memory, but for
+  small ones that are about to be gone, and all together can have more than `maxRuns`: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - If you run hostile code, lower `maxRuns`, `maxRunsPerTenant` and the limits of the runs to what your machine has, do
   not let one customer come under many names, and put [one limit around the service](#a-limit-around-your-service).
@@ -810,6 +810,12 @@ Whole numbers:
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's
   own background threads, which do most of the work of collecting garbage, are not in it: [how much that can
   be](memory.md#what-can-a-tenant-use-beyond-cpums).
+- **Host calls count toward `cpuMs`,** also what the program's thread does to wait and to read the answer. It reads it
+  itself if it is the only run of its process, but never in `'shared-process'`. If it does, the copy of an answer of
+  up to 16 KiB counts too. Of a longer one only the beginning can, up to as much; another thread copies the rest.
+  Measured with small arguments, on small virtual machines: one call after another took 10 to 25 µs of `cpuMs` each on
+  Linux, and 11 to 21 µs on macOS. If your function takes longer than about 0.25 ms, it was 16 to 41 µs on Linux, and
+  39 to 96 µs on macOS. So 10,000 calls one after another take 0.1 to 1 second of `cpuMs`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or `buffersMiB` too
   small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least that works.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 2032: what it stores, no larger than the two,

@@ -1,6 +1,7 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +62,7 @@ impl RunState {
 }
 
 /// Where a run says what the service must know. Its methods are called on threads of the core and
-/// must not wait for the service. They must not panic either, unless that ends the process: it could
+/// must not wait for the service, but for [`Self::reads`]. They must not panic either, unless that ends the process: it could
 /// end the thread that reports lost programs or the one that watches the time, and no other run
 /// would have a limit of time any more.
 pub trait Outlet: Send + Sync + 'static {
@@ -74,6 +75,25 @@ pub trait Outlet: Send + Sync + 'static {
     /// The program can do nothing more until an answer comes or a timer is due. What [`Self::call`]
     /// held back has to go out now: the program may wait for its answer.
     fn waits(&self) {}
+
+    /// Comes after [`Self::waits`], when nothing is there for the program yet and a call has no answer: whether [`Self::reads`] is to come next. That saves the
+    /// wake-up from the thread that would read the answers otherwise. If not, the program sleeps until [`Run::answer`] or `until`.
+    /// Is called under a lock of the run, so it must not wait. Its memory is counted by nobody.
+    fn takes_over(&self, until: Option<Instant>) -> bool {
+        let _ = until;
+        false
+    }
+
+    /// Follows a [`Self::takes_over`] that was true, on the thread of the program. Waits for answers and puts them into `answers`.
+    /// Returns once there are some, at `until`, which may be over, after a [`Self::ring`], or earlier. Its memory is counted by
+    /// nobody, but its processor time is the program's.
+    fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
+        let _ = (until, answers);
+    }
+
+    /// There is something else for the program: its [`Self::reads`] has to return soon, or the next one if it was about to. Is called
+    /// under a lock of the run: it must neither wait nor take memory.
+    fn ring(&self) {}
 
     /// The program was given an answer that [took](Answered::bytes) `bytes` until now. An answer waits here for as
     /// long as the program computes, and no [limit](crate::Limits) counts it. So whoever answers should
@@ -288,7 +308,7 @@ pub(crate) struct Running {
     pub(crate) control: Control,
     pub(crate) output: SharedOutput,
     pub(crate) claim: heap::Claim,
-    pub(crate) outlet: Box<dyn Outlet>,
+    pub(crate) outlet: Arc<dyn Outlet>,
     is_setup: bool,
     place: Place,
     /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
@@ -314,7 +334,7 @@ impl Running {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes, held)?,
-            outlet: Box::new(outlet),
+            outlet: Arc::new(outlet),
             is_setup,
             place: Place::take(limits),
             is_at_work: AtomicBool::new(false),
@@ -1075,19 +1095,23 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
              is pending.",
         ));
     }
-    if let Some(state) = state(scope) {
+    let running = state(scope).map(|state| state.borrow().running.clone());
+    if let Some(running) = &running {
         // Under a lock that others wait for.
-        malloc::uncounted(|| state.borrow().running.outlet.waits());
+        malloc::uncounted(|| running.outlet.waits());
     }
     // Only what small collections have left counts there. What the program has made since then may be garbage that the next
     // one takes, and a full one for that would come at each wait.
     control.garbage.tell();
+    // Else there is nothing to read.
+    let outlet =
+        (running.as_ref().filter(|_| host::expects_answers(scope))).map(|running| &running.outlet);
     loop {
         // Each time: it may have collected its garbage meanwhile.
         if !called {
             heap::sleeps(scope);
         }
-        match control.wait(due) {
+        match control.wait_on(due, outlet) {
             News::Stopped => return Err(End::Stopped),
             News::Due => return Ok(()),
             News::Collect => isolate::collect_if_asked(scope),
@@ -1220,7 +1244,7 @@ pub(crate) mod tests {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
-            outlet: Box::new(Line(said)),
+            outlet: Arc::new(Line(said)),
             is_setup: false,
             place: Place::take(limits),
             is_at_work: AtomicBool::new(true),
@@ -2060,6 +2084,42 @@ pub(crate) mod tests {
         assert_eq!(hears.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
+    /// It has nothing to read. In the worker each of its timers would keep the thread that reads from its sleep.
+    #[test]
+    fn a_program_that_expects_no_answer_is_not_to_read() {
+        struct Asked(mpsc::Sender<&'static str>);
+        impl Outlet for Asked {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                self.0.send("call").unwrap();
+            }
+            fn takes_over(&self, _: Option<Instant>) -> bool {
+                self.0.send("asked").unwrap();
+                false
+            }
+            fn leaving(&self, why: Lost) {
+                panic!("{why:?}");
+            }
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                self.0.send("ended").unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        for (calls, first) in [("", &["ended"][..]), ("f();", &["call", "asked"])] {
+            let (says, hears) = mpsc::channel();
+            let code = format!(
+                "export default (_, {{ f }}) => {{ {calls} return new Promise((done) => setTimeout(done, 1)); }}"
+            );
+            start(Program::new(code).host_function("f"), Asked(says)).unwrap();
+            let said: Vec<_> = hears.iter().take(first.len()).collect();
+            assert_eq!(said, first);
+            // Until it is gone.
+            hears.iter().for_each(drop);
+        }
+    }
+
     /// We know of no way for that to happen, so the test does it. The process lives, and a setup is not taken for done.
     #[test]
     fn a_run_that_v8_stops_by_itself_ends_with_an_error_of_ours() {
@@ -2390,6 +2450,51 @@ pub(crate) mod tests {
             assert_eq!(said, [("ended", 1, 1), ("back", 0, 0)]);
             assert_eq!(counts().forms_made, made + forms);
         }
+    }
+
+    /// Whoever hears `back` sends the next run of the tenant. It must find its share of the heap free. And if programs have left so much
+    /// that nothing more should come here, that has to be known by then.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_large_program_is_back_after_its_share_and_after_the_process_is_worn_out() {
+        /// What is said, and how much of the heap the runs have then.
+        struct SharesOfTheHeap(mpsc::Sender<(&'static str, bool)>);
+        impl SharesOfTheHeap {
+            fn say(&self, what: &'static str) {
+                self.0.send((what, heap::heap_sums().0 > 0)).unwrap();
+            }
+        }
+        impl Outlet for SharesOfTheHeap {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {
+                self.say("leaving");
+            }
+            fn worn_out(&self, _: u32) {
+                self.say("worn out");
+            }
+            fn ended(&self, _: Vec<u8>) {
+                self.say("ended");
+            }
+            fn back(&self) {
+                self.say("back");
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone(
+            "run::tests::a_large_program_is_back_after_its_share_and_after_the_process_is_worn_out",
+        ) {
+            return;
+        }
+        malloc::pretend_left(290 << 20);
+        let (says, hears) = mpsc::channel();
+        let program = Program::new("globalThis.all = new Uint8Array(20 << 20); export default 1");
+        drop(start(program, SharesOfTheHeap(says)).unwrap());
+        assert_eq!(
+            hears.iter().collect::<Vec<_>>(),
+            [("ended", true), ("worn out", true), ("back", false)]
+        );
     }
 
     /// Its end is said while it is still at work. Then the size does not matter: `back` comes in any case.
