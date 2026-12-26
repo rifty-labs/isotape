@@ -576,7 +576,10 @@ impl Starter {
         };
         // Its number stays its own until `look` has told the service, so here nobody asks how it ended.
         let has_ended = |id: u32| {
-            system::held_by(id).is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+            // One of another starter may be collected already, and then there is nothing by that number.
+            let is_gone =
+                |error: io::Error| matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT));
+            system::held_by(id).is_err_and(is_gone)
         };
         // Until it has ended its memory is on its way back. No test hits that window: it is some milliseconds long, and in most rounds no
         // look falls into it.

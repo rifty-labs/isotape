@@ -797,6 +797,42 @@ fn a_full_container_with_swap_left_ends_no_worker() {
     fs::remove_file(program).unwrap();
 }
 
+/// What is left there counts once: not as memory and as room on the disk. Else the container is full before the worker meets a limit, and
+/// the kernel ends the largest of all.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_takes_all_the_swap_there_is_costs_no_other() {
+    let name = "a_worker_that_takes_all_the_swap_there_is_costs_no_other";
+    let Some(group) = inside() else {
+        let case = Case::new("swap-all", 500);
+        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
+        if !has_swap(&case.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        fs::write(case.group.join("memory.swap.max"), (100 * MIB).to_string()).unwrap();
+        return case.run(name);
+    };
+    let program = takes("swap-all");
+    let mut starter = Starter::new(&program);
+    let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
+    tell(&mut workers[0], 200, "own");
+    hear(&mut workers[0]);
+    let used: u64 = read(group.join(SERVICE).join("memory.current"))
+        .parse()
+        .unwrap();
+    let has = vec![1_u8; (250 * MIB - used) as usize];
+    looks(&group, 2);
+    tell(&mut workers[1], 200, "hidden");
+    let line = starter.line();
+    assert!(line.starts_with(r#"{"ended":2,"#), "{line}");
+    assert!(is_alive(&workers[0]));
+    let events = read(group.join("memory.events.local"));
+    assert!(events.lines().any(|line| line == "oom 0"), "{events}");
+    assert!(has.iter().all(|byte| *byte == 1));
+    fs::remove_file(program).unwrap();
+}
+
 /// Whether a program in the group could have 400 MiB there.
 fn has_swap(group: &Path) -> bool {
     let about = fs::read_to_string("/proc/meminfo").unwrap();
@@ -979,6 +1015,78 @@ fn what_a_small_worker_has_read_of_files_does_not_raise_its_limit() {
     assert!(!was_all_full(&group));
     assert!(others.iter().all(is_alive));
     assert_eq!(has[1], 1);
+    fs::remove_file(program).unwrap();
+}
+
+/// They stay in memory when their worker has ended, and count for all. The next worker can put memory of its own in their place, and in
+/// the common group nothing else would stop it.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn files_of_a_worker_that_has_ended_are_no_room_for_the_next_when_little_is_left() {
+    let name = "files_of_a_worker_that_has_ended_are_no_room_for_the_next_when_little_is_left";
+    let Some(group) = inside() else {
+        let case = Case::new("left-files", 1000);
+        // Then all are in the common one.
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
+    };
+    let program = takes("left-files");
+    let mut starter = Starter::new(&program);
+    let used: u64 = read(group.join("memory.current")).parse().unwrap();
+    let (mut first, _) = start_and_hear(&mut starter, 1);
+    hear(&mut first);
+    let file = NotInMemory::new(1, 60);
+    tell(&mut first, 60, file.0.to_str().unwrap());
+    hear(&mut first);
+    starter.order(KILL, 1);
+    while !starter.line().starts_with(r#"{"ended":1,"#) {}
+    // 31 are kept for the service.
+    let mut has = vec![vec![1_u8; (1000 * MIB - 28 * MIB - used) as usize]];
+    looks(&group, 2);
+    let (mut next, _) = start_and_hear(&mut starter, 2);
+    let _ = next.waiting("stdin").write_all(b"12 hidden\n");
+    let mut said = [0; 6];
+    // The end of what it says is the end of the worker.
+    let is_there = next.waiting("stdout").read_exact(&mut said).is_ok();
+    assert!(!is_there, "it could take what is left for the service");
+    has.push(vec![1_u8; 10 * MIB as usize]);
+    assert!(has.iter().all(|piece| piece[0] == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// What a small one has is read without a look at what of it is files. It must not count as room for that one.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_small_worker_with_files_costs_no_other_when_all_have_much() {
+    let name = "a_small_worker_with_files_costs_no_other_when_all_have_much";
+    let Some(group) = inside() else {
+        return Case::new("small-files", 1000).run(name);
+    };
+    let program = takes("small-files");
+    let mut starter = Starter::new(&program);
+    let mut others = [1, 2].map(|number| start_taker(&mut starter, number));
+    let mut small = start_taker(&mut starter, 3);
+    let file = NotInMemory::new(3, 22);
+    tell(&mut small, 22, file.0.to_str().unwrap());
+    hear(&mut small);
+    looks(&group, 2);
+    let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
+    // 62 is the least that all have to have left for the short way of reading.
+    let left = bytes("memory.max") - (bytes("memory.current") - 22 * MIB);
+    let each = (left - 71 * MIB) / 2 / MIB;
+    for other in &mut others {
+        tell(other, each, "own");
+        hear(other);
+    }
+    looks(&group, 2);
+    // Less than what is kept between the limits of one and of all.
+    tell(&mut others[0], 24, "own");
+    hear(&mut others[0]);
+    tell(&mut small, 50, "hidden");
+    let line = starter.line();
+    assert!(line.starts_with(r#"{"ended":3,"#), "{line}");
+    assert!(!was_all_full(&group));
+    assert!(others.iter().all(is_alive));
     fs::remove_file(program).unwrap();
 }
 

@@ -27,9 +27,6 @@ pub struct Level {
     pub size: u64,
     /// What all in it have.
     pub used: u64,
-    /// The one that was divided for the workers: there is nothing in it beside them and the service but what the kernel counts for
-    /// processes that were in it before.
-    pub is_own: bool,
 }
 
 /// What was read at one look.
@@ -55,7 +52,7 @@ struct Known {
     bytes: u64,
     /// The workers had about the same before and after it was read. Else the next reading counts instead.
     is_sure: bool,
-    /// The last readings, if this is the own level.
+    /// The last readings.
     last: VecDeque<u64>,
 }
 
@@ -75,7 +72,7 @@ impl Rest {
                     known.bytes = bytes;
                     known.is_sure = reading.is_steady;
                 } else if reading.is_steady {
-                    known.add(bytes, level.is_own);
+                    known.add(bytes);
                 }
                 let taken = reading.service + reading.open + known.bytes;
                 (level.size, level.size.saturating_sub(taken))
@@ -95,13 +92,9 @@ impl Rest {
 }
 
 impl Known {
-    fn add(&mut self, bytes: u64, is_own: bool) {
-        if !is_own {
-            self.bytes = bytes;
-            return;
-        }
-        // It changes only with what was there before the workers. A single reading can be wrong by all that a worker took or gave back just then, though it looks
-        // steady. That it is so all the time, and always in the same direction, no worker can bring about.
+    fn add(&mut self, bytes: u64) {
+        // A single reading can be wrong by all that a worker took or gave back just then, though it looks steady. That it is so all the
+        // time, and always in the same direction, no worker can bring about.
         self.last.push_back(bytes);
         if self.last.len() > TO_BE_SURE {
             self.last.pop_front();
@@ -131,35 +124,39 @@ pub struct Limits {
     before_all: u64,
     /// What one may have and still count as one that has little.
     pub little: u64,
+    /// `before_all` without what could move to the disk, and whether anything could.
+    in_memory: u64,
+    has_swap: bool,
+}
+
+/// What one worker may have.
+#[derive(Debug, PartialEq)]
+pub struct One {
+    pub in_memory: u64,
+    /// So much more on the disk. None if nothing can move there, or if so much is left that it does not matter.
+    pub more_on_disk: Option<u64>,
 }
 
 impl Limits {
     /// `all`: from [`Rest::see`]. `swap`: what the kernel could still move to the disk. Then a group is full all the time, as it would be
     /// without this. Nobody has to end for it, and the workers may take as much more.
     pub fn new(all: &[(u64, u64)], have: u64, swap: u64) -> Self {
-        // Without any it is as if this were not there.
-        let on_disk = |kept: u64| {
-            if swap == 0 {
-                0
-            } else {
-                (have + swap).saturating_sub(kept)
-            }
-        };
         let little = all.iter().map(|(size, _)| margin(*size)).min().unwrap_or(0);
         let smallest = |of: &dyn Fn(u64, u64) -> u64| {
             let each = all.iter().map(|(size, left)| of(*size, *left));
             each.min().unwrap_or(0)
         };
+        let with_swap = |left: u64| left.saturating_add(swap);
+        let for_all = smallest(&|size, left| with_swap(left).saturating_sub(margin(size)));
         Self {
-            for_all: smallest(&|size, left| left.saturating_sub(margin(size))).max(on_disk(0)),
+            for_all,
             most: smallest(&|size, _| size) / 2,
-            is_too_much: smallest(&|size, left| {
-                left.saturating_add(swap).saturating_sub(margin(size))
-            }) < have,
+            is_too_much: for_all < have,
             with_an_eighth: smallest(&|size, left| left.saturating_sub(size / SHORT_PART)),
-            before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size)))
-                .max(on_disk(little)),
+            before_all: smallest(&|size, left| with_swap(left).saturating_sub(2 * margin(size))),
             little,
+            in_memory: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
+            has_swap: swap > 0,
         }
     }
 
@@ -170,7 +167,7 @@ impl Limits {
     }
 
     /// One that has so much, while the others have `others`. Never less than it has: one that takes nothing more goes on.
-    pub fn for_one(&self, has: u64, others: u64) -> u64 {
+    pub fn for_one(&self, has: u64, others: u64) -> One {
         let limit = self.most.max(self.with_an_eighth.saturating_sub(others));
         // What an honest one has goes down and up again all the time. So near the limit of all each may still take half of what is left
         // until there.
@@ -182,7 +179,23 @@ impl Limits {
         } else {
             1
         };
-        has.max(limit - limit % step.max(1))
+        let limit = has.max(limit - limit % step.max(1));
+        if !self.has_swap {
+            return One {
+                in_memory: limit,
+                more_on_disk: None,
+            };
+        }
+        // What it may take more counts once: some of it in memory and the rest on the disk. Else it could fill both, and the machine or
+        // container with them, before it meets a limit. In memory it gets what is left there, and half of it in any case: with a limit
+        // at what it has the kernel might end it before anything has moved.
+        let more = limit - has;
+        let left = self.in_memory.saturating_sub(has + others);
+        let more_in_memory = more.min(left.max(more / 2));
+        One {
+            in_memory: has + more_in_memory,
+            more_on_disk: Some(more - more_in_memory),
+        }
     }
 }
 
@@ -198,7 +211,6 @@ mod tests {
             levels: vec![Level {
                 size: 500 * MIB,
                 used: used * MIB,
-                is_own: true,
             }],
             open: 0,
             is_steady,
@@ -277,7 +289,7 @@ mod tests {
                     for has in 0..=40 - service - others {
                         let (has, others) = (part(has), part(others));
                         let limits = Limits::new(&[(size, size - part(service))], has + others, 0);
-                        let limit = limits.for_one(has, others);
+                        let limit = limits.for_one(has, others).in_memory;
                         assert!(limit >= has);
                         assert!(limits.is_too_much || limits.for_all >= has + others);
                         assert!(limits.for_all == 0 || limits.for_all + part(service) < size);
@@ -296,7 +308,7 @@ mod tests {
     fn one_gets_no_more_for_what_it_has_itself() {
         let limits = Limits::new(&[(500 * MIB, 420 * MIB)], 300 * MIB, 0);
         let others = 200 * MIB;
-        let limit = |has: u64| limits.for_one(has * MIB, others) / MIB;
+        let limit = |has: u64| limits.for_one(has * MIB, others).in_memory / MIB;
         assert_eq!([limit(0), limit(50), limit(100), limit(150)], [188; 4]);
         assert_eq!(
             limit(195),
@@ -310,23 +322,49 @@ mod tests {
     fn near_the_limit_of_all_each_may_take_half_of_what_is_left() {
         // For all it is 384.
         let limits = Limits::new(&[(500 * MIB, 400 * MIB)], 370 * MIB, 0);
-        assert_eq!(limits.for_one(170 * MIB, 200 * MIB), 177 * MIB);
-        assert_eq!(limits.for_one(184 * MIB, 200 * MIB), 184 * MIB);
+        assert_eq!(limits.for_one(170 * MIB, 200 * MIB).in_memory, 177 * MIB);
+        assert_eq!(limits.for_one(184 * MIB, 200 * MIB).in_memory, 184 * MIB);
         // More than half of all it gets only as long as an eighth stays free.
-        assert_eq!(limits.for_one(300 * MIB, 70 * MIB), 300 * MIB);
+        assert_eq!(limits.for_one(300 * MIB, 70 * MIB).in_memory, 300 * MIB);
     }
 
-    /// Then the kernel makes room there. With a limit at what it has it might end the worker before it has done so.
+    /// Then the kernel makes room there. With a limit at what it has it might end the worker before it has done so. But what is left there
+    /// counts once.
     #[test]
     fn while_something_can_move_to_the_disk_a_worker_may_take_more() {
         // The service has taken nearly all.
         let limits = |swap: u64| Limits::new(&[(400 * MIB, 60 * MIB)], 60 * MIB, swap * MIB);
-        let one = |swap| limits(swap).for_one(50 * MIB, 10 * MIB) / MIB;
-        assert_eq!(one(0), 50);
-        assert_eq!(one(20), 60);
-        assert_eq!(one(100), 134);
-        assert_eq!(one(400), 200, "half of all, as ever");
-        assert_eq!(limits(100).for_all, 160 * MIB);
+        let one = |swap| {
+            let one = limits(swap).for_one(50 * MIB, 10 * MIB);
+            (one.in_memory / MIB, one.more_on_disk.map(|more| more / MIB))
+        };
+        assert_eq!(one(0), (50, None));
+        assert_eq!(one(20), (51, Some(1)));
+        assert_eq!(one(100), (84, Some(34)));
+        assert_eq!(one(1000), (125, Some(75)), "half of all, as ever");
+        assert_eq!(limits(100).for_all, 144 * MIB);
+    }
+
+    /// Else the machine or container is full before the worker meets a limit, and the kernel ends the largest of all.
+    #[test]
+    fn what_one_takes_in_memory_and_on_the_disk_fits_and_leaves_the_part_for_the_service() {
+        let size = 500 * MIB;
+        for swap in [16, 40, 100, 400, 2000] {
+            for service in (0..=500).step_by(20) {
+                for others in (0..=500 - service).step_by(20) {
+                    for has in (0..=500 - service - others).step_by(20) {
+                        let (left, has, others) = (500 - service, has * MIB, others * MIB);
+                        let limits = Limits::new(&[(size, left * MIB)], has + others, swap * MIB);
+                        let one = limits.for_one(has, others);
+                        let most = one.in_memory + one.more_on_disk.unwrap() + others;
+                        assert!(one.in_memory >= has);
+                        assert!(limits.is_too_much || most + 16 * MIB <= (left + swap) * MIB);
+                        // Its own limit comes before that of all.
+                        assert!(limits.is_too_much || one.in_memory + others <= limits.for_all);
+                    }
+                }
+            }
+        }
     }
 
     /// A container that may use the disk is full all the time.

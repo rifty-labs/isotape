@@ -1295,7 +1295,7 @@ more ends, and not a larger one beside it. If your service grows into that part,
 more, and the next one only when that did not help. What Linux keeps of files and of their names counts as left here,
 because it gives that back when it is needed. Not the names of what is open, such as sockets: those it
 cannot give back. If the container may use swap, Linux moves memory there first, and isotape ends a process for your service only when no
-swap is left.
+swap is left. One that takes all it can meets its limit there too before memory and swap are full.
 
 - **The reason tells them apart.** "It wanted more memory than one process may have here now" is about this process alone. "Short of
   memory" is what isotape says when it has ended one itself, because of your service or because the process had more than half.

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::{Process, forget_workers, plain, send_with, wait};
-use super::limits::{Level, Limits, Reading, Rest, STILL, TO_BE_SURE};
+use super::limits::{Level, Limits, One, Reading, Rest, STILL, TO_BE_SURE};
 use super::{
     Groups, Kept, Memory, groups, kept_by, limit_in, line, machine_by, number, own_groups,
     status_in,
@@ -110,7 +110,13 @@ struct Group {
     set: Option<u64>,
     set_for_swap: u64,
     /// What it had at the last look. None if that could not be read: then its limit stays.
-    had: Option<u64>,
+    had: Option<Had>,
+}
+
+struct Had {
+    bytes: u64,
+    /// Some of it may be files: it has little, and nobody looked.
+    is_with_files: bool,
 }
 
 /// Where a worker is to start.
@@ -257,16 +263,27 @@ impl WorkerGroups {
             let had = match group.has.all() {
                 Ok(all) if is_room && all <= limits.little => {
                     of_small += all;
-                    Ok(all)
+                    Ok(Had {
+                        bytes: all,
+                        is_with_files: true,
+                    })
                 }
                 _ => group.has.kept().map(|kept| {
                     of_large += kept.bytes;
                     files = files.saturating_sub(kept.files);
-                    kept.bytes
+                    Had {
+                        bytes: kept.bytes,
+                        is_with_files: false,
+                    }
                 }),
             };
-            group.had = had.as_ref().ok().copied();
-            done = done.and(had.map(drop));
+            group.had = match had {
+                Ok(had) => Some(had),
+                Err(error) => {
+                    done = done.and(Err(error));
+                    None
+                }
+            };
         }
         // The rest is in the common group, or belongs to other starters.
         let all = have.bytes.max(of_large + of_small.saturating_sub(files));
@@ -274,37 +291,29 @@ impl WorkerGroups {
         // they want more, or again what they had just given back. Not if there is nobody who could end, and one that has just started has no
         // limit by what is left yet.
         if self.is_too_much && self.for_all.is_some() && have.bytes > STILL {
-            done = done.and(self.bound_each(&limits, all, |group| group.set.is_none()));
+            done = done.and(self.bound_each(&limits, all, files, |group| group.set.is_none()));
             return done.and(self.layout.repeat_limits());
         }
-        // The first time there is no limit yet. Then never less than they have.
-        let for_all = if limits.for_all < have.bytes {
-            match self.layout.have.all() {
-                Ok(all) => Some(limits.for_all.max(all)),
-                Err(error) => {
-                    done = done.and(Err(error));
-                    None
-                }
-            }
-        } else {
-            Some(limits.for_all)
+        // The first time there may be workers of another starter. Then never less than they have, and what one takes meanwhile. What they
+        // have of files is no reason for more: a worker can put memory of its own in the place of those.
+        let there = match self.for_all {
+            None if self.is_too_much => have.bytes + STILL,
+            _ => 0,
         };
-        // The next worker waits there.
-        let for_all = for_all.map(|bytes| bytes.max(STILL));
+        // The next worker waits there, so it is never nothing.
+        let for_all = limits.for_all.max(there).max(STILL);
         // A limit that falls falls first for each one, and one that rises rises first for all.
-        let falls = for_all < self.for_all;
+        let falls = self.for_all.is_some_and(|last| for_all < last);
         if falls {
-            done = done.and(self.bound_each(&limits, all, |_| true));
+            done = done.and(self.bound_each(&limits, all, files, |_| true));
         }
-        if let Some(for_all) = for_all {
-            let set = put(&self.layout.limit, for_all);
-            if set.is_ok() {
-                self.for_all = Some(for_all);
-            }
-            done = done.and(set);
+        let set = put(&self.layout.limit, for_all);
+        if set.is_ok() {
+            self.for_all = Some(for_all);
         }
+        done = done.and(set);
         if !falls {
-            done = done.and(self.bound_each(&limits, all, |_| true));
+            done = done.and(self.bound_each(&limits, all, files, |_| true));
         }
         done.and(self.layout.repeat_limits())
     }
@@ -313,13 +322,20 @@ impl WorkerGroups {
         &mut self,
         limits: &Limits,
         all: u64,
+        files: u64,
         which: impl Fn(&Group) -> bool,
     ) -> io::Result<()> {
         let mut done = Ok(());
         for group in self.of.values_mut().filter(|group| which(group)) {
-            if let Some(had) = group.had {
-                let limit = limits.for_one(had, all.saturating_sub(had));
-                done = done.and(group.allow(limit, limits.most));
+            if let Some(had) = &group.had {
+                // What may be files does not count for this one but for the others, or it would have so much more room.
+                let least = match had.is_with_files {
+                    true => had.bytes.saturating_sub(files),
+                    false => had.bytes,
+                };
+                let mut limit = limits.for_one(least, all.saturating_sub(least));
+                limit.in_memory = limit.in_memory.max(had.bytes);
+                done = done.and(group.allow(&limit, limits.most));
             }
         }
         done
@@ -381,7 +397,14 @@ impl Group {
         events.is_ok_and(|events| events.lines().any(|line| line == "populated 0"))
     }
 
-    fn allow(&mut self, bytes: u64, on_disk: u64) -> io::Result<()> {
+    /// It is asked for only when memory is short and there is swap, so no file stays open for it.
+    fn on_disk(&self) -> io::Result<u64> {
+        let bytes = fs::read_to_string(self.folder.join("memory.swap.current"))?;
+        bytes.trim().parse().map_err(io::Error::other)
+    }
+
+    fn allow(&mut self, limit: &One, most: u64) -> io::Result<()> {
+        let bytes = limit.in_memory;
         // What it could have when it ended is told to the service, which may take a while.
         let falls_far = self.set.is_some_and(|set| bytes < set / 2);
         if falls_far && self.is_empty() {
@@ -392,11 +415,15 @@ impl Group {
             self.set = Some(bytes);
         }
         // What it cannot keep in memory it may not move to the disk without a bound either.
-        if let Some(swap) = &self.swap
-            && self.set_for_swap != on_disk
-        {
-            put(swap, on_disk)?;
-            self.set_for_swap = on_disk;
+        if let Some(swap) = &self.swap {
+            let on_disk = match limit.more_on_disk {
+                Some(more) => most.min(self.on_disk()? + more),
+                None => most,
+            };
+            if self.set_for_swap != on_disk {
+                put(swap, on_disk)?;
+                self.set_for_swap = on_disk;
+            }
         }
         Ok(())
     }
@@ -606,17 +633,14 @@ impl Layout {
         let machine = Level {
             size,
             used: size.saturating_sub(left),
-            is_own: false,
         };
         let mut levels = vec![(machine, 0)];
-        let own = self.above.len();
-        for (group, depth) in self.above.iter_mut().zip(1..) {
+        for group in &mut self.above {
             if let Some(size) = limit_in(group.most.read()?) {
                 let kept = group.has.kept()?;
                 let level = Level {
                     size,
                     used: kept.without_names(),
-                    is_own: depth == own,
                 };
                 levels.push((level, kept.names));
             }
