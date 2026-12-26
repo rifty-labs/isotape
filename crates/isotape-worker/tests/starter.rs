@@ -1421,14 +1421,31 @@ fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
             let line = format!(r#"{{"gap":"priority","why":"{why}"}}"#);
             assert_eq!(starter.line(), line);
         }
-        for number in 1..=2 {
-            let mut worker = starter.start(number);
+        // Both live until the end: of one that ends the starter would speak between the lines that are expected here.
+        for worker in &mut [starter.start(1), starter.start(2)] {
             worker.greets();
             let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
             let is_told = line.split('\0').any(|word| word == "--same-turn");
             assert_eq!(is_told, why.is_some(), "{line}");
         }
     }
+}
+
+/// The kernel cuts the name of a process after 15 bytes, here in the middle of a letter, and shows it so in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn programs_give_way_whatever_the_name_of_the_starter_and_the_worker() {
+    let name = format!("{}/worker-€€€", env!("CARGO_TARGET_TMPDIR"));
+    let _ = fs::remove_file(&name);
+    std::os::unix::fs::symlink(WORKER, &name).unwrap();
+    for (program, worker) in [(WORKER, &name[..]), (&name[..], WORKER)] {
+        let mut starter = Starter::of(program, worker, &[]);
+        let mut worker = starter.start(1);
+        worker.greets();
+        let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
+        assert!(!line.contains("--same-turn"), "{line}");
+    }
+    fs::remove_file(&name).unwrap();
 }
 
 /// The first start tries then whether programs can give way, and says nothing of it if there is still no room.
