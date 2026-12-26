@@ -1,6 +1,6 @@
 //! The worker's life: V8 up, the lock on, then messages until the pipe ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::iter;
@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use isotape_core::{
     Answer, Answered, BytesFile, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
@@ -25,6 +25,7 @@ use isotape_sandbox::{close_inherited, lock_down};
 use crate::calls::{Calls, Late};
 use crate::end::{end, exit, get_ready, say_lost};
 use crate::outbox::Outbox;
+use crate::turns::{Bell, Turns};
 
 const MIB: usize = 1024 * 1024;
 
@@ -45,6 +46,9 @@ pub struct Worker {
     open: Mutex<Open>,
     pub outbox: Outbox,
     pub late: Late,
+    pub turns: Turns,
+    /// Programs of tenants that do not trust each other are here. Then none reads for others, on its own time.
+    pub shared: bool,
 }
 
 /// Messages about runs are sent under this lock, so that nothing about a run comes after its end.
@@ -56,13 +60,28 @@ pub struct Open {
 }
 
 impl Worker {
-    pub fn new(leave: Thread, outbox: Outbox) -> Self {
+    pub fn new(leave: Thread, outbox: Outbox, turns: Turns, shared: bool) -> Self {
         Self {
             leave,
             open: Mutex::default(),
             outbox,
             late: Late::default(),
+            turns,
+            shared,
         }
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(outbox: Outbox) -> Self {
+        let nothing = File::open("/dev/null").unwrap();
+        let turns = Turns::new(nothing, None, Bell::new().unwrap());
+        Self::new(thread::current(), outbox, turns, false)
+    }
+
+    /// Whether this is the only run here.
+    fn is_alone(&self, run: u32) -> bool {
+        let open = self.lock();
+        open.runs.len() == 1 && open.runs.contains_key(&run)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Open> {
@@ -95,6 +114,14 @@ impl Outlet for Line {
 
     fn waits(&self) {
         self.0.let_go();
+    }
+
+    fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) -> bool {
+        self.0.reads(until, answers)
+    }
+
+    fn ring(&self) {
+        self.0.worker.turns.ring();
     }
 
     fn taken(&self, bytes: u32) {
@@ -219,9 +246,11 @@ pub fn serve(
         }
     });
     // The lock forbids this change later.
-    if let Err(error) = do_not_wait(&output) {
+    if let Err(error) = do_not_wait(output.as_raw_fd()) {
         end(&format!("descriptor 1 is not a pipe to write to: {error}"));
     }
+    let bell =
+        Bell::new().unwrap_or_else(|error| end(&format!("the system refused a pipe: {error}")));
     // SAFETY: the process uses no environment from here on. The only other threads are V8's and one of the core, and all of
     // them wait: there has been no isolate yet, so nobody gave them work. V8 looks at variables only for what a program
     // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
@@ -244,6 +273,8 @@ pub fn serve(
     let worker: &'static Worker = Box::leak(Box::new(Worker::new(
         leave.thread().clone(),
         Outbox::new(output),
+        Turns::new(input, file, bell),
+        whom == For::All,
     )));
     WORKER.get_or_init(|| worker);
     match locked {
@@ -274,7 +305,7 @@ pub fn serve(
     {
         end(&format!("V8 could not be warmed up: {error}"));
     }
-    read(worker, input, whom == For::All, file)
+    read(worker)
 }
 
 /// A thread for as long as the process lives.
@@ -300,9 +331,8 @@ fn allow_reports() {
     }
 }
 
-fn do_not_wait(pipe: &File) -> io::Result<()> {
-    let fd = pipe.as_raw_fd();
-    // SAFETY: `fd` is open, and these change nothing but a flag of it.
+pub fn do_not_wait(fd: RawFd) -> io::Result<()> {
+    // SAFETY: these change nothing but a flag of a descriptor.
     let changed = unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
@@ -318,23 +348,59 @@ fn do_not_wait(pipe: &File) -> io::Result<()> {
 /// for about 2 GiB at once. A message is one block.
 const LARGEST_MESSAGE: u32 = 2032 << 20;
 
-/// Reads until the service closes the pipe. Never waits for a program.
-fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFile>) -> ! {
-    let mut objects = Objects {
-        file,
-        ..Objects::default()
-    };
-    let mut arriving = Arriving::default();
-    let mut has_work = false;
-    let mut has_setup = false;
-    let mut reader = FrameReader::new(input);
-    let mut answers = Vec::new();
-    loop {
-        // What came together is given together, so that a program wakes once for it.
-        if !reader.has_next() {
-            give(worker, &mut answers);
+/// What the pipe has given, and what that has brought. For who has the [turn](Turns).
+pub struct Reading {
+    reader: FrameReader<File>,
+    objects: Objects,
+    arriving: Arriving,
+    has_work: bool,
+    has_setup: bool,
+    /// They came together, and are given together.
+    answers: Vec<(u32, Answered)>,
+}
+
+impl Reading {
+    pub fn new(input: File, file: Option<BytesFile>) -> Self {
+        Self {
+            reader: FrameReader::new(input),
+            objects: Objects {
+                file,
+                ..Objects::default()
+            },
+            arriving: Arriving::default(),
+            has_work: false,
+            has_setup: false,
+            answers: Vec::new(),
         }
-        let header = match reader.next_frame() {
+    }
+
+    /// Whether the next message is an answer for this run, and all of it is in the buffer.
+    fn has_answer_for(&self, run: u32) -> bool {
+        self.reader.next_whole() == Some((Kind::Answer as u16, run))
+    }
+
+    /// Takes the answers for this run that have come, and nothing else. Reads once from the pipe if the buffer is empty. True if
+    /// something else is there, or the pipe has ended: that is for the reader.
+    pub fn answers_for(
+        &mut self,
+        worker: &'static Worker,
+        run: u32,
+        answers: &mut VecDeque<Answered>,
+    ) -> bool {
+        // What is wrong with the pipe the reader finds out too, and says so.
+        if !self.reader.fill().unwrap_or(false) {
+            return true;
+        }
+        while self.has_answer_for(run) {
+            self.next(worker);
+        }
+        answers.extend(self.answers.drain(..).map(|(_, answer)| answer));
+        !self.reader.is_empty()
+    }
+
+    /// Takes the next frame, and does what the message says that is complete with it. An answer waits in `answers`.
+    fn next(&mut self, worker: &'static Worker) {
+        let header = match self.reader.next_frame() {
             Ok(Some(header)) => header,
             Ok(None) => exit(0),
             Err(error) => end(&error.to_string()),
@@ -346,33 +412,33 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                 // it, so no program may have been where it is made.
                 let begins = header.offset == 0 && !matches!(kind, Kind::Hello | Kind::Cancel);
                 let is_setup = kind == Kind::Prepare;
-                if begins && (has_setup || is_setup && has_work) {
+                if begins && (self.has_setup || is_setup && self.has_work) {
                     end("out-of-order: a setup shares its process with nothing");
                 }
-                has_work |= begins;
-                has_setup |= begins && is_setup;
+                self.has_work |= begins;
+                self.has_setup |= begins && is_setup;
                 if kind == Kind::Bytes {
                     // They do not go to `malloc`, but one rule for every message is easier to keep.
                     if header.total > LARGEST_MESSAGE {
                         end(&Violation::TooLarge.to_string());
                     }
-                    match arriving.take(&mut reader, &header) {
+                    match self.arriving.take(&mut self.reader, &header) {
                         Ok(None) => {}
                         Ok(Some(bytes)) => {
                             // Their body is not looked at.
                             if let Err(violation) = worker.lock().session.receive(&header, &[]) {
                                 end(&violation.to_string());
                             }
-                            objects.shared_bytes.insert(header.id, bytes);
+                            self.objects.shared_bytes.insert(header.id, bytes);
                         }
                         Err(why) => end(&why),
                     }
-                    continue;
+                    return;
                 }
             }
             Err(violation) => end(&violation.to_string()),
         }
-        let (body, bytes) = match reader.body(header, LARGEST_MESSAGE) {
+        let (body, bytes) = match self.reader.body(header, LARGEST_MESSAGE) {
             Ok(Some(mut body)) => {
                 if header.kind == Kind::Environment as u16 {
                     // It stays, and may have grown to twice its length.
@@ -381,14 +447,14 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                 let bytes = body.as_mut_ptr();
                 (Arc::new(body), bytes)
             }
-            Ok(None) => continue,
+            Ok(None) => return,
             Err(error) => end(&error.to_string()),
         };
         let received = worker.lock().session.receive(&header, &body);
         let message = match received {
             Ok(Some(message)) => message,
             // About a run that has ended meanwhile.
-            Ok(None) => continue,
+            Ok(None) => return,
             Err(violation) => end(&violation.to_string()),
         };
         let id = header.id;
@@ -399,7 +465,7 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                 // this program, now or before a restart: then it kept the bytes in a file that no other
                 // user can write or replace, and has checked the hash of the very bytes it sends. Nobody
                 // else writes to this pipe. The descriptor is not shared.
-                if let Err(error) = unsafe { objects.take(id, &message, &body) } {
+                if let Err(error) = unsafe { self.objects.take(id, &message, &body) } {
                     end(&error.to_string());
                 }
             }
@@ -410,7 +476,7 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                     ..Limits::default()
                 };
                 // The session has checked that it is there.
-                if let Err(error) = isotape_core::load_ahead(&objects.states[&id], &limits) {
+                if let Err(error) = isotape_core::load_ahead(&self.objects.states[&id], &limits) {
                     end(&format!(
                         "an environment could not be loaded ahead: {error}"
                     ));
@@ -419,10 +485,10 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
             ToWorker::Start(start) => {
                 // SAFETY: `bytes` is of this body, which has not changed since. The program is made and started
                 // here, and `body` goes before that.
-                let mut program = unsafe { program(&body, bytes, &start, &objects) };
+                let mut program = unsafe { program(&body, bytes, &start, &self.objects) };
                 drop(start);
                 drop(body);
-                if shared {
+                if worker.shared {
                     program = program.among_strangers();
                 }
                 // The run may end before it is in the map: its end waits for the lock.
@@ -436,13 +502,13 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                 let len = body.len() as u32;
                 // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run by
                 // `give`, once, and nothing here looks at `body` after this.
-                let answer = unsafe { in_message(&body, bytes, answer, &objects) };
+                let answer = unsafe { in_message(&body, bytes, answer, &self.objects) };
                 let answer = Answered {
                     call,
                     answer,
                     bytes: len,
                 };
-                answers.push((id, answer));
+                self.answers.push((id, answer));
             }
             ToWorker::Cancel => {
                 if let Some(run) = worker.lock().runs.get(&id) {
@@ -460,6 +526,30 @@ fn read(worker: &'static Worker, input: File, shared: bool, file: Option<BytesFi
                 };
             }
             ToWorker::Bytes => unreachable!("taken a frame at a time"),
+        }
+    }
+}
+
+/// Reads until the service closes the pipe. Never waits for a program, but for [`REST`](crate::turns) at most.
+fn read(worker: &'static Worker) -> ! {
+    loop {
+        worker.turns.wait_for_turn();
+        let mut reading = worker.turns.reading();
+        loop {
+            if !reading.reader.has_next() && !reading.answers.is_empty() {
+                let mut answers = std::mem::take(&mut reading.answers);
+                let run = answers[0].0;
+                if reading.reader.is_empty() && !worker.shared && worker.is_alone(run) {
+                    drop(reading);
+                    worker.turns.rest();
+                    give(worker, &mut answers);
+                    break;
+                }
+                give(worker, &mut answers);
+                // For the next ones.
+                reading.answers = answers;
+            }
+            reading.next(worker);
         }
     }
 }
@@ -827,7 +917,7 @@ mod tests {
     fn a_run_is_handed_all_its_answers_at_once() {
         let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
         let nowhere = File::options().write(true).open("/dev/null").unwrap();
-        let worker = Worker::new(thread::current(), Outbox::new(nowhere));
+        let worker = Worker::for_tests(Outbox::new(nowhere));
         let (sender, said) = mpsc::channel();
         for id in [1, 2] {
             let code = "export default async (_, { ask }) => {

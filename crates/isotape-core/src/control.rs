@@ -16,6 +16,7 @@ use crate::isolate;
 use crate::malloc::{self, Account};
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answered, Program};
+use crate::run::Outlet;
 use crate::sys::ThreadClock;
 use crate::watchdog;
 
@@ -119,6 +120,8 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<Answered>,
+    /// The program is in [`Outlet::reads`], or about to be: it does not hear of `news` there.
+    reads: Option<Arc<dyn Outlet>>,
     /// When the program was asked to collect its garbage, until it has.
     asked: Option<Instant>,
     still: Still,
@@ -355,8 +358,16 @@ impl Control {
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
         }
-        self.news.notify_all();
+        self.tell(state);
         true
+    }
+
+    /// There is news for the program, if it waits. With the lock.
+    fn tell(&self, state: &State) {
+        match &state.reads {
+            Some(outlet) => outlet.ring(),
+            None => self.news.notify_all(),
+        }
     }
 
     /// An exception has left a job, on the run's own thread. Others are waiting, and none may run
@@ -402,7 +413,7 @@ impl Control {
                 return false;
             }
             state.asked = Some(now);
-            self.news.notify_all();
+            self.tell(&state);
             state.isolate.clone()
         };
         // Without the lock: V8 allocates for that.
@@ -643,6 +654,9 @@ impl Control {
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
             counts::answers_are_handed();
+            if state.reads.is_some() {
+                return self.tell(&state);
+            }
             // Before that the program would wake to find the lock taken, and sleep once more.
             drop(state);
             self.news.notify_all();
@@ -651,7 +665,17 @@ impl Control {
 
     /// Sleeps until answers are there, until `due`, or until the run is stopped. Answers go first,
     /// so whoever waits for `due` asks again after them.
+    #[cfg(test)]
     pub(crate) fn wait(&self, due: Option<Instant>) -> News {
+        self.wait_on(due, None)
+    }
+
+    /// The same. `outlet` may read the answers meanwhile, on this thread.
+    pub(crate) fn wait_on(
+        &self,
+        due: Option<Instant>,
+        mut outlet: Option<&Arc<dyn Outlet>>,
+    ) -> News {
         let mut state = self.lock();
         loop {
             if !matches!(state.phase, Phase::Running) {
@@ -668,6 +692,23 @@ impl Control {
                 return News::Due;
             }
             self.is_waiting.store(true, Ordering::Relaxed);
+            if let Some(reads) = outlet {
+                // From here on whoever has news rings, and what came before was seen above.
+                state.reads = Some(reads.clone());
+                drop(state);
+                let mut answers = VecDeque::new();
+                if !malloc::uncounted(|| reads.reads(due, &mut answers)) {
+                    outlet = None;
+                }
+                state = self.lock();
+                state.reads = None;
+                self.is_waiting.store(false, Ordering::Relaxed);
+                if !answers.is_empty() {
+                    counts::answers_are_handed();
+                    state.answers.append(&mut answers);
+                }
+                continue;
+            }
             state = match left {
                 None => self
                     .news

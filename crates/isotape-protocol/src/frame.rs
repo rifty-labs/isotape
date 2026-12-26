@@ -203,6 +203,29 @@ impl<R: Read> FrameReader<R> {
         }
     }
 
+    /// Kind and id of the next message, if it is a frame of its own and [`Self::has_next`].
+    pub fn next_whole(&self) -> Option<(u16, u32)> {
+        let [k0, k1, l0, l1, i0, i1, i2, i3, t0, t1, t2, t3] =
+            *self.pipe.buffer().first_chunk::<HEADER_BYTES>()?;
+        let is_whole =
+            u32::from(u16::from_le_bytes([l0, l1])) == u32::from_le_bytes([t0, t1, t2, t3]);
+        let name = (
+            u16::from_le_bytes([k0, k1]),
+            u32::from_le_bytes([i0, i1, i2, i3]),
+        );
+        (is_whole && self.has_next()).then_some(name)
+    }
+
+    /// Whether nothing that was read is left.
+    pub fn is_empty(&self) -> bool {
+        self.left == 0 && self.pipe.buffer().is_empty()
+    }
+
+    /// Reads once from the pipe if [`Self::is_empty`]. False if it has ended.
+    pub fn fill(&mut self) -> io::Result<bool> {
+        Ok(self.left > 0 || !self.pipe.fill_buf()?.is_empty())
+    }
+
     /// Takes the payload of the frame `header`, the one [`Self::next_frame`] just gave. Gives the
     /// message's body once this was its last frame. `most` is the largest body it may have.
     ///

@@ -1,6 +1,7 @@
 //! One program from start to outcome, on the thread of its isolate.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -74,6 +75,19 @@ pub trait Outlet: Send + Sync + 'static {
     /// The program can do nothing more until an answer comes or a timer is due. What [`Self::call`]
     /// held back has to go out now: the program may wait for its answer.
     fn waits(&self) {}
+
+    /// Comes after [`Self::waits`], when nothing is there for the program yet. Whoever reads the answers may do so here, on the thread
+    /// of the program, and save the wake-up from another one. False if another one does: the thread sleeps then until
+    /// [`Run::answer`]. True if this has waited: until answers came, which are in `answers`, or [`Self::ring`], or `until`, or for
+    /// less. Then the thread looks what there is, and comes again. What this does is on the program's processor time.
+    fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) -> bool {
+        let _ = (until, answers);
+        false
+    }
+
+    /// There is something else for a program that may be in [`Self::reads`], which has to return soon. Can come at any time after
+    /// that too. Is called under a lock of the run: it must neither wait nor take memory.
+    fn ring(&self) {}
 
     /// The program was given an answer that [took](Answered::bytes) `bytes` until now. An answer waits here for as
     /// long as the program computes, and no [limit](crate::Limits) counts it. So whoever answers should
@@ -279,7 +293,7 @@ pub(crate) struct Running {
     pub(crate) control: Control,
     pub(crate) output: SharedOutput,
     pub(crate) claim: heap::Claim,
-    pub(crate) outlet: Box<dyn Outlet>,
+    pub(crate) outlet: Arc<dyn Outlet>,
     is_setup: bool,
     place: Place,
     /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
@@ -303,7 +317,7 @@ impl Running {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes, held)?,
-            outlet: Box::new(outlet),
+            outlet: Arc::new(outlet),
             is_setup,
             place: Place::take(limits),
             is_at_work: AtomicBool::new(false),
@@ -1020,9 +1034,10 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
              is pending.",
         ));
     }
-    if let Some(state) = state(scope) {
+    let running = state(scope).map(|state| state.borrow().running.clone());
+    if let Some(running) = &running {
         // Under a lock that others wait for.
-        malloc::uncounted(|| state.borrow().running.outlet.waits());
+        malloc::uncounted(|| running.outlet.waits());
     }
     // Only what small collections have left counts there. What the program has made since then may be garbage that the next
     // one takes, and a full one for that would come at each wait.
@@ -1032,7 +1047,7 @@ fn next_turn(scope: &mut v8::PinScope<'_, '_>, control: &Control) -> Result<(), 
         if !called {
             heap::sleeps(scope);
         }
-        match control.wait(due) {
+        match control.wait_on(due, running.as_ref().map(|running| &running.outlet)) {
             News::Stopped => return Err(End::Stopped),
             News::Due => return Ok(()),
             News::Collect => isolate::collect_if_asked(scope),
@@ -1160,7 +1175,7 @@ pub(crate) mod tests {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
-            outlet: Box::new(Line(said)),
+            outlet: Arc::new(Line(said)),
             is_setup: false,
             place: Place::take(limits),
             is_at_work: AtomicBool::new(true),
