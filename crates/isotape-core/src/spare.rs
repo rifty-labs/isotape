@@ -1204,7 +1204,7 @@ pub(crate) mod tests {
     }
 
     /// How often somebody went to sleep in [`wait_until_it_is_gone`].
-    pub(super) static WAITS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static WAITS: AtomicUsize = AtomicUsize::new(0);
 
     fn pretend_one_that_goes() {
         WAITS.store(0, Ordering::Relaxed);

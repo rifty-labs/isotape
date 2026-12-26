@@ -5788,7 +5788,8 @@ pub(crate) mod tests {
         });
         thread::scope(|threads| {
             threads.spawn(|| {
-                while !spare::is_going() {
+                // If it goes before that, there is nothing to wait for.
+                while spare::tests::WAITS.load(Ordering::Relaxed) == 0 {
                     thread::yield_now();
                 }
                 drop(ahead);
