@@ -13,7 +13,7 @@ use crate::serve::{Open, Worker};
 
 /// The calls of one run on their way. The first that a program makes goes out at once. Those it makes
 /// before it waits again are held, and go out in one write when it does. If it goes on computing
-/// instead, [`Late`] sends them. The end of the run takes along what is held.
+/// instead, [`Late`] sends them. The end of the run goes along with what is held if it is small.
 pub struct Calls {
     pub worker: &'static Worker,
     run: u32,
