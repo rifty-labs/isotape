@@ -678,10 +678,11 @@ That is the order when the rest makes the marks come earlier. If it has less tha
 1, 3 and 4 come by what `malloc` has taken alone. Step 2 always goes by both together, so then it comes later, even
 after step 3, or not at all.
 
-In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8 keeps
-of its objects outside the heaps, and what is open of its heap. A tenant also has what `malloc` has taken for the
-buffers of its programs since step 1, also if these were given back or the programs have ended: `malloc` keeps that for ever. Not looked at are what was taken before that, addresses for
-heaps that have been used once, larger buffers, shared bytes, what `malloc` takes for V8 itself, and pages that V8 opens while it collects garbage. What
+In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8
+keeps of its objects outside the heaps, and what is open of its heap. A tenant also has what `malloc` has taken for
+the buffers of its programs since step 1, also if these were given back or the programs have ended: `malloc` keeps
+that for ever. Not looked at are what was taken before that, addresses for heaps that have been used once, larger
+buffers, shared bytes, what `malloc` takes for V8 itself, and pages that V8 opens while it collects garbage. What
 stopped programs still have is waited for, but not for long: 3,072 mappings after step 2 the next tenant goes.
 
 With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000

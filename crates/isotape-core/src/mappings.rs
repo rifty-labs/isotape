@@ -114,7 +114,8 @@ static OF_PROGRAMS: [AtomicIsize; heap::SLOTS] = [const { AtomicIsize::new(0) };
 /// By slot, the tenant of the program that has it, or had it last.
 static TENANTS: [AtomicU32; heap::SLOTS] = [const { AtomicU32::new(0) }; heap::SLOTS];
 /// What the programs of each tenant have taken past the first mark that does not go with them, also those that are gone. It is why the process is near its
-/// end, whatever else they have. Hardly any program begins that late, so there are few tenants.
+/// end, whatever else they have. No tenant shares a number with another. Each that is in here has opened a piece at least, and
+/// there are no more than 8,192 of them in all, so never more tenants. Mostly far fewer: the process takes no more runs by then.
 static FOR_EVER: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
 
 fn for_ever() -> MutexGuard<'static, BTreeMap<u32, usize>> {
