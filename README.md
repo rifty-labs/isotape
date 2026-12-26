@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/rifty-labs/isotape/main/docs/isotape.png" width="112" height="112" alt="A roll of blue electrical tape with a lightning bolt for a tail">
+</p>
+
 # isotape
 
 > **This API is being built.** There is no package to install. The examples below run from this

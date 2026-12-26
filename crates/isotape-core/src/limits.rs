@@ -50,7 +50,7 @@ pub struct Limits {
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
     /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
     /// that it makes shorter: the last step of each stays. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
+    /// the other programs need the rest, or if there is no place of about 290 MiB left in one piece, and until it ends, new ones may find [no room](crate::start). Each has its
     /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
     /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare.
     /// An array or a `Map` that grows can need far more. One program at a time gets that, up to 256 MiB. The others wait for their turn, for 3 seconds at
@@ -103,8 +103,8 @@ pub struct Limits {
     /// to 1.4 GB. [`bound_process`](crate::bound_process) bounds that.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
-    /// its isolate comes before and does not count. Nor do up to 5 s in which it stands still because an isolate
-    /// that no run waited for has to go first, see [`keep_a_spare`](crate::keep_a_spare). A program that is not done is stopped and
+    /// its isolate comes before and does not count. Nor do up to 5 s in which it stands still for something that is not its own, such as an isolate
+    /// that no run waited for and that has to go first, see [`keep_a_spare`](crate::keep_a_spare). A program that is not done is stopped and
     /// cannot catch that. Default: 10 s.
     pub wall_time: Duration,
     /// Processor time of the thread the program runs on, from the same start. Compiling happens on

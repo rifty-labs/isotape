@@ -894,9 +894,9 @@ Whole numbers:
 
 ### Programs that do not stop
 
-**Time limits end a run within one second.** The one exception is a program that stands still for an isolate made ahead
-just then: it ends when [that wait](neighbours.md#for-an-isolate-made-ahead) is over, or up to 5 seconds later than
-others.
+**Time limits end a run within one second.** The one exception is a program that stands still just then for something
+that is not its own, such as an isolate made ahead: it ends when [that
+wait](neighbours.md#for-an-isolate-made-ahead) is over, or up to 5 seconds later than others.
 
 V8 is told to stop at the limit. A few built-in operations, such as filling an enormous array, do not react, nor does a
 loop inside WebAssembly whose instructions take long: `memory.fill` of many megabytes, or `memory.grow` again and again
@@ -908,7 +908,8 @@ What happens then:
 - **In the default placement,** if the thread of the program is not back 5 seconds after the stop, or is known to be
   stuck before that, the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds
   to finish; those that do not are `'lost'`. In `'shared-process'` it is one second instead of 5, and the others can be
-  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). There are
+  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). So there the tenant of the program has
+  processes of its own after that, for a while. There are
   [cases](neighbours.md#by-programs-that-work-together) in which they do not get their 10 seconds.
 - So a stopped program can keep a processor and all its memory, with the [shared bytes](#shared-bytes) it was given, for
   15 seconds at most. If it stood still for an isolate made ahead after the stop, but before its run has ended for you,
@@ -927,10 +928,11 @@ Which programs do that:
   `new ArrayBuffer`. A small function of the program in the loop does not change that: V8 copies it into the loop. An
   ordinary program hardly ever consists of such a loop. A hostile one can, and it costs what is said above: its thread,
   and in `'shared-process'` the other runs of the process if they need more than 10 seconds.
-- **One that takes too much memory in one step,** such as `JSON.parse` of a text with millions of arrays, or a
-  `WebAssembly.Table` of ten million functions, or modules that export names from one another in a chain of ten thousand
-  and more. If it passes the limit and does not come to its end soon after, its run reports `'memory'`, and its process
-  ends as above.
+- **One that takes too much memory in one step,** such as `JSON.parse` of a text whose values do not fit into the heap,
+  or a `WebAssembly.Table` of ten million functions, or modules that export names from one another in a chain of ten
+  thousand and more. If it passes the limit and does not come to its end soon after, its run reports `'memory'`, and its
+  process ends as above. For `JSON.parse` an ordinary text of some tens of MB can be enough: [from which size, and what
+  helps](memory.md#a-large-json-text).
 - **One that takes more than 512 MiB of working memory** (576 if it does so in small pieces or while V8 collects
   garbage, and 896 while V8 makes a WebAssembly instance, or collects garbage after the program has begun to make one)
   inside a function of V8's that does not stop when told, or that was told to stop and asks for more while all in the
@@ -1036,6 +1038,60 @@ memory.
   In parts of a million they fit. Two million small `Uint8Array`s pass it too, in whatever parts: join them into one. An
   answer whose bytes do not fit `buffersMiB` makes that call reject with a `RangeError`; one that does not fit `heapMiB`
   ends the run with `'memory'`.
+
+### Who has the processor first?
+
+**On Linux your service.** When more threads want to compute than there are processors, Linux gives them turns. A thread of a
+program gets about a third of what a thread of your service gets, so that your service still answers while programs
+compute without end. There is nothing to set up. If the processors are not all busy, nothing changes.
+
+isotape does that with the *nice value* of Linux: the higher it is, the less a thread gets. Programs have 5 more than your
+service, whatever it has, and 19 at most. What holds programs to their limits and ends their processes keeps the value of
+your service.
+
+**It has a price if something else keeps all processors busy too,** in the same container or systemd unit. Programs then stand
+back behind that as well. Both sides, measured on GitHub's runners with 4 processors, as a hint:
+
+| | With the same turn for all | As it is |
+|---|---|---|
+| **What your service gains** | | |
+| A request that needs 5 ms in your service, beside 30 programs that compute without end: half of them take at most | 33 to 48 ms | 12 to 16 ms |
+| the same, 99 of 100 take at most | 40 to 70 ms | 16 to 25 ms |
+| the same beside 8 such programs, half of them take at most | 10 to 15 ms | 7 ms |
+| **What programs pay,** beside 2 to 8 other busy processes for each processor | | |
+| A program that computes for 0.1 s takes | 0.1 to 0.3 s | 0.4 to 0.8 s |
+| One that computes for 0.9 s takes | 1.1 to 1.9 s | 3.2 to 5.6 s |
+| the longest of 108 | 2.3 s | 8.0 s |
+| A new tenant's first run, which starts a process, takes | 0.02 to 0.09 s | 0.04 to 0.14 s |
+| A program is stopped after its `wallMs` at most so much later | 0.1 s | 0.13 s; with 24 programs at a time 0.3 s |
+
+So an honest program can come near the 10 seconds that `wallMs` is by default, or above them if more is going on. And what is
+said of [a small part of a processor](#programs-that-do-not-stop) is true there sooner: a stopped program with a large full heap may not
+be back in time, and then its process ends. If that is how your service lives, do one of these:
+
+- **Give your service a container or a systemd unit of its own,** without the other work. Linux then shares the processors
+  between the two first, and only inside of each by nice value, so programs do not stand back behind strangers. In a systemd unit
+  write `CPUWeight=100`: that is the usual weight, but only written down does it make sure that systemd shares this way. In Kubernetes give
+  each container a request for the processor (`requests.cpu`): one without gets next to nothing beside others.
+- **Set `wallMs` higher.** `cpuMs` bounds what a program computes, however long it waits for its turns. This does not lengthen the
+  time a stopped program has to come back.
+
+**A limit on processor time makes the gain smaller:** `limits.cpu` in Kubernetes, `--cpus` of Docker, `CPUQuota=` of systemd. When
+it is used up, all in the container stand still until the next tenth of a second, your service too. With a limit of 2 of the 4 processors and 32
+programs without end, half of the requests took at most 19 to 60 ms and not 64 to 93, but one in a hundred still 57 ms or more. On a machine with a
+free processor for each busy program there is no gain at all: nobody waits for a turn there, only for the limit. If your service has to
+answer quickly, give it a share (a request, or `CPUWeight=`) and no such limit.
+
+**Where Linux shares by session, neither side of the table holds.** Many systems do that for whatever is in no container and in no
+systemd unit with a share of its own (`/proc/sys/kernel/sched_autogroup_enabled` is 1). The worker processes are a session of their
+own, and so is your service: all programs together get as much as your service, and the request above took 5 to 6 ms, with the nice
+value and without. Programs did not stand back behind other sessions either.
+
+Some systems do not let threads change their nice value, for example a systemd unit with `SystemCallFilter=~@resources`. Then programs have the
+same turn as your service, and it hears the warning `ISOTAPE_NO_PRIORITY` once. It says what to change.
+
+On macOS all have the same turn. Of what the system offers there, the milder ways changed nothing, and the strong one had honest
+programs end by their time.
 
 ## Host functions
 
@@ -1534,9 +1590,12 @@ points an honest one can cause the same without meaning to.
 
 - read the data of all others, call your functions and forge results in their name, if it knows [a hole in
   V8](../README.md#when-v8-has-a-hole) that is still open;
-- [end the process for all](neighbours.md#by-a-program-that-does-not-stop), again and again, with a program that does
-  not stop or fills its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its
-  programs [work together](neighbours.md#by-programs-that-work-together), also some that need less;
+- [end the process for all](neighbours.md#by-a-program-that-does-not-stop) with a program that does not stop or fills
+  its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its programs [work
+  together](neighbours.md#by-programs-that-work-together), also some that need less. After that it has processes of its
+  own for a while. So in its own name it can do this only now and then, and under new names again and again;
+- have a neighbour get such processes too, with a start for each of its runs, by taking the processors that a program
+  of the neighbour needs to [stop in time](neighbours.md#by-a-program-that-does-not-stop);
 - [end all runs of the process](neighbours.md#by-the-memory-of-the-process) by its memory, once in its own name, and
   under new names again and again. All tenants that were there then have processes of their own for a while;
 - make a run of another that keeps its own limits end with
@@ -1662,6 +1721,7 @@ programs, reading or signalling other processes. It is weaker in these points:
 - **Code that has broken out of V8 can hide memory from this,** with one call
   ([#101](https://github.com/rifty-labs/isotape/issues/101)). No program inside V8 can. If your service has to exclude
   that, run it on Linux with [such a limit](#a-limit-around-your-service), or on macOS in a virtual machine.
+- **Programs have the same turn on a processor as your service.** On Linux they [come after it](#who-has-the-processor-first).
 - **Too many files open** (`ulimit -n`) can end all worker processes of an `Isotape`, if other code of yours takes the
   last ones [at the wrong moment](memory.md#how-many-files-does-isotape-open). With Node's `--permission`, let your
   service read `/dev/null`: isotape tries with that file, and no worker process starts without.
