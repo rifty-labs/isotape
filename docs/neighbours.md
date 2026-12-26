@@ -471,7 +471,8 @@ hold. For that `prepare` takes no environment that leaves more than each program
 
 ### By working memory, machine code or heaps
 
-**Working memory.** In `'shared-process'` a tenant who did nothing wrong can lose a program for it. One program of
+**Working memory.** In `'shared-process'` a tenant who did nothing wrong can lose a program for it. This is about
+working memory without [some pages for objects of `Temporal`](memory.md#what-do-objects-of-temporal-take). One program of
 another tenant is enough: beside eight programs that hold 230 MiB each, one that takes 240 passes the bound of 2 GiB for
 all in the process, and one of the eight ends. Past the bound, programs end with `'process-memory'` until the others
 fit: those of the tenant who has the most at that moment, the largest first, whoever took the last of it. What its ended

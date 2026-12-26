@@ -103,6 +103,7 @@ mod code;
 mod codec;
 mod control;
 mod counts;
+mod cpp_heap;
 mod encoding;
 mod engine;
 mod error;

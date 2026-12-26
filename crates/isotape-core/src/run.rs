@@ -3240,6 +3240,40 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok("leaving"));
     }
 
+    /// And not only at one of the small blocks that come with the page: V8 can hold a lock of the whole process there.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_is_lost_at_a_page_for_c_plus_plus_halves() {
+        if !is_alone("run::tests::a_program_is_lost_at_a_page_for_c_plus_plus_halves") {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+            v8::scope!(let scope, &mut isolate.isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // More than fit one page, and far too few to come to the bound with their small blocks.
+            let makes_some = function(
+                scope,
+                "const some = Array(10_000).fill(0);
+                 () => { for (let i = 0; i < some.length; i++) some[i] = new Temporal.PlainTime(); }",
+            );
+            let undefined = v8::undefined(scope).into();
+            // V8 takes large blocks to compile it, and later to do so better.
+            for _ in 0..10 {
+                assert!(makes_some.call(scope, undefined, &[]).is_some());
+            }
+            malloc::without_room_for_large(&running.control.memory, || {
+                makes_some.call(scope, undefined, &[])
+            });
+            // Otherwise this test would wait for ever.
+            eprintln!("The program was not lost.");
+            std::process::exit(1);
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+    }
+
     /// What `code` comes to.
     #[cfg(feature = "ptrcomp")]
     fn function<'s>(scope: &mut v8::PinScope<'s, '_>, code: &str) -> v8::Local<'s, v8::Function> {

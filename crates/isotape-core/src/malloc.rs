@@ -28,6 +28,12 @@
 //! gone. That can be 100 MiB and more. The next one that needs much itself can be stopped for it. For the largest of them there is
 //! a bound: see [`ROOM_FOR_NOTES`].
 //!
+//! **The C++ halves of objects,** such as those of `Temporal`, are in pages of their own, see [`cpp_heap`]. They are in the same
+//! table, and count for what one program may have. V8 frees nothing there before a full collection, and what it holds does not say how
+//! much of it is garbage. So no program is stopped for these [before it was asked to collect](Account::has_to_collect). For what all
+//! programs may have together they do not count: nobody could say then whose garbage has to go first, or how long the others wait for
+//! it. There the bound of the [process](crate::process) sees them.
+//!
 //! What V8 allocates on its own threads belongs to nobody and is not counted. Nor is what it takes to
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
 //! more than a program may hold.
@@ -47,7 +53,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering, fence,
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
@@ -59,7 +65,7 @@ use crate::code::Code;
 use crate::isolate::AtWork;
 use crate::outcome::Limit;
 use crate::wasm_places::Mine;
-use crate::{addresses, counts, engine, isolate, process, watchdog};
+use crate::{addresses, counts, cpp_heap, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -81,6 +87,14 @@ const STOP_AT: usize = 256 * MIB;
 /// A program that asks for a block of [`LARGE`] bytes past this is lost, and the process with it. In what V8 cannot stop it is
 /// [`SMALL_MORE`] later: see [`Account::may_go_on_to`]. The distance to `STOP_AT` lets a compilation end that is nearly done.
 const LOSE_AT: usize = 512 * MIB;
+
+/// What was left after the last collection, divided by this, is what a program has to grow by before it is asked for another one that
+/// it needs to go on. So it can be past [`STOP_AT`] by 16 MiB.
+const PART: usize = 16;
+
+/// The same for one whose collections [can take long](crate::garbage::Garbage::may_take_long), so it can be past [`STOP_AT`] by
+/// 128 MiB. Else a program that lives close to the bound collects most of the time, and is lost if it is told to stop then.
+const PART_IF_SLOW: usize = 2;
 
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
@@ -195,6 +209,9 @@ fn left_by_tenant() -> HashMap<u32, usize> {
                     let account = unsafe { &*entry.owner };
                     if account.is_closed() {
                         // Not freed yet: `freed` takes the entry out before that.
+                        if cpp_heap::is_inside(entry.address) {
+                            continue;
+                        }
                         let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
                         found.push((account.tenant, weight(scatter(entry.address), size)));
                     }
@@ -231,6 +248,15 @@ pub(crate) struct Account {
     held: AtomicUsize,
     /// The part of `held` that is machine code of WebAssembly. Only the thread of the program uses it.
     code: AtomicUsize,
+    /// Bytes in pages for C++ halves. No part of `held`.
+    pages: AtomicUsize,
+    /// [All of it](Self::working) after the last collection it was asked for, or less if V8 has closed pages since. What it gives
+    /// back to `malloc` does not lower it: that would be one write more for each block.
+    left: AtomicUsize,
+    /// Whether its collections can take long, as of the last one it was asked for.
+    is_slow: AtomicBool,
+    /// Whether it has to collect to go on.
+    wants: AtomicBool,
     /// The machine code of its JavaScript, which is no part of `held`.
     pub(crate) javascript: Code,
     /// Why its program has to stop, one of these. The first reason stays.
@@ -384,11 +410,92 @@ impl Account {
         let held = self.held.fetch_add(bytes * 2, Ordering::Relaxed) / 2 + bytes;
         let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes + left();
         let is_new = held > STOP_AT && self.set_over(OVER_ITS_OWN);
+        if held <= STOP_AT && self.has_to_collect(held) {
+            watchdog::news();
+        }
         // The watchdog comes back by itself as long as there is too much in all.
         if is_new || total > PROCESS_STOP_AT && total - bytes <= PROCESS_STOP_AT {
             watchdog::wake();
         }
         addresses::say_if_new();
+    }
+
+    /// All of its working memory: what it holds of `malloc`, and pages for C++ halves.
+    pub(crate) fn working(&self) -> usize {
+        self.held() + self.pages.load(Ordering::Relaxed)
+    }
+
+    /// For one that holds no more than [`STOP_AT`] of `malloc`. Whether it is past that with its pages for C++ halves, and nobody knew.
+    ///
+    /// All in these can be garbage, also what has outlived the last collection: it can have been dropped since. But if it has not grown
+    /// since then, another one is no use.
+    fn has_to_collect(&self, held: usize) -> bool {
+        let working = held + self.pages.load(Ordering::Relaxed);
+        if working <= STOP_AT {
+            return false;
+        }
+        let left = self.left.load(Ordering::Relaxed);
+        let part = if self.is_slow.load(Ordering::Relaxed) {
+            PART_IF_SLOW
+        } else {
+            PART
+        };
+        if working.saturating_sub(left) < left / part {
+            return false;
+        }
+        // See `wants`: one of the two threads sees what the other has written.
+        fence(Ordering::SeqCst);
+        !self.wants.load(Ordering::Relaxed) && !self.wants.swap(true, Ordering::Relaxed)
+    }
+
+    /// V8 has opened a page for C++ halves. On the thread of the program.
+    fn add_page(&self, bytes: usize) {
+        self.pages.fetch_add(bytes, Ordering::Relaxed);
+        if self.has_to_collect(self.held()) {
+            watchdog::news();
+        }
+    }
+
+    fn take_page_off(&self, bytes: usize) {
+        self.pages.fetch_sub(bytes, Ordering::Relaxed);
+        self.left.fetch_min(self.working(), Ordering::Relaxed);
+    }
+
+    /// For tests.
+    #[cfg(all(test, feature = "ptrcomp", target_os = "linux"))]
+    pub(crate) fn in_pages(&self) -> usize {
+        self.pages.load(Ordering::Relaxed)
+    }
+
+    /// Whether it [has to collect](Self::has_to_collect), however long that takes: else it would have to stop. Not any more once it
+    /// has given back enough itself, such as what `JSON.stringify` worked with.
+    pub(crate) fn wants(&self) -> bool {
+        if !self.wants.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.working() > STOP_AT {
+            return true;
+        }
+        self.wants.store(false, Ordering::Relaxed);
+        // The program can have passed it again meanwhile, and have found that this was said already.
+        fence(Ordering::SeqCst);
+        let still = self.working() > STOP_AT;
+        if still {
+            self.wants.store(true, Ordering::Relaxed);
+        }
+        still
+    }
+
+    /// It has collected all, twice in a row. V8 frees what the first one finds before it begins the second. What is still there
+    /// counts like all else. On the thread of the program.
+    pub(crate) fn has_collected(&self, may_take_long: bool) {
+        self.is_slow.store(may_take_long, Ordering::Relaxed);
+        let working = self.working();
+        self.left.store(working, Ordering::Relaxed);
+        self.wants.store(false, Ordering::Relaxed);
+        if working > STOP_AT {
+            self.stop();
+        }
     }
 
     fn take_off(&self, bytes: usize) {
@@ -417,7 +524,7 @@ impl Account {
     /// Whether the program may have a block of `size` bytes more.
     pub(crate) fn has_room(&self, size: usize) -> bool {
         let more = if size < LARGE { SMALL_MORE } else { 0 };
-        let holds = self.held().saturating_add(size);
+        let holds = self.working().saturating_add(size);
         let all = || held_and_left().saturating_add(size);
         holds <= LOSE_AT + more && (!self.is_over() || all() <= PROCESS_LOSE_AT + more)
             || holds <= self.may_go_on_to()
@@ -433,7 +540,10 @@ impl Account {
     /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time, or in a collection: each up
     /// to its own bound. For that there is the bound of the [process](crate::process), as for programs that are not over yet.
     pub(crate) fn lets_begin_a_module(&self, needs: usize) {
-        let up_to = self.held().saturating_add(needs).saturating_add(SMALL_MORE);
+        let up_to = self
+            .working()
+            .saturating_add(needs)
+            .saturating_add(SMALL_MORE);
         self.module_up_to.store(up_to, Ordering::Relaxed);
         self.module.store(isolate::called_here(), Ordering::Relaxed);
     }
@@ -487,7 +597,18 @@ pub(crate) fn held_by_all() -> usize {
 /// For tests: does `body` as a program that is lost at the next block it asks for, however small.
 #[cfg(test)]
 pub(crate) fn without_room<R>(account: &Arc<Account>, body: impl FnOnce() -> R) -> R {
-    holding(account, LOSE_AT + SMALL_MORE, || {
+    without_room_past(account, LOSE_AT + SMALL_MORE, body)
+}
+
+/// For tests: the same for blocks of [`LARGE`] bytes and more, but it still gets small ones.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn without_room_for_large<R>(account: &Arc<Account>, body: impl FnOnce() -> R) -> R {
+    without_room_past(account, LOSE_AT, body)
+}
+
+#[cfg(test)]
+fn without_room_past<R>(account: &Arc<Account>, bytes: usize, body: impl FnOnce() -> R) -> R {
+    holding(account, bytes, || {
         let before = owner::set(Arc::as_ptr(account));
         let result = body();
         owner::set(before);
@@ -1066,7 +1187,7 @@ pub(crate) fn code_taken(bytes: usize) {
 pub(crate) fn would_fit(bytes: usize) -> bool {
     // SAFETY: as above.
     let account = unsafe { owner::get().as_ref() };
-    account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
+    account.is_none_or(|account| account.working().saturating_add(bytes) <= STOP_AT)
 }
 
 /// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
@@ -1151,28 +1272,51 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
     if weight == 0 {
         return;
     }
-    // SAFETY: `Owner` keeps the account alive while the pointer is set. This count is for the
-    // entry, `freed` gives it back.
+    // `left_by_tenant` makes a pointer of it again.
+    let address = block.expose_provenance();
+    // SAFETY: it is the owner of this thread and not null, and neither is `block`.
+    unsafe { enter(owner, address, |account| account.add(weight)) };
+}
+
+/// Writes down that what begins at `address` belongs to `owner`, and lets `count` add it there.
+///
+/// # Safety
+///
+/// `owner` is that of this thread, and neither it nor `address` is null.
+unsafe fn enter(owner: *const Account, address: usize, count: impl FnOnce(&Account)) {
+    // SAFETY: `Owner` keeps the account alive while the pointer is set, so until we return.
+    let account = unsafe { &*owner };
+    // SAFETY: as above. This count is for the entry, whoever takes that out gives it back.
     unsafe { Arc::increment_strong_count(owner) };
-    let entry = Entry {
-        // `left_by_tenant` makes a pointer of it again.
-        address: block.expose_provenance(),
-        owner,
-    };
-    let account = if TABLE.enter(entry) {
-        // SAFETY: as above.
-        unsafe { &*owner }
-    } else {
+    if !TABLE.enter(Entry { address, owner }) {
         // The table has room for more than all programs may hold, so this is one that takes small
         // blocks far past its mark, or a bug of ours. Stop it rather than lose count.
-        // SAFETY: the count taken above, which no entry holds.
+        // SAFETY: the count taken above, which no entry holds. `Owner` holds another.
         unsafe { Arc::decrement_strong_count(owner) };
-        // SAFETY: `Owner` holds another.
-        let account = unsafe { &*owner };
-        account.add(STOP_AT);
-        account
-    };
-    account.add(weight);
+        account.add(STOP_AT + 1);
+    }
+    count(account);
+}
+
+/// V8 is about to open a page for C++ halves, see [`cpp_heap`]. If a program runs on this thread, it is one of its own. Does not return if
+/// that is too much, as for a large block of `malloc`: V8 holds no lock here but one of the isolate. So one that takes little else is lost here,
+/// and not at a small block, for which there is [`SMALL_MORE`]. A limit stays, see [`LARGE`].
+pub(crate) fn page_opens(start: usize, bytes: usize) {
+    let owner = admit(bytes);
+    if owner.is_null() || start == 0 {
+        return;
+    }
+    // SAFETY: it is the owner of this thread, and neither is null.
+    unsafe { enter(owner, start, |account| account.add_page(bytes)) };
+}
+
+/// V8 has closed it, on any thread.
+pub(crate) fn page_closed(start: usize, bytes: usize) {
+    reach_ahead();
+    if let Some(owner) = TABLE.leave(start) {
+        // SAFETY: the count that `enter` took for the entry, which has just been removed.
+        unsafe { Arc::from_raw(owner) }.take_page_off(bytes);
+    }
 }
 
 /// `block` is about to be freed.
@@ -1203,7 +1347,7 @@ fn freed(block: *mut c_void) {
         return;
     }
     if let Some(owner) = TABLE.leave(block.addr()) {
-        // SAFETY: the count that `allocated` took for the entry, which has just been removed.
+        // SAFETY: the count that `enter` took for the entry, which has just been removed.
         let account = unsafe { Arc::from_raw(owner) };
         account.take_off(weight);
         // If it was the last count, this frees the account, and we come back here for its block.
@@ -1527,6 +1671,185 @@ mod tests {
         assert!(would_fit_after_the_end(100 * MIB));
         pretend_left(PROCESS_STOP_AT - 50 * MIB);
         assert!(!would_fit_after_the_end(100 * MIB));
+    }
+
+    /// Else the program would be stopped for a module or a form that it could have been refused.
+    #[test]
+    fn what_a_program_has_in_pages_is_no_room() {
+        let owner = Owner::enter(Arc::default());
+        assert!(would_fit(200 * MIB));
+        owner.0.add_page(100 * MIB);
+        assert!(would_fit(150 * MIB) && !would_fit(200 * MIB));
+        assert!(!would_fit_after_the_end(200 * MIB));
+    }
+
+    #[test]
+    fn nobody_stops_for_pages_before_a_collection() {
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        assert!(!account.wants());
+        account.add(100 * MIB);
+        assert!(account.wants() && !account.is_over());
+        // Most of it was garbage.
+        account.take_page_off(150 * MIB);
+        account.has_collected(false);
+        // Before anybody looks, else the watchdog does not hear of the next time.
+        assert!(!account.wants.load(Ordering::Relaxed) && !account.is_over());
+
+        // It holds 150 now.
+        account.add_page(100 * MIB);
+        assert!(!account.wants());
+        account.add_page(10 * MIB);
+        assert!(account.wants() && !account.is_over());
+        // None of it was garbage.
+        account.has_collected(false);
+        assert!(account.is_over());
+        assert_eq!(account.limit(), Some(Limit::Memory));
+        account.take_off(100 * MIB);
+    }
+
+    /// Else one that lives just below the mark does nothing but collect.
+    #[test]
+    fn nobody_collects_again_before_it_has_grown() {
+        let account = Account::default();
+        account.add_page(STOP_AT);
+        account.has_collected(false);
+        account.add_page(STOP_AT / PART - 1);
+        assert!(!account.wants() && !account.is_over());
+        account.add_page(1);
+        assert!(account.wants());
+    }
+
+    /// What it takes from `malloc` is known to be held.
+    #[test]
+    fn pages_are_no_excuse_for_all_else() {
+        let account = Account::default();
+        // V8 closes them and opens them again.
+        for _ in 0..10 {
+            account.add_page(50 * MIB);
+            account.take_page_off(50 * MIB);
+        }
+        account.add_page(50 * MIB);
+        account.add(STOP_AT);
+        assert!(!account.is_over());
+        account.add(1);
+        assert!(account.is_over());
+        account.take_page_off(50 * MIB);
+        account.take_off(STOP_AT + 1);
+    }
+
+    /// What all have together is what they hold of `malloc`, as nobody knows whose pages are garbage.
+    #[test]
+    fn nobody_goes_or_collects_for_the_pages_of_all() {
+        if !is_alone("malloc::tests::nobody_goes_or_collects_for_the_pages_of_all") {
+            return;
+        }
+        let accounts: Vec<Account> = (0..20).map(|_| Account::default()).collect();
+        for account in &accounts {
+            account.add(80 * MIB);
+            account.add_page(160 * MIB);
+        }
+        assert_eq!(held_and_left(), 20 * 80 * MIB);
+        let running: Vec<&Account> = accounts.iter().collect();
+        assert!(!looks_and_stops(&running));
+        assert!(!accounts.iter().any(|it| it.wants() || it.is_over()));
+        // Nor when it is too much without them.
+        accounts[0].add(170 * MIB);
+        accounts[1..]
+            .iter()
+            .for_each(|account| account.add(20 * MIB));
+        assert!(held_and_left() > PROCESS_STOP_AT);
+        assert!(looks_and_stops(&running));
+        assert!(accounts[0].is_over());
+        assert_eq!(accounts.iter().filter(|it| it.is_over()).count(), 1);
+    }
+
+    #[test]
+    fn a_program_is_lost_for_its_pages_too() {
+        let account = Account::default();
+        account.add_page(300 * MIB);
+        account.add(200 * MIB);
+        assert!(account.has_room(LARGE) && !account.is_over());
+        // What a module may take comes on top of them.
+        account.lets_begin_a_module(10 * MIB);
+        let up_to = account.module_up_to.load(Ordering::Relaxed);
+        assert_eq!(up_to, 510 * MIB + SMALL_MORE);
+        account.add_page(12 * MIB);
+        assert!(!account.has_room(LARGE));
+        account.take_off(200 * MIB);
+    }
+
+    /// One just below the mark can pass it and come back without end, and the watchdog looks at every run of every tenant when it is
+    /// woken. So this is only news to it.
+    #[test]
+    fn whoever_has_to_collect_does_not_wake_the_watchdog_each_time() {
+        if !is_alone("malloc::tests::whoever_has_to_collect_does_not_wake_the_watchdog_each_time") {
+            return;
+        }
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        assert!(!watchdog::take_news());
+        for _ in 0..2 {
+            account.add(100 * MIB);
+            assert!(watchdog::take_news());
+            account.take_off(100 * MIB);
+            assert!(!account.wants());
+        }
+        account.add_page(100 * MIB);
+        assert!(watchdog::take_news());
+    }
+
+    #[test]
+    fn nobody_collects_for_what_it_gave_back_itself() {
+        let account = Account::default();
+        account.add_page(100 * MIB);
+        account.add(200 * MIB);
+        assert!(account.wants());
+        account.take_off(200 * MIB);
+        assert!(!account.wants());
+        // And the watchdog hears of it the next time.
+        account.pages.fetch_add(200 * MIB, Ordering::Relaxed);
+        assert!(account.has_to_collect(0));
+        assert!(account.wants() && !account.is_over());
+    }
+
+    /// It does not hear that it has to stop while it collects.
+    #[test]
+    fn whoever_collects_slowly_is_asked_less_often() {
+        let account = Account::default();
+        account.add_page(STOP_AT);
+        account.has_collected(true);
+        account.add_page(STOP_AT / PART_IF_SLOW - 1);
+        assert!(!account.wants() && !account.is_over());
+        account.add_page(1);
+        assert!(account.wants() && !account.is_over());
+        // What it has left goes by the same bound as for all.
+        account.take_page_off(STOP_AT / PART_IF_SLOW);
+        account.has_collected(true);
+        assert!(!account.is_over());
+        account.add_page(1);
+        account.has_collected(true);
+        assert!(account.is_over());
+    }
+
+    /// Whatever it held after the last collection: it can have dropped that since.
+    #[test]
+    fn what_outlived_a_collection_can_be_garbage_at_the_next() {
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        account.has_collected(false);
+        account.add(100 * MIB);
+        assert!(account.wants() && !account.is_over());
+        account.has_collected(false);
+        account.take_off(100 * MIB);
+
+        // V8 has collected by itself, and then it came again.
+        let account = Account::default();
+        account.add_page(250 * MIB);
+        account.has_collected(false);
+        account.take_page_off(150 * MIB);
+        account.add_page(157 * MIB);
+        assert!(account.wants());
     }
 
     #[test]

@@ -449,7 +449,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     gate.modules.set(gate.modules.get() + 1);
     gate.count_types(size.types, Some(hasher.finish()))?;
     if !malloc::would_fit(size.kept) {
-        // Modules that nobody holds may still be there. V8 lets go of them only when it is asked to
+        // Modules that nobody holds may still be there, and objects with C++ halves. V8 lets go of them only when it is asked to
         // collect everything.
         scope.low_memory_notification();
         // That can take long.
@@ -461,7 +461,7 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
             return Err(
                 "the WebAssembly module is too large: with it the program would hold more memory \
                  outside the heap than it may. Machine code counts there until the program ends, also of \
-                 modules that are gone"
+                 modules that are gone, and so do objects of `Temporal` as long as the program keeps them"
                     .into(),
             );
         }
