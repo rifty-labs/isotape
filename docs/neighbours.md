@@ -612,31 +612,33 @@ waits for this.
 
 **A program that has come to its `heapMiB` can wait too, for 3 seconds at most in all.** To stop an array or a `Map`
 that grows, V8 can need [up to 256 MiB past its part](memory.md#why-did-a-run-end-with-lost) for a moment, and there is
-room for one such program at a time. The next one waits before it is told to stop, and only if the parts of all programs
-in the process leave too little of the 3.5 GiB free for it and for those that are being stopped just then. Each of them
-counts with twice its `heapMiB` there, but with 256 MiB at least and 1 GiB at most. In our tests, on a machine that had other work too, one
-turn took between 0.07 and 0.6 seconds, and the last of eight that came to it at once waited for up to 2.4.
+room for one such program at a time. If another one has its turn, the next one waits before it is told to stop. In our
+tests, on a machine that had other work too, one turn took between 0.07 and 0.6 seconds, and the last of eight that came
+to it at once waited for up to 2.4.
 
+- **Nobody waits while there is enough for all:** if the parts of the programs in the process leave as much of the
+  3.5 GiB free as all of them would need together, each as much as this one. That is twice its `heapMiB`, but 256 MiB at
+  least and 1 GiB at most.
 - **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
   another one wait for one of them, not for all. We let one tenant have eight such programs at work all the time, and
   another one start its own beside them, twelve times: none of those waited for more than 0.25 seconds.
 - **The wait counts for `wallMs`,** not for `cpuMs`. It is over once the program is told to stop, by its `signal` or by
   a limit, and once the other programs leave enough free. An array or a `Map` that grows and is stopped while it waits
   can cost its process, because V8 does not get what it asked for.
-- **If its turn does not come in time,** it gets what is free then. If that is too little, its process ends with it, as
-  it would without the wait.
-- **A program that has its turn and does not stop** keeps what it has taken, and its process ends for it, as for any
-  [program that does not stop](#by-a-program-that-does-not-stop). A turn in which nothing is taken for a second goes to
-  the next one if there is room for it by then, and so does one of 3 seconds in which it takes more again and again. V8's
-  garbage collections do not count there. Otherwise the next one waits until its own 3 seconds are over. So a hostile
-  tenant can cost those that wait these 3 seconds, and the process that they were in.
+- **If its turn does not come in time,** it goes on and gets what is free then. If that is too little, its process ends
+  with it, as it would without the wait. With large programs, or some of different sizes, that can happen without a wait
+  too: there was enough for all when it looked, and another one took more than this one can need.
+- **A program that has its turn and does not stop** keeps the turn and what it has taken until its process ends for it,
+  as for any [program that does not stop](#by-a-program-that-does-not-stop). The others in the process that need a turn
+  meanwhile wait their 3 seconds. So a hostile tenant can cost those that wait these 3 seconds, and the process that
+  they were in.
 - **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part, but for one
   case. If V8 finds no place for an object or for machine code because of the holes that others have left, it says no
   more than for a full heap, and such a program can wait here as well.
 
-**In the default placement** only runs of the same tenant can wait for each other here, and with the defaults none does:
-8 runs with a `heapMiB` of 128 leave 2 GiB free, enough for all of them at once. With 8 runs in a process two that are
-stopped at the same moment can wait for each other from a `heapMiB` of about 270 on, and more than two sooner.
+**In the default placement** only runs of the same tenant can wait for each other here. With the defaults, 8 runs with a
+`heapMiB` of 128, there is enough for all when the first ones are stopped. One that comes to it while others of them
+have taken more than 128 MiB of that can wait for its turn. From a `heapMiB` of about 135 on, any two of 8 can.
 
 ### By your event loop
 
