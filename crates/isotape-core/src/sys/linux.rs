@@ -269,6 +269,66 @@ pub(super) fn own_stack() -> io::Result<(*mut c_void, usize)> {
     Ok((low, size))
 }
 
+/// The nice value of this thread.
+pub(crate) fn nice() -> io::Result<i32> {
+    // SAFETY: the pointer is to the number of the last error of this thread, which lives as long as that.
+    unsafe { *libc::__errno_location() = 0 };
+    // SAFETY: takes no pointers. 0 is this thread.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    let error = io::Error::last_os_error();
+    // -1 is also a value.
+    if nice == -1 && error.raw_os_error() != Some(0) {
+        return Err(error);
+    }
+    Ok(nice)
+}
+
+/// Gives this thread another nice value.
+pub(crate) fn set_nice(nice: i32) -> io::Result<()> {
+    set_nice_of(0, nice)
+}
+
+/// The same for another one of this process.
+pub(crate) fn set_nice_of(thread: u32, nice: i32) -> io::Result<()> {
+    // SAFETY: takes no pointers.
+    match unsafe { libc::setpriority(libc::PRIO_PROCESS, thread, nice) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The id of this thread.
+pub(crate) fn own_thread() -> u32 {
+    // Not `libc::gettid`: the C library has it only since glibc 2.30.
+    // SAFETY: takes nothing and cannot fail.
+    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+}
+
+/// Whether `/proc` counts threads as the calls of this process do, so that [`threads`] are what [`set_nice_of`] takes. Not if it is that of
+/// an outer process namespace.
+pub(crate) fn has_own_proc() -> io::Result<bool> {
+    // As bytes: the name of the process is in it too, which may be no text.
+    let status = std::fs::read("/proc/self/status")?;
+    let mut lines = status.split(|byte| *byte == b'\n');
+    // The number of this process in the namespace of `/proc`, and in each further one down to its own. Not on Linux before 4.1.
+    let numbers = lines.find_map(|line| line.strip_prefix(b"NSpid:"));
+    let is_own = numbers.is_none_or(|numbers| {
+        let numbers = numbers.split(u8::is_ascii_whitespace);
+        numbers.filter(|number| !number.is_empty()).count() == 1
+    });
+    Ok(is_own && threads()?.contains(&own_thread()))
+}
+
+/// The ids of the threads of this process, as whoever has mounted `/proc` counts them.
+pub(crate) fn threads() -> io::Result<Vec<u32>> {
+    let number = |entry: io::Result<std::fs::DirEntry>| {
+        let name = entry?.file_name();
+        let number = name.to_str().and_then(|name| name.parse().ok());
+        number.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))
+    };
+    std::fs::read_dir("/proc/self/task")?.map(number).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::FileExt;

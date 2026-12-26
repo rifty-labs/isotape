@@ -7,7 +7,7 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, heap, isolate, malloc, platform, wasm_places};
+use crate::{counts, heap, isolate, malloc, platform, priority, wasm_places};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -196,7 +196,12 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
         heap::get_ready();
-        configure(V8_FLAGS, platform::new);
+        let start = || configure(V8_FLAGS, platform::new);
+        if let Err(error) = priority::with_threads_that_give_way(start) {
+            die(&format!(
+                "the system does not let the threads of V8 have their turn after the service: {error}"
+            ));
+        }
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \

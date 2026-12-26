@@ -619,6 +619,10 @@ process can have runs in the new one too, and wear out both.
 **Short:** yes, in both placements: all share the processors of the machine, your event loop and the room for texts and
 large bytes in your service. In `'shared-process'` in more ways.
 
+On Linux your service [has its turn on a processor first](api.md#who-has-the-processor-first). Among themselves programs have the same turn, whoever's they
+are: a tenant with 8 that compute gets 8 times what one with a single program gets. `maxRunsPerTenant` bounds that, and `cpuMs` for
+how long.
+
 ### By pushing out their source texts
 
 Your service keeps the source texts of programs in one room for all processes, and each process has a room of its own

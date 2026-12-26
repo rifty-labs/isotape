@@ -130,6 +130,7 @@ mod output;
 mod own_script;
 mod pages;
 mod platform;
+mod priority;
 mod process;
 mod program;
 mod run;
@@ -169,6 +170,7 @@ pub use lost::Lost;
 pub use outcome::GuestError;
 #[doc(hidden)]
 pub use pages::{javascript_code, javascript_code_reserved};
+pub use priority::programs_give_way;
 #[doc(hidden)]
 pub use process::bound_process_at;
 #[doc(hidden)]

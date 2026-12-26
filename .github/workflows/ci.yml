@@ -35,7 +35,11 @@ jobs:
           node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+      # Ubuntu lets no ordinary user make a process namespace, and then the tests that need one pass without a look. Here they have to run.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked
+        env:
+          ISOTAPE_TEST_APART: 1
       - name: The fuzz targets build
         run: cargo check --locked --manifest-path crates/isotape-protocol/fuzz/Cargo.toml
       # Looks at no time: that is measured apart, on a quiet machine.
