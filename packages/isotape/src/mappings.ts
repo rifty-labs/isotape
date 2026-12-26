@@ -9,7 +9,7 @@ let hasLooked = false;
 export function warnOfFewMappings(): void {
   if (hasLooked || process.platform !== "linux") return;
   hasLooked = true;
-  const warning = warningFor(allowed());
+  const warning = warningFor(allowed(FILE));
   if (warning !== undefined) process.emitWarning(warning, { code: "ISOTAPE_FEW_MAPPINGS" });
 }
 
@@ -22,17 +22,19 @@ export function warningFor(mappings: number | string): string | undefined {
       : `isotape does not know how many memory mappings Linux allows a process here (${mappings}). It may be too few.`;
   return (
     `${known} In \`'shared-process'\` hostile programs of one tenant can use up fewer than ${ENOUGH}. Then the process ends, and the runs of all tenants in it are lost. ` +
-    "In our tests such programs came to 42,343 with the default limits, and to 66,132 with a larger `cpuMs`. " +
-    `To allow enough, run \`sysctl -w vm.max_map_count=${ENOUGH}\` as root, on the machine itself if your service is in a container. ` +
+    "In our tests such programs came to 42,343 with the default limits, and to 66,132 with `cpuMs` and `wallMs` of 100 seconds. " +
+    `${ENOUGH} are enough by our calculation. To allow them, run \`sysctl -w vm.max_map_count=${ENOUGH}\` as root, on the machine itself if your service is in a container. ` +
     `To keep it after a restart, write \`vm.max_map_count=${ENOUGH}\` into a file such as /etc/sysctl.d/90-isotape.conf there. ` +
+    "If you cannot change it: in the default placement a tenant can end only its own runs like this. " +
     'More: docs/memory.md, "How many mappings can a process have?".'
   );
 }
 
-function allowed(): number | string {
+/** Or why nobody knows. */
+export function allowed(file: string): number | string {
   try {
-    const text = readFileSync(FILE, "utf8").trim();
-    return /^\d+$/.test(text) ? Number(text) : `${FILE} has no number in it`;
+    const text = readFileSync(file, "utf8").trim();
+    return /^\d+$/.test(text) ? Number(text) : `${file} has no number in it`;
   } catch (error) {
     return (error as Error).message;
   }

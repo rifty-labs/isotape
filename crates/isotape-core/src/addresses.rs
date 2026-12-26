@@ -716,7 +716,8 @@ pub(crate) mod tests {
         assert_eq!(SHARED.load(Ordering::Relaxed), MOST - FEW - 1);
     }
 
-    /// If V8 comes to need more of them for its blocks, [`MOST`] is too high.
+    /// If V8 comes to need more of them for its blocks, [`MOST`] is too high. The sum is for 17 programs, and has not all in it that they can
+    /// have: see docs/memory.md.
     #[cfg(target_os = "linux")]
     #[test]
     fn all_that_programs_can_have_fits_into_the_mappings_of_linux() {

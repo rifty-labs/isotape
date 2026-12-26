@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { warningFor } from "../src/mappings.ts";
+import { allowed, warningFor } from "../src/mappings.ts";
 import { open } from "./open.ts";
 
 test("a service whose tenants share processes hears once that Linux allows a process few mappings, and no other service does", (t) => {
@@ -39,5 +41,20 @@ test("the warning says how many mappings there are, or that nobody knows, and ho
     const warning = warningFor(mappings)!;
     assert.ok(warning.startsWith(begin), warning);
     assert.ok(warning.includes("`sysctl -w vm.max_map_count=1048576`"), warning);
+  }
+});
+
+test("what is in the file is a number, or a reason", (t) => {
+  const folder = fs.mkdtempSync(join(tmpdir(), "isotape-mappings-"));
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const file = join(folder, "max_map_count");
+  assert.match(allowed(file) as string, /^ENOENT/);
+  for (const [text, expected] of [
+    ["65530\n", 65_530],
+    ["2147483647\n", 2_147_483_647],
+    ...["", "\n", "65530 of them\n", "-1\n"].map((strange) => [strange, `${file} has no number in it`] as const),
+  ] as const) {
+    fs.writeFileSync(file, text);
+    assert.equal(allowed(file), expected, JSON.stringify(text));
   }
 });

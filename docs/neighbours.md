@@ -502,7 +502,7 @@ rare. Should a tenant in `'shared-process'` find a way to bring this about, then
 
 Linux allows each process only so many [memory mappings](memory.md#how-many-mappings-can-a-process-have), often 65,530. In
 `'shared-process'` hostile programs of one tenant can use them up. Then the process ends, and the runs of all tenants in it are
-`'lost'`. In our tests that took a larger `cpuMs` than the default. With `vm.max_map_count` at 1048576 there are enough, by our
+`'lost'`. In our tests programs came past 65,530 only with larger time limits than the default ones. With `vm.max_map_count` at 1048576 there are enough, by our
 calculation. With less, your service hears the warning `ISOTAPE_FEW_MAPPINGS`.
 
 ### By the memory of the machine
