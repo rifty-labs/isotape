@@ -2370,7 +2370,10 @@ pub(crate) mod tests {
         // Each takes 10 MiB from `malloc`.
         let working_memory = "const words = new Intl.Segmenter('en');
             const all = [1, 2].map(() => words.segment('a b '.repeat(1 << 20)));";
-        for keeps in [many, one, on_the_heap, working_memory] {
+        // V8 collects no garbage for it, so nobody has asked how much there is: some 30 MiB.
+        let machine_code = "const all = [], words = Array.from({ length: 400 }, (_, i) => `k${i}(?:[a-z]{1,4}|[0-9]{1,4})`).join('|');
+            for (let i = 0; i < 60; i++) { all.push(new RegExp(`${words}|u${i}`)); all[i].test('nope'); }";
+        for keeps in [many, one, on_the_heap, working_memory, machine_code] {
             for end in ends {
                 let code = format!("{keeps} globalThis.all = all; {end}");
                 assert_eq!(said(&code), [("ended", 1, 1), ("back", 0, 0)], "{code}");

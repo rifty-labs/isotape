@@ -1669,8 +1669,9 @@ export interface CloseOptions {
 - **Start.** Processes start when needed, and by default one [ahead of time](#processes-and-keepready). A worker process
   that waits for runs does not keep your service alive. A program that [has not stopped](#programs-that-do-not-stop)
   when its run ended does, until it stops or its process ends. So does the making of a [compiled
-  form](#calling-the-same-function-many-times), usually some milliseconds. `close()` does not wait for it, unless a run
-  does.
+  form](#calling-the-same-function-many-times), usually some milliseconds, and [the memory of a large
+  program](memory.md#when-is-the-place-of-a-run-free-again) until it is free. `close()` waits for none of these, unless a
+  run does.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. So your service starts a process only once. The starter never sees a
   program, an input or a result, stays until `close()`, and does not keep your service alive. If it ends, all its

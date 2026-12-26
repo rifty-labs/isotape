@@ -86,7 +86,7 @@ impl Watched {
     /// Whether the program holds so much that its run keeps its place until the isolate is gone. To be asked on its thread.
     pub(crate) fn is_large(&self) -> bool {
         let memory = &self.running.control.memory;
-        self.share.counted() + self.array_buffers.used() + memory.held() >= LARGE
+        self.share.counted_with_code() + self.array_buffers.used() + memory.held() >= LARGE
     }
 
     /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
