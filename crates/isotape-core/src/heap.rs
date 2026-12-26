@@ -4793,16 +4793,19 @@ pub(crate) mod tests {
         let open = CHARGED.load(Ordering::Relaxed) + nobodys;
         STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
         assert!(!program.may_open(needs));
+        let has_returned = AtomicBool::new(false);
         thread::scope(|threads| {
             threads.spawn(|| {
                 // If it goes before that, there is nothing to wait for.
                 while spare::tests::WAITS.load(Ordering::Relaxed) == 0 {
+                    assert!(!has_returned.load(Ordering::Relaxed), "it did not wait");
                     thread::yield_now();
                 }
                 STEPS.fetch_sub((64 * MIB / PIECE) as u64, Ordering::Relaxed);
                 drop(ahead);
             });
             program.gets_room_to_stop(0, true);
+            has_returned.store(true, Ordering::Relaxed);
         });
         assert!(program.may_open(needs));
     }

@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use crate::heap::SLOTS;
 use crate::{counts, malloc};
 
-/// How long a program waits, all its waits together. In our tests eight that came at once, on eight processors with other work,
-/// had all had their turns after 2.4 seconds.
+/// How long a program waits, all its waits together. In our tests eight that came at once had all had their turns by
+/// then, but on a machine with much other work.
 pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(3);
 
 /// The slot of the program that has the turn, and 1. 0 if nobody has it. Somebody gets it only under the lock of [`LINE`].

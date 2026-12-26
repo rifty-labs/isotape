@@ -613,15 +613,16 @@ waits for this.
 **A program that has come to its `heapMiB` can wait too, for 3 seconds at most in all.** To stop an array or a `Map`
 that grows, V8 can need [up to 256 MiB past its part](memory.md#why-did-a-run-end-with-lost) for a moment, and there is
 room for one such program at a time. If another one has its turn, the next one waits before it is told to stop. In our
-tests, on a machine that had other work too, one turn took between 0.07 and 0.6 seconds, and the last of eight that came
-to it at once waited for up to 2.4.
+tests, on a machine that had other work too, one turn took less than a second, and most took less than 0.3. Many programs
+need two. Of eight that came to it at once the last waited for about 2 seconds, and with much other work two or three
+waited their whole 3. All were stopped, and none cost its process.
 
 - **Nobody waits while there is enough for all:** if the parts of the programs in the process leave as much of the
   3.5 GiB free as all of them would need together, each as much as this one. That is twice its `heapMiB`, but 256 MiB at
   least and 1 GiB at most.
 - **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
   another one wait for one of them, not for all. We let one tenant have eight such programs at work all the time, and
-  another one start its own beside them, twelve times: none of those waited for more than 0.25 seconds.
+  another one start its own beside them, twelve times: none of those waited for more than 0.3 seconds.
 - **The wait counts for `wallMs`,** not for `cpuMs`. It is over once the program is told to stop, by its `signal` or by
   a limit, and once the other programs leave enough free. An array or a `Map` that grows and is stopped while it waits
   can cost its process, because V8 does not get what it asked for.
