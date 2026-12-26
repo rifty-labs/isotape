@@ -949,6 +949,40 @@ fn without_the_lock_nothing_runs() {
     assert_refuses(command);
 }
 
+/// With `--rules` the starter sends the rules of the sandbox first. All that comes behind them is the service's.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn the_rules_of_the_sandbox_come_before_all_else() {
+    let begin = |first: &[u8]| {
+        let mut command = service::command();
+        command.arg("--rules");
+        let mut service = Service::silent(command);
+        service.at_once(|service| {
+            service.write(first);
+            service.send(Kind::Hello as u16, 0, &isotape_protocol::write_hello());
+        });
+        service
+    };
+    let mut rules = Vec::new();
+    isotape_sandbox::Rules::make().send(&mut rules).unwrap();
+    // The second: this macOS did not let the starter make any, so the worker does.
+    for rules in [&rules[..], &[0; 4]] {
+        let mut service = begin(rules);
+        assert!(matches!(service.next(), Message::Hello));
+        service.run(&Job::new("export default 1")).assert_value("1");
+        service.close().assert_quiet();
+    }
+
+    begin(&[255; 4]).end().assert_said(1, "these are no rules");
+    let none = [&500_u32.to_le_bytes()[..], &[0; 500]].concat();
+    let mut service = begin(&none);
+    let Message::Unavailable(why) = service.next() else {
+        panic!("it went on without the lock");
+    };
+    assert!(why.starts_with("the sandbox for the worker process is not available"));
+    assert_eq!(service.end().code, Some(1));
+}
+
 /// Where isotape has no sandbox yet. The other tests of the worker need one that runs, so they fail there.
 #[test]
 #[cfg(not(any(

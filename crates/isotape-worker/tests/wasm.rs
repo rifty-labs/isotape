@@ -406,10 +406,106 @@ fn a_program_can_make_only_so_many_modules_and_instances() {
     );
 }
 
-/// V8 cannot be stopped while it makes one of these. If the first import of each came from a function that makes the next one,
-/// they would all have begun before the first has taken its memory.
+/// `importing(n)`: a module that imports `n` functions, all of them `from['']['']`.
+const IMPORTING: &str = "
+    const importing = (n) => wasm(T0, section(2, leb(n), times(n, [0, 0, 0, 0])));
+    const from = { '': { '': () => {} } };
+    ";
+const TOO_MANY_IMPORTS: &str =
+    "RangeError: too many WebAssembly imports: all instances of a program together can have 65536";
+
+/// However it makes them, and also those that fail.
 #[test]
-fn instances_that_make_each_other_are_stopped_at_the_limit() {
+fn all_instances_of_a_program_have_only_so_many_imports() {
+    run(&format!(
+        "{IMPORTING}
+         const {{ Module, Instance, instantiate }} = WebAssembly, one = new Module(importing(1)), none = new Module(empty);
+         const quarter = importing(16384), module = new Module(quarter);
+         (async () => {{
+           const more = async () => {{ try {{ await instantiate(one, from) }} catch (error) {{ return String(error) }} }};
+           new Instance(module, from);
+           new (class extends Instance {{}})(module, from);
+           await instantiate(module, from);
+           const {{ instance }} = await instantiate(quarter, from);
+           new Instance(none).exports.f();
+           return [instance instanceof Instance, attempt(() => new Instance(one, from)), await more(),
+             attempt(() => Reflect.construct(Instance, [one, from], Object))];
+         }})()"
+    ))
+    .assert_value(&format!(
+        r#"[true,"{TOO_MANY_IMPORTS}","{TOO_MANY_IMPORTS}","{TOO_MANY_IMPORTS}"]"#
+    ));
+    run(&format!(
+        "{IMPORTING}
+         const make = (n) => attempt(() => new WebAssembly.Instance(new WebAssembly.Module(importing(n)), {{}})).slice(0, 10);
+         [make(65537), make(65535), make(2), make(1), make(1)]"
+    ))
+    .assert_value(r#"["RangeError","TypeError:","RangeError","TypeError:","RangeError"]"#);
+}
+
+/// V8 keeps something of each import for the whole process, in which other tenants have programs.
+#[test]
+fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..waits(
+            &format!("{IMPORTING} const module = new WebAssembly.Module(importing(100))"),
+            "new WebAssembly.Instance(module, from) instanceof WebAssembly.Instance",
+        )
+    });
+    let call = service.call_of(beside);
+    // A thousand types, and each instance gets a function with another number of parameters. So all of it is new to V8.
+    let source = "
+        const kinds = [0x7f, 0x7e, 0x7d, 0x7c], types = [], imports = [];
+        for (let i = 0; i < 1000; i++) {
+          types.push(0x60, 5, ...[0, 1, 2, 3, 4].map((k) => kinds[i >> 2 * k & 3]), 0);
+          imports.push(0, 0, 0, ...leb(i));
+        }
+        const module = new WebAssembly.Module(wasm(section(1, leb(1000), types), section(2, leb(1000), imports)));
+        const names = [];
+        for (;; names.push('a' + names.length)) new WebAssembly.Instance(module, { '': { '': new Function(...names, '') } });";
+    let ended = service.run(&Job {
+        tenant: 2,
+        ..job(source)
+    });
+    let Outcome::Error(error) = &ended.outcome else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(
+        format!("{}: {}", error.name, error.message),
+        TOO_MANY_IMPORTS
+    );
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("true");
+    // And the process takes the next one.
+    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+    service.close().assert_quiet();
+}
+
+/// `wasm_size::imports` of the core reads how many there are from the front of the section. If V8 takes this after an update, one entry can
+/// stand for many: count what is in the groups.
+#[test]
+fn v8_takes_no_groups_of_imports() {
+    for group in [
+        "[1, 0, 0, 0x7f, 2, 1, 97, 0, 0, 1, 98, 0, 0]",
+        "[1, 0, 0, 0x7e, 0, 0, 2, 1, 97, 1, 98]",
+    ] {
+        let said = format!(
+            "const said = attempt(() => new WebAssembly.Module(wasm(T0, section(2, {group}))));
+             [said.startsWith('CompileError'), said.includes('--wasm-compact-imports')]"
+        );
+        run(&said).assert_value("[true,true]");
+    }
+}
+
+/// V8 cannot be stopped while it makes one of these. If the first import of each came from a function that makes the next one,
+/// they would all have begun before the first has taken its memory. It would take more imports than a program can have.
+#[test]
+fn instances_that_make_each_other_do_not_begin_with_more_imports_than_they_can_have() {
     let source = "
         const T = 20000, A = 20, kinds = [0x7f, 0x7e, 0x7d, 0x7c];
         const types = new Uint8Array(T * 11), imports = [];
@@ -433,11 +529,12 @@ fn instances_that_make_each_other_are_stopped_at_the_limit() {
           return new WebAssembly.Instance(module, { '': all[depth] });
         };
         make(0)";
-    let ended = hostile_job(&Job {
+    let source = source.replace("make(0)", "[attempt(() => make(0)), 'g' in all[1]]");
+    hostile_job(&Job {
         heap_mib: 256,
-        ..job(source)
-    });
-    assert_eq!(ended.outcome, Outcome::Limit("memory"));
+        ..job(&source)
+    })
+    .assert_value(&format!(r#"["{TOO_MANY_IMPORTS}",false]"#));
 }
 
 /// One function `f` that calls the first import, `a.b`, and runs at once if `starts`.

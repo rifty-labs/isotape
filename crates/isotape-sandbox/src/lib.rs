@@ -201,16 +201,19 @@
 //!
 //! It costs once per process. [`close_inherited`]: one question for the number of threads, one for the
 //! open descriptors and one call to close each that is not kept, and two lists of the rights, with a few
-//! calls for each. The lock: compiling the rules, a list of the open descriptors, one connection to the
+//! calls for each. The lock: making the rules, a list of the open descriptors, one connection to the
 //! system's log, a list of the rights again, one thread. After that the kernel looks at its rules before
 //! each system call. `check` costs four short processes, once for all that are started later.
+//!
+//! To make the rules takes several milliseconds, far more than all the rest. So whoever starts many processes makes them
+//! once (`Rules`) and sends them to each, which locks itself by `lock_down_by`. Both exist only on macOS.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod line;
 
 /// Only on macOS, where the lock has to be tried out in processes of their own.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use system::{Act, NotShown, check, try_out};
+pub use system::{Act, NotShown, Rules, check, try_out};
 
 /// For the tests of `check`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -340,6 +343,46 @@ impl OwnMemory {
 pub unsafe fn lock_down(closed: Closed) -> Result<OwnMemory, Unavailable> {
     // SAFETY: the contract is the same.
     unsafe { system::lock_down(&closed.kept) }.map(OwnMemory)
+}
+
+/// [`lock_down`] with [`Rules`] that were made before. Only on macOS, where making them takes several milliseconds. What is
+/// forbidden is the same.
+///
+/// **Do not use the locked process before [`check`] has said once that all is well, and with the same rules**: give it those that
+/// the workers get, not some that it makes itself. What it shows for some rules says nothing about others, and this function
+/// cannot know whether the kernel goes by them.
+///
+/// ```standalone_crate,ignore-x86_64-apple,ignore-linux
+/// use std::io::{stderr, stdin, stdout};
+/// use std::os::fd::AsFd;
+///
+/// use isotape_sandbox::{Rules, close_inherited, lock_down_by};
+///
+/// let (input, output, errors) = (stdin(), stdout(), stderr());
+/// // SAFETY: this program uses no other descriptor that it was started with, and nothing has looked
+/// // at the environment.
+/// let closed = unsafe { close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()]) }?;
+/// // Another process does this once, and sends them to each that it starts.
+/// let mut sent = Vec::new();
+/// Rules::make().send(&mut sent)?;
+///
+/// let rules = Rules::receive(&sent[..])?;
+/// // SAFETY: this program uses no environment from here on.
+/// unsafe { lock_down_by(closed, &rules) }?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`lock_down`].
+///
+/// # Safety
+///
+/// As [`lock_down`].
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub unsafe fn lock_down_by(closed: Closed, rules: &Rules) -> Result<OwnMemory, Unavailable> {
+    // SAFETY: the contract is the same.
+    unsafe { system::lock_down_by(&closed.kept, rules) }.map(OwnMemory)
 }
 
 /// Locks the process that starts workers, until it ends, and every process it starts. It runs no guest

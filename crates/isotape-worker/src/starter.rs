@@ -181,6 +181,8 @@ struct Starter {
     is_checked: bool,
     /// What shows it, if not this program.
     checker: Option<String>,
+    /// What every worker locks itself by, and the checker tries out. Made once, when the first of them are under way.
+    rules: Option<system::Rules>,
 }
 
 /// Why no worker may be used.
@@ -231,6 +233,7 @@ impl Starter {
             answers: Vec::new(),
             is_checked: false,
             checker,
+            rules: None,
         }
     }
 
@@ -519,18 +522,28 @@ impl Starter {
             ..
         } = order;
         // Beside the first worker, and ready about as soon.
-        let checker = if self.is_checked {
+        let mut checker = if self.is_checked {
             None
         } else {
             system::Checker::start(self.checker.as_deref())
         };
         let first = self.first_to_end.as_ref();
         let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
-        let spawned = self.spawn(options, file.as_ref());
+        let mut spawned = self.spawn(options, file.as_ref());
         let ended = first.map_or(Ok(()), system::FirstToEnd::end);
         // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
         if let Err(error) = begun.and(ended) {
             self.tell_gap("end-first", &error)?;
+        }
+        // They need them only when they have started, so the time to make them costs nothing.
+        let rules = self.rules.get_or_insert_with(system::Rules::make);
+        if let Some(checker) = &mut checker {
+            checker.hear(rules);
+        }
+        if let Ok((worker, [input, ..])) = &mut spawned
+            && let Err(error) = send_rules(rules, worker, input)
+        {
+            spawned = Err(error);
         }
         // Also if there is no worker: the checker has to see its own processes end, and what it says is true for the next one.
         let is_shown = self.hear_checker(checker);
@@ -568,7 +581,7 @@ impl Starter {
                         }
                         Err(error) => return Err(cannot_tell(&error)),
                     }
-                    self.under_way.push_back((number, end));
+                    self.under_way.push_back((number, end.into()));
                     message.clear();
                 }
                 Ok(None)
@@ -586,7 +599,7 @@ impl Starter {
 
     /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
     /// where a program is started. The worker finds `file` at descriptor 3.
-    fn spawn(&self, options: &[&str], file: Option<&File>) -> io::Result<(Child, [OwnedFd; 3])> {
+    fn spawn(&self, options: &[&str], file: Option<&File>) -> io::Result<(Child, [UnixStream; 3])> {
         // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
         let [input, output, errors] = [
             UnixStream::pair()?,
@@ -621,6 +634,7 @@ impl Starter {
             .arg("serve")
             .args(options)
             .args(file.map(|_| "--file"))
+            .args(system::RULES)
             .env_clear()
             .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")])
             // Ctrl+C in a terminal goes to the service, which may want to finish.
@@ -629,7 +643,7 @@ impl Starter {
             .stdout(stdio(output.1))
             .stderr(stdio(errors.1))
             .spawn()?;
-        Ok((worker, [input.0, output.0, errors.0].map(OwnedFd::from)))
+        Ok((worker, [input.0, output.0, errors.0]))
     }
 
     /// Tells the service which workers have ended. One whose pipes are still on their way has to wait: Node hands on
@@ -792,6 +806,25 @@ fn allow_few_files() -> io::Result<impl FnMut() -> io::Result<()>> {
             _ => Err(io::Error::last_os_error()),
         },
     )
+}
+
+/// Before the service has this pipe, so they come first. A worker that did not get all of them ends here: it would take the
+/// rest from what the service sends.
+fn send_rules(rules: &system::Rules, worker: &mut Child, input: &UnixStream) -> io::Result<()> {
+    match rules.send(input) {
+        // It has ended, which is seen soon.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => {
+            kill(worker);
+            let _ = worker.wait();
+            // `EAGAIN` says of a start that there may be no more processes now, and then it is tried again.
+            Err(match error.kind() {
+                io::ErrorKind::WouldBlock => io::Error::from_raw_os_error(libc::ENOBUFS),
+                _ => error,
+            })
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Cannot hit another process: whoever has a [`Child`] that was not waited for keeps its id from being used again.

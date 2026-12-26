@@ -20,7 +20,7 @@ use isotape_protocol::{
     write_worn_out,
 };
 
-use isotape_sandbox::{close_inherited, lock_down};
+use isotape_sandbox::{Closed, OwnMemory, close_inherited};
 
 use crate::calls::{Calls, Late};
 use crate::end::{end, exit, get_ready, say_lost};
@@ -145,6 +145,8 @@ pub struct Task {
     bound: Option<(isize, isize)>,
     /// There is a file at [`FILE`].
     has_file: bool,
+    /// The starter sends the rules of the sandbox, in front of all that the service sends.
+    has_rules: bool,
 }
 
 /// The descriptor of the file by which long bytes come. docs/protocol.md, "The file".
@@ -152,6 +154,10 @@ pub const FILE: RawFd = 3;
 
 impl Task {
     pub fn read(options: &[&str]) -> Option<Self> {
+        let (options, has_rules) = match options {
+            [options @ .., "--rules"] if cfg!(target_os = "macos") => (options, true),
+            _ => (options, false),
+        };
         let (options, has_file) = match options {
             [options @ .., "--file"] => (options, true),
             _ => (options, false),
@@ -173,6 +179,7 @@ impl Task {
             whom,
             bound,
             has_file,
+            has_rules,
         })
     }
 }
@@ -182,6 +189,7 @@ pub fn serve(
         whom,
         bound,
         has_file,
+        has_rules,
     }: Task,
 ) -> ! {
     allow_reports();
@@ -227,7 +235,7 @@ pub fn serve(
     // asks, such as its time zone, and no program comes before the lock. Nothing here uses a socket but the kept
     // descriptors, which stay open. Nothing made an io_uring, a thread with descriptors of its own or a shared
     // mapping of a file that was opened for writing: `BytesFile::map` refuses such a one.
-    let locked = closed.and_then(|closed| unsafe { lock_down(closed) });
+    let locked = closed.and_then(|closed| unsafe { lock_down(closed, has_rules, &input) });
     let leave = thread::Builder::new()
         .name("isotape-leave".into())
         .stack_size(64 * 1024)
@@ -275,6 +283,30 @@ pub fn serve(
         end(&format!("V8 could not be warmed up: {error}"));
     }
     read(worker, input, whom == For::All, file)
+}
+
+/// On macOS with the rules from the starter, if it sends some. Only they are read here: what the service has sent comes after the
+/// lock.
+///
+/// # Safety
+///
+/// As [`isotape_sandbox::lock_down`].
+unsafe fn lock_down(
+    closed: Closed,
+    has_rules: bool,
+    input: &File,
+) -> Result<OwnMemory, isotape_sandbox::Unavailable> {
+    #[cfg(target_os = "macos")]
+    if has_rules {
+        let rules = isotape_sandbox::Rules::receive(input).unwrap_or_else(|error| {
+            end(&format!("the rules of the sandbox did not come: {error}"))
+        });
+        // SAFETY: the contract is the same.
+        return unsafe { isotape_sandbox::lock_down_by(closed, &rules) };
+    }
+    let _ = (has_rules, input);
+    // SAFETY: the contract is the same.
+    unsafe { isotape_sandbox::lock_down(closed) }
 }
 
 /// A thread for as long as the process lives.

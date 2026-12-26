@@ -331,15 +331,19 @@ Which programs do that is under [Programs that do not stop](api.md#programs-that
 
 ### By programs that work together
 
-**In `'shared-process'` programs that work together can take the 10 seconds to finish from their neighbours too.** If
-many programs use WebAssembly with very many imports, V8 may be unable to go on with one of them just while that one
-holds something that all programs in the process share. The process then has to end. A neighbour that needs the same
-thing, for example to make an instance of WebAssembly, then stands still until the process ends, and its run is
-`'lost'`, however little it had left to do. One that does not need it has its 10 seconds as always. One tenant with
-several runs at once is enough, and isotape has no limit against it yet
-([#396](https://github.com/rifty-labs/isotape/issues/396)). It can happen too when all in the process hold [more than 3
-GiB of working memory](memory.md#past-3-gib-of-working-memory). In the default placement only runs of the same tenant
-are in that process: use it where that matters.
+**In `'shared-process'` programs that work together can take the 10 seconds to finish from their neighbours too,** but
+only while all in the process hold [more than 3 GiB of working memory](memory.md#past-3-gib-of-working-memory). V8 may
+then be unable to go on with one of them just while that one holds something that all programs in the process share. The
+process has to end. A neighbour that needs the same thing stands still until it does, and its run is `'lost'`, however
+little it had left to do. One that does not need it has its 10 seconds as always. One tenant with several runs at once
+is enough. In the default placement only runs of the same tenant are in that process: use it where that matters.
+
+**Very many imports of WebAssembly are not enough for it.** V8 has one list of the kinds of functions that modules
+import, for the whole process, and copies it when it has to grow. So that a program always has room for that, there are
+two bounds: one program can have [65,536 imports](api.md#webassembly) over all its instances, and when ended programs
+have left more than 320 MiB in V8, nothing begins any more in the process, also no run that was on its way to it. It
+takes no new ones [from 256 MiB on](#can-a-tenant-wear-out-processes). So a longer list never takes more than 128 MiB,
+whoever fills it.
 
 ### By the memory of the process
 
@@ -351,7 +355,7 @@ ends for this because of another tenant. Use the default placement where that ma
 memory of the machine](#by-the-memory-of-the-machine) or [by threads](#by-threads).
 
 **Before the bound,** one tenant in `'shared-process'` can have the process of all replaced. For that it has to fill it
-to less than 256 MiB below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.4 GiB, and when it
+to less than 256 MiB below [its bound](api.md#a-whole-process-has-a-bound): with 20 runs in it to 10.7 GiB, and when it
 is alone there to 1.8. What it costs the others is the start of a process, for one of them, and that each compiles its
 program anew there. It can do that again for each time it fills so much. Those inside go on.
 
@@ -432,9 +436,10 @@ mostly one with runs of others in it, which go on there with all their limits.
 
 Some of what V8 makes for programs stays in the process when they are gone, see [WebAssembly](api.md#webassembly). When
 it is too much, the process gets no more runs, and those in it have all the time of their limits. It holds nobody's
-place, so nobody's run is ended for it. A run that was on its way to it begins there, or goes back to the queue. A
-process that comes near [the bound on its memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose
-runs all had to end for that, takes no more runs either, but names nobody.
+place, so nobody's run is ended for it. A run that was on its way to it begins there, or goes back to the queue: always
+once programs have left more than 320 MiB. A process that comes near [the bound on its
+memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose runs all had to end for that, takes no more
+runs either, but names nobody.
 
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there
 are several at that time, and one more for each other tenant that has left more there. A worn-out process says whose
@@ -456,8 +461,8 @@ So a tenant that does its worst can hold this much in its own name, with the def
 
 How that adds up: a process is worn out when programs have left more than 256 MiB. Those at work in it then go on,
 whoever's they are, and each can leave up to 256 MiB more, or [896](memory.md#past-3-gib-of-working-memory) in rare
-cases. We measured 600 to 800 MiB where a tenant had one program at a time, and almost 2 GiB where it had 8 at once,
-each with some seconds of `cpuMs`. The other figures are calculated.
+cases. These figures are calculated from the bounds. The way we know to leave much, imports of WebAssembly, comes to
+some 6 MiB for each program, because it can have only [65,536](api.md#webassembly) of them.
 
 Each lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and
 what [a late process](#for-a-process) adds to that. A lower `maxRunsPerTenant` or `cpuMs` makes it less, a shorter

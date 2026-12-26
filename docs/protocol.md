@@ -119,6 +119,15 @@ From the moment it is sent one, the process is for a tenant whose first run was 
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
 `--file` after these, descriptor 3 is [the file](#the-file).
 
+**The rules of the sandbox.** Only on macOS. To make them out of their text takes the system longer than all else that a
+worker does before its `hello`. So the starter makes them once, when the first worker is under way, and starts each with
+`--rules` as the last option. Then descriptor 0 begins with them: their length in bytes, a `u32`, and the rules, in a
+form that only this version of macOS knows. A length of 0 means that this macOS makes them only together with the lock:
+then each worker does that for itself. The starter writes them before it gives the pipe away, so nothing of the service
+can come before them. The worker reads just that much before its lock, and the first message after it. More than 4 KiB,
+or an end in the middle, ends it with a line. If they do not find room in the pipe, the starter ends the worker and
+refuses the order at once, with `ENOBUFS`: a worker would take what is missing from what the service sends.
+
 Descriptor 2 is for people, one line about why the process ends. The service reads it as hostile text, and kills a
 process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has
 lost a program waits with its line and never sends `leaving`. It still ends 10 seconds later.
@@ -340,7 +349,7 @@ the numbers of the workers up and uses none again.
 | | Order | Answer |
 |---|---|---|
 | 0 | kill the worker, if it has not ended | `{"killed":n}` |
-| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p,"file":f}` and its pipes, or `{"refused":n,"error":errno}` |
+| 1, 2, 3 | start a worker: `serve`, `serve --ahead`, `serve --shared-process` | `{"started":n,"pid":p,"file":f}` and its pipes, or `{"refused":n,"error":errno}`, with 0 for an error that has no number |
 
 Every order has its answer, and that to an order to kill waits until the pipes of the worker have arrived. If an answer is
 missing for 30 seconds, the service kills the starter. So the starter need not notice if Node does not confirm a pipe. Anything
@@ -350,20 +359,21 @@ A starter that cannot lock itself says `{"unavailable":"…"}`, with what the sy
 order. The service rejects the runs that wait with `ISOTAPE_SANDBOX_UNAVAILABLE`. On macOS the same is said if the checker does
 not say that all is well.
 
-**The checker**, only on macOS. The kernel ends a worker by SIGKILL when it does something forbidden. Whether this macOS does so
-cannot be tried in a worker, which would be gone. So the starter runs `isotape-worker check` once, beside
-the first worker, and gives the service nothing of that worker, not even its number, before the checker has ended with `yes` on
-its descriptor 1. Anything else that it says there is the reason why no worker is used. If it says nothing, ends in another
-way or is not done after 15 seconds, the starter says that it could not be shown that the sandbox works. All workers end then, and the starter.
+**The checker**, only on macOS. The kernel ends a worker by SIGKILL when it does something forbidden. Whether this macOS
+does so cannot be tried in a worker, which would be gone. So the starter runs `isotape-worker check` once, beside the
+first worker, as `isotape-worker check --rules` and with the same rules on descriptor 0, and gives the service nothing
+of that worker, not even its number, before the checker has ended with `yes` on its descriptor 1. Anything else that it
+says there is the reason why no worker is used. If it says nothing, ends in another way or is not done after 15 seconds,
+the starter says that it could not be shown that the sandbox works. All workers end then, and the starter.
 
 `no room` is a word of its own: the system lets this user have no more processes or threads now, which says nothing about the sandbox. Then, and if there
 was no room for the checker itself, the starter ends that first worker, and refuses the order as it does if there is no room for a
 worker. With the next order it runs the checker again.
 
-- The checker starts three processes at once, `isotape-worker check <act>`. Each locks itself as a worker does and makes one
-  forbidden call: a system call (`call`), a call to the kernel's Mach part (`mach-call`), a routine called by message
-  (`routine`). There is a list of what is allowed for each of the three, and none of these calls has a rule of its own. So each shows
-  that the kernel goes by one list.
+- The checker starts three processes at once, `isotape-worker check <act>`, and hands the rules on to each. Each locks
+  itself as a worker does and makes one forbidden call: a system call (`call`), a call to the kernel's Mach part
+  (`mach-call`), a routine called by message (`routine`). There is a list of what is allowed for each of the three, and
+  none of these calls has a rule of its own. So each shows that the kernel goes by one list.
 - Such a process writes `1` when it is locked, or `0` and the reason if that fails. If it is still there after the call it writes `2`
   (refused), `3` (went through) or `4` (failed for another reason). Only `1` and an end by SIGKILL is right.
 - macOS writes a crash report about a process that ends so, unless somebody answers the kernel's question about it. The

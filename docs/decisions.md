@@ -55,10 +55,12 @@ gigabytes of memory, so it does not; and it keeps the types of all modules for t
 when there are two million. So one gate in front of `WebAssembly.Module` looks at each module first, a program can
 make 256 modules, 16,384 instances and about 26,000 types, and a process in which many types were defined is
 replaced. The number of instances is there because V8 looks after each of them in every garbage collection:
-with 140,000 in a full heap a program did not stop in time, and its process was lost. V8 also does not collect
+with 140,000 in a full heap a program did not stop in time, and its process was lost. All instances of a program together
+can have 65,536 imports, because V8 also keeps a note for each kind of imported function in one list for the whole process, which it copies
+to make it longer: so that copy takes 128 MiB at the most, and a program always has room for it. V8 also does not collect
 machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
 Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too, as do 256 MiB of
-working memory that programs left when they ended. Cost: a program waits
+working memory that programs left when they ended; from 320 on nothing begins in it any more. Cost: a program waits
 while its WebAssembly is compiled; a named error for the rare program that needs more; and with each new V8 the
 ways to its compiler have to be looked through again.
 
@@ -194,3 +196,14 @@ unused. If the memory cannot be read it is 64, as before. Price: the default dif
 production than where it was tried, and hostile programs that do not stop can take up to four times as much on a large machine: 2,048 of them and
 not 512. What idle processes keep can be four times as much too: heaps of programs that have ended. Source texts in the heap of the
 service cannot: all processes share an eighth of that heap (#345). `isotape.counts()` tells a service whether its number is too small.
+
+## 2026-12-26 On macOS the starter makes the rules of the sandbox once
+
+On measurements of issue 403. `sandbox_init` turns the text of the profile into what the kernel takes, and puts that on.
+The first part takes 7 to 11 ms on GitHub's machines, whatever the text, and the second less than 0.1 ms. Three trials
+and every worker paid for the first. So the starter makes the rules once, by `sandbox_compile_string`, and each process
+puts them on by `sandbox_apply`. Chromium does the same. Both functions are even less official than `sandbox_init`,
+which is declared in a header. So they are looked up when they are needed: if one is not there or makes nothing, each
+process calls `sandbox_init` as before, with the same rules. If the second does not work in a worker, that is an error
+by name. The trials put on the very bytes that the workers get, so the proof is about these. Never ship the bytes or
+keep them in a file: they differ between versions of macOS, and whoever could write there would make the rules.
