@@ -2552,6 +2552,51 @@ scenes! {
         assert_eq!(takes(100).end_for_good(), ended("memory"));
     }
 
+    /// Like that one, but it never comes to the end of its loop. In its turn it takes room, drops it and takes it again, until its time to
+    /// stop is over: then its thread is lost. All that time it has no more than one turn may take, and a neighbour gets all of its share.
+    fn who_takes_room_again_and_again_in_its_turn_is_lost_and_costs_no_neighbour_its_room() {
+        let neighbour = Actor::of(program(100 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 540; i++) all.push(new Array(16_800).fill(1.5));
+            return all.length").tenant(2).among_strangers());
+        let call = neighbour.waits().unwrap();
+        let _others = all_others(3584 - 148 - 176);
+        let before = isotape_core::heap_range().1;
+        let hostile = Actor::of(program(128 * MIB, &format!("{CUT_SHORT}
+            let some;
+            const take = turns => {{
+                for (let i = 0; i < turns; i++) {{
+                    if (i % 200 === 0) some = [];
+                    const array = new Array(16_800).fill(1.5);
+                    array.length = 1;
+                    some.push(array);
+                }}
+            }};
+            // V8 compiles it, and leaves out the look for a stop.
+            for (let i = 0; i < 20; i++) take(100);
+            some = []; cutShort(680); host.go(); take(1e9)")).tenant(1).among_strangers());
+        hostile.waits().unwrap();
+        let is_over = AtomicBool::new(false);
+        let most = std::thread::scope(|threads| {
+            let watches = threads.spawn(|| {
+                let mut most = 0;
+                while !is_over.load(Ordering::Relaxed) {
+                    most = most.max(isotape_core::heap_range().1);
+                    std::thread::yield_now();
+                }
+                most
+            });
+            let end = hostile.end_for_good();
+            is_over.store(true, Ordering::Relaxed);
+            assert_eq!((&*end.outcome, end.lost), ("memory", Some(Lost::DidNotStop)));
+            watches.join().unwrap()
+        });
+        let took = most - before;
+        assert!(took > (176 + 16) * MIB, "it had no turn: {} MiB", took / MIB);
+        assert!(took <= (176 + 256) * MIB, "{} MiB", took / MIB);
+        neighbour.go(call);
+        assert_eq!(neighbour.end_for_good(), ended("540"));
+    }
+
     /// An array that grows needs its next size in one piece while the old one is there: 113 MiB beside 76 here, and the
     /// share has 176.
     fn an_array_that_grows_past_the_share_keeps_the_thread() {
