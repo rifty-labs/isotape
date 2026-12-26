@@ -190,7 +190,7 @@ pub(crate) fn has_the_turn(slot: usize) -> bool {
 pub(crate) fn is_taken() -> bool {
     // Nobody can go from the line to the turn while we look.
     let line = line();
-    line.first().is_some() || TURN.load(Ordering::Relaxed) != 0
+    line.waiting.iter().any(Option::is_some) || TURN.load(Ordering::Relaxed) != 0
 }
 
 /// The turn of the program in this slot is over, if it has it.

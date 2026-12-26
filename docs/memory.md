@@ -153,14 +153,15 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   What V8 has open for itself and a small [isolate made ahead](#what-does-an-isolate-made-ahead-take) come off that, 2
   to 26 MiB. So does what V8 keeps for a moment when other programs collect garbage. isotape has V8 give that back just
   before the last try, but if they collect more right then, it can still be too little. In our tests beside programs that
-  did nothing else, that was so once in 200 times. Others that need the room then [wait for their
+  did nothing but that, or ended one after the other, it was so once in 280 times. Others that need the room then [wait for their
   turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
   the 512 MiB for all else.
 
   If a program needs more than that, or its turn comes too late, and the other programs have the rest of the 4 GiB, V8
   cannot go on. Then the program can only be stopped together with its process, which ends the same way. In our tests an
   array of numbers that grows without end needed more with a `heapMiB` of 600 and above, and fifty that grow in turn
-  with 768. A `Map` with 256 and an array with 512 did not.
+  with 768. A `Map` with 256 and an array with 512 did not. Many that grow in turn can also end so where nobody else needs
+  the room: after a stop V8 gets no higher limit once that would be more than the turn gives.
 - **The machine or the container ran out of memory:** see [below](#what-happens-when-the-machine-runs-out-of-memory).
 - **The process had more [threads](#how-many-processes-and-threads-can-there-be)** than isotape ever starts there.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes
@@ -918,8 +919,8 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
 - If runs of both kinds come to a process in turns, one of the two kinds finds its isolate.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full or have no piece
   of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes. While a program
-  that has come to its `heapMiB` has [its turn to go past its part](#why-did-a-run-end-with-lost), none is made whose
-  environment takes more than 16 MiB, and one that is there goes. A smaller one stays, and so does one without an
+  that has come to its `heapMiB` has [its turn to go past its part](#why-did-a-run-end-with-lost), or waits for
+  it, none is made whose environment takes more than 16 MiB of the heaps, and one that is there goes. A smaller one stays, and so does one without an
   environment.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too.
   Those that wait for a host function or a timer need none. If no other program is at work there, one is made even with
