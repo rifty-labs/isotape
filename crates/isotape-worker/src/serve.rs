@@ -15,9 +15,9 @@ use isotape_core::{
     SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
-    self as protocol, ALIGNED_FROM, Code, FrameReader, HEADER_BYTES, Header, Kind,
-    PREPARE_OUTPUT_BYTES, Prepare, READ_BYTES, ReadError, Session, SetupLimits, Start, ToWorker,
-    Unavailable, Violation, write_hello, write_unavailable, write_worn_out,
+    self as protocol, ALIGNED_FROM, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare,
+    ReadError, Session, SetupLimits, Start, ToWorker, Unavailable, Violation, write_hello,
+    write_unavailable, write_worn_out,
 };
 
 use isotape_sandbox::{Closed, OwnMemory, close_inherited};
@@ -379,6 +379,10 @@ pub fn do_not_wait(fd: RawFd) -> io::Result<()> {
 /// for about 2 GiB at once. A message is one block.
 const LARGEST_MESSAGE: u32 = 2032 << 20;
 
+/// After answers that one read did not bring whole, the reader keeps the [turn](Turns) until it has given so many times others that
+/// one did. To be wrong about the next one costs about as much as to be right saves, so among 16 it does not count.
+const ENOUGH_IN_A_ROW: u32 = 16;
+
 /// What the pipe has given, and what that has brought. For who has the [turn](Turns).
 pub struct Reading {
     reader: FrameReader<File>,
@@ -388,8 +392,10 @@ pub struct Reading {
     has_setup: bool,
     /// They came together, and are given together.
     answers: Vec<(u32, Answered)>,
-    /// The program could have read the last one itself: it was not longer than what is read at once.
-    was_short: bool,
+    /// One read brought each of them whole. Else the program could read only the beginning, and would wake once more for the rest.
+    at_once: bool,
+    /// How many times in a row that was so.
+    in_a_row: u32,
     /// Why nothing more can be read. The system says it once.
     failed: Option<io::Error>,
 }
@@ -406,7 +412,8 @@ impl Reading {
             has_work: false,
             has_setup: false,
             answers: Vec::new(),
-            was_short: false,
+            at_once: true,
+            in_a_row: ENOUGH_IN_A_ROW,
             failed: None,
         }
     }
@@ -443,11 +450,23 @@ impl Reading {
         false
     }
 
+    /// Whether the program may read the next answers itself. For when the reader gives it those that are here.
+    fn may_rest(&mut self) -> bool {
+        self.in_a_row = if std::mem::replace(&mut self.at_once, true) {
+            self.in_a_row.saturating_add(1)
+        } else {
+            0
+        };
+        // Not while a longer message comes: its frames may lie between the answers.
+        self.in_a_row >= ENOUGH_IN_A_ROW && self.reader.is_empty()
+    }
+
     /// Takes the next frame, and does what the message says that is complete with it. An answer waits in `answers`.
     fn next(&mut self, worker: &'static Worker) {
-        if let Some(error) = self.failed.take() {
+        if let Some(error) = self.failed.take().or_else(|| self.reader.fill().err()) {
             end(&ReadError::from(error).to_string());
         }
+        let is_whole = self.reader.has_next();
         let header = match self.reader.next_frame() {
             Ok(Some(header)) => header,
             Ok(None) => exit(0),
@@ -556,7 +575,7 @@ impl Reading {
                     answer,
                     bytes: len,
                 };
-                self.was_short = HEADER_BYTES + len as usize <= READ_BYTES;
+                self.at_once &= is_whole && header.offset == 0;
                 self.answers.push((id, answer));
             }
             ToWorker::Cancel => {
@@ -589,8 +608,7 @@ fn read(worker: &'static Worker) -> ! {
             reading.next(worker);
         }
         std::mem::swap(&mut reading.answers, &mut answers);
-        // Then the program may read the next one itself. Not while a longer message comes: its frames may lie between the answers.
-        let may_rest = !worker.shared && reading.was_short && reading.reader.is_empty();
+        let may_rest = reading.may_rest() && !worker.shared;
         drop(reading);
         give(worker, &mut answers, may_rest);
     }
@@ -831,7 +849,7 @@ mod tests {
     use std::mem::ManuallyDrop;
     use std::os::fd::OwnedFd;
 
-    use isotape_protocol::{KeepReady, Str};
+    use isotape_protocol::{HEADER_BYTES, KeepReady, READ_BYTES, Str};
 
     use super::*;
     use crate::turns::Holder;
@@ -876,10 +894,11 @@ mod tests {
             let text = [&[low, high], code.as_bytes()].concat();
             self.send(Kind::Text, run, &text);
             // Tenant, no environment, nothing ahead, MiB of heap and buffers, a day of cpu and wall, bytes of output and of a
-            // value, calls, the text, no modules, one function "f", and at offset 24 `undefined`.
+            // value (10,000: the arguments of all open calls count together), calls, the text, no modules, one function "f", and
+            // at offset 24 `undefined`.
             let mut body = vec![run as u8, 0, 0, 64, 64];
             body.extend([0x80, 0xb8, 0x99, 0x29].repeat(2));
-            body.extend([100, 100, 8, run as u8, 0, 1, 2, b'f']);
+            body.extend([100, 0x90, 0x4e, 8, run as u8, 0, 1, 2, b'f']);
             body.resize(body.len().next_multiple_of(8), 0);
             body.push(0);
             self.send(Kind::Start, run, &body);
@@ -974,13 +993,15 @@ mod tests {
 
     /// Of so many bytes, an error with a long text.
     fn error_of(call: u32, length: usize) -> Vec<u8> {
-        let mut body = [varint(call), vec![1]].concat();
-        // Three bytes for its length, and one after it.
-        let text = length - body.len() - 4;
-        body.extend(varint(text as u32 * 2));
-        body.resize(length - 1, b'x');
-        body.push(0);
-        body
+        let head = [varint(call), vec![1]].concat();
+        // The length of the text goes before it, and one byte comes after it.
+        let most = length - head.len() - 1;
+        let text = (1..4).map(|bytes| most - bytes);
+        let text = text
+            .into_iter()
+            .find(|text| varint(*text as u32 * 2).len() + text == most);
+        let text = text.expect("a text of that length");
+        [head, varint(text as u32 * 2), vec![b'x'; text], vec![0]].concat()
     }
 
     /// Hears the end of a run, and nothing in place of it for each call.
@@ -1218,6 +1239,35 @@ mod tests {
         let call = played.call_of(1);
         let call = played.assert_only_the_reader_reads(1, call, most + 1);
         played.until_it_reads(1, call);
+    }
+
+    /// The same if one read does not bring them all, or only some of them: else it would be wrong about each long one.
+    #[test]
+    fn beside_answers_that_are_not_read_at_once_the_reader_goes_on() {
+        let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+        for (together, lengths) in [(8, [3000, 3000]), (1, [100, 20_000])] {
+            let mut played = Played::new(false);
+            let calls = format!(
+                "export default async (_, {{ f }}) => {{
+                   for (;;) await Promise.allSettled(Array.from({{ length: {together} }}, () => f()));
+                 }}"
+            );
+            played.start(1, &calls);
+            for round in 0..100 {
+                let calls: Vec<_> = (0..together).map(|_| played.call_of(1)).collect();
+                // It learns of them with the first long one.
+                for _ in 0..if round < 2 { 0 } else { 20 } {
+                    assert_eq!(played.worker.turns.holder(), Holder::Reader);
+                    thread::yield_now();
+                }
+                // No page of the pipe ends where one of the short ones does.
+                let answers = calls
+                    .iter()
+                    .map(|&call| wire(Kind::Answer, 1, &error_of(call, lengths[round % 2])));
+                let answers: Vec<_> = answers.flatten().collect();
+                played.input.write_all(&answers).unwrap();
+            }
+        }
     }
 
     /// Its frames come between the answers, and the program would read the beginning of each, on its own processor time.
