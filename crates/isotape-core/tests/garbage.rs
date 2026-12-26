@@ -329,9 +329,9 @@ fn a_program_is_not_asked_each_time_for_what_it_has_just_dropped() {
         drops.go(drops.waits());
     }
     drops.assert_ends_with("16000000");
-    // If all it has made before each wait counted, more than 40. Of each 80,000 objects no more than 4,000 are alive at one time, so
-    // however often a small collection comes while they are, little gets old by that. What is alive then all at once does:
-    // `what_small_collections_take_is_no_reason_to_ask` in `run.rs` is about that.
+    // One, mostly. It makes less than 1000 MiB in all, and the part for new objects has at least 1 MiB. So there are less than 1000 small
+    // collections, and each finds no more than 4,000 objects alive, a quarter of a MiB. Were all of that garbage, it would be worth 16
+    // full ones. What is alive all at once is another matter: see `what_small_collections_take_is_no_reason_to_ask` in `run.rs`.
     let asked = collected() - before;
     assert!(asked < 20, "{asked}");
     holds.go(call);
