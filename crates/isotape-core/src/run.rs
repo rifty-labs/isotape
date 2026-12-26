@@ -1149,7 +1149,6 @@ pub(crate) mod tests {
             self.0.send(said).unwrap();
         }
         fn ended(&self, body: Vec<u8>) {
-            const NOT_BEGUN: u8 = 8;
             let said = if body.first() == Some(&NOT_BEGUN) {
                 "not begun"
             } else {
