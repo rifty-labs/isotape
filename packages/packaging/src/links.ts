@@ -4,7 +4,7 @@ import { dirname, join, normalize } from "node:path/posix";
 import { REPOSITORY } from "./version.ts";
 
 /** Those of the main package. */
-export const DOCUMENTS = ["README.md", "LICENSE", "docs/api.md"];
+export const DOCUMENTS = ["README.md", "LICENSE", "docs/api.md", "docs/memory.md", "docs/neighbours.md"];
 
 /** The text of a document, whose links to files that are not in the package lead to GitHub instead of nowhere. */
 export function withLinksOutside(text: string, document: string, packed: readonly string[]): string {

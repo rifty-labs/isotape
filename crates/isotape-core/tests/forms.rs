@@ -380,8 +380,7 @@ impl<F: FnOnce() + Send + 'static> Outlet for Then<F> {
     }
 }
 
-/// All that one tenant can cost another by forms is one that is being made already. `docs/api.md` says so under
-/// Placement.
+/// All that one tenant can cost another by forms is one that is being made already: `docs/neighbours.md`, "By compiled forms".
 #[test]
 #[cfg(feature = "ptrcomp")]
 fn no_form_is_made_while_a_neighbour_waits_for_the_heap() {

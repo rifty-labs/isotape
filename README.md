@@ -239,7 +239,7 @@ const together = new Isotape({ placement: 'shared-process' });
 
 - **`'process-per-tenant'`, the default.** Each tenant has a process of its own. Choose it when tenants are
   strangers to each other: customers, their agents, the public. isotape keeps one more process ready for the
-  next tenant. Where memory is short, [`keepReady`](docs/api.md#isotape) turns that off.
+  next tenant. Where memory is short, [`keepReady`](docs/api.md#processes-and-keepready) turns that off.
 - **`'shared-process'`.** Any tenants may share a process, which costs less memory and start-up. There is one until the memory
   limits of the runs [need more](docs/api.md#placement). Only V8 (the JavaScript engine of Node and Chrome) stands between them. Choose it when a leak from one tenant to another
   would be a bug and not a disaster, such as rules written by your own teams.
@@ -248,8 +248,8 @@ Nothing else in your code changes between the two.
 
 ## Before you go live
 
-isotape bounds what a whole worker process takes, whatever a program does inside V8. [Plan with about 6.7 GiB with the
-defaults](docs/api.md#isotape), and what you share with it. The same section says how to set isotape up on a machine with less. Many processes together can still take more than there
+isotape bounds what a whole worker process takes, whatever a program does inside V8. It can be above that for some seconds, and in [one case](docs/memory.md#how-far-can-a-process-be-above-it) for as long as a hostile tenant likes. [Plan with about 6.7 GiB with the
+defaults](docs/api.md#memory-to-plan-for), and what you share with it. The same section says how to set isotape up on a machine with less. Many processes together can still take more than there
 is, and code that has broken out of V8 is bound by no limit in its process. On Linux
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 
@@ -259,7 +259,7 @@ the system then ends a worker process first, and your service usually goes on, i
   back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
-  machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#limits).
+  machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
 - **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
 - **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In
@@ -282,10 +282,10 @@ In both placements a program cannot:
 - run in your service's process;
 - crash your service's process directly. It can still end for want of memory: if the worker processes use up that of the
   machine, or of a limit around them and your service, see [Before you go live](#before-you-go-live); or if what programs
-  send and what your own functions answer fill [the memory of your service](docs/api.md#isotape);
+  send and what your own functions answer fill [the memory of your service](docs/memory.md#what-does-your-service-hold);
 - run forever, or take memory without end. Its limits end that, and its whole worker process is held to
-  [a sum that you can plan for](docs/api.md#isotape): with the defaults 2.0 GiB for a program that is alone there, 6.7 GiB
-  for eight of one tenant, and on top what you give the process. It can be [above that](docs/api.md#placement) for some seconds, with one exception that is told there;
+  [a sum that you can plan for](docs/api.md#memory-to-plan-for): with the defaults 2.0 GiB for a program that is alone there, 6.7 GiB
+  for eight of one tenant, and on top what you give the process. It can be [above that](docs/memory.md#how-far-can-a-process-be-above-it) for some seconds, and in one case that is told there for as long as a hostile tenant likes;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);
 - read or signal any other process;
@@ -297,7 +297,7 @@ What a serious bug in V8 could still do depends on the placement. [Such bugs are
 | | `'process-per-tenant'` | `'shared-process'` |
 |---|---|---|
 | Read another tenant's data | no, it is in another process | yes |
-| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/api.md#isotape) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/api.md#limits) can be enough without any bug, and so can the [memory it leaves between many small buffers](docs/api.md#limits): that ends all runs in the process at once |
+| End other tenants' runs | not directly, but it [can use up](#when-v8-has-a-hole) the processor time and memory of the machine, and for moments all [threads](docs/memory.md#how-many-processes-and-threads-can-there-be) that your user may have; on a Mac it can also hide the memory from [isotape's last resort](docs/api.md#macos) | yes; one huge allocation, one long built-in operation, or much [working memory of V8](docs/memory.md#what-is-working-memory) can be enough without any bug, and so can the [memory it leaves between many small buffers](docs/api.md#a-whole-process-has-a-bound): that ends all runs in the process at once |
 | Call your functions and forge results in another tenant's name | no | yes |
 
 What isotape does **not** protect against:
@@ -341,8 +341,10 @@ Chrome.
 
 ## More
 
-Every option, default, error and edge: [`docs/api.md`](docs/api.md). How to report a hole:
-[`SECURITY.md`](SECURITY.md).
+- Every option, default, error and known limit: [`docs/api.md`](docs/api.md).
+- What one tenant can do to another: [`docs/neighbours.md`](docs/neighbours.md).
+- How memory is counted, and why a run ended: [`docs/memory.md`](docs/memory.md).
+- How to report a hole: [`SECURITY.md`](SECURITY.md).
 
 The goal of the project is in [`GOAL.md`](GOAL.md), the state of the work in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), the rules for coding agents in [`AGENTS.md`](AGENTS.md). `prototype/`

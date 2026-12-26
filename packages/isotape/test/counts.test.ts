@@ -1,4 +1,4 @@
-/** What a run costs, as docs/api.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
+/** What a run costs, as docs/memory.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { hash } from "node:crypto";

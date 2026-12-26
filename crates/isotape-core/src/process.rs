@@ -436,8 +436,8 @@ impl Bound {
         now: Instant,
     ) -> (Step, Instant) {
         // Nobody was there for a while, so the last look says nothing, and whoever comes now is not to pay for it. We cannot know
-        // whether the process was past its bound all that time: docs/api.md says what that leaves open. But short programs, one after the other, do not
-        // put the second look off, and neither does a look that comes late.
+        // whether the process was past its bound all that time. What that leaves open: docs/memory.md, "How far can a process be above it?".
+        // But short programs, one after the other, do not put the second look off, and neither does a look that comes late.
         let is_new = self
             .next
             .zip(self.began)

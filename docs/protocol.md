@@ -51,7 +51,7 @@ nobody has written to costs next to nothing.
 | Kind | To the worker | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the 8 bytes `isotape\0`, then the version as 4 bytes: 2 |
-| 2 | `start` | run | varints tenant, environment (0: none); a byte, what the worker may make ahead for the next run like this one: `0` nothing, `1` auto, `2` everything, see [`keepReady`](api.md#isotape); varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
+| 2 | `start` | run | varints tenant, environment (0: none); a byte, what the worker may make ahead for the next run like this one: `0` nothing, `1` auto, `2` everything, see [`keepReady`](api.md#processes-and-keepready); varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`, `outputBytes`, `valueBytes`, `hostCalls`, text of the code; varint count, then for each module its name and varint text; varint count, then the names of the host functions; 0 to 7 bytes 0 up to an offset that is a multiple of 8; the input, a value |
 | 3 | `answer` | run | varint call, then `0` value, or `1` message code, or `2`: failed, and the program learns no more |
 | 4 | `cancel` | run | |
 | 5 | `prepare` | run | varints `heapMiB`, `buffersMiB`, `cpuMs`, `wallMs`; the setup code; varint count, then for each module its name and source. Of its output, 1 MiB is sent, the rest dropped as over `outputBytes` |
@@ -59,14 +59,14 @@ nobody has written to costs next to nothing.
 | 7 | `bytes` | object | shared bytes |
 | 8 | `environment` | object | a state, as outcome 6 gave it |
 | 9 | `release` | object | |
-| 10 | `load-ahead` | object | varints `heapMiB`, `buffersMiB`. The worker loads this environment now, for a first run with these limits and `keepReady` `2`. At most once, and before any `start` or `prepare`; else it is `out-of-order`. If the isolate cannot be made, for the bounds in [`keepReady`](api.md#an-environment-that-stays-loaded), nothing happens |
+| 10 | `load-ahead` | object | varints `heapMiB`, `buffersMiB`. The worker loads this environment now, for a first run with these limits and `keepReady` `2`. At most once, and before any `start` or `prepare`; else it is `out-of-order`. If the isolate cannot be made, for the bounds of [`keepReady`](memory.md#how-does-an-environment-stay-loaded), nothing happens |
 
 | Kind | To the service | Id | Body |
 |---|---|---|---|
 | 1 | `hello` | 0 | the same as above |
 | 17 | `unavailable` | 0 | `0` sandbox or `1` other, then a text. Instead of `hello`: the worker cannot run programs |
 | 18 | `call` | run | varint call, varint place of the function among the names in `start`, the argument, a value, which may begin with [its longest bytes](#the-longest-bytes) |
-| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](api.md#placement) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
+| 19 | `ended` | run | the outcome; output and errors, each a varint length and bytes; a byte, the sum of `1` if output was cut, `2` if the thread of the program goes on, `4` if calls still waited for `hostCalls` or `valueBytes` and are never sent, and `8` if the thread makes compiled forms now (see "Forms"); three times in milliseconds, each a double: how long it waited in the process until its code began or was given up, then wall and processor time of its code (up to 5 seconds in which the code [stood still](neighbours.md#for-an-isolate-made-ahead) for an isolate made ahead count as waited); with `4`, the number of these calls, a varint above 0. `2` and `4` exclude each other: nobody can count the calls while the thread goes on |
 | 20 | `leaving` | 0 | |
 | 21 | `worn-out` | 0 | varint tenant, or 0 if none is known to have done it, see "Worn out" below |
 | 22 | `taken` | run | varint: bytes of answers the program was given since the last `taken` of this run, at least 2 MiB. The whole body of each `answer` counts, and nothing beside it: not long bytes that are in [the file](#the-file) |
@@ -144,7 +144,7 @@ for that program. The worker begins each run whose share is free and that finds 
   there it begins all the same.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
-another process, see `docs/api.md`, "Placement". As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
+another process, see [there](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
 not wait: only the worker knows whether they have room. After the second time, with "not begun" counted as well, a run gets a process that
 is given nothing else, and after the first "no room" if all runs of the process are of one tenant. There, or if no other run was in the
 process for as long as this one, "no room" is `out-of-order`: a worker that a program owns could send a run around without end.
@@ -183,7 +183,7 @@ same. If the system itself refuses V8 the memory, or no other isolate is in the 
 
 | Name | What the program did |
 |---|---|
-| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it needed more working memory there than a program may hold, or was told to stop and needed more than all of the process may hold, see `docs/api.md`. Or it was told to stop and went on filling its heap with what the other programs may need |
+| `out-of-memory` | its heap was full inside a function of V8's own, and that function needed more. Or it needed more working memory there than a program may hold, or was told to stop and needed more than all of the process may hold, see [working memory](memory.md#what-is-working-memory). Or it was told to stop and went on filling its heap with what the other programs may need |
 | `array-too-long` | it asked for an array longer than V8 can make |
 | `stack-full` | it filled the stack inside V8's own code, such as with modules that export each other's names |
 | `did-not-stop` | it was told to stop, and its thread was not back in time. Also when it was told so because its heap or its working memory was full, and a function of V8's own, such as `JSON.parse`, went on filling it |
@@ -198,14 +198,14 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
-The worker also sends `worn-out` for the memory of the whole process, see `docs/api.md`, "Limits": with `--shared-process` when it is near its bound,
+The worker also sends `worn-out` for the memory of the whole process, see [its bound](api.md#a-whole-process-has-a-bound): with `--shared-process` when it is near its bound,
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
-a tenant that ever had one there a process of its own for a while, `docs/api.md`, "Placement".
+a tenant that ever had one there a process of its own for a while, see [there](neighbours.md#by-the-memory-of-the-process).
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for
 the memory of the whole process, and nobody can say whose doing that is. Where the process is for all
-tenants, the service gives each run of that one a process of its own until this one is gone, see `docs/api.md`, "Placement".
+tenants, the service gives each run of that one a process of its own until this one is gone, see [there](neighbours.md#can-a-tenant-wear-out-processes).
 A worker may only name a tenant that it was sent, in any `start` since it began, or 0. Any other number is `unknown-tenant`.
 It comes once, or twice: first with 0, and then with the tenant, if programs leave too much in V8 after that.
 

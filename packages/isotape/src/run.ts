@@ -227,7 +227,8 @@ export class Run {
             "ISOTAPE_INPUT_TOO_LARGE",
             `The input does not fit into the program's memory: \`limits.heapMiB\` is ${limits.heapMiB}, ` +
               `\`limits.buffersMiB\` is ${limits.buffersMiB}. Raise the one it needs. ` +
-              "If that does not help, it reached a bound that is fixed: split large arrays and objects, and join small `Uint8Array`s.",
+              "If that does not help, it reached a bound that is fixed: split large arrays and objects, and join small `Uint8Array`s. " +
+              "If the same input has fitted before with the same limits, the process may have had no large piece of its heaps left just then: call again.",
           ),
         );
       case "limits-too-small":
@@ -298,7 +299,7 @@ function limitOf(limit: Extract<Outcome, { readonly type: "limit" }>["limit"], a
     reason =
       "The programs of its worker process, which tenants share, held too much memory together, and nobody can say whose doing it was. " +
       "So all were stopped, and it may not have been this one. For a while the runs of each of these tenants get processes of " +
-      "their own. A run that has its process to itself, or a tenant with the default placement, is never stopped for what others do.";
+      "their own. A run that has its process to itself, or a tenant with the default placement, is never stopped for this because of another tenant.";
   }
   return { limit: "process-memory", alone, reason };
 }

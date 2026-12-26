@@ -65,8 +65,8 @@ is enough now. So quickjs-wasi looks slower there than it is, in favour of isota
 does to the other lines is not known. In them neither isotape nor bare V8 had an isolate ready, and both compiled the
 program for every run. What hostile programs did stands there as one run each, with less time for those that fill memory
 than they have now. One object with new keys could then end isotape's process, and with `shared-process` the neighbour's
-program with it. In the newest result it did so in none of five runs. That is no promise:
-[the documentation](../../docs/api.md#limits) says when a process is still given up.
+program with it. In the newest result it did so in none of five runs. That is no promise: [the
+documentation](../../docs/api.md#programs-that-do-not-stop) says when a process is still given up.
 
 ## Run it
 
@@ -166,9 +166,9 @@ service, or the second Node.
 
 isotape, with `heapMiB: 128` and `buffersMiB: 128`, ended each of the three with its limit `'memory'` or, for
 `ArrayBuffer`s, with an error that names their allocation. The process had grown by 130 to 260 MiB, most with the one
-object with new keys. [Its documentation](../../docs/api.md#limits) gives no fixed figure for how far one program can pass
-its own limit, only a bound for the whole process. The array longer than V8 can make ended the process of its tenant, or
-with `shared-process` the one that all tenants share, and the neighbour's program with it.
+object with new keys. [Its documentation](../../docs/api.md#memory-of-a-program) gives no fixed figure for how far one
+program can pass its own limit, only a bound for the whole process. The array longer than V8 can make ended the process
+of its tenant, or with `shared-process` the one that all tenants share, and the neighbour's program with it.
 
 ### Left out
 

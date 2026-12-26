@@ -1,4 +1,4 @@
-/** Who gets processes of its own after a process of all has come past the bound on its memory: docs/api.md, "Placement". */
+/** Who gets processes of its own after a process of all has come past the bound on its memory: docs/neighbours.md, "By the memory of the process". */
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { readPoolOptions, readRunOptions } from "../src/options.ts";

@@ -1,4 +1,4 @@
-/** What the service itself keeps of source texts, in all its processes: docs/api.md, "Placement". Counts, on real workers. */
+/** What the service itself keeps of source texts, in all its processes: docs/memory.md, "How much room is there for source texts?" Counts, on real workers. */
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
 import { test, type TestContext } from "node:test";

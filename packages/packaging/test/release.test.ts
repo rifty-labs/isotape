@@ -9,7 +9,7 @@ import { faultsOfVersions, REPOSITORY } from "../src/version.ts";
 
 const WORKER = "@isotape/linux-x64-gnu";
 const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
-const DOCUMENTS = { "README.md": "[a](docs/api.md)", LICENSE: "MIT", "docs/api.md": "[a](#limits)" };
+const DOCUMENTS = { "README.md": "[a](docs/api.md)", LICENSE: "MIT", "docs/api.md": "[a](#limits)", "docs/memory.md": "[a](api.md)", "docs/neighbours.md": "[a](memory.md)" };
 const main = {
   name: "isotape",
   version: "1.2.3",
