@@ -660,6 +660,9 @@ waited their whole 3. All were stopped, and none cost its process.
   as for any [program that does not stop](#by-a-program-that-does-not-stop). The others in the process that need a turn
   meanwhile wait their 3 seconds. So a hostile tenant can cost those that wait these 3 seconds, and the process that
   they were in.
+- **If the process is at [its bound](api.md#a-whole-process-has-a-bound) just then,** what a program takes in its turn can
+  bring it past that. Then the others in it can [end at once](#by-the-memory-of-the-process), with `'process-memory'`,
+  instead of after the 10 seconds that they have when a process ends for a program that it cannot stop.
 - **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part, but for one
   case. If V8 finds no place for an object or for machine code because of the holes that others have left, it says no
   more than for a full heap, and such a program can wait here as well.
