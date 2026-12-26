@@ -316,6 +316,143 @@ function watchOpens(t: TestContext): string[] {
   return opened;
 }
 
+/** Hold the file open until a second call has also looked at the worker and asked for the file. */
+function overlapReads(t: TestContext, file: string) {
+  const first = Promise.withResolvers<void>();
+  const both = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { open, stat } = files;
+  let looks = 0;
+  let opens = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    // The call asks for its file in the same turn.
+    if (++looks === 2) setImmediate(both.resolve);
+    return info;
+  }) as unknown as typeof stat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return open(path, ...more);
+    opens++;
+    const handle = await open(path, ...more);
+    first.resolve();
+    await resume.promise;
+    return handle;
+  });
+  return { first: first.promise, both: both.promise, resume: resume.resolve, opens: () => opens };
+}
+
+test("overlapping prepares read once, with their own output, keepReady and lifetime", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape, run } = open(t, { cacheDirectory });
+  const trustedCode = "console.log('ready'); globalThis.x = 42";
+  (await isotape.prepare({ trustedCode })).release();
+  const starts = watchStarts(t);
+  const read = overlapReads(t, fileIn(cacheDirectory));
+  const one = isotape.prepare({ trustedCode, keepReady: "nothing" });
+  const two = isotape.prepare({ trustedCode, keepReady: "everything" });
+  await read.both;
+  read.resume();
+  const [first, second] = await Promise.all([one, two]);
+  assert.equal(read.opens(), 1);
+  assert.equal(starts.length, 0);
+  const [a, b] = [stateOf(first)!, stateOf(second)!];
+  assert.equal(a.bytes.buffer, b.bytes.buffer);
+  assert.notEqual(a.id, b.id);
+  assert.deepEqual([a.keepReady, b.keepReady], ["nothing", "everything"]);
+  Object.assign(first.output, { stdout: "changed" });
+  assert.equal(second.output.stdout, "ready\n");
+  first.release();
+  await assert.rejects(run("a", { environment: first }), { code: "ISOTAPE_RELEASED" });
+  assert.equal(valueOf(await run("a", { environment: second, code: "export default x" })), 42);
+  second.release();
+  assert.ok(!a.state.isHeld && !b.state.isHeld);
+});
+
+test("each call checks the worker it saw, even when they read the same file", async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const read = overlapReads(t, fileIn(directory));
+  const one = prepare();
+  await read.first;
+  writeFileSync(program, "another build");
+  const two = prepare();
+  await read.both;
+  read.resume();
+  assert.deepEqual(await Promise.all([one, two]), ["kept", "set up"]);
+  assert.equal(read.opens(), 1);
+  assert.equal(await prepare(), "kept");
+  assert.equal(read.opens(), 2);
+});
+
+test("a shared read of a damaged file leads to one setup, and the waiter reads the repair", async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const read = overlapReads(t, file);
+  const calls = Promise.all([prepare(), prepare()]);
+  await read.both;
+  read.resume();
+  assert.deepEqual((await calls).sort(), ["kept", "set up"]);
+  assert.equal(read.opens(), 2);
+  rmSync(file);
+  assert.equal(await prepare(), "set up");
+  assert.equal(await prepare(), "kept");
+});
+
+test("a new call after a repair sees the new file even while another still reads the old one", async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  assert.equal(await prepare(), "kept");
+  truncateSync(file, 100);
+  // Before the repair takes the place of the damaged file, start another read of it.
+  const writing = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const { readdir } = files;
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    writing.resolve();
+    await proceed.promise;
+    return readdir(path);
+  }) as typeof readdir);
+  const repair = prepare();
+  await writing.promise;
+  const read = overlapReads(t, file);
+  const old = prepare();
+  await read.first;
+  proceed.resolve();
+  assert.equal(await repair, "set up");
+  const fresh = prepare();
+  await read.both;
+  const opens = read.opens();
+  read.resume();
+  await old;
+  assert.equal(await fresh, "kept");
+  assert.equal(opens, 2);
+});
+
+test("close with cancellation ends both prepares during a shared read", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "globalThis.x = 1" });
+  (await prepare()).release();
+  const starts = watchStarts(t);
+  const read = overlapReads(t, fileIn(cacheDirectory));
+  const ended = [prepare(), prepare()].map((call) => assert.rejects(call, { code: "ISOTAPE_CLOSED" }));
+  await read.both;
+  const closed = isotape.close({ cancelRuns: true });
+  read.resume();
+  await Promise.all([...ended, closed]);
+  assert.equal(read.opens(), 1);
+  assert.equal(starts.length, 0);
+});
+
 test("a file that changes while it is read never gives other bytes than those that were checked", async (t) => {
   const { directory, get } = keeper(t);
   await get();

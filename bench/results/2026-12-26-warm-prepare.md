@@ -1,0 +1,30 @@
+# Overlapping calls of `prepare` with the file already there
+
+One pool on Linux x64, Node 24.16.0, the same release worker (V8 15.8.62.113-rusty) and machine on both sides.
+The setup leaves 750,000 numbers and prints one line. Its file was 6,409,128 bytes. These are counts only.
+
+| Calls together | Pieces read before → after | Bytes read before → after | State buffers before → after | Bytes held before → after | Distinct outputs on both sides |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 7 → 7 | 6,409,128 → 6,409,128 | 1 → 1 | 6,409,128 → 6,409,128 | 1 |
+| 16 | 112 → 7 | 102,546,048 → 6,409,128 | 16 → 1 | 102,546,048 → 6,409,128 | 16 |
+| 32 | 224 → 7 | 205,092,096 → 6,409,128 | 32 → 1 | 205,092,096 → 6,409,128 | 32 |
+
+The probe counts reads of the state file and sums the sizes of distinct backing buffers while all the
+environments are live. It releases all but one and checks a run with the last. The number of reads depends on how
+many calls overlap. The file size depends on the worker and the file system.
+
+Each pool with a cache adds a map, each read a promise for cleanup, and each hit a shallow copy of the output.
+Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
+If the header is large, each environment can still copy its state to let go of the header.
+
+To repeat from the repository root, use the same worker with the old and new TypeScript sources.
+
+```sh
+cargo build --release -p isotape-worker
+before=$(mktemp -d)
+git archive 4f9bbbae packages/isotape | tar -x -C "$before"
+mkdir "$before/bench"
+cp bench/warm-prepare.ts "$before/bench/"
+node "$before/bench/warm-prepare.ts" "$PWD/target/release/isotape-worker"
+node bench/warm-prepare.ts "$PWD/target/release/isotape-worker"
+```

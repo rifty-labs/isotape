@@ -56,6 +56,8 @@ export class Keeper {
   #hashed: { readonly worker: string; readonly build: Promise<string | undefined> } | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
+  /** Only while the file is being read. Each caller checks the worker it saw for itself. */
+  readonly #reading = new Map<string, ReturnType<typeof read>>();
   /** By key, the setups that go on now. Each settles when its file is there, or there will be none, and never rejects. */
   readonly #making = new Map<string, Promise<void>>();
   #hasWarned = false;
@@ -133,10 +135,18 @@ export class Keeper {
   async #find(file: string, key: string, worker: string): Promise<Prepared | undefined> {
     if (this.#isCancelled) return undefined;
     try {
-      const found = await read(file);
+      let reading = this.#reading.get(file);
+      if (reading === undefined) {
+        reading = read(file).finally(() => {
+          if (this.#reading.get(file) === reading) this.#reading.delete(file);
+        });
+        this.#reading.set(file, reading);
+      }
+      const found = await reading;
       if (found === undefined || found.head.key !== key) return undefined;
       if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
-      return { bytes: found.state, output: found.head.output };
+      // The bytes stay private and never change. The service can change its copy of the output.
+      return { bytes: found.state, output: { ...found.head.output } };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
       if (isOfSystem(error)) return undefined;
@@ -178,6 +188,8 @@ export class Keeper {
         await this.#makeRoom(directory, HEAD + text.length + state.length);
         if (this.#isCancelled) return;
         await write(file, text, state);
+        // A call waiting for this write must not join a read of the old file.
+        this.#reading.delete(file);
       });
       this.#lastWrite = written.catch(() => {});
       return written;
