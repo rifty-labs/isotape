@@ -2145,7 +2145,9 @@ mod tests {
 
         assert!(install());
         // The first size that is asked for each time, and with it the largest that is not.
-        let first = (0..).find(|&asked| source::SIZES.of(asked).is_none()).unwrap();
+        let first = (0..)
+            .find(|&asked| source::SIZES.of(asked).is_none())
+            .unwrap();
         for size in [first - 1, first, GRAIN - 1, GRAIN, GRAIN + 1] {
             // On its own thread.
             as_program(|account| {
