@@ -21,7 +21,7 @@
 //! stop, the process ends a little later. It goes on only if [much](MEANWHILE) comes on top meanwhile, or if that [takes too
 //! long](PATIENCE): there can always be somebody on its way out.
 //!
-//! The same is true of a program that has come to its end. Its part of the bound goes when the end is said, and its memory a
+//! The same is true of a program that has come to its end. Its part of the bound goes when its last message is out, and its memory a
 //! little later: with its isolate, and with the pages that V8 [keeps](kept_pages) for the next one.
 //!
 //! The watchdog looks, so the process can pass the bound by what programs take between two looks and until they have
@@ -174,6 +174,8 @@ static IS_BOUND: AtomicBool = AtomicBool::new(false);
 
 /// The runs that are here, and what their [`Limits`] let them have, added up. See [`Place`].
 static RUNS: AtomicUsize = AtomicUsize::new(0);
+/// Those of them that can still take something here. The others have ended, and only their last message is on its way.
+static AT_WORK: AtomicUsize = AtomicUsize::new(0);
 static LIMITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Isolates whose program has ended. For a moment it can be one too few: the isolate can be gone before [`one_leaves`] is through.
@@ -260,11 +262,27 @@ pub(crate) fn first_look(now: Instant) -> Option<Instant> {
 /// One run, or a setup, that this process was given: its part of the bound.
 ///
 /// It is the service that sends runs, and it sends another one in the place of this one as soon as it may. So the part is
-/// here for as long as the service counts the run: until its end is said, or, if the end said that something of it stays, until
-/// the thread is [back](crate::Outlet::back). A program can neither have more than one nor keep it longer.
+/// here for as long as the service counts the run: until its last message has gone out. That is the end, or
+/// [`back`](crate::Outlet::back) if the end says that something of it stays. A program can neither have more than one nor keep it longer.
 pub(crate) struct Place {
     limits: usize,
+    /// Its [`Part`] was handed on.
     is_over: AtomicBool,
+}
+
+/// What a run may take of the [memory of the process](crate::bound_process), after its program has ended. See
+/// [`Outlet::ended_with`](crate::Outlet::ended_with). It is over when this is dropped.
+#[derive(Debug)]
+pub struct Part {
+    limits: usize,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // Whoever sees the bound fall has to see that somebody leaves or is gone, and that was said before.
+        RUNS.fetch_sub(1, Ordering::Release);
+        LIMITS.fetch_sub(self.limits, Ordering::Release);
+    }
 }
 
 /// What the limits let one run have.
@@ -284,37 +302,39 @@ impl Place {
         LIMITS.fetch_add(limits, Ordering::Relaxed);
         // Whoever sees the run has to see its limits.
         RUNS.fetch_add(1, Ordering::Release);
+        AT_WORK.fetch_add(1, Ordering::Relaxed);
         Self {
             limits,
             is_over: AtomicBool::new(false),
         }
     }
 
-    /// Another one may come in its place.
-    pub(crate) fn is_free(&self) {
-        if !self.is_over.swap(true, Ordering::Relaxed) {
-            // Whoever sees the bound fall has to see that somebody leaves or is gone, and that was said before.
-            RUNS.fetch_sub(1, Ordering::Release);
-            LIMITS.fetch_sub(self.limits, Ordering::Release);
+    /// Another one may come in its place when this is dropped. `None` if somebody has it already.
+    pub(crate) fn hand_on(&self) -> Option<Part> {
+        if self.is_over.swap(true, Ordering::Relaxed) {
+            return None;
         }
+        AT_WORK.fetch_sub(1, Ordering::Relaxed);
+        let limits = self.limits;
+        Some(Part { limits })
     }
 }
 
 /// If it never began.
 impl Drop for Place {
     fn drop(&mut self) {
-        self.is_free();
+        drop(self.hand_on());
     }
 }
 
-/// How many runs are here now, and setups.
+/// How many runs are at work here now, and setups.
 pub(crate) fn runs() -> usize {
-    RUNS.load(Ordering::Relaxed)
+    AT_WORK.load(Ordering::Relaxed)
 }
 
 /// How many runs have a part of the bound, and their limits together.
-#[cfg(test)]
-pub(crate) fn places() -> (usize, usize) {
+#[doc(hidden)]
+pub fn places() -> (usize, usize) {
     (RUNS.load(Ordering::Relaxed), LIMITS.load(Ordering::Relaxed))
 }
 
@@ -1371,8 +1391,8 @@ mod tests {
         };
         let (first, second) = (place(64, 5), place(100, 0));
         assert_eq!(places(), (2, 169));
-        first.is_free();
-        first.is_free();
+        drop(first.hand_on());
+        drop(first.hand_on());
         assert_eq!(places(), (1, 100));
         drop((first, second));
         assert_eq!(places(), (0, 0));

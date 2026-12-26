@@ -35,7 +35,8 @@ use crate::limits::HEAP_CUSHION;
 use crate::program::Program;
 use crate::run::{self, Running};
 use crate::{
-    Error, Limits, Lost, Snapshot, counts, json, kept_pages, malloc, process, wasm, watchdog,
+    Error, Limits, Lost, Snapshot, counts, json, kept_pages, malloc, process, wasm, wasm_places,
+    watchdog,
 };
 
 /// With [`KeepReady::Auto`] a state that takes more than this once it is loaded is not loaded ahead: see [`Snapshot::takes`]. What is stored says little:
@@ -788,6 +789,8 @@ impl Spare {
                 Some(snapshot) => Room::ahead_for_a_state(snapshot.held()),
             }
         };
+        // Programs that make a module can come to wait until this one is gone. So nothing here may wait for them.
+        let _collections = wasm_places::Ahead::if_there_is_room()?;
         let mut room = take_room();
         if room.is_none()
             && let Some(snapshot) = snapshot.as_ref().filter(|_| stays)

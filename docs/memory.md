@@ -205,7 +205,7 @@ Past 3 GiB it can also happen that the other programs in the process do not get 
 comes on top. The same sum is [the bound](#how-does-isotape-hold-the-bound-of-a-process) that isotape holds the process
 to.
 
-A run counts from when the process gets it until its end is said, and longer if it [does not
+A run counts from when the process gets it until its end has gone out to your service, and longer if it [does not
 stop](api.md#programs-that-do-not-stop), if its [compiled form](api.md#calling-the-same-function-many-times) is being
 made, or if it held much and that [is not free yet](#when-is-the-place-of-a-run-free-again). Only the sum counts, not
 each line of the table: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the
@@ -225,12 +225,11 @@ run](api.md#what-a-run-costs), with its `ArrayBuffer`s: none with
 environment is in the line for working memory.
 
 What has no line of its own in the table takes room from the others: what ended programs have [left in
-V8](#what-stays-when-a-program-has-ended), what your service has not read yet of the results of runs that have ended,
-answers on their way to programs, and small blocks that threads keep after their run, which are few unless a program
-sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8 keeps the heaps
-of programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the process comes near
-its bound, isotape has V8 give them back at once. Once for all processes together come the 256 MiB for [large
-bytes](api.md#large-bytes).
+V8](#what-stays-when-a-program-has-ended), answers on their way to programs, and small blocks that threads keep after
+their run, which are few unless a program sets out to fill them. Without an environment the isolate made ahead takes 1
+to 3 MB, for no tenant. V8 keeps the heaps of programs that have ended for about half a minute, with those of the runs
+at most 4 GiB. When the process comes near its bound, isotape has V8 give them back at once. Once for all processes
+together come the 256 MiB for [large bytes](api.md#large-bytes).
 
 Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
 the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a
@@ -639,8 +638,13 @@ replaces the process; for the runs in it see [Can a tenant wear out
 processes?](neighbours.md#can-a-tenant-wear-out-processes) Those may leave more before they end. It counts toward the 2
 GiB of all, past which programs are stopped.
 
-V8 also holds memory that isotape cannot count, such as its own tables. For [the whole
-process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512 MiB there with all else.
+V8 also holds memory that isotape cannot count, such as its own tables. One is for the [functions of WebAssembly
+modules](api.md#webassembly), with 8 bytes for each: at most 10.5 MiB for one program with all its imports, and
+isotape sees to it that never all of its 128 MiB are open. For [the whole
+process](api.md#a-whole-process-has-a-bound) it counts all the same, and has 512 MiB there with all else. The largest that
+one program can fill is that of its JavaScript functions, with 32 bytes for each on x64 and 16 on arm64. Three million functions took 94 MiB there on
+x64, beside some 440 MiB of the heap. So a program can have about a fifth more than `heapMiB` in that way. It is gone when
+the program is.
 
 ## Who gets the room for machine code?
 

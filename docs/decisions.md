@@ -57,7 +57,15 @@ make 256 modules, 16,384 instances and about 26,000 types, and a process in whic
 replaced. The number of instances is there because V8 looks after each of them in every garbage collection:
 with 140,000 in a full heap a program did not stop in time, and its process was lost. All instances of a program together
 can have 65,536 imports, because V8 also keeps a note for each kind of imported function in one list for the whole process, which it copies
-to make it longer: so that copy takes 128 MiB at the most, and a program always has room for it. V8 also does not collect
+to make it longer: so that copy takes 128 MiB at the most, and a program always has room for it. And all its modules together can have 1,310,720
+functions, twice what the largest module we know has, because V8 has one table for them that cannot grow. V8 can have
+more places open than programs have, and once it makes a module or an instance nobody can stop it. So isotape reads from V8 how much is
+open, adds the most that all can still open that are being made, and refuses what might not fit. For an instance that is one piece of
+the table for each import, so one instance can have only 1,500. A module opens more than it needs only for the full collections that fall
+into it, whoever's they are. How many come nobody knows before, so each collection counts for itself, and waits for the modules that are being made
+if there is no room for it. When one is refused, or V8 has far more open than programs need, the
+process is replaced. That number
+is in the middle of an object of V8's, so it has to be looked up again for each version. V8 also does not collect
 machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
 Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too, as do 256 MiB of
 working memory that programs left when they ended; from 320 on nothing begins in it any more. Cost: a program waits
