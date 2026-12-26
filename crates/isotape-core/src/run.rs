@@ -1603,6 +1603,37 @@ pub(crate) mod tests {
         assert!(heap::is_leaving());
     }
 
+    /// Else the next one could begin in its place before anybody knows that nothing may. And whoever ends beside it gets the same answer,
+    /// so it does not give up its share before that either.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn who_leaves_too_much_keeps_its_share_until_nothing_begins() {
+        struct Looks(mpsc::Sender<(bool, usize, bool)>);
+        impl Outlet for Looks {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {
+                let looks = (
+                    heap::is_leaving(),
+                    heap::how_many_run(),
+                    malloc::nothing_may_begin(),
+                );
+                self.0.send(looks).unwrap();
+            }
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::who_leaves_too_much_keeps_its_share_until_nothing_begins") {
+            return;
+        }
+        malloc::pretend_left(330 << 20);
+        let (looks, seen) = mpsc::channel();
+        start(Program::new(""), Looks(looks)).unwrap();
+        assert_eq!(seen.iter().collect::<Vec<_>>(), [(true, 1, true)]);
+    }
+
     /// The service takes a run that has not begun only from a process that has said why. One program can bring the first mark, and before that is
     /// said another one the second.
     #[test]

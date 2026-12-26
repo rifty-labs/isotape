@@ -89,7 +89,7 @@ fn what_programs_leave_behind_wears_the_process_out() {
                  for (let i = 0; i < 1000; i++) all.push(new Intl.NumberFormat(['de', 'en', 'fr'][i % 3]));
                  await new Promise(() => setTimeout(() => {}, 60_000))";
     let holds = isotape_core::start(program(holds).limits(limits()).tenant(1), Line(said)).unwrap();
-    // The second one leaves three times as much as those after it, who bring the rest. All it leaves is still far below
+    // The second one leaves much more than each of those after it, who bring the rest. All it leaves is still far below
     // the mark: what is left is for the most part estimated from some of the small blocks, a little differently in each process.
     let tenants = [[2; 24].as_slice(), &[3, 4, 5].repeat(12)].concat();
     let mut tenants = tenants.into_iter();
