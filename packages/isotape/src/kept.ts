@@ -170,7 +170,7 @@ export class Keeper {
     // A caller on its first read can still retry even if the one it joined already failed once.
     reading.retryFailure ||= retryFailure;
     // Another pool can replace the file while this pool still has its old handle open.
-    const identity = lstat(file, { bigint: true }).then(identityOf, (error: unknown) => {
+    const identity = lstat(file, { bigint: true }).then(stateIdentityOf, (error: unknown) => {
       if (!isOfSystem(error)) throw error;
       // An absent file can match a miss. An unknown one must be opened independently.
       return error.code === "ENOENT" ? undefined : null;
@@ -277,6 +277,11 @@ export class Keeper {
   }
 }
 
+/** The owner or permissions can change within one tick of the file system clock. */
+function stateIdentityOf({ dev, ino, size, mtimeNs, ctimeNs, uid, mode }: BigIntStats): string {
+  return [dev, ino, size, mtimeNs, ctimeNs, uid, mode].join(" ");
+}
+
 /** The identity of the file actually opened, even when its contents are unusable. */
 async function read(path: string) {
   // Something else may be there. No link is followed, and a pipe does not wait for a writer.
@@ -284,7 +289,7 @@ async function read(path: string) {
   if (file === undefined) return undefined;
   try {
     const info = await file.stat({ bigint: true });
-    return { identity: identityOf(info), found: await contents(file, info) };
+    return { identity: stateIdentityOf(info), found: await contents(file, info) };
   } finally {
     await file.close();
   }

@@ -700,6 +700,42 @@ async function replacementDuringRetry(t: TestContext, afterSetup: boolean) {
   for (const environment of [...originals, current, saved]) environment.release();
 }
 
+test("a joining caller checks permissions even when the file times are unchanged", time, async (t) => {
+  const { directory, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  const inspected = Promise.withResolvers<bigint>();
+  const checked = Promise.withResolvers<void>();
+  const { open, lstat } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path !== file) return handle;
+    const stat = handle.stat.bind(handle);
+    return Object.assign(handle, {
+      stat: async () => {
+        const info = await stat({ bigint: true });
+        inspected.resolve(info.ctimeNs);
+        await checked.promise;
+        return info;
+      },
+    });
+  });
+  const first = prepare();
+  const ctimeNs = await inspected.promise;
+  chmodSync(file, 0o640);
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path !== file || !options?.bigint) return info;
+    checked.resolve();
+    // On a file system with coarse timestamps the two checks can see the same change time.
+    return Object.assign(info, { ctimeNs });
+  }) as unknown as typeof lstat);
+  assert.deepEqual(await Promise.all([first, prepare()]), ["kept", "set up"]);
+  assert.equal(modeOf(file), "600");
+});
+
 test("a failed metadata check makes a joining caller open the state for itself", time, async (t) => {
   const { directory, start, get } = keeper(t);
   const service = start();
