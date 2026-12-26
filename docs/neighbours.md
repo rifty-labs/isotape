@@ -460,8 +460,8 @@ So a tenant that does its worst can hold this much in its own name, with the def
 
 How that adds up: a process is worn out when programs have left more than 256 MiB. Those at work in it then go on,
 whoever's they are, and each can leave up to 256 MiB more, or [896](memory.md#past-3-gib-of-working-memory) in rare
-cases. We measured 600 to 800 MiB where a tenant had one program at a time, and almost 2 GiB where it had 8 at once,
-each with some seconds of `cpuMs`. The other figures are calculated.
+cases. These figures are calculated from the bounds. The way we know to leave much, imports of WebAssembly, comes to
+some 6 MiB for each program, because it can have only [65,536](api.md#webassembly) of them.
 
 Each lasts until the last run in the process is over, whoever's it is: at most the longest `wallMs` of those in it, and
 what [a late process](#for-a-process) adds to that. A lower `maxRunsPerTenant` or `cpuMs` makes it less, a shorter

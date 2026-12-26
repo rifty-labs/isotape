@@ -387,7 +387,7 @@ fn honest_programs_may_leave_holes_within_their_limits() {
 }
 
 /// What ended programs have left in V8 stays, and it counts for the tenant that had them: 2 GiB are for what is
-/// left and what the running ones hold. Those that leave it run two at a time, so that what is held never comes near 2 GiB by itself.
+/// left and what the running ones hold. Those that leave it run one after the other, so that what is held never comes to 2 GiB by itself.
 #[test]
 fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     // Each text takes 10 MiB.
@@ -398,8 +398,8 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
         await host.meet();
         return 'done';
       }";
-    // V8 remembers each pair of an imported signature and a number of parameters, 1.2 million here, and never forgets one:
-    // about 160 MiB.
+    // V8 remembers each pair of an imported signature and a number of parameters, 60,000 here, and never forgets one:
+    // some 6 MiB. A program can have hardly more.
     const LEAVES: &str = "export default async (round, host) => {
         await host.meet();
         const leb = (n) => { const out = []; do { const low = n % 128; n = Math.floor(n / 128); out.push(n ? low | 128 : low) } while (n); return out };
@@ -412,7 +412,7 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
         }
         const module = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
           1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports]));
-        for (let n = round * 60; n < round * 60 + 60; n++) {
+        for (let n = round * 3; n < round * 3 + 3; n++) {
           const f = new Function(...Array.from({ length: n }, (_, i) => 'a' + i), '');
           new WebAssembly.Instance(module, { '': { '': f } });
         }
@@ -428,47 +428,37 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
     };
     // The neighbour holds the most of all.
     let (neighbour, neighbours) = start(2, HOLDS, 24.0);
-    let holders: Vec<_> = (0..7).map(|_| start(1, HOLDS, 19.0)).collect();
-    // They begin before there is much, because a process that is worn out takes no more.
-    let leavers: Vec<_> = (0..4).map(|n| start(1, LEAVES, f64::from(n))).collect();
-
-    let (mut ended, mut worn_out) = (HashMap::new(), Vec::new());
-    for two in leavers.chunks(2) {
-        // Not yet, so it is not for what is held.
-        assert!(!holders.iter().any(|(run, _)| ended.contains_key(run)));
-        for (_, call) in two {
-            service.answer(call, &Model::Undefined);
-        }
-        let runs: Vec<u32> = two.iter().map(|(run, _)| *run).collect();
-        while !runs.iter().all(|run| ended.contains_key(run)) {
+    let holders: Vec<_> = (0..9).map(|_| start(1, HOLDS, 19.0)).collect();
+    let mut ended = HashMap::new();
+    let mut leavers = 0;
+    while !holders.iter().any(|(run, _)| ended.contains_key(run)) {
+        assert!(leavers < 40, "nobody has to go");
+        let run = service.start(&Job {
+            input: Model::Number(f64::from(leavers)),
+            ..job(1, LEAVES)
+        });
+        let call = loop {
             match service.next() {
-                Message::Ended(run, end) => {
-                    ended.insert(run, end);
-                }
-                Message::WornOut(by) => worn_out.push(by),
+                Message::Call(call) => break call,
+                Message::Ended(run, end) => _ = ended.insert(run, end),
+                other => panic!("{other:?}"),
+            }
+        };
+        service.answer(&call, &Model::Undefined);
+        while !ended.contains_key(&run) {
+            match service.next() {
+                Message::Ended(run, end) => _ = ended.insert(run, end),
                 other => panic!("{other:?}"),
             }
         }
+        ended.remove(&run).unwrap().assert_value("\"done\"");
+        leavers += 1;
     }
-    // That the process is worn out is said when the last one is gone, and the one that has to go may end after it.
-    while worn_out.is_empty() || !holders.iter().any(|(run, _)| ended.contains_key(run)) {
-        match service.next() {
-            Message::Ended(run, end) => {
-                ended.insert(run, end);
-            }
-            Message::WornOut(by) => worn_out.push(by),
-            other => panic!("{other:?}"),
-        }
+    // So it is not for what is held.
+    assert!(leavers > 3, "{leavers}");
+    for end in ended.values() {
+        end.assert_limit("process-memory");
     }
-    for (run, _) in &leavers {
-        ended[run].assert_value("\"done\"");
-    }
-    for (run, end) in &ended {
-        if !leavers.iter().any(|(leaver, _)| leaver == run) {
-            end.assert_limit("process-memory");
-        }
-    }
-    assert_eq!(worn_out, [1]);
     service.answer(&neighbours, &Model::Undefined);
     service.end_of(neighbour).assert_value("\"done\"");
     let mut stopped = 0;

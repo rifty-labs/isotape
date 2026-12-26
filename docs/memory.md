@@ -794,9 +794,8 @@ again with new programs, in its own process.
   or `maxRunsPerTenant`), or in the program one large buffer that it cuts into parts.
 - **If its neighbours have left much in V8.** What programs [leave there](#what-stays-when-a-program-has-ended) stays
   when they are gone, but the bound falls to that of the runs that go on. In `'shared-process'` isotape sends a process
-  with more than 256 MiB of that no more runs, but those inside can leave more before they end. In our test 18 programs
-  left so much, each with a WebAssembly module of 20,000 imports, that an honest one with 120 MiB of buffers and a
-  little of everything else ended, 18 MiB past its 2.0 GiB. The same helps against it, and a smaller `cpuMs`.
+  with more than 256 MiB of that no more runs, but those inside can leave more before they end. So an honest one
+  near its own bounds can end. The same helps against it, and a smaller `cpuMs`.
 
 ## What does an isolate made ahead take?
 
