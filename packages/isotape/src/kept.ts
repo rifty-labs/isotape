@@ -144,7 +144,7 @@ export class Keeper {
     return prepared;
   }
 
-  async #read(file: string, retry: boolean): ReturnType<typeof read> {
+  async #read(file: string, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
     const reading = this.#reading.get(file);
     if (reading === undefined) {
       const current = {
@@ -152,7 +152,7 @@ export class Keeper {
         result: read(file)
           .catch(async (error) => {
             // One transient failure should not turn a shared read into a setup for every caller.
-            if (!current.joined || !retry || !isOfSystem(error) || this.#isCancelled) throw error;
+            if (!current.joined || !retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
             if (!info?.isFile() || this.#isCancelled) throw error;
             return read(file);
@@ -166,11 +166,17 @@ export class Keeper {
     }
     reading.joined = true;
     // Another pool can replace the file while this pool still has its old handle open.
-    const [shared, info] = await Promise.all([reading.result, lstat(file, { bigint: true }).catch(unlessGone)]);
-    if (shared?.identity === (info && identityOf(info))) return shared;
+    const identity = lstat(file, { bigint: true }).then(identityOf, (error: unknown) => {
+      if (!isOfSystem(error)) throw error;
+      // An absent file can match a miss. An unknown one must be opened independently.
+      return error.code === "ENOENT" ? undefined : null;
+    });
+    const [shared, current] = await Promise.all([reading.result, identity]);
+    if (shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
-    return retry ? this.#read(file, false) : read(file);
+    if (current !== null && shareReplacement) return this.#read(file, retryFailure, false);
+    return read(file);
   }
 
   async #find(file: string, key: string, worker: string, retry: boolean): Promise<Prepared | "failed" | undefined> {
