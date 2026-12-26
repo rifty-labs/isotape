@@ -717,6 +717,75 @@ function holdFirst(t: TestContext, file: string) {
   return { opened: opened.promise, resume: resume.resolve, paths };
 }
 
+test("a joining caller keeps the newer file another pool saved after our write", time, (t) => newerFile(t, "join"));
+
+test("a queued open keeps the newer file another pool saved after our write", time, (t) => newerFile(t, "queued"));
+
+test("a retry keeps the newer file another pool saved after our write", time, (t) => newerFile(t, "retry"));
+
+test("a queued open keeps a newer file when the final name check fails", time, (t) => newerFile(t, "error"));
+
+async function newerFile(t: TestContext, how: "join" | "queued" | "retry" | "error") {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  const { open: openFile, lstat } = files;
+  const opening = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const hold = how === "queued" || how === "error" ? pauseWrite(t) : undefined;
+  let reads = 0;
+  let checking = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (String(path).endsWith(".state")) {
+      const read = ++reads;
+      if (read === 1 && !hold) {
+        opening.resolve();
+        await joined.promise;
+      }
+      if (read === 2 && hold) {
+        joined.resolve();
+        await resume.promise;
+      }
+      if (read === 2 && how === "retry") {
+        await resume.promise;
+        throw Object.assign(new Error("read failed"), { code: "EIO" });
+      }
+    }
+    return openFile(path, ...more);
+  });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (how === "error" && path.endsWith(".state") && options?.bigint) {
+      checking = true;
+      throw Object.assign(new Error("name check failed"), { code: "EIO" });
+    }
+    if (!hold && !checking && path.endsWith(".state") && options?.bigint) {
+      checking = true;
+      joined.resolve();
+      if (how === "retry") throw Object.assign(new Error("check failed"), { code: "EACCES" });
+      await resume.promise;
+    }
+    return lstat(path, options);
+  }) as unknown as typeof lstat);
+  const first = a.prepare(request);
+  await (hold ? hold.writing.promise : opening.promise);
+  const delayed = a.prepare(request);
+  await joined.promise;
+  hold?.proceed.resolve();
+  (await first).release();
+  rmSync(fileIn(cacheDirectory));
+  const newer = await b.prepare(request);
+  resume.resolve();
+  const result = await delayed;
+  const next = await a.prepare(request);
+  if (how === "error") assert.ok(checking);
+  assert.deepEqual(result.output, newer.output);
+  assert.deepEqual(next.output, newer.output);
+  assert.notEqual(result.output, newer.output);
+  for (const env of [newer, result, next]) env.release();
+}
+
 test("a prepare begun after another pool replaced the file gets the new state", time, async (t) => {
   const cacheDirectory = place(t);
   const a = open(t, { cacheDirectory }).isotape;
@@ -2574,7 +2643,11 @@ test("a second read of the same file cannot use the worker check of its repair",
   assert.equal(hashes, 3);
 });
 
-test("a delayed hit uses a repair saved by an identical copy of its worker", time, async (t) => {
+test("a delayed hit uses a repair saved by an identical copy of its worker", time, (t) => delayedHit(t, "check"));
+
+test("a handle opened before the repair still uses the repair when delivered late", time, (t) => delayedHit(t, "open"));
+
+async function delayedHit(t: TestContext, delay: "check" | "open") {
   const { cacheDirectory, worker, install, service } = workerCopies(t);
   const seed = service();
   await seed();
@@ -2583,11 +2656,13 @@ test("a delayed hit uses a repair saved by an identical copy of its worker", tim
   const starts = watchStarts(t);
   const checked = Promise.withResolvers<void>();
   const reading = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
   const joined = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const { stat, lstat, open } = files;
   let checks = 0;
   let hashes = 0;
+  let reads = 0;
   replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
     const info = await stat(path, options);
     if (path === worker && ++checks === 1) {
@@ -2598,10 +2673,16 @@ test("a delayed hit uses a repair saved by an identical copy of its worker", tim
   }) as unknown as typeof stat);
   replaceInFiles(t, "open", async (path, ...more) => {
     const handle = await open(path, ...more);
-    if (path === worker && ++hashes === 1) await handle.close();
-    if (path === file) {
+    if (path === worker && ++hashes === 1) {
+      if (delay === "open") await opened.promise;
+      await handle.close();
+    }
+    if (path === file && ++reads === 1) {
       reading.resolve();
       await joined.promise;
+    } else if (path === file && delay === "open") {
+      opened.resolve();
+      await resume.promise;
     }
     return handle;
   });
@@ -2609,12 +2690,13 @@ test("a delayed hit uses a repair saved by an identical copy of its worker", tim
     const info = await lstat(path, options);
     if (path === file && options?.bigint) {
       joined.resolve();
+      if (delay === "open") throw Object.assign(new Error("check failed"), { code: "EACCES" });
       await resume.promise;
     }
     return info;
   }) as unknown as typeof lstat);
-  // The first caller saw the original worker and is still checking the name
-  // when the copy finishes replacing the file.
+  // The first caller saw the original worker. The copy finishes replacing
+  // the file while that caller awaits a name check or its own open handle.
   const delayed = prepare();
   await checked.promise;
   install();
@@ -2624,7 +2706,7 @@ test("a delayed hit uses a repair saved by an identical copy of its worker", tim
   assert.deepEqual(await prepare(), repair);
   assert.equal(starts.length, 1);
   assert.equal(hashes, 2);
-});
+}
 
 test("a failed worker check covers every version read while another pool writes", time, async (t) => {
   const { cacheDirectory, worker, service } = workerCopies(t);

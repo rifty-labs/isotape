@@ -271,6 +271,23 @@ in both cases. Removing the repair before the delayed caller resumed did
 not cost it a setup. The next call had to run one. Cancelling the delayed
 caller still gave `ISOTAPE_CLOSED` and the next call used the repair.
 
+A replacement read can open another service's file after the local write.
+On `834faaf4` the successful read returned the older local result. Here
+the caller gets the newer file in all three cases tested. Including the next
+hit, the joining caller and the queued open took three local state opens
+each, and the retry took four. Each case had two writes, one per service,
+on both revisions.
+
+To tell which write a read saw, each state open for a prepare looks up
+the pending file once and the result carries one number. If a local write
+finished while the open was outstanding, the reader checks the name against
+the handle once. That added one metadata check for the queued open. It
+added none to the other two cases or to ordinary warm and cold calls.
+If that name check fails with an I/O error, the link count helps choose
+between otherwise valid states. A delayed handle for an unlinked old file
+still gave the repair. A queued open of the newer file still gave that file
+when the name check failed.
+
 A caller that saw a miss or shared a read failure still tries the saved file. If the
 open attempts fail, it can use the result of a write that overlapped the call, provided
 the worker and the latest write still match. Independent open errors alone do not

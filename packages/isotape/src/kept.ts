@@ -77,6 +77,8 @@ interface SharedRead {
 }
 type StateIdentity = string | undefined | null;
 interface SavedState {
+  /** Local writes completed when this particular file was opened. */
+  readonly writes: number;
   readonly head: Head;
   readonly state: Uint8Array;
   readonly digest: Buffer;
@@ -209,9 +211,9 @@ export class Keeper {
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
         if (found && typeof found === "object" && !("failed" in found)) {
-          // A different copy of the same program may have repaired this file
-          // while we checked its old contents. A different build has its own state.
-          const repair = pending.writes !== writes ? pending.saved : undefined;
+          // A retry can open another service's newer file after our write.
+          // Only replace a hit that was open before we saved the repair.
+          const repair = pending.writes > found.writes ? pending.saved : undefined;
           if (repair && repair.build === found.head.build && !this.#isCancelled) {
             return { bytes: repair.bytes, output: { ...repair.output } };
           }
@@ -309,7 +311,7 @@ export class Keeper {
     const current: SharedRead = {
       previous: this.#lastSaved,
       retry,
-      result: read(reads, worker)
+      result: read(reads, worker, this.#pending)
         // Retry only for the original callers. Later ones may already have a readable replacement.
         .finally(() => {
           if (reads.active === current) delete reads.active;
@@ -355,7 +357,7 @@ export class Keeper {
       return next ? this.#join(next, reads, worker, retry, false) : this.#startRead(reads, worker, retry).result;
     }
     try {
-      return await read(reads, worker);
+      return await read(reads, worker, this.#pending);
     } catch (error) {
       return this.#retry(reads, worker, retry, undefined, error);
     }
@@ -371,7 +373,7 @@ export class Keeper {
   ): Reading {
     const { file } = reads;
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
-    if (retry === "once") return read(reads, worker);
+    if (retry === "once") return read(reads, worker, this.#pending);
     if (retry === "if shared" && joinedAt === undefined) throw error;
     const pending = joinedAt === undefined ? undefined : this.#pending.get(file);
     if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
@@ -389,7 +391,7 @@ export class Keeper {
     }
     if (typeof retry === "object" && retry.identity === identity) return retry;
     try {
-      return await read(reads, worker);
+      return await read(reads, worker, this.#pending);
     } catch (again) {
       if (!isOfSystem(again) || this.#isCancelled) throw again;
       if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
@@ -399,7 +401,7 @@ export class Keeper {
       if (error instanceof ReadError) {
         const current = again instanceof ReadError ? again.identity : await stateIdentity(file);
         if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
-        if (!this.#isCancelled && current !== undefined && current !== identity) return read(reads, worker);
+        if (!this.#isCancelled && current !== undefined && current !== identity) return read(reads, worker, this.#pending);
       }
       return { failed: true, identity: again instanceof ReadError ? again.identity : identity };
     }
@@ -640,16 +642,28 @@ class ReadError extends Error {
 }
 
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(reads: FileReads, worker: WorkerFile) {
+async function read(reads: FileReads, worker: WorkerFile, pending?: ReadonlyMap<string, { writes: number }>) {
   const { file: path, key } = reads;
+  const local = pending?.get(path);
+  const before = local?.writes ?? 0;
   const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
   let identity: string | undefined;
   try {
     try {
+      const opened = local?.writes ?? 0;
       const info = await file.stat({ bigint: true });
       identity = stateIdentityOf(info);
-      const found = await contents(file, info);
+      let writes = before;
+      if (opened !== before) {
+        // The write raced the open. The handle may already have been open
+        // when the name changed, or it may belong to an even newer file.
+        const current = await stateInfo(path);
+        // If the name check itself failed, prefer the verified file while
+        // it still has a link. This only orders otherwise valid results.
+        if (current === null ? info.nlink > 0n : current?.dev === info.dev && current.ino === info.ino) writes = opened;
+      }
+      const found = await contents(file, info, writes);
       if (!found || found.head.key !== key) return { identity };
       // A repair can finish hashing its worker while an old handle is open.
       // Leave the eviction time alone until the caller accepts those bytes.
@@ -682,7 +696,7 @@ function touch(file: FileHandle): Promise<void> {
   return file.utimes(now, now).catch(() => {});
 }
 
-async function contents(file: FileHandle, info: BigIntStats): Promise<SavedState | undefined> {
+async function contents(file: FileHandle, info: BigIntStats, writes: number): Promise<SavedState | undefined> {
   const size = Number(info.size);
   if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
   // What is checked are the bytes in memory, which V8 gets. The file may change.
@@ -699,7 +713,7 @@ async function contents(file: FileHandle, info: BigIntStats): Promise<SavedState
   if (!bytes.subarray(MARK.length, HASHED).equals(digest)) return undefined;
   const end = HEAD + bytes.readUInt32LE(HASHED);
   const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
-  return { head, state: bytes.subarray(end), digest };
+  return { head, state: bytes.subarray(end), digest, writes };
 }
 
 /** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
