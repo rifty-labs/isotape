@@ -1621,14 +1621,14 @@ resort below can come first. Two things outside the worker process are a last re
 
 What you have to know:
 
-- **Your service can still end with it,** if you have not switched on [memory
-  groups](memory.md#a-memory-group-for-each-worker-process), or the system allows none. We have seen it, on Linux 7.0. In any case let something start it again: [Before you go
+- **Your service can still end with it.** We have seen it, on Linux 7.0, and far less often with [memory
+  groups](memory.md#a-memory-group-for-each-worker-process). So let something start it again: [Before you go
   live](../README.md#before-you-go-live) has all that to set up.
 - **Which runs are lost may not be fair.** A tenant whose process grows fast, or many tenants together, can cost a
   neighbour with a larger process its runs. To keep one from costing another its runs, give each a service in a
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
-  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that you asked for such groups and there are none, and what to change. They come by
+  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that you asked for such groups and there are none, or that they have no limit any more, and what to change. They come by
   `process.on('warning')`, by default on your service's error output. Programs run all the same.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).

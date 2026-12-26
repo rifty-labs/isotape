@@ -1187,8 +1187,8 @@ process are that last resort, and no limit to plan with.
 - The runs in the process resolve `'lost'` (those in a [spare one](api.md#processes-and-keepready) that never was up go
   on in a new process), a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker
   process cannot take the mark back, also not with a program in it that has broken out of V8.
-- **Your service can still end with it,** if its worker processes have no [groups of their
-  own](#a-memory-group-for-each-worker-process). Linux may look for the next program to end before the memory of the first is
+- **Your service can still end with it.** With [groups of their own](#a-memory-group-for-each-worker-process) for the worker
+  processes that is far rarer. Linux may look for the next program to end before the memory of the first is
   free, and that can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a
   service and two tenants, one of which filled the memory. While the service took new memory all the time, it ended too
   in 3 of 12 tries, and in 5 others the process of the other tenant did. With a little new memory the service stayed in
@@ -1240,8 +1240,8 @@ with files in memory:
 
 | | the service ended | the second process ended, where the service did not |
 |---|---|---|
-| without groups, Linux 7.0 | in 42 of 80 | in 29 of 38 |
-| without groups, Linux 6.8 | in 0 of 80 | in 53 of 80 |
+| without groups, Linux 7.0 | in 18 of 80 | in 48 of 62 |
+| without groups, Linux 6.8 | in 0 of 80 | in 59 of 80 |
 | with groups, Linux 7.0 and 6.8 | in 0 of 160 | in 0 of 160 |
 
 #### When can a group end a process that would go on without?
@@ -1253,16 +1253,24 @@ An honest process that has little can be among them.
   leave less than that of it, worker processes end one after the other. Without groups they go on until the
   machine is full. In a container of 600 MiB without swap, three processes with 560 together: one of
   them ended in each of 48 tries, and in none of 48 without groups.
-- **When one program takes nearly everything.** It ends at 380 MiB instead of 448 in a container with 500, at 820
+- **When a process takes much at once and little is left.** Until isotape looks again, a process may take half of what is left above that
+  part. So one that grows fast ends while there is still two or three times that part. In a container of 2000 MiB,
+  where 62 are kept, two processes had some 930 each and 126 were left: the one that took 50 more at once ended in 6 of 6 tries, and in none of 6 without
+  groups. A process that starts when your service has grown into the kept part gets nothing beyond what it has, and ends as soon as it needs more.
+- **When one process takes nearly everything,** with one program or several. It ends at 380 MiB instead of 448 in a container with 500, at 820
   instead of 948 with 1000, and at 1688 instead of 1944 with 2000. That is the eighth that isotape keeps free.
 - **When your service takes much at once** while the worker processes have nearly all. One of them ends for it, and that can
   be the one of an honest tenant. With 500 MiB, two processes with 190 each and a service that took 200 at once, the process of the second
-  tenant ended in 62 of 80 tries with groups and in 45 of 80 without, on Linux 7.0. The service ended in none with groups, and in 25 without. On Linux 6.8 it
-  was 25 and 32 of 80, and the service stayed in all.
+  tenant ended in 67 of 80 tries with groups and in 59 of 80 without, on Linux 7.0. The service ended in none with groups, and in 20 without. On Linux 6.8 it
+  was 26 and 34 of 80, and the service stayed in all.
 - **When your service once had very many files open.** Linux keeps the names of files and gives them back when memory is needed, but not of those that are open. isotape
-  only knows how many your service has had open at the same time, connections included, and counts names for so many as taken: up to 80 MiB after more than 32,768, 40 after more than 16,384. In a
+  only knows how many your service has had open at the same time, connections included, and counts names for so many as taken: up to 40 MiB after more than 16,384, 80 after more than 32,768, and twice as much each time that number doubles. In a
   container of 500 MiB, with 80 MiB of names and two honest processes that grew to 130 each, one ended in 6 of 6 tries, and in none of 6 without groups
   ([#445](https://github.com/rifty-labs/isotape/issues/445)).
+- **When a process of your service has much memory that it has marked as free** (`MADV_FREE`, as the allocator jemalloc does in some addons). Linux takes
+  it back when it is needed, and isotape counts it as taken, because Linux does not say which of it is in use again. In a container of 600 MiB with 180 of such memory
+  and two honest processes that grew to 180 each, one ended in 3 of 6 tries, and in none of 6 without groups. Without swap other programs of the machine
+  can bring that about too.
 - **On a machine with ZFS and without swap,** if it has 8 GiB or less. The cache of ZFS counts as taken there, though it would shrink. We have worked that out and
   not tried it ([#445](https://github.com/rifty-labs/isotape/issues/445)).
 - **Before Linux 6.16, when a process reads files** at the moment your service takes much, so that the limit falls. Linux
@@ -1270,8 +1278,8 @@ An honest process that has little can be among them.
   read 60 MiB, four at a time. Your service hears "often the system does that because no memory is left". Worker processes read no files once they
   run, so it should be rare. [#439](https://github.com/rifty-labs/isotape/issues/439) has the traces.
 
-The start of a process takes longer too: the first run of a new tenant 13.7 ms instead of 13.0, and those of 16 new tenants at the
-same moment 83 ms instead of 69 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
+The start of a process takes longer too: the first run of a new tenant 13.0 ms instead of 12.5, and those of 16 new tenants at the
+same moment 80 ms instead of 68 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
 
 #### When should you switch it on?
 
@@ -1312,7 +1320,8 @@ Why none beside swap? A full container goes on there, because Linux moves memory
 instead: we saw an honest one end in 3 of 24 tries with Linux 7.0, and in none without groups. A service that has to answer fast is better off
 without swap in any case: two tenants that take all they may, and pass no limit, can have much of your service moved to the disk, and
 it becomes slow for as long as they like. isotape looks before it makes the groups, and at each look at the memory after that: if swap is
-switched on later, for the machine or for the container, the limits in which it can be used stop to count at once. If none is left, the groups have none.
+switched on later, for the machine or for the container, the limits in which it can be used stop to count at once. If none is left, the groups have none: they stay and protect nobody, and your
+service hears `ISOTAPE_NO_MEMORY_GROUPS`, "have no limit any more". It hears that too from a further `Isotape` that joins such groups.
 
 #### How do you know, and what can you change?
 
@@ -1350,7 +1359,7 @@ a service that yours starts. They stay when the first one closes.
   `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
   of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
   keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap. After
-  `close()` nobody does: if you raise the limit then, the old one holds for your service until a new `Isotape` starts a process.
+  `close()` nobody does: if you raise the limit then, the old one holds for your service until a new `Isotape` with `memoryGroups: true` starts a process.
 - **Two small processes more** for each `Isotape`. `isotape-groups` makes and removes the groups. It ends after the last worker
   process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
   `ISOTAPE_NO_MEMORY_GROUPS`. `isotape-next` is in a group already and becomes the next worker process, because Linux takes some
@@ -1379,8 +1388,8 @@ cannot give back.
   what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
   because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
   time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
-  service that took 200 at once, it ended the service in 3 of 1000 tries. Without groups it did in 146 of 400 with Linux
-  7.0, and in none of 400 with 6.8. Then it often ends both processes, with groups and without. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer` of 8 MiB
+  service that took 200 at once, it ended the service in 3 of 1320 tries. Without groups it did in 182 of 560 with Linux
+  7.0, and in none of 560 with 6.8. Then it often ends both processes, with groups and without. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer` of 8 MiB
   each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never ended
   in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50, and that
   process in 6 of the other 16 (Linux 7.0).
