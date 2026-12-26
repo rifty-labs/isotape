@@ -36,6 +36,13 @@ pub enum WorkerGroups {}
 
 pub enum Place {}
 
+#[expect(dead_code, reason = "there are no groups here")]
+pub enum Fullest {
+    Worker(u32, u64),
+    Common(Vec<u32>),
+    Other,
+}
+
 impl WorkerGroups {
     pub fn started(&mut self, _: u32, _: Place) {
         match *self {}
@@ -46,6 +53,14 @@ impl WorkerGroups {
     }
 
     pub fn bound(&mut self) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub fn is_too_much(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn fullest(&self) -> io::Result<Fullest> {
         match *self {}
     }
 }

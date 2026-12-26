@@ -10,7 +10,7 @@ use super::NotShown;
 
 mod groups;
 
-pub use groups::{Place, WorkerGroups, receive};
+pub use groups::{Fullest, Place, WorkerGroups, receive};
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
@@ -296,17 +296,22 @@ fn limit_in(most: &str) -> Option<u64> {
 
 /// By what its files say.
 fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
-    let left = size.saturating_sub(kept_by(used, kinds)?);
+    let left = size.saturating_sub(kept_by(used, kinds, &FILES_AND_NAMES)?);
     Ok(Memory { size, left })
 }
 
-/// What a group has, but for files: the kernel would take those back.
-fn kept_by(used: &str, kinds: &str) -> io::Result<u64> {
+/// What the kernel takes back when it needs memory. By the same it says what is available on the machine.
+const FILES_AND_NAMES: [&str; 3] = ["active_file", "inactive_file", "slab_reclaimable"];
+/// Of names it cannot take back those of files that are open, so a worker could hide that much there.
+const FILES: [&str; 2] = ["active_file", "inactive_file"];
+
+/// What a group has beside that.
+fn kept_by(used: &str, kinds: &str, not: &[&str]) -> io::Result<u64> {
     let used: u64 = used.trim().parse().map_err(io::Error::other)?;
     let files: u64 = kinds
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .filter(|(kind, _)| ["active_file", "inactive_file"].contains(kind))
+        .filter(|(kind, _)| not.contains(kind))
         .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
         .sum();
     Ok(used.saturating_sub(files))
@@ -463,7 +468,11 @@ mod tests {
         let used = (500 * MIB).to_string();
         let kinds = |files: u64| {
             let files = files * MIB / 2;
-            format!("anon 1\nfile 99999999\nactive_file {files}\ninactive_file {files}\n")
+            format!(
+                "anon 1\nfile 99999999\nactive_file {files}\ninactive_file {}\nslab_reclaimable {}\n",
+                files / 2,
+                files / 2,
+            )
         };
         for (name, files, left) in [("full", 0, 12), ("files", 300, 312)] {
             let folder = group(

@@ -563,7 +563,7 @@ fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() 
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 190, "hidden");
     hear(&mut worker);
-    let mut has = Vec::new();
+    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
     // Less between two looks than what is kept free for it.
     while !wait_for(&starter) {
         has.push(vec![1_u8; 2 * MIB as usize]);
@@ -571,11 +571,186 @@ fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() 
     }
     let line = starter.line();
     assert!(
-        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"unasked":true"#),
+        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
         "{line}"
     );
     assert!(has.iter().all(|piece| piece[0] == 1));
     start_taker(&mut starter, 2);
+    fs::remove_file(program).unwrap();
+}
+
+/// The kernel keeps the names of files that somebody asked for, also of those that are not there, until it needs the memory.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_the_kernel_keeps_of_names_ends_no_worker() {
+    let name = "what_the_kernel_keeps_of_names_ends_no_worker";
+    let Some(group) = inside() else {
+        return Case::new("names", 200).run(name);
+    };
+    let program = takes("names");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    tell(&mut worker, 30, "own");
+    hear(&mut worker);
+    let folder = std::env::temp_dir();
+    let long = "x".repeat(200);
+    let mut number = 0;
+    while read(group.join("memory.current")).parse::<u64>().unwrap() < 190 * MIB {
+        for _ in 0..1000 {
+            number += 1;
+            assert!(!folder.join(format!("{number}-{long}")).exists());
+        }
+    }
+    // Some looks later.
+    thread::sleep(Duration::from_millis(600));
+    tell(&mut worker, 1, "own");
+    hear(&mut worker);
+    let mut next = start_taker(&mut starter, 2);
+    tell(&mut next, 30, "own");
+    hear(&mut next);
+    assert!(is_alive(&worker));
+    fs::remove_file(program).unwrap();
+}
+
+/// What it gave back is left for the others at once, and not only after the next look.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_may_have_what_one_that_has_just_ended_gave_back() {
+    let name = "a_worker_may_have_what_one_that_has_just_ended_gave_back";
+    if inside().is_none() {
+        return Case::new("back", 500).run(name);
+    }
+    let program = takes("back");
+    let mut starter = Starter::new(&program);
+    for number in [1, 3, 5, 7, 9] {
+        let mut large = start_taker(&mut starter, number);
+        let mut other = start_taker(&mut starter, number + 1);
+        tell(&mut large, 300, "own");
+        hear(&mut large);
+        tell(&mut other, 40, "own");
+        hear(&mut other);
+        // Then the limit of the other one is that of a full container.
+        thread::sleep(Duration::from_millis(300));
+        starter.order(KILL, number);
+        assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
+        assert!(starter.line().starts_with(r#"{"ended":"#));
+        tell(&mut other, 150, "own");
+        hear(&mut other);
+        starter.order(KILL, number + 1);
+        starter.line();
+        starter.line();
+    }
+    fs::remove_file(program).unwrap();
+}
+
+/// The one that has most, also if no number of a process shows it. The kernel would end one after the other until the memory of the
+/// first is back.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
+    let name = "a_service_that_grows_slowly_ends_no_more_than_one_worker";
+    if inside().is_none() {
+        return Case::new("one", 600).run(name);
+    }
+    let program = takes("one");
+    let cases: [&[(u64, &str)]; 2] = [
+        &[
+            (60, "own"),
+            (60, "own"),
+            (70, "own"),
+            (60, "own"),
+            (60, "own"),
+        ],
+        &[(60, "own"), (150, "own"), (190, "hidden")],
+    ];
+    for (case, most) in cases.into_iter().zip([3, 3]) {
+        let mut starter = Starter::new(&program);
+        let mut workers = Vec::new();
+        for (number, (mib, how)) in (1..).zip(case) {
+            let mut worker = start_taker(&mut starter, number);
+            tell(&mut worker, *mib, how);
+            hear(&mut worker);
+            workers.push(worker);
+        }
+        let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+        while !wait_for(&starter) {
+            has.push(vec![1_u8; 4 * MIB as usize]);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let line = starter.line();
+        let start = format!(r#"{{"ended":{most},"code":null,"signal":9,"memory":"#);
+        assert!(line.starts_with(&start), "{line}");
+        // Two looks later.
+        thread::sleep(Duration::from_millis(500));
+        let alive = workers.iter().filter(|worker| is_alive(worker)).count();
+        assert_eq!(alive, case.len() - 1);
+        assert!(has.iter().all(|piece| piece[0] == 1));
+    }
+    fs::remove_file(program).unwrap();
+}
+
+/// Nobody can end for it then, and the kernel is not to look for one again and again: it writes a long report each time.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_service_that_needs_all_gets_no_limit_below_what_the_next_worker_has() {
+    let name = "a_service_that_needs_all_gets_no_limit_below_what_the_next_worker_has";
+    let Some(group) = inside() else {
+        return Case::new("all", 300).run(name);
+    };
+    // Before the starter comes, and after.
+    for mib in [280, 200] {
+        let mut has = vec![vec![1_u8; mib * MIB as usize]];
+        let starter = Starter::new(YES);
+        seat_of(&starter);
+        has.push(vec![1_u8; (285 - mib) * MIB as usize]);
+        // It looks every two seconds without a worker.
+        thread::sleep(Duration::from_millis(2300));
+        let number = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
+        assert!(number("memory.max") >= number("memory.current"));
+        let events = read(group.join(WORKERS).join("memory.events"));
+        assert!(events.contains("oom 0"), "{events}");
+        assert!(has.iter().all(|piece| piece[0] == 1));
+    }
+}
+
+/// Also if the workers are those of several starters, and if they have no groups of their own.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn the_largest_of_all_workers_ends_whoever_has_started_it() {
+    let name = "the_largest_of_all_workers_ends_whoever_has_started_it";
+    let Some(group) = inside() else {
+        Case::new("whoever", 500).run(name);
+        let case = Case::new("whoever-common", 500);
+        // The two that always are, and the common one.
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
+    };
+    let program = takes("whoever");
+    let mut starters = [Starter::new(&program), Starter::new(&program)];
+    let mut workers = Vec::new();
+    for (starter, mib) in starters.iter_mut().zip([60, 150]) {
+        let (mut worker, _) = start_and_hear(starter, 1);
+        hear(&mut worker);
+        tell(&mut worker, mib, "own");
+        hear(&mut worker);
+        workers.push(worker);
+    }
+    let is_common = group_of(workers[0].id) == group.join(WORKERS).join("common");
+    assert_eq!(is_common, read(group.join("cgroup.max.descendants")) == "3");
+    let mut has = vec![vec![1_u8; 150 * MIB as usize]];
+    while is_alive(&workers[0]) && is_alive(&workers[1]) {
+        has.push(vec![1_u8; 4 * MIB as usize]);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let line = starters[1].line();
+    assert!(
+        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"memory":"#),
+        "{line}"
+    );
+    // Two looks later.
+    thread::sleep(Duration::from_millis(500));
+    assert!(is_alive(&workers[0]));
+    assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
 
@@ -984,7 +1159,8 @@ fn a_starter_leaves_no_process_behind_that_somebody_has_to_wait_for() {
     let done = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
     assert_eq!(done, 0);
     let mut starter = Starter::new(WORKER);
-    starter.start(1).greets();
+    let mut worker = starter.start(1);
+    worker.greets();
     seat_of(&starter);
     starter.order(KILL, 1);
     assert_eq!(starter.line(), r#"{"killed":1}"#);

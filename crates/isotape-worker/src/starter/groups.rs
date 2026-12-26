@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::super::{Process, forget_workers, plain, send_with, wait};
-use super::{Groups, Memory, groups, kept_by, limit_in, machine_by, own_groups};
+use super::{
+    FILES, FILES_AND_NAMES, Groups, Memory, groups, kept_by, limit_in, machine_by, own_groups,
+};
 
 const SERVICE: &str = "isotape-service";
 const WORKERS: &str = "isotape-workers";
@@ -53,7 +55,7 @@ const SHORTLY: Duration = Duration::from_millis(1);
 const TIMES_TO_LEAVE: u32 = 500;
 
 /// If the workers have so many bytes more or less than a moment ago, it is read again what is left, and so many times at
-/// most. Half of the smallest [`margin`].
+/// most. Half of the smallest [`margin`]. And so much they may have in any case, together.
 const STILL: u64 = 8 * MIB;
 const READINGS: u32 = 4;
 
@@ -73,6 +75,20 @@ pub struct WorkerGroups {
     most: u64,
     /// By the number of the worker.
     of: HashMap<u32, Group>,
+    /// The workers have some of what is kept for the service.
+    is_too_much: bool,
+    /// The limit of all was set once.
+    is_bounded: bool,
+}
+
+/// Whose group has most.
+pub enum Fullest {
+    /// With the bytes.
+    Worker(u32, u64),
+    /// The processes that share one, of all starters.
+    Common(Vec<u32>),
+    /// A worker of another starter, which sees the same. Or there is none.
+    Other,
 }
 
 /// A group of one worker.
@@ -108,6 +124,8 @@ impl WorkerGroups {
             keeper: Some(keeper),
             most,
             of: HashMap::new(),
+            is_too_much: false,
+            is_bounded: false,
         };
         groups
             .bound()
@@ -203,27 +221,57 @@ impl WorkerGroups {
     /// no other. Else the kernel would look for the largest process in the group of all, and it does not find memory that no number
     /// of a process shows.
     ///
-    /// All of that is without what the kernel keeps of files: it gives that back when it is needed, so it counts as left. The first
-    /// error comes when all limits are set.
+    /// All of that is without what the kernel keeps of files: it gives that back when it is needed, so it counts as left. An error in
+    /// one place does not keep the other limits from being set.
     pub fn bound(&mut self) -> io::Result<()> {
         let (have, all) = self.layout.have_and_left()?;
         let for_all = |one: &Memory| (have + one.left).saturating_sub(margin(one.size));
         let for_all = all.iter().map(for_all).min().unwrap_or(0);
-        // Those that take nothing more would keep what they have, and the service would meet the limit of the machine or container.
-        let has_to_end = for_all < have;
-        let limit = if has_to_end {
-            &self.layout.limit_at_once
-        } else {
-            &self.layout.limit
-        };
-        put(limit, for_all)?;
-        let mut done = self.layout.repeat_limits();
+        self.is_too_much = for_all < have;
+        // Then the limit stays as it was until one has ended: with a lower one the kernel would end others beside it, as soon as they want
+        // more. The first time there is none yet, and never less than they have, nor nothing: the next worker waits there.
+        let mut done = Ok(());
+        if !self.is_too_much || !self.is_bounded {
+            let all = self.layout.have.all()?;
+            done = put(&self.layout.limit, for_all.max(all).max(STILL));
+            self.is_bounded = done.is_ok();
+        }
+        done = done.and(self.layout.repeat_limits());
         let beyond = left_beyond(&all, |size| size / SHORT_PART);
         let before_all = left_beyond(&all, |size| 2 * margin(size));
         for group in self.of.values_mut() {
             done = done.and(group.bound(self.most, beyond, before_all));
         }
         done
+    }
+
+    /// Whether one worker has to end, by the last [`Self::bound`]. Those that take nothing more keep what they have, and the service
+    /// would meet the limit of the machine or container.
+    pub fn is_too_much(&self) -> bool {
+        self.is_too_much
+    }
+
+    /// Also by memory that no number of a process shows.
+    pub fn fullest(&self) -> io::Result<Fullest> {
+        let mut most = (0, PathBuf::new());
+        for entry in fs::read_dir(&self.layout.workers)? {
+            let folder = entry?.path();
+            // A file, or a group that has just gone.
+            let Ok(has) = Has::open(&folder).and_then(|mut has| has.kept()) else {
+                continue;
+            };
+            if has > most.0 {
+                most = (has, folder);
+            }
+        }
+        let (bytes, folder) = most;
+        if folder.ends_with(COMMON) {
+            return processes(&folder).map(Fullest::Common);
+        }
+        let worker = self.of.iter().find(|(_, group)| group.folder == folder);
+        Ok(worker.map_or(Fullest::Other, |(number, _)| {
+            Fullest::Worker(*number, bytes)
+        }))
     }
 
     /// When all workers have ended or are about to. Nobody else may be there to ask how the keeper ended: Node as process 1 of a
@@ -270,7 +318,7 @@ impl Group {
             return self.allow(most);
         }
         // After what is left. If it has grown in between, that is a little too much and not an end for nothing.
-        let has = self.has.kept()?;
+        let has = self.has.kept_with_names()?;
         let limit = most.max(has.saturating_add(beyond));
         self.allow(limit.min(has.saturating_add(before_all)))
     }
@@ -284,8 +332,8 @@ impl Group {
     }
 }
 
-/// If the group has more already, the kernel takes back what it has of files, and then ends processes in it. From Linux 6.16 on it
-/// does that when the group wants more, if the file is open for not waiting, and else at once.
+/// If the group has more already, the kernel takes back what it has of files. From Linux 6.16 on this process does not wait for that,
+/// because the files are open for not waiting.
 fn put(mut file: &File, text: impl ToString) -> io::Result<()> {
     // At once: each write is an order of its own.
     file.write_all(text.to_string().as_bytes())
@@ -304,8 +352,6 @@ struct Layout {
     /// `workers`, for the keeper.
     folder: File,
     limit: File,
-    /// The same, for a limit that is to hold also if nobody there wants more.
-    limit_at_once: File,
     have: Has,
     common: File,
     machine: Again,
@@ -339,9 +385,14 @@ impl Has {
         self.all.read()?.trim().parse().map_err(io::Error::other)
     }
 
-    /// But for files, which the kernel would give back.
+    /// But for files, which the kernel would give back, and their names.
     fn kept(&mut self) -> io::Result<u64> {
-        kept_by(self.all.read()?, self.kinds.read()?)
+        kept_by(self.all.read()?, self.kinds.read()?, &FILES_AND_NAMES)
+    }
+
+    /// With the names, for what one worker may have.
+    fn kept_with_names(&mut self) -> io::Result<u64> {
+        kept_by(self.all.read()?, self.kinds.read()?, &FILES)
     }
 }
 
@@ -434,9 +485,6 @@ impl Layout {
         Ok(Self {
             folder: File::open(&workers)?,
             limit: to_write(&workers.join("memory.max"))?,
-            limit_at_once: File::options()
-                .write(true)
-                .open(workers.join("memory.max"))?,
             common: to_write(&common.join("cgroup.procs"))?,
             repeated,
             above,

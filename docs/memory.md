@@ -1210,10 +1210,12 @@ a service that yours starts. They stay when the first one closes.
 that without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the memory is
 made of. When only a sixteenth of all is left, 32 to 512 MiB, no process gets more than it has: so the one that wants more ends,
 and not a larger one beside it. All worker processes together may have what your service leaves, but for a thirty-second part of
-all, 16 to 256 MiB. If your service grows into that part, a worker process ends for it, also one that takes nothing more. What
-Linux keeps of files counts as left everywhere here, because it gives that back when it is needed.
+all, 16 to 256 MiB. If your service grows into that part, isotape ends the worker process that has most, also one that takes nothing
+more, and the next one only when that did not help. What Linux keeps of files and of their names counts as left everywhere here,
+because it gives that back when it is needed.
 
-- **The reason tells the two apart.** "It wanted more memory than one process may have here now" is about this process alone.
+- **The reason tells them apart.** "It wanted more memory than one process may have here now" is about this process alone. "Short of
+  memory" is what isotape says when it has ended one itself, because of your service or because the process had more than half.
   "Often the system does that because no memory is left" means that all together had too much, though none of them more than
   it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
   ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.

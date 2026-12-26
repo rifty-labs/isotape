@@ -548,14 +548,54 @@ impl Starter {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Sets what the workers may have by what is left now.
+    /// Sets what the workers may have by what is left now, and ends one if they have some of what is kept for the service.
     fn bound_groups(&mut self) -> io::Result<()> {
         let Some(groups) = &mut self.groups else {
             return Ok(());
         };
-        groups
-            .bound()
+        let bounded = groups.bound();
+        let ended = if groups.is_too_much() {
+            self.end_fullest()
+        } else {
+            Ok(())
+        };
+        bounded
+            .and(ended)
             .map_err(|error| io::Error::other(format!("how much the workers may have: {error}")))
+    }
+
+    /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
+    fn end_fullest(&mut self) -> io::Result<()> {
+        let Some(groups) = &self.groups else {
+            return Ok(());
+        };
+        let mut all = self.workers.values_mut();
+        if all.any(|one| system::was_killed(one.id) && matches!(one.try_wait(), Ok(None))) {
+            return Ok(());
+        }
+        let fullest = match groups.fullest()? {
+            system::Fullest::Worker(number, bytes) => Some((number, bytes)),
+            system::Fullest::Common(processes) => {
+                let bytes = |id: u32| system::held_by(id).ok()?.bytes;
+                let all = processes
+                    .into_iter()
+                    .filter_map(|id| Some((id, bytes(id)?)));
+                let most = all.max_by_key(|(_, bytes)| *bytes);
+                most.and_then(|(id, bytes)| {
+                    let number = self.workers.iter().find(|(_, one)| one.id == id)?.0;
+                    Some((*number, bytes))
+                })
+            }
+            system::Fullest::Other => None,
+        };
+        if let Some((number, bytes)) = fullest
+            && let Some(worker) = self.workers.get_mut(&number)
+        {
+            worker.kill();
+            self.killed_here.insert(number);
+            self.out_of_control.insert(number, ("memory", bytes));
+        }
+        Ok(())
     }
 
     fn obey(&mut self, what: u32, number: u32, file: u32) -> Result<(), String> {
@@ -922,6 +962,7 @@ impl Starter {
             .filter(|(number, _)| under_way.iter().all(|(other, _)| other != *number))
             .filter_map(|(&number, worker)| Some((number, worker.try_wait().ok()??)))
             .collect();
+        let is_more_left = !ended.is_empty();
         for (number, status) in ended {
             self.workers.remove(&number);
             let filled = self.groups.as_mut().and_then(|one| one.ended(number));
@@ -947,6 +988,10 @@ impl Starter {
             self.tell(&format!(
                 r#"{{"ended":{number},"code":{code},"signal":{signal}{more}}}"#
             ))?;
+        }
+        // The others may have it now.
+        if is_more_left && let Err(error) = self.bound_groups() {
+            self.cannot_look(&error)?;
         }
         Ok(())
     }

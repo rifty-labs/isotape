@@ -505,9 +505,10 @@ the group of the service, such as a systemd unit or a container
   writes `memory.max`: for all as above, for one what its group has and what is left but for an eighth, and no less than half of all, but never more than what it has and what is left
   but for twice what is kept for the service. So one
   that takes everything meets its own limit before that of all, also with memory that the kernel does not see when it looks for the
-  largest process. What the groups have of files does not count in any of this, because the kernel gives it back: it is part of what is left. If less is
-  left than what is kept for the service, the limit of all is below what they have, and the starter writes it so that the kernel ends one at once: workers that
-  take nothing more would keep all they have, and a service that grows slowly would meet the limit of the container. That write waits until enough is free. What the workers have is read before and after what is left, and
+  largest process. What the groups have of files and their names does not count in any of this, because the kernel gives it back: it is part of what is left. If less is
+  left than what is kept for the service, workers that take nothing more would keep all they have, and a service that grows slowly would meet the limit of the
+  container. So the starter then kills the worker whose group has most, and says `memory` with that number. In `common` it is the process that has most by its own numbers. It kills no other
+  while one is still ending, and none if the largest is that of another starter, which sees the same. The kernel would end one after the other until the memory of the first is back, so the limit of all stays as it was meanwhile. What the workers have is read before and after what is left, and
   again if the two differ by more than 8 MiB, up to four times; then the smaller one counts, so that a worker gains nothing by taking and giving back all the time. `memory.swap.max` is half of all, `pids.max` 16 more than the starter allows. `memory.oom.group` stays 0 in them, and that of
   the container does not count for a limit further in. Between two looks the service can take what is kept for it, 1/32. If it takes more at
   once while the workers are at their limit, the group above is full, and the kernel chooses among all as without groups.

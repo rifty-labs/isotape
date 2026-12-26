@@ -1559,8 +1559,9 @@ resort below can come first. Two things outside the worker process are a last re
 
 - **Linux ends worker processes before every other program,** the largest first, and as a rule your service stays, if
   its own `oom_score_adj` is 0 or less, as is usual. The runs in the process resolve `'lost'`.
-- **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. The
-  reason says "short of memory".
+- **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
+  [memory groups](memory.md#a-memory-group-for-each-worker-process) also the one that has most, if your service needs the
+  last 16 to 256 MiB. The reason says "short of memory".
 
 What you have to know:
 

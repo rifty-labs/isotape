@@ -372,7 +372,7 @@ function shortOfMemory(bytes: number): string {
   const isMac = process.platform === "darwin";
   return (
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
-    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${isMac ? "" : ", or the most of all worker processes"}. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );
