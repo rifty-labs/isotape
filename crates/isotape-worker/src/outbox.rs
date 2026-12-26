@@ -86,10 +86,6 @@ impl Message {
 
     /// Writes the current frame, or what is left of it. False if the pipe is full.
     fn write_frame(&mut self, mut pipe: &File) -> io::Result<bool> {
-        if self.body.len() <= MAX_PAYLOAD {
-            // This is all of it, and next to nothing. Whoever has read it may send the next run at once.
-            self.part = None;
-        }
         let rest = &self.body[self.before..];
         let payload = &rest[..rest.len().min(MAX_PAYLOAD)];
         // All headers of a message are the same but for this.
@@ -136,7 +132,8 @@ impl Outbox {
         self.send_last(kind, id, body, None);
     }
 
-    /// The same. `part`: that of the run, if this is its last message. Is dropped when that is out.
+    /// The same. `part`: that of the run, if this is its last message. It is dropped when that is out and its memory is free: with a part,
+    /// nothing of that stays with the caller.
     pub fn send_last(&self, kind: Kind, id: u32, body: &mut Vec<u8>, part: Option<Part>) {
         let mut message = Message::new(kind, id, std::mem::take(body));
         message.part = part;
@@ -156,7 +153,9 @@ impl Outbox {
         if lanes.is_empty() {
             // A message without a body also looks as if it were out before anything of it has gone.
             if self.write(&mut message) && message.is_out() {
-                *memory = message.body;
+                if message.part.is_none() {
+                    *memory = message.body;
+                }
                 return;
             }
             self.filled.notify_one();

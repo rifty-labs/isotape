@@ -166,36 +166,32 @@ pub trait Outlet: Send + Sync + 'static {
     /// [`ended`](Self::ended) has not returned yet.
     fn back(&self) {}
 
-    /// The next message of the run is its last: [`back`](Self::back) if [`ended`](Self::ended) has said that the thread goes on, and else
-    /// `ended`. Not for a run that is lost.
+    /// Comes in place of [`ended`](Self::ended) if this is the last message of the run: `back` does not follow.
     ///
-    /// `part`: what the run may take of the [memory of the process](crate::bound_process). Until you drop it, its messages count as memory of
-    /// this run. Those can be large. So keep it until the last one has left the process. After that drop it soon: the next run has a part of
-    /// its own. If you do nothing here, it is dropped before that message.
+    /// `part`: what the run may take of the [memory of the process](crate::bound_process). Until you drop it, its messages count as memory
+    /// of this run. Those can be large, and a short one can have a lot of memory too: that of a `Vec` is its capacity. So keep the part
+    /// until the last message has left the process and its memory is free. After that drop it soon: the next run has a part of its own.
+    ///
+    /// If you do not write this method, the part is dropped before the message. A run whose thread is lost keeps its part for good, and its
+    /// end comes with `ended`.
     ///
     /// ```
-    /// use std::sync::{Mutex, mpsc};
+    /// use std::sync::mpsc;
     ///
     /// use isotape_core::{Lost, Outlet, Part, Program};
     ///
-    /// /// Gives the last message to the thread that writes, and the part with it.
-    /// struct Line {
-    ///     writer: mpsc::Sender<(Vec<u8>, Option<Part>)>,
-    ///     part: Mutex<Option<Part>>,
-    /// }
+    /// /// Gives the messages to the thread that writes, and the part with the last one.
+    /// struct Line(mpsc::Sender<(Vec<u8>, Option<Part>)>);
     ///
     /// impl Outlet for Line {
-    ///     fn last(&self, part: Part) {
-    ///         *self.part.lock().unwrap() = Some(part);
-    ///     }
     ///     fn ended(&self, body: Vec<u8>) {
-    ///         // None if the thread goes on: then it comes before `back`.
-    ///         let part = self.part.lock().unwrap().take();
-    ///         self.writer.send((body, part)).unwrap();
+    ///         self.0.send((body, None)).unwrap();
     ///     }
-    ///     fn back(&self) {
-    ///         let part = self.part.lock().unwrap().take();
-    ///         self.writer.send((Vec::new(), part)).unwrap();
+    ///     fn ended_with(&self, body: Vec<u8>, part: Part) {
+    ///         self.0.send((body, Some(part))).unwrap();
+    ///     }
+    ///     fn back_with(&self, part: Part) {
+    ///         self.0.send((Vec::new(), Some(part))).unwrap();
     ///     }
     /// #   fn call(&self, _: u32, _: &mut Vec<u8>) {}
     /// #   fn leaving(&self, _: Lost) {}
@@ -204,8 +200,7 @@ pub trait Outlet: Send + Sync + 'static {
     /// }
     ///
     /// let (writer, messages) = mpsc::channel();
-    /// let part = Mutex::default();
-    /// isotape_core::start(Program::new("export default 'x'.repeat(1e6)"), Line { writer, part })?;
+    /// isotape_core::start(Program::new("export default 'x'.repeat(1e6)"), Line(writer))?;
     /// let (body, part) = messages.recv()?;
     /// assert!(body.len() > 1_000_000);
     /// // Here `body` is written to the pipe. After that:
@@ -213,8 +208,16 @@ pub trait Outlet: Send + Sync + 'static {
     /// drop(part);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    fn last(&self, part: Part) {
+    fn ended_with(&self, body: Vec<u8>, part: Part) {
         drop(part);
+        self.ended(body);
+    }
+
+    /// Comes in place of [`back`](Self::back), which is always the last message of its run. Can come while [`ended`](Self::ended) has not
+    /// returned yet: then keep `part` until that message is out too. For the rest see [`ended_with`](Self::ended_with).
+    fn back_with(&self, part: Part) {
+        drop(part);
+        self.back();
     }
 
     /// The input or an answer is not what the protocol says. That is a bug in the service, not of
@@ -572,10 +575,11 @@ impl Running {
             // to go to another process.
             watchdog::say_news_of_addresses(self);
             self.claim.release();
-            if is_last {
-                self.hand_on_the_part();
+            let part = if is_last { self.place.hand_on() } else { None };
+            match part {
+                Some(part) => self.outlet.ended_with(body, part),
+                None => self.outlet.ended(body),
             }
-            self.outlet.ended(body);
         });
     }
 
@@ -585,16 +589,11 @@ impl Running {
             malloc::uncounted(|| {
                 // As at the end. Its thread went on after that, and can have used them up.
                 watchdog::say_news_of_addresses(self);
-                self.hand_on_the_part();
-                self.outlet.back();
+                match self.place.hand_on() {
+                    Some(part) => self.outlet.back_with(part),
+                    None => self.outlet.back(),
+                }
             });
-        }
-    }
-
-    /// Before the last message.
-    fn hand_on_the_part(&self) {
-        if let Some(part) = self.place.hand_on() {
-            self.outlet.last(part);
         }
     }
 
@@ -2614,14 +2613,14 @@ pub(crate) mod tests {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
             fn leaving(&self, _: Lost) {}
             fn worn_out(&self, _: u32) {}
-            fn last(&self, part: Part) {
-                self.0.send(("last", Some(part))).unwrap();
-            }
             fn ended(&self, _: Vec<u8>) {
                 self.0.send(("ended", None)).unwrap();
             }
-            fn back(&self) {
-                self.0.send(("back", None)).unwrap();
+            fn ended_with(&self, _: Vec<u8>, part: Part) {
+                self.0.send(("ended with", Some(part))).unwrap();
+            }
+            fn back_with(&self, part: Part) {
+                self.0.send(("back with", Some(part))).unwrap();
             }
             fn broken(&self, violation: Violation) -> ! {
                 panic!("{violation}")
@@ -2642,12 +2641,14 @@ pub(crate) mod tests {
             let said: Vec<Said> = hears.iter().collect();
             let order: Vec<_> = said.iter().map(|(what, _)| *what).collect();
             let expected: &[_] = if goes_on {
-                &["ended", "last", "back"]
+                &["ended", "back with"]
             } else {
-                &["last", "ended"]
+                &["ended with"]
             };
             assert_eq!(order, expected);
             assert_eq!(process::places().0, 1, "also if the run itself is gone");
+            // The addresses are shared among those that are at work, and this one takes none any more.
+            assert_eq!(process::runs(), 0);
             drop(said);
             assert_eq!(process::places(), (0, 0));
         }
@@ -2687,7 +2688,7 @@ pub(crate) mod tests {
         drop(start(program, Held(says)).unwrap());
         let held: Vec<_> = hears.iter().collect();
         assert_eq!(held.len(), 21);
-        assert!(held[20] - held[0] < 900 * 1024, "{held:?}");
+        assert!(held[20] < held[0] + 900 * 1024, "{held:?}");
     }
 
     #[test]

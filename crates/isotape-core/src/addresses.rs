@@ -1049,13 +1049,7 @@ pub(crate) mod tests {
             fn ended(&self, _: Vec<u8>) {
                 self.0.0.send("ended".into()).unwrap();
             }
-            fn last(&self, part: Part) {
-                assert_eq!(process::runs(), 1);
-                self.0.0.send("last".into()).unwrap();
-                drop(part);
-            }
-            fn back(&self) {
-                assert_eq!(process::runs(), 0);
+            fn back_with(&self, _: Part) {
                 self.0.0.send("back".into()).unwrap();
             }
             fn broken(&self, violation: Violation) -> ! {
@@ -1074,7 +1068,6 @@ pub(crate) mod tests {
             malloc::without_room(&run.control.memory, || run.say_back_if_awaited());
         });
         assert_eq!(said.recv().unwrap(), "worn out by 0");
-        assert_eq!(said.recv().unwrap(), "last");
         assert_eq!(said.recv().unwrap(), "back");
     }
 

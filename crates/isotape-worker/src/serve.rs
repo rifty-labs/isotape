@@ -139,16 +139,20 @@ impl Outlet for Line {
         }
     }
 
-    fn last(&self, part: Part) {
-        self.0.last(part);
+    fn ended(&self, body: Vec<u8>) {
+        self.0.ended(body, None);
     }
 
-    fn ended(&self, body: Vec<u8>) {
-        self.0.ended(body);
+    fn ended_with(&self, body: Vec<u8>, part: Part) {
+        self.0.ended(body, Some(part));
     }
 
     fn back(&self) {
-        self.0.back();
+        self.0.back(None);
+    }
+
+    fn back_with(&self, part: Part) {
+        self.0.back(Some(part));
     }
 
     fn broken(&self, violation: Violation) -> ! {

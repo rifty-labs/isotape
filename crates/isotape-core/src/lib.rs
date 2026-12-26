@@ -169,6 +169,8 @@ pub use outcome::GuestError;
 pub use pages::{javascript_code, javascript_code_reserved};
 #[doc(hidden)]
 pub use process::bound_process_at;
+#[doc(hidden)]
+pub use process::places;
 pub use process::{Part, bound_process};
 pub use program::{Answer, Answered, Input, Program};
 #[doc(hidden)]

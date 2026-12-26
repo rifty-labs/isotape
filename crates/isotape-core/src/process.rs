@@ -171,6 +171,8 @@ static IS_BOUND: AtomicBool = AtomicBool::new(false);
 
 /// The runs that are here, and what their [`Limits`] let them have, added up. See [`Place`].
 static RUNS: AtomicUsize = AtomicUsize::new(0);
+/// Those of them that can still take something here. The others have ended, and only their last message is on its way.
+static AT_WORK: AtomicUsize = AtomicUsize::new(0);
 static LIMITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Isolates whose program has ended. For a moment it can be one too few: the isolate can be gone before [`one_leaves`] is through.
@@ -257,7 +259,7 @@ pub(crate) fn first_look(now: Instant) -> Option<Instant> {
 /// One run, or a setup, that this process was given: its part of the bound.
 ///
 /// It is the service that sends runs, and it sends another one in the place of this one as soon as it may. So the part is
-/// here for as long as the service counts the run: until it has read its end, or, if the end said that something of it stays, that
+/// here for as long as the service counts the run: until its end has gone out, or, if the end says that something of it stays, that
 /// the thread is [back](crate::Outlet::back). A program can neither have more than one nor keep it longer.
 pub(crate) struct Place {
     limits: usize,
@@ -266,7 +268,7 @@ pub(crate) struct Place {
 }
 
 /// What a run may take of the [memory of the process](crate::bound_process), after its program has ended. See
-/// [`Outlet::last`](crate::Outlet::last). It is over when this is dropped.
+/// [`Outlet::ended_with`](crate::Outlet::ended_with). It is over when this is dropped.
 #[derive(Debug)]
 pub struct Part {
     limits: usize,
@@ -297,6 +299,7 @@ impl Place {
         LIMITS.fetch_add(limits, Ordering::Relaxed);
         // Whoever sees the run has to see its limits.
         RUNS.fetch_add(1, Ordering::Release);
+        AT_WORK.fetch_add(1, Ordering::Relaxed);
         Self {
             limits,
             is_over: AtomicBool::new(false),
@@ -305,8 +308,12 @@ impl Place {
 
     /// Another one may come in its place when this is dropped. `None` if somebody has it already.
     pub(crate) fn hand_on(&self) -> Option<Part> {
+        if self.is_over.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        AT_WORK.fetch_sub(1, Ordering::Relaxed);
         let limits = self.limits;
-        (!self.is_over.swap(true, Ordering::Relaxed)).then(|| Part { limits })
+        Some(Part { limits })
     }
 }
 
@@ -317,14 +324,14 @@ impl Drop for Place {
     }
 }
 
-/// How many runs are here now, and setups.
+/// How many runs are at work here now, and setups.
 pub(crate) fn runs() -> usize {
-    RUNS.load(Ordering::Relaxed)
+    AT_WORK.load(Ordering::Relaxed)
 }
 
 /// How many runs have a part of the bound, and their limits together.
-#[cfg(test)]
-pub(crate) fn places() -> (usize, usize) {
+#[doc(hidden)]
+pub fn places() -> (usize, usize) {
     (RUNS.load(Ordering::Relaxed), LIMITS.load(Ordering::Relaxed))
 }
 

@@ -519,19 +519,20 @@ impl<S: Source> Encoder<'_, S> {
         Ok(())
     }
 
-    /// A `Vec` that is full doubles. For a large message that would be up to twice what the limit
-    /// allows, so from here on it never gets more than the rest of the value can fill, and the source hears of it.
+    /// A `Vec` that is full doubles. So does this one, but it never gets more than the rest of the value can fill: that would be up to
+    /// twice what the limit allows. And the source hears of it.
     fn keep_room(&mut self, content: usize) {
-        /// 1,024 calls of this size, the most that can wait together, are no large part of what V8 may hold for a program.
+        /// 1,024 calls of this size, the most that a service lets wait together, are no large part of what V8 may hold for a program.
         const LARGE: usize = 16 << 10;
         /// What a tag, a number, the padding and [`ENDED_TAIL`] take at most.
         const HEAD: usize = 1 + 5 + (ALIGNMENT - 1) + ENDED_TAIL;
         /// For small values that follow a large one. Without it the first of them would double the message.
         const SPARE: usize = 1024;
         let next = content + HEAD;
-        let size = self.message.len();
-        if size + next > LARGE && self.message.capacity() - size < next {
-            let bytes = size.max(content + SPARE).min(self.room as usize + next);
+        let (size, capacity) = (self.message.len(), self.message.capacity());
+        if size + next > LARGE && capacity - size < next {
+            let doubled = 2 * capacity - size;
+            let bytes = doubled.max(content + SPARE).min(self.room as usize + next);
             self.source.make_room(self.message, bytes);
         }
     }
