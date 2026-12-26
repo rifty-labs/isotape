@@ -443,6 +443,49 @@ test("a new call after a repair sees the new file even while another still reads
   assert.equal(opens, 2);
 });
 
+test("a completed repair is visible to its waiting reader before another worker writes", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  truncateSync(file, 100);
+  const { writing, proceed } = pauseWrite(t);
+  const repair = prepare();
+  await writing.promise;
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { open } = files;
+  let hold = true;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path === file && hold) {
+      hold = false;
+      paused.resolve();
+      await resume.promise;
+    }
+    return handle;
+  });
+  const old = prepare();
+  await paused.promise;
+  proceed.resolve();
+  assert.equal(await repair, "set up");
+  writeFileSync(program, "new worker");
+  const began = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Prepared>();
+  const replacement = service.get(readPrepareOptions({ trustedCode: "one" }), () => {
+    began.resolve();
+    return finish.promise;
+  });
+  await began.promise;
+  resume.resolve();
+  // The old reader can use the completed repair without waiting for the new worker.
+  assert.equal(await old, "kept");
+  finish.resolve({ bytes, output });
+  await replacement;
+  assert.equal(await prepare(), "kept");
+});
+
 test("a read that spans the whole repair after a worker update uses the repaired file", time, async (t) => {
   const { directory, program, start, get } = keeper(t);
   const service = start();

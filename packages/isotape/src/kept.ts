@@ -101,15 +101,13 @@ export class Keeper {
         const { writes } = pending;
         const found = await this.#find(file, key, worker);
         if (found !== undefined) return found;
-        // A file system can accept writes but fail every read. Wait for just one equal setup
-        // in that case, or every caller would have to wait for all those ahead of it.
-        if (!waited && pending.making !== undefined) {
-          // A previous worker's setup says nothing about this one.
-          if ((await pending.making) !== worker) continue;
-          waited = true;
-        }
-        // Only a new file warrants another look.
+        // Read a replacement before waiting for a setup that might replace it again for another worker.
+        if (pending.writes !== writes) continue;
+        // Writes can succeed while every read fails. Wait for only one setup of this worker.
+        if (waited || pending.making === undefined) break;
+        if ((await pending.making) !== worker) continue;
         if (pending.writes === writes) break;
+        waited = true;
       }
       const made = this.#make(directory, file, key, worker, setUp);
       ours = made.then(
