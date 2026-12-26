@@ -973,7 +973,7 @@ has to cover swap too, or they can fill that.
 
 On Linux let isotape divide that limit too, so that a full one costs a worker process and not your service: `Delegate=yes`
 for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
-others](memory.md#a-memory-group-for-each-worker-process).
+others](memory.md#a-memory-group-for-each-worker-process). It does so only if the limit covers swap, as above, or the machine has none.
 
 An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more than a warning. So look before
 you rely on it: in the container, `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944

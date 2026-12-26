@@ -1224,8 +1224,8 @@ process are that last resort, and no limit to plan with.
 ### A memory group for each worker process
 
 Most of what is said above has one cause: your service and all worker processes share one memory limit, so when it is
-reached Linux may end any of them. **Where your system lets it, isotape gives each worker process a memory group (cgroup
-v2) of its own, and all of them together another one.** Then a full machine or container costs worker processes and not your
+reached Linux may end any of them. **Where your system lets it, and no swap can be used, isotape gives each worker process a memory
+group (cgroup v2) of its own, and all of them together another one.** Then a full machine or container costs worker processes and not your
 service, and a process that takes all it can costs no other. On a Mac there is no such thing.
 
 What it changes, tried with 500 MiB for a service that takes new memory all the time, a second process with 60 MiB, and one that
@@ -1247,24 +1247,43 @@ with files in memory:
 
 A service that takes much more at once than that can still end, see the end of this section.
 
-**Whether you have it:** if not, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with the reason.
-Programs run all the same, as described above. If you can live with that, start Node with
+**Who gets them:** without a setting of yours hardly anybody. It takes two things: your service may divide its group, and Linux may
+move nothing of it to swap.
+
+| How your service runs | Groups | What brings them |
+|---|---|---|
+| `docker run --memory 6g` | no: the container may not divide its group, and may use as much swap again | `--memory 6g --memory-swap 6g --security-opt writable-cgroups=true` |
+| Podman, the same | no, for the same two reasons | `--memory 6g --memory-swap 6g --security-opt unmask=/sys/fs/cgroup` |
+| a systemd unit with `MemoryMax=` only | no, for the same two reasons | `Delegate=yes` and `MemorySwapMax=0` |
+| by hand on a machine, with swap or without | no: nobody has said that it may divide its group | the line "by hand" below |
+| Kubernetes | no: a container may not divide its group. Swap is off, unless somebody has allowed it on the node (`LimitedSwap`) | a setting of the node, see below |
+
+On a machine without any swap the first of the two is enough. Swap that lies in memory, such as zram, counts as swap.
+
+**Why none beside swap:** a full container goes on there, because Linux moves memory to the disk. With groups a process met its limit
+instead: we saw an honest one end in 3 of 24 tries with Linux 7.0, and in none without groups. A service that has to answer fast is better off
+without swap in any case: two tenants that take all they may, and pass no limit, can have much of your service moved to the disk, and
+it becomes slow for as long as they like. isotape looks when an `Isotape` starts its first process. If swap is switched on
+later, worker processes use none of it.
+
+**Whether you have them:** if not, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing and what to do
+about it. Programs run all the same, as described above. If you can live with that, start Node with
 `--disable-warning=ISOTAPE_NO_MEMORY_GROUPS`.
 
 **What to change:**
 
-- **systemd:** `Delegate=yes` in the `[Service]` part of the unit, and no `ProtectControlGroups=yes`. Keep `MemoryMax=`,
-  `MemorySwapMax=` and `OOMPolicy=continue`.
+- **systemd:** `Delegate=yes` and `MemorySwapMax=0` in the `[Service]` part of the unit, and no `ProtectControlGroups=yes`. Keep
+  `MemoryMax=` and `OOMPolicy=continue`.
 - **Docker, from version 28 on:** `--security-opt writable-cgroups=true`. It lets the container divide its own group, and
-  not change its limits.
-- **Podman:** `--security-opt unmask=/sys/fs/cgroup`.
+  not change its limits. And `--memory-swap` with the same number as `--memory`: that is no swap.
+- **Podman:** `--security-opt unmask=/sys/fs/cgroup`, and `--memory-swap` as for Docker.
 - **Kubernetes:** the runtime of the node has to allow it. With containerd that is `cgroup_writable = true` for a runtime in
   its configuration, and a `RuntimeClass` for it, which your pod names; [Google's
   cloud](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/writable-cgroups) has a setting for it. The container
   has to run as root: with `runAsUser` it was refused when we tried it, with containerd 2.3.4. A [field of the pod
   itself](https://www.kubernetes.dev/resources/keps/5474/) is planned.
 - **By hand, on a machine with systemd:**
-  `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes "$(command -v node)" service.js`.
+  `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes -p MemorySwapMax=0 "$(command -v node)" service.js`.
 
 A unit of a user's own systemd (`systemctl --user`, `systemd-run --user`) gets none, also with `Delegate=yes`: systemd
 does not say there which groups it has handed down (tried with version 255).
@@ -1294,18 +1313,7 @@ When they come within the same distance of that, each may still take half of wha
 more ends, and not a larger one beside it. If your service grows into that part, isotape ends the worker process that has most, also one that takes nothing
 more, and the next one only when that did not help. What Linux keeps of files and of their names counts as left here,
 because it gives that back when it is needed. Not the names of what is open, such as sockets: those it
-cannot give back. If the container may use swap, Linux moves memory there first, and isotape ends a process for your service only when no
-swap is left. One that takes all it can meets its limit there too before memory and swap are full. What a
-process with half of all has stays in memory, and then Linux moves that of others, also of your service.
-
-**If the container may use swap, forbid it for a service that has to answer fast:** `MemorySwapMax=0` for systemd, or
-`--memory-swap` with the same number as `--memory` for Docker. With swap,
-
-- two tenants that take all they may, and pass no limit, can have much of your service moved to the disk, and it becomes slow for as long as they like;
-- a process may have up to half of all on the disk beside what it has in memory, as long as memory is not short. The number in "It wanted
-  more memory than one process may have here now" is then only what it could have in memory;
-- the groups do less if the machine has `vm.swappiness=0`. Linux moves nothing of a container to the disk then, but isotape counts the free swap
-  as left. So it ends no process for a service that grows, and in a full container Linux chooses among all, as without groups ([#442](https://github.com/rifty-labs/isotape/issues/442)).
+cannot give back.
 
 **What else there is to know:**
 

@@ -41,6 +41,16 @@ const OF_SYSTEMD: &str = ".control";
 /// What the groups are for. The kernel calls them controllers.
 const KINDS: [&str; 2] = ["memory", "pids"];
 
+/// What to do, for people, where the service may not divide its group.
+const TO_DIVIDE: &str = "allow it, with `Delegate=yes` and no `ProtectControlGroups=yes` in a systemd unit, `--security-opt writable-cgroups=true` for Docker, \
+    or `--security-opt unmask=/sys/fs/cgroup` for Podman";
+/// The same where it is not the only one there.
+const APART: &str =
+    "start it in a group of its own, such as a systemd unit or a container for nothing else";
+/// The same where there may be swap.
+const NO_SWAP: &str = "Linux may use swap for this service, and beside swap isotape makes no such groups: \
+    allow none, with `MemorySwapMax=0` in a systemd unit, or `--memory-swap` with the same number as `--memory` for Docker and Podman";
+
 /// So many more threads than the starter lets a worker have: it is to see one that has too many, and end it.
 const THREADS_TO_BE_SEEN: u64 = 16;
 
@@ -104,13 +114,8 @@ struct Group {
     folder: PathBuf,
     has: Has,
     limit: File,
-    /// None if this kernel does not count what is on the disk.
-    swap: Option<File>,
-    /// What was last set for memory, and for the disk.
+    /// What was last set.
     set: Option<u64>,
-    set_for_swap: Option<u64>,
-    /// So much it could have on the disk beside what it could in memory, if memory was short and there was swap. Else 0.
-    may_have_on_disk: u64,
     /// What it had at the last look. None if that could not be read: then its limit stays.
     had: Option<Had>,
 }
@@ -119,8 +124,6 @@ struct Had {
     bytes: u64,
     /// Some of it may be files: it has little, and nobody looked.
     is_with_files: bool,
-    /// What it has moved there. 0 if that does not count now, or if this kernel does not say.
-    on_disk: u64,
 }
 
 /// Where a worker is to start.
@@ -183,7 +186,7 @@ impl WorkerGroups {
     fn next_of_its_own(&mut self) -> io::Result<Place> {
         // It was told when that happened.
         let keeper = self.keeper.as_mut().ok_or_else(gone)?;
-        let (number, [entry, limit], swap) = keeper.next()?;
+        let (number, [entry, limit]) = keeper.next()?;
         let folder = self.layout.workers.join(name(&keeper.name, number));
         let has = Has::open(&folder).inspect_err(|_| {
             let _ = keeper.say(REMOVE, number);
@@ -195,10 +198,7 @@ impl WorkerGroups {
                 folder,
                 has,
                 limit,
-                swap,
                 set: None,
-                set_for_swap: None,
-                may_have_on_disk: 0,
                 had: None,
             })),
         })
@@ -233,7 +233,7 @@ impl WorkerGroups {
             lines.any(|(what, times)| what == "oom" && times != "0")
         });
         self.remove(&group);
-        (group.set.filter(|_| was_full)).map(|in_memory| in_memory + group.may_have_on_disk)
+        group.set.filter(|_| was_full)
     }
 
     /// If the keeper is gone the group stays, empty, until a next starter comes.
@@ -271,20 +271,15 @@ impl WorkerGroups {
                     Ok(Had {
                         bytes: all,
                         is_with_files: true,
-                        on_disk: 0,
                     })
                 }
-                _ => group.has.kept().and_then(|kept| {
+                _ => group.has.kept().map(|kept| {
                     of_large += kept.bytes;
                     files = files.saturating_sub(kept.files);
-                    Ok(Had {
+                    Had {
                         bytes: kept.bytes,
                         is_with_files: false,
-                        on_disk: match limits.is_with_disk() {
-                            true => group.on_disk()?,
-                            false => 0,
-                        },
-                    })
+                    }
                 }),
             };
             group.had = match had {
@@ -343,11 +338,8 @@ impl WorkerGroups {
                     true => had.bytes.saturating_sub(files),
                     false => had.bytes,
                 };
-                let mut limit = limits.for_one(least, had.on_disk, all.saturating_sub(least));
-                limit.in_memory = limit.in_memory.max(had.bytes);
-                // Half of all as long as memory is not short.
-                let on_disk = limit.more_on_disk.map(|more| had.on_disk + more);
-                done = done.and(group.allow(least, limit.in_memory, on_disk, limits.most));
+                let limit = limits.for_one(least, all.saturating_sub(least));
+                done = done.and(group.allow(least, limit.max(had.bytes)));
             }
         }
         done
@@ -409,38 +401,15 @@ impl Group {
         events.is_ok_and(|events| events.lines().any(|line| line == "populated 0"))
     }
 
-    /// It is asked for only when memory is short and there is swap, so no file stays open for it.
-    fn on_disk(&self) -> io::Result<u64> {
-        if self.swap.is_none() {
-            return Ok(0);
-        }
-        let bytes = fs::read_to_string(self.folder.join("memory.swap.current"))?;
-        bytes.trim().parse().map_err(io::Error::other)
-    }
-
-    /// So much in memory, and so much on the disk: `most` if None. `has`: what it has in memory.
-    fn allow(&mut self, has: u64, bytes: u64, disk: Option<u64>, most: u64) -> io::Result<()> {
-        // What it cannot keep in memory it may not move to the disk without a bound either.
-        let on_disk = self.swap.as_ref().map(|_| disk.unwrap_or(most));
-        let beside_memory = on_disk.and(disk).unwrap_or(0);
-        let is_new = self.set != Some(bytes)
-            || self.set_for_swap != on_disk
-            || self.may_have_on_disk != beside_memory;
+    /// `has`: what it has, but for files.
+    fn allow(&mut self, has: u64, bytes: u64) -> io::Result<()> {
         // What it could have when it ended is told to the service, which may take a while. Its memory is back by then.
-        if !is_new || self.set.is_some() && has <= STILL && self.is_empty() {
+        let is_over = || self.set.is_some() && has <= STILL && self.is_empty();
+        if self.set == Some(bytes) || is_over() {
             return Ok(());
         }
-        if self.set != Some(bytes) {
-            put(&self.limit, bytes)?;
-            self.set = Some(bytes);
-        }
-        self.may_have_on_disk = beside_memory;
-        if let (Some(swap), Some(on_disk)) = (&self.swap, on_disk)
-            && self.set_for_swap != Some(on_disk)
-        {
-            put(swap, on_disk)?;
-            self.set_for_swap = Some(on_disk);
-        }
+        put(&self.limit, bytes)?;
+        self.set = Some(bytes);
         Ok(())
     }
 }
@@ -483,8 +452,6 @@ struct Layout {
 struct Above {
     most: Again,
     has: Has,
-    /// What it may have on the disk and has there. None if this kernel does not count it.
-    swap: Option<(Again, Again)>,
 }
 
 /// What a group has.
@@ -546,6 +513,14 @@ impl Again {
 
 impl Layout {
     fn new(system: &Groups<'_>, service: u32) -> Result<Self, String> {
+        // It may move what a worker has to a disk, and goes on where the groups would cost a run. So then there are none.
+        if may_swap(system) {
+            let other = Site::find(system).and_then(|site| site.is_laid_out(service));
+            return Err(match other {
+                Ok(_) => NO_SWAP.into(),
+                Err(other) => format!("two things are missing. 1. {other}. 2. {NO_SWAP}"),
+            });
+        }
         let first = Site::find(system)?;
         let lock = File::open(&first.root).map_err(|error| cannot(&first.root, &error))?;
         // Another starter may do the same right now. It needs a moment for it.
@@ -583,6 +558,11 @@ impl Layout {
             _ => {}
         }
         remove_left_behind(&workers)?;
+        // None can be used here now. Were it switched on later, the limits would not count what is there.
+        match fs::write(workers.join("memory.swap.max"), "0") {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         let mut repeated = Vec::new();
         if site.leaf.is_none() {
             for name in ["memory.max", "memory.high"] {
@@ -599,10 +579,7 @@ impl Layout {
         for group in &site.above {
             if let Some(most) = Again::open_if_there(&group.join("memory.max"))? {
                 let has = Has::open(group)?;
-                let most_there = Again::open_if_there(&group.join("memory.swap.max"))?;
-                let has_there = Again::open_if_there(&group.join("memory.swap.current"))?;
-                let swap = most_there.zip(has_there);
-                above.push(Above { most, has, swap });
+                above.push(Above { most, has });
             }
         }
         Ok(Self {
@@ -700,12 +677,7 @@ impl Layout {
             open,
             is_steady,
         });
-        let limits = Limits::new(&all, have.bytes, None);
-        if limits.is_room(have.bytes) {
-            return Ok(Now { have, limits });
-        }
-        let swap = self.swap_left()?;
-        let limits = Limits::new(&all, have.bytes, swap);
+        let limits = Limits::new(&all, have.bytes);
         Ok(Now { have, limits })
     }
 
@@ -731,32 +703,6 @@ impl Layout {
         let pause = OPEN_FOR.max(begun.elapsed() * OPEN_FOR_TIMES);
         self.open = Some((Instant::now() + pause, bytes));
         bytes
-    }
-
-    /// What the kernel can still move to the disk of a group so far in, or of the machine if that is 0: no more than each one around it
-    /// may have there. What is in memory at the same time counts there, and not here once more: while the kernel
-    /// moves much there would seem to be too little left, and the largest worker would end for it. None if it may never move anything
-    /// there, which is not the same as when it is full.
-    fn swap_left(&mut self) -> io::Result<Option<u64>> {
-        let machine = self.machine.read()?.as_bytes();
-        let says = |name| number(machine, name).unwrap_or(0);
-        if says("SwapTotal") == 0 {
-            return Ok(None);
-        }
-        let mut left = says("SwapFree") + says("SwapCached");
-        for group in &mut self.above {
-            if let Some((most, has)) = &mut group.swap
-                && let Some(most) = limit_in(most.read()?)
-            {
-                if most == 0 {
-                    return Ok(None);
-                }
-                let has: u64 = has.read()?.trim().parse().map_err(io::Error::other)?;
-                let has = has.saturating_sub(group.has.kept()?.on_disk_too);
-                left = left.min(most.saturating_sub(has));
-            }
-        }
-        Ok(Some(left))
     }
 
     /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
@@ -798,12 +744,12 @@ impl Site {
             kinds.split(',').any(|kind| kind == "memory")
         });
         let Some(path) = of(&text).filter(|_| !is_old) else {
-            return Err("it has no cgroups v2 for memory".into());
+            return Err("it has no cgroups v2 for memory: use a system with those".into());
         };
         let group = system.root.join(path.trim_start_matches('/'));
         if path.contains("/..") || !group.join("cgroup.controllers").exists() {
             return Err(format!(
-                "its group is not to be seen in {}",
+                "its group is not to be seen in {}: let the service see it",
                 system.root.display()
             ));
         }
@@ -825,7 +771,7 @@ impl Site {
         }
         if !is_ours(&group, &path) {
             return Err(format!(
-                "nobody has said that this service may divide its group {path}"
+                "nobody has said that this service may divide its group {path}: {TO_DIVIDE}"
             ));
         }
         Ok(Self {
@@ -837,17 +783,26 @@ impl Site {
 
     /// Leaves everything as it was if it fails.
     fn lay_out(&self, service: u32) -> Result<(), String> {
+        if self.is_laid_out(service)? {
+            return Ok(());
+        }
+        let handed = hands_down(&self.root)?;
         let (of_service, workers) = (self.root.join(SERVICE), self.root.join(WORKERS));
-        let hands_down = |group: &Path| -> Result<Vec<String>, String> {
-            let kinds = fs::read_to_string(group.join("cgroup.subtree_control"));
-            let kinds = kinds.map_err(|error| cannot(group, &error))?;
-            Ok(kinds.split_whitespace().map(str::to_owned).collect())
-        };
+        self.divide(service, &of_service, &workers)
+            .inspect_err(|_| self.undo(&of_service, &workers, &handed))
+    }
+
+    /// Changes nothing. The error is why the group may not be divided.
+    fn is_laid_out(&self, service: u32) -> Result<bool, String> {
+        let workers = self.root.join(WORKERS);
         let has_all =
             |kinds: &[String]| KINDS.iter().all(|kind| kinds.iter().any(|one| one == kind));
         let handed = hands_down(&self.root)?;
         if workers.is_dir() && has_all(&handed) && has_all(&hands_down(&workers)?) {
-            return Ok(());
+            return Ok(true);
+        }
+        if let Err(error) = may_write(&self.root) {
+            return Err(format!("{}: {TO_DIVIDE}", cannot(&self.root, &error)));
         }
         // From here on it is about whether the group is only ours to divide.
         let there = fs::read_to_string(self.root.join("cgroup.controllers"));
@@ -855,11 +810,13 @@ impl Site {
         if let Some(kind) =
             (KINDS.iter()).find(|kind| there.split_whitespace().all(|one| one != **kind))
         {
-            return Err(format!("its group has no `{kind}` to hand down"));
+            return Err(format!(
+                "its group has no `{kind}` to hand down: let the groups around it hand that down"
+            ));
         }
         if let Some(kind) = handed.iter().find(|kind| !KINDS.contains(&kind.as_str())) {
             return Err(format!(
-                "somebody else divides its group already, and hands down `{kind}`"
+                "somebody else divides its group already, and hands down `{kind}`: {APART}"
             ));
         }
         for entry in fs::read_dir(&self.root).map_err(|error| cannot(&self.root, &error))? {
@@ -871,7 +828,7 @@ impl Site {
                 || self.leaf.as_ref() == Some(&name);
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !is_known {
                 return Err(format!(
-                    "somebody else divides its group already: it has a group `{}`",
+                    "somebody else divides its group already: it has a group `{}`: {APART}",
                     name.to_string_lossy()
                 ));
             }
@@ -879,12 +836,11 @@ impl Site {
         let all = processes(&self.root).map_err(|error| cannot(&self.root, &error))?;
         if let Some(stranger) = all.iter().find(|process| is_stranger(**process, service)) {
             return Err(format!(
-                "its group has a process that is neither above nor below the service: {}",
+                "its group has a process that is neither above nor below the service: {}: {APART}",
                 described(*stranger)
             ));
         }
-        self.divide(service, &of_service, &workers)
-            .inspect_err(|_| self.undo(&of_service, &workers, &handed))
+        Ok(false)
     }
 
     fn divide(&self, service: u32, of_service: &Path, workers: &Path) -> Result<(), String> {
@@ -946,6 +902,35 @@ impl Site {
             }
             let _ = fs::remove_dir(of_service);
         }
+    }
+}
+
+/// Whether the kernel may move what a worker has to a disk: not if there is no such place, or if a group around the service lets it have
+/// nothing there. What cannot be read counts as yes.
+fn may_swap(system: &Groups<'_>) -> bool {
+    let is_none = |group: &PathBuf| {
+        fs::read_to_string(group.join("memory.swap.max")).is_ok_and(|most| most.trim() == "0")
+    };
+    let has_none = |own: &String| groups(own, system.root).iter().any(is_none);
+    let about = fs::read(system.machine);
+    let is_off = about.is_ok_and(|about| number(&about, "SwapTotal") == Some(0));
+    !is_off && !own_groups(system.own).as_ref().is_ok_and(has_none)
+}
+
+/// What the group hands down.
+fn hands_down(group: &Path) -> Result<Vec<String>, String> {
+    let kinds = fs::read_to_string(group.join("cgroup.subtree_control"));
+    let kinds = kinds.map_err(|error| cannot(group, &error))?;
+    Ok(kinds.split_whitespace().map(str::to_owned).collect())
+}
+
+/// Not in a container that shows its groups for reading only.
+fn may_write(group: &Path) -> io::Result<()> {
+    let path = std::ffi::CString::new(group.as_os_str().as_bytes())?;
+    // SAFETY: the path ends with a zero.
+    match unsafe { libc::access(path.as_ptr(), libc::W_OK) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -1139,7 +1124,7 @@ impl Keeper {
     }
 
     /// The group that is ready, with its number, and has the next one made.
-    fn next(&mut self) -> io::Result<(u32, [File; 2], Option<File>)> {
+    fn next(&mut self) -> io::Result<(u32, [File; 2])> {
         let [is_there] = wait([self.socket.as_fd()], Some(PATIENCE))?;
         if !is_there {
             // It may still come. Then the next worker gets it, so nothing is asked for now.
@@ -1160,7 +1145,7 @@ impl Keeper {
         let _ = self.say(MAKE_ONE, 0);
         let mut files = files.into_iter().map(File::from);
         match (what, files.next().zip(files.next())) {
-            (MADE, Some((entry, limit))) => Ok((number, [entry, limit], files.next())),
+            (MADE, Some((entry, limit))) => Ok((number, [entry, limit])),
             // This process may have no more files open, so they are lost.
             (MADE, None) => {
                 let _ = self.say(REMOVE, number);
@@ -1280,8 +1265,11 @@ fn serve(folder: BorrowedFd<'_>, socket: &UnixStream, limits: &AtFirst, own: &st
             let sent = match make(folder, &name(own, last), limits) {
                 Ok(files) => {
                     made.push(last);
-                    let files: Vec<_> = files.iter().map(File::as_fd).collect();
-                    send_with(socket, &word(MADE, last), &files)
+                    send_with(
+                        socket,
+                        &word(MADE, last),
+                        &files.each_ref().map(File::as_fd),
+                    )
                 }
                 Err(error) => {
                     let number = error.raw_os_error().unwrap_or(libc::EIO) as u32;
@@ -1327,8 +1315,8 @@ fn serve(folder: BorrowedFd<'_>, socket: &UnixStream, limits: &AtFirst, own: &st
     }
 }
 
-/// Its `cgroup.procs`, `memory.max`, and `memory.swap.max` if this kernel counts what is on the disk.
-fn make(folder: BorrowedFd<'_>, name: &str, limits: &AtFirst) -> io::Result<Vec<File>> {
+/// Its `cgroup.procs` and `memory.max`.
+fn make(folder: BorrowedFd<'_>, name: &str, limits: &AtFirst) -> io::Result<[File; 2]> {
     let path = path_of(name);
     // SAFETY: the path ends with a zero.
     if unsafe { libc::mkdirat(folder.as_raw_fd(), path.as_ptr(), 0o755) } != 0 {
@@ -1338,16 +1326,7 @@ fn make(folder: BorrowedFd<'_>, name: &str, limits: &AtFirst) -> io::Result<Vec<
         let limit = open(folder, name, "memory.max")?;
         put(&limit, limits.memory)?;
         put(&open(folder, name, "pids.max")?, limits.threads)?;
-        let mut files = vec![open(folder, name, "cgroup.procs")?, limit];
-        match open(folder, name, "memory.swap.max") {
-            Ok(swap) => {
-                put(&swap, limits.memory)?;
-                files.push(swap);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        Ok(files)
+        Ok([open(folder, name, "cgroup.procs")?, limit])
     };
     fill().inspect_err(|_| {
         let _ = remove(folder, name);
@@ -1399,33 +1378,38 @@ mod tests {
         assert_eq!(name_of(other.id()), None);
     }
 
-    /// The keeper has written half of all there, which is not what a worker may have when the disk is full.
     #[test]
-    fn a_new_worker_gets_its_first_limits_also_if_they_are_nothing() {
-        let folder = std::env::temp_dir().join(format!("isotape-limits-{}", std::process::id()));
-        fs::create_dir(&folder).unwrap();
-        let file = |name: &str| {
-            fs::write(folder.join(name), "").unwrap();
-            to_write(&folder.join(name)).unwrap()
+    fn there_is_no_swap_only_where_that_is_sure() {
+        let root = std::env::temp_dir().join(format!("isotape-swap-{}", std::process::id()));
+        fs::create_dir_all(root.join("outer/inner")).unwrap();
+        let (own, machine) = (root.join("own"), root.join("meminfo"));
+        fs::write(&own, "0::/outer/inner\n").unwrap();
+        let may = || {
+            may_swap(&Groups {
+                own: &own,
+                root: &root,
+                machine: &machine,
+            })
         };
-        let mut group = Group {
-            number: 1,
-            limit: file("memory.max"),
-            swap: Some(file("memory.swap.max")),
-            has: {
-                file("memory.current");
-                file("memory.stat");
-                Has::open(&folder).unwrap()
-            },
-            folder: folder.clone(),
-            set: None,
-            set_for_swap: None,
-            may_have_on_disk: 0,
-            had: None,
-        };
-        group.allow(5, 7, Some(0), 100).unwrap();
-        let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
-        assert_eq!([read("memory.max"), read("memory.swap.max")], ["7", "0"]);
-        fs::remove_dir_all(&folder).unwrap();
+        assert!(may(), "nothing says how much there is");
+        for (about, expected) in [
+            ("MemTotal: 9 kB\n", true),
+            ("SwapTotal: 0 kB\n", false),
+            ("SwapTotal: 8 kB\nSwapFree: 0 kB\n", true),
+        ] {
+            fs::write(&machine, about).unwrap();
+            assert_eq!(may(), expected, "{about}");
+        }
+        for group in ["outer/inner", "outer"] {
+            let limit = root.join(group).join("memory.swap.max");
+            for (most, expected) in [("max\n", true), ("4096\n", true), ("0\n", false)] {
+                fs::write(&limit, most).unwrap();
+                assert_eq!(may(), expected, "{group} {most}");
+            }
+            fs::remove_file(&limit).unwrap();
+        }
+        fs::create_dir(root.join("outer/memory.swap.max")).unwrap();
+        assert!(may(), "what cannot be read may be a number");
+        fs::remove_dir_all(root).unwrap();
     }
 }

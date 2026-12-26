@@ -125,60 +125,36 @@ pub struct Limits {
     before_all: u64,
     /// What one may have and still count as one that has little.
     pub little: u64,
-    /// `before_all` without what could move to the disk.
-    in_memory: u64,
-    /// What could. None if nothing ever can, or if nobody has asked because so much is left.
-    swap: Option<u64>,
-}
-
-/// What one worker may have.
-#[derive(Debug, PartialEq)]
-pub struct One {
-    pub in_memory: u64,
-    /// So much more on the disk. None if nothing can ever move there, or if so much is left that it does not matter.
-    pub more_on_disk: Option<u64>,
 }
 
 impl Limits {
-    /// `all`: from [`Rest::see`]. `swap`: what the kernel could still move to the disk. Then a group is full all the time, as it would be
-    /// without this. Nobody has to end for it, and the workers may take as much more. Where it is full now that is `Some(0)`.
-    pub fn new(all: &[(u64, u64)], have: u64, swap: Option<u64>) -> Self {
+    /// `all`: from [`Rest::see`].
+    pub fn new(all: &[(u64, u64)], have: u64) -> Self {
         let little = all.iter().map(|(size, _)| margin(*size)).min().unwrap_or(0);
         let smallest = |of: &dyn Fn(u64, u64) -> u64| {
             let each = all.iter().map(|(size, left)| of(*size, *left));
             each.min().unwrap_or(0)
         };
-        let with_swap = |left: u64| left.saturating_add(swap.unwrap_or(0));
-        let for_all = smallest(&|size, left| with_swap(left).saturating_sub(margin(size)));
+        let for_all = smallest(&|size, left| left.saturating_sub(margin(size)));
         Self {
             for_all,
             most: smallest(&|size, _| size) / 2,
             is_too_much: for_all < have,
             with_an_eighth: smallest(&|size, left| left.saturating_sub(size / SHORT_PART)),
-            before_all: smallest(&|size, left| with_swap(left).saturating_sub(2 * margin(size))),
+            before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
             little,
-            in_memory: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
-            swap,
         }
     }
 
-    /// Whether there is so much more for all that it does not matter what of what they have is files, nor whether something could move to
-    /// the disk. If that was asked for, it does matter.
+    /// Whether there is so much more for all that it does not matter what of what they have is files. On each level: the smallest margin and
+    /// the least that is left may be those of two.
     pub fn is_room(&self, have: u64) -> bool {
-        self.swap.is_none() && have + 2 * self.little < self.for_all
+        have + self.little < self.before_all
     }
 
-    /// Whether what one has on the disk counts for [`Self::for_one`].
-    pub fn is_with_disk(&self) -> bool {
-        self.swap.is_some()
-    }
-
-    /// One that has so much in memory and on the disk, while the others have `others` in memory. Never less than it has: one that takes
-    /// nothing more goes on.
-    pub fn for_one(&self, has: u64, on_disk: u64, others: u64) -> One {
+    /// One that has so much, while the others have `others`. Never less than it has: one that takes nothing more goes on.
+    pub fn for_one(&self, has: u64, others: u64) -> u64 {
         let limit = self.most.max(self.with_an_eighth.saturating_sub(others));
-        // Else it could move what it has there, and take as much again at each look.
-        let limit = limit.saturating_sub(on_disk);
         // What an honest one has goes down and up again all the time. So near the limit of all each may still take half of what is left
         // until there.
         let half_way = has + self.for_all.saturating_sub(has + others) / 2;
@@ -189,23 +165,7 @@ impl Limits {
         } else {
             1
         };
-        let limit = has.max(limit - limit % step.max(1));
-        let Some(swap) = self.swap else {
-            return One {
-                in_memory: limit,
-                more_on_disk: None,
-            };
-        };
-        // What it may take more counts once: some of it in memory and the rest on the disk. Else it could fill both, and the machine or
-        // container with them, before it meets a limit. In memory it gets what is left there, and half of it in any case: with a limit
-        // at what it has the kernel might end it before anything has moved.
-        let more = limit - has;
-        let left = self.in_memory.saturating_sub(has + others);
-        let more_in_memory = more.min(left.max(more / 2).max(more.saturating_sub(swap)));
-        One {
-            in_memory: has + more_in_memory,
-            more_on_disk: Some(more - more_in_memory),
-        }
+        has.max(limit - limit % step.max(1))
     }
 }
 
@@ -298,9 +258,8 @@ mod tests {
                 for others in 0..=40 - service {
                     for has in 0..=40 - service - others {
                         let (has, others) = (part(has), part(others));
-                        let limits =
-                            Limits::new(&[(size, size - part(service))], has + others, None);
-                        let limit = limits.for_one(has, 0, others).in_memory;
+                        let limits = Limits::new(&[(size, size - part(service))], has + others);
+                        let limit = limits.for_one(has, others);
                         assert!(limit >= has);
                         assert!(limits.is_too_much || limits.for_all >= has + others);
                         assert!(limits.for_all == 0 || limits.for_all + part(service) < size);
@@ -317,9 +276,9 @@ mod tests {
     /// What it has itself is not read at the same moment as the rest.
     #[test]
     fn one_gets_no_more_for_what_it_has_itself() {
-        let limits = Limits::new(&[(500 * MIB, 420 * MIB)], 300 * MIB, None);
+        let limits = Limits::new(&[(500 * MIB, 420 * MIB)], 300 * MIB);
         let others = 200 * MIB;
-        let limit = |has: u64| limits.for_one(has * MIB, 0, others).in_memory / MIB;
+        let limit = |has: u64| limits.for_one(has * MIB, others) / MIB;
         assert_eq!([limit(0), limit(50), limit(100), limit(150)], [188; 4]);
         assert_eq!(
             limit(195),
@@ -332,104 +291,19 @@ mod tests {
     #[test]
     fn near_the_limit_of_all_each_may_take_half_of_what_is_left() {
         // For all it is 384.
-        let limits = Limits::new(&[(500 * MIB, 400 * MIB)], 370 * MIB, None);
-        assert_eq!(limits.for_one(170 * MIB, 0, 200 * MIB).in_memory, 177 * MIB);
-        assert_eq!(limits.for_one(184 * MIB, 0, 200 * MIB).in_memory, 184 * MIB);
+        let limits = Limits::new(&[(500 * MIB, 400 * MIB)], 370 * MIB);
+        assert_eq!(limits.for_one(170 * MIB, 200 * MIB), 177 * MIB);
+        assert_eq!(limits.for_one(184 * MIB, 200 * MIB), 184 * MIB);
         // More than half of all it gets only as long as an eighth stays free.
-        assert_eq!(limits.for_one(300 * MIB, 0, 70 * MIB).in_memory, 300 * MIB);
+        assert_eq!(limits.for_one(300 * MIB, 70 * MIB), 300 * MIB);
     }
 
-    /// Then the kernel makes room there. With a limit at what it has it might end the worker before it has done so. But what is left there
-    /// counts once.
+    /// The container has the smaller margin, and the machine hardly anything left.
     #[test]
-    fn while_something_can_move_to_the_disk_a_worker_may_take_more() {
-        // The service has taken nearly all.
-        let limits = |swap: Option<u64>| {
-            Limits::new(
-                &[(400 * MIB, 60 * MIB)],
-                60 * MIB,
-                swap.map(|mib| mib * MIB),
-            )
-        };
-        let one = |swap| {
-            let one = limits(swap).for_one(50 * MIB, 0, 10 * MIB);
-            (one.in_memory / MIB, one.more_on_disk.map(|more| more / MIB))
-        };
-        assert_eq!(one(None), (50, None));
-        assert_eq!(one(Some(0)), (50, Some(0)), "it is full");
-        assert_eq!(one(Some(20)), (51, Some(1)));
-        assert_eq!(one(Some(100)), (84, Some(34)));
-        assert_eq!(one(Some(1000)), (125, Some(75)), "half of all, as ever");
-        assert_eq!(limits(Some(100)).for_all, 144 * MIB);
-    }
-
-    /// Else the machine or container is full before the worker meets a limit, and the kernel ends the largest of all.
-    #[test]
-    fn what_one_takes_in_memory_and_on_the_disk_fits_and_leaves_the_part_for_the_service() {
-        let size = 500 * MIB;
-        for swap in [0, 16, 40, 100, 400, 2000] {
-            for service in (0..=500).step_by(20) {
-                for others in (0..=500 - service).step_by(20) {
-                    for has in (0..=500 - service - others).step_by(20) {
-                        let (left, has, others) = (500 - service, has * MIB, others * MIB);
-                        let limits =
-                            Limits::new(&[(size, left * MIB)], has + others, Some(swap * MIB));
-                        let one = limits.for_one(has, 0, others);
-                        let most = one.in_memory + one.more_on_disk.unwrap() + others;
-                        assert!(one.in_memory >= has);
-                        assert!(one.more_on_disk.unwrap() <= swap * MIB);
-                        // Where there is nothing left and nobody has anything, nobody gets anything.
-                        let is_nothing = most == 0;
-                        assert!(
-                            limits.is_too_much
-                                || is_nothing
-                                || most + 16 * MIB <= (left + swap) * MIB
-                        );
-                        // Its own limit comes before that of all.
-                        assert!(limits.is_too_much || one.in_memory + others <= limits.for_all);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Whatever it moves there between the looks.
-    #[test]
-    fn one_gets_no_more_than_half_of_all_in_memory_and_on_the_disk_together() {
-        for begins_with in [0, 50, 190] {
-            let (mut has, mut on_disk, mut swap) = (begins_with * MIB, 0, 1000 * MIB);
-            for _ in 0..50 {
-                let limits = Limits::new(&[(400 * MIB, 60 * MIB)], has, Some(swap));
-                let one = limits.for_one(has, on_disk, 0);
-                // It fills both, or moves what it has.
-                let more = one.more_on_disk.unwrap();
-                (has, on_disk, swap) = (one.in_memory, on_disk + more, swap - more);
-                assert!(has + on_disk <= 200 * MIB);
-            }
-            assert!(has + on_disk > 199 * MIB, "all of that it gets");
-        }
-    }
-
-    /// Then what of it is files is asked for each worker: it may not count as room for one that has little.
-    #[test]
-    fn where_something_can_move_to_the_disk_it_is_never_so_much_that_it_does_not_matter() {
-        let is_room =
-            |swap| Limits::new(&[(400 * MIB, 300 * MIB)], 100 * MIB, swap).is_room(100 * MIB);
-        assert!(is_room(None));
-        assert!(!is_room(Some(0)));
-        assert!(!is_room(Some(1000 * MIB)));
-    }
-
-    /// A container that may use the disk is full all the time.
-    #[test]
-    fn nobody_has_to_end_while_something_can_move_to_the_disk() {
-        let is_too_much = |left: u64, swap: u64| {
-            let have = 100 * MIB;
-            Limits::new(&[(400 * MIB, have + left * MIB)], have, Some(swap * MIB)).is_too_much
-        };
-        assert!(!is_too_much(16, 0));
-        assert!(is_too_much(15, 0));
-        assert!(is_too_much(0, 15));
-        assert!(!is_too_much(0, 16));
+    fn there_is_no_room_where_one_level_has_none() {
+        let machine = (64 * 1024 * MIB, 500 * MIB);
+        let container = (500 * MIB, 450 * MIB);
+        assert!(Limits::new(&[container], 200 * MIB).is_room(200 * MIB));
+        assert!(!Limits::new(&[machine, container], 200 * MIB).is_room(200 * MIB));
     }
 }

@@ -169,23 +169,29 @@ jobs:
       - name: "systemd: the tests"
         run: |
           in_groups=crates/isotape-worker/tests/in-groups.sh
-          # This machine has swap, so the test that needs some has to run.
+          # This machine has swap, so the tests that need some have to run.
           $UNIT -p Delegate=yes -E ISOTAPE_TEST_SWAP=1 "$PWD/$in_groups" "$TESTS" --ignored groups::
-          $UNIT -p Delegate=yes -E ISOTAPE_TEST_GROUPS=1 "$PWD/$in_groups" "$NODE" --test packages/isotape/test/groups.test.ts
+          $UNIT -p Delegate=yes -p MemorySwapMax=0 -E ISOTAPE_TEST_GROUPS=1 "$PWD/$in_groups" "$NODE" --test packages/isotape/test/groups.test.ts
       - name: "systemd: a service in each way of the docs, and one that gets no groups"
         run: |
-          $UNIT -p Delegate=yes "$NODE" "$SERVICE" yes
-          $UNIT -p Delegate=yes -p DelegateSubgroup=main "$NODE" "$SERVICE" yes
-          $UNIT "$NODE" "$SERVICE" no
-          $UNIT -p Delegate=yes -p ProtectControlGroups=yes "$NODE" "$SERVICE" no
-          sudo systemd-run --wait --pipe --same-dir --uid="$USER" -p Delegate=yes "$NODE" "$SERVICE" yes
+          no_swap="-p MemorySwapMax=0"
+          $UNIT -p Delegate=yes $no_swap "$NODE" "$SERVICE" yes
+          $UNIT -p Delegate=yes $no_swap -p DelegateSubgroup=main "$NODE" "$SERVICE" yes
+          $UNIT -p MemoryMax=6G "$NODE" "$SERVICE" no Delegate=yes MemorySwapMax=0
+          $UNIT $no_swap "$NODE" "$SERVICE" no Delegate=yes
+          $UNIT -p Delegate=yes -p MemoryMax=6G "$NODE" "$SERVICE" no MemorySwapMax=0
+          $UNIT -p Delegate=yes $no_swap -p ProtectControlGroups=yes "$NODE" "$SERVICE" no Delegate=yes
+          sudo systemd-run --wait --pipe --same-dir --uid="$USER" -p Delegate=yes $no_swap "$NODE" "$SERVICE" yes
       - name: "Docker and Podman: the tests and a service in each way of the docs"
         run: |
           own="-v $PWD:$PWD:ro -w $PWD -m 6g"
           writable="--security-opt writable-cgroups=true"
           docker run --rm $own $writable "$IMAGE" crates/isotape-worker/tests/in-groups.sh "$TESTS" --ignored groups::
-          docker run --rm $own $writable "$IMAGE" node "$SERVICE" yes
-          docker run --rm $own $writable --init --user 1000 "$IMAGE" node "$SERVICE" yes
-          docker run --rm $own "$IMAGE" node "$SERVICE" no
-          podman run --rm $own --security-opt unmask=/sys/fs/cgroup "$IMAGE" node "$SERVICE" yes
-          podman run --rm $own "$IMAGE" node "$SERVICE" no
+          no_swap="--memory-swap 6g"
+          docker run --rm $own $no_swap $writable "$IMAGE" node "$SERVICE" yes
+          docker run --rm $own $no_swap $writable --init --user 1000 "$IMAGE" node "$SERVICE" yes
+          docker run --rm $own "$IMAGE" node "$SERVICE" no writable-cgroups=true --memory-swap
+          docker run --rm $own $no_swap "$IMAGE" node "$SERVICE" no writable-cgroups=true
+          docker run --rm $own $writable "$IMAGE" node "$SERVICE" no --memory-swap
+          podman run --rm $own $no_swap --security-opt unmask=/sys/fs/cgroup "$IMAGE" node "$SERVICE" yes
+          podman run --rm $own "$IMAGE" node "$SERVICE" no unmask=/sys/fs/cgroup --memory-swap

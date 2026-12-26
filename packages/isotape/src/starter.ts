@@ -346,7 +346,7 @@ const gaps = {
 /** What an ordinary container lacks. Apart from the others, and with a code of its own, so that who can live with it can turn it off. */
 const noGroups = {
   groups:
-    "isotape may not make a memory group for each worker process here, so if memory runs out, Linux may end your service or the runs of other tenants, " +
+    "isotape makes no memory groups for its worker processes here, so if memory runs out, Linux may end your service or the runs of other tenants, " +
     "and not only the process that took too much",
   group:
     "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",

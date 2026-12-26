@@ -27,6 +27,8 @@ const SHORT_PART: u64 = 8;
 struct Groups<'a> {
     own: &'a Path,
     root: &'a Path,
+    /// What the machine has.
+    machine: &'a Path,
 }
 
 impl Groups<'_> {
@@ -34,6 +36,7 @@ impl Groups<'_> {
         Self {
             own: Path::new("/proc/self/cgroup"),
             root: Path::new("/sys/fs/cgroup"),
+            machine: Path::new("/proc/meminfo"),
         }
     }
 }
@@ -56,7 +59,7 @@ fn most_memory_in(groups: &Groups<'_>) -> io::Result<u64> {
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
 pub fn sees_limits() -> io::Result<()> {
-    let Groups { own, root } = Groups::of_this_system();
+    let Groups { own, root, .. } = Groups::of_this_system();
     sees_limits_of(&own_groups(own)?, root)
 }
 
@@ -320,8 +323,6 @@ struct Kept {
     names: u64,
     /// What it has of files.
     files: u64,
-    /// What is in memory and on the disk at once: it is just moving there, or came back. `bytes` has it.
-    on_disk_too: u64,
 }
 
 impl Kept {
@@ -333,7 +334,7 @@ impl Kept {
 
 /// Where the kernel looks for files to take back there is more than those: what a program has given back with `MADV_FREE` and then written to
 /// again, and `MAP_DROPPABLE`. It cannot take back the first, and does not count either as `file`. But there it counts what is in
-/// memory only (`shmem`), and what it has just read from swap.
+/// memory only (`shmem`).
 fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
     let used: u64 = used.trim().parse().map_err(io::Error::other)?;
     let says = |name: &str| {
@@ -343,13 +344,12 @@ fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
             .and_then(|(_, bytes)| bytes.parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let files = says("file").saturating_sub(says("shmem") + says("swapcached"));
+    let files = says("file").saturating_sub(says("shmem"));
     let left = files.min(says("active_file") + says("inactive_file"));
     Ok(Kept {
         bytes: used.saturating_sub(left),
         files: left,
         names: says("slab_reclaimable"),
-        on_disk_too: says("swapcached"),
     })
 }
 
@@ -535,15 +535,15 @@ mod tests {
     /// it again. It cannot take that back.
     #[test]
     fn what_only_stands_with_the_files_is_taken() {
-        let kept = |file: u64, shmem: u64, swapcached: u64| {
+        let kept = |file: u64, shmem: u64| {
             let kinds = format!(
-                "file {file}\nshmem {shmem}\nswapcached {swapcached}\nactive_file 20\ninactive_file 70\nslab_reclaimable 5\n"
+                "file {file}\nshmem {shmem}\nswapcached 40\nactive_file 20\ninactive_file 70\nslab_reclaimable 5\n"
             );
             kept_by("100", &kinds).unwrap().without_names()
         };
-        assert_eq!(kept(90, 0, 0), 5);
-        assert_eq!(kept(0, 0, 0), 95);
-        assert_eq!(kept(80, 30, 10), 55);
+        assert_eq!(kept(90, 0), 5);
+        assert_eq!(kept(0, 0), 95);
+        assert_eq!(kept(80, 30), 45);
         let left = |cached: u64| {
             let about = format!(
                 "MemTotal: 1000 kB\nMemAvailable: 500 kB\nBuffers: 10 kB\nCached: {cached} kB\nShmem: 50 kB\n\
@@ -572,6 +572,7 @@ mod tests {
         let groups = Groups {
             own: &root.join("own"),
             root: &root,
+            machine: Path::new("/proc/meminfo"),
         };
         assert_eq!(most_memory_in(&groups).unwrap(), 32 * MIB);
         assert!(is_short_in(&groups).unwrap());

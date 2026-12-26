@@ -328,7 +328,6 @@ fn each_worker_has_a_group_and_the_service_another() {
         assert_eq!(processes(place), [worker.id]);
         // It lets a worker have 132 threads, and is to see one with more.
         assert_eq!(read(place.join("pids.max")), (132 + 16).to_string());
-        assert_eq!(read(place.join("memory.swap.max")), (200 * MIB).to_string());
         let most: u64 = read(place.join("memory.max")).parse().unwrap();
         // Half, or what is free but for an eighth. The service and two workers have less than 150 MiB of it.
         assert!((200 * MIB..=350 * MIB).contains(&most), "{most}");
@@ -769,144 +768,79 @@ fn what_the_service_has_open_does_not_count_as_left() {
     fs::remove_file(program).unwrap();
 }
 
-/// The kernel moves to the disk what does not fit, as it does without groups. Then the container is full all the time, and nobody has to
-/// end for that. CI has swap for it. A machine without says so here and tries nothing.
+/// There the groups could cost a run that goes on without them, so all is as without. CI has swap for it. A machine without says so here
+/// and tries nothing. Who lacks something else too hears of both.
 #[test]
 #[ignore = "needs in-groups.sh"]
-fn a_full_container_with_swap_left_ends_no_worker() {
-    let name = "a_full_container_with_swap_left_ends_no_worker";
-    if inside().is_none() {
-        let case = Case::new("swap", 400);
-        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
+fn where_there_may_be_swap_there_are_no_groups_and_all_that_is_missing_is_told_at_once() {
+    let name =
+        "where_there_may_be_swap_there_are_no_groups_and_all_that_is_missing_is_told_at_once";
+    if let Some(group) = inside() {
+        let before = children(&group);
+        let mut starter = Starter::new(WORKER);
+        let mut worker = starter.start(1);
+        assert_eq!(group_of(worker.id), group);
+        worker.greets();
+        let why = starter.no_groups.take().expect("it says why");
+        assert!(why.contains("`MemorySwapMax=0`"), "{why}");
+        let is_divided = before == ["docker"];
+        assert_eq!(why.contains("a group `docker`"), is_divided, "{why}");
+        assert_eq!(why.contains("two things"), is_divided, "{why}");
+        assert_eq!(children(&group), before);
+        assert_eq!(read(group.join("cgroup.subtree_control")), "");
+        return;
+    }
+    for swap in ["max", "419430400"] {
+        for is_divided in [false, true] {
+            let case = Case::new("may-swap", 400);
+            let _ = fs::write(case.group.join("memory.swap.max"), swap);
+            if !has_swap(&case.group) {
+                assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+                return eprintln!("not tried: no swap here");
+            }
+            if is_divided {
+                fs::create_dir(case.group.join("docker")).unwrap();
+            }
+            case.run(name);
+        }
+    }
+}
+
+/// It is there for the service. A worker keeps in memory what it has, and its limit is as if there were none.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn swap_that_is_switched_on_later_is_not_for_the_workers() {
+    let name = "swap_that_is_switched_on_later_is_not_for_the_workers";
+    let Some(group) = inside() else {
+        let case = Case::new("late-swap", 400);
+        let limit = case.group.join("memory.swap.max");
+        let _ = fs::write(&limit, (400 * MIB).to_string());
         if !has_swap(&case.group) {
             assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
             return eprintln!("not tried: no swap here");
         }
+        fs::write(&limit, "0").unwrap();
         return case.run(name);
-    }
-    let program = takes("swap");
+    };
+    let program = takes("late-swap");
     let mut starter = Starter::new(&program);
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 60, "own");
     hear(&mut worker);
-    let has = vec![1_u8; 420 * MIB as usize];
-    for _ in 0..200 {
-        assert!(!wait_for(&starter), "{}", starter.line());
-    }
-    tell(&mut worker, 10, "own");
-    hear(&mut worker);
-    assert!(has.iter().all(|byte| *byte == 1));
-    fs::remove_file(program).unwrap();
-}
-
-/// What is left there counts once: not as memory and as room on the disk. Else the container is full before the worker meets a limit, and
-/// the kernel ends the largest of all.
-#[test]
-#[ignore = "needs in-groups.sh"]
-fn a_worker_that_takes_all_the_swap_there_is_costs_no_other() {
-    let name = "a_worker_that_takes_all_the_swap_there_is_costs_no_other";
-    let Some(group) = inside() else {
-        let case = Case::new("swap-all", 500);
-        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
-        if !has_swap(&case.group) {
-            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
-            return eprintln!("not tried: no swap here");
-        }
-        fs::write(case.group.join("memory.swap.max"), (100 * MIB).to_string()).unwrap();
-        return case.run(name);
-    };
-    let program = takes("swap-all");
-    let mut starter = Starter::new(&program);
-    let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
-    tell(&mut workers[0], 200, "own");
-    hear(&mut workers[0]);
-    let used: u64 = read(group.join(SERVICE).join("memory.current"))
-        .parse()
-        .unwrap();
-    let has = vec![1_u8; (250 * MIB - used) as usize];
-    looks(&group, 2);
-    tell(&mut workers[1], 200, "hidden");
-    let line = starter.line();
-    let events = read(group.join("memory.events.local"));
-    let is_full = !events.lines().any(|line| line == "oom 0");
-    assert!(line.starts_with(r#"{"ended":2,"#), "{line} {events}");
-    if !is_alive(&workers[0]) {
-        panic!("{line} {} {events}", starter.line());
-    }
-    assert!(!is_full, "{line} {events}");
-    assert!(has.iter().all(|byte| *byte == 1));
-    fs::remove_file(program).unwrap();
-}
-
-/// It may have half of all, and what it has moved there is part of that. Else it could take as much again after each look.
-#[test]
-#[ignore = "needs in-groups.sh"]
-fn a_worker_that_may_use_the_disk_gets_no_more_than_half_of_all() {
-    let name = "a_worker_that_may_use_the_disk_gets_no_more_than_half_of_all";
-    let Some(group) = inside() else {
-        let case = Case::new("swap-half", 500);
-        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
-        if !has_swap(&case.group) {
-            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
-            return eprintln!("not tried: no swap here");
-        }
-        return case.run(name);
-    };
-    let program = takes("swap-half");
-    let mut starter = Starter::new(&program);
-    let mut worker = start_taker(&mut starter, 1);
-    let used: u64 = read(group.join(SERVICE).join("memory.current"))
-        .parse()
-        .unwrap();
-    let has = vec![1_u8; (300 * MIB - used) as usize];
-    // 210 it gets, with a look after each piece, and with what it had before no more than 40 beside them.
-    for _ in 0..7 {
-        tell(&mut worker, 30, "own");
-        hear(&mut worker);
-        looks(&group, 2);
-    }
-    tell(&mut worker, 80, "own");
-    let line = starter.line();
-    let bytes = line
-        .split_once(r#""filled":"#)
-        .and_then(|(_, rest)| rest.strip_suffix('}')?.parse::<u64>().ok());
-    let bytes = bytes.unwrap_or_else(|| panic!("{line}"));
-    assert!((245 * MIB..=250 * MIB).contains(&bytes), "{line}");
-    assert!(has.iter().all(|byte| *byte == 1));
-    fs::remove_file(program).unwrap();
-}
-
-/// The keeper gives each group half of all there. When it is full, what somebody gives back is for the service.
-#[test]
-#[ignore = "needs in-groups.sh"]
-fn a_worker_that_starts_when_the_swap_is_full_may_have_nothing_there() {
-    let name = "a_worker_that_starts_when_the_swap_is_full_may_have_nothing_there";
-    let Some(group) = inside() else {
-        let case = Case::new("swap-full", 500);
-        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
-        if !has_swap(&case.group) {
-            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
-            return eprintln!("not tried: no swap here");
-        }
-        return case.run(name);
-    };
-    let program = takes("swap-full");
-    let mut starter = Starter::new(&program);
-    let bytes = |file: &str| read(group.join(file)).parse::<u64>().unwrap();
+    fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
     let mut has = Vec::new();
-    while bytes("memory.swap.current") < 30 * MIB {
-        has.push(vec![1_u8; MIB as usize]);
+    grow(&mut has, &group, &starter);
+    let line = starter.line();
+    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
+    let mut next = start_taker(&mut starter, 2);
+    let workers = group.join(WORKERS);
+    let most = |of: &Path| of.join("memory.swap.max");
+    assert_eq!(read(most(&workers)), "0");
+    while read(group.join("memory.swap.current")) == "0" {
+        has.push(vec![1_u8; 6 * MIB as usize]);
     }
-    fs::write(group.join("memory.swap.max"), MIB.to_string()).unwrap();
-    // So much is left that nobody has to end, and so little that it matters what can move.
-    while bytes("memory.current") > 460 * MIB {
-        has.pop().unwrap();
-    }
-    looks(&group, 2);
-    let worker = start_taker(&mut starter, 1);
-    looks(&group, 2);
-    let own = group_of(worker.id);
-    assert_eq!(read(own.join("memory.swap.max")), "0");
+    assert_eq!(read(workers.join("memory.swap.current")), "0");
+    let _ = next.waiting("stdin").write_all(b"1 own\n");
     assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
@@ -1393,10 +1327,7 @@ fn a_worker_may_have_half_of_a_new_limit() {
     for _ in 0..200 {
         assert!(!wait_for(&starter), "{}", starter.line());
     }
-    let next = start_taker(&mut starter, 2);
-    if let Ok(swap) = fs::read_to_string(group_of(next.id).join("memory.swap.max")) {
-        assert_eq!(swap.trim(), (450 * MIB).to_string());
-    }
+    let _next = start_taker(&mut starter, 2);
     assert!(has.iter().all(|byte| *byte == 1));
     fs::remove_file(program).unwrap();
 }

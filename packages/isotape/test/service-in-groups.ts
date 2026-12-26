@@ -2,15 +2,20 @@
  * A service that says whether its worker process got a memory group of its own. CI starts it in the ways that docs/memory.md
  * names under "A memory group for each worker process":
  *
- *   node packages/isotape/test/service-in-groups.ts yes|no
+ *   node packages/isotape/test/service-in-groups.ts yes
+ *   node packages/isotape/test/service-in-groups.ts no Delegate=yes MemorySwapMax=0
  *
- * It fails if that is not so, or if the warning does not fit.
+ * It fails if that is not so, or if the warning does not fit: it has to name all the settings that would bring groups, and none that is there.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Isotape } from "../src/index.ts";
 
-const expected = process.argv[2];
+const [expected, ...missing] = process.argv.slice(2);
+/** Each stands in the warning if one of the two things is missing. */
+const settings = ["Delegate=yes", "writable-cgroups=true", "unmask=/sys/fs/cgroup", "MemorySwapMax=0", "--memory-swap"];
+const ofSwap = (setting: string) => /swap/i.test(setting);
+const isNamed = (setting: string) => missing.some((one) => ofSwap(one) === ofSwap(setting));
 const warnings: string[] = [];
 process.on("warning", (warning) => {
   warnings.push(`${(warning as NodeJS.ErrnoException).code}: ${warning.message}`);
@@ -30,7 +35,8 @@ await new Promise(setImmediate);
 console.log({ expected, groups, warnings });
 const isRight = expected === "yes"
   ? groups.length > 0 && warnings.length === 0
-  : groups.length === 0 && warnings.length === 1 && warnings[0]!.startsWith("ISOTAPE_NO_MEMORY_GROUPS: ");
+  : groups.length === 0 && warnings.length === 1 && warnings[0]!.startsWith("ISOTAPE_NO_MEMORY_GROUPS: ") &&
+    settings.every((setting) => warnings[0]!.includes(setting) === isNamed(setting));
 process.exitCode = isRight ? 0 : 1;
 
 /** Those with a process in them, beside the group this service was moved into or started in. */
