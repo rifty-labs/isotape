@@ -269,6 +269,10 @@ test("a small piece looks at the clock twice and asks for no turn, and many ask 
   assert.equal(asked.mock.callCount(), 0);
   output.take(small);
   assert.equal(asked.mock.callCount(), 1);
+  // Nor does it look more often when a turn has begun.
+  output.take(small);
+  assert.equal(looked.mock.callCount(), 2 * 17);
+  assert.equal(asked.mock.callCount(), 1);
   await turn();
   // From here on they count anew.
   const before = asked.mock.callCount();

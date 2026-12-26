@@ -71,14 +71,16 @@ export class InTurn {
   }
 
   take(piece: Buffer): void {
-    if (waiting.length > 0 || (since !== undefined && isOver())) this.#wait(piece);
-    else this.#take(piece);
+    if (waiting.length > 0) return this.#wait(piece);
+    const now = performance.now();
+    if (since !== undefined && now - since >= TURN_MS) this.#wait(piece);
+    else this.#take(piece, now);
   }
 
   goOn(): void {
     const piece = this.#piece!;
     this.#piece = undefined;
-    this.#take(piece);
+    this.#take(piece, performance.now());
     if (this.#piece === undefined) this.#pipe.resume();
   }
 
@@ -87,8 +89,8 @@ export class InTurn {
     return this.#piece !== undefined;
   }
 
-  #take(piece: Buffer): void {
-    begun = performance.now();
+  #take(piece: Buffer, now: number): void {
+    begun = now;
     const rest = this.#read(piece, isOver);
     const took = performance.now() - begun;
     this.#spent += took;
