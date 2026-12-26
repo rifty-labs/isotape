@@ -521,8 +521,16 @@ struct NotInMemory(PathBuf);
 impl NotInMemory {
     fn new(number: u32, mib: u64) -> Self {
         let name = format!("not-in-memory-{number}-{}", std::process::id());
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let mut file = fs::File::create(&path).unwrap();
+        // The folder for all may be in memory, and the one of the build is only to be read in a container of CI.
+        let of_build = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+        let (path, mut file) = match fs::File::create(&of_build) {
+            Ok(file) => (of_build, file),
+            Err(_) => {
+                let path = std::env::temp_dir().join(name);
+                let file = fs::File::create(&path).unwrap();
+                (path, file)
+            }
+        };
         file.write_all(&vec![1; (mib * MIB) as usize]).unwrap();
         file.sync_all().unwrap();
         // SAFETY: the call takes numbers.

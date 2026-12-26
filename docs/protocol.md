@@ -513,7 +513,7 @@ the group of the service, such as a systemd unit or a container
   once while the workers are at their limit, the group above is full, and the kernel chooses among all as without groups.
 - *The end.* The keeper removes a group when the starter says that its worker has ended, and all when the starter is gone, which waits for it half a second at most and then ends it. If it is gone itself, new workers
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
-- *What it costs.* For a start, some 30 system calls more in the starter and one for each other worker, and 15 in the keeper, which nobody waits for, with 3 more when
+- *What it costs.* For a start, some 40 system calls more in the starter and one for each other worker, and 15 in the keeper, which nobody waits for, with 3 more when
   the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit, twice the two files of all workers, one file for each worker or three near the limit, a write for all, and one for each worker whose limit
   has changed. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 
