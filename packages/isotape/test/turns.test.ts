@@ -223,6 +223,14 @@ test("small pieces count if they take long, and so does what is done between ful
   full.take();
   assert.deepEqual(read, ["long", "full", "full"]);
   while (!full.state.flows) await turn();
+  await turn();
+  // The same after a small one that took a quarter of a millisecond.
+  const quarter = pipe("quarter", 0.25);
+  quarter.take(100);
+  pass(4);
+  quarter.take(100);
+  assert.equal(quarter.state.flows, false);
+  while (!quarter.state.flows) await turn();
 });
 
 test("small pieces that take no time ask for no turn", time, async (t) => {
@@ -239,8 +247,8 @@ test("small pieces of many pipes hold up others no longer than one that sends fu
   // Each is too short to count by itself.
   const all = Array.from({ length: 64 }, (_, i) => pipe(`${i}`, 0.2));
   for (const { take } of all) take(32 * 1024);
-  // 4 ms, and what was read before they counted.
-  assert.ok(read.length <= 22, `${read.length} pieces of 0.2 ms in one turn`);
+  // 4 ms, and one more for what the sum of so many fractions is off.
+  assert.ok(read.length <= 21, `${read.length} pieces of 0.2 ms in one turn`);
   assert.equal(all.filter(({ state }) => state.flows).length, read.length);
   const before = read.length;
   await turn();
@@ -250,7 +258,7 @@ test("small pieces of many pipes hold up others no longer than one that sends fu
   assert.equal(new Set(read).size, 64);
 });
 
-test("a small piece looks at the clock twice and asks for no turn, and many ask for one in a quarter of a millisecond", time, async (t) => {
+test("a small piece looks at the clock twice and asks for no turn, and many ask for one in a millisecond", time, async (t) => {
   await settle();
   let ahead = 0;
   const looked = t.mock.method(performance, "now", () => ahead);
@@ -261,7 +269,7 @@ test("a small piece looks at the clock twice and asks for no turn, and many ask 
   });
   const small = Buffer.alloc(100);
   // Together they take less than that. Whatever passes in between counts for nothing: it may be that nobody had anything to do.
-  for (let i = 1; i < 16; i++) {
+  for (let i = 1; i < 64; i++) {
     output.take(small);
     assert.equal(looked.mock.callCount(), 2 * i);
     ahead += 1000;
@@ -271,12 +279,12 @@ test("a small piece looks at the clock twice and asks for no turn, and many ask 
   assert.equal(asked.mock.callCount(), 1);
   // Nor does it look more often when a turn has begun.
   output.take(small);
-  assert.equal(looked.mock.callCount(), 2 * 17);
+  assert.equal(looked.mock.callCount(), 2 * 65);
   assert.equal(asked.mock.callCount(), 1);
   await turn();
   // From here on they count anew.
   const before = asked.mock.callCount();
-  for (let i = 1; i < 16; i++) output.take(small);
+  for (let i = 1; i < 64; i++) output.take(small);
   assert.equal(asked.mock.callCount(), before);
 });
 
