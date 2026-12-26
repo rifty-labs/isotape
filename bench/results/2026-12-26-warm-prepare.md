@@ -108,11 +108,20 @@ the same probe took four opens and two setups on both versions, with one extra n
 
 When the state disappeared before any of seven joiners checked the name, the group made
 two open attempts and 14 name checks. On `326f5db6`, a second open error led to eight setups.
-Now the group uses one. Only callers that saw the failed open and the missing file can keep
-a reference to the next successful local write. The pool drops the reference immediately.
-After a second open error these callers can use that setup’s private bytes, provided the
-worker identity and write still match. This costs one small record, a copy of the output
-fields and one output per caller. No state bytes are copied for the handoff.
+Now the group uses one. The first caller to join reserves one small record for the next
+successful local write. The write copies the output fields, shares a reference to the
+private state bytes and drops the pool’s reference to the record. If the file was missing
+or the write overlapped the failed read, the original callers can use that result after
+a second open error. The worker identity and write must still match. Each caller gets
+its own output. The handoff copies no state bytes.
+
+With eight callers and delayed missing-file checks that finished together after the write,
+open attempts fell from four on `9d2a95cb` to two, name checks from 19 to 14 and setups
+from two to one. Delaying just one caller until the others had finished took three opens
+and one setup. If the file was missing and the local write failed too, the group made
+two open attempts instead of three and 15 name checks instead of 14. There was no saved
+result to share and all eight callers ran setup. With a repair by a second pool the same
+group kept the repair in four opens, again with one extra name check.
 
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.

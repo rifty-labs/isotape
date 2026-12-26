@@ -1191,24 +1191,47 @@ test("a shared open error still allows a retry on another pool's repair", time, 
 
 test("a shared open error does not spend a repair retry on the unchanged file", time, (t) => sharedOpenError(t, false));
 
-async function sharedOpenError(t: TestContext, repair: boolean) {
+test("a failed open on an absent file can retry another pool's repair", time, (t) => sharedOpenError(t, true, true));
+
+test("a failed open on an absent file and a failed write take two opens", time, (t) => sharedOpenError(t, false, true));
+
+test("eight waiters share the check after a missing file and failed write", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const { writing, fail } = failFirstWrite(t);
+  const { reads } = holdReads(t, 8, () => true);
+  const warnings = await warningsOf(async () => {
+    const calls = Promise.all(Array.from({ length: 8 }, () => isotape.prepare({ trustedCode: "console.log(42)" })));
+    await writing.promise;
+    fail.resolve();
+    for (const env of await calls) {
+      assert.equal(env.output.stdout, "42\n");
+      env.release();
+    }
+    assert.equal(reads(), 2);
+  });
+  assert.equal(warnings.length, 1);
+});
+
+async function sharedOpenError(t: TestContext, repair: boolean, missing = false) {
   const cacheDirectory = place(t);
   const a = open(t, { cacheDirectory }).isotape;
   const b = open(t, { cacheDirectory }).isotape;
   const request = { trustedCode: "console.log(Math.random())" };
-  (await a.prepare(request)).release();
+  if (!missing) (await a.prepare(request)).release();
   const starts = watchStarts(t);
   const { writing, fail } = failFirstWrite(t);
   const warnings = await warningsOf(async () => {
-    // Two failures on the old file, one for the other pool if present, then one for the waiter.
-    let failures = repair ? 4 : 3;
+    // Only an existing file gets a second attempt before setup.
+    const initial = missing ? 1 : 2;
+    let failures = initial + (repair ? 2 : 1);
     const { reads } = holdReads(t, 2, () => failures-- > 0);
     const pair = Promise.all([a.prepare(request), a.prepare(request)]);
     await writing.promise;
     const saved = repair ? await b.prepare(request) : undefined;
     fail.resolve();
     const both = await pair;
-    assert.equal(reads(), repair ? 5 : 3);
+    assert.equal(reads(), initial + (repair ? 3 : 1));
     const next = await b.prepare(request);
     for (const env of [...both, next]) env.release();
     saved?.release();
@@ -1219,7 +1242,12 @@ async function sharedOpenError(t: TestContext, repair: boolean) {
   assert.equal(warnings.length, 1);
 }
 
-test("a file removed before callers check the name does not cost them another setup", time, async (t) => {
+test("a file removed before callers check the name does not cost them another setup", time, (t) => removedBeforeCheck(t, false));
+
+test("a caller whose missing name check finishes after the write still gets that setup", time, (t) => removedBeforeCheck(t, true));
+
+async function removedBeforeCheck(t: TestContext, delayed: boolean) {
+  const callers = delayed ? 2 : 8;
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });
   const request = { trustedCode: "console.log(Math.random())" };
@@ -1236,7 +1264,10 @@ test("a file removed before callers check the name does not cost them another se
     try {
       return await lstat(path, options);
     } finally {
-      if (path === file && options?.bigint && ++checks === 7) joined.resolve();
+      if (path === file && options?.bigint && ++checks === callers - 1) {
+        joined.resolve();
+        if (delayed) await resume.promise;
+      }
     }
   }) as unknown as typeof lstat);
   replaceInFiles(t, "open", async (path, ...more) => {
@@ -1250,7 +1281,7 @@ test("a file removed before callers check the name does not cost them another se
   });
   const first = isotape.prepare(request);
   await removed.promise;
-  const jobs = [first, ...Array.from({ length: 7 }, () => isotape.prepare(request))];
+  const jobs = [first, ...Array.from({ length: callers - 1 }, () => isotape.prepare(request))];
   const winner = await Promise.race(jobs);
   const saved = winner.output.stdout;
   Object.assign(winner.output, { stdout: "changed" });
@@ -1263,13 +1294,58 @@ test("a file removed before callers check the name does not cost them another se
     env.release();
   }
   assert.equal(starts.length, 1);
-  assert.equal(new Set(all.map((env) => env.output)).size, 8);
+  assert.equal(new Set(all.map((env) => env.output)).size, callers);
   assert.equal(attempts, 2);
   const later = await isotape.prepare(request);
   assert.equal(attempts, 3);
   assert.equal(later.output.stdout, saved);
   later.release();
-});
+}
+
+test("a setup already in progress reaches callers whose two name checks finish after it", time, (t) => inFlightRepair(t, "checks"));
+
+test("a setup already in progress reaches callers whose open error arrives after it", time, (t) => inFlightRepair(t, "open"));
+
+async function inFlightRepair(t: TestContext, delay: "checks" | "open") {
+  const { isotape } = open(t, { cacheDirectory: place(t) });
+  const starts = watchStarts(t);
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
+  const { writing, proceed } = pauseWrite(t);
+  const first = prepare();
+  await writing.promise;
+  const { lstat, open: openFile } = files;
+  const checked = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let checks = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    try {
+      return await lstat(path, options);
+    } finally {
+      if (path.endsWith(".state") && options?.bigint) {
+        if (++checks === 1) joined.resolve();
+        if (checks === (delay === "checks" ? 2 : 1)) checked.resolve();
+        if (delay === "checks" && checks <= 2) await resume.promise;
+      }
+    }
+  }) as unknown as typeof lstat);
+  let reads = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return openFile(path, ...more);
+    if (++reads === 1) await (delay === "open" ? resume : joined).promise;
+    throw Object.assign(new Error("cannot open state"), { code: "EIO" });
+  });
+  const pair = Promise.all([prepare(), prepare()]);
+  await checked.promise;
+  proceed.resolve();
+  const saved = await first;
+  resume.resolve();
+  const both = await pair;
+  for (const env of [saved, ...both]) env.release();
+  assert.equal(starts.length, 1);
+  assert.equal(reads, 2);
+  for (const env of both) assert.deepEqual(env.output, saved.output);
+}
 
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);

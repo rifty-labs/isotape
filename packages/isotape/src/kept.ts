@@ -46,15 +46,22 @@ interface WorkerBuild {
 interface FailedRead {
   readonly failed: true;
   readonly identity: string | undefined;
+  readonly waitingForWrite?: WaitingForWrite;
 }
 
-/** Only callers whose shared open failed on a missing name can receive the next local write. */
+/** A shared open that fails can overlap the next successful local write. */
 interface WaitingForWrite {
   saved?: Prepared & { worker: string; write: number };
 }
 
-type Retry = "never" | "if shared" | "once";
+/** After a shared failure retry only a different file. */
+type Retry = "never" | "if shared" | "once" | FailedRead;
 type Reading = Promise<Awaited<ReturnType<typeof read>> | FailedRead>;
+interface SharedRead {
+  waiting?: WaitingForWrite;
+  retry: Retry;
+  readonly result: Reading;
+}
 type StateIdentity = string | undefined | null;
 type Lookup = Prepared | StateIdentity | FailedRead;
 
@@ -80,7 +87,7 @@ export class Keeper {
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
-  readonly #reading = new Map<string, { joined: boolean; retry: Retry; result: Reading }>();
+  readonly #reading = new Map<string, SharedRead>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
   readonly #pending = new Map<string, {
     calls: number;
@@ -132,7 +139,7 @@ export class Keeper {
     let ours: Promise<string> | undefined;
     let waited = false;
     let rechecked = false;
-    let waitingForWrite: WaitingForWrite | undefined;
+    let failedRead: FailedRead | undefined;
     let writesAtReadError: number | undefined;
     let beforeError: StateIdentity = null;
     let miss: StateIdentity = null;
@@ -143,13 +150,16 @@ export class Keeper {
         const afterError = writesAtReadError === writes;
         // An open error gives us no handle. Before trying again, remember the name's
         // identity so a second error cannot hide a replacement made during that open.
-        const before: StateIdentity = (miss !== null || afterError) && !this.#isCancelled ? await stateIdentity(file) : null;
+        // A group already knows the previous identity. It can check for a change once
+        // in the shared retry instead of delaying each caller with a separate check.
+        const checkName: boolean = miss !== null || (afterError && !failedRead);
+        const before: StateIdentity = checkName && !this.#isCancelled ? await stateIdentity(file) : null;
         // Another pool can save a replacement even if our write failed.
         const changed: boolean = beforeError !== null && before !== null && before !== beforeError;
         const canRetryAlone: boolean = writes !== initialWrites || (completed !== initialCompleted && (!afterError || changed));
-        const saved = waitingForWrite?.saved;
+        const saved = failedRead?.waitingForWrite?.saved;
         const useSaved = saved?.write === writes && saved.worker === worker.identity;
-        const retryRead: Retry = useSaved ? "never" : canRetryAlone ? "once" : "if shared";
+        const retryRead: Retry = useSaved ? "never" : canRetryAlone ? "once" : failedRead ?? "if shared";
         if (!afterError && retryRead === "if shared" && !this.#isCancelled && (pending.making || pending.earlier?.size)) {
           // Use the file that prompted the setup. If it could not be opened,
           // check the name before opening it ourselves. An error can arrive after a repair.
@@ -158,13 +168,10 @@ export class Keeper {
         found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
         if (found !== null && typeof found === "object") {
           if (!("failed" in found)) return found;
+          failedRead = found;
           beforeError = found.identity;
-          // If even opening a missing file failed, try a local repair just once.
-          // On a second error these callers can use the setup that wrote it.
-          if (beforeError === undefined) {
-            waitingForWrite = (pending.waitingForWrite ??= {});
-            found = undefined;
-          } else found = null;
+          writesAtReadError = writes;
+          found = found.identity;
         }
         if (found === null) {
           if (useSaved && pending.writes === writes && !this.#isCancelled) {
@@ -235,26 +242,35 @@ export class Keeper {
   async #read(file: string, key: string, worker: WorkerBuild, retry: Retry, shareReplacement = true): Reading {
     const reading = this.#reading.get(file);
     if (reading === undefined) {
-      const current = {
-        joined: false,
+      const current: SharedRead = {
         retry,
         result: read(file, key, worker)
           // Retry only for the original callers. Later ones may already have a readable replacement.
           .finally(() => {
             if (this.#reading.get(file) === current) this.#reading.delete(file);
           })
-          .catch((error): Reading => this.#retry(file, key, worker, current.retry, current.joined, error)),
+          .catch((error): Reading => this.#retry(file, key, worker, current.retry, current.waiting, error)),
       };
       this.#reading.set(file, current);
       return current.result;
     }
-    reading.joined = true;
+    // The write can finish while both the open error and the name check are still
+    // in flight. Register the group before either one can see the replacement.
+    if (!reading.waiting) {
+      const pending = this.#pending.get(key)!;
+      reading.waiting = (pending.waitingForWrite ??= {});
+    }
     // One fresh caller is enough to allow the group a retry.
     if (reading.retry === "never" || retry === "once") reading.retry = retry;
+    else if (typeof reading.retry === "object") {
+      if (retry === "if shared") reading.retry = retry;
+      else if (typeof retry === "object" && retry.identity !== reading.retry.identity) reading.retry = "once";
+    }
     // Another pool can replace the file while this pool still has its old handle open.
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
-    // Share an error only with callers that saw the same file or the same absence.
-    if (shared?.identity === current) return shared;
+    // A local write during a failed read sends all the original callers back to
+    // check the saved file. Otherwise they must have seen the same file or absence.
+    if (shared?.identity === current || (shared && "failed" in shared && shared.waitingForWrite?.saved)) return shared;
     if (this.#isCancelled) return undefined;
     // This caller already joined a read. Keep its retry even if nobody joins the next one.
     if (retry === "if shared") retry = "once";
@@ -263,23 +279,32 @@ export class Keeper {
     try {
       return await read(file, key, worker);
     } catch (error) {
-      return this.#retry(file, key, worker, retry, false, error);
+      return this.#retry(file, key, worker, retry, undefined, error);
     }
   }
 
   /** A retry always opens the file directly. It cannot join another read or retry again. */
-  async #retry(file: string, key: string, worker: WorkerBuild, retry: Retry, joined: boolean, error: unknown): Reading {
+  async #retry(
+    file: string,
+    key: string,
+    worker: WorkerBuild,
+    retry: Retry,
+    waiting: WaitingForWrite | undefined,
+    error: unknown,
+  ): Reading {
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
-    // Only a first shared read needs to check whether there was a file to retry.
-    if (retry === "if shared") {
-      if (!joined) throw error;
-      const info = await lstat(file, { bigint: true }).catch(unlessGone);
-      if (info === undefined) return { failed: true, identity: undefined };
+    if (retry !== "once") {
+      if (retry === "if shared" && !waiting) throw error;
+      // If the write has already happened, leave the one read of it to the callers.
+      const info = waiting?.saved ? undefined : await lstat(file, { bigint: true }).catch(unlessGone);
+      if (waiting?.saved || info === undefined) return { failed: true, identity: undefined, waitingForWrite: waiting };
+      if (typeof retry === "object" && retry.identity === stateIdentityOf(info)) return retry;
       if (!info.isFile() || this.#isCancelled) throw error;
       try {
         return await read(file, key, worker);
       } catch (again) {
         if (!isOfSystem(again)) throw again;
+        if (waiting?.saved) return { failed: true, identity: undefined, waitingForWrite: waiting };
         return { failed: true, identity: stateIdentityOf(info) };
       }
     }
