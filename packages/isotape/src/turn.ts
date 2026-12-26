@@ -59,7 +59,8 @@ type Read = (piece: Buffer, isOver: () => boolean) => Buffer | undefined;
  * Reads what comes from one pipe, and no longer than `TURN_MS` at a time together with all others. A piece that comes
  * after that waits, and its pipe with it. The first that waits is read first. A pipe goes behind the others once it has
  * taken its share of `TURN_MS`: so one whose pieces take no time does not wait each time for all whose pieces take long,
- * and when it does wait, the others together have about one turn and a piece each, not a whole turn each.
+ * and when it does wait, it is for about one turn and a piece of each other one. In the worst order each has up to half a
+ * turn before that piece.
  */
 export class InTurn {
   readonly #pipe: Pipe;

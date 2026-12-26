@@ -878,9 +878,15 @@ test("what another service is still writing does not go, however little room the
   const [whole] = readdirSync(directory).map((file) => join(directory, file));
   for (const seconds of [-120, 3600]) {
     const now = Date.now() / 1000;
-    utimesSync(whole!, now - 600, now - 600);
+    // As with a clock that began anew. Node takes a number below 0 for now.
+    const then = new Date(-10_000);
+    utimesSync(whole!, then, then);
     writeFileSync(unfinished, bytes);
     utimesSync(unfinished, now + seconds, now + seconds);
+    // Not while there is room: the clock of the file system may be another one, and somebody still write there.
+    await keeper(t, { at }).get({ trustedCode: `room ${seconds}` });
+    assert.ok(existsSync(unfinished), `${seconds}`);
+    rmSync(join(directory, readdirSync(directory).find((file) => ![whole, unfinished].includes(join(directory, file)))!));
     const next = keeper(t, { at, mostBytes: bytes.length * 2.5 });
     await next.get({ trustedCode: `after ${seconds}` });
     assert.deepEqual([existsSync(whole!), existsSync(unfinished)], [true, false], `${seconds}`);

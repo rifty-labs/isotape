@@ -995,7 +995,8 @@ hashing at the start of your service, and a slower first start.
   left by a service that was killed, and is the first to go when room is short. If that service was only stopped for so
   long, or the clock of a network file system is a minute off, it warns as below. So the files can be over the 4 GiB for
   a while: by one file for each `Isotape` that writes at the same time, and by one for each time that a service was
-  killed in the last minute while it wrote. The next file that is written after that brings them back below.
+  killed in the last minute while it wrote. As long as those are there, files that are whole go to make room, all if need be.
+  The next file that is written after that brings them back below.
 - **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does
   not look at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where
   a network file system gives every file the mode of its mount, unless only this user has rights by it, as with 600. You

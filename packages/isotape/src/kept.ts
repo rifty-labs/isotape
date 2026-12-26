@@ -187,7 +187,6 @@ export class Keeper {
   /** Takes away those that were not used for the longest time, until `coming` bytes fit. Never one that a service still writes. */
   async #makeRoom(directory: string, coming: number): Promise<void> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
-    const now = Date.now();
     let bytes = coming;
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
@@ -198,9 +197,9 @@ export class Keeper {
       const { size, mtimeMs: used } = info;
       if (!name.endsWith(UNFINISHED)) files.push({ path, size, used });
       // In both directions: the clock may have been set back.
-      else if (Math.abs(now - used) < WRITES_MS) bytes += size;
-      // Nobody will ever use it, so it goes before all that are whole.
-      else files.push({ path, size, used: 0 });
+      else if (Math.abs(Date.now() - used) < WRITES_MS) bytes += size;
+      // It goes before all that are whole. Only for want of room: by the clock of a network file system it may look older than it is.
+      else files.push({ path, size, used: -Infinity });
     }
     files.sort((one, other) => other.used - one.used);
     for (const { path, size } of files) {
