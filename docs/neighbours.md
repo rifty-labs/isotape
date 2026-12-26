@@ -30,8 +30,9 @@ tenants,** and gets around most of what is said here. So bound how many names on
 but for its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs` and
 [some time more](#for-a-process). Waiting before the program begins is in `usage.waitedMs` and counts against no limit.
 A `signal` ends it, with [one exception](#for-an-isolate-made-ahead). A program at work can have to wait too, and that
-counts for its `wallMs`: for [the garbage of others](#by-large-strings-and-arrays-in-shared-process), for [room for
-machine code](memory.md#who-gets-the-room-for-machine-code), and past 5 seconds for [an isolate made
+counts for its `wallMs`: for [the garbage of others, or its turn once it has come to its
+`heapMiB`](#by-large-strings-and-arrays-in-shared-process), for [room for machine
+code](memory.md#who-gets-the-room-for-machine-code), and past 5 seconds for [an isolate made
 ahead](#for-an-isolate-made-ahead).
 
 ### In the line for a place
@@ -602,7 +603,8 @@ one turn took between 0.07 and 0.6 seconds, and the last of eight that came to i
   another one wait for one of them, not for all. We let one tenant have eight such programs at work all the time, and
   another one start its own beside them, twelve times: none of those waited for more than 0.25 seconds.
 - **The wait counts for `wallMs`,** not for `cpuMs`. It is over once the program is told to stop, by its `signal` or by
-  a limit, and once the other programs leave enough free.
+  a limit, and once the other programs leave enough free. An array or a `Map` that grows and is stopped while it waits
+  can cost its process, because V8 does not get what it asked for.
 - **If its turn does not come in time,** it gets what is free then. If that is too little, its process ends with it, as
   it would without the wait.
 - **A program that has its turn and does not stop** keeps what it has taken, and its process ends for it, as for any
