@@ -906,7 +906,8 @@ What happens then:
 - **In the default placement,** if the thread of the program is not back 5 seconds after the stop, or is known to be
   stuck before that, the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds
   to finish; those that do not are `'lost'`. In `'shared-process'` it is one second instead of 5, and the others can be
-  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). There are
+  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). So there the tenant of the program has
+  processes of its own after that, for a while. There are
   [cases](neighbours.md#by-programs-that-work-together) in which they do not get their 10 seconds.
 - So a stopped program can keep a processor and all its memory, with the [shared bytes](#shared-bytes) it was given, for
   15 seconds at most. If it stood still for an isolate made ahead after the stop, but before its run has ended for you,
@@ -1532,9 +1533,12 @@ points an honest one can cause the same without meaning to.
 
 - read the data of all others, call your functions and forge results in their name, if it knows [a hole in
   V8](../README.md#when-v8-has-a-hole) that is still open;
-- [end the process for all](neighbours.md#by-a-program-that-does-not-stop), again and again, with a program that does
-  not stop or fills its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its
-  programs [work together](neighbours.md#by-programs-that-work-together), also some that need less;
+- [end the process for all](neighbours.md#by-a-program-that-does-not-stop) with a program that does not stop or fills
+  its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its programs [work
+  together](neighbours.md#by-programs-that-work-together), also some that need less. After that it has processes of its
+  own for a while. So in its own name it can do this only now and then, and under new names again and again;
+- have a neighbour get such processes too, with a start for each of its runs, by taking the processors that a program
+  of the neighbour needs to [stop in time](neighbours.md#by-a-program-that-does-not-stop);
 - [end all runs of the process](neighbours.md#by-the-memory-of-the-process) by its memory, once in its own name, and
   under new names again and again. All tenants that were there then have processes of their own for a while;
 - make a run of another that keeps its own limits end with
