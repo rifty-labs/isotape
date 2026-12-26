@@ -69,9 +69,9 @@ test("who comes under new names all the time leaves no more of them than there w
 });
 
 /** One process for all, and room for five runs. */
-function shared(t: TestContext, name: string, maxProcesses = 1, mostTenants?: number) {
+function shared(t: TestContext, name: string, maxProcesses = 1, more: { mostTenants?: number; maxRuns?: number; maxRunsPerTenant?: number } = {}) {
   const options = readPoolOptions({ placement: "shared-process", maxProcesses, maxRuns: 5, maxRunsPerTenant: 2 });
-  const pool = new Pool({ ...options, ...(mostTenants !== undefined && { mostTenants }) }, starterOf(name));
+  const pool = new Pool({ ...options, ...more }, starterOf(name));
   const seen = watchSteps(t);
   const all = () => [...pool.state.processes];
   t.after(async () => {
@@ -349,7 +349,7 @@ test("a run that was sent nothing yet when its tenant loses a program goes to a 
 });
 
 test("the same for one whose process waits for the end of another", time, async (t) => {
-  const { all, run } = shared(t, "loses a cancelled one", 1, 2);
+  const { all, run } = shared(t, "loses a cancelled one", 1, { mostTenants: 2 });
   const [first] = [run("a"), run("b")];
   await until(() => first.process()!.isReady && first.process()!.isLeaving);
   const ending = run("c").process()!;
@@ -364,6 +364,27 @@ test("the same for one whose process waits for the end of another", time, async 
   assert.equal(second.process()!.isForOne, true);
   assert.equal(neighbour.process(), next);
   assert.equal(next.isLeaving, false);
+});
+
+// Each loss would hand it back once more, and the third time a run is rejected.
+test("a run stays in the process of its own that it got, however many programs its tenant loses at once", time, async (t) => {
+  const { all, run } = shared(t, "loses three cancelled ones", 1, { mostTenants: 2, maxRuns: 10, maxRunsPerTenant: 8 });
+  const lost = [run("a"), run("a"), run("a")];
+  run("b");
+  await until(() => lost[0]!.process()!.isReady && lost[0]!.process()!.isLeaving);
+  const ending = run("c").process()!;
+  await until(() => ending.isReady);
+  ending.end();
+  const next = run("a");
+  let rejected: unknown;
+  next.result.catch((error: unknown) => (rejected = error));
+  assert.ok(!next.process()!.isForOne && !next.process()!.isLaunched);
+  for (const { abort } of lost) abort.abort();
+  for (const { result } of lost) assert.equal((await result).status, "cancelled");
+  await until(() => rejected !== undefined || next.process()?.isReady === true);
+  assert.equal(rejected, undefined);
+  assert.equal(next.process()!.isForOne, true);
+  assert.equal(all().filter(({ isForOne }) => isForOne).length, 1, "it took more than one process");
 });
 
 // As a program does that owns the process: it could have each tenant separated that comes.

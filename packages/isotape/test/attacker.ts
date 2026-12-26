@@ -268,7 +268,19 @@ const attacks: Record<string, () => void> = {
       output.uncork();
     });
   },
-  /** The same, and its second run ends at once. */
+  /** Loses the programs of three at once when the last of them is cancelled. */
+  "loses three cancelled ones": () => {
+    send(Kind.hello, 0, writeHello);
+    const lost: number[] = [];
+    on(Kind.cancel, (run) => {
+      if (lost.push(run) < 3) return;
+      output.cork();
+      send(Kind.leaving, 0);
+      for (const one of lost) ended(one, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the program of a cancelled run, and its second run ends at once. */
   "loses a cancelled one, and ends the second": () => {
     send(Kind.hello, 0, writeHello);
     onStart((run) => run === 2 && ended(run, ok));
