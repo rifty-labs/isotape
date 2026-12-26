@@ -304,12 +304,22 @@ pub(crate) fn own_thread() -> u32 {
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
+/// Whether `/proc` counts threads as the calls of this process do, so that [`threads`] are what [`set_nice_of`] takes. Not if it is that of
+/// an outer process namespace.
+pub(crate) fn has_own_proc() -> io::Result<bool> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    // The number of this process in the namespace of `/proc`, and in each further one down to its own. Not on Linux before 4.1.
+    let numbers = status.lines().find_map(|line| line.strip_prefix("NSpid:"));
+    let is_own = numbers.is_none_or(|numbers| numbers.split_whitespace().count() == 1);
+    Ok(is_own && threads()?.contains(&own_thread()))
+}
+
 /// The ids of the threads of this process, as whoever has mounted `/proc` counts them.
 pub(crate) fn threads() -> io::Result<Vec<u32>> {
     let number = |entry: io::Result<std::fs::DirEntry>| {
         let name = entry?.file_name();
         let number = name.to_str().and_then(|name| name.parse().ok());
-        number.ok_or_else(|| io::Error::other("a thread has no number in /proc/self/task"))
+        number.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))
     };
     std::fs::read_dir("/proc/self/task")?.map(number).collect()
 }

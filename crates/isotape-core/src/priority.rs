@@ -47,12 +47,11 @@ pub fn programs_give_way() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let own = sys::nice()?;
-        let thread = sys::own_thread();
         // These change nothing, and are what is asked of the system later, by each thread for programs and for those of V8. Rules may
         // allow the first alone.
         sys::set_nice(own)?;
-        sys::set_nice_of(thread, own)?;
-        if !sys::threads()?.contains(&thread) {
+        sys::set_nice_of(sys::own_thread(), own)?;
+        if !sys::has_own_proc()? {
             return Err(io::Error::other(
                 "/proc is that of another process namespace, and has other numbers for the threads of this process; \
                  mount one of its own",

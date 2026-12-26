@@ -15,7 +15,7 @@ pub(crate) use stack::{catch_overflows, guard_stack, lost_at_zero};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use system::{Filling, Semaphore, SharedMemory, ThreadClock, fill_random};
 #[cfg(target_os = "linux")]
-pub(crate) use system::{nice, own_thread, set_nice, set_nice_of, threads};
+pub(crate) use system::{has_own_proc, nice, own_thread, set_nice, set_nice_of, threads};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!(

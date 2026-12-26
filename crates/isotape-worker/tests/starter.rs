@@ -1422,7 +1422,8 @@ fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
             assert_eq!(starter.line(), line);
         }
         for number in 1..=2 {
-            let worker = starter.start(number);
+            let mut worker = starter.start(number);
+            worker.greets();
             let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
             let is_told = line.split('\0').any(|word| word == "--same-turn");
             assert_eq!(is_told, why.is_some(), "{line}");
@@ -1463,7 +1464,8 @@ fn a_starter_without_room_at_first_finds_out_later_whether_programs_can_give_way
     );
     assert_eq!(starter.line(), r#"{"killed":1}"#);
     starter.allow_tasks(own.rlim_cur);
-    let worker = starter.start(2);
+    let mut worker = starter.start(2);
+    worker.greets();
     let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
     assert!(!line.contains("--same-turn"), "{line}");
 }
@@ -1493,6 +1495,7 @@ fn the_service_hears_that_programs_cannot_give_way_with_the_proc_of_another_proc
         line.contains("/proc is that of another process namespace"),
         "{line}"
     );
+    starter.start(1).greets();
 }
 
 /// Of a program that nobody may read, such as this copy, the system gives the files in `/proc` to root.
