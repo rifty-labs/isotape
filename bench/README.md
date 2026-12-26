@@ -257,6 +257,12 @@ the V8 version, its features and flags, the processor, the operating system, how
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
 of their own. `src/report.rs` describes the fields; `src/format-4.json` is an example with invented numbers.
 
+So far there are two summaries, written by hand, and without those two files:
+
+- [isotape over bare V8 on macOS arm64](results/2026-12-25-macos-arm64-73a85e5c.md): the first valid measurement.
+- [What each protection costs](results/2026-12-26-price-of-protections.md): with one switched off at a time, on Linux
+  and macOS. Not valid in the harness's sense: on Linux a hint, on macOS a quiet machine that the harness did not judge.
+
 Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
 place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the
 process. Do not compare those lines with figures from before. All other times are taken inside the engines, which
