@@ -382,14 +382,16 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
     for worker in &mut workers {
         tell(worker, 400, "own");
     }
-    let has_ended = |worker: &mut Worker| {
-        let mut said = Vec::new();
-        let out = worker.waiting("stdout");
-        out.take(3).read_to_end(&mut said).unwrap();
-        said.is_empty()
+    let answers = |worker: &mut Worker| {
+        let mut said = [0; 3];
+        worker.waiting("stdout").read_exact(&mut said).is_ok()
     };
-    let ended = workers.iter_mut().map(has_ended);
-    let ended: Vec<bool> = ended.collect();
+    let mut ended = workers.each_mut().map(|worker| !answers(worker));
+    // One that had all it wanted may have ended after that, when another one wanted more.
+    for (worker, ended) in workers.iter_mut().zip(&mut ended) {
+        let asked = worker.waiting("stdin").write_all(b"0 own\n");
+        *ended |= asked.is_err() || !answers(worker);
+    }
     assert!(ended.contains(&true));
     for _ in ended.iter().filter(|ended| **ended) {
         // Not by a limit of its own.

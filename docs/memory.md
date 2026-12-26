@@ -1170,8 +1170,8 @@ Programs run all the same, as described above. If you can live with that, start 
 - **By hand, on a machine with systemd:**
   `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes "$(command -v node)" service.js`.
 
-A unit of a user's own systemd (`systemctl --user`, `systemd-run --user`) gets none, also with `Delegate=yes`: up to version 262 systemd
-does not say there which groups it has handed down.
+A unit of a user's own systemd (`systemctl --user`, `systemd-run --user`) gets none, also with `Delegate=yes`: systemd
+does not say there which groups it has handed down (tried with version 255).
 
 **When isotape keeps its hands off,** though it could make groups: if the group has a process that your service neither
 comes from nor has started, if somebody else has made groups in it, or if nobody has said that it is for your service to
