@@ -221,7 +221,7 @@ fn past_the_bound_all_strangers_go_and_nobody_is_named() {
             Message::Call(call) if both.contains(&call.run) => {
                 meeting.insert(call.run, call);
             }
-            Message::Call(_) | Message::Taken(..) => {}
+            Message::Call(_) | Message::Taken(..) | Message::Back(_) => {}
             Message::WornOut(by) => {
                 assert_eq!((by, left.len()), (0, 3), "before the first end");
                 worn_out += 1;
@@ -441,6 +441,8 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
             match service.next() {
                 Message::Call(call) => break call,
                 Message::Ended(run, end) => _ = ended.insert(run, end),
+                // The memory of the last one is free.
+                Message::Back(_) => {}
                 other => panic!("{other:?}"),
             }
         };
@@ -448,6 +450,7 @@ fn a_tenant_pays_for_what_its_ended_programs_have_left() {
         while !ended.contains_key(&run) {
             match service.next() {
                 Message::Ended(run, end) => _ = ended.insert(run, end),
+                Message::Back(_) => {}
                 other => panic!("{other:?}"),
             }
         }

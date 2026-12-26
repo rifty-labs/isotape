@@ -22,10 +22,10 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
 }
 
 /** An outcome without content, then no output and no times but how long it waited. */
-const ended = (run: number, outcome: Uint8Array, { stays = false, makesForms = false, waitedMs = 0 } = {}) =>
+const ended = (run: number, outcome: Uint8Array, { stays = false, makesForms = false, clearsUp = false, waitedMs = 0 } = {}) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
-    writer.raw(Uint8Array.of(0, 0, (stays ? 2 : 0) + (makesForms ? 8 : 0)));
+    writer.raw(Uint8Array.of(0, 0, (stays ? 2 : 0) + (makesForms ? 8 : 0) + (clearsUp ? 16 : 0)));
     writer.f64(waitedMs);
     writer.raw(new Uint8Array(16));
   });
@@ -269,6 +269,22 @@ const attacks: Record<string, () => void> = {
     send(Kind.hello, 0, writeHello);
     onStart((run) => {
       ended(run, ok, { makesForms: run === 1 });
+      if (run === 1) setTimeout(() => send(Kind.back, run), 500);
+    });
+  },
+  /** Its first program held much when it ended, and its thread gives that back until the second run is there. */
+  "clears up": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 2) send(Kind.back, 1);
+      ended(run, ok, { clearsUp: run === 1 });
+    });
+  },
+  /** The same, and its thread is done with that a little later. */
+  "clears up for a while": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      ended(run, ok, { clearsUp: run === 1 });
       if (run === 1) setTimeout(() => send(Kind.back, run), 500);
     });
   },

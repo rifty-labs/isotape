@@ -478,7 +478,7 @@ export function watchSteps(t: TestContext): Seen {
       for (const id of places.keys()) if (!runs.has(id) && !session.staying.includes(id)) places.delete(id);
       for (const id of session.staying) {
         // The thread of such a one reads nothing there any more.
-        if (staying.get(id)?.makesForms) continue;
+        if (staying.get(id)?.goesOn === false) continue;
         const own = places.get(id) ?? [];
         if (own.length > 0 && !runs.has(id)) seen.kept++;
         if (own.some((place) => !file!.state.places.includes(place))) tell("a place is free that a thread may still read");
