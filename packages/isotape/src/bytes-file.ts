@@ -74,11 +74,31 @@ export class BytesFile {
     const contents = long.map(bytesOf);
     const places: Place[] = [];
     let end = 0;
+    let before = 0;
+    let at = 0;
     for (const { length } of contents) {
-      const place = this.#take(length);
-      if (place === undefined) break;
+      const size = pagesOf(length);
+      // First fit. Only a packed prefix can be passed over for good: the next part may fit a gap this one skipped.
+      let skipped = false;
+      while (before < this.#places.length) {
+        const place = this.#places[before]!;
+        if (place.at - at >= size) break;
+        if (place.at !== at) skipped = true;
+        at = pagesOf(place.at + place.length);
+        before++;
+      }
+      if (at + size > MOST_BYTES) break;
+      const place = { at, length };
+      if (before === this.#places.length) this.#places.push(place);
+      else this.#places.splice(before, 0, place);
       places.push(place);
-      end = Math.max(end, pagesOf(place.at + length));
+      at += size;
+      before++;
+      end = Math.max(end, at);
+      if (skipped) {
+        before = 0;
+        at = 0;
+      }
     }
     // Nothing is written, and the file does not grow, before there is room for all: what it has once it keeps.
     const hasRoom = places.length === contents.length && this.#reach(end);
@@ -121,25 +141,6 @@ export class BytesFile {
   /** For the tests: test/holds.ts has what must be true of it after every step. */
   get state() {
     return { length: this.#length, places: this.#places as readonly Place[], isClosed: this.#closed };
-  }
-
-  /**
-   * The first gap that is large enough: so the file stays short, and memory that is there is used again. It may be behind
-   * the end of the file, and undefined is what no file is long enough for.
-   */
-  #take(length: number): Place | undefined {
-    const size = pagesOf(length);
-    let at = 0;
-    let before = 0;
-    for (const place of this.#places) {
-      if (place.at - at >= size) break;
-      at = pagesOf(place.at + place.length);
-      before++;
-    }
-    if (at + size > MOST_BYTES) return undefined;
-    const place = { at, length };
-    this.#places.splice(before, 0, place);
-    return place;
   }
 
   /** Whether the file is so long, or can be made so. Leaves others at least half of what memory there is for such files. */
