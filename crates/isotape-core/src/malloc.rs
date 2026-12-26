@@ -108,7 +108,8 @@ pub(crate) const ROOM_FOR_NOTES: usize = 128 * MIB;
 /// some way below the room there is.
 pub(crate) const NOTES_THAT_FIT: usize = ROOM_FOR_NOTES / 16;
 
-/// What stays of a note when its program is gone, at the least. It is some 96 bytes: see the test `a_note_for_an_import_stays`.
+/// What stays of a note when its program is gone, at the least. It is some 96 bytes: see the test `a_note_for_an_import_stays`. If a program
+/// that runs imports the same again, 40 of them are its own for as long as it runs. That costs it one of its imports, which adds no note then.
 pub(crate) const NOTE: usize = 80;
 
 /// When ended programs have left more than this, nothing begins any more in the process, not even what it has accepted. So those that run
@@ -151,7 +152,7 @@ static LEFT: AtomicIsize = AtomicIsize::new(0);
 static LEFT_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
 /// As much as one program may hold. V8 remembers which wrapper it made for an import, and never forgets it: a
-/// program can leave 170 MiB of that in two seconds.
+/// program can leave some 6 MiB of that in a moment, see [`MAX_IMPORTS`](crate::wasm::MAX_IMPORTS).
 const MOST_LEFT: isize = STOP_AT as isize;
 
 /// Whether the process has to be replaced for what programs left.
@@ -165,11 +166,10 @@ pub(crate) fn too_much_left() -> bool {
     is_too_much_left() && !SAID.swap(true, Ordering::Relaxed)
 }
 
-/// Whether they have left so much that nothing may begin any more. Says so once. Only the end of a program adds to it. The process has
-/// been [worn out](too_much_left) before, or is now.
+/// Whether they have left so much that nothing may begin any more. Only the end of a program adds to it. The process has been
+/// [worn out](too_much_left) before, or is now.
 pub(crate) fn nothing_may_begin() -> bool {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    LEFT.load(Ordering::Relaxed) > NOTHING_BEGINS_AT && !SAID.swap(true, Ordering::Relaxed)
+    LEFT.load(Ordering::Relaxed) > NOTHING_BEGINS_AT
 }
 
 /// The tenant whose programs have left the most, those that are gone all together. `None` if nothing is left.

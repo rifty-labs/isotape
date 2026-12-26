@@ -624,7 +624,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     // Others may wait for that room, and what follows can take a while.
     share.has_no_isolate_any_more();
     // While this has its share, so that never more programs add to what is left than have room: see `wasm::MAX_IMPORTS`.
-    if malloc::nothing_may_begin() {
+    if malloc::nothing_may_begin() && !heap::is_leaving() {
         heap::leave(|| say_if_worn_out(&running));
     } else {
         say_if_worn_out(&running);
