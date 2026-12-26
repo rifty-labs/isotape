@@ -14,8 +14,8 @@ use isotape_core::BytesFile;
 
 use crate::serve::Reading;
 
-/// How long the program may compute between two waits before the other thread reads again. So long at most does a message of the
-/// service lie there unread.
+/// How long the program may compute between two waits before the other thread reads again. A message of the service lies there
+/// unread for twice as long at most: the thread begins anew if the program has waited meanwhile.
 const REST: Duration = Duration::from_micros(250);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

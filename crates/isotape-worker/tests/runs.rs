@@ -286,26 +286,35 @@ fn answers_that_come_together_reach_their_runs() {
 /// it comes before the answer then, though the answer was written first.
 #[test]
 fn an_answer_is_given_once_all_that_came_with_it_was_read() {
-    let mut service = Service::new();
-    let waiting = service.start(&Job {
-        host: &["ask"],
-        ..Job::new("export default async (_, { ask }) => { await ask(); return 'too early'; }")
-    });
-    let call = service.call_of(waiting);
-    let one = Job::new("export default 1");
-    let code = service.text(one.code);
-    let mut others = Vec::new();
-    service.at_once(|service| {
-        service.answer(&call, &number(0));
-        // Work for the thread that reads. Meanwhile the program would end if it had its answer.
-        others.extend((0..20).map(|_| service.start_text(code, &one)));
-        service.cancel(waiting);
-    });
-    assert_eq!(service.end_of(waiting).outcome, Outcome::Cancelled);
-    for run in others {
-        service.end_of(run).assert_value("1");
+    // The program may read its answers itself after the first one.
+    for before in [0, 10] {
+        let mut service = Service::new();
+        let one = Job::new("export default 1");
+        let code = service.text(one.code);
+        let waiting = service.start(&Job {
+            host: &["ask"],
+            ..Job::new(&format!(
+                "export default async (_, {{ ask }}) => {{
+                   for (let i = 0; i <= {before}; i++) await ask();
+                   return 'too early';
+                 }}"
+            ))
+        });
+        assert!(answer_first(&mut service, waiting, before).is_none());
+        let call = service.call_of(waiting);
+        let mut others = Vec::new();
+        service.at_once(|service| {
+            service.answer(&call, &number(0));
+            // Work for the thread that reads. Meanwhile the program would end if it had its answer.
+            others.extend((0..20).map(|_| service.start_text(code, &one)));
+            service.cancel(waiting);
+        });
+        assert_eq!(service.end_of(waiting).outcome, Outcome::Cancelled);
+        for run in others {
+            service.end_of(run).assert_value("1");
+        }
+        service.close().assert_quiet();
     }
-    service.close().assert_quiet();
 }
 
 /// The service sends no more until it hears of it. So each answer counts, and only once the program has it.

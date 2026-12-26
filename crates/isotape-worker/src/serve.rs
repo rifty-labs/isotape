@@ -111,7 +111,8 @@ impl Outlet for Line {
     }
 
     fn takes_over(&self, until: Option<Instant>) -> bool {
-        self.0.worker.turns.take(until)
+        let worker = self.0.worker;
+        !worker.shared && worker.turns.take(until)
     }
 
     fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
@@ -384,7 +385,8 @@ impl Reading {
     }
 
     /// Takes the answers for this run that have come, and nothing else. Reads once from the pipe if the buffer is empty. True if
-    /// something else is there, or the pipe has ended: that is for the reader.
+    /// something else is there, or the pipe has ended: that is for the reader, and so are the answers before it. They came
+    /// together, and a `cancel` may be there.
     pub fn answers_for(
         &mut self,
         worker: &'static Worker,
@@ -402,8 +404,11 @@ impl Reading {
         while self.has_answer_for(run) {
             self.next(worker);
         }
+        if !self.reader.is_empty() {
+            return true;
+        }
         answers.extend(self.answers.drain(..).map(|(_, answer)| answer));
-        !self.reader.is_empty()
+        false
     }
 
     /// Takes the next frame, and does what the message says that is complete with it. An answer waits in `answers`.

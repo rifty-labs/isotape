@@ -704,11 +704,9 @@ impl Control {
                 self.is_waiting.store(false, Ordering::Relaxed);
                 if !answers.is_empty() {
                     counts::answers_are_handed();
-                    if state.answers.is_empty() {
-                        state.answers = answers;
-                    } else {
-                        malloc::uncounted(|| state.answers.append(&mut answers));
-                    }
+                    // Those that another thread has given since then came later.
+                    malloc::uncounted(|| answers.append(&mut state.answers));
+                    state.answers = answers;
                 }
                 continue;
             }
@@ -882,6 +880,8 @@ pub(crate) mod tests {
         bell: Condvar,
         /// How often it was in `reads`.
         times: AtomicU32,
+        /// Is given an answer by another thread at the end of `reads`, once.
+        given: Mutex<Option<(Arc<Control>, u32)>>,
     }
 
     impl Outlet for Reads {
@@ -903,6 +903,9 @@ pub(crate) mod tests {
             if until.is_none() && answers.is_empty() {
                 let rung = self.rung.lock().unwrap();
                 *self.bell.wait_while(rung, |rung| !*rung).unwrap() = false;
+            }
+            if let Some((control, call)) = self.given.lock().unwrap().take() {
+                control.answer([answered(call)]);
             }
         }
         fn ring(&self) {
@@ -940,6 +943,18 @@ pub(crate) mod tests {
         let news =
             crate::malloc::without_room(&control.memory, || control.wait_on(None, Some(&outlet)));
         assert_eq!(calls(news), [1, 2]);
+    }
+
+    /// The thread of the program may be slow to come back. Then the other one reads what comes next, and gives it first.
+    #[test]
+    fn what_a_program_read_itself_goes_before_what_it_was_given_meanwhile() {
+        let control = Arc::new(endless());
+        let outlet: Arc<dyn Outlet> = Arc::new(Reads {
+            brings: Mutex::new(vec![1, 2]),
+            given: Mutex::new(Some((control.clone(), 3))),
+            ..Reads::default()
+        });
+        assert_eq!(calls(control.wait_on(None, Some(&outlet))), [1, 2, 3]);
     }
 
     /// A program with `setTimeout(f, 0)` in a loop has one that is due at each wait.
