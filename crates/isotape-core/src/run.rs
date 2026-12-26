@@ -2134,10 +2134,9 @@ pub(crate) mod tests {
         let setup = crate::Setup::new("globalThis.x = 1");
         let limits = Limits::default();
         let _run = crate::prepare(setup, CountsPlaces(says)).unwrap();
-        assert_eq!(
-            process::places(),
-            (1, limits.heap_bytes + limits.array_buffer_bytes)
-        );
+        let messages = 2 * (limits.output_bytes + limits.value_bytes as usize);
+        let part = limits.heap_bytes + limits.array_buffer_bytes + messages;
+        assert_eq!(process::places(), (1, part));
         assert_eq!(hears.recv(), Ok(("ended", 0)));
     }
 

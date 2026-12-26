@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::codec;
-use crate::inspect::Line;
+use crate::inspect::{self, Line};
 use crate::malloc;
 use crate::ops::{throw, with_state};
 use crate::outcome::Output;
@@ -31,8 +31,10 @@ impl SharedOutput {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What it wrote, for the message that says its end. Whatever a program that does not stop writes after that is dropped.
     pub(crate) fn take(&self) -> Output {
         let mut writer = self.lock();
+        writer.room = 0;
         std::mem::take(&mut writer.output)
     }
 
@@ -57,6 +59,7 @@ impl SharedOutput {
                 Stream::Err => &mut output.stderr,
             };
             let taken = &bytes[..bytes.len().min(*room)];
+            inspect::reserve(target, taken.len(), *room);
             target.extend_from_slice(taken);
             *room -= taken.len();
             if !all || taken.len() < bytes.len() {
@@ -153,4 +156,49 @@ fn print(scope: &mut v8::PinScope<'_, '_>, args: &v8::FunctionCallbackArguments,
     }
     line.push("\n");
     output.append(stream, line.bytes(), !line.is_cut());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a program writes byte by byte grows in few steps, and never past the limit.
+    #[test]
+    fn output_takes_no_more_room_than_its_limit() {
+        const LIMIT: usize = 100_000;
+        for first in [0, 1, LIMIT / 2 + 1, LIMIT - 1] {
+            let output = SharedOutput::new(LIMIT);
+            output.append(Stream::Out, &vec![b'x'; first], true);
+            let mut line = Line::new(LIMIT);
+            line.push(&"x".repeat(first));
+            let (mut steps, mut last) = (0, [0; 2]);
+            for _ in first..=LIMIT {
+                output.append(Stream::Out, b"x", true);
+                line.push("x");
+                let rooms = [output.lock().output.stdout.capacity(), line.room_taken()];
+                assert!(
+                    rooms.iter().all(|&room| room <= LIMIT),
+                    "{first}: {rooms:?}"
+                );
+                steps += usize::from(rooms != last);
+                last = rooms;
+            }
+            // From 64 bytes on it doubles: 11 times to the limit.
+            assert!(steps <= 12, "{first}: {steps}");
+            let written = output.take();
+            assert!(written.truncated && line.is_cut());
+            assert_eq!([written.stdout.len(), line.bytes().len()], [LIMIT; 2]);
+        }
+    }
+
+    /// Another thread says the end of a program that does not stop. Nobody would ever read what it writes then.
+    #[test]
+    fn what_is_written_after_the_end_was_said_is_not_kept() {
+        let output = SharedOutput::new(1000);
+        output.append(Stream::Out, b"before", true);
+        assert_eq!(output.take().stdout, b"before");
+        output.append(Stream::Out, &[b'x'; 500], true);
+        assert_eq!(output.room(), 0);
+        assert_eq!(output.lock().output.stdout.capacity(), 0);
+    }
 }
