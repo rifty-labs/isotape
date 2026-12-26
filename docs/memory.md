@@ -1186,20 +1186,22 @@ a service that yours starts. They stay when the first one closes.
 - **It moves,** with all processes that it comes from and has started, such as `npm` above it, into a group
   `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
   of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
-  keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap.
+  keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap. After
+  `close()` nobody does: if you raise the limit then, the old one holds for your service until an `Isotape` starts a process.
 - **Two small processes more** for each `Isotape`. `isotape-groups` makes and removes the groups. It ends after the last worker
   process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
   `ISOTAPE_NO_MEMORY_GROUPS`. `isotape-next` is in a group already and becomes the next worker process, because Linux takes some
   10 ms to move one.
 
-**How much a worker process may have:** half of all there is, or more as long as an eighth of all stays free. That is what
-isotape goes by without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the
-memory is made of. All worker processes together may have what your service leaves, but for a thirty-second part of all, 16 to
-256 MiB.
+**How much a worker process may have:** half of all there is, or more as long as an eighth of all stays free. isotape goes by
+that without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the memory is
+made of. When only a sixteenth of all is left, 32 to 512 MiB, no process gets more than it has: so the one that wants more ends,
+and not a larger one beside it. All worker processes together may have what your service leaves, but for a thirty-second part of
+all, 16 to 256 MiB.
 
 - **So a process that takes nearly everything ends earlier than without groups.** One program that had 448, 940 and 1932 MiB
   in containers with 500, 1000 and 2000 before Linux ended it, had 380, 816 and 1684 with groups.
-- **The reason tells the two apart.** "It wanted more memory than one process may have here" is about this process alone.
+- **The reason tells the two apart.** "It wanted more memory than one process may have here now" is about this process alone.
   "Often the system does that because no memory is left" means that all together had too much, though none of them more than
   it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
   ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.

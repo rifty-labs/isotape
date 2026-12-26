@@ -80,7 +80,7 @@ test("a tenant that fills its process costs no other its run, and the service go
   const lines = stdout.trimEnd().split("\n");
   assert.equal(lines.length, 5, stdout + stderr);
   for (const line of lines.slice(0, 3)) {
-    assert.match(line, /^lost .*It wanted more memory than one process may have here, \d+ MiB, and Linux ended it\. No other process was ended/);
+    assert.match(line, /^lost .*It wanted more memory than one process may have here now, \d+ MiB, and Linux ended it\. No other process was ended/);
   }
   assert.deepEqual(lines.slice(3), ["ok", String(700 * MIB)]);
   assert.equal(stderr, "");

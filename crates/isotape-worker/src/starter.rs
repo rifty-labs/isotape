@@ -54,6 +54,10 @@ const LOOKS_FOR_ROOM: u32 = 8;
 #[cfg(target_os = "linux")]
 const MOST_FILES: libc::rlim_t = 16_384;
 
+/// How often it looks while there is no worker but there are groups: the one of the service has a copy of a limit that somebody may
+/// raise.
+const LOOKS_AT_LIMITS: Duration = Duration::from_secs(2);
+
 /// The ends of a worker's pipes, in the order the service gets them.
 const PIPES: [&str; 3] = ["stdin", "stdout", "stderr"];
 
@@ -441,7 +445,12 @@ impl Starter {
     /// When the workers are looked at next. None if there is nothing to look at, and no start waits for that.
     fn looks_again_in(&self) -> Option<Duration> {
         let is_needed = !self.workers.is_empty() || !self.waiting.is_empty();
-        is_needed.then(|| self.pause.saturating_sub(self.looked.elapsed()))
+        let pause = match &self.groups {
+            _ if is_needed => self.pause,
+            Some(_) => LOOKS_AT_LIMITS,
+            None => return None,
+        };
+        Some(pause.saturating_sub(self.looked.elapsed()))
     }
 
     /// Kills those that have too much. This is for one that a program has taken over, so that it cannot take the machine

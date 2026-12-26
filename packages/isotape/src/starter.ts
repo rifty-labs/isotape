@@ -381,7 +381,7 @@ function shortOfMemory(bytes: number): string {
 function whyEnded({ memory, threads, headless, filled }: Extract<Message, { readonly ended: number }>): string | undefined {
   if (filled !== undefined) {
     return (
-      `It wanted more memory than one process may have here, ${Math.round(filled / 2 ** 20)} MiB, and Linux ended it. No other process was ended for that. ` +
+      `It wanted more memory than one process may have here now, ${Math.round(filled / 2 ** 20)} MiB, and Linux ended it. No other process was ended for that. ` +
       "Lower the limits, or `maxRunsPerTenant`, or give the machine or its container more memory: docs/memory.md, \"A memory group for each worker process\"."
     );
   }

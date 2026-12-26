@@ -115,17 +115,20 @@ impl WorkerGroups {
 
     /// Where the next worker starts. With an error, for people, if that is not a group of its own.
     pub fn next(&mut self) -> io::Result<(Place, Option<io::Error>)> {
-        let (made, keeper_id) = match &mut self.keeper {
-            Some(keeper) => (keeper.next(), keeper.process.id),
+        let made = match &mut self.keeper {
+            Some(keeper) => keeper.next().and_then(|(number, entry, limit)| {
+                let group = self.layout.workers.join(name(keeper.process.id, number));
+                let have = Again::open(&group.join("memory.current"))?;
+                Ok((number, entry, have, limit))
+            }),
             // It was told when that happened.
-            None => (Err(gone()), 0),
+            None => Err(gone()),
         };
         match made {
-            Ok((number, entry, limit)) => {
-                let folder = self.layout.workers.join(name(keeper_id, number));
+            Ok((number, entry, have, limit)) => {
                 let group = Group {
                     number,
-                    have: Again::open(&folder.join("memory.current"))?,
+                    have,
                     limit,
                     set: self.most,
                 };
@@ -195,18 +198,20 @@ impl WorkerGroups {
     /// of the machine or container. One may have half of all, or more as long as an eighth of all stays free: as the starter
     /// has it without groups, only that the kernel now sees to it at once.
     ///
-    /// The eighth is more than the small part, so one that takes all it can meets its own limit first, whatever it is made of.
-    /// That matters for memory that no number of a process shows: the kernel would not find it when it looks for the largest
-    /// process in the group of all, and end others.
+    /// But never so much that all together would be at their limit: one that takes all it can meets its own limit first, and costs
+    /// no other. Else the kernel would look for the largest process in the group of all, and it does not find memory that no number
+    /// of a process shows.
     pub fn bound(&mut self) -> io::Result<()> {
         let (have, all) = self.layout.have_and_left()?;
         put(&self.layout.limit, have + left_beyond(&all, margin))?;
         self.layout.repeat_limits()?;
         let beyond = left_beyond(&all, |size| size / SHORT_PART);
+        let before_all = left_beyond(&all, |size| 2 * margin(size));
         for group in self.of.values_mut() {
             // After what is left. If it has grown in between, that is a little too much and not an end for nothing.
             let has = group.have.number()?;
-            group.allow(self.most.max(has.saturating_add(beyond)))?;
+            let most = self.most.max(has.saturating_add(beyond));
+            group.allow(most.min(has.saturating_add(before_all)))?;
         }
         Ok(())
     }
@@ -244,9 +249,8 @@ fn margin(size: u64) -> u64 {
 }
 
 impl Group {
-    /// Not each time for a few bytes.
     fn allow(&mut self, bytes: u64) -> io::Result<()> {
-        if bytes.abs_diff(self.set) > self.set / 32 {
+        if bytes != self.set {
             put(&self.limit, bytes)?;
             self.set = bytes;
         }

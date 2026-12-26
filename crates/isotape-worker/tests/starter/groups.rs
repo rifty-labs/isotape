@@ -394,17 +394,62 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
     }
     assert!(ended.contains(&true));
     for _ in ended.iter().filter(|ended| **ended) {
-        // Not by a limit of its own.
         let line = starter.line();
-        assert!(
-            line.ends_with(r#","code":null,"signal":9,"unasked":true}"#),
-            "{line}"
-        );
+        let why = r#","code":null,"signal":9,"unasked":true"#;
+        assert!(line.contains(why), "{line}");
     }
     start_taker(&mut starter, 4);
     let service = read(group.join(SERVICE).join("memory.events"));
     assert!(service.contains("oom_kill 0"), "{service}");
     fs::remove_file(program).unwrap();
+}
+
+/// Half of all would then be more than what is left for all workers, and the kernel would look for the largest of them.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_costs_no_other_also_while_more_than_half_is_taken() {
+    let name = "a_worker_costs_no_other_also_while_more_than_half_is_taken";
+    if inside().is_none() {
+        return Case::new("large", 500).run(name);
+    }
+    let program = takes("large");
+    // What the service has, and what the neighbour has.
+    for (service, neighbours, how) in [(220, 60, "hidden"), (20, 235, "own")] {
+        let has = vec![1_u8; service * MIB as usize];
+        let mut starter = Starter::new(&program);
+        let mut neighbour = start_taker(&mut starter, 1);
+        tell(&mut neighbour, neighbours, "own");
+        hear(&mut neighbour);
+        let mut hostile = start_taker(&mut starter, 2);
+        tell(&mut hostile, 500, how);
+        let line = starter.line();
+        assert!(
+            line.starts_with(r#"{"ended":2,"code":null,"signal":9,"unasked":true,"filled":"#),
+            "{line}"
+        );
+        tell(&mut neighbour, 0, "own");
+        hear(&mut neighbour);
+        assert_eq!(has[service], 1);
+    }
+    fs::remove_file(program).unwrap();
+}
+
+/// The group of the service has a copy of its limit, and somebody may raise that while no worker is there.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_new_limit_of_the_service_holds_also_without_a_worker() {
+    let Some(group) = inside() else {
+        let case = Case::new("raised", 300);
+        return case.run("a_new_limit_of_the_service_holds_also_without_a_worker");
+    };
+    let mut starter = Starter::new(YES);
+    let worker = starter.start(1);
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert!(starter.line().starts_with(r#"{"ended":1,"#));
+    drop(worker);
+    fs::write(group.join("memory.max"), (900 * MIB).to_string()).unwrap();
+    until(|| read(group.join(SERVICE).join("memory.max")) == (900 * MIB).to_string());
 }
 
 /// Whether it has something to say, now or in some milliseconds.

@@ -500,7 +500,8 @@ the group of the service, such as a systemd unit or a container
   in its group. The descriptors close where a program starts, and a worker can open none for writing. If somebody has ended the one ahead, such as the
   kernel when all workers together were full, the starter makes another one, and that start waits. So does one that comes right after another.
 - *The limits.* At each look and after each start the starter reads what is left, of the machine and of each group with a limit, and
-  writes `memory.max`: for all as above, for one what its group has and what is left but for an eighth, and no less than half of all. So one
+  writes `memory.max`: for all as above, for one what its group has and what is left but for an eighth, and no less than half of all, but never more than what it has and what is left
+  but for twice what is kept for the service. So one
   that takes everything meets its own limit before that of all, also with memory that the kernel does not see when it looks for the
   largest process. `memory.swap.max` is half of all, `pids.max` 16 more than the starter allows. `memory.oom.group` stays 0 in them, and that of
   the container does not count for a limit further in. Between two looks the service can take what is kept for it, 1/32. If it takes more at
@@ -509,7 +510,7 @@ the group of the service, such as a systemd unit or a container
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
 - *What it costs.* For a start, some 30 system calls more in the starter and one for each other worker, and 15 in the keeper, which nobody waits for, with 3 more when
   the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit, twice what all workers have, one file for each worker, a write for all, and one for each worker whose limit
-  has changed. The files stay open.
+  has changed. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 
 **Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before
 the worker is a program, so it cannot raise it). It would inherit the number of the service otherwise, which can be a million, and the kernel has
