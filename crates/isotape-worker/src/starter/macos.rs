@@ -268,7 +268,10 @@ impl Drop for Checker {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn a_worker_may_have_half_of_the_machine() {
@@ -291,5 +294,24 @@ mod tests {
         child.wait().unwrap();
         let error = super::memory_of(child.id()).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    /// Otherwise it would take the rest of them from what the service sends.
+    #[test]
+    fn a_worker_that_does_not_get_all_rules_ends() {
+        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        for size in [1024, 1] {
+            while ours.write(&[7; 1024][..size]).is_ok() {}
+        }
+        let mut worker = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let rules = super::Rules::receive(&[1, 0, 0, 0, 7][..]).unwrap();
+        let sent = super::super::send_rules(&rules, &mut worker, &ours);
+        assert_eq!(sent.unwrap_err().kind(), ErrorKind::WouldBlock);
+        let end = worker.try_wait().unwrap().expect("it goes on");
+        assert_eq!(end.signal(), Some(libc::SIGKILL));
     }
 }

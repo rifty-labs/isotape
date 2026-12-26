@@ -124,8 +124,9 @@ worker does before its `hello`. So the starter makes them once, when the first w
 `--rules` as the last option. Then descriptor 0 begins with them: their length in bytes, a `u32`, and the rules, in a
 form that only this version of macOS knows. A length of 0 means that this macOS makes them only together with the lock:
 then each worker does that for itself. The starter writes them before it gives the pipe away, so nothing of the service
-can come before them. The worker reads just that much before its lock, and the first message after it. More than 64 KiB,
-or an end in the middle, ends it with a line.
+can come before them. The worker reads just that much before its lock, and the first message after it. More than 4 KiB,
+or an end in the middle, ends it with a line. If they do not find room in the pipe, the starter ends the worker and
+refuses the order: a worker would take what is missing from what the service sends.
 
 Descriptor 2 is for people, one line about why the process ends. The service reads it as hostile text, and kills a
 process that writes more than 64 KiB there. It has to read it: if nobody does and the pipe is full, a worker that has

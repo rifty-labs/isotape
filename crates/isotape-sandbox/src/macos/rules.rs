@@ -15,8 +15,9 @@ unsafe extern "C" {
 
 const TEXT: &str = concat!(include_str!("profile.sb"), "\0");
 
-/// Far more than the rules take, which is less than 1 KiB.
-const MOST: usize = 64 * 1024;
+/// Far more than the rules take, which is less than 1 KiB. And not more than finds room in a new pipe or socket, which is 8 KiB
+/// here: the starter does not wait until a worker has read them.
+const MOST: usize = 4 * 1024;
 
 /// What a process may do under the lock, for [`lock_down_by`](crate::lock_down_by).
 ///
@@ -180,6 +181,8 @@ fn init() -> Result<(), Unavailable> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+
     use super::*;
 
     fn sent(rules: &Rules) -> Vec<u8> {
@@ -208,6 +211,13 @@ mod tests {
         let long = [&(MOST as u32 + 1).to_le_bytes()[..], &[7; MOST + 1]].concat();
         let error = Rules::receive(&long[..]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn the_longest_find_room_in_a_new_socket() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        Rules(Some(vec![7; MOST])).send(&ours).unwrap();
     }
 
     /// Whatever a later macOS lacks, there are never rules that are none: each process makes them itself then.

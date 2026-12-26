@@ -540,10 +540,10 @@ impl Starter {
         if let Some(checker) = &mut checker {
             checker.hear(rules);
         }
-        if let Ok((_, [input, ..])) = &mut spawned {
-            // Before the service has this pipe, so they come first. There is room for them. If the worker has ended, that is seen
-            // soon.
-            let _ = rules.send(input);
+        if let Ok((worker, [input, ..])) = &mut spawned
+            && let Err(error) = send_rules(rules, worker, input)
+        {
+            spawned = Err(error);
         }
         // Also if there is no worker: the checker has to see its own processes end, and what it says is true for the next one.
         let is_shown = self.hear_checker(checker);
@@ -806,6 +806,21 @@ fn allow_few_files() -> io::Result<impl FnMut() -> io::Result<()>> {
             _ => Err(io::Error::last_os_error()),
         },
     )
+}
+
+/// Before the service has this pipe, so they come first. A worker that did not get all of them ends here: it would take the
+/// rest from what the service sends.
+fn send_rules(rules: &system::Rules, worker: &mut Child, input: &UnixStream) -> io::Result<()> {
+    match rules.send(input) {
+        // It has ended, which is seen soon.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => {
+            kill(worker);
+            let _ = worker.wait();
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Cannot hit another process: whoever has a [`Child`] that was not waited for keeps its id from being used again.
