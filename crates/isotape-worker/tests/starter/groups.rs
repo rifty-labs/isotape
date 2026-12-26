@@ -87,6 +87,11 @@ impl Case {
     fn new(name: &str, mib: u64) -> Self {
         let group = ground().join(format!("case-{name}-{}", std::process::id()));
         fs::create_dir(&group).unwrap();
+        Self::mark(group, mib)
+    }
+
+    /// One that is there.
+    fn mark(group: PathBuf, mib: u64) -> Self {
         fs::write(group.join("memory.max"), (mib * MIB).to_string()).unwrap();
         let _ = fs::write(group.join("memory.swap.max"), "0");
         let path = CString::new(group.to_str().unwrap()).unwrap();
@@ -806,11 +811,12 @@ fn where_there_may_be_swap_there_are_no_groups_and_all_that_is_missing_is_told_a
     }
 }
 
-/// It is there for the service. A worker keeps in memory what it has, and its limit is as if there were none.
+/// Then the kernel makes room in the container, and nobody has to end for it. A second starter joins the first one: beside it, its workers
+/// would count as the service.
 #[test]
 #[ignore = "needs in-groups.sh"]
-fn swap_that_is_switched_on_later_is_not_for_the_workers() {
-    let name = "swap_that_is_switched_on_later_is_not_for_the_workers";
+fn where_swap_is_switched_on_later_nobody_ends_for_a_limit() {
+    let name = "where_swap_is_switched_on_later_nobody_ends_for_a_limit";
     let Some(group) = inside() else {
         let case = Case::new("late-swap", 400);
         let limit = case.group.join("memory.swap.max");
@@ -823,25 +829,108 @@ fn swap_that_is_switched_on_later_is_not_for_the_workers() {
         return case.run(name);
     };
     let program = takes("late-swap");
-    let mut starter = Starter::new(&program);
-    let mut worker = start_taker(&mut starter, 1);
+    let mut first = Starter::new(&program);
+    let mut worker = start_taker(&mut first, 1);
     tell(&mut worker, 60, "own");
     hear(&mut worker);
     fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
-    let mut has = Vec::new();
-    grow(&mut has, &group, &starter);
-    let line = starter.line();
-    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
-    let mut next = start_taker(&mut starter, 2);
+    let mut second = Starter::new(&program);
+    let mut next = start_taker(&mut second, 1);
+    assert_eq!(second.no_groups, None);
     let workers = group.join(WORKERS);
-    let most = |of: &Path| of.join("memory.swap.max");
-    assert_eq!(read(most(&workers)), "0");
-    while read(group.join("memory.swap.current")) == "0" {
-        has.push(vec![1_u8; 6 * MIB as usize]);
+    let own = group_of(next.id);
+    assert!(own.starts_with(&workers));
+    looks(&group, 2);
+    for of in [&workers, &group_of(worker.id), &own] {
+        until(|| read(of.join("memory.max")) == "max");
     }
-    assert_eq!(read(workers.join("memory.swap.current")), "0");
-    let _ = next.waiting("stdin").write_all(b"1 own\n");
+    // Together more than the container has.
+    let mut has = Vec::new();
+    for _ in 0..50 {
+        has.push(vec![1_u8; 6 * MIB as usize]);
+        looks(&group, 1);
+    }
+    tell(&mut next, 60, "own");
+    hear(&mut next);
+    looks(&group, 2);
+    assert!(is_alive(&worker) && is_alive(&next));
+    for starter in [&first, &second] {
+        assert!(!wait_for(starter));
+    }
+    // And back.
+    has.truncate(20);
+    fs::write(group.join("memory.swap.max"), "0").unwrap();
+    until(|| read(workers.join("memory.max")) != "max");
     assert!(has.iter().all(|piece| piece[0] == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// As a machine that has swap, and programs beside the container that need all its memory. Linux makes room there, so that little is left
+/// says nothing.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn others_that_can_use_swap_and_fill_what_is_around_the_container_end_no_worker() {
+    let name = "others_that_can_use_swap_and_fill_what_is_around_the_container_end_no_worker";
+    let Some(group) = inside() else {
+        let around = Case::new("around", 600);
+        let _ = fs::write(
+            around.group.join("memory.swap.max"),
+            (400 * MIB).to_string(),
+        );
+        if !has_swap(&around.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        fs::write(around.group.join("cgroup.subtree_control"), "+memory +pids").unwrap();
+        let below = |name: &str| {
+            let group = around.group.join(name);
+            fs::create_dir(&group).unwrap();
+            group
+        };
+        let others = below("others");
+        let filler = r#"
+import os, sys, time
+open(sys.argv[1] + "/cgroup.procs", "w").write("0")
+has = bytearray(b"x") * (750 << 20)
+os.write(1, b"up\n")
+os.read(0, 1)
+"#;
+        let mut filler = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", filler, others.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        filler
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut [0; 3])
+            .unwrap();
+        let case = Case::mark(below("container"), 400);
+        case.run(name);
+        filler.kill().unwrap();
+        filler.wait().unwrap();
+        drop(case);
+        return;
+    };
+    let program = takes("around");
+    let mut starter = Starter::new(&program);
+    let mut workers = Vec::new();
+    for number in [1, 2] {
+        let mut worker = start_taker(&mut starter, number);
+        tell(&mut worker, 60, "own");
+        hear(&mut worker);
+        workers.push(worker);
+        looks(&group, 3);
+    }
+    assert!(!wait_for(&starter), "{}", starter.line());
+    assert!(workers.iter().all(is_alive));
+    // Its own limit does count.
+    let most: u64 = read(group_of(workers[0].id).join("memory.max"))
+        .parse()
+        .unwrap();
+    assert!((190 * MIB..350 * MIB).contains(&most), "{most}");
     fs::remove_file(program).unwrap();
 }
 
@@ -867,6 +956,8 @@ fn a_starter_that_finds_swap_beside_groups_makes_none_and_leaves_no_old_limit() 
     drop(first);
     fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
     fs::write(group.join("memory.max"), (800 * MIB).to_string()).unwrap();
+    // Its keeper removes its groups.
+    until(|| children(&group.join(WORKERS)) == ["common"]);
     let mut second = Starter::new(WORKER);
     let mut worker = second.start(1);
     worker.greets();

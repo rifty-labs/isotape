@@ -1238,21 +1238,29 @@ with files in memory:
 
 | | the service ended | the second process ended, where the service did not |
 |---|---|---|
-| without groups, Linux 7.0 | in 29 of 80 | in 41 of 51 |
-| without groups, Linux 6.8 | in 0 of 80 | in 57 of 80 |
+| without groups, Linux 7.0 | in 27 of 80 | in 43 of 53 |
+| without groups, Linux 6.8 | in 0 of 80 | in 61 of 80 |
 | with groups, Linux 7.0 and 6.8 | in 0 of 160 | in 0 of 160 |
 
 **What it costs:**
 
 - **Memory for one program.** One that takes nearly everything ends earlier: at 380 MiB instead of 448 in a container with 500, at 820
   instead of 948 with 1000, and at 1688 instead of 1944 with 2000. That is the eighth that isotape keeps free.
+- **The last part stays free.** All worker processes together end before a limit is full: a thirty-second part of it is kept for your service,
+  16 to 256 MiB. On a machine without swap the machine is such a limit too: 32 MiB of 1 GiB, 128 of 4 GiB, 256 of 8 GiB and more. If other programs
+  leave less than that of it, worker processes end one after the other, also honest ones that have little. Without groups they go on until the
+  machine is full.
+- **A process in place of your service.** If your service takes much at once while the worker processes have nearly all, one of them ends for it, and that can
+  be the one of an honest tenant. With 500 MiB, two processes with 190 each and a service that took 200 at once, the process of the second
+  tenant ended in 69 of 80 tries with groups and in 35 of 80 without, on Linux 7.0. The service ended in none with groups, and in 39 without. On Linux 6.8 it
+  was 36 and 37 of 80, and the service stayed in all.
 - **Time for the start of a process.** The first run of a new tenant took 13.7 ms instead of 13.0, and of 16 new tenants at the
   same moment 83 ms instead of 69 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
 
 A service that takes much more at once than that can still end, see the end of this section.
 
-**Who gets them:** without a setting of yours hardly anybody. It takes two things: your service may divide its group, and Linux may
-move nothing of it to swap.
+**Who gets them:** without a setting of yours hardly anybody. It takes three things: your service may divide its group, Linux may
+move nothing of it to swap, and there is a memory limit around it. A machine without any swap has the last two by itself.
 
 | How your service runs | Groups | What brings them |
 |---|---|---|
@@ -1260,15 +1268,21 @@ move nothing of it to swap.
 | Podman, the same | no, for the same two reasons | `--memory 6g --memory-swap 6g --security-opt unmask=/sys/fs/cgroup` |
 | a systemd unit with `MemoryMax=` only | no, for the same two reasons | `Delegate=yes` and `MemorySwapMax=0` |
 | by hand on a machine, with swap or without | no: nobody has said that it may divide its group | the line "by hand" below |
+| a container or unit without a memory limit, on a machine with swap | no: the limit is missing too | the same as above, the limit included |
 | Kubernetes | no: a container may not divide its group. Swap is off, unless somebody has allowed it on the node (`LimitedSwap`), and then a `Guaranteed` pod still uses none | a setting of the node, see below |
 
-On a machine without any swap the first of the two is enough. Swap that lies in memory, such as zram, counts as swap.
+On a machine without any swap the first of the three is enough. Swap that lies in memory, such as zram, counts as swap.
+
+**Which limits count:** a limit counts for the worker processes only if nothing within it can be moved to a disk. On a machine without
+swap that is each one, the machine too. On a machine with swap it is that of your container or unit, if it allows no swap, and the machine and
+all other groups around it do not count: when other programs fill the machine Linux moves theirs to the disk, and nobody of yours has to end. If the
+machine is really full, swap too, all is as without groups.
 
 **Why none beside swap:** a full container goes on there, because Linux moves memory to the disk. With groups a process met its limit
 instead: we saw an honest one end in 3 of 24 tries with Linux 7.0, and in none without groups. A service that has to answer fast is better off
 without swap in any case: two tenants that take all they may, and pass no limit, can have much of your service moved to the disk, and
-it becomes slow for as long as they like. isotape looks when an `Isotape` starts its first process. If swap is switched on
-later, worker processes use none of it.
+it becomes slow for as long as they like. isotape looks before it makes the groups, and at each look at the memory after that: if swap is
+switched on later, for the machine or for the container, the limits in which it can be used stop to count at once. If none is left, the groups have none.
 
 **Whether you have them:** if not, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing and what to do
 about it. Programs run all the same, as described above. If you can live with that, start Node with
@@ -1276,8 +1290,8 @@ about it. Programs run all the same, as described above. If you can live with th
 
 **What to change:**
 
-- **systemd:** `Delegate=yes` and `MemorySwapMax=0` in the `[Service]` part of the unit, and no `ProtectControlGroups=yes`. Keep
-  `MemoryMax=` and `OOMPolicy=continue`.
+- **systemd:** `Delegate=yes`, `MemoryMax=` and `MemorySwapMax=0` in the `[Service]` part of the unit, and no
+  `ProtectControlGroups=yes`. Keep `OOMPolicy=continue`.
 - **Docker, from version 28 on:** `--security-opt writable-cgroups=true`. It lets the container divide its own group, and
   not change its limits. And `--memory-swap` with the same number as `--memory`: that is no swap.
 - **Podman:** `--security-opt unmask=/sys/fs/cgroup`, and `--memory-swap` as for Docker.
@@ -1287,7 +1301,7 @@ about it. Programs run all the same, as described above. If you can live with th
   has to run as root: with `runAsUser` it was refused when we tried it, with containerd 2.3.4. A [field of the pod
   itself](https://www.kubernetes.dev/resources/keps/5474/) is planned.
 - **By hand, on a machine with systemd:**
-  `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes -p MemorySwapMax=0 "$(command -v node)" service.js`.
+  `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes -p MemoryMax=4G -p MemorySwapMax=0 "$(command -v node)" service.js`.
 
 A unit of a user's own systemd (`systemctl --user`, `systemd-run --user`) gets none, also with `Delegate=yes`: systemd
 does not say there which groups it has handed down (tried with version 255).
@@ -1331,8 +1345,8 @@ cannot give back.
   what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
   because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
   time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
-  service that took 200 at once, it ended the service in 3 of 520 tries. Without groups it did in 45 of 160 with Linux
-  7.0, and in none of 160 with 6.8. Then it often ends both processes, with groups and without. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer` of 8 MiB
+  service that took 200 at once, it ended the service in 3 of 840 tries. Without groups it did in 121 of 320 with Linux
+  7.0, and in none of 320 with 6.8. Then it often ends both processes, with groups and without. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer` of 8 MiB
   each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never ended
   in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50, and that
   process in 6 of the other 16 (Linux 7.0).

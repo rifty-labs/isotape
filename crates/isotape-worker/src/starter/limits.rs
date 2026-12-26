@@ -20,7 +20,8 @@ fn margin(size: u64) -> u64 {
     (size / 32).clamp(16 * MIB, 256 * MIB)
 }
 
-/// The machine, or a group with a limit that the workers and the service lie in.
+/// The machine, or a group with a limit that the workers and the service lie in. Only one within which nothing can move to a disk: else the
+/// kernel makes room there, and little that is left says nothing.
 pub struct Level {
     pub size: u64,
     /// What all in it have.
@@ -108,7 +109,7 @@ impl Known {
     }
 }
 
-/// What the workers may have.
+/// What the workers may have. `u64::MAX` is no limit.
 pub struct Limits {
     /// All together: what is left for them but for a small part, so that they meet their own limit before the service meets that of the
     /// machine or container.
@@ -128,17 +129,18 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// `all`: from [`Rest::see`].
-    pub fn new(all: &[(u64, u64)], have: u64) -> Self {
-        let little = all.iter().map(|(size, _)| margin(*size)).min().unwrap_or(0);
+    /// `all`: from [`Rest::see`]. `size`: the smallest of all, also of those that do not count.
+    pub fn new(all: &[(u64, u64)], size: u64, have: u64) -> Self {
+        let little = all.iter().map(|(size, _)| margin(*size)).min();
+        let little = little.unwrap_or(margin(size));
         let smallest = |of: &dyn Fn(u64, u64) -> u64| {
             let each = all.iter().map(|(size, left)| of(*size, *left));
-            each.min().unwrap_or(0)
+            each.min().unwrap_or(u64::MAX)
         };
         let for_all = smallest(&|size, left| left.saturating_sub(margin(size)));
         Self {
             for_all,
-            most: smallest(&|size, _| size) / 2,
+            most: size / 2,
             is_too_much: for_all < have,
             with_an_eighth: smallest(&|size, left| left.saturating_sub(size / SHORT_PART)),
             before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
@@ -154,6 +156,9 @@ impl Limits {
 
     /// One that has so much, while the others have `others`. Never less than it has: one that takes nothing more goes on.
     pub fn for_one(&self, has: u64, others: u64) -> u64 {
+        if self.for_all == u64::MAX {
+            return u64::MAX;
+        }
         let limit = self.most.max(self.with_an_eighth.saturating_sub(others));
         // What an honest one has goes down and up again all the time. So near the limit of all each may still take half of what is left
         // until there.
@@ -258,7 +263,8 @@ mod tests {
                 for others in 0..=40 - service {
                     for has in 0..=40 - service - others {
                         let (has, others) = (part(has), part(others));
-                        let limits = Limits::new(&[(size, size - part(service))], has + others);
+                        let limits =
+                            Limits::new(&[(size, size - part(service))], size, has + others);
                         let limit = limits.for_one(has, others);
                         assert!(limit >= has);
                         assert!(limits.is_too_much || limits.for_all >= has + others);
@@ -276,7 +282,7 @@ mod tests {
     /// What it has itself is not read at the same moment as the rest.
     #[test]
     fn one_gets_no_more_for_what_it_has_itself() {
-        let limits = Limits::new(&[(500 * MIB, 420 * MIB)], 300 * MIB);
+        let limits = Limits::new(&[(500 * MIB, 420 * MIB)], 500 * MIB, 300 * MIB);
         let others = 200 * MIB;
         let limit = |has: u64| limits.for_one(has * MIB, others) / MIB;
         assert_eq!([limit(0), limit(50), limit(100), limit(150)], [188; 4]);
@@ -291,7 +297,7 @@ mod tests {
     #[test]
     fn near_the_limit_of_all_each_may_take_half_of_what_is_left() {
         // For all it is 384.
-        let limits = Limits::new(&[(500 * MIB, 400 * MIB)], 370 * MIB);
+        let limits = Limits::new(&[(500 * MIB, 400 * MIB)], 500 * MIB, 370 * MIB);
         assert_eq!(limits.for_one(170 * MIB, 200 * MIB), 177 * MIB);
         assert_eq!(limits.for_one(184 * MIB, 200 * MIB), 184 * MIB);
         // More than half of all it gets only as long as an eighth stays free.
@@ -303,7 +309,20 @@ mod tests {
     fn there_is_no_room_where_one_level_has_none() {
         let machine = (64 * 1024 * MIB, 500 * MIB);
         let container = (500 * MIB, 450 * MIB);
-        assert!(Limits::new(&[container], 200 * MIB).is_room(200 * MIB));
-        assert!(!Limits::new(&[machine, container], 200 * MIB).is_room(200 * MIB));
+        let is_room = |all: &[_]| Limits::new(all, 500 * MIB, 200 * MIB).is_room(200 * MIB);
+        assert!(is_room(&[container]));
+        assert!(!is_room(&[machine, container]));
+    }
+
+    /// Half of the smallest is still what one may have while memory is short, as without groups.
+    #[test]
+    fn where_no_level_counts_there_is_no_limit() {
+        let limits = Limits::new(&[], 500 * MIB, 700 * MIB);
+        assert!(!limits.is_too_much && limits.is_room(700 * MIB));
+        assert_eq!(
+            [limits.for_all, limits.for_one(400 * MIB, 300 * MIB)],
+            [u64::MAX; 2]
+        );
+        assert_eq!(limits.most, 250 * MIB);
     }
 }

@@ -12,10 +12,10 @@ import { join } from "node:path";
 import { Isotape } from "../src/index.ts";
 
 const [expected, ...missing] = process.argv.slice(2);
-/** Each stands in the warning if one of the two things is missing. */
-const settings = ["Delegate=yes", "writable-cgroups=true", "unmask=/sys/fs/cgroup", "MemorySwapMax=0", "--memory-swap"];
-const ofSwap = (setting: string) => /swap/i.test(setting);
-const isNamed = (setting: string) => missing.some((one) => ofSwap(one) === ofSwap(setting));
+/** Each stands in the warning if one of the three things is missing. */
+const settings = ["Delegate=yes", "writable-cgroups=true", "unmask=/sys/fs/cgroup", "MemorySwapMax=0", "--memory-swap", "MemoryMax="];
+const thingOf = (setting: string) => (/swap/i.test(setting) ? "no swap" : setting === "MemoryMax=" ? "a limit" : "the right");
+const isNamed = (setting: string) => missing.some((one) => thingOf(one) === thingOf(setting));
 const warnings: string[] = [];
 process.on("warning", (warning) => {
   warnings.push(`${(warning as NodeJS.ErrnoException).code}: ${warning.message}`);

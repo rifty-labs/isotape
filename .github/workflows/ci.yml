@@ -174,10 +174,13 @@ jobs:
           $UNIT -p Delegate=yes -p MemorySwapMax=0 -E ISOTAPE_TEST_GROUPS=1 "$PWD/$in_groups" "$NODE" --test packages/isotape/test/groups.test.ts
       - name: "systemd: a service in each way of the docs, and one that gets no groups"
         run: |
-          no_swap="-p MemorySwapMax=0"
+          # This machine has swap, so a service needs a memory limit too.
+          no_swap="-p MemorySwapMax=0 -p MemoryMax=6G"
           $UNIT -p Delegate=yes $no_swap "$NODE" "$SERVICE" yes
           $UNIT -p Delegate=yes $no_swap -p DelegateSubgroup=main "$NODE" "$SERVICE" yes
           $UNIT -p MemoryMax=6G "$NODE" "$SERVICE" no Delegate=yes MemorySwapMax=0
+          $UNIT "$NODE" "$SERVICE" no Delegate=yes MemorySwapMax=0 MemoryMax=
+          $UNIT -p Delegate=yes -p MemorySwapMax=0 "$NODE" "$SERVICE" no MemoryMax=
           $UNIT $no_swap "$NODE" "$SERVICE" no Delegate=yes
           $UNIT -p Delegate=yes -p MemoryMax=6G "$NODE" "$SERVICE" no MemorySwapMax=0
           $UNIT -p Delegate=yes $no_swap -p ProtectControlGroups=yes "$NODE" "$SERVICE" no Delegate=yes
