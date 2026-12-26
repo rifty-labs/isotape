@@ -943,21 +943,32 @@ test("when files can be written but never read, equal calls wait for only one se
   assert.equal(reads(), 2, "the initial read and one after the first setup");
 });
 
-test("failed writes cannot keep a caller rereading the same damaged file", time, async (t) => {
+test("failed writes cannot keep a caller rereading the same damaged file", time, (t) => failedWrites(t, false));
+
+test("fresh callers share a setup when writes resume after two failures", time, (t) => failedWrites(t, true));
+
+async function failedWrites(t: TestContext, recover: boolean) {
   const { directory, get, start } = keeper(t);
   await get();
   const file = fileIn(directory);
   truncateSync(file, bytes.length);
   const service = start();
   const request = readPrepareOptions({ trustedCode: "one" });
-  const { open } = files;
+  const { open, lstat, readdir } = files;
+  let joined = Promise.withResolvers<void>();
+  let writable = false;
   let closed = Promise.withResolvers<void>();
   let counting = false;
   let reads = 0;
   const failures: (() => Promise<Prepared>)[] = [];
-  replaceInFiles(t, "readdir", async () => {
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (counting && path === file) joined.resolve();
+    return lstat(path, options);
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "readdir", (async (path: string) => {
+    if (writable) return readdir(path);
     throw Object.assign(new Error("read-only directory"), { code: "EROFS" });
-  });
+  }) as typeof readdir);
   replaceInFiles(t, "open", async (path, ...more) => {
     const handle = await open(path, ...more);
     if (path !== file) return handle;
@@ -968,7 +979,13 @@ test("failed writes cannot keep a caller rereading the same damaged file", time,
     };
     if (counting) {
       reads++;
+      // Both fresh callers must join each read before the corresponding write fails.
+      if (recover && failures.length > 0) {
+        await joined.promise;
+        joined = Promise.withResolvers<void>();
+      }
       await failures.shift()?.();
+      if (recover && failures.length === 0) writable = true;
     }
     return handle;
   });
@@ -990,18 +1007,25 @@ test("failed writes cannot keep a caller rereading the same damaged file", time,
   const warnings = await warningsOf(async () => {
     const first = await call();
     await first.started;
-    const others = [await call(), await call(), await call()];
+    const others = [await call(), await call()];
+    if (!recover) others.push(await call());
     await first.finish();
     await Promise.all(others.map((other) => other.started));
     // Each open by this late caller now overlaps a different failed write.
     failures.push(...others.map((other) => other.finish));
     counting = true;
-    assert.equal(await get({}, () => {}, service), "set up");
+    const prepare = () => get({}, () => {}, service);
+    if (recover) {
+      assert.deepEqual((await Promise.all([prepare(), prepare()])).sort(), ["kept", "set up"]);
+      assert.equal(await prepare(), "kept");
+    } else {
+      assert.equal(await prepare(), "set up");
+      assert.ok(reads <= 2, `the same damaged file was opened ${reads} times`);
+    }
     for (const finish of failures) await finish();
   });
   assert.equal(warnings.length, 1);
-  assert.ok(reads <= 2, `the same damaged file was opened ${reads} times`);
-});
+}
 
 test("a write during a failed reread cannot make a caller wait for another setup", time, async (t) => {
   const service = keeper(t).start();

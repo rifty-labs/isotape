@@ -94,6 +94,7 @@ export class Keeper {
     let pending = this.#pending.get(key);
     if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0, completed: 0 }));
     pending.calls++;
+    const previous = pending.making;
     let ours: Promise<string> | undefined;
     let waited = false;
     let rechecked = false;
@@ -110,9 +111,12 @@ export class Keeper {
         // If a setup ended without writing, look once for a file from another pool. This
         // does not use up the wait for the next setup if the file is still missing.
         if (pending.completed !== completed) {
-          if (rechecked) break;
-          rechecked = true;
-          continue;
+          if (!rechecked) {
+            rechecked = true;
+            continue;
+          }
+          // Stop following the old failures, but join a new setup begun by a peer.
+          if (pending.making === previous) break;
         }
         if (pending.making === undefined) break;
         waited = (await pending.making) === worker;
