@@ -2728,7 +2728,7 @@ scenes! {
     }
 
     /// The first one gets what it needs to stop, and does not stop: V8 goes on inside a call of its own code for ever. So its thread is
-    /// lost, and it keeps what it has. The turn of the next one comes, but there is no room for it, and its thread is lost too. Their
+    /// lost, and it keeps what it has, and the turn. The next one waits in vain, finds no room, and its thread is lost too. Their
     /// neighbour still gets all of its share.
     fn whoever_does_not_stop_with_what_it_got_costs_the_next_one_its_thread_and_no_neighbour() {
         let neighbour = Actor::of(program(100 * MIB, "await host.go(); const all = [];

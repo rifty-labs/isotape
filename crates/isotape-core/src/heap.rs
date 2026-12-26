@@ -1099,36 +1099,29 @@ impl Share {
         is_last
     }
 
-    /// V8 is about to collect garbage a last time for a request, and cannot go on without what that needs. If it can be so much that it fits only
-    /// for one program at a time, this one gets its [turn](to_stop). Call this before the program is told to stop: then it has little time.
+    /// V8 is about to collect garbage a last time for a request, and cannot go on without what that needs. If that is more than its share, or can
+    /// be, the program gets its [turn](to_stop). Call this before it is told to stop: then it has little time.
     ///
     /// `knows_how_much`: the request was [refused](Self::is_last_try) before. Otherwise V8 has come to its own limit, or finds no place, and does not say
     /// for how much: for a table of a `Map` it asks us only after that.
     ///
-    /// It waits for its turn only if it has to. Not while the shares leave as much as this one can need for each program of the process. Not once it is
-    /// told to stop: all its time is for that. Not if V8 may be here for machine code, which is not in the range. And not while others wait for this
-    /// one, to [collect](InPlace) their garbage.
+    /// It does not wait for its turn once it is told to stop: all its time is for that. Not if V8 may be here for machine code, which is not in the
+    /// range. And not while others wait for this one, to [collect](InPlace) their garbage.
     pub(crate) fn gets_room_to_stop(&self, limit: usize, knows_how_much: bool) {
         if !cfg!(feature = "ptrcomp") {
             return;
         }
-        // The next size of what it has is at most twice as much. We do not grant more than the last of these.
-        let next = (2 * self.heap_bytes).clamp(TO_STOP_ALONE, LARGE_AFTER_STOP);
         let needs = if knows_how_much {
             self.past_with(self.refused.get())
         } else {
-            next
+            // We do not grant more.
+            LARGE_AFTER_STOP
         };
         if needs == 0 {
             return;
         }
-        let is_enough_for_all = || {
-            let heap = lock();
-            let programs = heap.tenants.iter().flatten().count();
-            programs * next.max(needs) <= SHARED_HEAP_BYTES.saturating_sub(heap.taken)
-        };
         let tenant = self.account.tenant();
-        if !to_stop::takes(self.slot, tenant) && !is_enough_for_all() {
+        if !to_stop::takes(self.slot, tenant) {
             let may_be_for_code =
                 !knows_how_much && !code::is_enough_for_all() && !self.has_filled(limit);
             let has_to_stop = || self.account.is_over();
@@ -1137,8 +1130,7 @@ impl Share {
             }
             // Nobody else is to wait for this one meanwhile.
             code::has_taken(self.slot);
-            let left = &self.time_to_wait_to_stop;
-            if !to_stop::wait(self.slot, tenant, left, is_enough_for_all, has_to_stop) {
+            if !to_stop::wait(self.slot, tenant, &self.time_to_wait_to_stop, has_to_stop) {
                 return;
             }
         }
@@ -4666,34 +4658,6 @@ pub(crate) mod tests {
         assert!((0..rest.addresses / PIECE).all(|_| rest.may_open(PIECE)));
     }
 
-    /// The shares that are taken leave none free, until one of them is given back.
-    #[test]
-    fn nobody_waits_for_its_turn_once_there_is_room_for_all() {
-        if !is_alone("heap::tests::nobody_waits_for_its_turn_once_there_is_room_for_all") {
-            return;
-        }
-        to_stop::tests::has_the_turn_for_long(SLOTS - 1);
-        let program = program();
-        let long = Duration::from_secs(20);
-        program.time_to_wait_to_stop.set(long);
-        let taken = std::mem::replace(&mut lock().taken, SHARED_HEAP_BYTES);
-        thread::scope(|threads| {
-            threads.spawn(|| {
-                while counts::counts().waits_to_stop == 0 {
-                    thread::yield_now();
-                }
-                lock().taken = taken;
-            });
-            program.gets_room_to_stop(0, false);
-        });
-        assert_eq!(counts::counts().waits_to_stop, 1);
-        assert!(!to_stop::has_the_turn(program.slot));
-        assert!(
-            !program.time_to_wait_to_stop.get().is_zero(),
-            "it waited to the end"
-        );
-    }
-
     /// Another one has the turn, and does not give it back.
     #[test]
     fn nobody_waits_for_a_turn_that_it_may_not_need() {
@@ -4713,9 +4677,6 @@ pub(crate) mod tests {
             program.refused.set(mib * MIB);
             waits(&program, 0, true)
         };
-        assert!(!needs(60), "all but its share is free");
-        let rest = SHARED_HEAP_BYTES - lock().taken - HEAP_CUSHION;
-        let others = share(rest - TO_STOP_ALONE + MIB, Held::default());
         assert!(!needs(20), "that is within its share");
         assert!(needs(21) && needs(36) && needs(276));
 
@@ -4724,54 +4685,12 @@ pub(crate) mod tests {
         HAS_THE_TURN.set(true);
         assert!(!waits(&program, 0, false), "others wait for it");
         HAS_THE_TURN.set(false);
-        others.account.javascript.fill_for_tests();
+        let other = share(64 * MIB, Held::default());
+        other.account.javascript.fill_for_tests();
         assert!(!waits(&program, RANGE_BYTES, false), "it may be for code");
         assert!(waits(&program, 0, false), "its heap is full");
         program.account.stop();
         assert!(!waits(&program, 0, false), "its time to stop runs");
-    }
-
-    /// Whether the program lines up. It does not wait for long.
-    fn lines_up(program: &Share, refused: Option<usize>) -> bool {
-        program.time_to_wait_to_stop.set(Duration::ZERO);
-        let before = counts::counts().waits_to_stop;
-        program.refused.set(refused.unwrap_or(0));
-        program.gets_room_to_stop(0, refused.is_some());
-        counts::counts().waits_to_stop > before
-    }
-
-    /// It is enough if each of them needs as much as this one. What others have taken already is no longer there.
-    #[test]
-    fn nobody_waits_while_the_shares_leave_enough_for_all() {
-        if !is_alone("heap::tests::nobody_waits_while_the_shares_leave_enough_for_all") {
-            return;
-        }
-        let ones = [(); 2].map(|()| share(128 * MIB, Held::default()));
-        let rest = SHARED_HEAP_BYTES - lock().taken - HEAP_CUSHION;
-        let others = share(rest - 3 * TO_STOP_ALONE, Held::default());
-        for program in &ones {
-            finds(program, program.addresses);
-        }
-        let [first, second] = ones;
-        assert!(!lines_up(&first, None) && to_stop::has_the_turn(first.slot));
-        assert!(!lines_up(&second, None) && !to_stop::has_the_turn(second.slot));
-        // It can need more than what is refused now.
-        assert!(!lines_up(&second, Some(PIECE)));
-        assert!(lines_up(&second, Some(TO_STOP_ALONE + PIECE)));
-        first.account.stop();
-        assert!(first.may_open(PIECE));
-        assert!(lines_up(&second, None) && lines_up(&second, Some(PIECE)));
-        drop(others);
-        assert!(!lines_up(&second, None));
-
-        // Twice its heap is more than the least.
-        let large = share(256 * MIB, Held::default());
-        finds(&large, large.addresses);
-        let left = |bytes| lock().taken = SHARED_HEAP_BYTES - bytes;
-        left(3 * 512 * MIB);
-        assert!(!lines_up(&large, None));
-        left(3 * 512 * MIB - PIECE);
-        assert!(lines_up(&large, None));
     }
 
     /// What the shares leave is just enough for it, but the isolate that no run waits for has the addresses.

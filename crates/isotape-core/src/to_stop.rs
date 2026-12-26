@@ -9,14 +9,14 @@
 //! 2. Next is the tenant that had a turn the longest time ago. By the order in which programs come, a tenant with many would have all others
 //!    wait for each of them.
 //! 3. A turn is over when the isolate is gone, when the program goes on after all, or when its thread is lost. Never because time has passed:
-//!    what that program has taken would still be there.
+//!    what that program has taken would still be there. A thread that did not stop in time can still come back, so it keeps the turn until
+//!    its process ends.
 //! 4. Whoever has waited in vain goes on without the turn, and gets what is free then. That can be too little, and then its thread is lost.
 //! 5. The turn is no promise of room. [`Share::takes_what_is_free`] looks at that itself, under the lock of the heap.
 //!
-//! Nobody waits while the shares leave enough for all programs of the process, see [`Share::gets_room_to_stop`]. That remembers nobody, so with
-//! large programs or some of different sizes one can still find too little, and lose its thread.
+//! They go one after another also while the shares leave much free. V8 does not say how much it needs, and it can be three times what the program
+//! has: many that look at once would all find enough, and then it is not.
 //!
-//! [`Share::gets_room_to_stop`]: crate::heap::Share::gets_room_to_stop
 //! [`Share::takes_what_is_free`]: crate::heap::Share::takes_what_is_free
 
 use std::cell::Cell;
@@ -142,13 +142,12 @@ pub(crate) fn takes(slot: usize, tenant: u32) -> bool {
     true
 }
 
-/// Waits until the program has its turn or there `is_enough` without, for `left` at most, which is less afterwards, and only until it
-/// `has_to_stop`. Whether it was one of the first two. For the thread of the program, which holds no lock that another one needs.
+/// Waits until the program has its turn, for `left` at most, which is less afterwards, and only until it `has_to_stop`. Whether it has the turn
+/// now. For the thread of the program, which holds no lock that another one needs.
 pub(crate) fn wait(
     slot: usize,
     tenant: u32,
     left: &Cell<Duration>,
-    is_enough: impl Fn() -> bool,
     has_to_stop: impl Fn() -> bool,
 ) -> bool {
     struct InLine(usize);
@@ -165,7 +164,7 @@ pub(crate) fn wait(
         if has_to_stop() {
             return false;
         }
-        if takes(slot, tenant) || is_enough() {
+        if takes(slot, tenant) {
             return true;
         }
         if left.get().is_zero() {
@@ -248,16 +247,16 @@ pub(crate) mod tests {
         has_the_turn_for_long(0);
         let left = Cell::new(Duration::from_millis(5));
         let looks = Cell::new(0);
-        let is_not_enough = || {
+        let looks_once_more = || {
             looks.set(looks.get() + 1);
             false
         };
-        assert!(!wait(1, 1, &left, is_not_enough, || false));
+        assert!(!wait(1, 1, &left, looks_once_more));
         assert!(!has_the_turn(1) && left.get().is_zero());
         assert!(line().first().is_none());
         // The next one does not wait any more.
         looks.set(0);
-        assert!(!wait(1, 1, &left, is_not_enough, || false));
+        assert!(!wait(1, 1, &left, looks_once_more));
         assert_eq!(looks.get(), 1);
 
         // Once it has to stop it does so at once, and takes no turn then.
@@ -266,14 +265,11 @@ pub(crate) mod tests {
             is_over(0);
             true
         };
-        assert!(!wait(1, 1, &left, || true, has_to_stop));
+        assert!(!wait(1, 1, &left, has_to_stop));
         assert!(!is_taken() && line().first().is_none());
         assert!(!left.get().is_zero());
 
-        // It is through with the line when it has its turn, and when it needs none.
-        assert!(wait(1, 1, &left, || false, || false));
-        assert!(has_the_turn(1) && line().first().is_none());
-        assert!(wait(2, 2, &left, || true, || false));
+        assert!(wait(1, 1, &left, || false));
         assert!(has_the_turn(1) && line().first().is_none());
     }
 

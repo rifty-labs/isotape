@@ -617,18 +617,14 @@ tests, on a machine that had other work too, one turn took less than a second, a
 need two. Of eight that came to it at once the last waited for about 2 seconds, and with much other work two or three
 waited their whole 3. All were stopped, and none cost its process.
 
-- **Nobody waits while there is enough for all:** if the parts of the programs in the process leave as much of the
-  3.5 GiB free as all of them would need together, each as much as this one. That is twice its `heapMiB`, but 256 MiB at
-  least and 1 GiB at most.
 - **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
   another one wait for one of them, not for all. We let one tenant have eight such programs at work all the time, and
   another one start its own beside them, twelve times: none of those waited for more than 0.3 seconds.
 - **The wait counts for `wallMs`,** not for `cpuMs`. It is over once the program is told to stop, by its `signal` or by
-  a limit, and once the other programs leave enough free. An array or a `Map` that grows and is stopped while it waits
-  can cost its process, because V8 does not get what it asked for.
+  a limit. An array or a `Map` that grows and is stopped while it waits can cost its process, because V8 does not get
+  what it asked for.
 - **If its turn does not come in time,** it goes on and gets what is free then. If that is too little, its process ends
-  with it, as it would without the wait. With large programs, or some of different sizes, that can happen without a wait
-  too: there was enough for all when it looked, and another one took more than this one can need.
+  with it, as it would without the wait.
 - **A program that has its turn and does not stop** keeps the turn and what it has taken until its process ends for it,
   as for any [program that does not stop](#by-a-program-that-does-not-stop). The others in the process that need a turn
   meanwhile wait their 3 seconds. So a hostile tenant can cost those that wait these 3 seconds, and the process that
@@ -637,9 +633,7 @@ waited their whole 3. All were stopped, and none cost its process.
   case. If V8 finds no place for an object or for machine code because of the holes that others have left, it says no
   more than for a full heap, and such a program can wait here as well.
 
-**In the default placement** only runs of the same tenant can wait for each other here. With the defaults, 8 runs with a
-`heapMiB` of 128, there is enough for all when the first ones are stopped. One that comes to it while others of them
-have taken more than 128 MiB of that can wait for its turn. From a `heapMiB` of about 135 on, any two of 8 can.
+**In the default placement** only runs of the same tenant can wait for each other here.
 
 ### By your event loop
 
