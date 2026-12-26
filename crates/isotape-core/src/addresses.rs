@@ -110,8 +110,8 @@ impl OfAState {
             return Ok(());
         }
         Err(format!(
-            "The setup left too many ArrayBuffers: {large} of 960 KiB or more, and {small} smaller ones with {} KiB together. An \
-             environment can have {FEW} of 960 KiB or more, and {MOST_SMALL} smaller ones with {} KiB together. Make one large \
+            "The setup left too many ArrayBuffers: {large} of about 960 KiB or more, and {small} smaller ones with {} KiB together. An \
+             environment can have {FEW} of about 960 KiB or more, and {MOST_SMALL} smaller ones with {} KiB together. Make one large \
              ArrayBuffer instead, and cut it into parts: `new Uint8Array(buffer, offset, length)`.",
             small_bytes.div_ceil(1024),
             MOST_SMALL_BYTES / 1024,
@@ -162,8 +162,9 @@ fn allocate_of_the_rest(
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     say_if_new();
     let is_refused = || {
+        // Unless there is room for a whole piece: what counts for a state is no whole number of them.
         let is_over = malloc::pool_used() >= NO_MORE_BUFFERS
-            || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest();
+            || taken.of_the_rest.load(Ordering::Relaxed) + PIECE > part_of_the_rest();
         is_over && !REFUSES_NOBODY.get()
     };
     // Who has nothing left to get does not hold up the others.
@@ -199,7 +200,7 @@ fn part_of_the_rest() -> usize {
     (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / most * PIECE
 }
 
-/// What the service has heard: 0, or one of these.
+/// What the service has been told: 0, or one of these.
 static SAID: AtomicU8 = AtomicU8::new(0);
 const WORN_OUT: u8 = 1;
 const ALL_HAVE_TO_GO: u8 = 2;
@@ -222,15 +223,19 @@ pub(crate) fn say_if_new() {
     }
 }
 
-/// For whoever tells the service, once for each step: the process takes no more runs. `Some(true)` if those that are there have to stop, too.
-pub(crate) fn news() -> Option<bool> {
+/// Calls `tell` once for each step: the process takes no more runs, and those that are there have to stop, too, if it gets `true`. Whoever
+/// comes second returns when that is done.
+pub(crate) fn tell_if_new(tell: impl FnOnce(bool)) {
+    static ONE_TELLS: Mutex<()> = Mutex::new(());
+    if stage() <= SAID.load(Ordering::Acquire) {
+        return;
+    }
+    let _turn = ONE_TELLS.lock().unwrap_or_else(PoisonError::into_inner);
     let stage = stage();
-    (stage > SAID.fetch_max(stage, Ordering::Relaxed)).then_some(stage == ALL_HAVE_TO_GO)
-}
-
-/// Whether [`news`] has said that all have to stop.
-pub(crate) fn all_have_to_go() -> bool {
-    SAID.load(Ordering::Relaxed) == ALL_HAVE_TO_GO
+    if stage > SAID.load(Ordering::Relaxed) {
+        tell(stage == ALL_HAVE_TO_GO);
+        SAID.store(stage, Ordering::Release);
+    }
 }
 
 // Mappings.
@@ -243,11 +248,11 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// three for each: the memory, and the closed pages around it, which can be one with those of the next. `malloc` has six for each piece.
 /// docs/memory.md has the sum, and a test.
 ///
-/// Measured with `malloc` filled to 12 GiB, which is 37,000 of them, and 16 programs at the most they can have of buffers, no two of them side
-/// by side, of memories and of modules: the process had 44,963 of the 65,530 that Linux often allows.
-/// Not in that, by calculation: 3,072 more of `malloc` up to [`ALL_GO`], and the holes in the heaps, two for each 512 KiB of 3.5 GiB: 14,336.
-/// With these it is 62,371. If one program had its [`MOST`] before 15 others came, those have [`FEW`] each on top: 65,251.
-const MOST: usize = 1536;
+/// Measured with `malloc` filled nearly to [`ALL_GO`], which is 39,000 of them, and 32 programs with [`FEW`] buffers, all the memories and
+/// modules they can have, and holes in their heaps: the process had 56,655 of the 65,530 that Linux often allows. If V8's `malloc` maps such a
+/// buffer, that needs six. So up to 32 programs can need no more than they could if all came from there: 16 GiB with six for each 2 MiB are
+/// 49,152, and [`ALL_GO`] with 960 + 32 * 64 buffers 48,960.
+const MOST: usize = 1024;
 const FEW: usize = 64;
 
 /// Whether a program that has `own` mappings can have one more, if [`SHARED`] is `shared`.
@@ -354,7 +359,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::malloc::{Account, PRETENDED_OF_POOL};
     use crate::process::Place;
-    use crate::run::tests::{is_alone, is_alone_with};
+    use crate::run::tests::{is_alone, is_alone_with, running_with};
     use crate::{Limits, Lost, Outlet, Program};
 
     const MIB: usize = 1 << 20;
@@ -541,6 +546,13 @@ pub(crate) mod tests {
         for _ in 0..20 {
             assert_eq!(takes_all(&Taken::default()), part);
         }
+
+        // What counts for a state is no whole number of pieces.
+        let part = (NO_MORE_BUFFERS - NO_MORE_RUNS) / PIECE / 20;
+        let has_a_state = Taken::default();
+        has_a_state.of_the_rest.store(1, Ordering::Relaxed);
+        pretend(NO_MORE_RUNS);
+        assert_eq!(takes_all(&has_a_state), part - 1);
 
         // Of so many most are over, and their isolates on their way out.
         pretend(NO_MORE_RUNS);
@@ -942,6 +954,70 @@ pub(crate) mod tests {
         let said = said.recv().unwrap();
         assert!(said.starts_with("ended: \u{4}"), "{said}");
         assert!(crate::watchdog::have_all_to_go());
+    }
+
+    /// The one that comes second would else say its end before that, and the next run would come here.
+    #[test]
+    fn no_run_says_its_end_while_another_still_says_that_the_addresses_are_used_up() {
+        if !is_alone(
+            "addresses::tests::no_run_says_its_end_while_another_still_says_that_the_addresses_are_used_up",
+        ) {
+            return;
+        }
+        static SECOND_COMES: std::sync::Barrier = std::sync::Barrier::new(2);
+        struct Slow(Says);
+        impl Outlet for Slow {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {
+                unreachable!("nothing runs");
+            }
+            fn leaving(&self, why: Lost) {
+                self.0.leaving(why);
+            }
+            fn worn_out(&self, by: u32) {
+                SECOND_COMES.wait();
+                // It has all the time it needs to come first.
+                for _ in 0..10_000 {
+                    std::thread::yield_now();
+                }
+                self.0.worn_out(by);
+            }
+            fn ended(&self, body: Vec<u8>) {
+                self.0.ended(body);
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                self.0.broken(violation)
+            }
+        }
+        let (says, said) = mpsc::channel();
+        let run = || running_with(&Limits::default(), 7, Slow(Says(says.clone())));
+        let (first, second) = (run(), run());
+        pretend(NO_MORE_RUNS);
+        std::thread::spawn(move || first.say_end(Vec::new()));
+        std::thread::spawn(move || {
+            SECOND_COMES.wait();
+            second.say_end(Vec::new());
+        });
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        assert_eq!(said.recv().unwrap(), "ended: ");
+        assert_eq!(said.recv().unwrap(), "ended: ");
+    }
+
+    /// However it has ended, and also if the program may have nothing more: the thread would be lost with the locks of the service.
+    #[test]
+    fn a_run_that_nobody_watches_says_that_the_addresses_are_used_up_before_its_end() {
+        if !is_alone(
+            "addresses::tests::a_run_that_nobody_watches_says_that_the_addresses_are_used_up_before_its_end",
+        ) {
+            return;
+        }
+        let (says, said) = mpsc::channel();
+        let run = running_with(&Limits::default(), 7, Says(says));
+        pretend(NO_MORE_RUNS);
+        std::thread::spawn(move || {
+            malloc::without_room(&run.control.memory, || run.say_end(Vec::new()));
+        });
+        assert_eq!(said.recv().unwrap(), "worn out by 0");
+        assert_eq!(said.recv().unwrap(), "ended: ");
     }
 
     /// The whole way of a process whose addresses run out, as its service hears it.

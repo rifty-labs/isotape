@@ -414,8 +414,8 @@ many with little memory in them. Without a rule the process would crash when the
 
 In the default placement a tenant can do all this only to itself.
 
-**Larger buffers** have addresses of their own and give them back. A program that is alone can have 1,536 of them at a
-time. If there are several, each can have an equal part of that, with eight at once 192. **What each program can have for
+**Larger buffers** have addresses of their own and give them back. A program that is alone can have 1,024 of them at a
+time. If there are several, each can have an equal part of that, with eight at once 128. **What each program can have for
 certain is 64,** whatever the others have: one that was there first can keep more than its part until it ends.
 
 **Runs from a [prepared environment](api.md#prepared-environment)** always have room for its buffers, whatever the others

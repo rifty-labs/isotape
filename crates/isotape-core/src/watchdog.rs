@@ -181,6 +181,7 @@ fn watch() {
         let Found {
             stuck,
             overdue,
+            speaks,
             worn_out,
             for_code,
             mut next,
@@ -188,12 +189,16 @@ fn watch() {
         // Reporting takes locks of others, who may be waiting for ours.
         // Before `give_up`, after which it could not be said any more. And before the programs stop: whoever hears of an
         // end may start the next run at once, and that has to go to another process.
-        if let Some((run, WornOut { all_go })) = worn_out {
-            wear_out(&run, all_go);
-            if all_go {
-                // They are told at the next look.
-                next = Some(Instant::now());
+        // It is let go of here: this thread may sleep for long after that.
+        if let Some(run) = speaks {
+            if let Some(WornOut { all_go }) = worn_out {
+                // Nobody knows whose doing it is.
+                run.wear_out(0);
+                if all_go {
+                    stop_all(&lock());
+                }
             }
+            say_news_of_addresses(&run);
         }
         // Before `say_overdue`: this may keep the process from one more run that would be handed back.
         for run in stuck {
@@ -220,27 +225,25 @@ fn watch() {
     }
 }
 
-/// Tells the service that nothing may begin here any more, and stops all programs if `all_go`.
-fn wear_out(run: &Running, all_go: bool) {
-    // Nobody knows whose doing it is.
-    run.wear_out(0);
-    if all_go {
-        let mut watched = lock();
-        watched.all_have_to_go |= addresses::all_have_to_go();
-        for run in &watched.runs {
-            run.control.memory.stop_with_all();
-        }
+/// They are told at the next look, which is soon.
+fn stop_all(watched: &Watched) {
+    for run in &watched.runs {
+        run.control.memory.stop_with_all();
     }
+    wake();
 }
 
-/// Says for `run`, which is about to end, what [`addresses`] has to say. The thread does that only while it watches somebody, and a run can
-/// end before that, or before the thread has looked.
+/// Has `run` say what [`addresses`] has to say. The thread does that only while it watches somebody, and a run can end before that, or before
+/// the thread has looked. So each run asks before it says its end.
 pub(crate) fn say_news_of_addresses(run: &Running) {
-    if let Some(all_go) = addresses::news() {
-        wear_out(run, all_go);
-        // Those that had to stop are told at the next look.
-        wake();
-    }
+    addresses::tell_if_new(|all_go| {
+        run.wear_out(0);
+        if all_go {
+            let mut watched = lock();
+            watched.all_have_to_go = true;
+            stop_all(&watched);
+        }
+    });
 }
 
 /// While all programs together hold too much, or have news without end. Another one may pass the first in the meantime.
@@ -253,8 +256,10 @@ struct Found {
     stuck: Runs,
     /// Their end is to be said though their thread may come back.
     overdue: Runs,
-    /// Nothing may begin here any more. Any of the runs can say it.
-    worn_out: Option<(Arc<Running>, WornOut)>,
+    /// Any of them, for what the service has to know of the process.
+    speaks: Option<Arc<Running>>,
+    /// Nothing may begin here any more.
+    worn_out: Option<WornOut>,
     /// It is to collect its garbage, for the room for machine code.
     for_code: Option<Arc<Running>>,
     /// When to look again.
@@ -272,13 +277,7 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let (process, worn_out) = looked.map_or((None, None), |looked| {
         process::act(looked, &accounts, watched.began, now)
     });
-    // Only somebody who runs can say it.
-    let worn_out = watched.runs.first().and_then(|run| {
-        let of_addresses = addresses::news().map(|all_go| WornOut { all_go });
-        let all_go = |worn_out: &WornOut| worn_out.all_go;
-        let worst = worn_out.into_iter().chain(of_addresses).max_by_key(all_go);
-        Some((run.clone(), worst?))
-    });
+    let speaks = watched.runs.first().cloned();
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
@@ -307,6 +306,7 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     Found {
         stuck,
         overdue,
+        speaks,
         worn_out,
         for_code: code.asks,
         next,

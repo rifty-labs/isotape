@@ -174,7 +174,7 @@ test("a setup that fails rejects with a text for people", time, async (t) => {
     [{ trustedCode: "setTimeout(() => {}, 1000)" }, /^The setup left timers that are still waiting: 1\. /],
     [
       { trustedCode: "globalThis.all = Array.from({ length: 65 }, () => new ArrayBuffer(1 << 20))" },
-      /^The setup left too many ArrayBuffers: 65 of 960 KiB or more, .* can have 64 of 960 KiB or more, .*Make one large ArrayBuffer/,
+      /^The setup left too many ArrayBuffers: 65 of about 960 KiB or more, .* can have 64 of about 960 KiB or more, .*Make one large ArrayBuffer/,
     ],
     [{ trustedCode: "globalThis.rules = new Intl.PluralRules('en')" }, /^It looks as if the setup left an `Intl\.PluralRules`, /],
     // V8 ends the process over this one.

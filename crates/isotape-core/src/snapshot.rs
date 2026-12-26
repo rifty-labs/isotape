@@ -584,7 +584,7 @@ pub(crate) mod tests {
             let kib = (small * len).div_ceil(1024);
             assert!(
                 why.contains(&format!(
-                    "too many ArrayBuffers: {large} of 960 KiB or more, and {small} smaller ones with {kib} KiB"
+                    "too many ArrayBuffers: {large} of about 960 KiB or more, and {small} smaller ones with {kib} KiB"
                 )),
                 "{why}"
             );

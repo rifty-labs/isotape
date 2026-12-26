@@ -508,7 +508,9 @@ impl Running {
     fn say_end_and_stay(&self, body: Vec<u8>) {
         // The outlet has a lock that all runs share.
         malloc::uncounted(|| {
-            // Before the outlet: whoever hears of the end may start the next run at once.
+            // Both before the outlet: whoever hears of the end may start the next run at once. If the addresses are used up, that has
+            // to go to another process.
+            watchdog::say_news_of_addresses(self);
             self.claim.release();
             self.outlet.ended(body);
         });
@@ -660,8 +662,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
-            // Before the end: whoever hears of that may start the next run at once, and it has to go to another process.
-            watchdog::say_news_of_addresses(&running);
             running.say_end(body);
         }
         true
@@ -1243,17 +1243,20 @@ pub(crate) mod tests {
         tenant: u32,
     ) -> (Arc<Running>, mpsc::Receiver<&'static str>) {
         let (said, hears) = mpsc::channel();
-        let running = Arc::new(Running {
+        (running_with(limits, tenant, Line(said)), hears)
+    }
+
+    pub(crate) fn running_with(limits: &Limits, tenant: u32, outlet: impl Outlet) -> Arc<Running> {
+        Arc::new(Running {
             control: Control::new(limits.wall_time, limits.cpu_time, Account::of(tenant)),
             output: SharedOutput::new(0),
             claim: heap::Claim::new(limits.heap_bytes, Held::default()).unwrap(),
-            outlet: Arc::new(Line(said)),
+            outlet: Arc::new(outlet),
             is_setup: false,
             place: Place::take(limits),
             is_at_work: AtomicBool::new(true),
             is_awaited: AtomicBool::new(false),
-        });
-        (running, hears)
+        })
     }
 
     /// A run that got this isolate and was cancelled before it could begin.

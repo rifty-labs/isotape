@@ -855,7 +855,7 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
-- **A program can have 1,536 large buffers at a time, those from about 960 KiB on,** fewer if others run in its process.
+- **A program can have 1,024 large buffers at a time, those from about 960 KiB on,** fewer if others run in its process.
   The count never refuses the first 64: see [How are buffers counted?](memory.md#how-are-buffers-counted) When the
   process has used 8 GiB of addresses for smaller ones and for what V8 has for itself, each program gets an equal part
   of 4 GiB more for smaller ones, and then none. One more that the program makes is a `RangeError: Array buffer
@@ -1194,10 +1194,11 @@ otherwise what V8 told, which is little.
   `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while `{ buffer, view }` is fine. Do
   those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less
   of both. `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
-- **How many `ArrayBuffer`s it can leave:** 64 of 960 KiB or more, and 16,384 smaller ones with 24 MiB together. So
-  many [each run has room for](neighbours.md#by-the-addresses-for-buffers), whatever others in its process hold. If you
-  have more, put them into one large `ArrayBuffer` and use a part of it for each: `new Float32Array(buffer, offset,
-  length)`. That is one buffer, however many views it has. Empty ones do not count.
+- **How many `ArrayBuffer`s it can leave:** 64 of about 960 KiB or more (983,033 bytes, to be exact), and 16,384
+  smaller ones with 24 MiB together. So many [each run has room for](neighbours.md#by-the-addresses-for-buffers),
+  whatever others in its process hold. If you have more, put them into one large `ArrayBuffer` and use a part of it for
+  each: `new Float32Array(buffer, offset, length)`. That is one buffer, however many views it has. Empty ones do not
+  count.
 - For `Intl.PluralRules`, `Intl.DisplayNames` and segments of an `Intl.Segmenter` isotape looks for nine bytes in the
   state. A string or an `ArrayBuffer` can hold the same bytes by chance; `prepare` rejects then too, and the message
   names them. The trial with an empty program does not use what your setup left: test your functions in a run.

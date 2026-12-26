@@ -86,7 +86,7 @@ pub struct Limits {
     /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
     /// Default: 128 MiB.
     ///
-    /// With the feature `ptrcomp` the same `RangeError` comes for one large buffer more, from about 960 KiB on, when the program has 1536
+    /// With the feature `ptrcomp` the same `RangeError` comes for one large buffer more, from about 960 KiB on, when the program has 1024
     /// of them, or beside others its equal part, but at least 64; and for a smaller one when 8 GiB of addresses for those are taken in the process and the
     /// program has used up its part of the next 4 GiB.
     ///

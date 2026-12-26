@@ -65,7 +65,7 @@ impl Setup {
 ///   given to [`start_v8`](crate::start_v8) says that it was for this.
 /// - After a setup that failed or was stopped, its isolate stays: V8 can end it only by storing it.
 ///
-/// With the feature `ptrcomp` it can leave 64 `ArrayBuffer`s of 960 KiB or more, and 16,384 smaller ones with 24 MiB together. That is as many as each program
+/// With the feature `ptrcomp` it can leave 64 `ArrayBuffer`s of 983,033 bytes or more, which is about 960 KiB, and 16,384 smaller ones with 24 MiB together. That is as many as each program
 /// has room for, whatever the others in its process hold. More of them fit into one large buffer, as parts of it.
 ///
 /// The state was loaded once, and an empty program has started from it, before this says so.
@@ -138,6 +138,8 @@ fn on_thread(setup: &Setup, running: &Arc<Running>) {
                 // The next isolates have the same memory. The end is said when they are gone too.
                 drop(share);
                 running.claim.release();
+                // If the setup has used up the addresses, nothing begins here from now on, however late the watchdog is.
+                malloc::uncounted(|| watchdog::say_news_of_addresses(running));
                 Snapshot::prove(&blob.ok_or("V8 gave no state")?)
             });
             // What a run was given is what `ended` says, so this limit is checked last.
