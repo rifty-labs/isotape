@@ -327,7 +327,7 @@ fn look_at_all(
 mod tests {
     use super::*;
     #[cfg(feature = "ptrcomp")]
-    use crate::run::tests::{is_alone, running};
+    use crate::run::tests::{in_a_run, is_alone, running};
 
     /// Whoever was asked may not hear it. If nobody opens anything then, nothing else would wake the thread.
     #[test]
@@ -359,7 +359,17 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn it_knows_that_it_wakes_for_the_mappings() {
+        if !is_alone("watchdog::tests::it_knows_that_it_wakes_for_the_mappings") {
+            return;
+        }
         let (run, _hears) = running(1);
+        let same = run.clone();
+        in_a_run(
+            || (),
+            move |scope, _| {
+                same.control.attach(scope.thread_safe_handle()).unwrap();
+            },
+        );
         let now = Instant::now();
         let mut watched = Watched {
             runs: vec![run],
