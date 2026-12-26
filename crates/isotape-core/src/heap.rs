@@ -1463,6 +1463,10 @@ impl Share {
         true
     }
 
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
+
     /// The isolate is gone, and its machine code with it. The rest is kept until this goes.
     pub(crate) fn has_no_isolate_any_more(&self) {
         // Whoever has the turn next looks at once at what is nobody's. Pages of this one that are kept count twice until this goes, there and with
@@ -1470,6 +1474,7 @@ impl Share {
         self.charge(0);
         to_stop::is_over(self.slot);
         self.account.javascript.end(self.slot);
+        mappings::has_gone(self.slot);
     }
 
     /// Asks V8 what is on the heap. `isolate` was made after [`enter`](Self::enter).

@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 use crate::malloc::{self, PIECE};
 use crate::run::Running;
@@ -111,6 +111,9 @@ pub(crate) fn go(count: usize) {
 /// By slot, what each program has that goes with it, but for its [heap](heap::mappings_of_programs). Not its larger buffers, which count for each alike,
 /// nor its shared bytes, which it has from the service. A little less if its isolate was made ahead.
 static OF_PROGRAMS: [AtomicIsize; heap::SLOTS] = [const { AtomicIsize::new(0) }; heap::SLOTS];
+/// By slot, those that each program has taken past the first mark and that do not go with it. They are why the process is near its end, whatever else a
+/// program has.
+static FOR_EVER: [AtomicUsize; heap::SLOTS] = [const { AtomicUsize::new(0) }; heap::SLOTS];
 
 /// As [`come`], and `slot` is that of the program they are for, if there is one.
 pub(crate) fn come_for(slot: Option<usize>, count: usize) {
@@ -136,12 +139,25 @@ pub(crate) fn changes_for(slot: Option<usize>, was: usize, is: usize) {
     }
 }
 
-/// Another program can have its slot from now on.
-pub(crate) fn has_gone(slot: usize) {
-    OF_PROGRAMS[slot].store(0, Ordering::Relaxed);
+/// The program in this slot made `malloc` open a piece, past the first mark. It never gives that back.
+pub(crate) fn takes_for_ever(slot: Option<usize>) {
+    if let Some(slot) = slot {
+        FOR_EVER[slot].fetch_add(FOR_A_PIECE, Ordering::Relaxed);
+    }
 }
 
-/// If they are so short that a tenant has to go, stops all programs of the one that has the most. So who does nothing for it keeps its runs,
+/// These have been counted already, and go with the program that has this slot now.
+pub(crate) fn are_of(slot: usize, count: usize) {
+    OF_PROGRAMS[slot].fetch_add(count as isize, Ordering::Relaxed);
+}
+
+/// Another program can have its slot from now on. Also as soon as its isolate is gone: else what is no longer there would seem to go soon.
+pub(crate) fn has_gone(slot: usize) {
+    OF_PROGRAMS[slot].store(0, Ordering::Relaxed);
+    FOR_EVER[slot].store(0, Ordering::Relaxed);
+}
+
+/// If they are so short that a tenant has to go, stops all programs of the one that has the most, with what they took for ever. So who does nothing for it keeps its runs,
 /// though what there is stays near the mark: most of it can be what `malloc` keeps for ever. Returns whether to look again soon.
 pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
     // Else the programs of one tenant would end with another reason than all others, who go with them.
@@ -169,7 +185,8 @@ pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
         if account.is_leaving() || run.control.is_stopped() {
             goes += has;
         } else {
-            programs.push((account.tenant(), has));
+            let for_ever = FOR_EVER[account.javascript.slot()].load(Ordering::Relaxed);
+            programs.push((account.tenant(), has + for_ever));
         }
     }
     // Of programs that have ended, whose isolates are not gone yet.
@@ -206,6 +223,14 @@ fn who_goes(programs: &[(u32, usize)], goes: usize, too_many: usize) -> Option<u
     (most > part).then_some(tenant)
 }
 
+/// How many too many the others have, in bytes of `malloc`, or how many more fit, as a negative number.
+pub(crate) fn nearer() -> isize {
+    let more = COUNT
+        .load(Ordering::Relaxed)
+        .saturating_sub(ROOM.load(Ordering::Relaxed));
+    (more.div_euclid(FOR_A_PIECE as isize)).saturating_mul(PIECE as isize)
+}
+
 /// By how much the marks have to come earlier, in bytes of `malloc`: as if it had taken already what the others have too many of.
 pub(crate) fn earlier() -> usize {
     earlier_by(COUNT.load(Ordering::Relaxed), ROOM.load(Ordering::Relaxed))
@@ -229,7 +254,12 @@ pub(crate) fn count() -> isize {
 /// As if the system allowed so few that the marks begin to come earlier as soon as one more is counted.
 #[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) fn no_more_fit() {
-    ROOM.store(count(), Ordering::Relaxed);
+    so_many_more_fit(0);
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn so_many_more_fit(more: isize) {
+    ROOM.store(count() + more, Ordering::Relaxed);
 }
 
 /// The most that the process can have now, and how many of these are set aside for the process itself and for larger buffers that nobody has yet.

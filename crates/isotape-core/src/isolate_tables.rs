@@ -112,6 +112,11 @@ impl Tables {
         calls_back.0.clone()
     }
 
+    /// The isolate was made before the program came that has this slot.
+    pub(crate) fn are_of(&self, slot: usize) {
+        mappings::are_of(slot, self.counted.get());
+    }
+
     /// Whether most of that for functions can be for some that are gone. What a collection costs stays in proportion to what the program has made.
     pub(crate) fn is_worth_a_collection(&self) -> bool {
         let left = self.left.get();

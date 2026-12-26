@@ -162,6 +162,11 @@ impl Blank {
         Self::make(&limits, snapshot, make)
     }
 
+    /// Of the program that has this slot from now on.
+    pub(crate) fn is_of(&self, slot: usize) {
+        self.tables.are_of(slot);
+    }
+
     fn make(
         limits: &Limits,
         snapshot: Option<Snapshot>,

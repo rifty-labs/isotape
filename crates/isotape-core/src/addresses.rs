@@ -21,7 +21,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::malloc::{self, PIECE, POOL};
@@ -69,10 +69,21 @@ pub(crate) fn too_many_for_a_tenant(does_anybody_run: bool) -> Option<usize> {
     }
     // Before the look: whoever passes the mark after it asks once more.
     IS_ASKED.store(false, Ordering::SeqCst);
-    let is_reached = does_anybody_run && mappings_reach(A_TENANT_GOES);
+    // Together with the one in `say_if_new`: either this sees what was counted there, or that sees that nobody is asked any more.
+    fence(Ordering::SeqCst);
+    let is_reached = does_anybody_run && has_a_tenant_to_go();
     IS_ASKED.fetch_or(is_reached, Ordering::SeqCst);
-    let more = used().saturating_sub(A_TENANT_GOES);
+    let more = (malloc::pool_used() as isize + mappings::nearer()) as usize;
+    let more = more.saturating_sub(A_TENANT_GOES);
     is_reached.then_some((more / PIECE + 1) * mappings::FOR_A_PIECE)
+}
+
+/// Whether there are as many as when `malloc` has taken so much and all others are as many as fit beside that. Also if the others are fewer, and
+/// `malloc` has taken more: it is as near to the end, and then a few thousand more of the others can be all it takes.
+fn has_a_tenant_to_go() -> bool {
+    let nearer = mappings::nearer();
+    let is_reached = |used: usize| used as isize + nearer >= A_TENANT_GOES as isize;
+    is_reached(malloc::pool_used()) && is_reached(malloc::pool_used_after_a_look())
 }
 
 fn mappings_reach(mark: usize) -> bool {
@@ -238,6 +249,7 @@ fn allocate_of_the_rest(
     // A block of this size needs no more than one.
     if malloc::pool_kept() > before {
         taken.of_the_rest.fetch_add(PIECE, Ordering::Relaxed);
+        mappings::takes_for_ever(heap::slot());
     }
     block
 }
@@ -279,12 +291,14 @@ pub(crate) fn say_if_new() {
         REACHED.fetch_max(stage, Ordering::Release);
         watchdog::wake();
     }
-    if stage > 0
-        && !IS_ASKED.load(Ordering::SeqCst)
-        && mappings_reach(A_TENANT_GOES)
-        && !IS_ASKED.swap(true, Ordering::SeqCst)
-    {
-        watchdog::wake();
+    if stage > 0 {
+        fence(Ordering::SeqCst);
+        let is_new = !IS_ASKED.load(Ordering::Relaxed)
+            && has_a_tenant_to_go()
+            && !IS_ASKED.swap(true, Ordering::SeqCst);
+        if is_new {
+            watchdog::wake();
+        }
     }
 }
 
@@ -1288,6 +1302,57 @@ pub(crate) mod tests {
         reaches_the_mark();
         let said = answers(&other);
         assert!(said.contains("still here with 300"), "{said}");
+    }
+
+    /// Else a tenant could fill `malloc`, keep nothing, and have a neighbour go for that. The others have not made the marks come earlier here, and it
+    /// is as near to the end all the same.
+    #[test]
+    fn who_took_the_most_of_the_rest_goes_and_not_who_has_the_most() {
+        if !is_alone(
+            "addresses::tests::who_took_the_most_of_the_rest_goes_and_not_who_has_the_most",
+        ) {
+            return;
+        }
+        crate::bound_mappings(65_530);
+        let start = |tenant| {
+            let code = "export default async (_, { rests }) => {
+                await rests().catch(() => 0);
+                let gone = [];
+                for (let i = 0; i < 140; i++) gone.push(new ArrayBuffer(900_000));
+                gone = null;
+                return `${await rests().catch(() => 'still')} here`;
+            }";
+            let (says, said) = mpsc::channel();
+            let program = Program::new(code).tenant(tenant).host_function("rests");
+            let run = crate::start(program, Says(says)).unwrap();
+            assert_eq!(said.recv().unwrap(), "call 1");
+            (run, said)
+        };
+        let other = start(1);
+        let hostile = [(); 4].map(|()| start(2));
+        pretend(NO_MORE_RUNS);
+        for (run, said) in &hostile {
+            run.answer(1, crate::Answer::Failed);
+            let _ = said.iter().find(|said| said == "call 2").unwrap();
+        }
+        {
+            let _it_cannot_look = crate::watchdog::lock_for_tests();
+            let slot = other.0.0.control.memory.javascript.slot();
+            mappings::come_for(Some(slot), 1_600);
+            mappings::so_many_more_fit(300);
+            pretend(A_TENANT_GOES + 64 * PIECE);
+            assert_eq!(mappings::earlier(), 0);
+        }
+        mappings::come(1);
+        for (_, said) in &hostile {
+            let said = said.iter().find(|said| said.starts_with("ended")).unwrap();
+            assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
+        }
+        other.0.answer(1, crate::Answer::Failed);
+        let _ = other.1.iter().find(|said| said == "call 2").unwrap();
+        other.0.answer(2, crate::Answer::Failed);
+        let said = other.1.recv().unwrap();
+        assert!(said.contains("still here"), "{said}");
     }
 
     /// The one that has the most is not told that it was chosen, if the watchdog comes too late for a choice.

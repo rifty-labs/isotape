@@ -79,6 +79,7 @@ impl Spare {
         if let Some(ahead) = self.ahead {
             ahead.give();
         }
+        self.blank.is_of(share.slot());
         (self.context, self.blank)
     }
 
