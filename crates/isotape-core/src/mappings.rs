@@ -250,15 +250,15 @@ impl Drop for Counted {
 /// Where one mapping of the range of all heaps can end and the next begin.
 ///
 /// Linux joins two neighbours only if they are open or closed alike and were not first written to apart from each other. It remembers that for
-/// closed ones too, so a step that has been open once counts for all time. V8 writes to steps as soon as it has opened them. So within a step
-/// there is only what it closes there: when an object of several pages was cut short, V8 closes what the object had, and leaves open what is
-/// behind that in the last step.
+/// closed ones too, so a step that something began in once counts for all time. V8 writes to steps as soon as it has opened them, and opens what a
+/// large object has at once, so within that no mapping begins until something else has its place. And V8 closes all of what it has opened, or the
+/// end of it: when an object of several pages was cut short, V8 closes what the object had, and leaves open what is behind that in the last step.
 ///
 /// Many threads open and close steps at the same time. So all that the count of a word depends on is in that word.
 pub(crate) struct Shape<const WORDS: usize>([AtomicU64; WORDS]);
 
-/// A word has three bits for each step, one behind the other: from 0 whether it has been open, from [`CUT`] whether it is closed in a part, and from
-/// [`WHOLE`] whether all of it is open.
+/// A word has three bits for each step, one behind the other: from 0 whether something that was opened began there, from [`CUT`] whether it is closed in a part, and from
+/// [`WHOLE`] whether all of it is open, and V8 can have small objects there.
 const STEPS: usize = 21;
 const CUT: usize = STEPS;
 const WHOLE: usize = 2 * STEPS;
@@ -275,9 +275,16 @@ impl<const WORDS: usize> Shape<WORDS> {
     /// From `start` to `end` it is about to be opened. In bytes from where the range starts.
     pub(crate) fn opens(&self, start: usize, end: usize) {
         let steps = start / heap::PIECE..end.div_ceil(heap::PIECE);
-        self.change(steps, |word, bits| {
-            (word | bits | bits << WHOLE) & !(bits << CUT)
-        });
+        if steps.len() > 1 {
+            // One large object, and no segment for what is in it. The system has it as one mapping, so within it no other begins. Where one began
+            // before it still can.
+            self.change(steps.start..steps.start + 1, |word, bit| word | bit);
+            self.change(steps, |word, bits| word & !(bits << CUT));
+        } else {
+            self.change(steps, |word, bit| {
+                (word | bit | bit << WHOLE) & !(bit << CUT)
+            });
+        }
         self.is_cut_at(end);
     }
 
@@ -348,16 +355,16 @@ pub(crate) const SMALLEST_FUNCTION: usize = 104;
 
 /// What these steps count for. V8 also has tables for each isolate, in segments of 64 KiB, and [`isolate_tables`] counts what is open of them before
 /// each collection. What comes until the next one is on the heap until then, and a new segment is right behind one that is open, so it costs one
-/// mapping at the most. For that each step that is open counts for one more. Not one that V8 has closed in a part: there was a single large
-/// object. The 8,192 buffers or objects with a C++ half that a segment has room for need more than a step, but for some of `Temporal`, and what V8
+/// mapping at the most. For that each step that is open counts for one more. Not those that were opened together, and not one that V8 has closed in
+/// a part: there is a single large object. The 8,192 buffers or objects with a C++ half that a segment has room for need more than a step, but for some of `Temporal`, and what V8
 /// keeps of those outside counts for far more. Of the smallest functions 2,048 need a little less, see [`SMALLEST_FUNCTION`], and if all heaps
 /// were full of them, the rest would be in [`SPARE`].
 fn for_steps(word: u64) -> usize {
     ends(word) + (word >> WHOLE & ALL).count_ones() as usize
 }
 
-/// At how many places of these steps a mapping can end: before each that has been open, behind it if the next has not, and around what is closed
-/// in a part of one.
+/// At how many places of these steps a mapping can end: before each that something began in, once behind it if nothing began in the next, and around
+/// what is closed in a part of one.
 fn ends(word: u64) -> usize {
     let (open, cut) = (word & ALL, word >> CUT & ALL);
     (open.count_ones() + (open & !(open >> 1)).count_ones() + 2 * cut.count_ones()) as usize
@@ -466,22 +473,32 @@ mod tests {
         // Where it begins and where it ends, and the segment.
         shape.opens(0, PIECE);
         assert_eq!(counts(), 3);
-        // A large object that is cut short has one end in its first step and one in its last. Each counts for two: we do not look whether there are more.
+        // A large object has no segments, and it is one mapping however many steps it has.
         shape.opens(PIECE, 3 * PIECE);
-        assert_eq!(counts(), 3 + 2 * 2);
+        assert_eq!(counts(), 3 + 1);
+        // It is cut short, with one end in its first step and one in its last. Each counts for two: we do not look whether there are more.
         shape.closes(PIECE + 4096, 2 * PIECE + 8192);
-        assert_eq!(counts(), 3 + 2 * 3);
+        assert_eq!(counts(), 3 + 1 + 2 * 2);
         // It goes, and then the page before it.
         shape.closes(PIECE, 3 * PIECE);
-        assert_eq!(counts(), 3 + 2);
+        assert_eq!(counts(), 3 + 1);
         shape.closes(0, PIECE);
-        assert_eq!(counts(), 2 + 2);
-        // All as if it were new.
-        shape.opens(0, 3 * PIECE);
-        assert_eq!(counts(), 3 + 2 * 2);
+        assert_eq!(counts(), 2 + 1);
+        // One in the same place that has more.
+        shape.opens(0, 10 * PIECE);
+        assert_eq!(counts(), 2 + 1);
+        shape.closes(0, 10 * PIECE);
+        // Pages where it was. Each can begin a mapping again.
+        shape.opens(5 * PIECE, 6 * PIECE);
+        assert_eq!(counts(), 2 + 1 + 3);
+        shape.opens(6 * PIECE, 7 * PIECE);
+        assert_eq!(counts(), 2 + 1 + 3 + 2);
         // An end that V8 has not opened.
-        shape.opens(3 * PIECE, 3 * PIECE + 4096);
-        assert_eq!(counts(), 3 + 2 * 2 + 3);
+        shape.opens(7 * PIECE, 7 * PIECE + 4096);
+        assert_eq!(counts(), 2 + 1 + 3 + 2 + 3);
+        // The object grows from there, and has no end inside any more.
+        shape.opens(7 * PIECE + 4096, 10 * PIECE);
+        assert_eq!(counts(), 2 + 1 + 3 + 2 + 1);
     }
 
     /// Opens and closes at random as V8 does, and looks how many mappings the system makes of it.
@@ -547,26 +564,66 @@ mod tests {
         let (counted, all_there) = (counts(), there());
         assert!(all_there >= 2 * open.len() - 2, "{all_there}");
         assert!(counted >= all_there, "{counted} for {all_there}");
+        // What V8 has open: from where, to where, and up to which step others have to keep off.
+        let mut pieces: Vec<(usize, usize, usize)> = open
+            .iter()
+            .enumerate()
+            .filter(|(_, left)| **left > 0)
+            .map(|(step, left)| (step * heap::PIECE, step * heap::PIECE + left, step + 1))
+            .collect();
         let (mut most, mut nearest) = (0, usize::MAX);
-        for _ in 0..4000 {
+        for _ in 0..8000 {
             let step = next(open.len());
-            let steps = step..(step + 1 + next(3)).min(open.len());
-            let (start, end) = (steps.start * heap::PIECE, steps.end * heap::PIECE);
-            if open[steps.clone()].iter().all(|open| *open == 0) {
-                shape.opens(start, end);
-                let data = is_now(start, end, libc::PROT_READ | libc::PROT_WRITE);
-                // SAFETY: open now. V8 writes there at once, too.
-                unsafe { data.cast::<u8>().write(1) };
-                open[steps].fill(heap::PIECE);
-            } else if open[step] > page {
-                // All, or what the object had behind some pages of the first step.
-                let left = next(2) * (1 + next(open[step] / page - 1)) * page;
-                let had = heap::PIECE / page - left / page;
-                let end = end - left.min(1) * next(had) * page;
-                shape.closes(start + left, end);
-                is_now(start + left, end, libc::PROT_NONE);
-                open[steps].fill(0);
-                open[step] = left;
+            // Pages, and large objects of up to 12 steps.
+            let end = (step + 1 + next(2) * next(12)).min(open.len());
+            let at =
+                (pieces.iter()).position(|piece| piece.0 / heap::PIECE < end && step < piece.2);
+            let write = libc::PROT_READ | libc::PROT_WRITE;
+            match at {
+                None => {
+                    let (start, to) = (step * heap::PIECE, end * heap::PIECE);
+                    shape.opens(start, to);
+                    let data = is_now(start, to, write);
+                    // SAFETY: open now. V8 writes there at once, too.
+                    unsafe { data.cast::<u8>().write(1) };
+                    pieces.push((start, to, end));
+                }
+                Some(at) => {
+                    let (start, to, last) = pieces[at];
+                    let all = last * heap::PIECE;
+                    match next(4) {
+                        // It is cut short, and what is behind it in the last step stays open or not.
+                        0 if to - start > page => {
+                            let left = start + (1 + next((to - start) / page - 1)) * page;
+                            let behind = next(2) * next(heap::PIECE.min(to - left) / page) * page;
+                            shape.closes(left, to - behind);
+                            is_now(left, to - behind, libc::PROT_NONE);
+                            pieces[at].1 = left;
+                            // Behind that the steps are free, if nothing of the object is open there.
+                            if behind == 0 {
+                                pieces[at].2 = left.div_ceil(heap::PIECE);
+                            }
+                        }
+                        // It grows where it is.
+                        1 if to == all && last < open.len() => {
+                            let more = last + 1 + next(3).min(open.len() - last - 1);
+                            if pieces
+                                .iter()
+                                .all(|it| it.2 <= last || it.0 / heap::PIECE >= more)
+                            {
+                                shape.opens(all, more * heap::PIECE);
+                                is_now(all, more * heap::PIECE, write);
+                                pieces[at] = (start, more * heap::PIECE, more);
+                            }
+                        }
+                        2 => {}
+                        _ => {
+                            shape.closes(start, all);
+                            is_now(start, all, libc::PROT_NONE);
+                            pieces.swap_remove(at);
+                        }
+                    }
+                }
             }
             let there = there();
             let counted = counts();
@@ -576,6 +633,6 @@ mod tests {
         }
         // SAFETY: ours, and nobody has a reference into them.
         assert_eq!(unsafe { libc::munmap(all, ALL) }, 0);
-        assert!(most > 50 && nearest < 5, "{most}, {nearest}");
+        assert!(most > 50 && nearest < 10, "{most}, {nearest}");
     }
 }

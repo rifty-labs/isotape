@@ -624,7 +624,7 @@ in our count.
 | A larger buffer | 3. For 64 of each program from its start, and for the 960 more that all programs share |
 | A `WebAssembly.Memory` or a resizable buffer | 3 |
 | A range for the machine code of a module | 2 |
-| 256 KiB of the 4 GiB for heaps | 1 to 2 from the first time they are used, 1 more while all of them are open, and 2 more while V8 has closed only a part of them |
+| 256 KiB of the 4 GiB for heaps | 1 to 2 from the first time they are used, 1 more while all of them are open, and 2 more while V8 has closed only a part of them. A string or an array that takes more counts once, however long it is |
 | 128 KiB for what V8 keeps of some objects, such as those of `Temporal`, outside the heaps | 2 |
 | 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
 | [Shared bytes](api.md#shared-bytes) in a run | 1 |

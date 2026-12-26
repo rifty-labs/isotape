@@ -513,7 +513,7 @@ unsafe extern "C" fn collected(
                 isolate.low_memory_notification();
                 took();
                 let after = watched.share.collected_now(&mut isolate);
-                watched.tables.looks_at_what_is_left();
+                watched.tables.looks_at_what_is_left(&isolate);
                 was_full = true;
                 watched.running.control.collection_ends();
                 after

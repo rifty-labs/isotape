@@ -98,7 +98,7 @@ impl Tables {
             functions: Cell::new(0),
             left: Cell::new(0),
         });
-        table.looks_at_what_is_left();
+        table.looks_at_what_is_left(isolate);
         let calls_back = CallsBack(table);
         let data = calls_back.data();
         isolate.add_gc_prologue_callback(looks, data, v8::GCType::kGCTypeAll);
@@ -136,8 +136,8 @@ impl Tables {
         mappings::changes_for(heap::slot(), self.counted.replace(is), is);
     }
 
-    /// The same after a full collection.
-    pub(crate) fn looks_at_what_is_left(&self) {
+    /// The same after a full collection of `isolate`, the one these are of.
+    pub(crate) fn looks_at_what_is_left(&self, _isolate: &v8::Isolate) {
         self.looks();
         self.left.set(self.functions.get());
     }
@@ -169,13 +169,15 @@ unsafe extern "C" fn looks(
 
 /// V8 calls this after each full one.
 unsafe extern "C" fn looks_at_what_is_left(
-    _: v8::UnsafeRawIsolatePtr,
+    isolate: v8::UnsafeRawIsolatePtr,
     _: v8::GCType,
     _: v8::GCCallbackFlags,
     table: *mut c_void,
 ) {
+    // SAFETY: V8 calls this for an isolate that is there, on its own thread.
+    let isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     // SAFETY: as in `looks`.
-    unsafe { &*table.cast::<Tables>() }.looks_at_what_is_left();
+    unsafe { &*table.cast::<Tables>() }.looks_at_what_is_left(&isolate);
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::FULL_ONES.fetch_add(1, Ordering::Relaxed);
 }

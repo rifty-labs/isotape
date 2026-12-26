@@ -1376,7 +1376,8 @@ impl Share {
         if more == had || (next > 0 && more < had) {
             return true;
         }
-        // One that is being stopped soon gives back what it gets, and a refusal would cost its thread.
+        // One that is being stopped soon gives back what it gets, and a refusal would cost its thread. It gets few pages, and large objects, which
+        // are one mapping each.
         if more > had && !self.account.is_over() && addresses::are_for_shares_only() {
             return false;
         }

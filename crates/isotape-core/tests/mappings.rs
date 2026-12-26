@@ -311,6 +311,25 @@ fn a_program_that_cuts_its_arrays_short_ends_no_other() {
     its.recv().unwrap().unwrap().assert_value("\"still here\"");
 }
 
+/// It has one mapping, and as many bytes as a program gets only when it is stopped for it. If each of its steps counted, a few such programs would
+/// have all others end.
+#[cfg(feature = "ptrcomp")]
+#[test]
+fn one_large_string_is_not_many_mappings() {
+    if std::env::var_os(CHILD).is_none() {
+        return alone("one_large_string_is_not_many_mappings", "large");
+    }
+    isotape_core::bound_mappings(65_530);
+    let before = isotape_core::mappings().0;
+    let runs = program("export default () => '\\u1000'.repeat(450_000_000).indexOf('z')");
+    let running = common::start(runs.limits(Limits::default())).unwrap();
+    let ended = running.end();
+    running.gone();
+    ended.assert_limit("memory");
+    let more = isotape_core::mappings().0 - before;
+    assert!(more < 1000, "{more} more");
+}
+
 /// Together they would have more than the system allows. Whoever is refused some ends as all others do by then, and not with an error of its own.
 #[cfg(feature = "ptrcomp")]
 #[test]
