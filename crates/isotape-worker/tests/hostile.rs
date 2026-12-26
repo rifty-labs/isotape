@@ -759,14 +759,14 @@ fn large_buffers_may_have_more_together_than_malloc_has_addresses() {
 fn a_buffer_keeps_its_bytes_whatever_size_it_takes() {
     let report = hostile_job(&Job::script(
         "const KIB = 1024, wrong = [];
-         const sizes = [10, 959 * KIB, 960 * KIB - 16, 960 * KIB - 15, 960 * KIB, 961 * KIB, 3000 * KIB, 5000 * KIB + 1];
+         const sizes = [10, 959 * KIB, 960 * KIB - 8, 960 * KIB - 7, 960 * KIB, 961 * KIB, 3000 * KIB, 5000 * KIB + 1];
          for (let round = 0; round < 3; round++) for (const from of sizes) for (const to of sizes) {
            const bytes = new Uint8Array(from);
            if (bytes.some((byte) => byte !== 0)) wrong.push(['new', from]);
            bytes.fill(7);
            const moved = new Uint8Array(bytes.buffer.transfer(to));
            const kept = Math.min(from, to);
-           if (moved.length !== to || moved.indexOf(0) !== (to > from ? from : -1) || moved.lastIndexOf(7) !== kept - 1) wrong.push([from, to]);
+           if (moved.length !== to || moved.some((byte, i) => byte !== (i < kept ? 7 : 0))) wrong.push([from, to]);
            moved.fill(9).buffer.transfer(0);
          }
          wrong",

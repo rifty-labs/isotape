@@ -19,6 +19,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::malloc::{self, POOL};
 use crate::{process, watchdog};
@@ -31,8 +32,8 @@ const ALL_GO: usize = POOL / 16 * 13;
 /// What the buffers of one program have taken.
 #[derive(Default)]
 pub(crate) struct Taken {
-    /// Of the addresses of `malloc`, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts, and a piece that another thread takes
-    /// at the same moment can be in here, too.
+    /// Of the addresses of `malloc`, in bytes, since [`NO_MORE_RUNS`]. Before that nobody counts. A piece that V8 takes for itself on
+    /// another thread at the same moment can be in here, too.
     of_the_rest: AtomicUsize,
     /// Mappings that are there now.
     mappings: AtomicUsize,
@@ -43,12 +44,17 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
     if len > malloc::LARGEST_BLOCK {
         return map(taken, len);
     }
-    let used = malloc::pool_used();
-    if used < NO_MORE_RUNS {
-        // The hot path: that was two loads.
+    if malloc::pool_used() < NO_MORE_RUNS {
+        // The hot path: that was three loads.
         return malloc::block_or_null(len, is_zeroed);
     }
-    allocate_of_the_rest(taken, used, || malloc::block_or_null(len, is_zeroed))
+    let block = allocate_of_the_rest(taken, || malloc::block_or_null(len, false));
+    if is_zeroed && !block.is_null() {
+        // Here and not above, so that nobody has to wait for it.
+        // SAFETY: `len` bytes that are ours, and nobody else knows them yet.
+        unsafe { block.write_bytes(0, len) };
+    }
+    block
 }
 
 /// # Safety
@@ -66,12 +72,13 @@ pub(crate) unsafe fn free(taken: &Taken, data: *mut c_void, len: usize) {
 }
 
 #[cold]
-fn allocate_of_the_rest(
-    taken: &Taken,
-    used: usize,
-    get: impl FnOnce() -> *mut c_void,
-) -> *mut c_void {
+fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mut c_void {
+    /// One after the other: else what one takes would count for all that ask at the same moment, and one program could use up the
+    /// parts of the others. No program is lost in here, see [`malloc::uncounted`].
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     say_if_new();
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let used = malloc::pool_used();
     if used >= NO_MORE_BUFFERS || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest() {
         return ptr::null_mut();
     }
@@ -124,19 +131,17 @@ static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
 /// As long as there are fewer in all, nobody is asked how many of them are its own.
 const PLENTY: usize = 4096;
-/// Past that a program can have this many, divided by the programs that run.
-const MOST_OF_ONE: usize = 8192;
-/// All together, but for the first [`FEW`] of each program. With those a process of 64 programs has 20,480. The system counts two for each: the
-/// memory, and the closed pages around it. That leaves room for the isolates, which have some 300 each.
+/// All together, but for the first [`FEW`] of each program. Past [`PLENTY`] each has an equal part of this. The system counts two for each: the
+/// memory, and the closed pages around it. That leaves room for `malloc` and the isolates: docs/memory.md has the sum.
 ///
 /// Measured with `malloc` filled to 12.5 GiB and eight programs at the most they can have of buffers and of memories: the process had 43,216 of
 /// the 65,530 that Linux often allows.
-const MOST_OF_ALL: usize = 16 * 1024;
+const MOST: usize = 8192;
 const FEW: usize = 64;
 
 /// Whether a program that has `own` mappings can have one more.
 fn may_map(own: usize, all: usize, runs: usize) -> bool {
-    own < FEW || all < PLENTY || all < MOST_OF_ALL && own < MOST_OF_ONE / runs.max(1)
+    own < FEW || all < PLENTY || all < MOST && own < MOST / runs.max(1)
 }
 
 fn map(taken: &Taken, len: usize) -> *mut c_void {
@@ -158,8 +163,8 @@ fn is_unmapped(taken: &Taken) {
     taken.mappings.fetch_sub(1, Ordering::Relaxed);
 }
 
-/// Pages for one buffer with a closed one before and behind them: if V8 ever reads or writes past the end of a buffer, that ends the process and
-/// does not reach the next one. V8's `malloc` does the same for blocks of that size.
+/// Pages for one buffer with a closed one before and behind them: if V8 ever reads or writes past the last page of a buffer, that ends the
+/// process and does not reach the next one. V8's `malloc` does the same for blocks of that size.
 #[derive(Clone, Copy)]
 struct Mapping {
     page: usize,
@@ -288,7 +293,7 @@ pub(crate) mod tests {
         free(blocks);
         assert_eq!(used(), after);
         // What is larger gives back what it has.
-        let blocks = take(malloc::LARGEST_BLOCK + 64, 20);
+        let blocks = take(malloc::LARGEST_BLOCK + 1, 20);
         assert_eq!(used(), after + 20 * PIECE);
         is_so();
         free(blocks);
@@ -335,16 +340,16 @@ pub(crate) mod tests {
 
     #[test]
     fn whoever_has_many_mappings_is_refused_and_the_others_are_not() {
-        // Alone it can have many, whatever was there before.
-        assert!(may_map(PLENTY, PLENTY, 1) && may_map(MOST_OF_ONE - 1, MOST_OF_ONE, 1));
-        assert!(!may_map(MOST_OF_ONE, MOST_OF_ONE, 1));
+        // Alone it can have all.
+        assert!(may_map(PLENTY, PLENTY, 1) && may_map(MOST - 1, MOST - 1, 1));
+        assert!(!may_map(MOST, MOST, 1));
         // One of 8 has taken all that nobody asks about.
         assert!(!may_map(PLENTY, PLENTY, 8));
-        for own in [0, FEW, MOST_OF_ONE / 8 - 1] {
+        for own in [0, FEW, MOST / 8 - 1] {
             assert!(may_map(own, PLENTY + own, 8), "{own}");
         }
         // The first few there are always.
-        assert!(!may_map(FEW, MOST_OF_ALL, 8) && may_map(FEW - 1, MOST_OF_ALL, 8));
+        assert!(!may_map(FEW, MOST, 8) && may_map(FEW - 1, MOST, 8));
         assert!(may_map(0, 0, 0));
     }
 
@@ -360,7 +365,7 @@ pub(crate) mod tests {
                 PRETENDED_OF_POOL.fetch_add(PIECE, Ordering::Relaxed);
                 ptr::dangling_mut()
             };
-            let one = || allocate_of_the_rest(taken, malloc::pool_used(), get);
+            let one = || allocate_of_the_rest(taken, get);
             (0..).take_while(|_| !one().is_null()).count()
         };
         let mut places: Vec<_> = (0..4).map(|_| Place::take(&Limits::default())).collect();
@@ -374,6 +379,45 @@ pub(crate) mod tests {
         assert_eq!(takes_all(&programs[3]), part);
         assert!(malloc::pool_used() >= NO_MORE_BUFFERS);
         assert_eq!(takes_all(&Taken::default()), 0);
+    }
+
+    /// Also to one that asks at the same moment, and keeps nothing.
+    #[test]
+    fn a_piece_counts_for_one_program_only() {
+        if !is_alone("addresses::tests::a_piece_counts_for_one_program_only") {
+            return;
+        }
+        pretend(NO_MORE_RUNS);
+        let before = malloc::pool_used();
+        let programs: [Taken; 4] = Default::default();
+        std::thread::scope(|scope| {
+            for (index, taken) in programs.iter().enumerate() {
+                let get = move || {
+                    std::thread::yield_now();
+                    // The last one finds room in what is there.
+                    if index < 3 {
+                        PRETENDED_OF_POOL.fetch_add(PIECE, Ordering::Relaxed);
+                    }
+                    std::thread::yield_now();
+                    ptr::dangling_mut()
+                };
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        assert!(!allocate_of_the_rest(taken, get).is_null());
+                    }
+                });
+            }
+        });
+        let counted: usize = programs
+            .iter()
+            .map(|taken| taken.of_the_rest.load(Ordering::Relaxed))
+            .sum();
+        assert!(counted >= 600 * PIECE);
+        assert!(
+            counted <= malloc::pool_used() - before,
+            "{}",
+            counted / PIECE
+        );
     }
 
     struct Says(mpsc::Sender<String>);
@@ -435,17 +479,17 @@ pub(crate) mod tests {
         ) {
             return;
         }
+        let (says, said) = mpsc::channel();
         let start = |code: &str| {
-            let (says, said) = mpsc::channel();
             let limits = Limits {
                 cpu_time: Duration::from_secs(60),
                 wall_time: Duration::from_secs(60),
                 ..Limits::default()
             };
             let program = Program::new(code).limits(limits).tenant(7);
-            (crate::start(program, Says(says)).unwrap(), said)
+            crate::start(program, Says(says.clone())).unwrap()
         };
-        let hears = |said: &mpsc::Receiver<String>| said.recv().unwrap();
+        let hears = || said.recv().unwrap();
         // Takes small buffers until it is refused, says so in its result, and has large ones all the same.
         const UNTIL_REFUSED: &str = "export default async () => {
             for (;;) {
@@ -463,29 +507,22 @@ pub(crate) mod tests {
               await new Promise((done) => setTimeout(done, 1));
             }
           }";
-        let (_first, of_first) = start(UNTIL_REFUSED);
-        let (_second, of_second) = start(FORMATS);
+        let _first = start(UNTIL_REFUSED);
+        let _second = start(FORMATS);
         pretend(NO_MORE_RUNS);
-        let either = |wait| {
-            let said = [&of_first, &of_second].map(|said| said.recv_timeout(wait).ok());
-            said.into_iter().flatten().next()
-        };
-        let said = (0..600).find_map(|_| either(Duration::from_millis(50)));
-        assert_eq!(said.as_deref(), Some("worn out by 0"));
+        assert_eq!(hears(), "worn out by 0");
+        let _third = start("export default 1");
+        let said = hears();
         assert!(
-            start("export default 1")
-                .1
-                .recv()
-                .unwrap()
-                .starts_with("ended: \u{8}"),
-            "one more has begun"
+            said.starts_with("ended: \u{8}"),
+            "one more has begun: {said}"
         );
         pretend(NO_MORE_BUFFERS);
-        let said = hears(&of_first);
+        let said = hears();
         assert!(said.contains("RangeError, and 3000000 bytes"), "{said}");
         pretend(ALL_GO);
-        assert_eq!(hears(&of_second), "worn out by 0");
-        let said = hears(&of_second);
+        assert_eq!(hears(), "worn out by 0");
+        let said = hears();
         // A limit, and that is the memory of the process.
         assert!(said.starts_with("ended: \u{2}\u{4}"), "{said}");
     }

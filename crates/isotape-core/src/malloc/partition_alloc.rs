@@ -468,8 +468,8 @@ mod pool {
     pub(crate) const POOL: usize = 16 << 30;
     /// `kSuperPageSize` in `partition_alloc_constants.h`.
     const PIECE: usize = 2 << 20;
-    /// `kMaxBucketSize` in `bucket_lookup.h`, without what PartitionAlloc has at the end of a block for itself.
-    pub(crate) const LARGEST_BLOCK: usize = 960 * 1024 - 16;
+    /// `kMaxBucketSize` in `bucket_lookup.h`, without the 8 bytes that PartitionAlloc has in each block for itself.
+    pub(crate) const LARGEST_BLOCK: usize = 960 * 1024 - 8;
 
     /// `total_size_of_super_pages_` and `total_size_of_direct_mapped_pages_` in `partition_root.h`, one after the other: the addresses
     /// that a partition has now, in bytes. The machine code of `PartitionRoot::OutOfMemory` begins with reading the two, and shows
