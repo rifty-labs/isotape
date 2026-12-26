@@ -44,6 +44,19 @@ two state opens, down from three before this correction.
 Callers that saw the same worker share a record of its identity and, when needed, its hash.
 A delayed caller can use a check that finished while it waited. Moving an identical worker twice
 during four hits took two program opens, down from five and one extra setup on `db473078`.
+A worker metadata check can finish before a move but return after another
+caller has checked the replacement. With byte-identical copies, two calls
+then gave different outputs on main and on `95feaf91`. The pair opened the
+program three times, and the next hit opened it again. With the fix all three
+got the original output and opened the program once in total. This also held
+when a third caller verified the first copy during the delay. With a different
+build, the earlier caller kept the original output and the new build ran setup.
+
+The cache starts with one empty record. Each new worker identity adds a small
+record pointing to its build. A pending metadata check can follow one link
+per intervening change. Only those checks keep the earlier records alive.
+There is no additional file operation or record per ordinary warm hit.
+
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker
 read error followed by an error reading the repaired state took one setup for four callers,
@@ -190,9 +203,18 @@ and the next hit used the other pool's result.
 
 The check can temporarily hold a second state buffer while the setup result
 is still live. It can retry once on a file error. With persistent denial,
-local opens went from three to five with a failed name check and from four
-to six without it. A file from another build took four opens, up from three.
+local opens went from five to three with a failed name check and from six
+to four without it. A file from another build took four opens, up from three.
 Both persistent denial and the different build still led to one local write.
+[Backdating the file on macOS](https://nodejs.org/api/fs.html#stat-time-values)
+can change the recorded creation time. The directory scan then checks the file
+as a possible replacement. If both reads fail, the saved result records that
+fact. A caller that shared the failed read on the same worker can take the
+successful local setup without opening the file twice more. With eight callers,
+the failed name check and failed retry cases took three and five opens instead
+of five and seven. A later caller still checks the file. There is one new
+boolean per saved result while calls overlap.
+
 The counts below for reads exclude the ordinary directory scan before writing.
 
 A shared error can leave the file identity unknown. With eight callers, a denied open,

@@ -1047,7 +1047,9 @@ hashing at the start of your service, and a slower first start.
   time of the last file it saved. This record holds no state bytes or output.
   After a shared read error, the pool can find a replacement from another service when it looks for room
   to write. Checking that file can hold a second state in memory alongside the new setup. If it passes
-  the same checks as an ordinary hit, the pool uses it and skips the write.
+  the same checks as an ordinary hit, the pool uses it and skips the write. If both attempts to read it
+  fail and the new setup is saved, callers on the same worker that shared the failed read can use the
+  saved result without opening the file again.
 - **Large setup output.** Even when the file is read once, each environment can copy the state to avoid
   holding on to a large file header or the setup’s printed output. This happens when the rest of the buffer
   takes more than one eighth of the size of the state.

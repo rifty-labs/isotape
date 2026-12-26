@@ -42,6 +42,12 @@ interface WorkerBuild {
   value?: string;
 }
 
+/** A pending worker check can see changes observed since it began. Only the latest record stays. */
+interface WorkerObservation {
+  readonly build?: WorkerBuild;
+  next?: WorkerObservation;
+}
+
 /** The name as it was when a shared read failed. A replacement can be tried afresh. */
 interface FailedRead {
   readonly failed: true;
@@ -83,7 +89,7 @@ export class Keeper {
   readonly #directory: string;
   readonly #worker: string;
   readonly #mostBytes: number;
-  #current: WorkerBuild | undefined;
+  #current: WorkerObservation = {};
   #lastSaved?: WrittenFile;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
@@ -97,7 +103,7 @@ export class Keeper {
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
     /** Only calls in progress when we saved or recovered this file can use the result if reading it fails. */
-    saved?: Prepared & { worker: string; build: string; remaining: number };
+    saved?: Prepared & { worker: string; build: string; remaining: number; readFailedTwice: boolean };
     making?: Promise<string>;
     earlier?: Set<Promise<string>>;
   }>();
@@ -127,11 +133,9 @@ export class Keeper {
       this.#warn(error.cause);
     });
     if (directory === undefined) return setUp();
-    const identity = await this.#lookAtWorker();
+    const worker = await this.#lookAtWorker();
     // `setUp` will say what is wrong with it.
-    if (identity === undefined) return setUp();
-    if (this.#current?.identity !== identity) this.#current = { identity };
-    const worker = this.#current;
+    if (worker === undefined) return setUp();
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
@@ -162,6 +166,11 @@ export class Keeper {
         const canRetryAlone: boolean = writes !== initialWrites || (completed !== initialCompleted && (!afterError || changed));
         const saved = waitingForRepair && writes !== initialWrites ? pending.saved : undefined;
         const sameWorker = saved?.worker === worker.identity;
+        // The scan before the write may already have tried to read a replacement
+        // twice. Those waiting on the same worker can take the successful setup.
+        if (failedRead && saved?.readFailedTwice && sameWorker && pending.writes === writes && !this.#isCancelled) {
+          return { bytes: saved.bytes, output: { ...saved.output } };
+        }
         // A failed open on a missing file already spent one attempt. An ordinary
         // miss leaves both the open and its retry for the replacement.
         const lastAttempt = sameWorker && failedRead && failedRead.identity === undefined;
@@ -253,7 +262,7 @@ export class Keeper {
     try {
       const build = await hashing;
       // Asked last. If somebody has installed another one, nobody knows which of the two made the state.
-      if (build !== undefined && (await this.#lookAtWorker()) === worker.identity) {
+      if (build !== undefined && (await this.#lookAtWorker())?.identity === worker.identity) {
         const head = { key, build, worker: worker.identity, output: prepared.output };
         return (await this.#write(directory, file, head, prepared.bytes, recheck)) ?? prepared;
       }
@@ -392,13 +401,22 @@ export class Keeper {
     return { bytes: found.state, output: { ...found.head.output } };
   }
 
-  /** Changes whenever somebody writes to the file or puts another in its place: nobody can set the time of the last change. */
-  async #lookAtWorker(): Promise<string | undefined> {
+  /** A stat can finish before a worker change but reach us after other callers verified the new build. */
+  async #lookAtWorker(): Promise<WorkerBuild | undefined> {
+    let seen = this.#current;
+    let identity: string;
     try {
-      return identityOf(await stat(this.#worker, { bigint: true }));
+      identity = identityOf(await stat(this.#worker, { bigint: true }));
     } catch {
       return undefined;
     }
+    // Reuse the matching check without displacing a more recent one. A caller
+    // keeps only the build, so old observations go away as their stats finish.
+    while (seen.next && seen.build?.identity !== identity) seen = seen.next;
+    if (seen.build?.identity === identity) return seen.build;
+    const build = { identity };
+    this.#current = seen.next = { build };
+    return build;
   }
 
   /** An unreadable program cannot confirm a hit, from disk or from a local write. */
@@ -445,11 +463,11 @@ export class Keeper {
         // A single caller already has the result and needs no copy.
         if (pending.calls > 1) {
           pending.saved = {
-            worker: head.worker, build: head.build, remaining: pending.calls,
+            worker: head.worker, build: head.build, remaining: pending.calls, readFailedTwice: repair === null,
             bytes: repair?.bytes ?? state, output: { ...(repair?.output ?? head.output) },
           };
         }
-        return repair;
+        return repair ?? undefined;
       });
       // Serialize writes without retaining the bytes of a recovered state.
       this.#lastWrite = written.then(() => {}, () => {});
@@ -457,10 +475,11 @@ export class Keeper {
     });
   }
 
-  /** Returns a repair if found. Otherwise removes the least recently used files until `coming` bytes fit. */
-  async #makeRoom(directory: string, coming: number, recheck?: Head): Promise<Prepared | undefined> {
+  /** Returns a repair if found. Otherwise makes room, returning null if both attempts to read the file failed. */
+  async #makeRoom(directory: string, coming: number, recheck?: Head): Promise<Prepared | null | undefined> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
     const target = recheck && `${recheck.key}.state`;
+    let readFailures = 0;
     let bytes = coming;
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
@@ -472,13 +491,14 @@ export class Keeper {
       // Check the replacement before evicting anything. Its first open can fail too.
       if (name === target && recheck && isPrivate(info) && !sameFile(this.#lastSaved, path, info)) {
         const worker = { identity: recheck.worker, value: recheck.build };
-        for (let attempt = 0; attempt < 2 && !this.#isCancelled; attempt++) {
+        while (readFailures < 2 && !this.#isCancelled) {
           try {
             const other = await read(path, recheck.key, worker);
             if (other?.found && other.used) return { bytes: other.found.state, output: { ...other.found.head.output } };
             break;
           } catch (error) {
             if (!isOfSystem(error)) throw error;
+            readFailures++;
           }
         }
       }
@@ -495,6 +515,7 @@ export class Keeper {
       bytes += size;
       if (bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
     }
+    return readFailures === 2 ? null : undefined;
   }
 
   /** Nothing is wrong with the environment, and an operator has to know: every start will take as long as this one. */

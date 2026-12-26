@@ -1688,25 +1688,28 @@ test("eviction keeps the setup for its waiters but not for a later call", time, 
   t.after(() => pool.close(true));
   const request = readPrepareOptions({ trustedCode: "console.log(Math.random())" });
   const starts = watchStarts(t);
-  const { writing, proceed } = pauseWrite(t);
-  holdReads(t, 8);
-  const jobs = Array.from({ length: 8 }, () => pool.prepare(request));
-  await writing.promise;
+  const ready = Promise.withResolvers<void>();
   const reopening = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const { open: openFile } = files;
+  const { open: openFile, stat } = files;
+  let checks = 0;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === worker && ++checks === 8) setImmediate(ready.resolve);
+    return info;
+  }) as unknown as typeof stat);
   let saved: string | undefined;
   replaceInFiles(t, "open", async (path, ...more) => {
-    if (String(path).endsWith(".state")) {
-      saved ??= String(path);
-      if (path === saved) {
-        reopening.resolve();
-        await resume.promise;
-      }
+    if (saved === undefined && String(path).endsWith(".state")) {
+      saved = String(path);
+      await ready.promise;
+    } else if (path === saved) {
+      reopening.resolve();
+      await resume.promise;
     }
     return openFile(path, ...more);
   });
-  proceed.resolve();
+  const jobs = Array.from({ length: 8 }, () => pool.prepare(request));
   await reopening.promise;
   try {
     assert.equal(fileIn(cacheDirectory), saved);
@@ -1722,6 +1725,7 @@ test("eviction keeps the setup for its waiters but not for a later call", time, 
   assert.equal(new Set(all.map((env) => env.output)).size, 8);
   (await pool.prepare(request)).release();
   assert.equal(starts.length, 3);
+  t.after(() => assert.equal(files.open, openFile));
 });
 
 test("separate cold misses keep the setup they waited for after two read errors", time, async (t) => {
@@ -1783,13 +1787,19 @@ test("a shared failure to check the name still lets callers use the local repair
 
 test("a shared replacement read that exhausts its retry still lets callers use the local repair", time, (t) => failedGroup(t, "retry"));
 
-async function failedGroup(t: TestContext, failure: "metadata" | "retry") {
+test("backdating the creation time does not add reads after a failed name check", time, (t) => failedGroup(t, "metadata", true));
+
+test("backdating the creation time does not add reads after a failed retry", time, (t) => failedGroup(t, "retry", true));
+
+async function failedGroup(t: TestContext, failure: "metadata" | "retry", backdated = false) {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });
   const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
   (await prepare()).release();
   const file = fileIn(cacheDirectory);
   utimesSync(file, 1, 1);
+  // On Darwin backdating the timestamps can also move the creation time.
+  const original = backdated ? statSync(file, { bigint: true }) : undefined;
   const starts = watchStarts(t);
   const { open: openFile, lstat } = files;
   const held = Promise.withResolvers<void>();
@@ -1802,6 +1812,7 @@ async function failedGroup(t: TestContext, failure: "metadata" | "retry") {
     if (path !== file || !options?.bigint) return lstat(path, options);
     if (++checks === 8 && failure === "metadata") throw denied();
     const info = await lstat(path, options);
+    if (original && info.ino === original.ino) info.birthtimeNs = original.mtimeNs;
     if (checks === 7) setImmediate(joined.resolve);
     return info;
   }) as unknown as typeof lstat);
@@ -2153,6 +2164,58 @@ test("a file that changes while it is read never gives other bytes than those th
     }
   }
 });
+
+test("a delayed worker check keeps a build verified before the check", time, (t) => delayedWorker(t, false));
+
+test("a delayed worker check keeps a build verified during the check", time, (t) => delayedWorker(t, true));
+
+async function delayedWorker(t: TestContext, during: boolean) {
+  const at = place(t);
+  const cacheDirectory = join(at, "states");
+  const worker = join(at, "worker");
+  const install = () => {
+    copyFileSync(workerBinary(), worker + ".next");
+    renameSync(worker + ".next", worker);
+  };
+  symlinkSync(workerBinary(), worker);
+  const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker));
+  t.after(() => pool.close(true));
+  const request = readPrepareOptions({ trustedCode: "console.log(Math.random())" });
+  const prepare = async () => {
+    const env = await pool.prepare(request);
+    env.release();
+    return env.output;
+  };
+  const saved = await prepare();
+  install();
+  if (!during) assert.deepEqual(await prepare(), saved);
+  const { stat } = files;
+  const checked = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  let first = true;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === worker && first) {
+      first = false;
+      checked.resolve();
+      await deliver.promise;
+    }
+    return info;
+  }) as unknown as typeof stat);
+  const late = prepare();
+  await checked.promise;
+  if (during) assert.deepEqual(await prepare(), saved);
+  install();
+  const read = holdFirst(t, fileIn(cacheDirectory));
+  const current = prepare();
+  await read.opened;
+  deliver.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  read.resume();
+  assert.deepEqual(await Promise.all([late, current, prepare()]), [saved, saved, saved]);
+  assert.deepEqual(await prepare(), saved);
+  assert.equal(read.paths.filter((path) => path === worker).length, 1);
+}
 
 test("a caller keeps the build it verified when the next worker takes its place", time, async (t) => {
   const { at, directory, program, start, get } = keeper(t);
