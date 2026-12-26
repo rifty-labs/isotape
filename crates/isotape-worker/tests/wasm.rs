@@ -335,6 +335,10 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             "names",
             "T0, F0, section(10, [1, 2, 0, 0x0b]), section(0, [4, 110, 97, 109, 101], section(1, leb(n), times(n, [0, 0])))",
         ),
+        (
+            "hints for functions",
+            "section(0, [25], HINTS, leb(n), noHints(n))",
+        ),
     ];
     // Each in a process of its own, as many at a time as there are threads for tests of a small machine.
     std::thread::scope(|threads| {
@@ -343,6 +347,19 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
                 for (kind, sections) in part {
                     let source = script(&format!(
                         "const vec = (id, entry) => section(id, leb(n), times(n, entry));
+                         const HINTS = Array.from('metadata.code.branch_hint', (letter) => letter.charCodeAt());
+                         // For each function its number, one after the other, and that it has none.
+                         const noHints = (n) => {{
+                           const all = new Uint8Array(5 * n);
+                           let at = 0;
+                           for (let i = 0; i < n; i++) {{
+                             let rest = i;
+                             for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+                             all[at++] = rest;
+                             at++;
+                           }}
+                           return all.subarray(0, at);
+                         }};
                          let n = 1000, error;
                          while (!error && n < 2e7) {{
                            const bytes = wasm({sections});
