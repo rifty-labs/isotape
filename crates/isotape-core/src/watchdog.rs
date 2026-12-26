@@ -380,6 +380,14 @@ mod tests {
         let process = Some(Looked::NotBefore(now + 2 * OFTEN));
         let found = look_at_all(&mut watched, process, Some(now + OFTEN), &LeftBy::default());
         assert_eq!([found.next, watched.wakes], [Some(now + OFTEN); 2]);
+
+        // The run came after the thread had asked whether there are any.
+        let hour = Duration::from_secs(3600);
+        addresses::bound_mappings(65_530, || unreachable!("no thread looks"));
+        let process = Some(Looked::NotBefore(now + hour));
+        look_at_all(&mut watched, process, None, &LeftBy::default());
+        let first = addresses::first_look_at_mappings(Instant::now());
+        assert!(watched.wakes.is_some_and(|wakes| Some(wakes) <= first));
     }
 
     /// That the thread wakes at that time shows in `tests/garbage.rs`: else a program there waits for ever.
