@@ -172,8 +172,8 @@ pub trait Outlet: Send + Sync + 'static {
     /// of this run. Those can be large, and a short one can have a lot of memory too: that of a `Vec` is its capacity. So keep the part
     /// until the last message has left the process and its memory is free. After that drop it soon: the next run has a part of its own.
     ///
-    /// If you do not write this method, the part is dropped before the message. A run whose thread is lost keeps its part for good, and its
-    /// end comes with `ended`.
+    /// If you do not write this method, the part is dropped before the message. A run whose thread is lost while it is at work keeps
+    /// its part for good, and its end comes with `ended`.
     ///
     /// ```
     /// use std::sync::mpsc;
