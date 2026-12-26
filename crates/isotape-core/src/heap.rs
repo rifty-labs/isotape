@@ -122,6 +122,9 @@ const NEW_ISOLATE: usize = 8 * MIB;
 /// smaller one takes is missing in [`TO_STOP_ALONE`].
 const SMALL_AHEAD: usize = NEW_ISOLATE + 16 * MIB;
 
+/// That and what V8 has open for itself.
+const LEFT_OPEN: usize = SMALL_AHEAD + 2 * MIB;
+
 /// An isolate that no run waits for is made only if so much is left beside it, and goes when less than half of that is.
 /// So it is gone before a program is short of what it has.
 pub(crate) const ENOUGH_FOR_A_SPARE: usize = 128 * MIB;
@@ -1150,7 +1153,9 @@ impl Share {
         // The isolate that no run waits for can be most of what is in its way. However much the shares leave now: others can take that
         // before this one asks.
         spare::let_go_if_large();
-        wait_until_the_spare_is_gone(For::AProgram);
+        if wait_until_it_is_gone() == Wait::Over {
+            empty_the_store_in_a_turn();
+        }
         // Others can have what counts as nobody's, within their shares. Mostly they have looked before V8 has collected all garbage. What V8 keeps
         // for nobody goes then, see `count`.
         if self.is_too_much_nobodys() {
@@ -1161,7 +1166,7 @@ impl Share {
     /// Whether so much is missing in what the [turn](to_stop) gives that it is worth an isolate to have V8 give it back. It keeps what programs have
     /// past their shares, and a small isolate made ahead stays.
     fn is_too_much_nobodys(&self) -> bool {
-        nobodys() > SMALL_AHEAD + BEYOND.load(Ordering::Acquire)
+        nobodys() > LEFT_OPEN + BEYOND.load(Ordering::Acquire)
     }
 
     /// How much of `len` bytes more would be past its share. V8 gives it pages that it has kept, and asks nobody. So it can be past that already, and
@@ -1578,7 +1583,7 @@ impl Share {
             && self.is_too_much_nobodys()
         {
             // Neighbours have collected garbage while V8 did so for the last try of this one: that fills V8's store again.
-            empty_the_store_beside_the_spare(For::AProgram);
+            empty_the_store_in_a_turn();
         }
         if is_awaited {
             // Less may be nobody's than before.
@@ -2528,6 +2533,13 @@ fn empty_the_store_beside_the_spare(whom: For) -> bool {
     #[cfg(all(test, feature = "ptrcomp"))]
     tests::the_store_is_empty();
     has_room
+}
+
+/// For more of what the [turn](to_stop) gives. That is not worth standing still for the modules of others: whoever has it can have little time to stop.
+fn empty_the_store_in_a_turn() {
+    if let Some(_ahead) = Ahead::if_there_is_room() {
+        empty_the_store_beside_the_spare(For::AProgram);
+    }
 }
 
 /// Returns when the isolate that no run waits for is gone, if it has to go, and what V8 kept of it too: with a state that can be
@@ -4854,8 +4866,8 @@ pub(crate) mod tests {
             asked[Question::Look as usize] == 1 << neighbour.slot
         };
         // V8 always has a little for itself, and a small isolate made ahead stays.
-        assert!(!is_counted(SMALL_AHEAD));
-        assert!(is_counted(SMALL_AHEAD + PIECE));
+        assert!(!is_counted(LEFT_OPEN));
+        assert!(is_counted(LEFT_OPEN + PIECE));
     }
 
     /// V8 empties its store when the last collections begin, and neighbours that collect meanwhile fill it again: also where all have room, that is
@@ -4892,8 +4904,8 @@ pub(crate) mod tests {
         program.refusal.last_try();
         assert!(!is_emptied(scope, 100 * MIB), "it has no turn");
         program.gets_room_to_stop(0, false);
-        assert!(!is_emptied(scope, SMALL_AHEAD));
-        assert!(is_emptied(scope, SMALL_AHEAD + PIECE));
+        assert!(!is_emptied(scope, LEFT_OPEN));
+        assert!(is_emptied(scope, LEFT_OPEN + PIECE));
         // V8 has not collected all garbage for the last try yet.
         assert!(!is_emptied_after(scope, 100 * MIB, false));
         // Nor twice if all are short of room.
@@ -4909,10 +4921,10 @@ pub(crate) mod tests {
             STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
             program.is_too_much_nobodys()
         };
-        assert!(!is_too_much(SMALL_AHEAD));
-        assert!(is_too_much(SMALL_AHEAD + PIECE));
+        assert!(!is_too_much(LEFT_OPEN));
+        assert!(is_too_much(LEFT_OPEN + PIECE));
         BEYOND.fetch_add(40 * MIB, Ordering::Relaxed);
-        assert!(!is_too_much(40 * MIB + SMALL_AHEAD));
+        assert!(!is_too_much(40 * MIB + LEFT_OPEN));
         BEYOND.fetch_sub(40 * MIB, Ordering::Relaxed);
     }
 

@@ -1830,6 +1830,56 @@ mod tests {
         this_thread_makes_none();
     }
 
+    /// What V8 keeps for nobody comes off the turn. To have that back takes an isolate with collections of its own, and the time to stop runs.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_waits_for_no_module_to_have_more_of_it() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_waits_for_no_module_to_have_more_of_it",
+            GC,
+        ) {
+            return;
+        }
+        crate::spare::keep_a_spare(|_| {});
+        let ahead = crate::spare::reserve_for_the_first().unwrap();
+        crate::spare::tests::its_state_is_large();
+        // There is room for its own collection.
+        let module = Call::module(1);
+        leave_room_for(module.opens + 1);
+        let maker = Mine::default();
+        assert_eq!(maker.begin(1, module), Ok(()));
+        thread::scope(|threads| {
+            let stops = threads.spawn(|| {
+                let (running, _hears) = running(2);
+                with_webassembly_in(&running, |scope, _| {
+                    let share = isolate::watched(scope).share.clone();
+                    share.gets_room_to_stop(0, false);
+                    assert!(to_stop::is_taken());
+                    assert_eq!(
+                        HAVE_WAITED.load(Ordering::SeqCst),
+                        0,
+                        "for the large isolate"
+                    );
+                    assert!(share.is_full(0));
+                    crate::heap::tests::pretend_open(100 << 20);
+                    isolate::guarded(&running, || {
+                        let full = v8::GarbageCollectionType::Full;
+                        scope.request_garbage_collection_for_testing(full);
+                    });
+                    assert_eq!(
+                        HAVE_WAITED.load(Ordering::SeqCst),
+                        0,
+                        "after its collection"
+                    );
+                });
+            });
+            until(|| crate::spare::tests::WAITS.load(Ordering::Relaxed) > 0);
+            drop(ahead);
+            stops.join().unwrap();
+        });
+        this_thread_makes_none();
+    }
+
     /// It could need more collections than there is room for, and programs can have to wait until it is gone.
     #[test]
     #[cfg(feature = "ptrcomp")]
