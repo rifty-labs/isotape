@@ -1339,8 +1339,11 @@ pub(crate) mod tests {
             let _it_cannot_look = crate::watchdog::lock_for_tests();
             let slot = other.0.0.control.memory.javascript.slot();
             mappings::come_for(Some(slot), 1_600);
-            mappings::so_many_more_fit(300);
             pretend(A_TENANT_GOES + 64 * PIECE);
+            // The system allows many more. Then `malloc` is no reason for a tenant to go.
+            mappings::so_many_more_fit(65 * mappings::FOR_A_PIECE as isize);
+            assert!(!has_a_tenant_to_go());
+            mappings::so_many_more_fit(300);
             assert_eq!(mappings::earlier(), 0);
         }
         mappings::come(1);

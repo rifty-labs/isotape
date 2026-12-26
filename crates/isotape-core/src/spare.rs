@@ -888,6 +888,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::control::{Look, MOST_STILL, STOP_GRACE};
+    #[cfg(feature = "ptrcomp")]
+    use crate::mappings;
     use crate::run::tests::is_alone;
     use crate::{Lost, Outlet};
 
@@ -966,6 +968,23 @@ pub(crate) mod tests {
             // It goes as soon as it is there.
             assert!(lock().place == Place::Unwanted);
         }
+    }
+
+    /// Else a program would have less in the count than one that made its isolate itself, and another tenant could go in its place.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn its_tables_count_for_the_program_that_gets_it() {
+        if !is_alone("spare::tests::its_tables_count_for_the_program_that_gets_it") {
+            return;
+        }
+        let spare = isolate::for_no_run(|| Spare::make(about_to_make_one())).unwrap();
+        let share = heap::tests::share(64 << 20, heap::Held::default());
+        assert_eq!(mappings::of_program(share.slot()).0, 0);
+        let given = spare.give_to(&share);
+        let has = mappings::of_program(share.slot()).0;
+        // A segment of each of the three at least.
+        assert!(has >= 3 * 2, "{has}");
+        drop(given);
     }
 
     /// Returns when all of it is gone.

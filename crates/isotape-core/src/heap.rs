@@ -6701,8 +6701,12 @@ pub(crate) mod tests {
         let before = CHARGED.load(Ordering::Relaxed);
         finds(&program, 60 * MIB);
         assert_eq!(CHARGED.load(Ordering::Relaxed), before + 60 * MIB);
+        mappings::come_for(Some(program.slot), 100);
         program.has_no_isolate_any_more();
         assert_eq!(CHARGED.load(Ordering::Relaxed), before);
+        // Else another tenant could stay for what is gone.
+        #[cfg(feature = "ptrcomp")]
+        assert_eq!(mappings::of_program(program.slot), (0, 0));
     }
 
     /// What is free can be in pieces too small, also if it is enough in all. Without any it needs that rather than room on the heap.

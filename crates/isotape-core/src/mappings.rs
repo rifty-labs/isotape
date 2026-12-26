@@ -262,6 +262,13 @@ pub(crate) fn so_many_more_fit(more: isize) {
     ROOM.store(count() + more, Ordering::Relaxed);
 }
 
+/// What counts for the program in this slot, but for its heap: what goes with it, and what it took for ever.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn of_program(slot: usize) -> (isize, usize) {
+    let for_ever = FOR_EVER[slot].load(Ordering::Relaxed);
+    (OF_PROGRAMS[slot].load(Ordering::Relaxed), for_ever)
+}
+
 /// The most that the process can have now, and how many of these are set aside for the process itself and for larger buffers that nobody has yet.
 /// For tests.
 #[doc(hidden)]
@@ -520,10 +527,12 @@ mod tests {
                 let left = has() - had;
                 assert!(left < least / 4, "{left} of {more} are left: {make}");
             }
+            takes_for_ever(Some(slot));
+            assert_eq!(of_program(slot).1, FOR_A_PIECE);
             had_slot = slot;
         });
         // Another one can have the slot.
-        assert_eq!(OF_PROGRAMS[had_slot].load(Ordering::Relaxed), 0);
+        assert_eq!(of_program(had_slot), (0, 0));
     }
 
     /// Else a program could have a count far above what is there, and end the runs of all others with little.
