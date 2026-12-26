@@ -1,0 +1,255 @@
+//! How much memory the workers may have, worked out from what the groups say. Only numbers go in and come out here.
+//!
+//! A worker that a program has taken over may take and give back tens of MiB while the numbers are read, one after the other, so that
+//! they do not fit together. So nothing here gets larger by what a worker does to its own numbers: what one may have is counted from
+//! what the *others* have, and what all may have from what the *rest* has, which is the service and all else beside the workers.
+
+use std::collections::VecDeque;
+
+const MIB: u64 = 1 << 20;
+/// Less than one part of so many is left: then no worker may have more than half of all. As without groups.
+const SHORT_PART: u64 = super::SHORT_PART;
+/// If what the workers have differs by so many bytes before and after the rest was read, it is not clear what the rest has. Half of the
+/// smallest [`margin`]. And so much they may have in any case, together.
+pub const STILL: u64 = 8 * MIB;
+/// So many readings have to agree before it is believed that the rest of the group has more or less than it had.
+const TO_BE_SURE: usize = 8;
+
+/// What the service can take between two looks without meeting its limit before the workers meet theirs.
+fn margin(size: u64) -> u64 {
+    (size / 32).clamp(16 * MIB, 256 * MIB)
+}
+
+/// The machine, or a group with a limit that the workers and the service lie in.
+pub struct Level {
+    pub size: u64,
+    /// What all in it have.
+    pub used: u64,
+    /// The one that was divided for the workers: there is nothing in it beside them and the service but what the kernel counts for
+    /// processes that were in it before.
+    pub is_own: bool,
+}
+
+/// What was read at one look.
+pub struct Reading {
+    /// The workers of all starters, rather too much.
+    pub have: u64,
+    /// The group of the service.
+    pub service: u64,
+    /// From the outside in, the same ones each time.
+    pub levels: Vec<Level>,
+    /// What names of open files take, which `service` and `used` do not count.
+    pub open: u64,
+    /// Whether the workers had about the same before and after the rest was read.
+    pub is_steady: bool,
+}
+
+/// What each level has beside the workers and the group of the service, as far as it is known.
+#[derive(Default)]
+pub struct Rest(Vec<Known>);
+
+#[derive(Default)]
+struct Known {
+    bytes: u64,
+    /// The last readings, if this is the own level.
+    last: VecDeque<u64>,
+}
+
+impl Rest {
+    /// The sizes, each with what is left there for all workers together.
+    pub fn see(&mut self, reading: &Reading) -> Vec<(u64, u64)> {
+        let is_first = self.0.len() != reading.levels.len();
+        if is_first {
+            self.0.clear();
+            self.0.resize_with(reading.levels.len(), Known::default);
+        }
+        let known = self.0.iter_mut().zip(&reading.levels);
+        known
+            .map(|(known, level)| {
+                let others = reading.have + reading.service;
+                let bytes = level.used.saturating_sub(others);
+                if is_first {
+                    known.bytes = bytes;
+                } else if reading.is_steady {
+                    known.add(bytes, level.is_own);
+                }
+                let taken = reading.service + reading.open + known.bytes;
+                (level.size, level.size.saturating_sub(taken))
+            })
+            .collect()
+    }
+}
+
+impl Known {
+    fn add(&mut self, bytes: u64, is_own: bool) {
+        if !is_own {
+            self.bytes = bytes;
+            return;
+        }
+        // It hardly ever changes. A single reading can be wrong by all that a worker took or gave back just then, though it looks
+        // steady. That it is so all the time, and always in the same direction, no worker can bring about.
+        self.last.push_back(bytes);
+        if self.last.len() > TO_BE_SURE {
+            self.last.pop_front();
+        }
+        if self.last.len() == TO_BE_SURE
+            && let (Some(least), Some(most)) = (self.last.iter().min(), self.last.iter().max())
+        {
+            self.bytes = self.bytes.clamp(*least, *most);
+        }
+    }
+}
+
+/// What the workers may have.
+pub struct Limits {
+    /// All together: what is left for them but for a small part, so that they meet their own limit before the service meets that of the
+    /// machine or container.
+    pub for_all: u64,
+    /// Half of all there is.
+    pub most: u64,
+    /// The workers have some of what is kept for the service.
+    pub is_too_much: bool,
+    /// One may have more than half of all as long as an eighth of all stays free: so much, together with what the others have.
+    with_an_eighth: u64,
+    /// But never so much that all together would be at their limit: one that takes all it can meets its own limit first, and costs no
+    /// other. Else the kernel would look for the largest process in the group of all, and it does not find memory that no number of a
+    /// process shows.
+    before_all: u64,
+    /// What one may have and still count as one that has little.
+    pub little: u64,
+}
+
+impl Limits {
+    /// `all`: from [`Rest::see`]. `swap`: what the kernel could still move to the disk. Then a group is full all the time, as it would be
+    /// without this, and nobody has to end for it.
+    pub fn new(all: &[(u64, u64)], have: u64, swap: u64) -> Self {
+        let smallest = |of: &dyn Fn(u64, u64) -> u64| {
+            let each = all.iter().map(|(size, left)| of(*size, *left));
+            each.min().unwrap_or(0)
+        };
+        Self {
+            for_all: smallest(&|size, left| left.saturating_sub(margin(size))),
+            most: smallest(&|size, _| size) / 2,
+            is_too_much: smallest(&|size, left| (left + swap).saturating_sub(margin(size))) < have,
+            with_an_eighth: smallest(&|size, left| left.saturating_sub(size / SHORT_PART)),
+            before_all: smallest(&|size, left| left.saturating_sub(2 * margin(size))),
+            little: smallest(&|size, _| margin(size)),
+        }
+    }
+
+    /// One that has so much, while the others have `others`. Never less than it has: one that takes nothing more goes on.
+    pub fn for_one(&self, has: u64, others: u64) -> u64 {
+        let limit = self.most.max(self.with_an_eighth.saturating_sub(others));
+        let limit = limit.min(self.before_all.saturating_sub(others));
+        // What is left is never quite the same, and each new limit is a call.
+        let step = if has <= self.little {
+            self.little / 16
+        } else {
+            1
+        };
+        has.max(limit - limit % step.max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A group of 500 MiB, in which 40 were there before the workers.
+    fn reading(service: u64, workers: u64, used: u64, is_steady: bool) -> Reading {
+        Reading {
+            have: workers * MIB,
+            service: service * MIB,
+            levels: vec![Level {
+                size: 500 * MIB,
+                used: used * MIB,
+                is_own: true,
+            }],
+            open: 0,
+            is_steady,
+        }
+    }
+
+    fn left(rest: &mut Rest, reading: &Reading) -> u64 {
+        rest.see(reading)[0].1 / MIB
+    }
+
+    /// A program can take memory and give it back just as the starter reads. Neither may it get more for that, nor its neighbours less.
+    #[test]
+    fn who_takes_and_gives_back_all_the_time_changes_no_limit() {
+        let mut rest = Rest::default();
+        assert_eq!(left(&mut rest, &reading(60, 0, 100, true)), 400);
+        for _ in 0..3 {
+            // The workers had 150 before and after, and 50 when the group was read. And the other way round.
+            assert_eq!(left(&mut rest, &reading(60, 150, 150, true)), 400);
+            assert_eq!(left(&mut rest, &reading(60, 50, 250, true)), 400);
+            // It was seen that they changed.
+            assert_eq!(left(&mut rest, &reading(60, 200, 150, false)), 400);
+        }
+        // What the service takes counts at once, whatever they do.
+        assert_eq!(left(&mut rest, &reading(90, 200, 150, false)), 370);
+        assert_eq!(left(&mut rest, &reading(90, 200, 150, true)), 370);
+    }
+
+    #[test]
+    fn what_was_there_before_can_go_and_come() {
+        let mut rest = Rest::default();
+        assert_eq!(left(&mut rest, &reading(60, 0, 100, true)), 400);
+        for _ in 1..TO_BE_SURE {
+            assert_eq!(left(&mut rest, &reading(60, 20, 90, true)), 400);
+        }
+        assert_eq!(left(&mut rest, &reading(60, 20, 90, true)), 430);
+        for _ in 1..TO_BE_SURE {
+            assert_eq!(left(&mut rest, &reading(60, 20, 95, true)), 430);
+        }
+        assert_eq!(left(&mut rest, &reading(60, 20, 95, true)), 425);
+    }
+
+    /// Else the kernel looks for the largest among all, and may take a neighbour.
+    #[test]
+    fn one_that_takes_all_it_can_meets_its_own_limit_first() {
+        let mut cases = 0;
+        for size in [400, 1000, 6000, 64_000].map(|mib| mib * MIB) {
+            let part = |parts: u64| size / 40 * parts;
+            for service in 0..=40 {
+                for others in 0..=40 - service {
+                    for has in 0..=40 - service - others {
+                        let (has, others) = (part(has), part(others));
+                        let limits = Limits::new(&[(size, size - part(service))], has + others, 0);
+                        let limit = limits.for_one(has, others);
+                        assert!(limit >= has);
+                        assert!(limits.is_too_much || limits.for_all >= has + others);
+                        assert!(limits.for_all == 0 || limits.for_all + part(service) < size);
+                        // Where nothing more can be given it has as much as before.
+                        assert!(limit == has || limit + others < limits.for_all);
+                        cases += usize::from(limit > has);
+                    }
+                }
+            }
+        }
+        assert!(cases > 10_000);
+    }
+
+    /// What it has itself is not read at the same moment as the rest.
+    #[test]
+    fn one_gets_no_more_for_what_it_has_itself() {
+        let limits = Limits::new(&[(500 * MIB, 420 * MIB)], 300 * MIB, 0);
+        let others = 200 * MIB;
+        let limit = |has: u64| limits.for_one(has * MIB, others) / MIB;
+        assert_eq!([limit(0), limit(50), limit(100), limit(150)], [188; 4]);
+        assert_eq!(limit(195), 195, "it may keep it");
+    }
+
+    /// A container that may use the disk is full all the time.
+    #[test]
+    fn nobody_has_to_end_while_something_can_move_to_the_disk() {
+        let is_too_much = |left: u64, swap: u64| {
+            let have = 100 * MIB;
+            Limits::new(&[(400 * MIB, have + left * MIB)], have, swap * MIB).is_too_much
+        };
+        assert!(!is_too_much(16, 0));
+        assert!(is_too_much(15, 0));
+        assert!(is_too_much(0, 15));
+        assert!(!is_too_much(0, 16));
+    }
+}

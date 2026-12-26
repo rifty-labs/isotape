@@ -919,6 +919,98 @@ fn a_starter_goes_by_a_limit_that_is_new_since_the_last_one() {
     }
 }
 
+/// What is kept for the service stays its own, also where what the kernel keeps of files stands there for the moment.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_workers_have_read_of_files_takes_nothing_from_the_service() {
+    let name = "what_workers_have_read_of_files_takes_nothing_from_the_service";
+    if inside().is_none() {
+        let case = Case::new("kept", 500);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        // So the worker gets no group of its own, and only the limit of all holds it.
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run(name);
+    }
+    let program = takes("kept");
+    let mut starter = Starter::new(&program);
+    let (mut worker, _) = start_and_hear(&mut starter, 1);
+    hear(&mut worker);
+    let file = NotInMemory::new(1, 60);
+    let mut has = vec![vec![1_u8; 442 * MIB as usize]];
+    tell(&mut worker, 60, file.0.to_str().unwrap());
+    hear(&mut worker);
+    // Some looks later.
+    thread::sleep(Duration::from_millis(600));
+    tell(&mut worker, 46, "own");
+    // It has that, or it has ended for it. Then the service takes less than what is kept for it, before the next look.
+    let _ = worker.waiting("stdout").read(&mut [0; 3]).unwrap();
+    has.push(vec![1_u8; 12 * MIB as usize]);
+    let line = starter.line();
+    assert!(line.starts_with(r#"{"ended":1,"#), "{line}");
+    assert!(has.iter().all(|piece| piece[0] == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// While a new limit is there, half of all is half of that.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_may_have_half_of_a_new_limit() {
+    let name = "a_worker_may_have_half_of_a_new_limit";
+    let Some(group) = inside() else {
+        return Case::new("half-new", 300).run(name);
+    };
+    let program = takes("half-new");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    fs::write(group.join("memory.max"), (900 * MIB).to_string()).unwrap();
+    until(|| read(group.join(SERVICE).join("memory.max")) == (900 * MIB).to_string());
+    tell(&mut worker, 200, "own");
+    hear(&mut worker);
+    // Less than an eighth is left.
+    let has = vec![1_u8; 600 * MIB as usize];
+    for _ in 0..200 {
+        assert!(!wait_for(&starter), "{}", starter.line());
+    }
+    let next = start_taker(&mut starter, 2);
+    if let Ok(swap) = fs::read_to_string(group_of(next.id).join("memory.swap.max")) {
+        assert_eq!(swap.trim(), (450 * MIB).to_string());
+    }
+    assert!(has.iter().all(|byte| *byte == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// The number of a worker belongs to it until the service has heard of its end. And that says what it ended for, whatever happens to
+/// others meanwhile.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_has_ended_is_not_ended_again() {
+    let name = "a_worker_that_has_ended_is_not_ended_again";
+    if inside().is_none() {
+        return Case::new("again", 500).run(name);
+    }
+    let program = takes("again");
+    let mut starter = Starter::new(&program);
+    let mut worker = starter.start_without_answers(1);
+    hear(&mut worker);
+    tell(&mut worker, 500, "hidden");
+    until(|| worker.state() == Some('Z'));
+    let has = vec![1_u8; 485 * MIB as usize];
+    // Some looks later, at which there was too little for the service.
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(worker.state(), Some('Z'));
+    for _ in 0..3 {
+        starter.answer("NODE_HANDLE_ACK");
+    }
+    let line = starter.line();
+    let filled = line
+        .strip_prefix(r#"{"ended":1,"code":null,"signal":9,"unasked":true,"filled":"#)
+        .and_then(|rest| rest.strip_suffix('}')?.parse::<u64>().ok());
+    let filled = filled.unwrap_or_else(|| panic!("{line}"));
+    assert!(filled >= 200 * MIB, "{filled}");
+    assert!(has.iter().all(|byte| *byte == 1));
+    fs::remove_file(program).unwrap();
+}
+
 /// Whether it has something to say, now or in some milliseconds.
 fn wait_for(starter: &Starter) -> bool {
     let mut asked = libc::pollfd {

@@ -484,9 +484,11 @@ impl Starter {
     }
 
     fn end_those_with_too_much(&mut self) -> io::Result<()> {
-        let most_memory = match self.most_memory {
-            Some(most) => Ok(most),
-            None => system::most_memory(),
+        let most_memory = match (&self.groups, self.most_memory) {
+            // It is read at each look then.
+            (Some(groups), _) => Ok(groups.most()),
+            (None, Some(most)) => Ok(most),
+            (None, None) => system::most_memory(),
         };
         self.most_memory = most_memory.as_ref().ok().copied();
         // The first one comes when all are looked at: what fails for one may go well for the others.
@@ -572,8 +574,13 @@ impl Starter {
         let Some(groups) = &self.groups else {
             return Ok(());
         };
-        let mut all = self.workers.values_mut();
-        if all.any(|one| system::was_killed(one.id) && matches!(one.try_wait(), Ok(None))) {
+        // Its number stays its own until `look` has told the service, so here nobody asks how it ended.
+        let is_ending = |one: &Process| {
+            system::was_killed(one.id)
+                || system::held_by(one.id)
+                    .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+        };
+        if self.workers.values().any(is_ending) {
             return Ok(());
         }
         let fullest = match groups.fullest()? {
@@ -1129,7 +1136,14 @@ fn end_with(starter: u32) -> impl FnMut() -> io::Result<()> {
     move || {
         // SAFETY: neither call takes a pointer.
         let parent = unsafe {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                system::NOTHING,
+                system::NOTHING,
+                system::NOTHING,
+            ) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             libc::getppid()

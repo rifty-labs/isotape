@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::NotShown;
 
 mod groups;
+mod limits;
 
 pub use groups::{Fullest, NOTHING, Place, WorkerGroups, receive};
 
@@ -316,6 +317,8 @@ struct Kept {
     bytes: u64,
     /// Of these the names of files, as the kernel keeps them. It takes them back too, but not those of files that are open.
     names: u64,
+    /// What it has of files.
+    files: u64,
 }
 
 impl Kept {
@@ -341,6 +344,7 @@ fn kept_by(used: &str, kinds: &str) -> io::Result<Kept> {
     let left = files.min(says("active_file") + says("inactive_file"));
     Ok(Kept {
         bytes: used.saturating_sub(left),
+        files: left,
         names: says("slab_reclaimable"),
     })
 }

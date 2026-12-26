@@ -60,6 +60,10 @@ impl WorkerGroups {
         match *self {}
     }
 
+    pub fn most(&self) -> u64 {
+        match *self {}
+    }
+
     pub fn fullest(&self) -> io::Result<Fullest> {
         match *self {}
     }
