@@ -14,8 +14,6 @@ const SHORT_PART: u64 = super::SHORT_PART;
 pub const STILL: u64 = 8 * MIB;
 /// So many readings have to agree before it is believed that the rest of the group has more or less than it had.
 pub const TO_BE_SURE: usize = 8;
-/// If a reading differs by more from what was believed, it is read again at once.
-const IN_DOUBT: u64 = 4 * MIB;
 
 /// What the service can take between two looks without meeting its limit before the workers meet theirs.
 fn margin(size: u64) -> u64 {
@@ -52,6 +50,8 @@ struct Known {
     bytes: u64,
     /// The workers had about the same before and after it was read. Else the next reading counts instead.
     is_sure: bool,
+    /// If a reading differs by more from what is believed, it is read again at once: a quarter of what is kept for the service there.
+    in_doubt: u64,
     /// The last readings.
     last: VecDeque<u64>,
 }
@@ -68,6 +68,7 @@ impl Rest {
             .map(|(known, level)| {
                 let others = reading.have + reading.service;
                 let bytes = level.used.saturating_sub(others);
+                known.in_doubt = margin(level.size) / 4;
                 if !known.is_sure {
                     known.bytes = bytes;
                     known.is_sure = reading.is_steady;
@@ -85,7 +86,7 @@ impl Rest {
     pub fn is_in_doubt(&self) -> bool {
         let differs = |known: &Known| {
             let last = known.last.back();
-            last.is_some_and(|last| last.abs_diff(known.bytes) > IN_DOUBT)
+            last.is_some_and(|last| last.abs_diff(known.bytes) > known.in_doubt)
         };
         self.0.iter().any(differs)
     }

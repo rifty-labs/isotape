@@ -109,6 +109,8 @@ struct Group {
     /// What was last set for memory, and for the disk.
     set: Option<u64>,
     set_for_swap: u64,
+    /// So much it could have on the disk beside what it could in memory, if memory was short and there was swap. Else 0.
+    may_have_on_disk: u64,
     /// What it had at the last look. None if that could not be read: then its limit stays.
     had: Option<Had>,
 }
@@ -194,6 +196,7 @@ impl WorkerGroups {
                 swap,
                 set: None,
                 set_for_swap: 0,
+                may_have_on_disk: 0,
                 had: None,
             })),
         })
@@ -228,7 +231,7 @@ impl WorkerGroups {
             lines.any(|(what, times)| what == "oom" && times != "0")
         });
         self.remove(&group);
-        group.set.filter(|_| was_full)
+        (group.set.filter(|_| was_full)).map(|in_memory| in_memory + group.may_have_on_disk)
     }
 
     /// If the keeper is gone the group stays, empty, until a next starter comes.
@@ -416,10 +419,12 @@ impl Group {
         }
         // What it cannot keep in memory it may not move to the disk without a bound either.
         if let Some(swap) = &self.swap {
-            let on_disk = match limit.more_on_disk {
-                Some(more) => most.min(self.on_disk()? + more),
-                None => most,
+            let of_both = match limit.more_on_disk {
+                Some(more) => Some(most.min(self.on_disk()? + more)),
+                None => None,
             };
+            self.may_have_on_disk = of_both.unwrap_or(0);
+            let on_disk = of_both.unwrap_or(most);
             if self.set_for_swap != on_disk {
                 put(swap, on_disk)?;
                 self.set_for_swap = on_disk;

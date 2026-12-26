@@ -825,10 +825,13 @@ fn a_worker_that_takes_all_the_swap_there_is_costs_no_other() {
     looks(&group, 2);
     tell(&mut workers[1], 200, "hidden");
     let line = starter.line();
-    assert!(line.starts_with(r#"{"ended":2,"#), "{line}");
-    assert!(is_alive(&workers[0]));
     let events = read(group.join("memory.events.local"));
-    assert!(events.lines().any(|line| line == "oom 0"), "{events}");
+    let is_full = !events.lines().any(|line| line == "oom 0");
+    assert!(line.starts_with(r#"{"ended":2,"#), "{line} {events}");
+    if !is_alive(&workers[0]) {
+        panic!("{line} {} {events}", starter.line());
+    }
+    assert!(!is_full, "{line} {events}");
     assert!(has.iter().all(|byte| *byte == 1));
     fs::remove_file(program).unwrap();
 }
@@ -981,6 +984,40 @@ fn a_worker_that_starts_while_there_is_too_little_costs_no_other() {
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(first, libc::SIGCONT) }, 0);
     assert!(has.iter().all(|piece| piece[0] == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// It knows no limit yet, and writes that of all. Below what the workers of the first one have the kernel would end them.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another() {
+    let name = "a_starter_that_comes_while_there_is_too_little_ends_no_worker_of_another";
+    let Some(group) = inside() else {
+        return Case::new("comes-late", 600).run(name);
+    };
+    let program = takes("comes-late");
+    let mut first = Starter::new(&program);
+    let mut workers = [1, 2].map(|number| start_taker(&mut first, number));
+    for worker in &mut workers {
+        tell(worker, 150, "own");
+        hear(worker);
+    }
+    looks(&group, 2);
+    // The one that would end one for the service stands still.
+    let id = first.process.id() as i32;
+    // SAFETY: it is a child that nobody has waited for.
+    assert_eq!(unsafe { libc::kill(id, libc::SIGSTOP) }, 0);
+    let bytes = |file: &str| read(group.join(file)).parse::<u64>().unwrap();
+    // 18 are kept for the service, and these leave 8 of them.
+    let left = bytes("memory.max") - bytes("memory.current");
+    let has = vec![1_u8; (left - 8 * MIB) as usize];
+    let _second = Starter::new(&program);
+    looks(&group, 2);
+    assert!(workers.iter().all(is_alive));
+    assert!(!was_all_full(&group));
+    assert!(has.iter().all(|byte| *byte == 1));
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(id, libc::SIGCONT) }, 0);
     fs::remove_file(program).unwrap();
 }
 
