@@ -72,8 +72,9 @@ They can be programs that have ended, too.
 - **Kinds of functions in WebAssembly.** What V8 keeps of ended programs for `Intl` and for WebAssembly is charged to no
   other run, with two exceptions: this one and the next. V8 has one list of the kinds of functions that WebAssembly
   modules import, for the whole process, and when it is full it makes a longer one. The run that adds the next kind is
-  charged for all of that until it ends, 100 MiB or more once programs have imported millions of kinds. If it needs much
-  working memory itself, it can end with `'memory'` for what other programs did, and passes if you repeat it.
+  charged for all of that until it ends, 100 MiB or more once programs have imported millions of kinds, and never more
+  than [128](neighbours.md#by-programs-that-work-together). If it needs much working memory itself, it can end with
+  `'memory'` for what other programs did, and passes if you repeat it.
 - **Types that programs left** can take [about 1 MiB](api.md#webassembly) from the heap of a program that uses
   WebAssembly and has hardly any left.
 - **Machine code.** Others hold so much of [the room for it](#who-gets-the-room-for-machine-code) that a regular
@@ -844,10 +845,8 @@ again with new programs, in its own process.
   or `maxRunsPerTenant`), or in the program one large buffer that it cuts into parts.
 - **If its neighbours have left much in V8.** What programs [leave there](#what-stays-when-a-program-has-ended) stays
   when they are gone, but the bound falls to that of the runs that go on. In `'shared-process'` isotape sends a process
-  with more than 256 MiB of that no more runs, but those inside can leave more before they end. In our test 18 programs
-  left so much, each with a WebAssembly module of 20,000 imports, that an honest one with 120 MiB of buffers and a
-  little of everything else ended when the process came to 2.0 GiB, with a bound that was 18 MiB lower than now. The
-  same helps against it, and a smaller `cpuMs`.
+  with more than 256 MiB of that no more runs, but those inside can leave more before they end. So an honest one
+  near its own bounds can end. The same helps against it, and a smaller `cpuMs`.
 
 ## What does an isolate made ahead take?
 
