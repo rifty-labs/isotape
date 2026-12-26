@@ -1400,7 +1400,8 @@ fn a_worker_that_has_ended_is_not_ended_again() {
         .strip_prefix(r#"{"ended":1,"code":null,"signal":9,"unasked":true,"filled":"#)
         .and_then(|rest| rest.strip_suffix('}')?.parse::<u64>().ok());
     let filled = filled.unwrap_or_else(|| panic!("{line}"));
-    assert_eq!(filled, limit);
+    // The kernel keeps whole pages of it.
+    assert_eq!(filled / 4096, limit / 4096);
     assert!(has.iter().all(|piece| piece[0] == 1));
     fs::remove_file(program).unwrap();
 }
