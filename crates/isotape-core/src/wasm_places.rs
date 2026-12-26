@@ -137,13 +137,20 @@ impl Mine {
         // Also while it waits: maybe it is the one that asks for too much.
         count(tenant, call.opens, 0);
         let mut looks = 0;
+        // In a row.
+        let mut looks_alone = 0;
         let open = loop {
             if let Some(open) = fits(call.opens) {
                 break open;
             }
             looks += 1;
-            let is_alone = PROMISED.load(Ordering::Relaxed) <= own;
-            if looks >= if is_alone { LOOKS_ALONE } else { LOOKS } {
+            if PROMISED.load(Ordering::Relaxed) > own {
+                looks_alone = 0;
+            } else {
+                // Maybe the last of the others has just returned, and there is room now.
+                looks_alone += 1;
+            }
+            if looks_alone >= LOOKS_ALONE || looks_alone == 0 && looks >= LOOKS {
                 let worn_out_by = wear_out();
                 count(tenant, 0, call.opens);
                 return Err(Refused { worn_out_by });
@@ -194,9 +201,13 @@ impl Mine {
 
     /// The isolate is gone, and with it what V8 had of the program. If it was stopped in the middle of a call, that has not returned.
     pub(crate) fn go(&self, tenant: u32) {
+        // Most programs have no WebAssembly. Each call takes a place, so without places nothing is promised.
+        if self.places.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let places = self.places.swap(0, Ordering::Relaxed);
         let promised = self.promised.swap(0, Ordering::Relaxed);
         PROMISED.fetch_sub(promised, Ordering::Release);
-        let places = self.places.swap(0, Ordering::Relaxed);
         PLACES.fetch_sub(places, Ordering::Relaxed);
         count(tenant, 0, promised + whole(places));
     }
@@ -378,7 +389,7 @@ mod table {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::mpsc;
 
     use isotape_protocol::Violation;
@@ -386,15 +397,34 @@ mod tests {
     use super::*;
     use crate::run::tests::is_alone;
     #[cfg(feature = "ptrcomp")]
-    use crate::run::tests::{evaluate, with_webassembly};
+    use crate::run::tests::{evaluate, running, with_webassembly, with_webassembly_in};
     use crate::{Lost, Outlet, Program, start};
+
+    type OnLook = Box<dyn FnMut(usize)>;
 
     thread_local! {
         /// What [`table::open`] says on this thread, and how many times it still does.
         static PRETENDED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        /// How often this thread has looked, and what happens in the middle of a look.
+        static ON_LOOK: RefCell<(usize, Option<OnLook>)> = const { RefCell::new((0, None)) };
+    }
+
+    /// Calls `act` with 1 at the next look of this thread, and so on.
+    fn on_look(act: impl FnMut(usize) + 'static) {
+        ON_LOOK.set((0, Some(Box::new(act))));
     }
 
     pub(super) fn pretended() -> Option<usize> {
+        // It may look itself.
+        let act = ON_LOOK.with_borrow_mut(|(_, act)| act.take());
+        if let Some(mut act) = act {
+            let look = ON_LOOK.with_borrow_mut(|(looks, _)| {
+                *looks += 1;
+                *looks
+            });
+            act(look);
+            ON_LOOK.with_borrow_mut(|(_, then)| *then = Some(act));
+        }
         let (open, times) = PRETENDED.get();
         PRETENDED.set((open, times.saturating_sub(1)));
         (times > 0).then_some(open)
@@ -511,6 +541,176 @@ mod tests {
         one.go(1);
         PRETENDED.set((table::SEGMENTS, 100));
         assert!(other.begin(2, Call::instance(1)).is_err());
+    }
+
+    /// The other one can return at any moment, also between the sum and the look at who is there.
+    #[test]
+    fn a_program_that_has_waited_begins_when_the_other_one_has_returned() {
+        if !is_alone(
+            "wasm_places::tests::a_program_that_has_waited_begins_when_the_other_one_has_returned",
+        ) {
+            return;
+        }
+        let large = Call::instance(MAX_IMPORTS_AT_ONCE);
+        for leaves_at in [1, 5, 20, 199, 200] {
+            let other = Mine::default();
+            assert_eq!(other.begin(1, large), Ok(()));
+            on_look(move |look| {
+                if look == leaves_at {
+                    other.go(1);
+                }
+            });
+            let mine = Mine::default();
+            assert_eq!(mine.begin(2, large), Ok(()), "{leaves_at}");
+            mine.go(2);
+        }
+        // One leaves and the next one comes. That is no reason to wait less for it.
+        assert_eq!(Mine::default().begin(1, Call::instance(1)), Ok(()));
+        has_open(table::SEGMENTS);
+        on_look(|look| match look {
+            5 | 30 => _ = PROMISED.fetch_sub(1, Ordering::Relaxed),
+            12 => _ = PROMISED.fetch_add(1, Ordering::Relaxed),
+            35 => has_open(0),
+            _ => (),
+        });
+        assert_eq!(Mine::default().begin(2, large), Ok(()));
+    }
+
+    #[test]
+    fn a_module_can_open_one_segment_more_than_it_fills() {
+        for (functions, opens) in [(0, 0), (1, 2), (8192, 2), (8193, 3)] {
+            assert_eq!(Call::module(functions).opens, opens, "{functions}");
+        }
+    }
+
+    /// `claiming(n)`: a module that says it has `n` functions, and has no code for them. V8 refuses it, but only once it has begun.
+    /// `why(make)`: how that fails.
+    #[cfg(feature = "ptrcomp")]
+    const CLAIMING: &str = "
+        const claiming = n => {
+            const count = number(n), length = number(count.length + n);
+            const bytes = new Uint8Array(15 + length.length + count.length + n);
+            bytes.set([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, ...length, ...count]);
+            return bytes;
+        };
+        const why = make => { try { make(); } catch (error) { return String(error); } return 'made'; };
+        const claim = n => why(() => new WebAssembly.Module(claiming(n)));
+        const importing = n => {
+            const module = new WebAssembly.Module(withImports(1, n, 1));
+            return why(() => new WebAssembly.Instance(module, {}));
+        };
+        const says = (what, text) => check(text + ' ' + what, what.includes(text)); 0";
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn the_next_program_that_makes_a_module_has_the_empty_segments_closed() {
+        if !is_alone(
+            "wasm_places::tests::the_next_program_that_makes_a_module_has_the_empty_segments_closed",
+        ) {
+            return;
+        }
+        thread_local! {
+            static COLLECTIONS: Cell<u32> = const { Cell::new(0) };
+            static OPEN_AFTER: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn collected(
+            _: v8::UnsafeRawIsolatePtr,
+            _: v8::GCType,
+            _: v8::GCCallbackFlags,
+            _: *mut std::ffi::c_void,
+        ) {
+            COLLECTIONS.set(COLLECTIONS.get() + 1);
+            has_open(OPEN_AFTER.get());
+        }
+        let (running, hears) = running(7);
+        with_webassembly_in(&running, |scope, _| {
+            evaluate(scope, CLAIMING);
+            let all = v8::GCType::kGCTypeMarkSweepCompact;
+            scope.add_gc_epilogue_callback(collected, std::ptr::null_mut(), all);
+            let mut make = |after: usize, open_after: usize| {
+                COLLECTIONS.set(0);
+                OPEN_AFTER.set(open_after);
+                has_open(0);
+                on_look(move |look| {
+                    if look == 2 {
+                        has_open(after);
+                    }
+                });
+                evaluate(scope, "says(claim(1), 'CompileError'); 0");
+                (COLLECTIONS.get() > 0, hears.try_iter().collect::<Vec<_>>())
+            };
+            let most = 1 + MOST_BEYOND;
+            assert_eq!(make(most, 0), (false, vec![]));
+            assert_eq!(make(most + 1, most), (true, vec![]));
+            assert_eq!(make(most + 1, most + 1), (true, vec!["worn out by 7"]));
+            assert_eq!(make(most + 1, most + 1), (false, vec![]));
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn what_found_no_room_does_not_count_for_the_bounds_of_the_program() {
+        if !is_alone(
+            "wasm_places::tests::what_found_no_room_does_not_count_for_the_bounds_of_the_program",
+        ) {
+            return;
+        }
+        with_webassembly(|scope, _| {
+            evaluate(scope, CLAIMING);
+            has_open(table::SEGMENTS);
+            evaluate(
+                scope,
+                "says(claim(1000), 'no room'); says(importing(1500), 'no room'); 0",
+            );
+            has_open(0);
+            evaluate(
+                scope,
+                &format!(
+                    "for (let i = 0; i < 2; i++) says(claim({MAX_FUNCTIONS} / 2), 'CompileError');
+                     says(claim(1), 'all modules of a program together');
+                     for (let i = 0; i < 43; i++) says(importing(1500), 'TypeError');
+                     says(importing({}), 'TypeError');
+                     says(importing(1), 'all instances of a program together'); 0",
+                    crate::wasm::MAX_IMPORTS - 43 * 1500
+                ),
+            );
+        });
+    }
+
+    /// V8 could not be stopped any more.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_that_was_told_to_stop_while_it_waited_does_not_begin() {
+        if !is_alone(
+            "wasm_places::tests::a_program_that_was_told_to_stop_while_it_waited_does_not_begin",
+        ) {
+            return;
+        }
+        for make in [
+            "new WebAssembly.Module(claiming(1))",
+            "new WebAssembly.Instance(module, {})",
+        ] {
+            let (running, _hears) = running(1);
+            with_webassembly_in(&running.clone(), |scope, _| {
+                evaluate(scope, CLAIMING);
+                evaluate(
+                    scope,
+                    "const module = new WebAssembly.Module(withImports(1, 1, 1)); 0",
+                );
+                has_open(table::SEGMENTS);
+                on_look(move |look| {
+                    if look == 5 {
+                        running.control.memory.mark();
+                        has_open(0);
+                    }
+                });
+                evaluate(
+                    scope,
+                    &format!("says(why(() => {make}), 'the program has to stop'); 0"),
+                );
+                ON_LOOK.set((0, None));
+            });
+        }
     }
 
     #[test]

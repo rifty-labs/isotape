@@ -279,7 +279,7 @@ const WORN_OUT_AT: usize = 8 * MAX_TYPES;
 /// `kMaxCanonicalTypes` in V8's `src/wasm/canonical-types.h`.
 const V8S_TYPES: usize = 2_000_000;
 /// The heaps of a process have 4 GiB, and each program has 8 MiB at least and `HEAP_CUSHION`.
-pub(crate) const MAX_PROGRAMS: usize = 64;
+const MAX_PROGRAMS: usize = 64;
 const _: () = assert!(
     (WORN_OUT_AT + MAX_PROGRAMS * MAX_TYPES) / wasm_size::type_weight(1, 0) < V8S_TYPES
         && (MAX_PROGRAMS + 1) * (crate::Limits::MIN_HEAP_BYTES + crate::HEAP_CUSHION) > 3584 << 20

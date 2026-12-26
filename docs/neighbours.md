@@ -466,9 +466,11 @@ runs either, but names nobody.
 
 The table for [functions of WebAssembly](#by-programs-that-work-together) is another reason. A process is worn out when a
 module or an instance has found no room there, and also when V8 has 64 pieces more open than the functions and imports of all
-programs in it need. That is looked at each time a program has made one. Then the tenant is named that has to answer for
-more pieces than all others together: those that its programs fill, those that are kept for what it is making, and those
-that its programs have opened beyond what they needed, also the ones that are gone. **If no tenant has that many, none is named,**
+programs in it need. That is looked at each time a program has made one. If there seem to be so many, V8 first closes the empty
+ones in a full collection, and the program that has just made one pays for that with its `cpuMs`, whoever has opened them. That happens
+without any bad intent too, such as after a program with a very large module is gone. Then the tenant is named that has to answer for
+more pieces than all others together: those that its programs fill, those that are kept for what it is making, those that one of its programs
+waits for just then, and those that its programs have opened beyond what they needed, also the ones that are gone. **If no tenant has that many, none is named,**
 and only the process is replaced.
 
 **In `'shared-process'` one tenant can wear out processes in which the runs of others go on:** mostly one, more if there

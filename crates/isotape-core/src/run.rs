@@ -1196,6 +1196,8 @@ pub(crate) mod tests {
     use crate::control::tests::BEFORE_IT_FORGETS;
     use crate::shared_bytes::{self, SharedBytes, SharedBytesById};
     use crate::sys::ThreadClock;
+    #[cfg(feature = "ptrcomp")]
+    use crate::wasm_places::MAX_IMPORTS_AT_ONCE;
     use crate::{Limits, code, process, sys, wasm_size};
 
     struct Line(mpsc::Sender<&'static str>);
@@ -3210,7 +3212,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "ptrcomp")]
-    fn with_webassembly_in(
+    pub(crate) fn with_webassembly_in(
         running: &Arc<Running>,
         body: impl FnOnce(&mut v8::PinScope<'_, '_>, &Account),
     ) {
@@ -3564,11 +3566,11 @@ pub(crate) mod tests {
                     global.set(scope, name.into(), bytes.into()).unwrap();
                     evaluate(scope, "large = new WebAssembly.Module(bytes); 0");
                     let all_types = takes(scope, "make(); 0");
-                    // As many types as the program may have, and as many imports as the gate lets it have beside them.
+                    // As many types as the program may have, and as many imports of one instance as the gate lets it have beside them.
                     let times = wasm::MAX_TYPES / (size.types / types);
                     let of_types = all_types / types * times;
                     let imports = gate.saturating_sub(size.kept / types * times) / import;
-                    let imports = imports.min(wasm::MAX_IMPORTS);
+                    let imports = imports.min(MAX_IMPORTS_AT_ONCE);
                     let of_a_program = of_types + imports * entry;
                     if of_a_program > most.0 {
                         most = (of_a_program, format!("{parameters:x?} -> {results:x?}"));
