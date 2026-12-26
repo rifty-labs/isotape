@@ -23,7 +23,7 @@ use crate::modules::{self, Modules};
 use crate::ops::{self, Handler, Rejected};
 use crate::outcome::GuestError;
 use crate::output::SharedOutput;
-use crate::process::Place;
+use crate::process::{Part, Place};
 use crate::program::{Answer, Answered, Program};
 use crate::shapes::Shapes;
 use crate::snapshot::Snapshot;
@@ -150,7 +150,7 @@ pub trait Outlet: Send + Sync + 'static {
     ///
     /// Also comes because of the [memory of the process](crate::bound_process): among strangers when it is not far to the bound,
     /// and in any case before all programs have to stop. And when half of the 16 GiB of addresses are taken that V8 has for its own
-    /// blocks and for buffers of up to 960 KiB: it never gives them back. Nobody knows then whose doing it is, and `by` is 0.
+    /// blocks and for buffers of up to 960 KiB: it gives back only those of its own large blocks. Nobody knows then whose doing it is, and `by` is 0.
     fn worn_out(&self, by: u32);
 
     /// Comes once. `body` is a complete message `ended`. None of the program runs any more, or it did
@@ -162,9 +162,64 @@ pub trait Outlet: Send + Sync + 'static {
     /// The thread is back after the end was said, and the program holds nothing more. Either it had not stopped then and has now. Or
     /// it held 16 MiB or more, and giving that back takes a while. Or it had come to its result, and its thread has made the compiled
     /// forms for the next runs, see [`KeptText`](crate::KeptText): then up to 16 MiB can still be on their way out.
-    /// Never for one that was lost, and only if the message `ended` says that the thread goes on. Can come while
-    /// [`ended`](Self::ended) has not returned yet.
+    /// Never for one that was lost, and only if the message `ended` says that the thread goes on. Can come before
+    /// [`ended`](Self::ended) is called or has returned.
     fn back(&self) {}
+
+    /// Comes in place of [`ended`](Self::ended) if this is the last message of the run: `back` does not follow.
+    ///
+    /// `part`: what the run may take of the [memory of the process](crate::bound_process). Until you drop it, its messages count as memory
+    /// of this run. Those can be large, and a short one can have a lot of memory too: that of a `Vec` is its capacity. So keep the part
+    /// until the last message has left the process and its memory is free. After that drop it soon: the next run has a part of its own.
+    ///
+    /// If you do not write this method, the part is dropped before the message. The end of a run whose thread is lost while it is at
+    /// work comes with `ended`: the process has to end then, and its part goes to nobody.
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    ///
+    /// use isotape_core::{Lost, Outlet, Part, Program};
+    ///
+    /// /// Gives the messages to the thread that writes, and the part with the last one.
+    /// struct Line(mpsc::Sender<(Vec<u8>, Option<Part>)>);
+    ///
+    /// impl Outlet for Line {
+    ///     fn ended(&self, body: Vec<u8>) {
+    ///         self.0.send((body, None)).unwrap();
+    ///     }
+    ///     fn ended_with(&self, body: Vec<u8>, part: Part) {
+    ///         self.0.send((body, Some(part))).unwrap();
+    ///     }
+    ///     // Can come before the end. Then the writer has to keep the part until both are out.
+    ///     fn back_with(&self, part: Part) {
+    ///         self.0.send((Vec::new(), Some(part))).unwrap();
+    ///     }
+    /// #   fn call(&self, _: u32, _: &mut Vec<u8>) {}
+    /// #   fn leaving(&self, _: Lost) {}
+    /// #   fn worn_out(&self, _: u32) {}
+    /// #   fn broken(&self, _: isotape_protocol::Violation) -> ! { panic!() }
+    /// }
+    ///
+    /// let (writer, messages) = mpsc::channel();
+    /// isotape_core::start(Program::new("export default 'x'.repeat(1e6)"), Line(writer))?;
+    /// let (body, part) = messages.recv()?;
+    /// assert!(body.len() > 1_000_000);
+    /// // Here `body` is written to the pipe. After that:
+    /// drop(body);
+    /// drop(part);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    fn ended_with(&self, body: Vec<u8>, part: Part) {
+        drop(part);
+        self.ended(body);
+    }
+
+    /// Comes in place of [`back`](Self::back). It can come before [`ended`](Self::ended) is called or has returned: then keep `part` until
+    /// that message is out too. For the rest see [`ended_with`](Self::ended_with).
+    fn back_with(&self, part: Part) {
+        drop(part);
+        self.back();
+    }
 
     /// The input or an answer is not what the protocol says. That is a bug in the service, not of
     /// the program, so there is no outcome for it.
@@ -331,13 +386,19 @@ impl Running {
     ) -> Result<Arc<Self>, Error> {
         limits.check()?;
         start_engine()?;
+        // A setup sends no value.
+        let value_bytes = if is_setup { 0 } else { limits.value_bytes };
         Ok(Arc::new(Self {
             control: Control::new(limits.wall_time, limits.cpu_time, memory).with_grace(grace),
             output: SharedOutput::new(limits.output_bytes),
             claim: heap::Claim::new(limits.heap_bytes, held)?,
             outlet: Arc::new(outlet),
             is_setup,
-            place: Place::take(limits),
+            // After the claim: what is refused is no run.
+            place: Place::take(&Limits {
+                value_bytes,
+                ..limits.clone()
+            }),
             is_at_work: AtomicBool::new(false),
             is_awaited: AtomicBool::new(false),
         }))
@@ -400,8 +461,11 @@ impl Running {
     pub(crate) fn finish(self: &Arc<Self>) -> Option<Finish> {
         let finish = self.control.finish();
         watchdog::forget(self);
-        if matches!(finish, Err(Late::Back)) {
-            self.is_awaited.store(true, Ordering::Relaxed);
+        match &finish {
+            Err(Late::Back) => self.is_awaited.store(true, Ordering::Relaxed),
+            // The process has to end, and what the run has sent can still wait here. So its part stays until then.
+            Err(Late::Lost) => std::mem::forget(self.place.hand_on()),
+            Ok(_) => {}
         }
         finish.ok()
     }
@@ -496,23 +560,27 @@ impl Running {
     }
 
     pub(crate) fn say_end(&self, body: Vec<u8>) {
-        if !self.is_awaited.load(Ordering::Relaxed) {
-            // Before the outlet, as below.
-            self.place.is_free();
-        }
-        self.say_end_and_stay(body);
+        self.say(body, !self.is_awaited.load(Ordering::Relaxed));
     }
 
     /// The end says that something of the run is still at work here. If that is ever over,
     /// [`say_back_if_awaited`](Self::say_back_if_awaited) has to follow.
     fn say_end_and_stay(&self, body: Vec<u8>) {
+        self.say(body, false);
+    }
+
+    fn say(&self, body: Vec<u8>, is_last: bool) {
         // The outlet has a lock that all runs share.
         malloc::uncounted(|| {
             // Both before the outlet: whoever hears of the end may start the next run at once. If the addresses are used up, that has
             // to go to another process.
             watchdog::say_news_of_addresses(self);
             self.claim.release();
-            self.outlet.ended(body);
+            let part = if is_last { self.place.hand_on() } else { None };
+            match part {
+                Some(part) => self.outlet.ended_with(body, part),
+                None => self.outlet.ended(body),
+            }
         });
     }
 
@@ -522,8 +590,10 @@ impl Running {
             malloc::uncounted(|| {
                 // As at the end. Its thread went on after that, and can have used them up.
                 watchdog::say_news_of_addresses(self);
-                self.place.is_free();
-                self.outlet.back();
+                match self.place.hand_on() {
+                    Some(part) => self.outlet.back_with(part),
+                    None => self.outlet.back(),
+                }
             });
         }
     }
@@ -2532,6 +2602,96 @@ pub(crate) mod tests {
         assert_eq!(hears.iter().collect::<Vec<_>>(), [("back", 0, 0)]);
     }
 
+    /// The outlet may keep the part for as long as the last message is on its way. That is the end only if the thread does not go on.
+    #[test]
+    fn a_run_has_its_part_until_its_last_message_is_out() {
+        if !is_alone("run::tests::a_run_has_its_part_until_its_last_message_is_out") {
+            return;
+        }
+        type Said = (&'static str, Option<Part>);
+        struct KeepsPart(mpsc::Sender<Said>);
+        impl Outlet for KeepsPart {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {
+                self.0.send(("ended", None)).unwrap();
+            }
+            fn ended_with(&self, _: Vec<u8>, part: Part) {
+                self.0.send(("ended with", Some(part))).unwrap();
+            }
+            fn back_with(&self, part: Part) {
+                self.0.send(("back with", Some(part))).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        for goes_on in [false, true] {
+            let (says, hears) = mpsc::channel();
+            let run = running_with(&Limits::default(), 1, KeepsPart(says));
+            if goes_on {
+                run.control.stop(Stop::Cancelled);
+                run.say_overdue();
+                assert!(run.finish().is_none());
+                run.say_back_if_awaited();
+            } else {
+                run.say_end(Vec::new());
+            }
+            drop(run);
+            let said: Vec<Said> = hears.iter().collect();
+            let order: Vec<_> = said.iter().map(|(what, _)| *what).collect();
+            let expected: &[_] = if goes_on {
+                &["ended", "back with"]
+            } else {
+                &["ended with"]
+            };
+            assert_eq!(order, expected);
+            assert_eq!(process::places().0, 1, "also if the run itself is gone");
+            // The addresses are shared among those that are at work, and this one takes none any more.
+            assert_eq!(process::runs(), 0);
+            drop(said);
+            assert_eq!(process::places(), (0, 0));
+        }
+    }
+
+    /// It has a limit of its own, however long it is.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_message_is_no_working_memory_of_its_program() {
+        struct Held(mpsc::Sender<usize>);
+        impl Outlet for Held {
+            fn call(&self, _: u32, message: &mut Vec<u8>) {
+                let running = isolate::running_here().unwrap();
+                // As if it had to wait.
+                std::mem::forget(std::mem::take(message));
+                self.0.send(running.control.memory.held()).unwrap();
+            }
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {}
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::a_message_is_no_working_memory_of_its_program") {
+            return;
+        }
+        let code = "export default (_, host) => {
+            const bytes = [100, ...Array(20).fill(900 * 1024)].map((length) => new Uint8Array(length));
+            for (const one of bytes) void host.call(one);
+          }";
+        let program = Program::new(code).host_function("call").limits(Limits {
+            value_bytes: 32 << 20,
+            ..Limits::default()
+        });
+        let (says, hears) = mpsc::channel();
+        drop(start(program, Held(says)).unwrap());
+        let held: Vec<_> = hears.iter().collect();
+        assert_eq!(held.len(), 21);
+        assert!(held[20] < held[0] + 900 * 1024, "{held:?}");
+    }
+
     #[test]
     fn a_run_that_does_not_stop_keeps_its_part_of_the_bound() {
         if !is_alone("run::tests::a_run_that_does_not_stop_keeps_its_part_of_the_bound") {
@@ -2560,6 +2720,8 @@ pub(crate) mod tests {
         assert_eq!(hears.recv(), Ok(("leaving", 1)));
         assert_eq!(hears.recv(), Ok(("ended", 1)));
         assert!(lost.finish().is_none());
+        // Its thread came to its end after all. What it has sent can still wait, and the process has to end in any case.
+        drop(lost);
         assert_eq!(process::places().0, 1);
     }
 
@@ -2590,8 +2752,8 @@ pub(crate) mod tests {
         let setup = crate::Setup::new("globalThis.x = 1");
         let limits = Limits::default();
         let _run = crate::prepare(setup, CountsPlaces(says)).unwrap();
-        let messages = 2 * (limits.output_bytes + limits.value_bytes as usize);
-        let part = limits.heap_bytes + limits.array_buffer_bytes + messages;
+        // It sends no value.
+        let part = limits.heap_bytes + limits.array_buffer_bytes + 2 * limits.output_bytes;
         assert_eq!(process::places(), (1, part));
         assert_eq!(hears.recv(), Ok(("ended", 0)));
     }
