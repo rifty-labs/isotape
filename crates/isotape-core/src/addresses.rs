@@ -71,19 +71,22 @@ pub(crate) fn too_many_for_a_tenant(does_anybody_run: bool) -> Option<usize> {
     IS_ASKED.store(false, Ordering::SeqCst);
     // Together with the one in `say_if_new`: either this sees what was counted there, or that sees that nobody is asked any more.
     fence(Ordering::SeqCst);
-    let is_reached = does_anybody_run && has_a_tenant_to_go();
-    IS_ASKED.fetch_or(is_reached, Ordering::SeqCst);
-    let more = (malloc::pool_used() as isize + mappings::nearer()) as usize;
-    let more = more.saturating_sub(A_TENANT_GOES);
-    is_reached.then_some((more / PIECE + 1) * mappings::FOR_A_PIECE)
+    let more = past_the_mark_for_a_tenant().filter(|_| does_anybody_run);
+    IS_ASKED.fetch_or(more.is_some(), Ordering::SeqCst);
+    Some((more? / PIECE + 1) * mappings::FOR_A_PIECE)
 }
 
-/// Whether there are as many as when `malloc` has taken so much and all others are as many as fit beside that. Also if the others are fewer, and
-/// `malloc` has taken more: it is as near to the end, and then a few thousand more of the others can be all it takes.
-fn has_a_tenant_to_go() -> bool {
+/// Whether there are as many as when `malloc` has taken [so much](A_TENANT_GOES) and all others are as many as fit beside that, and how many more, in
+/// bytes of `malloc`. One sum for both: there can be fewer a moment later. Also if the others are fewer, and `malloc` has taken more: it is as near to
+/// the end, and then a few thousand more of the others can be all it takes.
+fn past_the_mark_for_a_tenant() -> Option<usize> {
     let nearer = mappings::nearer();
-    let is_reached = |used: usize| used as isize + nearer >= A_TENANT_GOES as isize;
-    is_reached(malloc::pool_used()) && is_reached(malloc::pool_used_after_a_look())
+    let past = |used: usize| {
+        let past = nearer.saturating_add(used as isize - A_TENANT_GOES as isize);
+        usize::try_from(past).ok()
+    };
+    past(malloc::pool_used())?;
+    past(malloc::pool_used_after_a_look())
 }
 
 fn mappings_reach(mark: usize) -> bool {
@@ -294,7 +297,7 @@ pub(crate) fn say_if_new() {
     if stage > 0 {
         fence(Ordering::SeqCst);
         let is_new = !IS_ASKED.load(Ordering::Relaxed)
-            && has_a_tenant_to_go()
+            && past_the_mark_for_a_tenant().is_some()
             && !IS_ASKED.swap(true, Ordering::SeqCst);
         if is_new {
             watchdog::wake();
@@ -1342,7 +1345,7 @@ pub(crate) mod tests {
             pretend(A_TENANT_GOES + 64 * PIECE);
             // The system allows many more. Then `malloc` is no reason for a tenant to go.
             mappings::so_many_more_fit(65 * mappings::FOR_A_PIECE as isize);
-            assert!(!has_a_tenant_to_go());
+            assert_eq!(past_the_mark_for_a_tenant(), None);
             mappings::so_many_more_fit(300);
             assert_eq!(mappings::earlier(), 0);
         }
