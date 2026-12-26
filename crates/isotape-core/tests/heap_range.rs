@@ -678,6 +678,21 @@ fn all_others(mib: usize) -> Vec<Actor> {
     others.into()
 }
 
+/// Makes so many arrays of so many numbers, cuts each to a few and keeps them. V8 gives back the end of each, and what follows an array does not
+/// always fit there.
+fn cuts(many: &str, numbers: usize, and: &str) -> String {
+    format!(
+        "const all = [], grows = [];
+        for (let i = 0; i < {many}; i++) {{
+            const it = new Array({numbers}).fill(1.5);
+            it.length = 10;
+            all.push(it);
+            {and}
+        }}
+        return all.length"
+    )
+}
+
 /// Programs that grow without end, each with a `heapMiB` at which its next piece is far more than what is left of its share.
 const GROWS_FAR: [(&str, &str, &[usize]); 5] = [
     (
@@ -2708,6 +2723,49 @@ scenes! {
             }
             new WebAssembly.Module(bytes); return kept.length").end_for_good();
         assert_eq!(end, ended("memory"));
+        others.into_iter().for_each(Actor::stop);
+    }
+
+    /// Nobody else needs the rest of the range, so a program can go on there past its share. It stops while there is a place for what it needs to stop.
+    /// So the process goes on, and with it the neighbour.
+    fn a_program_that_leaves_holes_past_its_share_keeps_its_thread() {
+        let neighbour = Actor::start(256 * MIB, "for (;;) { await host.go(); new Array(25 << 20).fill(1.5) }");
+        let mut call = neighbour.waits().unwrap();
+        for (heap, numbers, and) in [
+            (128, 40_000, ""),
+            (64, 40_000, ""),
+            (128, 60_000, ""),
+            (256, 2 << 17, ""),
+            // Its next size can be the piece that is refused. That is a large one.
+            (128, 40_000, "for (let j = 0; j < 1000; j++) grows.push(1.5);"),
+        ] {
+            let program = Actor::start(heap * MIB, &cuts("1e9", numbers, and));
+            assert_eq!(program.end_for_good(), ended("memory"), "{numbers} with {heap} MiB {and}");
+            neighbour.go(call);
+            call = neighbour.waits().unwrap();
+        }
+        neighbour.stop();
+    }
+
+    fn two_that_leave_holes_past_their_shares_keep_their_threads() {
+        let two = [(); 2].map(|()| Actor::start(128 * MIB, &cuts("1e9", 40_000, "")));
+        for program in two {
+            assert_eq!(program.end_for_good(), ended("memory"));
+        }
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// What they keep is within their shares, whatever they had before.
+    fn whoever_cuts_arrays_within_its_share_finishes() {
+        for (many, mib) in [("600", 6), ("60", 100)] {
+            let program = Actor::start(256 * MIB, &cuts(many, mib << 17, ""));
+            assert_eq!(program.end_for_good(), ended(many));
+        }
+        let some_left = "all[i] = new Array(1 << 17).fill(1.5); all[i].length = 50_000;";
+        let program = || Actor::start(128 * MIB, &cuts("150", 10, some_left));
+        assert_eq!(program().end_for_good(), ended("150"));
+        let others = all_others(3584 - 128 - 48);
+        assert_eq!(program().end_for_good(), ended("150"), "beside full shares");
         others.into_iter().for_each(Actor::stop);
     }
 
