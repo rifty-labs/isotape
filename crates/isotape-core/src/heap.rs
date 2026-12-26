@@ -1368,12 +1368,19 @@ impl Share {
 
     /// The program needs `next` on top of the addresses it has. False if they are more than its share and there is
     /// no rest.
+    ///
+    /// Or if the range has no place left for what a [turn](to_stop) gives. A program can leave holes everywhere long before the rest is used up. V8
+    /// does not ask us for a piece that it finds no place for, so its thread would be lost, and a neighbour could lack a place within its share. What
+    /// it gets to stop is not refused for that.
     fn hold(&self, next: usize) -> bool {
         let has = self.known_addresses.get() + self.since.get();
         let more = (has + next).saturating_sub(self.addresses);
         let had = self.more.get();
         if more == had || (next > 0 && more < had) {
             return true;
+        }
+        if next > 0 && !self.account.is_over() && !has_a_place_for(TO_STOP_ALONE) {
+            return false;
         }
         let mut heap = lock();
         let others = heap.taken - had;
@@ -1796,15 +1803,13 @@ static OPEN: [AtomicU64; RANGE_BYTES / BLOCK] = [const { AtomicU64::new(0) }; RA
 /// As many steps as a `u64` has bits.
 const BLOCK: usize = 64 * PIECE;
 
-fn blocks_for_a_place(more: usize) -> usize {
-    (LARGEST_OBJECT + BLOCK)
-        .saturating_add(more)
-        .div_ceil(BLOCK)
+fn blocks_for_a_place(len: usize) -> usize {
+    len.saturating_add(BLOCK).div_ceil(BLOCK)
 }
 
 /// Whether the range would [have a place](has_a_place) if no program had anything. V8 has something in the first block.
 pub(crate) fn can_have_a_place(more: usize) -> bool {
-    blocks_for_a_place(more) < OPEN.len()
+    blocks_for_a_place(LARGEST_OBJECT.saturating_add(more)) < OPEN.len()
 }
 
 /// Whether the range has a place for the largest object there can be, and for `more` beside it.
@@ -1819,7 +1824,12 @@ pub(crate) fn can_have_a_place(more: usize) -> bool {
 ///
 /// `more` can come from a state, and what that says need not be true.
 pub(crate) fn has_a_place(more: usize) -> bool {
-    let needed = blocks_for_a_place(more);
+    has_a_place_for(LARGEST_OBJECT.saturating_add(more))
+}
+
+/// In whole blocks: it can be there and not be seen if it is hardly larger than `len`.
+fn has_a_place_for(len: usize) -> bool {
+    let needed = blocks_for_a_place(len);
     let mut free = 0;
     OPEN.iter().any(|block| {
         free = if block.load(Ordering::SeqCst) == 0 {
@@ -6560,6 +6570,44 @@ pub(crate) mod tests {
         assert!(!program.may_open(100 * MIB));
         assert!(!program.account.is_over());
         leave_nobodys(0);
+        program.refusal.last_try();
+        assert!(program.may_open(100 * MIB));
+        assert!(program.account.is_over());
+    }
+
+    #[test]
+    fn who_goes_past_its_share_leaves_a_place_for_what_a_turn_gives() {
+        if !is_alone("heap::tests::who_goes_past_its_share_leaves_a_place_for_what_a_turn_gives") {
+            return;
+        }
+        let [program, stopped] = [(); 2].map(|()| share(64 * MIB, Held::default()));
+        let steps = TO_STOP_ALONE / PIECE;
+        assert!(has_a_place_for(TO_STOP_ALONE));
+        // Objects can take many addresses and few bytes.
+        let has = |program: &Share, addresses| {
+            finds(program, addresses);
+            program.known_bytes.set(10 * MIB);
+        };
+        has(&program, program.addresses);
+        assert!(program.may_open(PIECE), "nobody needs the rest");
+        for at in (0..OWNERS.len()).step_by(steps) {
+            mark_open(at..at + 1);
+        }
+        assert!(!has_a_place_for(TO_STOP_ALONE));
+        assert!(!program.may_open(PIECE));
+        assert!(!program.account.is_over(), "some of it may be garbage");
+        // What it has already is no reason to stop it.
+        assert!(program.hold(0));
+
+        // The other one has all of its share, and goes on past that if it is told to stop.
+        has(&stopped, stopped.addresses - PIECE);
+        assert!(stopped.may_open(PIECE));
+        assert!(!stopped.may_open(PIECE));
+        stopped.account.stop();
+        assert!(stopped.may_open(PIECE));
+
+        // The turn is for the place itself.
+        program.gets_room_to_stop(0, false);
         program.refusal.last_try();
         assert!(program.may_open(100 * MIB));
         assert!(program.account.is_over());
