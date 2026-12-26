@@ -708,6 +708,35 @@ const GROWS_FAR: [(&str, &str, &[usize]); 5] = [
     ),
 ];
 
+/// The program keeps arrays of so many numbers for ever, in a loop where V8 does not look for a stop.
+fn grows_no_further_than_its_turn(heap: usize, numbers: usize) {
+    let before = isotape_core::heap_range().1;
+    let hostile = Actor::of(program(heap * MIB, &format!("const all = [];
+        const take = turns => {{ for (let i = 0; i < turns; i++) all.push(new Array({numbers}).fill(1.5)) }};
+        for (let i = 0; i < 20; i++) {{ take(50); all.length = 0 }}
+        take(1e9)")).among_strangers());
+    let is_over = AtomicBool::new(false);
+    let most = std::thread::scope(|threads| {
+        let watches = threads.spawn(|| {
+            let mut most = before;
+            while !is_over.load(Ordering::Relaxed) {
+                most = most.max(isotape_core::heap_range().1);
+                std::thread::yield_now();
+            }
+            most
+        });
+        let end = hostile.end_for_good();
+        is_over.store(true, Ordering::Relaxed);
+        assert_eq!(end.outcome, "memory");
+        watches.join().unwrap()
+    });
+    let (took, share) = ((most - before) / MIB, heap + 48);
+    println!("STOP took {took} of {}", share + 256);
+    assert!(took > share, "it had no turn: {took} MiB");
+    // With what V8 opens for itself.
+    assert!(took <= share + 256 + 32, "{took} MiB");
+}
+
 /// Each of them alone at the end of its share, beside programs that have been promised all the rest.
 fn grows_far_beside_full_shares(what: &str) {
     let (_, code, heaps) = GROWS_FAR.iter().find(|it| it.0 == what).unwrap();
@@ -2602,7 +2631,7 @@ scenes! {
         let is_over = AtomicBool::new(false);
         let most = std::thread::scope(|threads| {
             let watches = threads.spawn(|| {
-                let mut most = 0;
+                let mut most = before;
                 while !is_over.load(Ordering::Relaxed) {
                     most = most.max(isotape_core::heap_range().1);
                     std::thread::yield_now();
@@ -2624,29 +2653,16 @@ scenes! {
     /// V8 does not look for a stop in this loop, and all the rest is free. The program keeps what it takes, and gets no more of it than its turn
     /// gives.
     fn who_goes_on_growing_after_the_stop_gets_no_more_than_its_turn_gives() {
-        let before = isotape_core::heap_range().1;
-        let hostile = Actor::of(program(64 * MIB, "const all = [];
-            const take = turns => { for (let i = 0; i < turns; i++) all.push(new Array(35_000).fill(1.5)) };
-            for (let i = 0; i < 20; i++) { take(50); all.length = 0 }
-            take(1e9)").among_strangers());
-        let is_over = AtomicBool::new(false);
-        let most = std::thread::scope(|threads| {
-            let watches = threads.spawn(|| {
-                let mut most = 0;
-                while !is_over.load(Ordering::Relaxed) {
-                    most = most.max(isotape_core::heap_range().1);
-                    std::thread::yield_now();
-                }
-                most
-            });
-            let end = hostile.end_for_good();
-            is_over.store(true, Ordering::Relaxed);
-            assert_eq!(end.outcome, "memory");
-            watches.join().unwrap()
-        });
-        let took = (most - before) / MIB;
-        // Its share, its turn, and what V8 opens for itself.
-        assert!(took <= 112 + 256 + 32, "{took} MiB");
+        grows_no_further_than_its_turn(64, 35_000);
+    }
+
+    /// The same with arrays that fill their steps.
+    fn who_goes_on_growing_with_full_steps_gets_no_more_than_its_turn_gives() {
+        grows_no_further_than_its_turn(128, 65_500);
+    }
+
+    fn who_goes_on_growing_in_a_large_heap_gets_no_more_than_its_turn_gives() {
+        grows_no_further_than_its_turn(512, 65_500);
     }
 
     /// An array that grows needs its next size in one piece while the old one is there: 113 MiB beside 76 here, and the

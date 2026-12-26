@@ -292,7 +292,8 @@ that starts from an environment can have to wait until a load is over.
 
 In `'shared-process'` runs do not wait while an environment is loaded ahead for another tenant: that has a thread of its
 own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
-the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just
+the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. So does a large one [when a
+program has to go past its part](memory.md#what-does-an-isolate-made-ahead-take). A run that needs the room just
 then waits until it is gone. If other programs go on there, it waits a quarter of a second at most and then [goes to
 another process](#for-room-in-the-heaps-because-of-a-program-that-goes-on).
 

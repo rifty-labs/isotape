@@ -149,8 +149,9 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   48 MiB) on top, once and at most 16 MiB, **but only if that much is free**, with 128 MiB to spare: isotape keeps
   nothing back for it. An array or a `Map` that grows without end can need far more, because its next size is one piece,
   which can be larger than all the program may have. **One program at a time gets that: up to 256 MiB past its part.**
-  Others that need it then [wait for their turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at
-  most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
+  What V8 has open for itself and a small [isolate made ahead](#what-does-an-isolate-made-ahead-take) come off that, 2
+  to 20 MiB. Others that need it then [wait for their
+  turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
   the 512 MiB for all else.
 
   If a program needs more than that, or its turn comes too late, and the other programs have the rest of the 4 GiB, V8
@@ -897,9 +898,10 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
   that is like these two. So runs that always change get none.
 - If runs of both kinds come to a process in turns, one of the two kinds finds its isolate.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full or have no piece
-  of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes. While a program is
-  stopped that [may need the room](#why-did-a-run-end-with-lost), none is made, and one that is there goes: that is so if
-  the parts of all programs leave less than 1 GiB.
+  of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes. While a program
+  that has come to its `heapMiB` has [its turn to go past its part](#why-did-a-run-end-with-lost), none is made whose
+  environment takes more than 16 MiB, and one that is there goes. A smaller one stays, and so does one without an
+  environment.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too.
   Those that wait for a host function or a timer need none. If no other program is at work there, one is made even with
   a single processor. Programs in other processes do not count there. So with a process per tenant one is made on a full
