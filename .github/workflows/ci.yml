@@ -14,6 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Each runner starts with a fresh checkout and throws the build away. Keep file and line numbers
+  # for backtraces, but skip the rest of the debug information and the state for incremental builds.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
   # Cargo.lock does not cover the prebuilt V8, so its hash is pinned here. The `v8` crate's build script downloads the
   # archive that fits the enabled features from where .cargo/config.toml says, and checks it. Another V8 fails the build.
   RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
@@ -90,6 +94,7 @@ jobs:
           docker run --rm --init -u "$(id -u):$(id -g)" \
             -v ~/.rustup:/rustup:ro -v ~/.cargo:/cargo -v "$PWD:/isotape" -w /isotape \
             -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e RUSTY_V8_ARCHIVE_SHA256 \
+            -e CARGO_PROFILE_DEV_DEBUG -e CARGO_INCREMENTAL \
             "$IMAGE" /cargo/bin/cargo test --locked --no-fail-fast -p isotape-sandbox -p isotape-worker
 
   # The newest C library there is, as Debian's unstable has it: a new one makes new system calls too. Glibc 2.41 brought a flag of
@@ -118,6 +123,7 @@ jobs:
           docker run --rm --init -u "$(id -u):$(id -g)" \
             -v ~/.rustup:/rustup:ro -v ~/.cargo:/cargo -v "$PWD:/isotape" -w /isotape \
             -e HOME=/tmp -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e RUSTY_V8_ARCHIVE_SHA256 \
+            -e CARGO_PROFILE_DEV_DEBUG -e CARGO_INCREMENTAL \
             "$IMAGE" /cargo/bin/cargo test --locked --no-fail-fast -p isotape-sandbox -p isotape-worker
 
   typescript:
