@@ -23,7 +23,7 @@ use isotape_protocol::{
 use isotape_sandbox::{Closed, OwnMemory, close_inherited};
 
 use crate::calls::{Calls, Late};
-use crate::end::{end, exit, get_ready, say_lost};
+use crate::end::{end, end_where_it_panics, exit, get_ready, say_lost};
 use crate::outbox::Outbox;
 use crate::turns::{Bell, Turns};
 
@@ -228,11 +228,7 @@ pub fn serve(
 ) -> ! {
     allow_reports();
     get_ready();
-    std::panic::set_hook(Box::new(|panic| {
-        end(&format!(
-            "this is a bug in isotape, please report it: {panic}"
-        ))
-    }));
+    end_where_it_panics();
     // SAFETY: the service gives descriptors 0 and 1 to this process for the protocol, and nothing
     // else here uses them.
     let (input, output) = unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) };

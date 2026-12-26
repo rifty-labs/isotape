@@ -17,6 +17,8 @@ import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { type Asker, Starter } from "../src/starter.ts";
+import { Isotape } from "../src/isotape.ts";
+import type { IsotapeOptions } from "../src/types.ts";
 import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
 import { starters, until, workers } from "./processes.ts";
@@ -367,28 +369,38 @@ const takesMuch = `
   };
 `;
 
-test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", time, async (t) => {
-  const level = join(folder, "short");
-  writeFileSync(level, "2");
-  const starter = withLevel(level);
-  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
-  t.after(() => pool.close(true));
-  const begun = Promise.withResolvers<void>();
-  const wait = () => (begun.resolve(), new Promise<never>(() => {}));
-  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
-  await begun.promise;
-  const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
-  for (const result of await Promise.all([takes, beside])) {
-    assert.ok(result.status === "lost", JSON.stringify(result));
-    assert.match(
-      result.reason,
-      isMac
-        ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
-        : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
-    );
-  }
-  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
-});
+/** The same for a service that asks for memory groups where there can be none. */
+const withoutItsGroups = (level: string) => {
+  const none = `echo '{"gap":"groups","why":"a test says so"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`;
+  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, true);
+};
+
+for (const [groups, starterOf] of [["", withLevel], [", also where memory groups cannot be", withoutItsGroups]] as const) {
+  test(`a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them${groups}`, time, async (t) => {
+    const level = join(folder, "short");
+    writeFileSync(level, "2");
+    const starter = starterOf(level);
+    const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
+    t.after(() => pool.close(true));
+    const begun = Promise.withResolvers<void>();
+    const wait = () => (begun.resolve(), new Promise<never>(() => {}));
+    const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+    await begun.promise;
+    const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
+    for (const result of await Promise.all([takes, beside])) {
+      assert.ok(result.status === "lost", JSON.stringify(result));
+      assert.match(
+        result.reason,
+        isMac
+          ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
+          : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
+      );
+      // Only with memory groups another one can be meant.
+      assert.match(result.reason, / MiB for this process, more than one may have then\. That need not /);
+    }
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  });
+}
 
 test("the file of a worker that is ended for its memory gives its room back, and the next long input has it", { ...time, skip: isMac && "macOS has no such files" }, async (t) => {
   const level = join(folder, "short-with-a-file");
@@ -532,6 +544,21 @@ test("workers run on if the kernel cannot be told to end them first, and a warni
   }
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
   assert.match(warnings[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
+});
+
+test("a service hears that its memory groups have no limit any more, with all of what to do, and a long error of the system is cut", time, async (t) => {
+  const long = "a".repeat(400);
+  const says = ["unlimited", "look", "unlimited"].map((gap) => `echo '{"gap":"${gap}","why":"${long}"}' >&3; `).join("");
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, true));
+  t.after(() => pool.close(true));
+  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_MEMORY_GROUPS", "ISOTAPE_MEMORY_NOT_WATCHED"]);
+  assert.match(warnings[0]!.message, /^The memory groups of isotape's worker processes have no limit any more, .* Why: a{400}\. What to change: docs\/memory\.md, /);
+  assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
 });
 
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
@@ -897,4 +924,40 @@ test("one who throws when the starter has died does not keep the others from hea
     encoding: "utf8",
   });
   assert.deepEqual([stdout, status], ["first\nsecond\n", 0]);
+});
+
+test("who asks for memory groups where there can be none hears once why and where to read on, and who does not ask hears nothing", time, () => {
+  // Below a group of its own that this service has not made, nobody lets it make more. On a Mac there are none at all.
+  const script = `
+    const { Isotape } = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
+    for (let i = 0; i < 2; i++) {
+      const isotape = new Isotape(JSON.parse(process.env.OPTIONS));
+      console.log((await isotape.run({ tenant: "a", code: "export default 1" })).status);
+      await isotape.close();
+    }
+  `;
+  const said = (options: IsotapeOptions, ...flags: string[]) => {
+    const env = { ...process.env, OPTIONS: JSON.stringify(options) };
+    const { stdout, stderr } = spawnSync(process.execPath, [...flags, "--input-type=module", "-e", script], { encoding: "utf8", env });
+    assert.equal(stdout, "ok\nok\n", stderr);
+    return stderr;
+  };
+  const stderr = said({ memoryGroups: true });
+  assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
+  assert.match(stderr, /the system may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
+  // The reason is there to its end, which says what to do. With several of them it is long.
+  assert.match(stderr, isMac ? / Why: macOS has none\. / : / (Podman|for nothing else|hand that down)\. What to change: /);
+  assert.equal(said({ memoryGroups: true }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
+  assert.equal(said({ memoryGroups: false }), "");
+  assert.equal(said({}), "");
+});
+
+test("the example of docs/api.md for memory groups is a file, and runs also where there can be none", time, async (t) => {
+  const file = "../examples/memory-groups.ts";
+  const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
+  assert.ok(read("../../../docs/api.md").includes(`\`\`\`ts\n${read(file)}\`\`\`\n`));
+  const run = t.mock.method(Isotape.prototype, "run");
+  await import(file);
+  const result = await run.mock.calls[0]!.result!;
+  assert.equal(result.status === "ok" && result.value, 42);
 });

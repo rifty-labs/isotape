@@ -28,6 +28,10 @@ const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
 /// pipe is full, and waits then: closing descriptor 0 does not end it.
 const YES: &str = "/usr/bin/yes";
 
+#[cfg(target_os = "linux")]
+#[path = "starter/groups.rs"]
+mod groups;
+
 /// macOS cannot do it in one step. There a starter of another test may get a copy, which closes it at once.
 #[cfg(target_os = "linux")]
 const CLOSES_IN_CHILDREN: libc::c_int = libc::MSG_CMSG_CLOEXEC;
@@ -47,6 +51,8 @@ struct Starter {
     text: Vec<u8>,
     /// What it has said about the memory there is.
     total: Option<u64>,
+    /// Why it can give workers no groups, if it was told to. In most places where these tests run nobody lets it.
+    no_groups: Option<String>,
     /// Arrived, and the line about them not yet read.
     descriptors: Vec<OwnedFd>,
 }
@@ -59,6 +65,11 @@ struct Worker {
 impl Starter {
     fn new(program: &str) -> Self {
         Self::with(program, &[])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_groups(program: &str) -> Self {
+        Self::with(program, &["--groups"])
     }
 
     fn with(program: &str, options: &[&str]) -> Self {
@@ -118,6 +129,7 @@ impl Starter {
             socket: Some(socket),
             text: Vec::new(),
             total: None,
+            no_groups: None,
             descriptors: Vec::new(),
         }
     }
@@ -170,7 +182,7 @@ impl Starter {
         self.orders.as_mut().unwrap().write_all(&order).unwrap();
     }
 
-    /// The next line, but for that about all memory. Empty if the starter closed the socket.
+    /// The next line, but for those about all memory and about groups. Empty if the starter closed the socket.
     fn line(&mut self) -> String {
         loop {
             if let Some(end) = self.text.iter().position(|&byte| byte == b'\n') {
@@ -178,6 +190,11 @@ impl Starter {
                 if let Some(total) = line.strip_prefix(r#"{"total":"#) {
                     let total = total.trim_end().strip_suffix('}').unwrap().parse();
                     assert_eq!(self.total.replace(total.unwrap()), None, "it is said once");
+                    continue;
+                }
+                if let Some(why) = line.strip_prefix(r#"{"gap":"groups","why":""#) {
+                    let why = why.trim_end().strip_suffix(r#""}"#).unwrap().to_owned();
+                    assert_eq!(self.no_groups.replace(why), None, "it is said once");
                     continue;
                 }
                 return line.trim_end().into();

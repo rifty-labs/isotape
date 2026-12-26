@@ -63,14 +63,14 @@ const limitRanges = {
   hostCalls: [64, 1, 1024],
 } satisfies { readonly [name in keyof Limits]-?: readonly number[] };
 
-const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory"];
+const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory", "memoryGroups"];
 const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
 const prepareNames = ["trustedCode", "modules", "limits", "keepReady"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
 /** `mostTenants` and `textRoom` are for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
+export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly memoryGroups: boolean; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -90,7 +90,7 @@ export interface RunRequest {
 
 export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   checkNames(options, "The options of `new Isotape`", "", poolNames);
-  const { placement = "process-per-tenant", keepReady = "auto", cacheDirectory } = options;
+  const { placement = "process-per-tenant", keepReady = "auto", cacheDirectory, memoryGroups = false } = options;
   if (placement !== "process-per-tenant" && placement !== "shared-process") {
     throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
   }
@@ -98,11 +98,13 @@ export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
     throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
   }
+  if (typeof memoryGroups !== "boolean") throw wrong("memoryGroups", memoryGroups, "true or false");
   return {
     shared: placement === "shared-process",
     keepReady,
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
+    memoryGroups,
     ...readNumbers(options, "", { ...poolRanges, maxProcesses: [placesFor(totalmem(), process.constrainedMemory()), 1, MAX_MS] }),
   };
 }
