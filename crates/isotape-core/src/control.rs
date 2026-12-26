@@ -703,8 +703,12 @@ impl Control {
                 self.is_waiting.store(false, Ordering::Relaxed);
                 if !answers.is_empty() {
                     counts::answers_are_handed();
-                    // Out of memory here, the thread would keep the lock.
-                    malloc::uncounted(|| state.answers.append(&mut answers));
+                    if state.answers.is_empty() {
+                        state.answers = answers;
+                    } else {
+                        // Out of memory here, the thread would keep the lock.
+                        malloc::uncounted(|| state.answers.append(&mut answers));
+                    }
                 }
                 continue;
             }
@@ -758,6 +762,7 @@ impl State {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::Cell;
+    use std::sync::atomic::AtomicU32;
 
     use super::*;
     use crate::program::Answer;

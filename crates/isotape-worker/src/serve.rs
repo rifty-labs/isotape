@@ -799,11 +799,11 @@ mod tests {
     use super::*;
     use crate::turns::Holder;
 
-    /// A worker with real pipes, whose reader reads. For good: at the end of the pipe it would end the process.
+    /// A worker with real pipes, whose reader reads. They stay open for good: at the end of one it would end the process.
     struct Played {
         worker: &'static Worker,
         input: ManuallyDrop<PipeWriter>,
-        output: FrameReader<PipeReader>,
+        output: ManuallyDrop<FrameReader<PipeReader>>,
     }
 
     /// Calls again and again, whatever comes back.
@@ -822,7 +822,7 @@ mod tests {
             let mut played = Self {
                 worker,
                 input: ManuallyDrop::new(input),
-                output: FrameReader::new(output),
+                output: ManuallyDrop::new(FrameReader::new(output)),
             };
             played.send(Kind::Hello, 0, &write_hello());
             played
@@ -1127,8 +1127,8 @@ mod tests {
         played.until_it_reads(1, call);
         played.send(Kind::Cancel, 1, &[]);
         played.end_of(1);
-        played.start(1, "export default 1");
-        played.end_of(1);
+        played.start(3, "export default 1");
+        played.end_of(3);
     }
 
     #[test]
@@ -1193,8 +1193,11 @@ mod tests {
             assert_eq!(worker.turns.holder(), Holder::Reader);
             give(&worker, &mut answer(), true);
             assert_eq!(worker.turns.holder(), holder, "{code}");
+            if holder == Holder::Nobody {
+                worker.lock().runs[&1].cancel();
+                said.recv().unwrap();
+            }
         }
-        worker.lock().runs[&1].cancel();
     }
 
     /// The system says only once that a pipe is broken, and the reader is to end the process with the reason.
