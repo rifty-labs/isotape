@@ -501,6 +501,57 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
     service.close().assert_quiet();
 }
 
+/// Alone and beside a program of another tenant, which goes on as if nothing had been. The process stays, whatever the program has done.
+#[test]
+fn tables_that_grow_without_end_end_only_their_program() {
+    let grows = |element: &str, first: &str| {
+        script(&format!(
+            "for (const all = [];;) {{
+               const it = new WebAssembly.Table({{ element: '{element}', initial: {first} }});
+               all.push(it);
+               try {{ for (;;) it.grow(200_000) }} catch {{}}
+             }}"
+        ))
+    };
+    for has_neighbour in [false, true] {
+        let mut command = service::command();
+        command.arg("--shared-process");
+        let mut service = Service::with(command);
+        assert!(matches!(service.next(), Message::Hello));
+        for element in ["anyfunc", "externref"] {
+            for heap_mib in [16, 32, 128] {
+                // In small steps, and as large as one can be in a single one.
+                for first in ["1000", "10_000_000"] {
+                    let what = format!("{element}, {heap_mib} MiB, {first} at first");
+                    eprintln!("{what}");
+                    let beside = has_neighbour.then(|| {
+                        let beside = service.start(&Job {
+                            tenant: 1,
+                            ..waits(
+                                "const all = new WebAssembly.Table({ element: 'anyfunc', initial: 100_000 })",
+                                "all.grow(100_000) + all.length",
+                            )
+                        });
+                        (beside, service.call_of(beside))
+                    });
+                    let ended = service.run(&Job {
+                        tenant: 2,
+                        heap_mib,
+                        ..Job::script(&grows(element, first))
+                    });
+                    assert_eq!(ended.outcome, Outcome::Limit("memory"), "{what}");
+                    if let Some((beside, call)) = beside {
+                        service.answer(&call, &Model::Undefined);
+                        service.end_of(beside).assert_value("300000");
+                    }
+                }
+            }
+        }
+        service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+        service.close().assert_quiet();
+    }
+}
+
 /// `claiming(n)`: a module that has a type for each of `n` functions and no code. V8 looks at it and refuses it. `having(n)`: one that
 /// has the code too, and exports the first as `f`.
 const CLAIMING: &str = "
