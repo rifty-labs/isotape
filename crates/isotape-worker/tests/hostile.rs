@@ -433,36 +433,43 @@ fn no_words_of_a_program_end_the_process() {
 fn nothing_beside_a_lost_program_waits_without_an_end() {
     let mut service = Service::new();
     let busy = compiles_and_holds(20);
-    let start = |service: &mut Service, wall_ms, source: &str| {
-        service.start(&Job {
-            heap_mib: 32,
-            wall_ms,
-            ..Job::script(source)
-        })
-    };
+    let mut runs = Vec::new();
     for _ in 0..4 {
-        start(&mut service, 3000, &busy);
-        start(&mut service, 3000, "while (true) new Uint8Array(1 << 20)");
-        start(
-            &mut service,
-            3000,
+        for source in [
+            &*busy,
+            "while (true) new Uint8Array(1 << 20)",
             "let a; while (true) a = { a: [a?.b, 'x'.repeat(100)] }",
-        );
+        ] {
+            runs.push(service.start(&Job {
+                heap_mib: 32,
+                wall_ms: 3000,
+                host: &["begins"],
+                input: string(source),
+                ..Job::new(
+                    "export default (script, host) => { host.begins(); return (0, eval)(script) }",
+                )
+            }));
+        }
+    }
+    // One that has not begun when the process goes is handed back.
+    for &run in &runs {
+        service.call_of(run);
     }
     // It has to get there, on a busy machine too.
-    let lost = start(&mut service, LONG, "'a'.repeat(2 ** 28).split('')");
+    let lost = service.start(&Job {
+        heap_mib: 32,
+        ..Job::script("'a'.repeat(2 ** 28).split('')")
+    });
     // New isolates, before and after.
-    let mut last = 0;
     for _ in 0..100 {
-        last = service.start(&Job::script("[1, 2].map((n) => n * 2)"));
-        let ended = service.end_of(last);
+        let ended = service.run(&Job::script("[1, 2].map((n) => n * 2)"));
         if ended.outcome == Outcome::NotBegun {
             break;
         }
         ended.assert_value("[2,4]");
     }
     service.end_of(lost).assert_limit("memory");
-    for run in (1..last).filter(|&run| run <= 12) {
+    for run in runs {
         service.end_of(run).assert_limit("wall");
     }
     assert_lost(&service.end(), 1, ARRAY_TOO_LONG);
