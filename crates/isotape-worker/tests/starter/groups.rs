@@ -1,0 +1,633 @@
+//! Memory groups of the workers' own. They need a group that this process may divide, so they run only when asked for:
+//! `crates/isotape-worker/tests/in-groups.sh`. Each has a group to itself, with a limit, in which a copy of this program
+//! plays the service.
+
+use std::os::unix::process::ExitStatusExt;
+use std::sync::OnceLock;
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+const SERVICE: &str = "isotape-service";
+const WORKERS: &str = "isotape-workers";
+/// Says which group is that of the test, in the copy that plays the service.
+const INSIDE: &str = "ISOTAPE_TEST_GROUP";
+
+/// Takes so many MiB in pieces of one, when it is told to, and says so. `hidden` memory counts for no process: the kernel
+/// finds it only in the group. It ends by itself if nobody ends it.
+const TAKES: &str = r#"exec /usr/bin/python3 -I -c '
+import mmap, os, signal
+signal.alarm(60)
+kept = []
+def take(mib, hidden):
+    for _ in range(mib):
+        if hidden:
+            file = os.memfd_create("x")
+            os.write(file, bytes(1 << 20))
+            kept.append(file)
+        else:
+            kept.append(bytearray(b"x") * (1 << 20))
+os.write(1, b"up\n")
+line = b""
+while byte := os.read(0, 1):
+    line += byte
+    if byte == b"\n":
+        mib, hidden = line.split()
+        line = b""
+        take(int(mib), hidden == b"hidden")
+        os.write(1, b"ok\n")
+'"#;
+
+/// The group all tests lie in.
+fn ground() -> &'static Path {
+    static GROUND: OnceLock<PathBuf> = OnceLock::new();
+    GROUND.get_or_init(|| {
+        let own = group_of(std::process::id());
+        let ground = own.parent().unwrap().to_path_buf();
+        fs::write(ground.join("cgroup.subtree_control"), "+memory +pids")
+            .unwrap_or_else(|error| panic!("{}: {error}. Use in-groups.sh", ground.display()));
+        ground
+    })
+}
+
+fn group_of(process: u32) -> PathBuf {
+    let text = fs::read_to_string(format!("/proc/{process}/cgroup")).unwrap();
+    Path::new("/sys/fs/cgroup").join(text.trim().strip_prefix("0::/").unwrap())
+}
+
+/// A group that systemd or a container engine would give a service.
+struct Case {
+    group: PathBuf,
+}
+
+impl Case {
+    fn new(name: &str, mib: u64) -> Self {
+        let group = ground().join(format!("case-{name}-{}", std::process::id()));
+        fs::create_dir(&group).unwrap();
+        fs::write(group.join("memory.max"), (mib * MIB).to_string()).unwrap();
+        let _ = fs::write(group.join("memory.swap.max"), "0");
+        let path = CString::new(group.to_str().unwrap()).unwrap();
+        // SAFETY: the names end with a zero, and the value has one byte.
+        let done = unsafe {
+            let value = c"1".as_ptr().cast();
+            libc::setxattr(path.as_ptr(), c"user.delegate".as_ptr(), value, 1, 0)
+        };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        Self { group }
+    }
+
+    /// The test by the name `name`, in the group, or in the one named `below` in it.
+    fn service(&self, name: &str, below: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let place = self.group.join(below);
+        let entry = place.join("cgroup.procs");
+        command
+            .args([
+                format!("groups::{name}").as_str(),
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(INSIDE, &self.group);
+        let entry = CString::new(entry.to_str().unwrap()).unwrap();
+        // SAFETY: opening and writing are allowed after `fork`, and the path is ready.
+        unsafe {
+            command.pre_exec(move || {
+                let file = libc::open(entry.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                match libc::write(file, c"0".as_ptr().cast(), 1) {
+                    1 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            });
+        }
+        command
+    }
+
+    #[track_caller]
+    fn run(&self, name: &str) {
+        let status = self.service(name, "").status().unwrap();
+        assert!(status.success(), "{status:?}");
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        // From the inside out, and only what is empty: the kernel refuses the rest.
+        for _ in 0..1000 {
+            remove_all(&self.group);
+            if !self.group.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !thread::panicking() {
+            panic!("{} is still in use", self.group.display());
+        }
+    }
+}
+
+fn remove_all(group: &Path) {
+    for child in children(group) {
+        remove_all(&group.join(child));
+    }
+    let _ = fs::remove_dir(group);
+}
+
+fn children(group: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(group)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn processes(group: &Path) -> Vec<u32> {
+    let text = fs::read_to_string(group.join("cgroup.procs")).unwrap();
+    text.lines().map(|line| line.parse().unwrap()).collect()
+}
+
+fn read(path: PathBuf) -> String {
+    let text = fs::read_to_string(&path);
+    let text = text.unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    text.trim().into()
+}
+
+/// The group of the test if this is the copy that plays the service. The first one of the test starts it, and has nothing
+/// else to do.
+fn inside() -> Option<PathBuf> {
+    std::env::var_os(INSIDE).map(PathBuf::from)
+}
+
+fn takes(name: &str) -> String {
+    script(name, TAKES)
+}
+
+/// A worker that takes memory when it is told to.
+fn start_taker(starter: &mut Starter, number: u32) -> Worker {
+    let mut worker = starter.start(number);
+    hear(&mut worker);
+    worker
+}
+
+fn hear(worker: &mut Worker) {
+    worker.waiting("stdout").read_exact(&mut [0; 3]).unwrap();
+}
+
+fn tell(worker: &mut Worker, mib: u64, how: &str) {
+    let line = format!("{mib} {how}\n");
+    worker.waiting("stdin").write_all(line.as_bytes()).unwrap();
+}
+
+fn is_alive(worker: &Worker) -> bool {
+    !matches!(worker.state(), None | Some('Z'))
+}
+
+/// The keeper is a child of the starter by a name of its own.
+fn keeper_of(starter: &Starter) -> u32 {
+    let id = starter.process.id();
+    let children = read(PathBuf::from(format!("/proc/{id}/task/{id}/children")));
+    let is_keeper = |child: &&str| {
+        fs::read_to_string(format!("/proc/{child}/comm"))
+            .is_ok_and(|name| name == "isotape-groups\n")
+    };
+    let keeper = children.split_whitespace().find(is_keeper);
+    keeper.expect("there is one").parse().unwrap()
+}
+
+/// For what another process does soon. In vain it ends by the time limit of the job.
+fn until(what: impl Fn() -> bool) {
+    while !what() {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn each_worker_has_a_group_and_the_service_another() {
+    let Some(group) = inside() else {
+        let case = Case::new("each", 400);
+        return case.run("each_worker_has_a_group_and_the_service_another");
+    };
+    let mut starter = Starter::new(WORKER);
+    let mut workers = [starter.start(1), starter.start(2)];
+    for worker in &mut workers {
+        worker.greets();
+    }
+    assert_eq!(starter.no_groups, None);
+    let service = group.join(SERVICE);
+    for process in [
+        std::process::id(),
+        starter.process.id(),
+        keeper_of(&starter),
+    ] {
+        assert_eq!(group_of(process), service);
+    }
+    assert!(processes(&group).is_empty());
+    let places = workers.each_ref().map(|worker| group_of(worker.id));
+    assert_ne!(places[0], places[1]);
+    for (worker, place) in workers.iter().zip(&places) {
+        assert_eq!(place.parent().unwrap(), group.join(WORKERS));
+        assert_eq!(processes(place), [worker.id]);
+        // It lets a worker have 132 threads, and is to see one with more.
+        assert_eq!(read(place.join("pids.max")), (132 + 16).to_string());
+        assert_eq!(read(place.join("memory.swap.max")), (200 * MIB).to_string());
+        let most: u64 = read(place.join("memory.max")).parse().unwrap();
+        // Half, or what is free but for an eighth. The service and two workers have less than 150 MiB of it.
+        assert!((200 * MIB..=350 * MIB).contains(&most), "{most}");
+    }
+    let all: u64 = read(group.join(WORKERS).join("memory.max"))
+        .parse()
+        .unwrap();
+    assert!(all <= 400 * MIB - 16 * MIB, "{all}");
+    // A program that looks at its own group only, as Node does, sees what it saw before.
+    assert_eq!(read(service.join("memory.max")), (400 * MIB).to_string());
+    // And one that is told its limit anew.
+    fs::write(group.join("memory.max"), (390 * MIB).to_string()).unwrap();
+    until(|| read(service.join("memory.max")) == (390 * MIB).to_string());
+}
+
+/// What a worker could do about its group, before its own lock is on.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_cannot_change_its_group_nor_leave_it() {
+    if inside().is_none() {
+        let case = Case::new("leave", 400);
+        return case.run("a_worker_cannot_change_its_group_nor_leave_it");
+    }
+    // It says what it has open of them, too.
+    let tries = script(
+        "tries",
+        r#"exec 2>&1
+own=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
+for file in memory.max pids.max cgroup.procs ../common/cgroup.procs ../../isotape-service/cgroup.procs; do
+  (echo 0 > "$own/$file") && echo "did $file"
+done
+mkdir "$own/below" && echo "did mkdir"
+ls -l /proc/self/fd | grep cgroup && echo "did keep one"
+echo done
+read line"#,
+    );
+    let mut starter = Starter::new(&tries);
+    let mut worker = starter.start(1);
+    let mut said = String::new();
+    while !said.ends_with("done\n") {
+        let mut byte = [0];
+        worker.waiting("stdout").read_exact(&mut byte).unwrap();
+        said.push(byte[0].into());
+    }
+    fs::remove_file(tries).unwrap();
+    // `mkdir` has its own words for it.
+    assert_eq!(said.matches("Operation not permitted").count(), 5, "{said}");
+    assert!(!said.contains("did "), "{said}");
+}
+
+/// Memory of its own, and such that no number of a process shows. Kubernetes has the kernel end a container as a whole
+/// when it is full, and here only the group of the worker is.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_takes_all_it_can_costs_no_other() {
+    let name = "a_worker_that_takes_all_it_can_costs_no_other";
+    let Some(group) = inside() else {
+        let case = Case::new("takes", 500);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    };
+    let program = takes("takes-all");
+    let mut starter = Starter::new(&program);
+    let mut neighbour = start_taker(&mut starter, 1);
+    // More than the one that hides what it has: the kernel would take this one for the largest.
+    tell(&mut neighbour, 60, "own");
+    hear(&mut neighbour);
+    for (number, how) in [(2, "own"), (3, "hidden"), (4, "own"), (5, "hidden")] {
+        let mut hostile = start_taker(&mut starter, number);
+        tell(&mut hostile, 500, how);
+        // The service goes on taking memory and giving it back.
+        let line = loop {
+            let bytes = vec![1_u8; 8 * MIB as usize];
+            assert_eq!(bytes[number as usize], 1);
+            if wait_for(&starter) {
+                break starter.line();
+            }
+        };
+        let start = format!(r#"{{"ended":{number},"code":null,"signal":9,"#);
+        assert!(line.starts_with(&start), "{how}: {line}");
+        assert!(is_alive(&neighbour), "{how}");
+    }
+    let service = read(group.join(SERVICE).join("memory.events"));
+    assert!(service.contains("oom_kill 0"), "{service}");
+    fs::remove_file(program).unwrap();
+}
+
+/// Whether it has something to say, now or in some milliseconds.
+fn wait_for(starter: &Starter) -> bool {
+    let mut asked = libc::pollfd {
+        fd: starter.socket.as_ref().unwrap().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: there is one.
+    (!starter.text.is_empty()) || unsafe { libc::poll(&raw mut asked, 1, 5) } > 0
+}
+
+/// Then the service hears so, and not only that somebody has ended it.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_fills_its_own_group_is_told_from_others() {
+    if inside().is_none() {
+        let case = Case::new("filled", 1000);
+        return case.run("a_worker_that_fills_its_own_group_is_told_from_others");
+    }
+    let program = takes("fills");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    tell(&mut worker, 1000, "hidden");
+    let line = starter.line();
+    let most = line
+        .strip_prefix(r#"{"ended":1,"code":null,"signal":9,"unasked":true,"filled":"#)
+        .and_then(|rest| rest.strip_suffix('}')?.parse::<u64>().ok());
+    let most = most.unwrap_or_else(|| panic!("{line}"));
+    assert!((500 * MIB..=875 * MIB).contains(&most), "{most}");
+    fs::remove_file(program).unwrap();
+}
+
+/// As without groups: only while less than an eighth is left it may not have more than half.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_may_have_more_than_half_as_long_as_enough_is_left() {
+    if inside().is_none() {
+        let case = Case::new("half", 1000);
+        return case.run("a_worker_may_have_more_than_half_as_long_as_enough_is_left");
+    }
+    let program = takes("half");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    for _ in 0..7 {
+        tell(&mut worker, 100, "own");
+        hear(&mut worker);
+    }
+    // Some looks later it is still there: a second worker comes and goes meanwhile.
+    for number in 2..5 {
+        let other = start_taker(&mut starter, number);
+        starter.order(KILL, number);
+        assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
+        assert!(starter.line().starts_with(r#"{"ended""#));
+        drop(other);
+    }
+    assert!(is_alive(&worker));
+    fs::remove_file(program).unwrap();
+}
+
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn the_group_of_a_worker_goes_with_it_and_all_with_the_service() {
+    let name = "the_group_of_a_worker_goes_with_it_and_all_with_the_service";
+    if let Some(group) = inside() {
+        let mut starter = Starter::new(YES);
+        let all = |count: usize| {
+            let workers = group.join(WORKERS);
+            // One is ready for the next worker, and one is common.
+            until(|| children(&workers).len() == count + 2);
+        };
+        let workers = [1, 2, 3].map(|number| starter.start(number));
+        all(3);
+        starter.order(KILL, 2);
+        all(2);
+        assert!(is_alive(&workers[0]));
+        // As a service that is killed: nothing is dropped.
+        println!("up");
+        // SAFETY: the call has no requirement.
+        unsafe { libc::raise(libc::SIGKILL) };
+    }
+    let case = Case::new("goes", 400);
+    let status = case.service(name, "").status().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    until(|| children(&case.group.join(WORKERS)) == ["common"]);
+    until(|| processes(&case.group.join(SERVICE)).is_empty());
+}
+
+/// Whose group it is, is not for isotape to decide. Nothing is changed then, and workers run as before.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_group_that_somebody_else_may_manage_is_left_alone() {
+    let name = "a_group_that_somebody_else_may_manage_is_left_alone";
+    if let Some(group) = inside() {
+        let before = children(&group);
+        let mut starter = Starter::new(WORKER);
+        starter.start(1).greets();
+        let why = starter.no_groups.take().expect("it says why");
+        assert!(why.contains(&std::env::var("WHY").unwrap()), "{why}");
+        assert_eq!(children(&group), before);
+        assert_eq!(read(group.join("cgroup.subtree_control")), "");
+        assert_eq!(group_of(std::process::id()), group);
+        return;
+    }
+    let check = |case: &Case, why: &str| {
+        let status = case.service(name, "").env("WHY", why).status().unwrap();
+        assert!(status.success(), "{why}: {status:?}");
+    };
+    let case = Case::new("stranger", 400);
+    let mut stranger = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    fs::write(case.group.join("cgroup.procs"), stranger.id().to_string()).unwrap();
+    check(&case, "neither above nor below the service: number ");
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    drop(case);
+
+    let case = Case::new("divided", 400);
+    fs::create_dir(case.group.join("docker")).unwrap();
+    check(&case, "it has a group `docker`");
+    drop(case);
+
+    let case = Case::new("undelegated", 400);
+    case.withdraw();
+    check(
+        &case,
+        "nobody has said that this service may divide its group",
+    );
+}
+
+impl Case {
+    /// Nobody says any longer that the service may divide it. The name of a user's own systemd is in the path of a developer,
+    /// and on a machine of CI root gives the group away by its owner.
+    fn withdraw(&self) {
+        let path = CString::new(self.group.to_str().unwrap()).unwrap();
+        // SAFETY: both names end with a zero.
+        let done = unsafe { libc::removexattr(path.as_ptr(), c"user.delegate".as_ptr()) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    }
+}
+
+/// As `DelegateSubgroup=` of systemd has it: nothing is moved.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_service_that_was_started_in_a_group_below_stays_there() {
+    let name = "a_service_that_was_started_in_a_group_below_stays_there";
+    let Some(group) = inside() else {
+        let case = Case::new("below", 400);
+        fs::create_dir(case.group.join("main")).unwrap();
+        let status = case.service(name, "main").status().unwrap();
+        assert!(status.success(), "{status:?}");
+        return;
+    };
+    let mut starter = Starter::new(WORKER);
+    let mut worker = starter.start(1);
+    worker.greets();
+    assert_eq!(starter.no_groups, None);
+    assert_eq!(group_of(std::process::id()), group.join("main"));
+    assert_eq!(group_of(worker.id).parent().unwrap(), group.join(WORKERS));
+    assert_eq!(children(&group), [WORKERS, "main"]);
+}
+
+/// Several in one service, or in several services of one container.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn starters_that_come_at_the_same_moment_share_and_do_not_need_the_first() {
+    let name = "starters_that_come_at_the_same_moment_share_and_do_not_need_the_first";
+    let Some(group) = inside() else {
+        let case = Case::new("share", 800);
+        return case.run(name);
+    };
+    let mut starters: Vec<Starter> = (0..6).map(|_| Starter::new(WORKER)).collect();
+    for starter in &mut starters {
+        starter.order(START, 1);
+    }
+    let mut workers: Vec<Worker> = starters.iter_mut().map(|one| one.started(1)).collect();
+    for (starter, worker) in starters.iter().zip(&mut workers) {
+        worker.greets();
+        assert_eq!(starter.no_groups, None);
+        assert_eq!(group_of(worker.id).parent().unwrap(), group.join(WORKERS));
+    }
+    let first = starters.remove(0);
+    let keeper = keeper_of(&first);
+    drop(first);
+    until(|| !Path::new(&format!("/proc/{keeper}")).exists());
+    // Those of the others are there, and more can come.
+    for (starter, worker) in starters.iter_mut().zip(&workers[1..]) {
+        assert!(is_alive(worker));
+        let mut next = starter.start(2);
+        next.greets();
+        assert_ne!(group_of(next.id), group.join(WORKERS).join("common"));
+    }
+    assert_eq!(children(&group), [SERVICE, WORKERS]);
+}
+
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once() {
+    let name = "without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once";
+    let Some(group) = inside() else {
+        let case = Case::new("keeper", 400);
+        return case.run(name);
+    };
+    let mut starter = Starter::new(WORKER);
+    let mut first = starter.start(1);
+    first.greets();
+    let keeper = keeper_of(&starter);
+    // SAFETY: it is a child of the starter, which has not waited for it, so the number is its own.
+    assert_eq!(unsafe { libc::kill(keeper as i32, libc::SIGKILL) }, 0);
+    let state = Worker {
+        id: keeper,
+        pipes: BTreeMap::new(),
+    };
+    state.wait_for_end();
+    // One was made ahead, and is still good.
+    starter.order(START, 2);
+    let mut said = Vec::new();
+    let mut workers = Vec::new();
+    for number in 2..5 {
+        if number > 2 {
+            starter.order(START, number);
+        }
+        let mut line = starter.line();
+        if line.starts_with(r#"{"gap":"#) {
+            said.push(line);
+            line = starter.line();
+        }
+        let id = line
+            .split(['"', ':', ',', '}'])
+            .filter_map(|part| part.parse().ok())
+            .nth(1);
+        workers.push(starter.pipes_of(number, id.unwrap()));
+    }
+    assert_eq!(
+        said,
+        [r#"{"gap":"group","why":"the process that makes groups for them has ended"}"#]
+    );
+    let common = group.join(WORKERS).join("common");
+    for worker in &mut workers {
+        worker.greets();
+    }
+    assert_eq!(group_of(workers[2].id), common);
+    assert!(is_alive(&first));
+}
+
+/// Kubernetes lets a pod have 250.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_gets_no_group_shares_one_and_the_next_may_have_one() {
+    let name = "a_worker_that_gets_no_group_shares_one_and_the_next_may_have_one";
+    let Some(group) = inside() else {
+        let case = Case::new("few", 400);
+        // The two that always are, the common one, and two for workers.
+        fs::write(case.group.join("cgroup.max.descendants"), "5").unwrap();
+        return case.run(name);
+    };
+    let mut starter = Starter::new(YES);
+    let own = [starter.start(1), starter.start(2)];
+    starter.order(START, 3);
+    assert_eq!(
+        starter.line(),
+        r#"{"gap":"group","why":"Resource temporarily unavailable (os error 11)"}"#
+    );
+    let shares = starter.started(3);
+    assert_eq!(group_of(shares.id), group.join(WORKERS).join("common"));
+    let place = group_of(own[0].id);
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+    until(|| !place.exists());
+    // The answer that there is none was ready already.
+    let still = starter.start(4);
+    assert_eq!(group_of(still.id), group.join(WORKERS).join("common"));
+}
+
+/// As a program that has broken out would: it starts all the threads it can, and not between two looks either gets more.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_gets_no_more_threads_than_its_group_may_have() {
+    if inside().is_none() {
+        let case = Case::new("threads", 400);
+        return case.run("a_worker_gets_no_more_threads_than_its_group_may_have");
+    }
+    let program = script(
+        "storm",
+        r#"exec /usr/bin/python3 -I -c '
+import os, threading
+threading.stack_size(1 << 16)
+never = threading.Event()
+count = 1
+try:
+    while count < 1000:
+        threading.Thread(target=never.wait, daemon=True).start()
+        count += 1
+except RuntimeError:
+    pass
+os.write(1, b"%d\n" % count)
+os.read(0, 1)
+'"#,
+    );
+    // The first look comes after 125 ms at least. Most times that is time for more than 1000.
+    let mut starter = Starter::new(&program);
+    let _worker = starter.start(1);
+    let line = starter.line();
+    let threads = line
+        .strip_prefix(r#"{"ended":1,"code":null,"signal":9,"threads":"#)
+        .and_then(|rest| rest.strip_suffix('}')?.parse::<u64>().ok());
+    let threads = threads.unwrap_or_else(|| panic!("{line}"));
+    assert!((133..=148).contains(&threads), "{threads}");
+    fs::remove_file(program).unwrap();
+}

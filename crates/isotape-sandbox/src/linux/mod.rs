@@ -1,6 +1,7 @@
 #[path = "x86_64.rs"]
 mod arch;
 mod filter;
+mod landlock;
 mod memory;
 mod names;
 mod report;
@@ -61,6 +62,15 @@ pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<OwnMemory, Unavailable
 pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
     // SAFETY: the contract is the same.
     unsafe { lock(None) }
+}
+
+/// See [`crate::lock_group_keeper`].
+pub(crate) fn lock_group_keeper(folder: RawFd, socket: RawFd) -> Result<(), Unavailable> {
+    let failed = |what| move |error| Unavailable::Setting { what, error };
+    set(libc::PR_SET_DUMPABLE, 0).map_err(failed("PR_SET_DUMPABLE"))?;
+    set(libc::PR_SET_NO_NEW_PRIVS, 1).map_err(failed("PR_SET_NO_NEW_PRIVS"))?;
+    landlock::only_groups_under(folder).map_err(failed("a rule for files (Landlock)"))?;
+    install_filter(&filter::program_of_group_keeper(folder, socket))
 }
 
 /// A worker brings what it reads its own memory by, the starter nothing.

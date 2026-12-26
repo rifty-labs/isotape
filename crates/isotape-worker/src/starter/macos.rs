@@ -1,5 +1,6 @@
 //! What the starter asks this system about a worker, and about its memory.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_int};
 use std::fs;
 use std::io::{self, Read};
@@ -27,6 +28,35 @@ pub fn most_memory() -> io::Result<u64> {
     threads_of(std::process::id()).map_err(of("how many threads a process has"))?;
     is_short_of_memory(None).map_err(of("whether it is short of memory"))?;
     Ok(bytes / 2)
+}
+
+/// Groups with limits of their own, for workers: there are none here. docs/memory.md says so.
+pub enum WorkerGroups {}
+
+pub struct Place {
+    pub entry: fs::File,
+}
+
+impl WorkerGroups {
+    pub fn next(&mut self) -> io::Result<(Place, Option<io::Error>)> {
+        match *self {}
+    }
+
+    pub fn started(&mut self, _: u32, _: Place) {
+        match *self {}
+    }
+
+    pub fn give_back(&mut self, _: Place) {
+        match *self {}
+    }
+
+    pub fn ended(&mut self, _: u32) -> Option<u64> {
+        match *self {}
+    }
+
+    pub fn bound(&mut self, _: &HashMap<u32, u64>) -> io::Result<()> {
+        match *self {}
+    }
 }
 
 /// The machine is all there is here.

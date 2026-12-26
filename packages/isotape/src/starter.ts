@@ -66,8 +66,8 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group"; readonly why: string }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
 /**
@@ -342,12 +342,26 @@ const gaps = {
     "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
     "Use cgroups v2, and let the service see its groups in /sys/fs/cgroup",
 };
+/** What an ordinary container lacks. Apart from the others, and with a code of its own, so that who can live with it can turn it off. */
+const noGroups = {
+  groups:
+    "isotape may not make a memory group for each worker process here, so if memory runs out, Linux may end your service or the runs of other tenants, " +
+    "and not only the process that took too much",
+  group:
+    "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",
+};
 const warned = new Set<string>();
 
 /** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
-function warn(gap: keyof typeof gaps, why: string): void {
+function warn(gap: keyof typeof gaps | keyof typeof noGroups, why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
+  if (gap === "groups" || gap === "group") {
+    process.emitWarning(`${noGroups[gap]}. Why: ${why}. What to change: docs/memory.md, "A memory group for each worker process".`, {
+      code: "ISOTAPE_NO_MEMORY_GROUPS",
+    });
+    return;
+  }
   const what = `${gaps[gap]}. The system says: ${why}. More: docs/api.md, "When memory runs out".`;
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
@@ -364,7 +378,13 @@ function shortOfMemory(bytes: number): string {
 }
 
 /** If the starter has ended it by itself. */
-function whyEnded({ memory, threads, headless }: Extract<Message, { readonly ended: number }>): string | undefined {
+function whyEnded({ memory, threads, headless, filled }: Extract<Message, { readonly ended: number }>): string | undefined {
+  if (filled !== undefined) {
+    return (
+      `It wanted more memory than one process may have here, ${Math.round(filled / 2 ** 20)} MiB, and Linux ended it. No other process was ended for that. ` +
+      "Lower the limits, or `maxRunsPerTenant`, or give the machine or its container more memory: docs/memory.md, \"A memory group for each worker process\"."
+    );
+  }
   if (memory !== undefined) return shortOfMemory(memory);
   const isStrange = "So a program in it has probably broken out of V8.";
   if (threads !== undefined) return `It had ${threads} threads, more than isotape ever starts there. ${isStrange}`;

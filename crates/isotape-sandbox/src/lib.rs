@@ -406,6 +406,28 @@ pub unsafe fn lock_starter(closed: Closed) -> Result<(), Unavailable> {
     unsafe { system::lock_starter() }
 }
 
+/// Locks the process that makes and removes the memory groups (cgroups v2) of workers, until it ends. From then on it can
+/// make folders, remove empty ones and write to files that are there, all of it by paths that begin at `folder`, speak over
+/// `socket`, and take memory. Any other system call ends it at once.
+///
+/// A path can lead out of `folder`, by `..` or by a `/` at its beginning. Landlock refuses that, from Linux 5.13 on, unless it is
+/// turned off. Without it only the caller's care does: it makes its paths from numbers.
+///
+/// Only for Linux: elsewhere there are no such groups, and this function is not there on macOS.
+///
+/// # Errors
+///
+/// As [`lock_down`].
+#[cfg(not(target_os = "macos"))]
+pub fn lock_group_keeper(
+    closed: Closed,
+    folder: BorrowedFd<'_>,
+    socket: BorrowedFd<'_>,
+) -> Result<(), Unavailable> {
+    drop(closed);
+    system::lock_group_keeper(folder.as_raw_fd(), socket.as_raw_fd())
+}
+
 /// Why the process could not be locked down. The text says what the system lacks and what to
 /// do; it is meant for the `ISOTAPE_SANDBOX_UNAVAILABLE` error of the API.
 #[derive(Debug)]

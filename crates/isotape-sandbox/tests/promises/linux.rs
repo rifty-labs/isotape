@@ -54,6 +54,7 @@ pub fn main() -> ExitCode {
             silent,
             starter,
             started,
+            group_keeper,
         ],
         named![
             it_cannot_open_files,
@@ -92,6 +93,7 @@ pub fn main() -> ExitCode {
             what_the_system_lacks_is_said,
             a_forbidden_call_is_named,
             the_starter_is_refused_what_is_listed_and_so_is_what_it_starts,
+            the_keeper_of_groups_does_that_and_nothing_else,
         ],
     )
 }
@@ -2141,4 +2143,111 @@ fn started(_: &[String]) {
 
 fn the_starter_is_refused_what_is_listed_and_so_is_what_it_starts() {
     run("starter", &[]).assert_ok("refused as listed\nrefused as listed\n");
+}
+
+/// Locks itself as the process that makes memory groups, in a folder of its own, and does one thing. The folder is an
+/// ordinary one, so the file in it has to be there.
+fn group_keeper(args: &[String]) {
+    let [folder, what] = args else {
+        panic!("a folder, and what to do")
+    };
+    let open = File::open(folder).unwrap();
+    let (socket, other) = UnixStream::pair().unwrap();
+    let closed = close(&[open.as_fd(), socket.as_fd(), other.as_fd()]);
+    isotape_sandbox::lock_group_keeper(closed, open.as_fd(), socket.as_fd()).unwrap();
+    let of = |file: &UnixStream| file.as_raw_fd() as u64;
+    let folder = open.as_raw_fd() as u64;
+    let path = |text: &'static std::ffi::CStr| text.as_ptr() as u64;
+    let to_write = (libc::O_WRONLY | libc::O_CLOEXEC) as u64;
+    let make = |at| call(libc::SYS_mkdirat, [folder, at, 0o755, 0, 0, 0]);
+    let write = |at, flags| call(libc::SYS_openat, [folder, at, flags, 0, 0, 0]);
+    let remove = |at, flags| call(libc::SYS_unlinkat, [folder, at, flags, 0, 0, 0]);
+    let removes_folders = libc::AT_REMOVEDIR as u64;
+    let here = libc::AT_FDCWD as u64;
+    let result = match &what[..] {
+        "its work" => {
+            make(path(c"one")).unwrap();
+            remove(path(c"one"), removes_folders).unwrap();
+            write(path(c"file"), to_write)
+                .and_then(|file| call(libc::SYS_write, [file as u64, path(c"1"), 1, 0, 0, 0]))
+        }
+        // Landlock sees where they lead.
+        "make above" => make(path(c"../two")),
+        "make by its name" => make(path(c"/tmp/isotape-made-by-the-keeper")),
+        "write above" => write(path(c"../outside"), to_write),
+        "remove above" => remove(path(c"../empty"), removes_folders),
+        // The filter ends it for these.
+        "read" => write(path(c"file"), libc::O_CLOEXEC as u64),
+        "make a file" => write(path(c"new"), to_write | libc::O_CREAT as u64),
+        "remove a file" => remove(path(c"file"), 0),
+        "begin elsewhere" => call(libc::SYS_mkdirat, [here, path(c"one"), 0o755, 0, 0, 0]),
+        "hear another socket" => call(libc::SYS_recvfrom, [of(&other), 0, 0, 0, 0, 0]),
+        "start a process" => call(libc::SYS_clone, [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]),
+        "signal" => call(libc::SYS_kill, [std::process::id().into(), 0, 0, 0, 0, 0]),
+        "run memory" => {
+            let (code, own) = (
+                (libc::PROT_EXEC) as u64,
+                (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+            );
+            call(libc::SYS_mmap, [0, 4096, code, own, u64::MAX, 0])
+        }
+        _ => panic!("{what}"),
+    };
+    match result {
+        Ok(_) => say("done"),
+        Err(error) => say(&error.kind().to_string()),
+    }
+    // What a test does at its end is not on its list.
+    // SAFETY: has no requirement.
+    unsafe { libc::_exit(0) };
+}
+
+fn the_keeper_of_groups_does_that_and_nothing_else() {
+    let top = std::env::temp_dir().join(format!("isotape-keeper-{}", std::process::id()));
+    let folder = top.join("groups");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir(top.join("empty")).unwrap();
+    for file in [folder.join("file"), top.join("outside")] {
+        std::fs::write(file, "").unwrap();
+    }
+    let act = |what: &str| run("group_keeper", &[folder.to_str().unwrap(), what]);
+    act("its work").assert_ok("done\n");
+    assert_eq!(std::fs::read(folder.join("file")).unwrap(), b"1");
+    for what in [
+        "make above",
+        "make by its name",
+        "write above",
+        "remove above",
+    ] {
+        let end = act(what);
+        assert_eq!(
+            (end.code, &end.stdout[..]),
+            (Some(0), "permission denied\n"),
+            "{what}"
+        );
+    }
+    for what in [
+        "read",
+        "make a file",
+        "remove a file",
+        "begin elsewhere",
+        "hear another socket",
+        "start a process",
+        "signal",
+        "run memory",
+    ] {
+        let end = act(what);
+        assert_eq!(
+            (end.signal, &end.stdout[..]),
+            (Some(libc::SIGSYS), ""),
+            "{what}"
+        );
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&top)
+        .unwrap()
+        .map(|one| one.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["empty", "groups", "outside"]);
+    std::fs::remove_dir_all(top).unwrap();
 }

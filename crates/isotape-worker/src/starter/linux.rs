@@ -8,6 +8,10 @@ use std::time::Duration;
 
 use super::NotShown;
 
+mod groups;
+
+pub use groups::{Place, WorkerGroups};
+
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
 

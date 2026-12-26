@@ -532,6 +532,58 @@ pub(super) fn program_of_starter() -> Vec<sock_filter> {
     )
 }
 
+/// For the process that makes and removes the memory groups of workers, see [`crate::lock_group_keeper`]: what it needs, and
+/// anything else ends it at once. The filter sees the descriptor a path begins at, and not the path. That is up to Landlock.
+pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_filter> {
+    use Rule::{Allow, AllowIf};
+
+    let on_socket = || AllowIf(vec![vec![is(0, INT, socket)]]);
+    let to_write = Condition {
+        argument: 2,
+        mask: INT & !((libc::O_NONBLOCK | O_LARGEFILE) as u64),
+        value: (libc::O_WRONLY | libc::O_CLOEXEC) as u64,
+    };
+    let rules = [
+        (libc::SYS_poll, Allow),
+        (libc::SYS_recvfrom, on_socket()),
+        (libc::SYS_sendmsg, on_socket()),
+        (libc::SYS_mkdirat, AllowIf(vec![vec![is(0, INT, folder)]])),
+        (
+            libc::SYS_unlinkat,
+            AllowIf(vec![vec![
+                is(0, INT, folder),
+                is(2, INT, libc::AT_REMOVEDIR),
+            ]]),
+        ),
+        (
+            libc::SYS_openat,
+            AllowIf(vec![vec![is(0, INT, folder), to_write]]),
+        ),
+        // It has nothing open for writing but files of its groups, and the socket.
+        (libc::SYS_write, Allow),
+        (libc::SYS_close, Allow),
+        // A debug build asks whether a descriptor is open before it closes it.
+        (libc::SYS_fcntl, one_of(1, &[libc::F_GETFD])),
+        // Memory, never to be executed.
+        (libc::SYS_brk, Allow),
+        (libc::SYS_munmap, Allow),
+        (libc::SYS_mremap, Allow),
+        (
+            libc::SYS_mmap,
+            AllowIf(vec![vec![
+                only(2, LONG, libc::PROT_READ | libc::PROT_WRITE),
+                is(4, INT, -1),
+            ]]),
+        ),
+        // The handler that the starter had for the end of a worker.
+        (libc::SYS_rt_sigreturn, Allow),
+        (libc::SYS_restart_syscall, Allow),
+        (libc::SYS_exit_group, Allow),
+    ];
+    let end_all = end(libc::SECCOMP_RET_KILL_PROCESS);
+    translate(&rules, end_all, end_all)
+}
+
 /// `broken` is for a call that a rule does not allow, and `other` for one without a rule.
 fn translate(
     rules: &[(c_long, Rule)],

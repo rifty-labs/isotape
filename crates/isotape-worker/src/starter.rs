@@ -110,6 +110,14 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     // SAFETY: this process uses no other descriptors.
     let closed = unsafe { close_inherited(&keep) };
     let first_to_end = system::FirstToEnd::new();
+    // Also before the lock, which refuses to make one. Not where tests stand in for the system: the kernel knows nothing of that.
+    #[cfg(target_os = "linux")]
+    let groups = for_tests.is_empty().then(|| match &most_memory {
+        Ok(most) => system::WorkerGroups::new(parent_id(), most_threads, *most),
+        Err(error) => Err(error.to_string()),
+    });
+    #[cfg(not(target_os = "linux"))]
+    let groups = None;
     // SAFETY: this process has one thread, and uses no environment.
     if let Err(unavailable) = closed.and_then(|closed| unsafe { lock_starter(closed) }) {
         let why = unavailable.to_string();
@@ -124,7 +132,7 @@ pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
-        .bound(first_to_end, most_memory, sees_limits)
+        .bound(first_to_end, most_memory, sees_limits, groups)
         .and_then(|()| starter.work(orders, ended));
     match worked {
         Ok(()) => {
@@ -154,10 +162,14 @@ struct Starter {
     most_threads: u64,
     /// Has the kernel end workers before all others when no memory is left. None if that cannot be.
     first_to_end: Option<system::FirstToEnd>,
+    /// A group for each worker, by which the kernel bounds it. None where the system lets this process make none.
+    groups: Option<system::WorkerGroups>,
     /// The most bytes a worker may have while the machine is short of memory. None as long as the system has not said.
     most_memory: Option<u64>,
     /// What says whether it is, if not the system.
     level: Option<PathBuf>,
+    /// What they had then, as far as their numbers show it.
+    held: HashMap<u32, u64>,
     /// When it last looked how much they have.
     looked: Instant,
     /// And how long after that it looks again.
@@ -203,6 +215,9 @@ struct Order {
     looks: u32,
 }
 
+/// A worker, and the service's ends of its pipes.
+type Started = (Child, [OwnedFd; 3]);
+
 impl Starter {
     fn new(
         program: OsString,
@@ -219,8 +234,10 @@ impl Starter {
             waiting: VecDeque::new(),
             most_threads,
             first_to_end: None,
+            groups: None,
             most_memory: None,
             level,
+            held: HashMap::new(),
             looked: Instant::now(),
             pause: pause(),
             out_of_control: HashMap::new(),
@@ -257,6 +274,7 @@ impl Starter {
         first_to_end: io::Result<system::FirstToEnd>,
         most_memory: io::Result<u64>,
         sees_limits: io::Result<()>,
+        groups: Option<Result<system::WorkerGroups, String>>,
     ) -> Result<(), String> {
         match first_to_end {
             Ok(first_to_end) => {
@@ -280,6 +298,11 @@ impl Starter {
                 }
             }
             Err(error) => self.cannot_look(&error)?,
+        }
+        match groups {
+            Some(Ok(groups)) => self.groups = Some(groups),
+            Some(Err(why)) => self.tell_gap("groups", &io::Error::other(why))?,
+            None => {}
         }
         Ok(())
     }
@@ -384,6 +407,7 @@ impl Starter {
             .as_ref()
             .err()
             .map(|error| io::Error::other(error.to_string()));
+        let mut held_by_each = HashMap::new();
         for (&number, worker) in &mut self.workers {
             // It is on its way out, and the reason for that is known.
             if self.killed_here.contains(&number) {
@@ -418,6 +442,7 @@ impl Starter {
             let Some(bytes) = held.bytes else {
                 continue;
             };
+            held_by_each.insert(number, bytes);
             if most_memory.as_ref().map_or(true, |most| bytes <= *most) {
                 continue;
             }
@@ -435,7 +460,21 @@ impl Starter {
                 }
             }
         }
+        self.held = held_by_each;
+        if let Err(error) = self.bound_groups() {
+            failed.get_or_insert(error);
+        }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Sets what the workers may have by what is left now.
+    fn bound_groups(&mut self) -> io::Result<()> {
+        let Some(groups) = &mut self.groups else {
+            return Ok(());
+        };
+        groups
+            .bound(&self.held)
+            .map_err(|error| io::Error::other(format!("how much the workers may have: {error}")))
     }
 
     fn obey(&mut self, what: u32, number: u32, file: u32) -> Result<(), String> {
@@ -518,19 +557,38 @@ impl Starter {
             ref file,
             ..
         } = order;
+        // Nobody looks while there is no worker, so what they may have may be long out of date, and too little for a start.
+        if self.workers.is_empty() && self.looked.elapsed() > self.pause {
+            self.looked = Instant::now();
+            if let Err(error) = self.bound_groups() {
+                self.cannot_look(&error)?;
+            }
+        }
         // Beside the first worker, and ready about as soon.
         let checker = if self.is_checked {
             None
         } else {
             system::Checker::start(self.checker.as_deref())
         };
-        let first = self.first_to_end.as_ref();
-        let begun = first.map_or(Ok(()), system::FirstToEnd::begin);
-        let spawned = self.spawn(options, file.as_ref());
-        let ended = first.map_or(Ok(()), system::FirstToEnd::end);
+        let begun = (self.first_to_end.as_ref()).map_or(Ok(()), system::FirstToEnd::begin);
+        let (spawned, place, no_group) = self.spawn_in_group(options, file.as_ref());
+        let ended = (self.first_to_end.as_ref()).map_or(Ok(()), system::FirstToEnd::end);
         // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
         if let Err(error) = begun.and(ended) {
             self.tell_gap("end-first", &error)?;
+        }
+        if let Some(error) = no_group {
+            self.tell_gap("group", &error)?;
+        }
+        if let (Some(groups), Some(place)) = (&mut self.groups, place) {
+            match &spawned {
+                Ok(_) => groups.started(number, place),
+                Err(_) => groups.give_back(place),
+            }
+            // While it gets ready. It may be about to take all it can, and what is left has changed since the last look.
+            if let Err(error) = self.bound_groups() {
+                self.cannot_look(&error)?;
+            }
         }
         // Also if there is no worker: the checker has to see its own processes end, and what it says is true for the next one.
         let is_shown = self.hear_checker(checker);
@@ -584,9 +642,44 @@ impl Starter {
         }
     }
 
+    /// Starts a worker in a group of its own if there can be one, and says why if not. In any case it starts.
+    fn spawn_in_group(
+        &mut self,
+        options: &[&str],
+        file: Option<&File>,
+    ) -> (
+        io::Result<Started>,
+        Option<system::Place>,
+        Option<io::Error>,
+    ) {
+        let (place, no_group) = match self.groups.as_mut().map(system::WorkerGroups::next) {
+            None => (None, None),
+            Some(Ok((place, no_group))) => (Some(place), no_group),
+            Some(Err(error)) => (None, Some(error)),
+        };
+        let entry = place.as_ref().map(|place| &place.entry);
+        match self.spawn(options, file, entry) {
+            // Whether the group or the program is at fault shows without the first.
+            Err(error) if entry.is_some() && error.raw_os_error() != Some(libc::EAGAIN) => {
+                let spawned = self.spawn(options, file, None);
+                let no_group = spawned.is_ok().then_some(error);
+                if let (Some(groups), Some(place)) = (&mut self.groups, place) {
+                    groups.give_back(place);
+                }
+                (spawned, None, no_group)
+            }
+            spawned => (spawned, place, no_group),
+        }
+    }
+
     /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
-    /// where a program is started. The worker finds `file` at descriptor 3.
-    fn spawn(&self, options: &[&str], file: Option<&File>) -> io::Result<(Child, [OwnedFd; 3])> {
+    /// where a program is started. The worker finds `file` at descriptor 3. By `entry` it goes into a group.
+    fn spawn(
+        &self,
+        options: &[&str],
+        file: Option<&File>,
+        entry: Option<&File>,
+    ) -> io::Result<Started> {
         // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
         let [input, output, errors] = [
             UnixStream::pair()?,
@@ -604,6 +697,18 @@ impl Starter {
         unsafe {
             command.pre_exec(end_with(std::process::id()));
             command.pre_exec(allow_few_files()?);
+        }
+        // Before it is a program, so that all it ever takes counts there. Zero is whoever writes it.
+        if let Some(entry) = entry {
+            let entry = entry.as_raw_fd();
+            // SAFETY: the function makes one system call, which is allowed after `fork`. `entry` is open until `spawn` has
+            // returned.
+            unsafe {
+                command.pre_exec(move || match libc::write(entry, c"0".as_ptr().cast(), 1) {
+                    1 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                });
+            }
         }
         if let Some(file) = file {
             let number = file.as_raw_fd();
@@ -644,6 +749,8 @@ impl Starter {
             .collect();
         for (number, status) in ended {
             self.workers.remove(&number);
+            self.held.remove(&number);
+            let filled = self.groups.as_mut().and_then(|one| one.ended(number));
             let or_null = |code: Option<i32>| code.map_or("null".into(), |code| code.to_string());
             let (code, signal) = (or_null(status.code()), or_null(status.signal()));
             // One that had ended by itself before it was killed did not end for that.
@@ -652,6 +759,12 @@ impl Starter {
             let more = match self.out_of_control.remove(&number) {
                 Some((what, much)) if was_killed => format!(r#","{what}":{much}"#),
                 // On a Mac that would tell nobody anything: the system ends other programs first there.
+                None if let Some(bytes) = filled
+                    && was_killed
+                    && !was_killed_here =>
+                {
+                    format!(r#","unasked":true,"filled":{bytes}"#)
+                }
                 None if cfg!(target_os = "linux") && was_killed && !was_killed_here => {
                     r#","unasked":true"#.into()
                 }
@@ -805,15 +918,19 @@ fn send(service: &UnixStream, message: &str, descriptor: Option<BorrowedFd<'_>>)
     let line = format!("{message}\n");
     let mut rest = line.as_bytes();
     if let Some(descriptor) = descriptor {
-        rest = &rest[send_with(service, rest, descriptor)?..];
+        rest = &rest[send_with(service, rest, &[descriptor])?..];
     }
     let mut service = service;
     service.write_all(rest)
 }
 
-/// Sends the beginning of `bytes`, at least one, and says how many.
-fn send_with(service: &UnixStream, bytes: &[u8], descriptor: BorrowedFd<'_>) -> io::Result<usize> {
-    const SIZE: u32 = size_of::<libc::c_int>() as u32;
+/// Sends the beginning of `bytes`, at least one, and says how many. The descriptors go with the first of them.
+fn send_with(
+    service: &UnixStream,
+    bytes: &[u8],
+    descriptors: &[BorrowedFd<'_>],
+) -> io::Result<usize> {
+    let size = size_of_val(descriptors) as u32;
     // Aligned as the header in it wants.
     let mut room = [0_u64; 8];
     let mut piece = libc::iovec {
@@ -823,23 +940,26 @@ fn send_with(service: &UnixStream, bytes: &[u8], descriptor: BorrowedFd<'_>) -> 
     // SAFETY: all zeros is a message with nothing in it. `CMSG_SPACE` and `CMSG_LEN` only count.
     let (mut message, space, length) = unsafe {
         let message: libc::msghdr = std::mem::zeroed();
-        (message, libc::CMSG_SPACE(SIZE), libc::CMSG_LEN(SIZE))
+        (message, libc::CMSG_SPACE(size), libc::CMSG_LEN(size))
     };
     assert!(space as usize <= size_of_val(&room));
     message.msg_iov = &raw mut piece;
     message.msg_iovlen = 1;
-    message.msg_control = room.as_mut_ptr().cast();
-    message.msg_controllen = space as _;
-    // SAFETY: `msg_control` has room for one header and one number, as the assertion says, so the first
-    // header and its data are inside.
-    unsafe {
-        let header = libc::CMSG_FIRSTHDR(&raw const message);
-        (*header).cmsg_level = libc::SOL_SOCKET;
-        (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = length as _;
-        libc::CMSG_DATA(header)
-            .cast::<libc::c_int>()
-            .write_unaligned(descriptor.as_raw_fd());
+    if !descriptors.is_empty() {
+        message.msg_control = room.as_mut_ptr().cast();
+        message.msg_controllen = space as _;
+        // SAFETY: `msg_control` has room for one header and all numbers, as the assertion says, so the first
+        // header and its data are inside.
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = length as _;
+            let first = libc::CMSG_DATA(header).cast::<libc::c_int>();
+            for (at, descriptor) in descriptors.iter().enumerate() {
+                first.add(at).write_unaligned(descriptor.as_raw_fd());
+            }
+        }
     }
     loop {
         // SAFETY: `message` points to `piece`, `bytes` and `room`, which live until the call is over.
@@ -955,7 +1075,7 @@ mod tests {
         let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
         let not_now = || io::Error::other("not now");
         starter
-            .bound(Err(not_now()), Err(not_now()), Ok(()))
+            .bound(Err(not_now()), Err(not_now()), Ok(()), None)
             .unwrap();
         assert!(starter.told.contains("look"));
         assert!(starter.looks_again_in().is_none(), "there is no worker");
@@ -1007,7 +1127,9 @@ mod tests {
             let (service, mut hears) = UnixStream::pair().unwrap();
             let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
             let first_to_end = Err(io::Error::other("not now"));
-            starter.bound(first_to_end, Ok(400), sees_limits).unwrap();
+            starter
+                .bound(first_to_end, Ok(400), sees_limits, None)
+                .unwrap();
             assert_eq!(starter.most_memory, Some(400));
             drop(starter);
             let mut said = String::new();
