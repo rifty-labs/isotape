@@ -184,6 +184,7 @@ fn watch() {
             speaks,
             worn_out,
             for_code,
+            for_memory,
             mut next,
         } = found;
         // Reporting takes locks of others, who may be waiting for ours.
@@ -208,6 +209,9 @@ fn watch() {
             run.say_overdue();
         }
         // Without our lock: V8 allocates for an interrupt.
+        for run in for_memory {
+            run.control.ask_to_collect(Instant::now());
+        }
         if let Some(run) = for_code {
             run.control.ask_to_collect(Instant::now());
         }
@@ -262,6 +266,8 @@ struct Found {
     worn_out: Option<WornOut>,
     /// It is to collect its garbage, for the room for machine code.
     for_code: Option<Arc<Running>>,
+    /// They are to collect theirs before they have to stop for what they hold.
+    for_memory: Runs,
     /// When to look again.
     next: Option<Instant>,
 }
@@ -281,9 +287,21 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
     let mut look_at = |at| next = Some(next.map_or(at, |next| at.min(next)));
     let mut stuck = Vec::new();
     let mut overdue = Vec::new();
+    let mut for_memory = Vec::new();
+    // One collection is enough for both.
+    let is_for_code =
+        |run: &Arc<Running>| code.asks.as_ref().is_some_and(|it| Arc::ptr_eq(it, run));
     watched.runs.retain(|run| match run.control.look(now) {
         Look::Later(at) => {
             look_at(at);
+            let control = &run.control;
+            if control.memory.wants()
+                && !control.is_stopped()
+                && control.asked_at().is_none()
+                && !is_for_code(run)
+            {
+                for_memory.push(run.clone());
+            }
             true
         }
         Look::Overdue(at) => {
@@ -308,6 +326,7 @@ fn look_at_all(watched: &mut Watched, looked: Option<Looked>, left: &LeftBy) -> 
         overdue,
         speaks,
         worn_out,
+        for_memory,
         for_code: code.asks,
         next,
     }

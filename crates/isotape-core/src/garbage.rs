@@ -45,7 +45,8 @@ const WORTH: usize = 16 * MIB;
 const LARGEST: usize = 128 * MIB;
 
 /// Size is not all: how long a collection takes goes by what is on the heap too. After one that took longer a program
-/// is not asked any more, also if a later one was quick: so what isotape asks can make it miss that second once. A program that is
+/// is not asked any more, also if a later one was quick: so what isotape asks can make it miss that second once, or more often if it would
+/// [have to stop otherwise](crate::malloc::Account::wants). A program that is
 /// asked collects at least twice. By the clock on the wall, as the grace after a stop: the program also waits for threads of V8.
 const SLOW: Duration = Duration::from_millis(200);
 
@@ -157,7 +158,8 @@ impl Garbage {
         }
     }
 
-    /// Whether a full collection could take so long that the program must not be asked for one, whatever for.
+    /// Whether a full collection could take so long that the program must not be asked for one, unless it would have to stop
+    /// [without](crate::malloc::Account::wants).
     pub(crate) fn may_take_long(&self) -> bool {
         self.heap.load(Ordering::Relaxed) > LARGEST
             || self.longest.load(Ordering::Relaxed) > nanos(SLOW)

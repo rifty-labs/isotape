@@ -87,7 +87,7 @@ impl Watched {
     /// Whether the program holds so much that its run keeps its place until the isolate is gone. To be asked on its thread.
     pub(crate) fn is_large(&self) -> bool {
         let memory = &self.running.control.memory;
-        self.share.counted_with_code() + self.array_buffers.used() + memory.held() >= LARGE
+        self.share.counted_with_code() + self.array_buffers.used() + memory.working() >= LARGE
     }
 
     /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
@@ -437,7 +437,7 @@ unsafe extern "C" fn lower_limit(isolate: v8::UnsafeRawIsolatePtr, data: *mut c_
     watched.lower_limit(&mut isolate);
 }
 
-const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
+pub(crate) const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
 
 const COLLECTIONS: [v8::GCType; 3] = [
     v8::GCType::kGCTypeScavenge,
@@ -547,12 +547,17 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
             is_for_code = false;
             javascript.cannot_collect();
         }
+        let is_for_memory = control.memory.wants();
         // Else V8 has done so of its own accord meanwhile. What it says of machine code is not known then.
-        if is_for_code || control.garbage.worth() > 0 {
+        if is_for_code || is_for_memory || control.garbage.worth() > 0 {
             // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8
             // keeps of ended programs, whoever they were. That can be hundreds of MiB, and this program would pay for it.
             counts::collects_when_asked();
             isolate.low_memory_notification();
+            // Also if only this one did.
+            control
+                .memory
+                .has_collected(control.garbage.may_take_long());
         }
         if is_for_code {
             javascript.has_collected();
