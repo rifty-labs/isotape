@@ -10,7 +10,7 @@ import { faultsOfVersions, REPOSITORY } from "../src/version.ts";
 const WORKER = "@isotape/linux-x64-gnu";
 const COMMIT = "c7c9af8600000000000000000000000000000000";
 const NOTICES = { "THIRD-PARTY-NOTICES.txt": "V8 and ICU", "rust-standard-library.html": "Rust" };
-const DOCUMENTS = { "README.md": "[a](docs/api.md)", LICENSE: "MIT", "docs/api.md": "[a](#limits)", "docs/memory.md": "[a](api.md)", "docs/neighbours.md": "[a](memory.md)" };
+const DOCUMENTS = { "README.md": "[a](#install)", LICENSE: "MIT", "docs/api.md": "[a](#limits)", "docs/memory.md": "[a](api.md)", "docs/neighbours.md": "[a](memory.md)" };
 const main = {
   name: "isotape",
   version: "1.2.3",
@@ -54,7 +54,9 @@ test("the main package has its documents, and no link in them leads to a file th
     assert.equal(faults("isotape", main, rest), `isotape has no ${file}`);
   }
   const linked = { ...DOCUMENTS, "docs/api.md": "[a](../SECURITY.md)" };
-  assert.equal(faults("isotape", main, linked), "docs/api.md of isotape has a link to a file that is not in the package");
+  assert.equal(faults("isotape", main, linked), "docs/api.md of isotape has a link that leads nowhere, or to another version");
+  const relative = { ...DOCUMENTS, "README.md": "[a](docs/api.md)" };
+  assert.equal(faults("isotape", main, relative), "README.md of isotape has a link that leads nowhere, or to another version");
 });
 
 test("no document of a release links to this repository as it is on main, or in another commit", () => {

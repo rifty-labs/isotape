@@ -43,7 +43,7 @@ export function faultsOfPackage(
         wrong.push(`${name} has no ${file}`);
         continue;
       }
-      if (withLinksOutside(text, file, DOCUMENTS, commit) !== text) wrong.push(`${file} of ${name} has a link to a file that is not in the package`);
+      if (withLinksOutside(text, file, DOCUMENTS, commit) !== text) wrong.push(`${file} of ${name} has a link that leads nowhere, or to another version`);
       for (const link of linksToOtherCommits(text, commit)) wrong.push(`${file} of ${name} links to ${link}, and the package is made from ${commit}`);
     }
   } else {

@@ -14,8 +14,9 @@ The two are optional dependencies of the first, in exactly its version. A packag
 package that is missing, of another version, or may not be executed (`ISOTAPE_BROKEN_INSTALL`).
 
 The first has the README and `docs/` that a user needs. A link from them to a file that is not in the package leads
-to that file in the commit the package is made from, so that it fits the version one has. Only `SECURITY.md` is always the
-newest. `release-files.ts` fails on a link to any other place in the files of this repository.
+to that file in the commit the package is made from, so that it fits the version one has. In the README all links to files
+do, because npmjs.com shows it and would lead to the newest file. Only `SECURITY.md` is always the newest.
+`release-files.ts` fails on a link to any other place in the files of this repository.
 
 `packages/packaging` makes them, and publishes nothing.
 
@@ -156,7 +157,8 @@ the protection of `main` in step 3 are done, nothing else, and no name is reserv
 8. On npm, for each of the three packages, under "Publishing access": "Require two-factor authentication and disallow
    tokens". At first npm also takes a token that needs no second factor. The trusted publisher goes on working.
 9. The variable `NPM_PUBLISH` of the repository, with the value `on`. Start `Release` once more: now `hand-in` gives the
-   first version to npm, with provenance, and you approve it. Then a last pull request: the first paragraph of `SECURITY.md`
+   first version to npm, with provenance, and you approve it. Click each link of the README on npmjs.com once. Then a last
+   pull request: the first paragraph of `SECURITY.md`
    says which version gets the fixes, in place of "There is no release of isotape yet", and here and in `release.yml` it no longer says
    that nothing is published, that no name is reserved and that `hand-in` is off. What is marked as not tried or not seen yet
    says what came of it: `npm trust` in step 6, and reading the environment in `hand-in`.

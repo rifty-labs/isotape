@@ -12,7 +12,8 @@ const ALWAYS_NEWEST = ["SECURITY.md"];
 
 /**
  * The text of a document, whose links to files that are not in the package lead to GitHub instead of nowhere: to the
- * files as they were in `commit`, from which the package is made.
+ * files as they were in `commit`, from which the package is made. In the README every link to a file does: npmjs.com shows
+ * it, and makes of a link to a file beside it one to the newest on GitHub.
  */
 export function withLinksOutside(text: string, document: string, packed: readonly string[], commit: string): string {
   // `[a](path#place "title")`, and `[b]: path#place "title"`, which `[a][b]` stands for.
@@ -21,7 +22,7 @@ export function withLinksOutside(text: string, document: string, packed: readonl
     // From the top of the repository. Nothing in a package is found that way.
     const isFromTheTop = path.startsWith("/");
     const file = isFromTheTop ? normalize(path.slice(1)) : join(dirname(document), path);
-    if (packed.includes(file) && !isFromTheTop) return link;
+    if (packed.includes(file) && !isFromTheTop && document !== "README.md") return link;
     if (!existsSync(join(REPOSITORY, file))) throw new Error(`${document} has a link to ${file}, and there is no such file`);
     return `${start}${GITHUB}/${ALWAYS_NEWEST.includes(file) ? "main" : commit}/${file}${place}`;
   });
