@@ -1,4 +1,5 @@
 import { Line } from "./line.ts";
+import { LEAST_HEAP_MIB } from "./options.ts";
 import { Separated } from "./separated.ts";
 import { numberOf } from "./tenant-number.ts";
 
@@ -6,6 +7,8 @@ import { numberOf } from "./tenant-number.ts";
 const HEAP_MIB = 3584;
 /** What V8 may take of it for one run beyond `heapMiB`. */
 const HEAP_MARGIN_MIB = 48;
+/** So many runs at most have room in one process at a time. The starter counts with the same number: `MOST_RUNS` in starter.rs. */
+export const MOST_RUNS_OF_A_PROCESS = Math.floor(HEAP_MIB / (LEAST_HEAP_MIB + HEAP_MARGIN_MIB));
 /** How many tenants a step looks at whose next run has no room in any process of all. Those behind them wait. */
 export const MOST_WITHOUT_ROOM = 100;
 /**

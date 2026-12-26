@@ -452,7 +452,9 @@ An honest worker process has up to 23 threads, one for each run that it may have
 programs that are over are taken down. Those for runs stay for the next ones. As a rule it is far fewer. A program that
 has broken out of V8 can start more. So the [starter](api.md#life-cycle) looks at least four times a second, at moments
 that a program cannot foresee, and ends a worker process with more than 128 threads and 4 for each run: more than 160
-with the defaults, or 256 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
+with the defaults, or 256 with `'shared-process'`. However high you set `maxRuns`, it is never more than 384, because at
+most 64 runs have [room in the heap of a process](#how-are-heaps-counted). Its runs end `'lost'`, and the reason says
+how many it had.
 
 **What stays open.** Between two looks such a program can start as many as the system allows. A start of a process that
 is refused then is tried again for one to two seconds, so as a rule it only takes longer. But if another worker process
