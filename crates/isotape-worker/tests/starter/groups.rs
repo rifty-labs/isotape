@@ -1434,6 +1434,15 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     let mut first = starter.start(1);
     first.greets();
     let keeper = keeper_of(&starter);
+    let state = Worker {
+        id: keeper,
+        pipes: BTreeMap::new(),
+    };
+    // That of the first, that of the process ahead and one more. Then the keeper has done all it was asked for, and sleeps.
+    until(|| {
+        let own = children(&group.join(WORKERS));
+        own.iter().filter(|name| *name != "common").count() == 3 && state.state() == Some('S')
+    });
     // SAFETY: it is a child of the starter, which has not waited for it, so the number is its own.
     let send = |signal| assert_eq!(unsafe { libc::kill(keeper as i32, signal) }, 0);
     let mut said = Vec::new();
@@ -1447,10 +1456,6 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
         said.extend(gap);
     }
     send(libc::SIGKILL);
-    let state = Worker {
-        id: keeper,
-        pipes: BTreeMap::new(),
-    };
     state.wait_for_end();
     // Two were made ahead, and are still good: the next worker is in one.
     for number in numbers {

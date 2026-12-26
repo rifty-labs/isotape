@@ -63,8 +63,10 @@ test("a tenant that fills its process costs no other its run, and the service go
     const host = { wait: () => (begun.resolve(), answer.promise) };
     const beside = isotape.run({ tenant: "neighbour", code: "export default async (_, host) => (await host.wait(), 1)", host });
     await begun.promise;
-    // It takes memory and gives it back all the time, as a service does.
-    const works = setInterval(() => Buffer.alloc(8 * 2 ** 20, 1), 1);
+    // It works all the time, in memory that it keeps. One that leaves garbage may take more between two looks than is kept for it: 8 MiB
+    // each millisecond are more than 100 MiB before V8 collects them. What happens then is in docs/memory.md, and it is not always the same.
+    const memory = Buffer.alloc(8 * 2 ** 20);
+    const works = setInterval(() => memory.fill(1), 1);
     const code = "export default () => Array.from({ length: 100 }, () => new Uint8Array(2 ** 24).fill(1)).length";
     const limits = { buffersMiB: 4000, cpuMs: 20_000, wallMs: 20_000 };
     for (let i = 0; i < 3; i++) {

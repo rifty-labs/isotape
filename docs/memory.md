@@ -1293,7 +1293,9 @@ swap is left.
   because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
   time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
   service that took 200 at once, it ended the service in 3 of 200 tries on the three machines above. Without groups it did in 82 of
-  120 with Linux 7.0, and in none of 80 with 6.8.
+  120 with Linux 7.0, and in none of 80 with 6.8. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer`
+  of 8 MiB each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never
+  ended in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50 (Linux 7.0).
 
 ### Whose runs are lost then, on Linux?
 
