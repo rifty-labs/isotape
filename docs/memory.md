@@ -248,7 +248,8 @@ On top come:
 - answers of host functions that a program has not taken yet, because it computes, up to 4 MiB and one answer for each
   run;
 - the output a run has collected and the values it is sending, up to `2 × (outputBytes + valueBytes)`: arguments can be
-  on their way while the program sends its result, and the message with that has a copy of the output;
+  on their way while the program sends its result, and the message with that has a copy of the output. While a message
+  is copied to a larger place, which takes a moment, the old one is there too, up to `valueBytes` more;
 - the rest of a message whose large `Uint8Array` the program keeps, up to a sixteenth of that;
 - all shared bytes that a process has used, until you have released them and the last run that needs them has ended, so
   for a while the old and the new table if you replace one;

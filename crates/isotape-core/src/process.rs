@@ -1326,7 +1326,7 @@ mod tests {
         }
         let limits = allowed(&Limits::default());
         // A Mac with an Apple chip has figures of its own there.
-        let documented = if cfg!(target_arch = "aarch64") {
+        let documented = if cfg!(target_os = "macos") {
             [(1, 1.8), (8, 6.6), (20, 10.8)]
         } else {
             [(1, 2.0), (8, 6.9), (20, 11.0)]

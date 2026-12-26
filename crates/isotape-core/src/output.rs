@@ -31,8 +31,10 @@ impl SharedOutput {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What it wrote, for the message that says its end. Whatever a program that does not stop writes after that is dropped.
     pub(crate) fn take(&self) -> Output {
         let mut writer = self.lock();
+        writer.room = 0;
         std::mem::take(&mut writer.output)
     }
 
@@ -187,5 +189,16 @@ mod tests {
             assert!(written.truncated && line.is_cut());
             assert_eq!([written.stdout.len(), line.bytes().len()], [LIMIT; 2]);
         }
+    }
+
+    /// Another thread says the end of a program that does not stop. Nobody would ever read what it writes then.
+    #[test]
+    fn what_is_written_after_the_end_was_said_is_not_kept() {
+        let output = SharedOutput::new(1000);
+        output.append(Stream::Out, b"before", true);
+        assert_eq!(output.take().stdout, b"before");
+        output.append(Stream::Out, &[b'x'; 500], true);
+        assert_eq!(output.room(), 0);
+        assert_eq!(output.lock().output.stdout.capacity(), 0);
     }
 }
