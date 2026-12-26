@@ -29,6 +29,12 @@ export interface IsotapeOptions {
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
+  /**
+   * On Linux: gives each worker process a memory group with a limit of its own, so that a full machine or container costs a
+   * worker process and not your service. Needs a system that lets your service do that: if it cannot be done, programs run as without, and your
+   * service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once. Can end a process that would go on without. Default false.
+   */
+  readonly memoryGroups?: boolean;
 }
 
 export interface RunOptions {

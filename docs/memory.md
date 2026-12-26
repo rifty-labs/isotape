@@ -149,12 +149,21 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
 - **A full heap beside others.** When a program is stopped, V8 often needs a few pieces more until the program sees
   that. If all its garbage is collected and that is not enough, it gets a tenth of its part of the heaps (`heapMiB` and
   48 MiB) on top, once and at most 16 MiB, **but only if that much is free**, with 128 MiB to spare: isotape keeps
-  nothing back for it. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) it is part of the 512 MiB
-  for all else. If it is not free, or the program needs more, V8 may not be able to go on, and then the program can only
-  be stopped together with its process, which ends the same way. That can also happen when many programs of a process
-  are stopped at once, even if each got its tenth. The more of the 4 GiB the other programs have, the likelier that is.
-  An array or a `Map` that grows without end can need more at any time, because its next size is one piece, which can be
-  larger than all the program may have.
+  nothing back for it. An array or a `Map` that grows without end can need far more, because its next size is one piece,
+  which can be larger than all the program may have. **One program at a time gets that: up to 256 MiB past its part.**
+  What V8 has open for itself and a small [isolate made ahead](#what-does-an-isolate-made-ahead-take) come off that, 2
+  to 26 MiB. So does what V8 keeps for a moment when other programs collect garbage. isotape has V8 give that back just
+  before the last try, but not if that would have to [wait for the modules of
+  others](neighbours.md#by-functions-of-webassembly-in-shared-process). And if they collect more right then, it can still be too little. In our tests beside programs that
+  did nothing but that, or ended one after the other, it was so about once in a hundred times. Others that need the room then [wait for their
+  turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
+  the 512 MiB for all else.
+
+  If a program needs more than that, or its turn comes too late, and the other programs have the rest of the 4 GiB, V8
+  cannot go on. Then the program can only be stopped together with its process, which ends the same way. In our tests an
+  array of numbers that grows without end needed more with a `heapMiB` of 600 and above, and fifty that grow in turn
+  with 768. A `Map` with 256 and an array with 512 did not. Many that grow in turn can also end so where nobody else needs
+  the room: after a stop V8 gets no higher limit once that would be more than the turn gives.
 - **The machine or the container ran out of memory:** see [below](#what-happens-when-the-machine-runs-out-of-memory).
 - **The process had more [threads](#how-many-processes-and-threads-can-there-be)** than isotape ever starts there.
 - **An environment with large objects can cost a process.** Programs can leave the memory for heaps so full of holes
@@ -468,11 +477,11 @@ with the defaults, or 256 with `'shared-process'`. However high you set `maxRuns
 most 64 runs have [room in the heap of a process](#how-are-heaps-counted). The runs in it end `'lost'`, and the reason
 says how many it had.
 
-**What stays open.** Between two looks such a program can start as many as the system allows. A start of a process that
+**What stays open.** Where a worker process has [a group of its own](#a-memory-group-for-each-worker-process), nothing:
+Linux gives it no more than 16 threads above that number. Elsewhere, between two looks, such a program can start as many as the system allows. A start of a process that
 is refused then is tried again for one to two seconds, so as a rule it only takes longer. But if another worker process
 needs a new thread in that quarter of a second, that process ends and its runs are `'lost'`, or `run` rejects
-`ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each run you give it
-([#183](https://github.com/rifty-labs/isotape/issues/183)).
+`ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each run you give it.
 
 Let the system allow more than isotape can need, and that is the number of threads above which it ends a process, times
 the number of processes there may be: with the defaults and `maxProcesses: 64` 160 × 65, the [spare
@@ -532,8 +541,9 @@ there for the programs of [other tenants](neighbours.md#by-large-strings-and-arr
 to its part does not wait there. It is not stopped because others need these addresses, but in [rare
 cases](#others-had-a-part-in-it) it finds no place among them.
 
-A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free. If not,
-its process may have to end with it: see [A full heap beside others](#why-did-a-run-end-with-lost).
+A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free, and one
+at a time up to 256 MiB. If that is not enough, its process may have to end with it: see [A full heap beside
+others](#why-did-a-run-end-with-lost).
 
 ## When does what a program has dropped go?
 
@@ -965,7 +975,10 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
   that is like these two. So runs that always change get none.
 - If runs of both kinds come to a process in turns, one of the two kinds finds its isolate.
 - It is not made after a program that was stopped, and not if the heaps of the process are nearly full or have no piece
-  of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes.
+  of 1 GiB free. All heaps of a process share 4 GiB. If that is so later, the isolate goes. While a program
+  that has come to its `heapMiB` has [its turn to go past its part](#why-did-a-run-end-with-lost), or waits for
+  it, none is made whose environment takes more than 16 MiB of the heaps, and one that is there goes. A smaller one stays, and so does one without an
+  environment.
 - It is not made while the programs at work in the process need all processors it may use, the next run counted too.
   Those that wait for a host function or a timer need none. If no other program is at work there, one is made even with
   a single processor. Programs in other processes do not count there. So with a process per tenant one is made on a full
@@ -1044,7 +1057,8 @@ keeps it until the process ends or its room is needed.
   service that has nothing left to do and did not call `close()` ends only when that is sent: mostly at once, and after
   some 30 seconds if the process hangs.
 - **When it goes sooner.** With `release()`, once the runs that were called before have ended. And when the programs of
-  its process need the room for their heaps, whoever's they are: it never takes that from a run. Or when two runs in a
+  its process need the room for their heaps, whoever's they are: it never takes that from a run. One of more than 16 MiB
+  goes each time that a program [has to go past its part](#what-does-an-isolate-made-ahead-take). Or when two runs in a
   row came from another environment, or had another `heapMiB` or `buffersMiB`. So in `'shared-process'` it is there less
   often when that process is full. The next is loaded after a run that ends with room enough again. If memory that V8
   keeps of ended programs may be in the way, isotape has V8 give it back first. What all this can cost the other tenants
@@ -1239,7 +1253,8 @@ process are that last resort, and no limit to plan with.
 - The runs in the process resolve `'lost'` (those in a [spare one](api.md#processes-and-keepready) that never was up go
   on in a new process), a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker
   process cannot take the mark back, also not with a program in it that has broken out of V8.
-- **Your service can still end with it.** Linux may look for the next program to end before the memory of the first is
+- **Your service can still end with it.** With [groups of their own](#a-memory-group-for-each-worker-process) for the worker
+  processes that is far rarer. Linux may look for the next program to end before the memory of the first is
   free, and that can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a
   service and two tenants, one of which filled the memory. While the service took new memory all the time, it ended too
   in 3 of 12 tries, and in 5 others the process of the other tenant did. With a little new memory the service stayed in
@@ -1275,6 +1290,175 @@ process are that last resort, and no limit to plan with.
   or hide processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above
   500, or it or its container a limit of cgroups v1. It comes once for each kind, and if you use isotape in several
   threads of Node, once in each. Programs run all the same.
+
+### A memory group for each worker process
+
+Most of what is said above has one cause: your service and all worker processes share one memory limit, so when it is
+reached Linux may end any of them. **With `memoryGroups: true` isotape gives each worker process a memory group (cgroup v2) of its own,
+and all of them together another one.** Then a full machine or container costs worker processes and not your service, and a process that
+takes all it can costs no other. It is an option of [`new Isotape`](api.md#a-limit-around-your-service), off unless you ask for it, because
+[in some cases](#when-can-a-group-end-a-process-that-would-go-on-without) it ends a process that would go on without. Without it nothing of
+this section happens.
+
+What it gives, tried with 500 MiB for a service that takes new memory all the time, a second process with 60 MiB, and one that
+fills all it can. isotape's starter ran them, with small programs in place of the workers, half of the tries with memory of its own and half
+with files in memory:
+
+| | the service ended | the second process ended, where the service did not |
+|---|---|---|
+| without groups, Linux 7.0 | in 18 of 80 | in 48 of 62 |
+| without groups, Linux 6.8 | in 0 of 80 | in 59 of 80 |
+| with groups, Linux 7.0 and 6.8 | in 0 of 160 | in 0 of 160 |
+
+#### When can a group end a process that would go on without?
+
+An honest process that has little can be among them.
+
+- **When less than the last part is left.** All worker processes together end before a limit is full: a thirty-second part of it is kept for your service,
+  16 to 256 MiB. On a machine without swap the machine is such a limit too: 32 MiB of 1 GiB, 128 of 4 GiB, 256 of 8 GiB and more. If other programs
+  leave less than that of it, worker processes end one after the other. Without groups they go on until the
+  machine is full. In a container of 600 MiB without swap, three processes with 560 together: one of
+  them ended in each of 48 tries, and in none of 48 without groups.
+- **When a process takes much at once and little is left.** Until isotape looks again, a process may take half of what is left above that
+  part. So one that grows fast ends while there is still two or three times that part. In a container of 2000 MiB,
+  where 62 are kept, two processes had some 930 each and 126 were left: the one that took 50 more at once ended in 6 of 6 tries, and in none of 6 without
+  groups. A process that starts when your service has grown into the kept part gets nothing beyond what it has, and ends as soon as it needs more.
+- **When one process takes nearly everything,** with one program or several. It ends at 380 MiB instead of 448 in a container with 500, at 820
+  instead of 948 with 1000, and at 1688 instead of 1944 with 2000. That is the eighth that isotape keeps free.
+- **When your service takes much at once** while the worker processes have nearly all. One of them ends for it, and that can
+  be the one of an honest tenant. With 500 MiB, two processes with 190 each and a service that took 200 at once, the process of the second
+  tenant ended in 67 of 80 tries with groups and in 59 of 80 without, on Linux 7.0. The service ended in none with groups, and in 20 without. On Linux 6.8 it
+  was 26 and 34 of 80, and the service stayed in all.
+- **When your service once had very many files open.** Linux keeps the names of files and gives them back when memory is needed, but not of those that are open. isotape
+  only knows how many your service has had open at the same time, connections included, and counts names for so many as taken: up to 40 MiB after more than 16,384, 80 after more than 32,768, and twice as much each time that number doubles. In a
+  container of 500 MiB, with 80 MiB of names and two honest processes that grew to 130 each, one ended in 6 of 6 tries, and in none of 6 without groups
+  ([#445](https://github.com/rifty-labs/isotape/issues/445)).
+- **When a process of your service has much memory that it has marked as free** (`MADV_FREE`, as the allocator jemalloc does in some addons). Linux takes
+  it back when it is needed, and isotape counts it as taken, because Linux does not say which of it is in use again. In a container of 600 MiB with 180 of such memory
+  and two honest processes that grew to 180 each, one ended in 3 of 6 tries, and in none of 6 without groups. Without swap other programs of the machine
+  can bring that about too, and with swap for a process that has more than half of its container.
+- **On a machine with ZFS and without swap,** if it has 8 GiB or less. The cache of ZFS counts as taken there, though it would shrink. We have worked that out and
+  not tried it ([#445](https://github.com/rifty-labs/isotape/issues/445)).
+- **Before Linux 6.16, when a process reads files** at the moment your service takes much, so that the limit falls. Linux
+  counts what it is still reading and cannot give it back yet, and it does not wait. We saw it with Linux 6.8, in 3 of 640 tries with a small program that
+  read 60 MiB, four at a time. Your service hears "often the system does that because no memory is left". Worker processes read no files once they
+  run, so it should be rare. [#439](https://github.com/rifty-labs/isotape/issues/439) has the traces.
+
+The start of a process takes longer too: the first run of a new tenant 13.0 ms instead of 12.5, and those of 16 new tenants at the
+same moment 80 ms instead of 68 (medians, a machine of GitHub with Linux 7.0). A run in a process that is there costs the same.
+
+#### When should you switch it on?
+
+- **Yes, if the end of your service is worse than that of a worker process:** it has connections or work of its own to lose, runs code of
+  strangers, and stands in a container or unit with a memory limit and no swap.
+- **Rather not, if memory is always nearly full,** other programs fill the machine, or your service takes hundreds of MiB at once: give it
+  more room first. Nor if your service has tens of thousands of connections and its container little memory.
+- **Not beside swap.** There it does nothing but warn, see [below](#which-limits-count).
+
+Switch it on for each `Isotape` of a service or for none: the processes of one without it count as part of your service for the others. And let something
+start your service again [in any case](../README.md#before-you-go-live).
+
+#### Who can have them?
+
+Besides the option it takes three things, and hardly anybody has them without a setting: your service may divide its group, Linux may
+move nothing of it to swap, and there is a memory limit around it. A machine without any swap has the last two by itself.
+
+| How your service runs | Groups | What brings them |
+|---|---|---|
+| `docker run --memory 6g` | no: the container may not divide its group, and may use as much swap again | `--memory 6g --memory-swap 6g --security-opt writable-cgroups=true` |
+| Podman, the same | no, for the same two reasons | `--memory 6g --memory-swap 6g --security-opt unmask=/sys/fs/cgroup` |
+| a systemd unit with `MemoryMax=` only | no, for the same two reasons | `Delegate=yes` and `MemorySwapMax=0` |
+| by hand on a machine, with swap or without | no: nobody has said that it may divide its group | the line "by hand" below |
+| a container or unit without a memory limit, on a machine with swap | no: the limit is missing too | the same as above, the limit included |
+| Kubernetes | no: a container may not divide its group. Swap is off, unless somebody has allowed it on the node (`LimitedSwap`), and then a `Guaranteed` pod still uses none | a setting of the node, see below |
+
+On a machine without any swap the first of the three is enough. Swap that lies in memory, such as zram, counts as swap.
+
+#### Which limits count?
+
+A limit counts for the worker processes only if nothing within it can be moved to a disk. On a machine without
+swap that is each one, the machine too. On a machine with swap it is that of your container or unit, if it allows no swap, and of a group around it that
+allows none either. The machine and what is further out do not count: when other programs fill the machine Linux moves theirs to the disk, and nobody of yours has to end. If the
+machine is really full, swap too, all is as without groups. Only the size counts: `MemoryMax=4G` on a machine that has 3.8 GiB is 3.8 GiB, because
+what may not go to the disk has to stand in memory.
+
+Why none beside swap? A full container goes on there, because Linux moves memory to the disk. With groups a process met its limit
+instead: we saw an honest one end in 3 of 24 tries with Linux 7.0, and in none without groups. A service that has to answer fast is better off
+without swap in any case: two tenants that take all they may, and pass no limit, can have much of your service moved to the disk, and
+it becomes slow for as long as they like. isotape looks before it makes the groups, and at each look at the memory after that: if swap is
+switched on later, for the machine or for the container, the limits in which it can be used stop to count at once. If none is left, the groups have none: they stay and protect nobody, and your
+service hears `ISOTAPE_NO_MEMORY_GROUPS`, "have no limit any more". It hears that too from a further `Isotape` that joins such groups.
+
+#### How do you know, and what can you change?
+
+If you asked for groups and have none, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing and what to do
+about it, on a Mac too. Programs run all the same, as without the option. If you can live with that, start Node with
+`--disable-warning=ISOTAPE_NO_MEMORY_GROUPS`.
+
+**What to change:**
+
+- **systemd:** `Delegate=yes`, `MemoryMax=` and `MemorySwapMax=0` in the `[Service]` part of the unit, and no
+  `ProtectControlGroups=yes`. Keep `OOMPolicy=continue`.
+- **Docker, from version 28 on:** `--security-opt writable-cgroups=true`. It lets the container divide its own group, and
+  not change its limits. And `--memory-swap` with the same number as `--memory`: that is no swap.
+- **Podman:** `--security-opt unmask=/sys/fs/cgroup`, and `--memory-swap` as for Docker.
+- **Kubernetes:** the runtime of the node has to allow it. With containerd that is `cgroup_writable = true` for a runtime in
+  its configuration, and a `RuntimeClass` for it, which your pod names; [Google's
+  cloud](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/writable-cgroups) has a setting for it. The container
+  has to run as root: with `runAsUser` it was refused when we tried it, with containerd 2.3.4. A [field of the pod
+  itself](https://www.kubernetes.dev/resources/keps/5474/) is planned.
+- **By hand, on a machine with systemd:**
+  `sudo systemd-run --pty --same-dir --uid="$USER" -p Delegate=yes -p MemoryMax=4G -p MemorySwapMax=0 "$(command -v node)" service.js`.
+
+A unit of a user's own systemd (`systemctl --user`, `systemd-run --user`) gets none, also with `Delegate=yes`: systemd
+does not say there which groups it has handed down (tried with version 255).
+
+**When isotape keeps its hands off,** though it could make groups: if the group has a process that your service neither
+comes from nor has started, if somebody else has made groups in it, or if nobody has said that it is for your service to
+divide. The warning says which. So start one service in a container, and not several beside each other from one script or
+by `node:cluster`: isotape cannot know whose the others are. Several `Isotape` in one service share the groups, and so does
+a service that yours starts. They stay when the first one closes.
+
+#### What does it do to your service?
+
+- **It moves,** with all processes that it comes from and has started, such as `npm` above it, into a group
+  `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
+  of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
+  keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap. After
+  `close()` nobody does: if you raise the limit then, the old one holds for your service until a new `Isotape` with `memoryGroups: true` starts a process.
+- **Two small processes more** for each `Isotape`. `isotape-groups` makes and removes the groups. It ends after the last worker
+  process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
+  `ISOTAPE_NO_MEMORY_GROUPS`. `isotape-next` is in a group already and becomes the next worker process, because Linux takes some
+  10 ms to move one.
+
+#### How much may a worker process have?
+
+Half of all there is, or more as long as an eighth of all stays free. isotape goes by
+that without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the memory is
+made of. All worker processes together may have what your service leaves, but for a thirty-second part of all, 16 to 256 MiB.
+When they come within the same distance of that, each may still take half of what is left until there: so the one that wants
+more ends, and not a larger one beside it. If your service grows into that part, isotape ends the worker process that has most, also one that takes nothing
+more, and the next one only when that did not help. What Linux keeps of files and of their names counts as left here,
+because it gives that back when it is needed. Not the names of what is open, such as sockets: those it
+cannot give back.
+
+#### What else is there to know?
+
+- **The reason tells them apart.** "It wanted more memory than one process may have here now" is about this process alone. "Short of
+  memory" is what isotape says when it has ended one itself, because of your service or because the process had more than half.
+  "Often the system does that because no memory is left" means that all together had too much, though none of them more than
+  it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
+  ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.
+- **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
+  processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
+  what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
+  because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
+  time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
+  service that took 200 at once, it ended the service in 3 of 1320 tries. Without groups it did in 182 of 560 with Linux
+  7.0, and in none of 560 with 6.8. Then it often ends both processes, with groups and without. Garbage counts too, until V8 collects it: a service in Node that made a new `Buffer` of 8 MiB
+  each millisecond had between 19 and 132 MiB. In a container with 700, beside a program that takes all it can, it never ended
+  in 50 tries with groups, and the process of another tenant did in 4. Without groups the service ended in 34 of 50, and that
+  process in 6 of the other 16 (Linux 7.0).
 
 ### Whose runs are lost then, on Linux?
 

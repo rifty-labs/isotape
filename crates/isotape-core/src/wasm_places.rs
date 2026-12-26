@@ -57,7 +57,7 @@ const AHEAD: usize = 8;
 
 /// The same for a module. Before V8 takes its places it can collect 11 times: twice if there is much machine code in the process
 /// (`CollectGarbageOnMemoryPressure`), and if it finds no addresses for this one, twice and then [`MOST_IN_A_ROW`]
-/// (`RetryCustomAllocate`). After that it makes only a few small objects.
+/// (`RetryCustomAllocate`). After that it can still copy a long text of the module to the heap, and what that takes is in [`TO_SPARE`].
 const AHEAD_OF_A_MODULE: usize = 16;
 
 /// `kMaxNumberOfAttempts` of `Heap::CollectAllAvailableGarbage` in V8's `src/heap/heap.cc`.
@@ -379,6 +379,11 @@ pub(crate) fn this_thread_makes_none() {
     }
 }
 
+/// Whether others may have to wait for this thread before they can collect.
+pub(crate) fn this_thread_makes_one() -> bool {
+    IS_MAKING.get()
+}
+
 /// Whether the full collections of this thread are promised already, so that they never wait.
 fn is_paid_ahead() -> bool {
     IS_MAKING.get() || AHEADS.get() > 0
@@ -450,7 +455,20 @@ impl Ahead {
         Self(())
     }
 
-    /// `None` if there is no room now.
+    /// `None` if it would have to wait now.
+    pub(crate) fn without_a_wait() -> Option<Self> {
+        if !is_paid_ahead() {
+            PROMISED.fetch_add(AHEAD, Ordering::SeqCst);
+            if !can_collect() {
+                PROMISED.fetch_sub(AHEAD, Ordering::Release);
+                return None;
+            }
+        }
+        AHEADS.set(AHEADS.get() + 1);
+        Some(Self(()))
+    }
+
+    /// `None` if there is no room now, also if nobody makes a module: for what can stay for long.
     pub(crate) fn if_there_is_room() -> Option<Self> {
         if !is_paid_ahead() {
             let promised = PROMISED.fetch_add(AHEAD, Ordering::SeqCst) + AHEAD;
@@ -727,7 +745,7 @@ mod tests {
     #[cfg(feature = "ptrcomp")]
     use crate::run::tests::{evaluate, running, with_webassembly, with_webassembly_in};
     use crate::run::tests::{is_alone, is_alone_with_flag};
-    use crate::{Lost, Outlet, Program, start};
+    use crate::{Lost, Outlet, Program, start, to_stop};
 
     /// How many threads wait to collect.
     pub(super) static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -1790,6 +1808,124 @@ mod tests {
         });
         assert_eq!(HAVE_WAITED.load(Ordering::SeqCst), waited);
         assert_eq!(promised(), 0);
+    }
+
+    /// The one that has it can stand still before a collection until the module is made. If the module waited for the turn, both would wait for
+    /// nothing.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn who_makes_a_module_does_not_wait_for_the_turn_to_go_past_its_share() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::who_makes_a_module_does_not_wait_for_the_turn_to_go_past_its_share",
+            GC,
+        ) {
+            return;
+        }
+        let module = Call::module(1);
+        leave_room_for(module.opens);
+        let maker = Mine::default();
+        assert_eq!(maker.begin(1, module), Ok(()));
+        let share = || crate::heap::tests::share(64 << 20, crate::heap::Held::default());
+        let has_the_turn = AtomicBool::new(false);
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                let stops = share();
+                stops.gets_room_to_stop(0, false);
+                has_the_turn.store(to_stop::is_taken(), Ordering::SeqCst);
+                collects(1);
+            });
+            until(|| WAITING.load(Ordering::SeqCst) == 1);
+            assert!(has_the_turn.load(Ordering::SeqCst));
+            let makes = share();
+            makes.gets_room_to_stop(0, false);
+            let waits = crate::counts::counts().waits_to_stop;
+            this_thread_makes_none();
+            assert_eq!(waits, 0);
+        });
+        assert!(!to_stop::is_taken());
+        maker.have_returned(1);
+        // It takes the turn if that is free: V8 can make a large object for a module, and whoever stands still waits for the module only.
+        assert_eq!(maker.begin(1, module), Ok(()));
+        let makes = share();
+        makes.gets_room_to_stop(0, false);
+        assert!(to_stop::is_taken());
+        this_thread_makes_none();
+    }
+
+    /// A program gets the turn while another one is inside `call`, and there is room for one more collection. What V8 keeps for nobody comes off the
+    /// turn. To have that back takes an isolate with collections of its own: whether that was done, for a large isolate that went and after the
+    /// collection of the program. It never waits for that, because its time to stop runs.
+    #[cfg(feature = "ptrcomp")]
+    fn has_the_store_emptied_in_its_turn_beside(call: Call) -> [bool; 2] {
+        crate::spare::keep_a_spare(|_| {});
+        let ahead = crate::spare::reserve_for_the_first().unwrap();
+        crate::spare::tests::its_state_is_large();
+        leave_room_for(call.opens + 1);
+        let neighbour = Mine::default();
+        assert_eq!(neighbour.begin(1, call), Ok(()));
+        let is_emptied_in = |act: &mut dyn FnMut()| {
+            let is_empty = std::rc::Rc::new(Cell::new(false));
+            let then = is_empty.clone();
+            crate::heap::tests::when_the_store_is_empty(move || then.set(true));
+            act();
+            assert_eq!(HAVE_WAITED.load(Ordering::SeqCst), 0);
+            is_empty.get()
+        };
+        let is_emptied = thread::scope(|threads| {
+            let stops = threads.spawn(|| {
+                let (running, _hears) = running(2);
+                let mut is_emptied = [false; 2];
+                with_webassembly_in(&running, |scope, _| {
+                    let share = isolate::watched(scope).share.clone();
+                    is_emptied[0] = is_emptied_in(&mut || share.gets_room_to_stop(0, false));
+                    assert!(to_stop::is_taken());
+                    assert!(share.is_full(0));
+                    crate::heap::tests::pretend_open(100 << 20);
+                    is_emptied[1] = is_emptied_in(&mut || {
+                        isolate::guarded(&running, || {
+                            let full = v8::GarbageCollectionType::Full;
+                            scope.request_garbage_collection_for_testing(full);
+                        });
+                    });
+                });
+                is_emptied
+            });
+            until(|| crate::spare::tests::WAITS.load(Ordering::Relaxed) > 0);
+            drop(ahead);
+            stops.join().unwrap()
+        });
+        this_thread_makes_none();
+        is_emptied
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_waits_for_no_module_to_have_more_of_it() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_waits_for_no_module_to_have_more_of_it",
+            GC,
+        ) {
+            return;
+        }
+        let module = Call::module(1);
+        assert_eq!(has_the_store_emptied_in_its_turn_beside(module), [false; 2]);
+    }
+
+    /// A program can stay as long as it likes in the middle of an instance. Nobody has to stand still for that.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_gets_all_of_it_beside_an_instance() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_gets_all_of_it_beside_an_instance",
+            GC,
+        ) {
+            return;
+        }
+        let instance = Call::instance(SMALL);
+        assert_eq!(
+            has_the_store_emptied_in_its_turn_beside(instance),
+            [true; 2]
+        );
     }
 
     /// It could need more collections than there is room for, and programs can have to wait until it is gone.

@@ -27,8 +27,58 @@ pub fn most_memory() -> io::Result<u64> {
     let bytes: u64 = number(c"hw.memsize").map_err(of("how much memory the machine has"))?;
     memory_of(std::process::id()).map_err(of("how much memory a process has"))?;
     threads_of(std::process::id()).map_err(of("how many threads a process has"))?;
-    is_short_of_memory(None).map_err(of("whether it is short of memory"))?;
+    is_short_of_memory(None, false).map_err(of("whether it is short of memory"))?;
     Ok(bytes / 2)
+}
+
+/// Groups with limits of their own, for workers: there are none here. docs/memory.md says so.
+pub enum WorkerGroups {}
+
+pub enum Place {}
+
+#[expect(dead_code, reason = "there are no groups here")]
+pub enum Fullest {
+    Worker(u32, u64),
+    Common(Vec<u32>),
+    Other,
+}
+
+impl WorkerGroups {
+    pub fn new(_: u32, _: u64) -> Result<Self, String> {
+        Err("macOS has none".into())
+    }
+
+    pub fn started(&mut self, _: u32, _: Place) {
+        match *self {}
+    }
+
+    pub fn ended(&mut self, _: u32) -> Option<u64> {
+        match *self {}
+    }
+
+    pub fn bound(&mut self) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub fn has_no_limit(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn is_too_much(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn is_still_too_much(&mut self) -> std::io::Result<bool> {
+        match *self {}
+    }
+
+    pub fn most(&self) -> u64 {
+        match *self {}
+    }
+
+    pub fn fullest(&self) -> io::Result<Fullest> {
+        match *self {}
+    }
 }
 
 /// The machine is all there is here.
@@ -38,7 +88,7 @@ pub fn sees_limits() -> io::Result<()> {
 
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
 /// `stand_in` is a file with the level, for tests.
-pub fn is_short_of_memory(stand_in: Option<&Path>) -> io::Result<bool> {
+pub fn is_short_of_memory(stand_in: Option<&Path>, _: bool) -> io::Result<bool> {
     let level: c_int = match stand_in {
         None => number(LEVEL)?,
         Some(file) => fs::read_to_string(file)?
@@ -303,16 +353,19 @@ mod tests {
     /// Otherwise it would take the rest of them from what the service sends. And the order is refused at once: only `EAGAIN` is
     /// tried again.
     #[test]
+    #[expect(clippy::zombie_processes, reason = "`send_rules` waits for it")]
     fn a_worker_that_does_not_get_all_rules_ends() {
         let (mut ours, _theirs) = UnixStream::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         for size in [1024, 1] {
             while ours.write(&[7; 1024][..size]).is_ok() {}
         }
-        let mut worker = Command::new("/bin/cat")
+        // It ends with its input.
+        let cat = Command::new("/bin/cat")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut worker = super::super::Process::new(cat.id());
         let rules = super::Rules::receive(&[1, 0, 0, 0, 7][..]).unwrap();
         let sent = super::super::send_rules(&rules, &mut worker, &ours);
         assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::ENOBUFS));

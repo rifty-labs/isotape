@@ -16,7 +16,8 @@
 //! - **How many.** One, or one that is being made. So for each run that ends there is at most one more isolate.
 //! - **When it goes.** It has no share of the heap, so it keeps no run from being accepted. It is made only if there is
 //!   room for more than it needs, see [`Room::ahead`], and a place for any large object beside it, see [`heap::has_a_place`]. It is the
-//!   first thing to go when one of the two is gone. One from a state can hold much, so it goes too when no run has come for it for a while, see [`look`], and with the last [`Snapshot`] of its state.
+//!   first thing to go when one of the two is gone. One from a state can hold much, so it goes too when no run has come for it for a while, see [`look`], with the last [`Snapshot`] of its state,
+//!   and if it is large when a program has its [turn](crate::to_stop) to go past its share.
 //!
 //! [`let_go`] is called inside of V8, under its locks. So nothing here allocates, or calls V8, while it has the lock.
 
@@ -194,6 +195,8 @@ struct State {
     place: Place,
     /// Of the isolate that has the place.
     fits: Option<Fits>,
+    /// See [`heap::is_large_ahead`].
+    is_large: bool,
     job: Option<Job>,
     /// No run from a state was accepted since [`look`] looked.
     is_state_seen: bool,
@@ -218,6 +221,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_from_a_state: Last::NONE,
     place: Place::Empty,
     fits: None,
+    is_large: false,
     job: None,
     is_state_seen: false,
     is_spare_seen: false,
@@ -267,6 +271,7 @@ impl State {
     fn reserve(&mut self, Asked { fits, snapshot }: Asked) -> Reserved {
         self.place = Place::Making;
         self.fits = Some(fits);
+        self.is_large = (snapshot.as_ref()).is_some_and(|state| heap::is_large_ahead(state.held()));
         self.is_spare_seen = false;
         Reserved { fits, snapshot }
     }
@@ -314,7 +319,8 @@ impl State {
 /// [`heap_bytes`](crate::Limits::heap_bytes) and [`array_buffer_bytes`](crate::Limits::array_buffer_bytes), and both the same
 /// [`Snapshot`] or none. Runs with a snapshot and runs without count apart there. It serves
 /// one run that is the same in this, of any [tenant](Program::tenant). No program has run in it. While it waits it takes
-/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, or have less than 1 GiB free in one piece.
+/// a thread and, without a snapshot, some 1 to 3 MB. It goes when the heaps of the programs need the room, or have less than 1 GiB free in one piece. One
+/// with a state of more than 16 MiB goes too when a program has to go past its share to stop, however much is free.
 /// A run that finds no room waits until it is gone, but beside programs that go on no longer than for any other room: a quarter of a
 /// second, then it ends with [`Outcome::NoRoom`](isotape_protocol::Outcome::NoRoom).
 ///
@@ -384,6 +390,14 @@ pub(crate) fn keep_none() {
 /// whoever waits for the room hears when the isolate is gone, and does so.
 pub(crate) fn let_go() {
     lock().drop_spare();
+}
+
+/// The same for a program that has its turn to go past its share: a small one is hardly in its way.
+pub(crate) fn let_go_if_large() {
+    let mut state = lock();
+    if state.is_large {
+        state.drop_spare();
+    }
 }
 
 /// Whether it has to go and is not gone yet.
@@ -1207,7 +1221,12 @@ pub(crate) mod tests {
     }
 
     /// How often somebody went to sleep in [`wait_until_it_is_gone`].
-    pub(super) static WAITS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+    /// As if the isolate that is being made had a state that takes much.
+    pub(crate) fn its_state_is_large() {
+        lock().is_large = true;
+    }
 
     fn pretend_one_that_goes() {
         WAITS.store(0, Ordering::Relaxed);

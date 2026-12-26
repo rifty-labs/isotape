@@ -83,6 +83,12 @@ export interface IsotapeOptions {
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
+  /**
+   * On Linux: gives each worker process a memory group with a limit of its own, so that a full machine or container costs a
+   * worker process and not your service. Needs a system that lets your service do that: if it cannot be done, programs run as without, and your
+   * service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once. Can end a process that would go on without. Default false.
+   */
+  readonly memoryGroups?: boolean;
 }
 ```
 
@@ -98,6 +104,8 @@ export interface IsotapeOptions {
   under [Waiting for a place](#waiting-for-a-place).
 - **`maxProcesses`, `keepReady` and `idleProcessMs`** weigh memory against waiting for the start of a process: see
   [Processes and `keepReady`](#processes-and-keepready).
+- **`memoryGroups`** protects your service when memory runs out, on Linux: see [A limit around your
+  service](#a-limit-around-your-service).
 - **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
   [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
   processes.
@@ -973,6 +981,28 @@ has to cover swap too, or they can fill that.
 - **systemd:** `MemoryMax=6G` and `MemorySwapMax=0`.
 - **macOS:** run both in a virtual machine.
 
+**On Linux isotape can divide that limit,** so that a full one costs a worker process and not your service. Each worker process gets a
+memory group of its own then. It is off unless you ask for it:
+
+```ts
+import { Isotape } from 'isotape';
+
+// If the limit around the service is reached, it costs a worker process and not the service.
+await using isotape = new Isotape({ memoryGroups: true });
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  code: 'export default (x) => x * 2',
+  input: 21,
+}); // result.value is 42
+```
+
+- Your system has to let your service do it: `Delegate=yes` for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
+  others](memory.md#a-memory-group-for-each-worker-process). The limit has to allow no swap, as above, or the machine has none.
+- If it cannot be done, on a Mac too, programs run as without, and your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing.
+- It can end a worker process that would go on without. Read [when](memory.md#when-can-a-group-end-a-process-that-would-go-on-without) before you switch it on.
+- Switch it on for each `Isotape` of a service or for none: the worker processes of one without count as part of your service for the others.
+
 An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more than a warning. So look before
 you rely on it: in the container, `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944
 and 0. For systemd the two files are in the folder of the service, such as
@@ -1525,7 +1555,8 @@ points an honest one can cause the same without meaning to.
     code](memory.md#who-gets-the-room-for-machine-code), and up to 50 milliseconds of that also if there is enough,
     while programs of others are about to leave it;
   - runs with more than their part of the heaps [wait for each
-    other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow;
+    other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow, and those
+    that have come to their `heapMiB` for up to 3 seconds;
   - they find no [isolate made ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);
 - keep runs of others [waiting for room](neighbours.md#for-room-in-the-heaps-with-few-processes), if `maxProcesses` is
   below `maxRuns`, and with `maxProcesses: 1` for most of the time;
@@ -1539,9 +1570,9 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 
 - **With a `maxProcesses` below `maxRuns` a run can wait for runs of others to end,** one after another, each up to its
   `wallMs` and [some time more](neighbours.md#for-a-process).
-- **A program that has broken out of V8 is bound by no limit** on memory and processor time. It can use up those of the
-  machine, start threads until [your user may have no more](neighbours.md#by-threads)
-  ([#183](https://github.com/rifty-labs/isotape/issues/183)), and call the functions you gave that process. It can also
+- **A program that has broken out of V8 is bound by no limit** on memory and processor time, but by that of [its group](memory.md#a-memory-group-for-each-worker-process)
+  on memory and threads where it has one. It can use up those of the
+  machine, start threads until [your user may have no more](neighbours.md#by-threads), and call the functions you gave that process. It can also
   reach later runs of the same tenant.
 - **All processes together can take more than the machine has.** Neither [`maxProcesses`](#memory-to-plan-for) nor the
   bound of one process prevents it: put [a limit around your service](#a-limit-around-your-service). Whose runs are lost
@@ -1588,19 +1619,21 @@ resort below can come first. Two things outside the worker process are a last re
 
 - **Linux ends worker processes before every other program,** the largest first, and as a rule your service stays, if
   its own `oom_score_adj` is 0 or less, as is usual. The runs in the process resolve `'lost'`.
-- **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. The
-  reason says "short of memory".
+- **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
+  [memory groups](memory.md#a-memory-group-for-each-worker-process) also the one that has most, if your service needs the
+  last 16 to 256 MiB. The reason says "short of memory".
 
 What you have to know:
 
-- **Your service can still end with it.** We have seen it, on Linux 7.0. So let something start it again: [Before you go
+- **Your service can still end with it.** We have seen it, on Linux 7.0, and far less often with [memory
+  groups](memory.md#a-memory-group-for-each-worker-process). So let something start it again: [Before you go
   live](../README.md#before-you-go-live) has all that to set up.
 - **Which runs are lost may not be fair.** A tenant whose process grows fast, or many tenants together, can cost a
   neighbour with a larger process its runs. To keep one from costing another its runs, give each a service in a
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
-  weaker, and why. It comes by `process.on('warning')`, by default on your service's error output. Programs run all the
-  same.
+  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that you asked for such groups and there are none, or that they have no limit any more, and what to change. They come by
+  `process.on('warning')`, by default on your service's error output. Programs run all the same.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).
 

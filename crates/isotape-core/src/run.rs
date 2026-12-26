@@ -3469,6 +3469,27 @@ pub(crate) mod tests {
         body(scope);
     }
 
+    /// V8 can come to its limit while it loads the state, and there is no program yet that it could interrupt after that.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_begins_without_the_turn_and_with_its_limit() {
+        if !is_alone("run::tests::a_program_begins_without_the_turn_and_with_its_limit") {
+            return;
+        }
+        let (running, _hears) = running(1);
+        let share = running.share().unwrap();
+        let program = Program::new("");
+        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+        v8::scope!(let scope, &mut isolate.isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        share.gets_room_to_stop(0, false);
+        share.lift(64 << 20, 64 << 20);
+        assert!(crate::to_stop::is_taken() && share.is_lifted());
+        isolate::begin(scope);
+        assert!(!crate::to_stop::is_taken() && !share.is_lifted());
+    }
+
     #[cfg(feature = "ptrcomp")]
     thread_local! {
         static OF_THIS_THREAD: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };
@@ -4194,6 +4215,15 @@ pub(crate) mod tests {
                 all.forEach(use => use());
             }; 0";
 
+    /// One piece of machine code of 30 KiB or so for each of `n`.
+    #[cfg(feature = "ptrcomp")]
+    const LARGE: &str = "const large = n => {
+                const it = new RegExp('(?:\\\\p{L}1|\\\\p{Lo}2|\\\\p{ID_Continue}3|\\\\p{Alphabetic}4)'.repeat(n), 'u');
+                const text = '\\u{44f}'.repeat(n * 3);
+                for (let k = 0; k < 3; k++) it.test(text);
+                all.push(() => it.test(text));
+            }; 0";
+
     #[cfg(feature = "ptrcomp")]
     const OTHERS: usize = 5;
 
@@ -4207,6 +4237,33 @@ pub(crate) mod tests {
 
     #[cfg(feature = "ptrcomp")]
     impl Other {
+        /// Returns when it has done `fill`.
+        fn holds(heap_bytes: usize, fill: fn(&mut v8::PinScope<'_, '_>)) -> Self {
+            let (fills, has_filled) = mpsc::channel();
+            let (may_go, goes) = mpsc::channel();
+            let limits = Limits {
+                heap_bytes,
+                ..Limits::default()
+            };
+            let (running, hears) = running_within(&limits, 1);
+            let its = running.clone();
+            let thread = std::thread::spawn(move || {
+                let _hears = hears;
+                in_an_isolate(&its, |scope| {
+                    evaluate(scope, MAKE);
+                    fill(scope);
+                    fills.send(()).unwrap();
+                    goes.recv().unwrap();
+                });
+            });
+            has_filled.recv().unwrap();
+            Self {
+                running,
+                may_go,
+                thread,
+            }
+        }
+
         /// Returns when its isolate is gone. A program waits half a second at most for room, so a test that only lets the others go
         /// at that moment would depend on how busy the machine is.
         fn goes(self) {
@@ -4219,40 +4276,17 @@ pub(crate) mod tests {
     #[cfg(feature = "ptrcomp")]
     fn fill_the_range() -> Vec<Other> {
         // One after the other, so that none of these finds too little room itself.
-        (0..OTHERS)
-            .map(|_| {
-                let (fills, has_filled) = mpsc::channel();
-                let (may_go, goes) = mpsc::channel();
-                let limits = Limits {
-                    heap_bytes: 256 << 20,
-                    ..Limits::default()
-                };
-                let (running, hears) = running_within(&limits, 1);
-                let its = running.clone();
-                let thread = std::thread::spawn(move || {
-                    let _hears = hears;
-                    in_an_isolate(&its, |scope| {
-                        evaluate(scope, MAKE);
-                        for _ in 0..8 {
-                            let left = code::reserved_bytes() - code::open();
-                            if left > 64 << 20 {
-                                evaluate(scope, "make(3550)");
-                            } else if left > 36 << 20 {
-                                evaluate(scope, "make(400)");
-                            }
-                        }
-                        fills.send(()).unwrap();
-                        goes.recv().unwrap();
-                    });
-                });
-                has_filled.recv().unwrap();
-                Other {
-                    running,
-                    may_go,
-                    thread,
+        let fill = |scope: &mut v8::PinScope<'_, '_>| {
+            for _ in 0..8 {
+                let left = code::reserved_bytes() - code::open();
+                if left > 64 << 20 {
+                    evaluate(scope, "make(3550)");
+                } else if left > 36 << 20 {
+                    evaluate(scope, "make(400)");
                 }
-            })
-            .collect()
+            }
+        };
+        (0..OTHERS).map(|_| Other::holds(256 << 20, fill)).collect()
     }
 
     /// The same, and one more that has taken all but a step or two and waits itself. The others go before it.
@@ -4437,6 +4471,40 @@ pub(crate) mod tests {
         assert_eq!(hears.recv().ok(), None);
         // V8 has collected at least twice for that.
         assert_eq!(waited.try_recv(), Ok(1));
+    }
+
+    /// There is enough in all, but in two pieces, and it needs one. So it waits for one that is about to leave.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_finds_no_piece_that_is_large_enough_waits_for_one_that_leaves() {
+        if !is_alone(
+            "run::tests::whoever_finds_no_piece_that_is_large_enough_waits_for_one_that_leaves",
+        ) {
+            return;
+        }
+        let its_piece = Other::holds(1024 << 20, |scope| {
+            evaluate(scope, LARGE);
+            evaluate(scope, "large(1150)");
+        });
+        let mut others = fill_the_range();
+        let large = others.remove(0);
+        its_piece.goes();
+        // Else it would wait in any case.
+        assert!(code::open() <= code::reserved_bytes() / 8 * 7);
+        let (says, waited) = mpsc::channel();
+        let hears = on_a_thread(move |running| {
+            in_an_isolate(running, |scope| {
+                evaluate(scope, MAKE);
+                evaluate(scope, LARGE);
+                goes_soon(&large.running);
+                at_each_look(vec![Box::new(|| ()), Box::new(move || large.goes())]);
+                evaluate(scope, "large(1500)");
+                says.send(WAITS.get()).unwrap();
+            });
+        });
+        assert_eq!(hears.recv().ok(), None);
+        assert_ne!(waited.try_recv(), Ok(0), "it had room");
+        others.into_iter().for_each(Other::goes);
     }
 
     /// V8 has a limit for old objects and machine code, and that is less than `heapMiB`. The room for new ones, also if it is empty, is no reason to

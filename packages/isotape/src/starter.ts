@@ -6,6 +6,7 @@ import { getSystemErrorName } from "node:util";
 import { goByMemory } from "./bytes-file.ts";
 import { NOTE_SHOWN, Note, Patience, printable, reasonOf, STALL_MS } from "./end.ts";
 import { inNoContext, launch } from "./launch.ts";
+import { MAX_ERROR_TEXT } from "./protocol/index.ts";
 
 /**
  * Whom a worker is for: one tenant or setup that waits for it, one tenant that is not there yet, or tenants who do
@@ -66,8 +67,8 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit"; readonly why: string }
-  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited"; readonly why: string }
+  | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
 /**
@@ -79,16 +80,19 @@ export class Starter {
   readonly #binary: string;
   readonly #program: string;
   readonly #runs: number;
+  readonly #groups: boolean;
   #process: StarterProcess | undefined;
 
   /**
    * `binary` is the program of isotape, and `program` what it starts: the same but in tests. `runs` is how many one worker
-   * may have at a time. The starter ends one that has more threads than these can need.
+   * may have at a time. The starter ends one that has more threads than these can need. With
+   * `groups` it gives each worker a memory group, or says why it cannot.
    */
-  constructor(binary: string, program = binary, runs = 32) {
+  constructor(binary: string, program = binary, runs = 32, groups = false) {
     this.#binary = binary;
     this.#program = program;
     this.#runs = runs;
+    this.#groups = groups;
   }
 
   /**
@@ -98,7 +102,7 @@ export class Starter {
    */
   start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
-    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs));
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#groups));
     return this.#process.start(whom, asker, file);
   }
 
@@ -137,6 +141,8 @@ interface Entry {
 class StarterProcess {
   readonly #process: ChildProcess;
   readonly #program: string;
+  /** Whether it gives workers memory groups, as far as it has said. */
+  #groups: boolean;
   readonly #askers = new Map<number, Entry>();
   #last = 0;
   /** When the orders were given that it has not answered, the oldest first. By the worker, one to kill it with a minus. */
@@ -152,9 +158,10 @@ class StarterProcess {
   isGone = false;
   givesFiles = false;
 
-  constructor(binary: string, program: string, runs: number) {
+  constructor(binary: string, program: string, runs: number, groups: boolean) {
     this.#program = program;
-    const child = (this.#process = launch(binary, ["start", program, String(runs)], ["pipe", "ignore", "pipe", "ipc"]));
+    this.#groups = groups;
+    const child = (this.#process = launch(binary, ["start", program, String(runs), ...(groups ? ["--groups"] : [])], ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -238,12 +245,15 @@ class StarterProcess {
     } else if ("ended" in message) {
       const { ended, code, signal, unasked } = message;
       const { asker, pipes } = this.#take(ended);
-      if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message), unasked);
+      if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message, this.#groups), unasked);
       asker.failed(NO_ROOM, undefined);
     } else if ("total" in message) {
       goByMemory(message.total);
     } else if ("gap" in message) {
-      warn(message.gap, printable(message.why));
+      const { gap, why } = message;
+      if (gap === "groups") this.#groups = false;
+      // Of groups whole: it ends with what to do.
+      warn(gap, isOfGroups(gap) ? printable(why, MAX_ERROR_TEXT) : printable(why));
     } else if ("unavailable" in message) {
       // Its end follows.
       this.#unavailable = message.unavailable;
@@ -343,30 +353,54 @@ const gaps = {
     "Your service may have a memory limit that isotape does not go by. It goes by the memory of the whole machine, so a worker process may fill what the service and its workers may have together. " +
     "Use cgroups v2, and let the service see its groups in /sys/fs/cgroup",
 };
+/** Only for who has asked for groups. Apart from the others, and with a code of its own: an ordinary container lacks what they need. */
+const noGroups = {
+  groups:
+    "isotape makes no memory groups for its worker processes here, so if memory runs out, the system may end your service or the runs of other tenants, " +
+    "and not only the process that took too much",
+  unlimited:
+    "The memory groups of isotape's worker processes have no limit any more, so if memory runs out, the system may end your service or the runs of other tenants, " +
+    "and not only the process that took too much",
+  group:
+    "isotape could not make a memory group for a worker process, so that one shares a group with others: if memory runs out, Linux may end any of them",
+};
+const isOfGroups = (gap: keyof typeof gaps | keyof typeof noGroups): gap is keyof typeof noGroups => gap in noGroups;
 const warned = new Set<string>();
 
 /** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
-function warn(gap: keyof typeof gaps, why: string): void {
+function warn(gap: keyof typeof gaps | keyof typeof noGroups, why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
+  if (isOfGroups(gap)) {
+    process.emitWarning(`${noGroups[gap]}. Why: ${why}. What to change: docs/memory.md, "A memory group for each worker process".`, {
+      code: "ISOTAPE_NO_MEMORY_GROUPS",
+    });
+    return;
+  }
   const what = `${gaps[gap]}. The system says: ${why}. More: docs/api.md, "When memory runs out".`;
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
 
 /** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
-function shortOfMemory(bytes: number): string {
+function shortOfMemory(bytes: number, inGroups: boolean): string {
   const isMac = process.platform === "darwin";
   return (
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
-    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${inGroups ? ", or the most of all worker processes" : ""}. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );
 }
 
-/** If the starter has ended it by itself. */
-function whyEnded({ memory, threads, headless }: Extract<Message, { readonly ended: number }>): string | undefined {
-  if (memory !== undefined) return shortOfMemory(memory);
+/** If the starter has ended it by itself. `inGroups`: whether workers have memory groups. */
+function whyEnded({ memory, threads, headless, filled }: Extract<Message, { readonly ended: number }>, inGroups: boolean): string | undefined {
+  if (filled !== undefined) {
+    return (
+      `It wanted more memory than one process may have here now, ${Math.round(filled / 2 ** 20)} MiB, and Linux ended it. No other process was ended for that. ` +
+      "Lower the limits, or `maxRunsPerTenant`, or give the machine or its container more memory: docs/memory.md, \"A memory group for each worker process\"."
+    );
+  }
+  if (memory !== undefined) return shortOfMemory(memory, inGroups);
   const isStrange = "So a program in it has probably broken out of V8.";
   if (threads !== undefined) return `It had ${threads} threads, more than isotape ever starts there. ${isStrange}`;
   if (headless !== undefined) return `Its first thread had ended and others went on, which isotape never does. ${isStrange}`;

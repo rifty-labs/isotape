@@ -422,6 +422,11 @@ pub(crate) fn is_enough_for_all() -> bool {
     open() <= ENOUGH_FOR_ALL
 }
 
+/// Whether V8 may find no room for the next piece.
+pub(crate) fn is_short() -> bool {
+    open() > MARK
+}
+
 /// Bytes of addresses that programs have in the range.
 pub(crate) fn open() -> usize {
     OPEN.load(Ordering::Acquire) % ROOM
@@ -503,7 +508,13 @@ impl Code {
         self.asked.store(NOT_ASKED, Ordering::Relaxed);
     }
 
-    /// For tests: as if it had more than there may be.
+    /// For tests: as if it had all that there may be.
+    #[cfg(test)]
+    pub(crate) fn fill_to_the_mark_for_tests(&self) {
+        self.set(MARK);
+    }
+
+    /// For tests: as if it had more than that.
     #[cfg(test)]
     pub(crate) fn fill_for_tests(&self) {
         self.set(MARK + PIECE);

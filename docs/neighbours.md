@@ -30,8 +30,9 @@ tenants,** and gets around most of what is said here. So bound how many names on
 but for its turn in `maxRuns`. With fewer processes it can wait for one run after another, each up to its `wallMs` and
 [some time more](#for-a-process). Waiting before the program begins is in `usage.waitedMs` and counts against no limit.
 A `signal` ends it, with [one exception](#for-an-isolate-made-ahead). A program at work can have to wait too, and that
-counts for its `wallMs`: for [the garbage of others](#by-large-strings-and-arrays-in-shared-process), for [room for
-machine code](memory.md#who-gets-the-room-for-machine-code), and past 5 seconds for [an isolate made
+counts for its `wallMs`: for [the garbage of others, or its turn once it has come to its
+`heapMiB`](#by-large-strings-and-arrays-in-shared-process), for [room for machine
+code](memory.md#who-gets-the-room-for-machine-code), and past 5 seconds for [an isolate made
 ahead](#for-an-isolate-made-ahead).
 
 ### In the line for a place
@@ -291,7 +292,8 @@ that starts from an environment can have to wait until a load is over.
 
 In `'shared-process'` runs do not wait while an environment is loaded ahead for another tenant: that has a thread of its
 own, and begins only if every run that isotape can still accept there has its room beside it. There is one exception. If
-the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. A run that needs the room just
+the heaps run short of room, or have no piece of 1 GiB free, the isolate made ahead goes. So does a large one [when a
+program has to go past its part](memory.md#what-does-an-isolate-made-ahead-take). A run that needs the room just
 then waits until it is gone. If other programs go on there, it waits a quarter of a second at most and then [goes to
 another process](#for-room-in-the-heaps-because-of-a-program-that-goes-on).
 
@@ -470,17 +472,20 @@ rare. Should a tenant in `'shared-process'` find a way to bring this about, then
 
 When the machine or the container runs out of memory, worker processes end, and those of a neighbour can be among them,
 also in the default placement. Which ones: [on Linux](memory.md#whose-runs-are-lost-then-on-linux), [on a
-Mac](memory.md#on-a-mac).
+Mac](memory.md#on-a-mac). On Linux [a memory group for each worker
+process](memory.md#a-memory-group-for-each-worker-process) keeps one that takes all it can from costing others theirs. It is an
+option, off unless you ask for it, and not every container allows it.
 
 ### By threads
 
 The [starter](api.md#life-cycle) looks at least four times a second how many threads each worker process has, and ends
 one that has [more than isotape ever starts](memory.md#how-many-processes-and-threads-can-there-be). A program that has
-broken out of V8 can start more. **What stays open:** between two looks such a program can start as many as the system
-allows. A start of a process that is refused then is tried again for one to two seconds, so as a rule it only takes
+broken out of V8 can start more. With [a group for each worker
+process](memory.md#a-memory-group-for-each-worker-process), Linux gives it only a few more. **What stays open without
+one:** between two looks such a program can start as many as the system allows. A start of a process that is refused then is tried again for one to two seconds, so as a rule it only takes
 longer. But if another worker process needs a new thread in that quarter of a second, that process ends and its runs are
 `'lost'`, or `run` rejects `ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each
-run you give it ([#183](https://github.com/rifty-labs/isotape/issues/183)).
+run you give it.
 
 What to allow is under [How many processes and threads can there
 be?](memory.md#how-many-processes-and-threads-can-there-be)
@@ -700,6 +705,39 @@ as told under [Programs that do not stop](api.md#programs-that-do-not-stop). But
 second that it has to stop, its process is [given up](memory.md#why-did-a-run-end-with-lost) with it, and the other runs
 in it have 10 seconds to finish, but for [some cases](#by-programs-that-work-together). A program within its part never
 waits for this.
+
+**A program that has come to its `heapMiB` can wait too, for 3 seconds at most in all.** To stop an array or a `Map`
+that grows, V8 can need [up to 256 MiB past its part](memory.md#why-did-a-run-end-with-lost) for a moment, and there is
+room for one such program at a time. If another one has its turn, the next one waits before it is told to stop. In our
+tests, on a machine that had other work too, one turn took less than a second, and most took less than 0.3. Many programs
+need two. Of eight that came to it at once the last waited for about 2 seconds, and with much other work two or three
+waited their whole 3. All were stopped, and none cost its process.
+
+- **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
+  another one wait for one of them, not for all. We let one tenant have eight such programs at work all the time, and
+  another one start its own beside them, twelve times: none of those waited for more than 0.3 seconds.
+- **The wait counts for `wallMs`,** not for `cpuMs`. It is over once the program is told to stop, by its `signal` or by
+  a limit. An array or a `Map` that grows and is stopped while it waits can cost its process, because V8 does not get
+  what it asked for.
+- **If its turn does not come in time,** it goes on and gets what is free then. If that is too little, its process ends
+  with it, as it would without the wait.
+- **A program that has its turn and does not stop** keeps the turn and what it has taken until its process ends for it,
+  as for any [program that does not stop](#by-a-program-that-does-not-stop). The others in the process that need a turn
+  meanwhile wait their 3 seconds. So a hostile tenant can cost those that wait these 3 seconds, and the process that
+  they were in.
+- **If the process is at [its bound](api.md#a-whole-process-has-a-bound) just then,** what a program takes in its turn can
+  bring it past that. Then the others in it can [end at once](#by-the-memory-of-the-process), with `'process-memory'`,
+  instead of after the 10 seconds that they have when a process ends for a program that it cannot stop.
+- **Near the end of V8's table of WebAssembly functions** the two waits can come one after the other: 3 seconds for the
+  turn and then up to 5 for [the modules of others](#by-functions-of-webassembly-in-shared-process). If modules are still
+  being made at the next collection, it can wait there again. A program that has its turn can stand there too. The
+  3 seconds count for its `wallMs`. Of the waits for modules, up to 5 seconds in all do not.
+  A program that is making a module takes the turn if it is free, but does not wait for it.
+- **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part, but for one
+  case. If V8 finds no place for an object or for machine code because of the holes that others have left, it says no
+  more than for a full heap, and such a program can wait here as well.
+
+**In the default placement** only runs of the same tenant can wait for each other here.
 
 ### By your event loop
 

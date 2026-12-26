@@ -344,7 +344,8 @@ test("a run that is lost with its process says what the process was lost to", ti
   const { held, run } = open(t);
   const names = Array.from({ length: 26_000 }, (_, i) => `export { x${i + 1} as x${i} } from 'names';`);
   const ways: Record<string, Partial<RunOptions>> = {
-    "out-of-memory": { code: "export default () => 'a'.repeat(2 ** 28).replace(/a/g, 'bb')" },
+    // V8 needs all 768 MiB in one piece. A program that asks for less may be stopped, and not lost.
+    "out-of-memory": { code: "export default () => '\\u0400'.repeat(3 * 2 ** 27).indexOf('b')" },
     "array-too-long": { code: "export default () => 'a'.repeat(2 ** 28).split('')" },
     "stack-full": { code: "import { x0 } from 'names'", modules: { names: `${names.join("")}export let x26000` } },
     // Processor time, or on a busy machine it could be stopped before it gets there.
