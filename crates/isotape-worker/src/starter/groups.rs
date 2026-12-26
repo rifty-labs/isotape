@@ -19,13 +19,13 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::super::{plain, send_with, wait};
-use super::{Groups, Memory, memory, own_groups};
+use super::{Groups, Memory, group_by, groups, limit_in, machine_by, own_groups};
 
 const SERVICE: &str = "isotape-service";
 const WORKERS: &str = "isotape-workers";
@@ -187,8 +187,8 @@ impl WorkerGroups {
     /// process in the group of all, and end others. By `held` such a process has little, so what it hides is taken off what it
     /// may have.
     pub fn bound(&mut self, held: &HashMap<u32, u64>) -> io::Result<()> {
-        let all = memory(&Groups::of_this_system())?;
-        let have = self.layout.workers_have()?;
+        let all = self.layout.memory()?;
+        let have = self.layout.have.number()?;
         self.layout.allow(have + left_beyond(&all, margin))?;
         self.layout.repeat_limits()?;
         let beyond = left_beyond(&all, |size| size / SHORT_PART);
@@ -245,9 +245,58 @@ struct Layout {
     folder: File,
     limit: File,
     allowed: u64,
+    have: Again,
     common: File,
+    machine: Again,
+    /// The group of the service as it was, and all it lies in.
+    above: Vec<Above>,
     /// The limits of `root`, the same for the group of the service, and what was read of them last.
-    repeated: Vec<(PathBuf, File, String)>,
+    repeated: Vec<(Again, File, String)>,
+}
+
+/// What says how much a group may have and has.
+struct Above {
+    most: Again,
+    used: Again,
+    kinds: Again,
+}
+
+/// A file of the kernel that is read again and again. It is made anew each time it is read from its beginning, and staying open
+/// saves four of five calls.
+struct Again {
+    file: File,
+    room: Vec<u8>,
+}
+
+impl Again {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: File::open(path)?,
+            room: vec![0; 4096],
+        })
+    }
+
+    /// None if this system has no such file, or not in this group.
+    fn open_if_there(path: &Path) -> io::Result<Option<Self>> {
+        match Self::open(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn read(&mut self) -> io::Result<&str> {
+        loop {
+            let length = self.file.read_at(&mut self.room, 0)?;
+            if length < self.room.len() {
+                return str::from_utf8(&self.room[..length]).map_err(io::Error::other);
+            }
+            self.room.resize(self.room.len() * 2, 0);
+        }
+    }
+
+    fn number(&mut self) -> io::Result<u64> {
+        self.read()?.trim().parse().map_err(io::Error::other)
+    }
 }
 
 impl Layout {
@@ -288,8 +337,20 @@ impl Layout {
         let mut repeated = Vec::new();
         if !site.has_leaf {
             for name in ["memory.max", "memory.high"] {
-                let file = to_write(&site.root.join(SERVICE).join(name))?;
-                repeated.push((site.root.join(name), file, String::new()));
+                // The group of the whole machine has none.
+                if let Some(limit) = Again::open_if_there(&site.root.join(name))? {
+                    let file = to_write(&site.root.join(SERVICE).join(name))?;
+                    repeated.push((limit, file, String::new()));
+                }
+            }
+        }
+        let mut above = Vec::new();
+        for group in &site.above {
+            let of = |name| Again::open_if_there(&group.join(name));
+            if let (Some(most), Some(used), Some(kinds)) =
+                (of("memory.max")?, of("memory.current")?, of("memory.stat")?)
+            {
+                above.push(Above { most, used, kinds });
             }
         }
         Ok(Self {
@@ -298,13 +359,22 @@ impl Layout {
             allowed: 0,
             common: to_write(&common.join("cgroup.procs"))?,
             repeated,
+            above,
+            machine: Again::open(Path::new("/proc/meminfo"))?,
+            have: Again::open(&workers.join("memory.current"))?,
             workers,
         })
     }
 
-    fn workers_have(&self) -> io::Result<u64> {
-        let text = fs::read_to_string(self.workers.join("memory.current"))?;
-        text.trim().parse().map_err(io::Error::other)
+    /// Of the machine, and of each group with a limit.
+    fn memory(&mut self) -> io::Result<Vec<Memory>> {
+        let mut all = vec![machine_by(self.machine.read()?.as_bytes())?];
+        for group in &mut self.above {
+            if let Some(size) = limit_in(group.most.read()?) {
+                all.push(group_by(size, group.used.read()?, group.kinds.read()?)?);
+            }
+        }
+        Ok(all)
     }
 
     fn allow(&mut self, bytes: u64) -> io::Result<()> {
@@ -318,15 +388,11 @@ impl Layout {
     /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
     /// heap and for `process.constrainedMemory()`. The limits themselves hold as before, one group higher.
     fn repeat_limits(&mut self) -> io::Result<()> {
-        for (path, file, last) in &mut self.repeated {
-            let limit = match fs::read_to_string(&*path) {
-                // The group of the whole machine has none.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                limit => limit?,
-            };
-            if limit != *last {
+        for (limit, file, last) in &mut self.repeated {
+            let limit = limit.read()?;
+            if limit != last {
                 put(file, limit.trim())?;
-                *last = limit;
+                *last = limit.into();
             }
         }
         Ok(())
@@ -336,6 +402,8 @@ impl Layout {
 /// Where the groups are to be.
 struct Site {
     root: PathBuf,
+    /// `root` and all it lies in, as far as they are to be seen.
+    above: Vec<PathBuf>,
     /// Whether the service was started in a group below `root` by whoever made that: systemd does it with
     /// `DelegateSubgroup=`. Nothing has to be moved then.
     has_leaf: bool,
@@ -365,19 +433,17 @@ impl Site {
                 system.root.display()
             ));
         }
+        let mut above = groups(&text, system.root);
         if let Some(root) = group.parent()
             && group != system.root
         {
-            if group.ends_with(SERVICE) && root.join(WORKERS).is_dir() {
+            let is_laid_out = group.ends_with(SERVICE) && root.join(WORKERS).is_dir();
+            if is_laid_out || is_handed_down(root) && !is_handed_down(&group) {
+                above.pop();
                 return Ok(Self {
                     root: root.into(),
-                    has_leaf: false,
-                });
-            }
-            if is_handed_down(root) && !is_handed_down(&group) {
-                return Ok(Self {
-                    root: root.into(),
-                    has_leaf: true,
+                    above,
+                    has_leaf: !is_laid_out,
                 });
             }
         }
@@ -388,6 +454,7 @@ impl Site {
         }
         Ok(Self {
             root: group,
+            above,
             has_leaf: false,
         })
     }

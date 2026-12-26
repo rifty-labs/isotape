@@ -454,11 +454,11 @@ has broken out of V8 can start more. So the [starter](api.md#life-cycle) looks a
 that a program cannot foresee, and ends a worker process with more than 128 threads and 4 for each run: more than 160
 with the defaults, or 256 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
 
-**What stays open.** Between two looks such a program can start as many as the system allows. A start of a process that
+**What stays open.** Where a worker process has [a group of its own](#a-memory-group-for-each-worker-process), nothing:
+Linux gives it no more than 16 threads above that number. Elsewhere, between two looks, such a program can start as many as the system allows. A start of a process that
 is refused then is tried again for one to two seconds, so as a rule it only takes longer. But if another worker process
 needs a new thread in that quarter of a second, that process ends and its runs are `'lost'`, or `run` rejects
-`ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each run you give it
-([#183](https://github.com/rifty-labs/isotape/issues/183)).
+`ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each run you give it.
 
 Let the system allow more than isotape can need, and that is the number of threads above which it ends a process, times
 the number of processes there may be: with the defaults and `maxProcesses: 64` 160 × 65, the [spare
@@ -1097,7 +1097,8 @@ process are that last resort, and no limit to plan with.
 - The runs in the process resolve `'lost'` (those in a [spare one](api.md#processes-and-keepready) that never was up go
   on in a new process), a `prepare` rejects `ISOTAPE_SETUP_FAILED`, and the reason says that this is often why. A worker
   process cannot take the mark back, also not with a program in it that has broken out of V8.
-- **Your service can still end with it.** Linux may look for the next program to end before the memory of the first is
+- **Your service can still end with it,** if its worker processes have no [groups of their
+  own](#a-memory-group-for-each-worker-process). Linux may look for the next program to end before the memory of the first is
   free, and that can be your service, or another tenant's worker process. We tried it on Linux 7.0 with 500 MiB for a
   service and two tenants, one of which filled the memory. While the service took new memory all the time, it ended too
   in 3 of 12 tries, and in 5 others the process of the other tenant did. With a little new memory the service stayed in
@@ -1133,6 +1134,69 @@ process are that last resort, and no limit to plan with.
   or hide processes (`hidepid`, or `ProtectProc=` in a systemd unit), your service may have an `oom_score_adj` above
   500, or it or its container a limit of cgroups v1. It comes once for each kind, and if you use isotape in several
   threads of Node, once in each. Programs run all the same.
+
+### A memory group for each worker process
+
+Most of what is said above has one cause: your service and all worker processes share one memory limit, so when it is
+reached Linux may end any of them. **Where your system lets it, isotape gives each worker process a memory group (cgroup
+v2) of its own, and all of them together another one.** Then a full machine or container costs a worker process, and as a
+rule only the one that took too much. On a Mac there is no such thing.
+
+What it changes, tried with 500 MiB for a service that takes new memory all the time, a second process, and one that
+fills all it can, small programs in place of the three, 12 times with memory of its own and 12 times with files in memory:
+
+| | the service ended | the second process ended |
+|---|---|---|
+| without groups, Linux 7.0, two machines | in 3 to 6 of 12 | in 8 to 12 of 12 |
+| without groups, Linux 6.8 | never | in 7 and 8 of 12 |
+| with groups, all three | never | never |
+
+**Whether you have it:** if not, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with the reason.
+Programs run all the same, as described above. If you can live with that, start Node with
+`--disable-warning=ISOTAPE_NO_MEMORY_GROUPS`.
+
+**What to change:**
+
+- **systemd:** `Delegate=yes` in the `[Service]` part of the unit, and no `ProtectControlGroups=yes`. Keep `MemoryMax=`,
+  `MemorySwapMax=` and `OOMPolicy=continue`.
+- **Docker, from version 28 on:** `--security-opt writable-cgroups=true`. It lets the container divide its own group, and
+  not change its limits.
+- **Podman:** `--security-opt unmask=/sys/fs/cgroup`.
+- **Kubernetes:** the runtime of the node has to allow it. With containerd that is `cgroup_writable = true` for a runtime in
+  its configuration, and a `RuntimeClass` for it, which your pod names; [Google's
+  cloud](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/writable-cgroups) has a setting for it. The container
+  has to run as root: with `runAsUser` it was refused when we tried it, with containerd 2.3.4. A [field of the pod
+  itself](https://www.kubernetes.dev/resources/keps/5474/) is planned.
+- **By hand, on a machine with systemd:** `systemd-run --user --scope -p Delegate=yes node service.js`.
+
+**When isotape keeps its hands off,** though it could make groups: if the group has a process that your service neither
+comes from nor has started, if somebody else has made groups in it, or if nobody has said that it is for your service to
+divide. The warning says which. So start one service in a container, and not several beside each other from one script or
+by `node:cluster`: isotape cannot know whose the others are. Several `Isotape` in one service share the groups, and so does
+a service that yours starts. They stay when the first one closes.
+
+**What it does to your service:**
+
+- **It moves,** with all processes that it comes from and has started, such as `npm` above it, into a group
+  `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
+  of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
+  keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap.
+- **A small process more** for each `Isotape`, `isotape-groups`, makes and removes the groups. It ends after the last worker
+  process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
+  `ISOTAPE_NO_MEMORY_GROUPS`.
+
+**How much a worker process may have:** half of all there is, or more as long as an eighth of all stays free. That is what
+isotape goes by without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the
+memory is made of. All worker processes together may have what your service leaves, but for a thirty-second part of all, 16 to
+256 MiB.
+
+- **So a process that takes nearly everything ends earlier than without groups.** One program that had 448, 940 and 1932 MiB
+  in containers with 500, 1000 and 2000 before Linux ended it, had 384, 812 and 1684 with groups.
+- **The reason tells the two apart.** "It wanted more memory than one process may have here" is about this process alone.
+  "Often the system does that because no memory is left" means that all together had too much: then the largest one ended.
+- **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
+  processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
+  what it has, another tenant's process can end. Your service does not.
 
 ### Whose runs are lost then, on Linux?
 

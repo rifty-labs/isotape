@@ -255,11 +255,14 @@ the system then ends a worker process first, and your service usually goes on, i
 
 - **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
   container. systemd gives up after 5 starts within 10 seconds, and a hostile program can cause them: `StartLimitIntervalSec=0` in the
-  `[Unit]` part turns that off. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
+  `[Unit]` part turns that off. Without the groups below, Linux can end your service right after the worker process, before it has the memory of that one
   back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
+- **Let isotape give each worker process [a memory group](docs/memory.md#a-memory-group-for-each-worker-process) below that limit.** Then
+  a full one costs a worker process, and not your service or the runs of other tenants: `Delegate=yes` in the systemd unit,
+  `--security-opt writable-cgroups=true` for Docker from version 28 on. The warning `ISOTAPE_NO_MEMORY_GROUPS` says that it cannot.
 - **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
 - **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In

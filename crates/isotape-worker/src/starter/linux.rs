@@ -229,9 +229,12 @@ fn memory(groups: &Groups<'_>) -> io::Result<Vec<Memory>> {
 }
 
 fn machine() -> io::Result<Memory> {
-    let about = fs::read("/proc/meminfo")?;
+    machine_by(&fs::read("/proc/meminfo")?)
+}
+
+fn machine_by(about: &[u8]) -> io::Result<Memory> {
     let says = |name| {
-        number(&about, name)
+        number(about, name)
             .ok_or_else(|| io::Error::other(format!("/proc/meminfo does not say {name}")))
     };
     Ok(Memory {
@@ -280,10 +283,19 @@ fn of_group(group: &Path) -> io::Result<Option<Memory>> {
     ) else {
         return Ok(None);
     };
-    // Else it is the word `max`.
-    let Ok(size) = most.trim().parse::<u64>() else {
-        return Ok(None);
-    };
+    match limit_in(&most) {
+        Some(size) => group_by(size, &used, &kinds).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Else it is the word `max`.
+fn limit_in(most: &str) -> Option<u64> {
+    most.trim().parse().ok()
+}
+
+/// By what its files say.
+fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
     let used: u64 = used.trim().parse().map_err(io::Error::other)?;
     let files: u64 = kinds
         .lines()
@@ -292,7 +304,7 @@ fn of_group(group: &Path) -> io::Result<Option<Memory>> {
         .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
         .sum();
     let left = size.saturating_sub(used.saturating_sub(files));
-    Ok(Some(Memory { size, left }))
+    Ok(Memory { size, left })
 }
 
 /// In bytes. The kernel writes `Name:   123 kB`.

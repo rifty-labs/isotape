@@ -950,6 +950,10 @@ has to cover swap too, or they can fill that.
 - **systemd:** `MemoryMax=6G` and `MemorySwapMax=0`.
 - **macOS:** run both in a virtual machine.
 
+On Linux let isotape divide that limit too, so that a full one costs a worker process and not your service: `Delegate=yes`
+for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
+others](memory.md#a-memory-group-for-each-worker-process).
+
 An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more than a warning. So look before
 you rely on it: in the container, `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944
 and 0. For systemd the two files are in the folder of the service, such as
@@ -1502,9 +1506,9 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 
 - **With a `maxProcesses` below `maxRuns` a run can wait for runs of others to end,** one after another, each up to its
   `wallMs` and [some time more](neighbours.md#for-a-process).
-- **A program that has broken out of V8 is bound by no limit** on memory and processor time. It can use up those of the
-  machine, start threads until [your user may have no more](neighbours.md#by-threads)
-  ([#183](https://github.com/rifty-labs/isotape/issues/183)), and call the functions you gave that process. It can also
+- **A program that has broken out of V8 is bound by no limit** on memory and processor time, but by that of [its group](memory.md#a-memory-group-for-each-worker-process)
+  on memory and threads where it has one. It can use up those of the
+  machine, start threads until [your user may have no more](neighbours.md#by-threads), and call the functions you gave that process. It can also
   reach later runs of the same tenant.
 - **All processes together can take more than the machine has.** Neither [`maxProcesses`](#memory-to-plan-for) nor the
   bound of one process prevents it: put [a limit around your service](#a-limit-around-your-service). Whose runs are lost
@@ -1556,14 +1560,15 @@ resort below can come first. Two things outside the worker process are a last re
 
 What you have to know:
 
-- **Your service can still end with it.** We have seen it, on Linux 7.0. So let something start it again: [Before you go
+- **Your service can still end with it,** where isotape may not make [memory
+  groups](memory.md#a-memory-group-for-each-worker-process) for its worker processes. We have seen it, on Linux 7.0. In any case let something start it again: [Before you go
   live](../README.md#before-you-go-live) has all that to set up.
 - **Which runs are lost may not be fair.** A tenant whose process grows fast, or many tenants together, can cost a
   neighbour with a larger process its runs. To keep one from costing another its runs, give each a service in a
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
-  weaker, and why. It comes by `process.on('warning')`, by default on your service's error output. Programs run all the
-  same.
+  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that there are no such groups, and what to change. They come by
+  `process.on('warning')`, by default on your service's error output. Programs run all the same.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).
 

@@ -403,17 +403,20 @@ rare. Should a tenant in `'shared-process'` find a way to bring this about, then
 
 When the machine or the container runs out of memory, worker processes end, and those of a neighbour can be among them,
 also in the default placement. Which ones: [on Linux](memory.md#whose-runs-are-lost-then-on-linux), [on a
-Mac](memory.md#on-a-mac).
+Mac](memory.md#on-a-mac). On Linux [a memory group for each worker
+process](memory.md#a-memory-group-for-each-worker-process) keeps one that takes all it can from costing others theirs. Not
+every container lets isotape make them, and a warning says so.
 
 ### By threads
 
 The [starter](api.md#life-cycle) looks at least four times a second how many threads each worker process has, and ends
 one that has [more than isotape ever starts](memory.md#how-many-processes-and-threads-can-there-be). A program that has
-broken out of V8 can start more. **What stays open:** between two looks such a program can start as many as the system
-allows. A start of a process that is refused then is tried again for one to two seconds, so as a rule it only takes
+broken out of V8 can start more. With [a group for each worker
+process](memory.md#a-memory-group-for-each-worker-process), Linux gives it only a few more. **What stays open without
+one:** between two looks such a program can start as many as the system allows. A start of a process that is refused then is tried again for one to two seconds, so as a rule it only takes
 longer. But if another worker process needs a new thread in that quarter of a second, that process ends and its runs are
 `'lost'`, or `run` rejects `ISOTAPE_WORKER_START_FAILED` if it was not up yet. And a program can do this again with each
-run you give it ([#183](https://github.com/rifty-labs/isotape/issues/183)).
+run you give it.
 
 What to allow is under [How many processes and threads can there
 be?](memory.md#how-many-processes-and-threads-can-there-be)
