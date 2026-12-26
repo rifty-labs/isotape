@@ -2058,6 +2058,68 @@ pub(crate) mod tests {
         assert_eq!(process::places(), (0, 0));
     }
 
+    /// What is said of a run, how many runs have a place then, and how many isolates are there whose program has ended.
+    struct CountsIsolates(mpsc::Sender<(&'static str, usize, isize)>);
+
+    impl CountsIsolates {
+        fn say(&self, what: &'static str) {
+            let counted = (what, process::places().0, process::leaving());
+            self.0.send(counted).unwrap();
+        }
+    }
+
+    impl Outlet for CountsIsolates {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {}
+        fn leaving(&self, _: Lost) {
+            self.say("leaving");
+        }
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, _: Vec<u8>) {
+            self.say("ended");
+        }
+        fn back(&self) {
+            self.say("back");
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// Whoever has a place may have a program in memory. If the next one came while a large one is still there, a tenant could have
+    /// twice as many as it has places.
+    #[test]
+    fn a_large_program_keeps_its_place_until_its_isolate_is_gone() {
+        if !is_alone("run::tests::a_large_program_keeps_its_place_until_its_isolate_is_gone") {
+            return;
+        }
+        let said = |code: &str| {
+            let (says, hears) = mpsc::channel();
+            let limits = Limits {
+                value_bytes: 1000,
+                ..Limits::default()
+            };
+            let program = Program::new(code).limits(limits);
+            drop(start(program, CountsIsolates(says)).unwrap());
+            hears.iter().collect::<Vec<_>>()
+        };
+        // Its place is free at once: no message more, and the next one need not wait.
+        assert_eq!(said("export default 1"), [("ended", 0, 1)]);
+        let many = "const all = Array.from({ length: 100_000 }, () => new Uint8Array(100));";
+        let one = "const all = new Uint8Array(20 << 20);";
+        let on_the_heap = "const all = new Array(4_000_000).fill(1.5);";
+        let ends = [
+            "export default all.length",
+            "throw all.length",
+            "export default 'x'.repeat(all.length)",
+        ];
+        for keeps in [many, one, on_the_heap] {
+            for end in ends {
+                let code = format!("{keeps} globalThis.all = all; {end}");
+                assert_eq!(said(&code), [("ended", 1, 1), ("back", 0, 0)], "{code}");
+            }
+        }
+    }
+
     #[test]
     fn a_run_that_does_not_stop_keeps_its_part_of_the_bound() {
         if !is_alone("run::tests::a_run_that_does_not_stop_keeps_its_part_of_the_bound") {
