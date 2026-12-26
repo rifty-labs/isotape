@@ -238,7 +238,7 @@ pub(crate) mod tests {
 
     /// Since long ago.
     pub(crate) fn has_had_the_turn_for_too_long(slot: usize) {
-        *BEGAN;
+        LazyLock::force(&BEGAN);
         thread::sleep(LONGEST_TURN);
         TURN.store(slot as u64 + 1, Ordering::Relaxed);
     }
