@@ -412,6 +412,9 @@ many with little memory in them. Without a rule the process would crash when the
   at 13 GiB, and each tenant that had a run there is [separated](#by-the-memory-of-the-process) for a while. So here,
   too, a hostile tenant can end the runs of all others in its process once, and under new names again.
 
+All this comes sooner if the process has very many [mappings](memory.md#how-many-mappings-can-a-process-have), of which
+Linux often allows 65,530. Programs can bring those about with larger buffers, WebAssembly and holes in their heaps, too.
+
 In the default placement a tenant can do all this only to itself.
 
 **Larger buffers** have addresses of their own and give them back. A program that is alone can have 1,024 of them at a

@@ -317,6 +317,51 @@ impl OwnMemory {
     pub fn held(&mut self) -> io::Result<u64> {
         self.0.held()
     }
+
+    /// For how many mappings the process has. `None` on macOS, which has no limit for them, and the second time.
+    pub fn mappings(&mut self) -> Option<OwnMappings> {
+        self.0.mappings().map(OwnMappings)
+    }
+}
+
+/// How many mappings this process has: pieces of its addresses that the system keeps apart. Linux allows a process only so many, and
+/// one that has them all gets no more memory. From [`OwnMemory::mappings`], because a locked process cannot open the file that says it.
+///
+/// ```standalone_crate,ignore-x86_64-apple,ignore-aarch64-unknown-linux
+/// # use std::io::{stderr, stdin, stdout};
+/// # use std::os::fd::AsFd;
+/// # let (input, output, errors) = (stdin(), stdout(), stderr());
+/// # // SAFETY: this program uses no other descriptor, and nothing has looked at the environment.
+/// # let closed = unsafe {
+/// #     isotape_sandbox::close_inherited(&[input.as_fd(), output.as_fd(), errors.as_fd()])
+/// # };
+/// # // SAFETY: this program uses no environment from here on.
+/// # let locked = closed.and_then(|closed| unsafe { isotape_sandbox::lock_down(closed) });
+/// let mut memory = locked.expect("a sandbox");
+/// if let Some(mut mappings) = memory.mappings() {
+///     let count = mappings.count()?;
+///     assert!(count < mappings.most());
+/// }
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct OwnMappings(system::OwnMappings);
+
+impl OwnMappings {
+    /// How many Linux allows a process: `vm.max_map_count`, as it was at the lock. 65,530, what Linux has by itself, if the process could
+    /// not read that.
+    pub fn most(&self) -> usize {
+        self.0.most()
+    }
+
+    /// How many there are now. The system writes a line for each: 1,000 take about 0.1 ms, 60,000 about 10.
+    ///
+    /// # Errors
+    ///
+    /// The system does not answer. [`lock_down`] has asked once, so that says that something has broken since.
+    pub fn count(&mut self) -> io::Result<usize> {
+        self.0.count()
+    }
 }
 
 /// Locks this process, with all its threads, until it ends. What was opened since

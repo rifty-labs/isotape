@@ -294,6 +294,9 @@ pub fn serve(
     WORKER.get_or_init(|| worker);
     match locked {
         Ok(mut memory) => {
+            if let Some(mut mappings) = memory.mappings() {
+                isotape_core::bound_mappings(mappings.most(), move || mappings.count());
+            }
             let held = move || memory.held();
             let bytes = |mib: isize| mib.saturating_mul(1 << 20);
             match bound {

@@ -9,6 +9,7 @@ use super::invalid;
 #[derive(Debug)]
 pub(crate) struct OwnMemory {
     status: File,
+    pub(super) mappings: Option<OwnMappings>,
     /// Has room for all the kernel says: it gives as much as fits and does not say that there is more.
     text: Vec<u8>,
 }
@@ -18,6 +19,7 @@ impl OwnMemory {
     pub(super) fn open() -> io::Result<Self> {
         let mut memory = Self {
             status: File::open("/proc/self/status")?,
+            mappings: Some(OwnMappings::open()?),
             text: vec![0; 4096],
         };
         // The groups of the user stand before the memory, and there may be thousands.
@@ -28,7 +30,7 @@ impl OwnMemory {
         Ok(memory)
     }
 
-    /// The only descriptor the filter lets `pread64` have.
+    /// The first of the two descriptors that the filter lets `pread64` have. For the other one see [`OwnMappings`].
     pub(super) fn descriptor(&self) -> RawFd {
         self.status.as_raw_fd()
     }
@@ -39,15 +41,75 @@ impl OwnMemory {
         held(&self.text[..len])
     }
 
-    /// Whoever asks ends the process if that fails, so a signal in between must not make it.
     fn read(&mut self) -> io::Result<usize> {
-        loop {
-            match self.status.read_at(&mut self.text, 0) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                read => return read,
-            }
+        read_at(&self.status, &mut self.text, 0)
+    }
+
+    pub(crate) fn mappings(&mut self) -> Option<OwnMappings> {
+        self.mappings.take()
+    }
+}
+
+/// Whoever asks ends the process if that fails, so a signal in between must not make it.
+fn read_at(file: &File, text: &mut [u8], at: u64) -> io::Result<usize> {
+    loop {
+        match file.read_at(text, at) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            read => return read,
         }
     }
+}
+
+/// See [`crate::OwnMappings`].
+#[derive(Debug)]
+pub(crate) struct OwnMappings {
+    maps: File,
+    most: usize,
+}
+
+impl OwnMappings {
+    /// Reads them once, for the same reason as [`OwnMemory::open`].
+    fn open() -> io::Result<Self> {
+        let mut mappings = Self {
+            maps: File::open("/proc/self/maps")?,
+            most: most(std::fs::read_to_string("/proc/sys/vm/max_map_count")),
+        };
+        mappings.count()?;
+        Ok(mappings)
+    }
+
+    pub(super) fn descriptor(&self) -> RawFd {
+        self.maps.as_raw_fd()
+    }
+
+    pub(crate) fn most(&self) -> usize {
+        self.most
+    }
+
+    /// See [`crate::OwnMappings::count`].
+    pub(crate) fn count(&mut self) -> io::Result<usize> {
+        // The kernel gives no more at once.
+        let mut text = [0; 4096];
+        let (mut at, mut count) = (0, 0);
+        loop {
+            let len = read_at(&self.maps, &mut text, at)?;
+            if len == 0 {
+                return Ok(count);
+            }
+            // Each has a line. A name in it has none of its own: the kernel writes that as `\012`.
+            count += text[..len].iter().filter(|byte| **byte == b'\n').count();
+            at += len as u64;
+        }
+    }
+}
+
+/// `said`: what `/proc/sys/vm/max_map_count` has. Some services see nothing of `/proc` but the processes, such as those with
+/// `ProcSubset=pid` of systemd.
+fn most(said: io::Result<String>) -> usize {
+    /// What Linux allows if nobody has changed it. Hardly anybody allows less.
+    const USUAL: usize = 65_530;
+    let number = said.ok().and_then(|said| said.trim().parse().ok());
+    number.unwrap_or(USUAL)
 }
 
 /// What only this process has of the memory of the machine: written pages in memory and those moved to swap, and
@@ -78,6 +140,13 @@ mod tests {
             b"Name:\tcut \xc3\nVmRSS:\t 9000 kB\nRssAnon:\t    5000 kB\nRssFile:\t 4000 kB\n\
             VmPTE:\t      70 kB\nVmSwap:\t     600 kB\nThreads:\t1\n";
         assert_eq!(held(status).unwrap(), 5670 * 1024);
+    }
+
+    #[test]
+    fn a_system_that_hides_its_limit_is_taken_for_a_usual_one() {
+        assert_eq!(most(Ok("1048576\n".into())), 1_048_576);
+        assert_eq!(most(Err(io::ErrorKind::NotFound.into())), 65_530);
+        assert_eq!(most(Ok("many".into())), 65_530);
     }
 
     #[test]

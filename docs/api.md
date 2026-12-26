@@ -874,7 +874,8 @@ Whole numbers:
     room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
   - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to about 960
-    KiB lie in. Real programs do not come near.
+    KiB lie in, or sooner if Linux has few [mappings](memory.md#how-many-mappings-can-a-process-have) left for the
+    process. Real programs do not come near.
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
   the others](memory.md#others-had-a-part-in-it).
@@ -1396,8 +1397,9 @@ const second = await run(); // second.value is 0: the first run wrote to its own
   the program runs already: sending them counts toward its `wallMs`.
 - **Few large ones are better than many small ones.** On Linux each handle is an open file in every process that has it,
   and each run maps each of its handles. A worker process may have 16,384 files open, or as many as your service if that
-  is less (`ulimit -n`). Mappings have a bound in the system, often about 65,000 for a process. If the system refuses a
-  mapping, the run ends with `status: 'error'` before the program starts, or the host call rejects with
+  is less (`ulimit -n`). Mappings have a bound in the system, often about 65,000 for a process. When they get short, the
+  process is replaced, and [before they run out](memory.md#how-many-mappings-can-a-process-have) its runs end with
+  `'process-memory'`. If the system refuses a mapping all the same, the run ends with `status: 'error'` before the program starts, or the host call rejects with
   `HOST_FUNCTION_FAILED`; the message says why. If it refuses the memory or the file for a copy, the process ends, and
   its runs are `'lost'`. With `vm.overcommit_memory=2`, by [the kernel's
   documentation](https://docs.kernel.org/mm/overcommit-accounting.html), Linux counts each handle in full for each run

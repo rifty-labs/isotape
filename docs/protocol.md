@@ -738,9 +738,9 @@ On top of that:
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 16 KiB,
-room is 40 bytes more than the message needs: it is asked for before the exact size of a head is known. If there is less,
-it doubles as in any `Vec`, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing. From about 16 KiB on,
+room is 40 bytes more than the message needs, for a head and for the end of an `ended`: it is asked for before their exact size is known. If there is less,
+the buffer doubles as any `Vec` does, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.
@@ -748,7 +748,8 @@ A tenant's first run of a text in a process adds one there, with nothing to wait
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below
-64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
+64 KiB and find room in the pipe. The end of the run takes along what is still held, unless its own buffer has more than
+64 KiB: then it goes alone, after them. If the program goes on
 without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
 reads together wake their program once, or twice if the program reads itself and one read of the pipe does not bring them

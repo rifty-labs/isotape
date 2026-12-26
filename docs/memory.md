@@ -12,8 +12,8 @@ What there is, and how it is counted: [the sum for one process](#what-is-in-the-
 together](#what-can-all-processes-together-take) · [`maxProcesses`](#how-do-i-choose-maxprocesses) · [your
 service](#what-does-your-service-hold) · [threads](#how-many-processes-and-threads-can-there-be) · [open
 files](#how-many-files-does-isotape-open) · [heaps](#how-are-heaps-counted) ·
-[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) · [working
-memory](#what-is-working-memory) · [machine code](#who-gets-the-room-for-machine-code) · [small
+[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) ·
+[mappings](#how-many-mappings-can-a-process-have) · [working memory](#what-is-working-memory) · [machine code](#who-gets-the-room-for-machine-code) · [small
 blocks](#what-are-the-small-blocks-that-threads-keep) · [what ended programs
 leave](#what-stays-when-a-program-has-ended)
 
@@ -111,7 +111,8 @@ be.
   was still free.
 - **[All memory of the process](#how-does-isotape-hold-the-bound-of-a-process):** the sum for the runs that it had at
   that moment.
-- **[Addresses](#how-are-buffers-counted):** 13 of the 16 GiB that V8's own blocks and buffers of up to 960 KiB lie in.
+- **[Addresses](#how-are-buffers-counted):** 13 of the 16 GiB that V8's own blocks and buffers of up to 960 KiB lie in. Sooner
+  if the [mappings](#how-many-mappings-can-a-process-have) of the process get short.
 
 ## Why did a run end with `'lost'`?
 
@@ -590,13 +591,36 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   WebAssembly memories do not count here.
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
-programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings is what can run out
-first, often 65,530 on Linux: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three,
-and `malloc` about 40,000 when the programs have taken all they get from it. In our test 32 programs that took all the
-memories and modules they could, 64 larger buffers each, and left holes in their heaps came to 56,655 with that. It is
-not the most there can be: a hole in a heap has up to two, and heaps full of them would come to 14,000. So with many
-programs that do all of it at once the limit can be reached, and then the process ends, with all runs in it. Some newer
-systems allow a million: `sysctl vm.max_map_count` says how many.
+programs that V8 has room for can reserve 1 TiB each, and that is half. What can run out first on Linux is the number of
+[mappings](#how-many-mappings-can-a-process-have).
+
+## How many mappings can a process have?
+
+**Short:** Linux often allows a process 65,530. isotape counts them while programs run. When they get short, the process
+is replaced, and before they run out its runs end with `'process-memory'`. Real programs do not come near.
+
+A mapping is a piece of the addresses of a process that the system keeps apart from the others. A buffer of more than 960
+KiB has two or three of them, a WebAssembly memory two, a module up to three, a hole in a heap up to two, and `malloc`,
+from which V8 has its own blocks and all smaller buffers, about 40,000 when programs have taken all they can get from
+it. When the system refuses V8 one more, V8 ends the process, with all runs in it.
+
+So a worker process asks the system how many it has, ten times a second while programs run, and twenty times when there
+are many. To that it adds what `malloc` and the larger buffers could still take. What does not fit then under the limit
+counts as if `malloc` had taken it already. So the marks for [its addresses](#how-are-buffers-counted) come earlier, and the
+same happens at them: first the process takes no more runs and is replaced, then small buffers are refused, and last all
+runs end with `'process-memory'`. [What that means for neighbours](neighbours.md#by-the-addresses-for-buffers).
+
+With 65,530 the process is replaced when all but `malloc` has about 43,000 of them if one program runs, or 31,000 if 64
+do, and less if `malloc` has taken much. Its runs end at 15,000 more. In our tests, with limits of 44,000 to 52,000, 20 and 55 programs
+that took all they could at once stayed more than 6,000 below.
+
+- **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million. Programs cannot reach that,
+  so from 200,000 on isotape does not count.
+- **With much less than 65,530** processes are replaced early, below about 40,000 with many programs even if those do
+  nothing special. Raise it then.
+- **If the worker cannot read the limit,** as in a service of systemd with `ProcSubset=pid`, it takes it for 65,530.
+- **Mappings of your own count, too:** each run maps each of its [shared bytes](api.md#shared-bytes).
+- **macOS has no such limit,** and nothing is counted there.
 
 ## What is working memory?
 

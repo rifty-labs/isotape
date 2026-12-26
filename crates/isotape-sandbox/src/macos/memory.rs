@@ -46,4 +46,22 @@ impl OwnMemory {
         }
         Ok(about.phys_footprint)
     }
+
+    pub(crate) fn mappings(&mut self) -> Option<OwnMappings> {
+        None
+    }
+}
+
+/// Nobody asks: [`OwnMemory::mappings`] gives none.
+#[derive(Debug)]
+pub(crate) enum OwnMappings {}
+
+impl OwnMappings {
+    pub(crate) fn most(&self) -> usize {
+        match *self {}
+    }
+
+    pub(crate) fn count(&mut self) -> io::Result<usize> {
+        match *self {}
+    }
 }

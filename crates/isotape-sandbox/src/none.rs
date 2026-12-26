@@ -13,6 +13,24 @@ impl OwnMemory {
     pub(crate) fn held(&mut self) -> io::Result<u64> {
         match *self {}
     }
+
+    pub(crate) fn mappings(&mut self) -> Option<OwnMappings> {
+        match *self {}
+    }
+}
+
+/// Nobody asks: [`OwnMemory::mappings`] gives none.
+#[derive(Debug)]
+pub(crate) enum OwnMappings {}
+
+impl OwnMappings {
+    pub(crate) fn most(&self) -> usize {
+        match *self {}
+    }
+
+    pub(crate) fn count(&mut self) -> io::Result<usize> {
+        match *self {}
+    }
 }
 
 /// [`lock_down`] says what is missing.

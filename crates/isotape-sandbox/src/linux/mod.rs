@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
-pub(crate) use memory::OwnMemory;
+pub(crate) use memory::{OwnMappings, OwnMemory};
 
 use crate::Unavailable;
 
@@ -98,7 +98,10 @@ unsafe fn lock(worker: Option<&OwnMemory>) -> Result<(), Unavailable> {
     }
     set(libc::PR_SET_NO_NEW_PRIVS, 1).map_err(failed("PR_SET_NO_NEW_PRIVS"))?;
     install_filter(&match worker {
-        Some(memory) => filter::program(process, memory.descriptor()),
+        Some(memory) => {
+            let mappings = memory.mappings.as_ref().map(OwnMappings::descriptor);
+            filter::program(process, memory.descriptor(), mappings)
+        }
         None => filter::program_of_starter(),
     })?;
 

@@ -147,6 +147,7 @@ mod wasm;
 mod wasm_size;
 mod watchdog;
 
+pub use addresses::bound_mappings;
 pub use control::{LOST_AFTER, STOP_GRACE};
 #[doc(hidden)]
 pub use counts::{Counts, counts};

@@ -77,7 +77,9 @@ pub(crate) fn add(run: &Arc<Running>, now: Instant) {
         Look::Later(at) => Some(at),
         _ => None,
     };
-    if let Some(at) = look.into_iter().chain(process::first_look(now)).min() {
+    let of_process = process::first_look(now);
+    let of_mappings = addresses::first_look_at_mappings(now);
+    if let Some(at) = look.into_iter().chain(of_process).chain(of_mappings).min() {
         wake_by(&mut watched, at);
     }
 }
@@ -171,6 +173,7 @@ fn watch() {
         // the system.
         left.look();
         let has_runs = !lock().runs.is_empty();
+        let mappings = has_runs.then(|| addresses::look_at_mappings(Instant::now()));
         let looked = has_runs.then(|| process::look(Instant::now())).flatten();
         let (found, runs) = {
             let mut watched = lock();
@@ -216,7 +219,11 @@ fn watch() {
         {
             next = Some(next.map_or(until, |next| until.min(next)));
         }
-        let next = next.into_iter().chain(again).min();
+        let next = next
+            .into_iter()
+            .chain(again)
+            .chain(mappings.flatten())
+            .min();
         // Whoever has woken this thread meanwhile keeps it from sleeping.
         match next {
             None => thread::park(),
