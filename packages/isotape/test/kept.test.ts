@@ -617,6 +617,47 @@ test("after a failed write, a waiting prepare uses the file another pool wrote",
   assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
 });
 
+test("a lone waiter retries another pool's saved file after a failed write", time, (t) => retryOtherPool(t, false));
+
+test("a lone waiter retries another pool's repair of an unreadable file", time, (t) => retryOtherPool(t, true));
+
+async function retryOtherPool(t: TestContext, unreadable: boolean) {
+  const cacheDirectory = place(t);
+  const a = open(t, { cacheDirectory }).isotape;
+  const b = open(t, { cacheDirectory }).isotape;
+  const request = { trustedCode: "console.log(Math.random())" };
+  if (unreadable) {
+    (await a.prepare(request)).release();
+    truncateSync(fileIn(cacheDirectory), 100);
+  }
+  const starts = watchStarts(t);
+  const { writing, fail } = failFirstWrite(t);
+  const warnings = await warningsOf(async () => {
+    const initial = a.prepare(request);
+    await writing.promise;
+    let failNext = unreadable;
+    const { missed } = holdReads(t, 1, () => {
+      if (!failNext) return false;
+      failNext = false;
+      return true;
+    });
+    const waiting = a.prepare(request);
+    await missed;
+    assert.equal(failNext, false);
+    const saved = await b.prepare(request);
+    failNext = true;
+    fail.resolve();
+    const [original, reused] = await Promise.all([initial, waiting]);
+    assert.equal(failNext, false);
+    const later = await b.prepare(request);
+    for (const env of [original, reused, saved, later]) env.release();
+    assert.equal(starts.length, 2);
+    assert.deepEqual(reused.output, saved.output);
+    assert.deepEqual(later.output, saved.output);
+  });
+  assert.deepEqual(warnings.map((w) => w.code), ["ISOTAPE_ENVIRONMENT_NOT_KEPT"]);
+}
+
 /** Only the first read is held. Another pool can replace the file under its open handle. */
 function holdFirst(t: TestContext, file: string) {
   const opened = Promise.withResolvers<void>();
@@ -1072,6 +1113,43 @@ test("separate failed reads can still share a retry of the repaired file", time,
   for (const env of await Promise.all(jobs)) env.release();
   assert.equal(starts.length, 1);
   assert.equal(attempts, 2);
+});
+
+test("callers that saw a file before its removal can retry its replacement", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const starts = watchStarts(t);
+  const { open: openFile, lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  let checks = 0;
+  let removed = false;
+  let failed = false;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint && ++checks === 7) joined.resolve();
+    return info;
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === file && !removed) {
+      await joined.promise;
+      rmSync(file);
+      removed = true;
+      throw Object.assign(new Error("old file unreadable"), { code: "EACCES" });
+    }
+    if (path === file && existsSync(file) && !failed) {
+      failed = true;
+      throw Object.assign(new Error("one read error"), { code: "EACCES" });
+    }
+    return openFile(path, ...more);
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
 });
 
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {

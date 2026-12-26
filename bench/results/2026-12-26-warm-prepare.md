@@ -80,10 +80,21 @@ and the last caller ran its own setup.
 Two failed opens can overlap two failed writes. Before trying an unreadable file again,
 the caller checks its identity so it can notice a replacement during the open. In a two-pool
 probe with real permission errors, the late caller and the next hit used the other pool’s
-repair. This took eight state open attempts, three name checks and three attempts to write,
+repair. This took eight state open attempts, four name checks and three attempts to write,
 versus seven, zero and four on `cc6ca0cd`, which overwrote that repair. With no replacement
-the probe still took six opens in total and added three name checks. In a separate test with
+the probe still took six opens in total and added four name checks. In a separate test with
 three failed writes, the late caller tried the unchanged file twice, down from three times.
+
+When an unreadable state disappeared after seven callers had seen it, a transient error
+opening its replacement took four opens and one setup for all eight callers. On `66c8a037`
+two opens led to eight setups with distinct outputs. Both runs made 13 name checks.
+
+After an open error, a caller can check the name once before waiting for a setup so it
+can recognize another pool’s repair. With a failed local write and one failed open of the
+other pool’s file, six opens and two setups kept that repair. On `66c8a037` five opens and
+three setups overwrote it. Starting with an empty directory took no name checks on either
+revision. With an unreadable file it took two, up from one. The two-caller link case also
+added one name check, with the same three opens.
 
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.

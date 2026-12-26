@@ -116,22 +116,25 @@ export class Keeper {
     let pending = this.#pending.get(key);
     if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0, completed: 0 }));
     pending.calls++;
-    const initialWrites = pending.writes;
+    const { writes: initialWrites, completed: initialCompleted } = pending;
     let ours: Promise<string> | undefined;
     let waited = false;
     let rechecked = false;
     let retryRead: Retry = "if shared";
     let writesAtReadError: number | undefined;
+    let beforeWait: StateIdentity = null;
     let miss: StateIdentity = null;
     try {
       for (;;) {
         const { completed, writes } = pending;
         const afterError = writesAtReadError === writes;
-        // After another caller wrote a file, even a lone waiter can avoid repeating its setup.
-        if (writes !== initialWrites && retryRead === "if shared") retryRead = "once";
         // An open error gives us no handle. Before trying again, remember the name's
         // identity so a second error cannot hide a replacement made during that open.
         const before: StateIdentity = (miss !== null || afterError) && !this.#isCancelled ? await stateIdentity(file) : null;
+        // Another pool can save a replacement even if our write failed.
+        const changed = beforeWait !== null && before !== null && before !== beforeWait;
+        const canRetryAlone = writes !== initialWrites || (completed !== initialCompleted && (!afterError || changed));
+        if (canRetryAlone && retryRead === "if shared") retryRead = "once";
         let found: Lookup = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
         // If even opening a missing file failed, allow just the read after setup.
         // Otherwise errors on the old file do not spend the retry of its replacement.
@@ -158,6 +161,7 @@ export class Keeper {
         if (waited) break;
         const making = pending.making ?? pending.earlier?.values().next().value;
         if (making === undefined) break;
+        if (found === null && !this.#isCancelled) beforeWait = await stateIdentity(file);
         waited = (await making) === worker.identity;
         miss = rechecked && pending.writes === writes ? found : null;
       }
@@ -222,7 +226,8 @@ export class Keeper {
     if (reading.retry === "never" || retry === "once") reading.retry = retry;
     // Another pool can replace the file while this pool still has its old handle open.
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
-    if (shared === NO_FILE_TO_RETRY || shared?.identity === current) return shared;
+    // An open error on an absent path only applies to callers that also saw it absent.
+    if (shared === NO_FILE_TO_RETRY ? current === undefined : shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
     // This caller already joined a read. Keep its retry even if nobody joins the next one.
     if (retry === "if shared") retry = "once";
