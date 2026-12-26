@@ -2875,10 +2875,11 @@ pub(crate) mod tests {
             }
             assert!(young_ones_only > 0);
             // One large array can be of any size, and nothing takes it while the program waits.
+            scope.low_memory_notification();
             evaluate(scope, "new Array(5_000_000).fill(1.5); 0");
             heap::count(scope, false);
             garbage.grown(share.on_heap());
-            assert!(garbage.worth() >= 2 * WORTH);
+            assert!(garbage.worth() >= 5_000_000 * 8);
         });
     }
 
