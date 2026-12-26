@@ -558,7 +558,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code or memory in all. By itself that says nothing against this one. */
+  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code, memory in all or addresses for it. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
   readonly alone?: boolean;
@@ -654,11 +654,11 @@ wait for the time to run out. Do not bill anybody on them.
 
 ### A run that was stopped for its process
 
-`'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share [three
-bounds](memory.md#why-did-a-run-end-with-process-memory), on their working memory, on their machine code, and on all the
-memory of the process. They had passed one of these together, and this one had to stop for no limit of its own. `reason`
-says in plain words what is known. In `'shared-process'` it can be another tenant's doing: past the bound on all memory
-every run of the process ends, and nobody can say whose doing it was. In the default placement they were all this
+`'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share [four
+bounds](memory.md#why-did-a-run-end-with-process-memory), on their working memory, on their machine code, on all the
+memory of the process, and on the addresses for it. They had passed one of these together, and this one had to stop for no limit of its own. `reason`
+says in plain words what is known. In `'shared-process'` it can be another tenant's doing: past the bound on all memory, or
+on addresses, every run of the process ends, and nobody can say whose doing it was. In the default placement they were all this
 tenant's.
 
 - `alone: true`: it was this program. Another try ends the same way, unless it does less. Tell its author, as for
@@ -795,7 +795,7 @@ Whole numbers:
 | Limit | Allowed | When a program reaches it |
 |---|---|---|
 | `heapMiB` | 8 to 2048 | the run ends, `limit: 'memory'` |
-| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` that is not resizable holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
+| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` that is not resizable holds at most 2032 MiB, and [how many](memory.md#how-are-buffers-counted) there can be is limited too | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
@@ -855,10 +855,17 @@ Whole numbers:
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
+- **A program can have 1,024 large buffers at a time, those from about 960 KiB on,** fewer if others run in its process.
+  The count never refuses the first 64: see [How are buffers counted?](memory.md#how-are-buffers-counted) When the
+  process has used 8 GiB of addresses for smaller ones and for what V8 has for itself, each program gets an equal part
+  of 4 GiB more for smaller ones, and then none. One more that the program makes is a `RangeError: Array buffer
+  allocation failed`, the same as for `buffersMiB`, also when `buffersMiB` has room for it, and the run goes on. If it
+  is in `input`, the run rejects `ISOTAPE_INPUT_TOO_LARGE`. What helps: one large buffer that the program cuts into
+  parts. Resizable buffers and WebAssembly memories do not count here, they have [a limit of their own](#webassembly).
 - **Memory limits are checked as memory is taken,** and some work of V8 cannot be stopped half way. So there is no fixed
   figure for how far one program can pass its own limit. What holds is the [bound of the whole
   process](#a-whole-process-has-a-bound).
-- **The programs in one process share three bounds,** and one that has kept all its own limits can end for them:
+- **The programs in one process share four bounds,** and one that has kept all its own limits can end for them:
   - 2 GiB of [working memory](memory.md#what-is-working-memory). Past it, programs of the tenant who has the most at
     that moment end with `'process-memory'` until the others fit.
   - The room for [machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB on x64 and 256 MiB on arm64. Each
@@ -866,6 +873,8 @@ Whole numbers:
     rare cases one within its part [ends with `'memory'`](memory.md#others-had-a-part-in-it). When only an eighth of the
     room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
+  - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to about 960
+    KiB lie in. Real programs do not come near.
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
   the others](memory.md#others-had-a-part-in-it).
@@ -1185,6 +1194,11 @@ otherwise what V8 told, which is little.
   `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while `{ buffer, view }` is fine. Do
   those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less
   of both. `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
+- **How many `ArrayBuffer`s it can leave:** 64 of about 960 KiB or more (983,033 bytes, to be exact), and 16,384
+  smaller ones with 24 MiB together. So many [each run has room for](neighbours.md#by-the-addresses-for-buffers),
+  whatever others in its process hold. If you have more, put them into one large `ArrayBuffer` and use a part of it for
+  each: `new Float32Array(buffer, offset, length)`. That is one buffer, however many views it has. Empty ones do not
+  count.
 - For `Intl.PluralRules`, `Intl.DisplayNames` and segments of an `Intl.Segmenter` isotape looks for nine bytes in the
   state. A string or an `ArrayBuffer` can hold the same bytes by chance; `prepare` rejects then too, and the message
   names them. The trial with an empty program does not use what your setup left: test your functions in a run.
@@ -1846,7 +1860,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, it may be the second cause: call again, for that process takes no more runs |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory, or has [more buffers](#memory-of-a-program) than there may be; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, the heaps may have had no large piece left: call again, for that process takes no more runs |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
@@ -1864,7 +1878,7 @@ Errors a program sees when a host call fails:
 | `Error` with your `code` | the function threw `ErrorForGuest` |
 | `Error`, `HOST_FUNCTION_FAILED` | the function threw anything else, or returned a value that cannot cross; or the system refused to map the shared bytes in it, which is not in `hostErrors` |
 | `TypeError`, `VALUE_CANNOT_CROSS` | the argument cannot cross, or there was more than one |
-| `RangeError`, `VALUE_TOO_LARGE` | the argument alone is larger than `valueBytes`, or the bytes in the answer do not fit `buffersMiB` |
+| `RangeError`, `VALUE_TOO_LARGE` | the argument alone is larger than `valueBytes`, or the bytes in the answer do not fit `buffersMiB`, or there are [too many buffers](#memory-of-a-program) |
 
 ## What a run costs
 

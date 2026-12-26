@@ -307,6 +307,11 @@ impl Drop for Place {
     }
 }
 
+/// How many runs are here now, and setups.
+pub(crate) fn runs() -> usize {
+    RUNS.load(Ordering::Relaxed)
+}
+
 /// How many runs have a part of the bound, and their limits together.
 #[cfg(test)]
 pub(crate) fn places() -> (usize, usize) {

@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use crate::isolate;
+use crate::{addresses, isolate};
 
 /// Of the whole process, since it started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,7 +231,7 @@ pub(crate) fn context_from_a_state<'s>(
 ) -> Option<v8::Local<'s, v8::Context>> {
     CONTEXTS.fetch_add(1, Relaxed);
     CONTEXTS_FROM_A_STATE.fetch_add(1, Relaxed);
-    v8::Context::from_snapshot(scope, 0, Default::default())
+    addresses::refuses_nobody(|| v8::Context::from_snapshot(scope, 0, Default::default()))
 }
 
 #[cfg(test)]

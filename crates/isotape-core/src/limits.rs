@@ -73,7 +73,7 @@ pub struct Limits {
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
     /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state
-    /// while it loads, and 2.8 times, for another one, that stayed. Nor is storing one counted, after the code of the
+    /// while it loads. Nor is storing one counted, after the code of the
     /// [setup](crate::Setup) has run; that code itself has the same bounds as a program.
     ///
     /// Some of what is counted outlives the program, and is counted for nobody then. V8 keeps what
@@ -86,6 +86,10 @@ pub struct Limits {
     /// throws a `RangeError`, which the program may catch, and `memory.grow` gives -1. So does a single
     /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
     /// Default: 128 MiB.
+    ///
+    /// With the feature `ptrcomp` the same `RangeError` comes for one large buffer more, from about 960 KiB on, when the program has 1024
+    /// of them, or beside others its equal part, but at least 64; and for a smaller one when 8 GiB of addresses for those are taken in the process and the
+    /// program has used up its part of the next 4 GiB.
     ///
     /// A resizable buffer counts in whole pages of memory, 4 KiB on most machines, however few bytes it has.
     /// One that shrinks counts for the most it has held, until the program lets go of it. A program can
