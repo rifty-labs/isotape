@@ -128,6 +128,9 @@ const PLENTY: usize = 4096;
 const MOST_OF_ONE: usize = 8192;
 /// All together, but for the first [`FEW`] of each program. With those a process of 64 programs has 20,480. The system counts two for each: the
 /// memory, and the closed pages around it. That leaves room for the isolates, which have some 300 each.
+///
+/// Measured with `malloc` filled to 12.5 GiB and eight programs at the most they can have of buffers and of memories: the process had 43,216 of
+/// the 65,530 that Linux often allows.
 const MOST_OF_ALL: usize = 16 * 1024;
 const FEW: usize = 64;
 
