@@ -509,14 +509,14 @@ the group of the service, such as a systemd unit or a container
   kernel when all workers together were full, the starter makes another one, and that start waits. So does one that comes right after another.
   If that one fails too, or does not answer within two seconds, the worker starts in `common` and `group` says so. If it cannot get in there either, it is refused: it
   never starts beside the service.
-- *The limits.* At each look and after each start the starter reads what is left, of the machine and of each group with a limit, and
+- *The limits.* At each look, after each start and after the end of a worker the starter reads what is left, of the machine and of each group with a limit, and
   writes `memory.max`: for all as above, for one what its group has and what is left but for an eighth, and no less than half of all, but never more than what it has and what is left
   but for twice what is kept for the service. So one
   that takes everything meets its own limit before that of all, also with memory that the kernel does not see when it looks for the
-  largest process. What the groups have of files does not count in any of this, because the kernel gives it back: it is part of what is left. So are the names of files, but for those of the workers: the kernel cannot take back those of files that are open. Memory that a program gave back with
+  largest process. What the groups have of files does not count in any of this, because the kernel gives it back: it is part of what is left. So are the names of files, but not those of files and sockets that are open, which the kernel cannot take back: all that the workers have counts as open, and of the others 1280 bytes for each file that the processes in the group of the service have room for (`FDSize`, asked at most ten times a second, and only if there are so many names that it matters). Memory that a program gave back with
   `MADV_FREE` stands beside files for the kernel, also when it was written again, and does count. If less is
   left than what is kept for the service, workers that take nothing more would keep all they have, and a service that grows slowly would meet the limit of the
-  container. So the starter then kills the worker whose group has most, and says `memory` with that number. In `common` it is the process that has most by its own numbers. It kills no other
+  container. So the starter then kills the worker whose group has most, unless the kernel can still move as much to swap: a container that may use it is full all the time, and says `memory` with that number. In `common` it is the process that has most by its own numbers. It kills no other
   while one is still ending, and none if the largest is that of another starter, which sees the same. The kernel would end one after the other until the memory of the first is back, so the limit of all stays as it was meanwhile. What the workers have is read before and after what is left, and
   again if the two differ by more than 8 MiB, up to four times. If they never agree, a worker takes and gives back all the time, and the limits stay as they were, three times in a row at most;
   then the smaller one counts. A worker that has no more than 1/32 of all, while more than half is left and another sixteenth, counts as if it had nothing, and its limit is rounded down, so that its group needs one call and not five. What each other one has is read before and after what is left, and the smaller one counts, so that nothing it takes or gives back meanwhile is given to it twice. Limits that fall
@@ -527,7 +527,7 @@ the group of the service, such as a systemd unit or a container
 - *The end.* The keeper removes a group when the starter says that its worker has ended, and all when the starter is gone, which waits for it half a second at most and then ends it. If it is gone itself, new workers
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
 - *What it costs.* For a start, some 40 system calls more in the starter and one for each other worker, and 15 in the keeper, which nobody waits for, with 3 more when
-  the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit, twice the two files of all workers, one file for each worker, a write for all, and one for each worker whose limit
+  the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit, two files of all workers twice and one once more, the two limits that `isotape-service` has a copy of, one file for each worker, a write for all, and one for each worker whose limit
   has changed. If one has more than 1/32 of all, or less than half is left and a sixteenth, what is left is read once more, and two files of each such worker twice. While there is no worker it looks every two seconds, because `isotape-service` has a copy of the limit. The files stay open.
 
 **Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before

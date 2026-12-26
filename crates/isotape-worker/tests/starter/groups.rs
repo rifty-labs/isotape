@@ -604,7 +604,8 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
     let mut worker = start_taker(&mut starter, 1);
     tell(&mut worker, 30, "own");
     hear(&mut worker);
-    let folder = std::env::temp_dir();
+    // It is on a disk: of files in memory it keeps no name that is not there.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let long = "x".repeat(200);
     let mut number = 0;
     while read(group.join("memory.current")).parse::<u64>().unwrap() < 190 * MIB {
@@ -612,6 +613,7 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
             number += 1;
             assert!(!folder.join(format!("{number}-{long}")).exists());
         }
+        assert!(number < 3_000_000, "the kernel keeps no names here");
     }
     // Some looks later.
     thread::sleep(Duration::from_millis(600));
@@ -653,6 +655,87 @@ fn what_workers_have_open_does_not_count_as_left() {
     assert!(has.iter().all(|piece| piece[0] == 1));
     drop(workers);
     fs::remove_file(program).unwrap();
+}
+
+/// Nor those of what the service has open.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_the_service_has_open_does_not_count_as_left() {
+    let name = "what_the_service_has_open_does_not_count_as_left";
+    if inside().is_none() {
+        let case = Case::new("sockets", 400);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    }
+    let mut files = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the calls read and write one such value.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut files), 0);
+        files.rlim_cur = files.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files), 0);
+    }
+    let sockets: Vec<_> = (0..15_000).map(|_| UnixStream::pair().unwrap()).collect();
+    let program = takes("sockets");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    tell(&mut worker, 150, "hidden");
+    hear(&mut worker);
+    let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+    while !wait_for(&starter) {
+        has.push(vec![1_u8; 2 * MIB as usize]);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let line = starter.line();
+    assert!(line.contains(r#""signal":9,"memory":"#), "{line}");
+    assert!(has.iter().all(|piece| piece[0] == 1));
+    drop(sockets);
+    fs::remove_file(program).unwrap();
+}
+
+/// The kernel moves to the disk what does not fit, as it does without groups. Then the container is full all the time, and nobody has to
+/// end for that. CI has swap for it. A machine without says so here and tries nothing.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_full_container_with_swap_left_ends_no_worker() {
+    let name = "a_full_container_with_swap_left_ends_no_worker";
+    if inside().is_none() {
+        let case = Case::new("swap", 400);
+        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
+        if !has_swap(&case.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        return case.run(name);
+    }
+    let program = takes("swap");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    tell(&mut worker, 60, "own");
+    hear(&mut worker);
+    let has = vec![1_u8; 420 * MIB as usize];
+    for _ in 0..200 {
+        assert!(!wait_for(&starter), "{}", starter.line());
+    }
+    tell(&mut worker, 10, "own");
+    hear(&mut worker);
+    assert!(has.iter().all(|byte| *byte == 1));
+    fs::remove_file(program).unwrap();
+}
+
+/// Whether a program in the group could have 400 MiB there.
+fn has_swap(group: &Path) -> bool {
+    let about = fs::read_to_string("/proc/meminfo").unwrap();
+    let free = about
+        .lines()
+        .find_map(|line| line.strip_prefix("SwapFree:"));
+    let free = free.unwrap().trim().strip_suffix(" kB").unwrap();
+    let groups = group.ancestors();
+    let limits = groups.map_while(|group| fs::read_to_string(group.join("memory.swap.max")).ok());
+    let mut limits = limits.filter_map(|limit| limit.trim().parse::<u64>().ok());
+    free.parse::<u64>().unwrap() > 400 << 10 && limits.all(|limit| limit >= 400 * MIB)
 }
 
 /// What it gave back is left for the others at once, and not only after the next look.

@@ -169,7 +169,8 @@ jobs:
       - name: "systemd: the tests"
         run: |
           in_groups=crates/isotape-worker/tests/in-groups.sh
-          $UNIT -p Delegate=yes "$PWD/$in_groups" "$TESTS" --ignored groups::
+          # This machine has swap, so the test that needs some has to run.
+          $UNIT -p Delegate=yes -E ISOTAPE_TEST_SWAP=1 "$PWD/$in_groups" "$TESTS" --ignored groups::
           $UNIT -p Delegate=yes -E ISOTAPE_TEST_GROUPS=1 "$PWD/$in_groups" "$NODE" --test packages/isotape/test/groups.test.ts
       - name: "systemd: a service in each way of the docs, and one that gets no groups"
         run: |

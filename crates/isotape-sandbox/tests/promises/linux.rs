@@ -2171,6 +2171,22 @@ fn group_keeper(args: &[String]) {
             write(path(c"file"), to_write)
                 .and_then(|file| call(libc::SYS_write, [file as u64, path(c"1"), 1, 0, 0, 0]))
         }
+        // As `malloc` does when it grows and gives back.
+        "its memory" => {
+            let (read_write, own) = (
+                (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+            );
+            let bytes = 1 << 16;
+            let at = call(libc::SYS_mmap, [0, bytes, 0, own, u64::MAX, 0]).unwrap() as u64;
+            call(libc::SYS_mprotect, [at, bytes, read_write, 0, 0, 0]).unwrap();
+            for how in [libc::MADV_DONTNEED, libc::MADV_FREE] {
+                call(libc::SYS_madvise, [at, bytes, how as u64, 0, 0, 0]).unwrap();
+            }
+            let fixed = own | libc::MAP_FIXED as u64;
+            call(libc::SYS_mmap, [at, bytes, 0, fixed, u64::MAX, 0]).unwrap();
+            call(libc::SYS_munmap, [at, bytes, 0, 0, 0, 0])
+        }
         // Landlock sees where they lead.
         "make above" => make(path(c"../two")),
         "make by its name" => make(path(c"/tmp/isotape-made-by-the-keeper")),
@@ -2191,6 +2207,11 @@ fn group_keeper(args: &[String]) {
             );
             call(libc::SYS_mmap, [0, 4096, code, own, u64::MAX, 0])
         }
+        "run its memory" => call(libc::SYS_mprotect, [0, 0, libc::PROT_EXEC as u64, 0, 0, 0]),
+        "merge memory" => call(
+            libc::SYS_madvise,
+            [0, 0, libc::MADV_MERGEABLE as u64, 0, 0, 0],
+        ),
         _ => panic!("{what}"),
     };
     match result {
@@ -2212,6 +2233,7 @@ fn the_keeper_of_groups_does_that_and_nothing_else() {
     }
     let act = |what: &str| run("group_keeper", &[folder.to_str().unwrap(), what]);
     act("its work").assert_ok("done\n");
+    act("its memory").assert_ok("done\n");
     assert_eq!(std::fs::read(folder.join("file")).unwrap(), b"1");
     for what in [
         "make above",
@@ -2235,6 +2257,8 @@ fn the_keeper_of_groups_does_that_and_nothing_else() {
         "start a process",
         "signal",
         "run memory",
+        "run its memory",
+        "merge memory",
     ] {
         let end = act(what);
         assert_eq!(

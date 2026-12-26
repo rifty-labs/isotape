@@ -25,10 +25,13 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::{Process, forget_workers, plain, send_with, wait};
-use super::{Groups, Kept, Memory, groups, half_of, kept_by, limit_in, machine_by, own_groups};
+use super::{
+    Groups, Kept, Memory, groups, half_of, kept_by, limit_in, line, machine_by, number, own_groups,
+    status_in,
+};
 
 const SERVICE: &str = "isotape-service";
 const WORKERS: &str = "isotape-workers";
@@ -62,6 +65,13 @@ const STILL: u64 = 8 * MIB;
 const READINGS: u32 = 4;
 /// As many looks in a row a program may keep the starter from knowing that. Then it goes by the smaller sum.
 const UNSTEADY: u32 = 4;
+
+/// What the kernel keeps at least of the name of a file that is open: a socket takes 1100 bytes, a file on a disk 1300.
+const BYTES_OF_OPEN: u64 = 1280;
+/// So old may be what is known of the files that the service has open.
+const OPEN_FOR: Duration = Duration::from_millis(100);
+/// Of so many processes beside the service it is asked at most how many files they have open.
+const PROCESSES: usize = 64;
 
 /// What the two say to each other: one of these, and a number of 4 bytes with the lowest first.
 const WORD_BYTES: usize = 5;
@@ -277,8 +287,7 @@ impl WorkerGroups {
         if (1..UNSTEADY).contains(&self.unsteady) && self.for_all.is_some() {
             return done.and(self.layout.repeat_limits());
         }
-        let for_all = |one: &Memory| (now.have + one.left).saturating_sub(margin(one.size));
-        let for_all = now.left.iter().map(for_all).min().unwrap_or(0);
+        let for_all = now.for_all();
         // A limit that falls falls first for each one, and one that rises rises first for all.
         let falls = self.for_all.is_some_and(|last| for_all < last);
         if falls {
@@ -301,16 +310,11 @@ impl WorkerGroups {
     }
 
     fn bound_each(&mut self, now: &Now) -> io::Result<()> {
-        let most = half_of(&now.left);
-        let (beyond, before_all) = (now.beyond(), now.before_all());
         let mut done = Ok(());
         for group in self.of.values_mut() {
-            let Some(had) = group.had else { continue };
-            let limit = most.max(had.saturating_add(beyond));
-            let limit = limit.min(had.saturating_add(before_all));
-            // What is left is never quite the same, and each new limit is a call.
-            let step = if had == 0 { now.little() / 16 } else { 1 };
-            done = done.and(group.allow(limit - limit % step.max(1)));
+            if let Some(had) = group.had {
+                done = done.and(group.allow(now.for_one(had)));
+            }
         }
         done
     }
@@ -354,11 +358,28 @@ impl WorkerGroups {
 struct Now {
     have: u64,
     left: Vec<Memory>,
+    /// What the kernel could still move to the disk, if there is less left than is kept for the service.
+    swap: u64,
     /// See [`at_one_time`].
     is_steady: bool,
 }
 
 impl Now {
+    /// What all together may have.
+    fn for_all(&self) -> u64 {
+        let for_all = |one: &Memory| (self.have + one.left).saturating_sub(margin(one.size));
+        self.left.iter().map(for_all).min().unwrap_or(0)
+    }
+
+    /// What one may have that had so much, or little if it is 0.
+    fn for_one(&self, had: u64) -> u64 {
+        let limit = half_of(&self.left).max(had.saturating_add(self.beyond()));
+        let limit = limit.min(had.saturating_add(self.before_all()));
+        // What is left is never quite the same, and each new limit is a call.
+        let step = if had == 0 { self.little() / 16 } else { 1 };
+        limit - limit % step.max(1)
+    }
+
     /// One may have so much more than it has, if that is more than half of all.
     fn beyond(&self) -> u64 {
         self.left_but_for(|size| size / SHORT_PART)
@@ -381,8 +402,10 @@ impl Now {
         self.left.iter().map(left).min().unwrap_or(0)
     }
 
+    /// Not while the kernel can move something to the disk: then a group is full all the time, as it would be without this.
     fn is_too_much(&self) -> bool {
-        self.left.iter().any(|one| one.left < margin(one.size))
+        let is_short = |one: &Memory| one.left + self.swap < margin(one.size);
+        self.left.iter().any(is_short)
     }
 }
 
@@ -432,12 +455,18 @@ struct Layout {
     above: Vec<Above>,
     /// The limits of `root`, the same for the group of the service, and what was read of them last.
     repeated: Vec<(Again, File, String)>,
+    /// The processes in the group of the service.
+    beside: Again,
+    /// How much the names of what they have open take, and since when that is known.
+    open: Option<(Instant, u64)>,
 }
 
 /// What says how much a group may have and has.
 struct Above {
     most: Again,
     has: Has,
+    /// What it may have on the disk and has there. None if this kernel does not count it.
+    swap: Option<(Again, Again)>,
 }
 
 /// What a group has.
@@ -550,7 +579,10 @@ impl Layout {
         for group in &site.above {
             if let Some(most) = Again::open_if_there(&group.join("memory.max"))? {
                 let has = Has::open(group)?;
-                above.push(Above { most, has });
+                let most_there = Again::open_if_there(&group.join("memory.swap.max"))?;
+                let has_there = Again::open_if_there(&group.join("memory.swap.current"))?;
+                let swap = most_there.zip(has_there);
+                above.push(Above { most, has, swap });
             }
         }
         Ok(Self {
@@ -558,6 +590,12 @@ impl Layout {
             limit: to_write(&workers.join("memory.max"))?,
             common: to_write(&common.join("cgroup.procs"))?,
             repeated,
+            beside: Again::open(
+                &(site.root)
+                    .join(site.leaf.as_deref().unwrap_or(SERVICE.as_ref()))
+                    .join("cgroup.procs"),
+            )?,
+            open: None,
             above,
             machine: Again::open(Path::new("/proc/meminfo"))?,
             have: Has::open(&workers)?,
@@ -572,34 +610,93 @@ impl Layout {
             above,
             ..
         } = self;
-        // The workers may have many files open, and the names of those cannot be taken back: a program could hide that much there. The
-        // service has names that can.
+        // The names of what is open cannot be taken back. The workers may have many files open, and hardly any other name: a program could
+        // hide that much there. So all of theirs count as taken, and of the others as many as are open.
         let names = Cell::new(0);
-        let (have, mut left, is_steady) = at_one_time(
+        let (have, levels, is_steady) = at_one_time(
             || {
                 let kept = have.kept()?;
                 names.set(kept.names);
                 Ok(kept.bytes)
             },
             || {
-                let mut all = vec![machine_by(machine.read()?.as_bytes())?];
-                for group in &mut *above {
+                // The machine, and then from the outside in. With what each has of names, and how many levels there are above it.
+                let mut levels = vec![(machine_by(machine.read()?.as_bytes())?, 0, 0)];
+                for (group, depth) in above.iter_mut().zip(1..) {
                     if let Some(size) = limit_in(group.most.read()?) {
-                        let left = size.saturating_sub(group.has.kept()?.without_names());
-                        all.push(Memory { size, left });
+                        let kept = group.has.kept()?;
+                        let left = size.saturating_sub(kept.without_names());
+                        levels.push((Memory { size, left }, kept.names, depth));
                     }
                 }
-                Ok(all)
+                Ok(levels)
             },
         )?;
-        for one in &mut left {
-            one.left = one.left.saturating_sub(names.get());
+        let names = names.get();
+        let of_others = levels.iter().map(|(_, names, _)| *names).max();
+        let of_others = of_others.unwrap_or(0).saturating_sub(names);
+        // Of fewer it makes no difference, and it takes some calls to find out.
+        let some = levels.iter().map(|(one, ..)| margin(one.size) / 16).min();
+        let open = if Some(of_others) > some {
+            self.held_by_open().min(of_others)
+        } else {
+            0
+        };
+        let mut short = None;
+        let mut left = Vec::new();
+        for (mut one, _, depth) in levels {
+            one.left = one.left.saturating_sub(names + open);
+            if one.left < margin(one.size) {
+                short = Some(depth);
+            }
+            left.push(one);
         }
+        let swap = short.map_or(Ok(0), |depth| self.swap_left(depth))?;
         Ok(Now {
             have,
             left,
+            swap,
             is_steady,
         })
+    }
+
+    /// What the names of all that the service and those beside it have open take, about. Rather too much: a process says how many it has
+    /// room for, and that it doubles.
+    fn held_by_open(&mut self) -> u64 {
+        if let Some((since, bytes)) = self.open
+            && since.elapsed() < OPEN_FOR
+        {
+            return bytes;
+        }
+        let files = |process: &str| {
+            let about = status_in(&Path::new("/proc").join(process)).ok()?;
+            line(&about, "FDSize")?.parse::<u64>().ok()
+        };
+        let bytes = match self.beside.read() {
+            Ok(all) if all.lines().count() <= PROCESSES => {
+                // One that has just ended has none.
+                all.lines().filter_map(files).sum::<u64>() * BYTES_OF_OPEN
+            }
+            // Then all names count as those of open files.
+            _ => u64::MAX,
+        };
+        self.open = Some((Instant::now(), bytes));
+        bytes
+    }
+
+    /// What the kernel can still move to the disk of a group so far in, or of the machine if that is 0: no more than each one around it
+    /// may have there.
+    fn swap_left(&mut self, depth: usize) -> io::Result<u64> {
+        let mut left = number(self.machine.read()?.as_bytes(), "SwapFree").unwrap_or(0);
+        for group in &mut self.above[..depth] {
+            if let Some((most, has)) = &mut group.swap
+                && let Some(most) = limit_in(most.read()?)
+            {
+                let has: u64 = has.read()?.trim().parse().map_err(io::Error::other)?;
+                left = left.min(most.saturating_sub(has));
+            }
+        }
+        Ok(left)
     }
 
     /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
@@ -1251,6 +1348,63 @@ mod tests {
         assert_eq!(sum([100, 100, 0, 0, 0]).unwrap(), 300);
         assert_eq!(sum([200, 100, 100, 0, 0]).unwrap(), 300);
         assert_eq!(sum([100, 200, 100, 200, 100]).unwrap(), 300);
+    }
+
+    /// Else the kernel looks for the largest among all, and may take a neighbour.
+    #[test]
+    fn one_that_takes_all_it_can_meets_its_own_limit_first() {
+        let sizes = [400, 1000, 6000, 64_000].map(|mib| mib * MIB);
+        let mut cases = 0;
+        for size in sizes {
+            let part = |parts: u64| size / 40 * parts;
+            for (service, own, others) in (0..=40).flat_map(|service| {
+                (0..=40 - service).flat_map(move |own| {
+                    (0..=40 - service - own).map(move |others| (service, own, others))
+                })
+            }) {
+                let now = Now {
+                    have: part(own) + part(others),
+                    left: vec![Memory {
+                        size,
+                        left: size - part(service + own + others),
+                    }],
+                    swap: 0,
+                    is_steady: true,
+                };
+                let limit = now.for_one(part(own));
+                assert!(limit >= part(own), "{size} {service} {own} {others}");
+                if now.is_too_much() {
+                    continue;
+                }
+                cases += 1;
+                let have = limit + part(others);
+                // Where nothing more can be given it has as much as before.
+                assert!(
+                    have < now.for_all() || limit == part(own),
+                    "{size} {service} {own} {others}"
+                );
+                assert!(now.for_all() + part(service) < size);
+            }
+        }
+        assert!(cases > 10_000);
+    }
+
+    /// A container that may use the disk is full all the time.
+    #[test]
+    fn nobody_has_to_end_while_something_can_move_to_the_disk() {
+        let now = |left: u64, swap: u64| Now {
+            have: 100 * MIB,
+            left: vec![Memory {
+                size: 400 * MIB,
+                left: left * MIB,
+            }],
+            swap: swap * MIB,
+            is_steady: true,
+        };
+        assert!(!now(16, 0).is_too_much());
+        assert!(now(15, 0).is_too_much());
+        assert!(now(0, 15).is_too_much());
+        assert!(!now(0, 16).is_too_much());
     }
 
     #[test]

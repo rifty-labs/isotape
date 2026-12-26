@@ -565,7 +565,7 @@ pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_
         (libc::SYS_close, Allow),
         // A debug build asks whether a descriptor is open before it closes it.
         (libc::SYS_fcntl, one_of(1, &[libc::F_GETFD])),
-        // Memory, never to be executed.
+        // Memory, never to be executed: what `malloc` asks for as it grows and gives back.
         (libc::SYS_brk, Allow),
         (libc::SYS_munmap, Allow),
         (libc::SYS_mremap, Allow),
@@ -576,9 +576,29 @@ pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_
                 only(
                     3,
                     INT,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
                 ),
                 is(4, INT, -1),
+            ]]),
+        ),
+        (
+            libc::SYS_mprotect,
+            AllowIf(vec![vec![only(
+                2,
+                LONG,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )]]),
+        ),
+        (
+            libc::SYS_madvise,
+            one_of(2, &[libc::MADV_DONTNEED, libc::MADV_FREE]),
+        ),
+        // The name of a piece of memory.
+        (
+            libc::SYS_prctl,
+            AllowIf(vec![vec![
+                is(0, INT, libc::PR_SET_VMA),
+                is(1, LONG, libc::PR_SET_VMA_ANON_NAME as c_int),
             ]]),
         ),
         (libc::SYS_restart_syscall, Allow),
