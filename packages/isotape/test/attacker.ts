@@ -9,12 +9,12 @@ import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
 
-// The rules of a sandbox that it does not put on: the starter sends them first. docs/protocol.md, "The process".
+// The rules of a sandbox that it does not put on: the starter sends them first. docs/protocol.md, "The rules of the sandbox".
 if (process.platform === "darwin") {
   const take = (bytes: number) => {
     const taken = Buffer.alloc(bytes);
     for (let at = 0; at < bytes; ) {
-      const read = readSync(0, taken, at);
+      const read = readSync(0, taken.subarray(at));
       if (read === 0) process.exit(1);
       at += read;
     }

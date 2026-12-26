@@ -117,7 +117,7 @@ From then on it is for a tenant whose first run was called with that environment
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
 `--file` after these, descriptor 3 is [the file](#the-file).
 
-**The rules of the sandbox**, only on macOS. To make them out of their text takes the system longer than all else that a
+**The rules of the sandbox.** Only on macOS. To make them out of their text takes the system longer than all else that a
 worker does before its `hello`. So the starter makes them once, when the first worker is under way, and starts each with
 `--rules` as the last option. Then descriptor 0 begins with them: their length in bytes, a `u32`, and the rules, in a
 form that only this version of macOS knows. A length of 0 means that this macOS makes them only together with the lock:

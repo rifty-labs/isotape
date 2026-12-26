@@ -1021,8 +1021,8 @@ does this once and not for each worker. For the three pipes of a worker, Node re
 answer to each. A run in a process that is there costs none of this.
 
 On macOS the first worker process of an `Isotape` also waits until isotape has [tried the
-sandbox](api.md#versions-of-macos). On a virtual Mac of GitHub with 3 processors and macOS 26 it was ready about 12 ms
-later for that (medians of 60 starts with and 60 without: 9 and 15 ms in two rounds).
+sandbox](api.md#versions-of-macos). On a virtual Mac of GitHub with 3 processors and macOS 26 its first run ended about
+9 ms later for that (medians of 40 starts with and 40 without: 8, 9 and 11 ms in three rounds).
 
 ## Where do large bytes lie?
 
