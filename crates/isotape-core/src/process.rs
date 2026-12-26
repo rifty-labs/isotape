@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::heap::TO_STOP_ALONE;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc::{self, Account};
 use crate::{code, engine, kept_pages};
@@ -41,8 +42,9 @@ const MIB: usize = 1024 * 1024;
 
 /// For what no line of the table is for: V8's own tables, stacks, what `malloc` keeps for the next block, and the gaps that
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
-/// of it. The little more that V8 can give a stopped program comes from here too: 17 MiB for one. All can have some 256 together, which
-/// is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE) before that is over.
+/// of it. What a stopped program can get past its share comes from here too: 16 MiB for each, and [`TO_STOP_ALONE`] for one at a time, but no more than
+/// that for all together, and beside it 1 MiB for each in small pieces. That is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE)
+/// before that is over, as long as nothing else comes on top. What the program had not taken of its own share does too.
 const REST: usize = 512 * MIB;
 
 /// The table in docs/api.md, under "Memory to plan for". The limits of the runs come on top.
@@ -86,6 +88,7 @@ const STEPS: usize = 8;
 /// What may come on top while a program is on its way out, before others go for it. Twice that for all who had to
 /// stop together, then all go: a tenant can always send another one to be stopped.
 const MEANWHILE: isize = NOT_FAR;
+const _: () = assert!(TO_STOP_ALONE.cast_signed() <= MEANWHILE);
 
 /// How long others wait for programs on their way out while the process is past its bound, or for the memory of those that have
 /// ended, all together. After that they go too, whoever leaves: programs that end one after the other could keep it there else.

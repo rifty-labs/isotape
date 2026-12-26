@@ -83,6 +83,7 @@ fn cost(program: Program, result: &str) -> (Counts, u32) {
         long_copies: after.long_copies - before.long_copies,
         waits_in_vain: after.waits_in_vain - before.waits_in_vain,
         waits_for_code: after.waits_for_code - before.waits_for_code,
+        waits_to_stop: after.waits_to_stop - before.waits_to_stop,
         known_names: after.known_names - before.known_names,
         collected_when_asked: after.collected_when_asked - before.collected_when_asked,
         objects_at_once: after.objects_at_once - before.objects_at_once,

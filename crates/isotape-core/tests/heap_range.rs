@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -667,6 +667,96 @@ const CODE: &str = "let table = {};
         }
     }
     return expressions.length";
+
+/// So much is promised to programs that only wait. With this and the shares of a test nothing is left for anybody past its share.
+fn all_others(mib: usize) -> Vec<Actor> {
+    let halves = [mib / 2, mib - mib / 2];
+    let others = halves.map(|share| Actor::start((share - 48) * MIB, "await host.go()"));
+    others
+        .iter()
+        .for_each(|other| assert!(other.waits().is_ok()));
+    others.into()
+}
+
+/// Programs that grow without end, each with a `heapMiB` at which its next piece is far more than what is left of its share.
+const GROWS_FAR: [(&str, &str, &[usize]); 5] = [
+    (
+        "array",
+        "const all = []; for (;;) all.push(1.5)",
+        &[256, 512],
+    ),
+    (
+        "Map",
+        "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
+        &[64, 128, 256],
+    ),
+    (
+        "Set",
+        "const all = new Set(); for (let i = 0;; i++) all.add(i)",
+        &[128],
+    ),
+    (
+        "object",
+        "const all = {}; for (let i = 0;; i++) all['k' + i] = i",
+        &[128],
+    ),
+    // V8 does not look for a stop between the turns of the loop, and each of the arrays grows in one of them.
+    (
+        "fifty arrays",
+        "const all = Array.from({ length: 50 }, () => []); for (let i = 0;; i++) all[i % 50].push(i + 0.5)",
+        &[256, 512],
+    ),
+];
+
+/// The program keeps arrays of so many numbers for ever, in a loop where V8 does not look for a stop.
+fn grows_no_further_than_its_turn(heap: usize, numbers: usize) {
+    let before = isotape_core::heap_range().1;
+    let (end, most) = most_open_until_the_end_of(|| {
+        Actor::of(program(heap * MIB, &format!("const all = [];
+        const take = turns => {{ for (let i = 0; i < turns; i++) all.push(new Array({numbers}).fill(1.5)) }};
+        for (let i = 0; i < 20; i++) {{ take(50); all.length = 0 }}
+        take(1e9)")).among_strangers())
+    });
+    assert_eq!(end.outcome, "memory");
+    let (took, share) = ((most - before) / MIB, heap + 48);
+    assert!(took > share, "it had no turn: {took} MiB");
+    // With what V8 opens for itself.
+    assert!(took <= share + 256 + 32, "{took} MiB");
+}
+
+/// How the program ended, and the most that was open in the range meanwhile. It starts, or goes on, once somebody watches.
+fn most_open_until_the_end_of(goes: impl FnOnce() -> Actor) -> (End, usize) {
+    let [watches, is_over] = [(); 2].map(|()| AtomicBool::new(false));
+    let most = AtomicUsize::new(0);
+    let end = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !is_over.load(Ordering::Relaxed) {
+                most.fetch_max(isotape_core::heap_range().1, Ordering::Relaxed);
+                watches.store(true, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        });
+        while !watches.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        let end = goes().end_for_good();
+        is_over.store(true, Ordering::Relaxed);
+        end
+    });
+    (end, most.into_inner())
+}
+
+/// Each of them alone at the end of its share, beside programs that have been promised all the rest.
+fn grows_far_beside_full_shares(what: &str) {
+    let (_, code, heaps) = GROWS_FAR.iter().find(|it| it.0 == what).unwrap();
+    for heap in *heaps {
+        let others = all_others(3584 - heap - 48);
+        let end = Actor::start(heap * MIB, code).end_for_good();
+        assert_eq!(end, ended("memory"), "{what} with {heap} MiB");
+        others.into_iter().for_each(Actor::stop);
+    }
+    assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+}
 
 scenes! {
     /// If the range for machine code is full, V8 loses the next program that needs any, and the process with it.
@@ -2497,8 +2587,9 @@ scenes! {
     }
 
     /// Like that one, but every 50 turns it drops what it has taken in the loop and begins again. Both times it needs about
-    /// 10 MiB past its share. The first is what it gets to stop in, and what it frees of that does not come back.
-    fn who_goes_on_after_the_stop_gets_no_room_again() {
+    /// 10 MiB past its share. The first is what any program gets to stop in, and what it frees of that does not come back. The second time
+    /// it has its turn to take more.
+    fn who_goes_on_after_the_stop_gets_room_again_in_its_turn() {
         let _others = [2048, 1264].map(|heap| {
             let other = Actor::start(heap * MIB, "await host.go()");
             other.waits().unwrap();
@@ -2520,8 +2611,57 @@ scenes! {
         let once = takes(50);
         assert_eq!(once.end(), ended("memory"));
         once.gone();
-        let end = takes(100).end_for_good();
-        assert_eq!((&*end.outcome, end.lost), ("memory", Some(Lost::OutOfMemory)));
+        assert_eq!(takes(100).end_for_good(), ended("memory"));
+    }
+
+    /// Like that one, but it never comes to the end of its loop. In its turn it takes room, drops it and takes it again, until its time to
+    /// stop is over: then its thread is lost. All that time it has no more than one turn may take, and a neighbour gets all of its share.
+    fn who_takes_room_again_and_again_in_its_turn_is_lost_and_costs_no_neighbour_its_room() {
+        let neighbour = Actor::of(program(100 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 540; i++) all.push(new Array(16_800).fill(1.5));
+            return all.length").tenant(2).among_strangers());
+        let neighbours_call = neighbour.waits().unwrap();
+        let _others = all_others(3584 - 148 - 176);
+        let before = isotape_core::heap_range().1;
+        let hostile = Actor::of(program(128 * MIB, &format!("{CUT_SHORT}
+            let some;
+            const take = turns => {{
+                for (let i = 0; i < turns; i++) {{
+                    if (i % 200 === 0) some = [];
+                    const array = new Array(16_800).fill(1.5);
+                    array.length = 1;
+                    some.push(array);
+                }}
+            }};
+            // V8 compiles it, and leaves out the look for a stop.
+            for (let i = 0; i < 20; i++) take(100);
+            some = []; cutShort(680); await host.go(); take(1e9)")).tenant(1).among_strangers());
+        let call = hostile.waits().unwrap();
+        let (end, most) = most_open_until_the_end_of(|| {
+            hostile.go(call);
+            hostile
+        });
+        assert_eq!((&*end.outcome, end.lost), ("memory", Some(Lost::DidNotStop)));
+        let took = most - before;
+        assert!(took > (176 + 16) * MIB, "it had no turn: {} MiB", took / MIB);
+        assert!(took <= (176 + 256) * MIB, "{} MiB", took / MIB);
+        neighbour.go(neighbours_call);
+        assert_eq!(neighbour.end_for_good(), ended("540"));
+    }
+
+    /// V8 does not look for a stop in this loop, and all the rest is free. The program keeps what it takes, and gets no more of it than its turn
+    /// gives.
+    fn who_goes_on_growing_after_the_stop_gets_no_more_than_its_turn_gives() {
+        grows_no_further_than_its_turn(64, 35_000);
+    }
+
+    /// The same with arrays that fill their steps.
+    fn who_goes_on_growing_with_full_steps_gets_no_more_than_its_turn_gives() {
+        grows_no_further_than_its_turn(128, 65_500);
+    }
+
+    fn who_goes_on_growing_in_a_large_heap_gets_no_more_than_its_turn_gives() {
+        grows_no_further_than_its_turn(512, 65_500);
     }
 
     /// An array that grows needs its next size in one piece while the old one is there: 113 MiB beside 76 here, and the
@@ -2536,6 +2676,162 @@ scenes! {
             other.go(call);
             assert_eq!(other.end(), ended("1"));
         }
+    }
+
+    /// The arrays leave the end of their last steps empty. So the share is full before the heap is.
+    fn a_map_that_grows_beside_arrays_with_gaps_keeps_the_thread() {
+        let others = all_others(3584 - 128 - 48);
+        let end = Actor::start(128 * MIB, "const kept = [];
+            for (let i = 0; i < 590; i++) kept.push(new Array(16_800).fill(1.5));
+            const all = new Map(); for (let i = 0;; i++) all.set(i, i)").end_for_good();
+        assert_eq!(end, ended("memory"));
+        others.into_iter().for_each(Actor::stop);
+    }
+
+    /// V8 copies one of the texts in a module to the heap in one piece while it makes the module.
+    fn a_module_that_needs_far_more_than_its_share_keeps_the_thread() {
+        let others = all_others(3584 - 128 - 48);
+        let end = Actor::start(128 * MIB, "const leb = n => { const all = [];
+                do { all.push(n & 127 | (n > 127 ? 128 : 0)); n >>>= 7 } while (n); return all };
+            const name = [...'sourceMappingURL'].map(c => c.charCodeAt());
+            const text = 99_999_000;
+            const head = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 11,
+                0, ...leb(1 + name.length + 4 + text), name.length, ...name, ...leb(text)];
+            const bytes = new Uint8Array(head.length + text).fill(97);
+            bytes.set(head);
+            const kept = [];
+            for (let i = 0; i < 90 * 32; i++) {
+                const some = new Array(1000);
+                for (let j = 0; j < 4; j++) some[j] = new Array(990).fill(1.5);
+                kept.push(some);
+            }
+            new WebAssembly.Module(bytes); return kept.length").end_for_good();
+        assert_eq!(end, ended("memory"));
+        others.into_iter().for_each(Actor::stop);
+    }
+
+    fn an_array_that_needs_far_more_than_its_share_keeps_the_thread() {
+        grows_far_beside_full_shares("array");
+    }
+
+    fn a_map_that_needs_far_more_than_its_share_keeps_the_thread() {
+        grows_far_beside_full_shares("Map");
+    }
+
+    fn a_set_that_needs_far_more_than_its_share_keeps_the_thread() {
+        grows_far_beside_full_shares("Set");
+    }
+
+    fn an_object_that_needs_far_more_than_its_share_keeps_the_thread() {
+        grows_far_beside_full_shares("object");
+    }
+
+    fn many_arrays_that_need_far_more_than_their_share_keep_the_thread() {
+        grows_far_beside_full_shares("fifty arrays");
+    }
+
+    /// What V8 compiles of them is not in this range, and what it keeps for them there is.
+    fn many_regular_expressions_cost_no_thread() {
+        for heap in [128, 512] {
+            let others = all_others(3584 - heap - 48);
+            let end = Actor::start(heap * MIB, "const all = [];
+                for (let n = 0;; n++) {
+                    const it = new RegExp(n + 'ab'.repeat(8000) + '|x' + n);
+                    for (let i = 0; i < 3; i++) it.exec('q');
+                    all.push(it);
+                }").end_for_good();
+            assert_eq!(end.lost, None, "{heap}");
+            assert!(["memory", "process-memory"].contains(&&*end.outcome), "{end:?}");
+            others.into_iter().for_each(Actor::stop);
+        }
+    }
+
+    /// No run waits for the isolate made ahead, and its state has 120 MiB of what the program needs. So it goes.
+    fn a_state_loaded_ahead_is_not_in_the_way_of_a_program_that_stops() {
+        let state = state_of("globalThis.all = Array.from({ length: 15 }, () => new Array(2 << 20).fill(null))");
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        for _ in 0..2 {
+            let run = program(200 * MIB, "return all.length").snapshot(&state);
+            let run = Actor::of(run.keep_ready(KeepReady::Everything));
+            assert_eq!(run.end(), ended("15"));
+            run.gone();
+        }
+        assert!(isotape_core::has_spare());
+        let nothing = |heap: usize, code: &str| Actor::of(program(heap * MIB, code).keep_ready(KeepReady::Nothing));
+        let others = [1656, 1656].map(|heap| nothing(heap, "await host.go()"));
+        others.iter().for_each(|other| assert!(other.waits().is_ok()));
+        assert!(isotape_core::has_spare());
+        let end = nothing(128, GROWS_FAR[1].1).end_for_good();
+        assert_eq!(end, ended("memory"));
+        assert!(!isotape_core::has_spare());
+    }
+
+    /// There is room for one of them at a time to be so far past its share, so the other one waits. A neighbour takes all but a
+    /// little of its share meanwhile, and is refused nothing.
+    fn programs_that_need_far_more_than_their_shares_at_once_keep_their_threads() {
+        let neighbour = Actor::of(program(100 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 540; i++) all.push(new Array(16_800).fill(1.5));
+            return all.length").tenant(9));
+        let call = neighbour.waits().unwrap();
+        let others = all_others(3584 - 148 - 2 * 304);
+        // Its turn takes a few hundredths of a second, so the wait is long enough on a slow machine too.
+        let array = GROWS_FAR[0].1;
+        let grow = [1, 2].map(|tenant| Actor::of(program(256 * MIB, array).tenant(tenant)));
+        neighbour.go(call);
+        for program in grow {
+            assert_eq!(program.end_for_good(), ended("memory"));
+        }
+        assert_eq!(neighbour.end_for_good(), ended("540"));
+        others.into_iter().for_each(Actor::stop);
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// What the shares leave is enough for one of them, and it is still free while V8 collects the garbage of that one. So the
+    /// others wait all the same.
+    fn what_the_shares_leave_is_not_promised_to_all_that_stop() {
+        let others = all_others(3584 - 256 - 3 * 176);
+        let grows = format!("await host.go(); {}", GROWS_FAR[1].1);
+        let maps = [1, 2, 3].map(|tenant| Actor::of(program(128 * MIB, &grows).tenant(tenant).among_strangers()));
+        let calls = maps.each_ref().map(|map| map.waits().unwrap());
+        for (map, call) in maps.iter().zip(calls) {
+            map.go(call);
+        }
+        for map in maps {
+            assert_eq!(map.end_for_good(), ended("memory"));
+        }
+        others.into_iter().for_each(Actor::stop);
+    }
+
+    /// The first one gets what it needs to stop, and does not stop: V8 goes on inside a call of its own code for ever. So its thread is
+    /// lost, and it keeps what it has, and the turn. The next one waits in vain, finds no room, and its thread is lost too. Their
+    /// neighbour still gets all of its share.
+    fn whoever_does_not_stop_with_what_it_got_costs_the_next_one_its_thread_and_no_neighbour() {
+        let neighbour = Actor::of(program(100 * MIB, "await host.go(); const all = [];
+            for (let i = 0; i < 540; i++) all.push(new Array(16_800).fill(1.5));
+            return all.length").tenant(9).among_strangers());
+        let call = neighbour.waits().unwrap();
+        let grows = format!("await host.go(); {}", GROWS_FAR[1].1);
+        let next = Actor::of(program(128 * MIB, &grows).tenant(2).among_strangers());
+        let next_call = next.waits().unwrap();
+        let _others = all_others(3584 - 148 - 2 * 176);
+        // The table is full, and the next number makes it grow.
+        let hostile = Actor::of(program(128 * MIB, "const map = new Map();
+            for (let i = 1; i <= 8_388_608; i++) map.set(-i, i);
+            const endless = { length: 2 ** 53 - 1, get 0() { host.go(); return map } };
+            [].forEach.call(endless, Function.prototype.call, Map.prototype.set)").tenant(1).among_strangers());
+        hostile.waits().unwrap();
+        // Until it has the larger table too. On a slow machine its time to stop can be over by then: it goes on all the same.
+        let begun = std::time::Instant::now();
+        while isotape_core::heap_range().1 < 300 * MIB {
+            assert!(begun.elapsed() < Duration::from_secs(60), "it has not got the larger table");
+            std::thread::yield_now();
+        }
+        next.go(next_call);
+        neighbour.go(call);
+        let lost = |why| End { outcome: "memory".to_owned(), lost: Some(why) };
+        assert_eq!(next.end_for_good(), lost(Lost::OutOfMemory));
+        assert_eq!(hostile.end_for_good(), lost(Lost::DidNotStop));
+        assert_eq!(neighbour.end_for_good(), ended("540"));
     }
 
     /// What a program may need to stop is not taken from its share. These need nearly all of theirs while the others have

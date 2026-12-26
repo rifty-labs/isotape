@@ -2491,7 +2491,7 @@ mod tests {
         ) {
             return;
         }
-        const NAMES: [&str; 11] = [
+        const NAMES: [&str; 12] = [
             "nothing",
             "uncounted",
             "machine code",
@@ -2499,6 +2499,7 @@ mod tests {
             "pages",
             "control",
             "spare",
+            "the turn to stop",
             "output",
             "a text",
             "watchdog",
@@ -2516,6 +2517,7 @@ mod tests {
                 "pages" => drop(crate::pages::lock_for_tests()),
                 "control" => drop(crate::control::tests::lock(control)),
                 "spare" => drop(crate::spare::lock_for_tests()),
+                "the turn to stop" => crate::to_stop::get_ready(),
                 "output" => drop(output.take()),
                 "a text" => text.was_refused(),
                 "watchdog" => drop(crate::watchdog::lock_for_tests()),

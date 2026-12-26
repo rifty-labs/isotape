@@ -1522,7 +1522,8 @@ points an honest one can cause the same without meaning to.
     code](memory.md#who-gets-the-room-for-machine-code), and up to 50 milliseconds of that also if there is enough,
     while programs of others are about to leave it;
   - runs with more than their part of the heaps [wait for each
-    other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow;
+    other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow, and those
+    that have come to their `heapMiB` for up to 3 seconds;
   - they find no [isolate made ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);
 - keep runs of others [waiting for room](neighbours.md#for-room-in-the-heaps-with-few-processes), if `maxProcesses` is
   below `maxRuns`, and with `maxProcesses: 1` for most of the time;
