@@ -273,16 +273,17 @@ export class Keeper {
       if (retry === "if shared") reading.retry = retry;
       else if (typeof retry === "object" && retry.identity !== reading.retry.identity) reading.retry = "once";
     }
-    // Another pool can replace the file while this pool still has its old handle open.
-    // The group's retry may fail to check the name. Keep this caller's own
-    // observation so it can still recognize a repair after a failed write.
-    const checking = stateIdentity(file);
-    let shared, current;
+    // The read is already running. Its entry is removed before the retry
+    // starts. A name check that finishes later could be seeing a repair
+    // that nobody has tried to open yet.
+    const current = await stateIdentity(file);
+    const beforeFailure = this.#reading.get(file) === reading ? current : null;
+    let shared;
     try {
-      [shared, current] = await Promise.all([reading.result, checking]);
+      shared = await reading.result;
     } catch (error) {
       if (!isOfSystem(error)) throw error;
-      return { failed: true, identity: await checking };
+      return { failed: true, identity: error instanceof ReadError ? error.identity : beforeFailure };
     }
     // A local write during a failed read sends all the original callers back to
     // check the saved file. Otherwise they must have seen the same file or absence.
@@ -302,7 +303,7 @@ export class Keeper {
     }
   }
 
-  /** A retry always opens the file directly. It cannot join another read or retry again. */
+  /** Open directly. Only a replacement can have a retry of its own. */
   async #retry(
     file: string,
     key: string,
@@ -312,25 +313,38 @@ export class Keeper {
     error: unknown,
   ): Reading {
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
-    if (retry !== "once") {
-      if (retry === "if shared" && joinedAt === undefined) throw error;
-      const pending = joinedAt === undefined ? undefined : this.#pending.get(key);
-      // If the write has already happened, leave the one read of it to the callers.
-      const info = pending?.writes !== joinedAt ? undefined : await lstat(file, { bigint: true }).catch(unlessGone);
+    if (retry === "once") return read(file, key, worker);
+    if (retry === "if shared" && joinedAt === undefined) throw error;
+    const pending = joinedAt === undefined ? undefined : this.#pending.get(key);
+    if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
+
+    // A handle identifies the file whose read failed. The name may already
+    // refer to a replacement, so consult it only if the open itself failed.
+    let identity: string;
+    if (error instanceof ReadError) identity = error.identity;
+    else {
+      const info = await lstat(file, { bigint: true }).catch(unlessGone);
       if (pending?.writes !== joinedAt || info === undefined) return { failed: true, identity: undefined };
-      if (typeof retry === "object" && retry.identity === stateIdentityOf(info)) return retry;
       if (this.#isCancelled) throw error;
-      // A link is a shared miss too. Never follow it or retry it as a file.
-      if (!info.isFile()) return { failed: true, identity: stateIdentityOf(info) };
-      try {
-        return await read(file, key, worker);
-      } catch (again) {
-        if (!isOfSystem(again)) throw again;
-        if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
-        return { failed: true, identity: stateIdentityOf(info) };
-      }
+      identity = stateIdentityOf(info);
+      if (!info.isFile()) return { failed: true, identity };
     }
-    return read(file, key, worker);
+    if (typeof retry === "object" && retry.identity === identity) return retry;
+    try {
+      return await read(file, key, worker);
+    } catch (again) {
+      if (!isOfSystem(again) || this.#isCancelled) throw again;
+      if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
+      // If we know the first handle was old, a denied open may have been
+      // our first attempt on a repair. Allow one last try unless the name
+      // is gone or we can confirm that both attempts were on the same file.
+      if (error instanceof ReadError) {
+        const current = again instanceof ReadError ? again.identity : await stateIdentity(file);
+        if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
+        if (!this.#isCancelled && current !== undefined && current !== identity) return read(file, key, worker);
+      }
+      return { failed: true, identity: again instanceof ReadError ? again.identity : identity };
+    }
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
@@ -345,7 +359,7 @@ export class Keeper {
       source = await (active ? this.#join(active, file, key, worker, retry) : group.result);
     } catch (error) {
       if (!isOfSystem(error)) throw error;
-      return group.joinedAt === undefined ? null : { failed: true, identity: null };
+      return group.joinedAt === undefined ? null : { failed: true, identity: error instanceof ReadError ? error.identity : null };
     }
     if (source && "failed" in source) return source;
     if (!source?.found) return source?.identity;
@@ -474,21 +488,39 @@ function stateIdentityOf({ dev, ino, size, mtimeNs, ctimeNs, uid, mode }: BigInt
 // Never follow a link, and never wait for a writer if the file was replaced by a pipe.
 const READ_STATE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
+/** Keep the identity from the handle when reading the state fails. */
+class ReadError extends Error {
+  readonly identity: string;
+  readonly code: string | undefined;
+
+  constructor(identity: string, cause: NodeJS.ErrnoException) {
+    super(cause.message, { cause });
+    this.identity = identity;
+    this.code = cause.code;
+  }
+}
+
 /** The identity of the file actually opened, even when its contents are unusable. */
 async function read(path: string, key: string, worker: WorkerBuild) {
   const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
+  let identity: string | undefined;
   try {
-    const info = await file.stat({ bigint: true });
-    const identity = stateIdentityOf(info);
-    const found = await contents(file, info);
-    if (!found || found.head.key !== key) return { identity };
-    // Only a hit counts as a use. A changed worker must pass its build check first.
-    const used = found.head.worker === worker.identity || (worker.value !== undefined && found.head.build === worker.value);
-    if (used) await touch(file);
-    return { identity, found, used: used as boolean | Promise<void> };
-  } finally {
-    await file.close();
+    try {
+      const info = await file.stat({ bigint: true });
+      identity = stateIdentityOf(info);
+      const found = await contents(file, info);
+      if (!found || found.head.key !== key) return { identity };
+      // Only a hit counts as a use. A changed worker must pass its build check first.
+      const used = found.head.worker === worker.identity || (worker.value !== undefined && found.head.build === worker.value);
+      if (used) await touch(file);
+      return { identity, found, used: used as boolean | Promise<void> };
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (identity === undefined || !isOfSystem(error)) throw error;
+    throw new ReadError(identity, error);
   }
 }
 

@@ -143,13 +143,28 @@ started eight setups. Now they start one and get the same result in eight separa
 objects. On both PR revisions this took three opens in total with no file or a truncated
 file and four with an unreadable file.
 
+In a two-pool test a read failed on an old handle after a second pool saved a
+replacement. A joining caller had already seen the replacement. The first attempt to
+open it and the following name check failed. The first pool now uses the identity
+from the old handle. Both callers got the replacement in three opens and two name
+checks, without a write. On `018eb0a2`, with the first local write failing, two opens
+and three checks led to two write attempts and the replacement was overwritten.
+With a persistent denial the group made four opens, up from two, before falling
+back to setup. A failure after the handle check adds one error object that carries
+the identity. A successful read needs no new metadata call.
+
 A joining caller can still know which file it saw when the group’s name check fails.
 In a two-pool test the other pool saved a repair while the local write failed. With
 one further permission error on the repair, the waiter and the next hit both used
 the saved result. This took five opens, three name checks and two setups. On
 `26ed23a7`, four opens, three checks and three setups overwrote the repair.
 The same counts held when neither caller could check the name before the write.
-If the name check succeeds and the same file remains, there is no extra open.
+A check that finishes before the original read fails can identify an unchanged
+file and avoid another open. A later check may already see a repair. With the
+repair arriving either during the failed retry check or after it, the waiter
+and the next hit kept the repair in five opens and two setups. On `018eb0a2`
+both orders took four opens and three setups and overwrote the repair.
+A late check can now cost one extra open even if the file did not change.
 
 A shared error can leave the file identity unknown. With eight callers, a denied open,
 a denied name check and two denied opens on the repair, the group used one setup
