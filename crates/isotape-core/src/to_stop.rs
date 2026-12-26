@@ -5,14 +5,16 @@
 //! such program, not for two. So they go one after another, and each is stopped with what it asked for.
 //!
 //! **Who waits:** only a program that V8 cannot go on with otherwise, see [`Share::gets_room_to_stop`]. It waits on its own thread and
-//! holds no lock meanwhile. Whoever comes to its turn too late gets what is free then, which may be too little.
+//! holds no lock meanwhile. Whoever comes to its turn too late gets what is free then, which may be too little. Once it is told to stop it waits
+//! no longer: it needs all of its time for that, since V8 collects its garbage first.
 //!
 //! **Whose turn is next:** that of the tenant who had one the longest time ago. By the order in which programs come, a tenant with
 //! many would have all others wait for each of them.
 //!
 //! **When a turn is over:** when the isolate is gone, when the program goes on after all, or when its thread is lost. If somebody waits,
-//! also when it has taken nothing for [`LONGEST_TURN`]: it may be in a call that V8 cannot stop. What it has then is still there,
-//! so [`Share::takes_what_is_free`] looks at the room itself, whoever has the turn.
+//! also when it has taken nothing for [`LONGEST_TURN`], and V8 is not collecting its garbage: it may be in a call that V8 cannot stop. If it has
+//! so much that there is no room for the next one, that one waits on for as long as it can. [`Share::takes_what_is_free`] looks at the room itself,
+//! whoever has the turn.
 //!
 //! [`Share::gets_room_to_stop`]: crate::heap::Share::gets_room_to_stop
 //! [`Share::takes_what_is_free`]: crate::heap::Share::takes_what_is_free
@@ -23,16 +25,12 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::control::STOP_GRACE;
 use crate::heap::SLOTS;
 use crate::{counts, malloc};
 
 /// How long a program waits, all its waits together. In our tests eight that came at once, on eight processors with other work,
 /// had all had their turns after 2.4 seconds.
 pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(3);
-
-/// How much of that is left once the program was told to stop. After [`STOP_GRACE`] it counts as one that does not stop.
-const LONGEST_WAIT_AFTER_STOP: Duration = STOP_GRACE.checked_div(2).unwrap();
 
 /// How long a program can have the turn and take nothing while others wait. Most were through in less than half of it.
 const LONGEST_TURN: Duration = Duration::from_secs(1);
@@ -42,6 +40,8 @@ const LONGEST_TURN: Duration = Duration::from_secs(1);
 static TURN: AtomicU64 = AtomicU64::new(0);
 const SLOT_BITS: u32 = 8;
 const _: () = assert!(SLOTS < 1 << SLOT_BITS);
+/// In place of the time while V8 collects garbage: it is always later than now.
+const NOT_YET: u64 = u64::MAX >> SLOT_BITS;
 
 static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -132,8 +132,14 @@ impl Line {
     }
 }
 
-/// Whether the program in this slot has the turn now. It gets it if nobody has it any more, and nobody else is to have it first.
-pub(crate) fn takes_its_turn(slot: usize, tenant: u32, now: Instant) -> bool {
+/// Whether the program in this slot has the turn now. It gets it if nobody has it any more, and nobody else is to have it first. If somebody
+/// has had it for too long, only if there `is_room` beside what that one keeps.
+pub(crate) fn takes_its_turn(
+    slot: usize,
+    tenant: u32,
+    now: Instant,
+    is_room: impl Fn() -> bool,
+) -> bool {
     let mut line = line();
     let turn = TURN.load(Ordering::Relaxed);
     if whose(turn) == Some(slot) {
@@ -141,7 +147,8 @@ pub(crate) fn takes_its_turn(slot: usize, tenant: u32, now: Instant) -> bool {
     }
     let now = after_began(now);
     let since = turn >> SLOT_BITS;
-    if turn != 0 && now.saturating_sub(since) < LONGEST_TURN.as_micros() as u64 {
+    let is_too_long = || now.saturating_sub(since) >= LONGEST_TURN.as_micros() as u64;
+    if turn != 0 && !(is_too_long() && is_room()) {
         return false;
     }
     if line.first().is_some_and(|first| first != slot) {
@@ -156,14 +163,15 @@ pub(crate) fn takes_its_turn(slot: usize, tenant: u32, now: Instant) -> bool {
     is_mine.is_ok()
 }
 
-/// Waits for the turn, for `left` at most, which is less afterwards. For the thread of the program, which holds no lock that another one needs.
-/// Returns whether it is its turn.
+/// Waits for the turn, for `left` at most, which is less afterwards, and only until it `has_to_go_on` without. At the end of `left` it takes the turn of
+/// one that has had it for too long also if there is no room. For the thread of the program, which holds no lock that another one needs.
 pub(crate) fn wait(
     slot: usize,
     tenant: u32,
     left: &Cell<Duration>,
-    is_told_to_stop: impl Fn() -> bool,
-) -> bool {
+    is_room: impl Fn() -> bool,
+    has_to_go_on: impl Fn() -> bool,
+) {
     struct InLine(usize);
     impl Drop for InLine {
         fn drop(&mut self) {
@@ -175,14 +183,9 @@ pub(crate) fn wait(
     counts::waits_to_stop();
     let mut now = Instant::now();
     loop {
-        if is_told_to_stop() {
-            left.set(left.get().min(LONGEST_WAIT_AFTER_STOP));
-        }
-        if takes_its_turn(slot, tenant, now) {
-            return true;
-        }
-        if left.get().is_zero() {
-            return false;
+        let is_last = left.get().is_zero();
+        if has_to_go_on() || takes_its_turn(slot, tenant, now, || is_last || is_room()) || is_last {
+            return;
         }
         thread::sleep(Duration::from_millis(1));
         let before = now;
@@ -195,12 +198,22 @@ pub(crate) fn has_the_turn(slot: usize) -> bool {
     whose(TURN.load(Ordering::Relaxed)) == Some(slot)
 }
 
-/// The program in this slot has taken something, so it is on its way.
+/// The program in this slot has taken something, or V8 has collected its garbage. So it is on its way.
 pub(crate) fn has_taken(slot: usize, now: Instant) {
     let turn = TURN.load(Ordering::Relaxed);
     if whose(turn) == Some(slot) {
         let mine = after_began(now) << SLOT_BITS | (slot as u64 + 1);
         // If that fails it is the turn of another one by now.
+        let _ = TURN.compare_exchange(turn, mine, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// V8 begins to collect the garbage of the program in this slot, which can take seconds if the heap is large. Nobody else gets its turn until
+/// [`has_taken`] is called after that.
+pub(crate) fn is_collecting(slot: usize) {
+    let turn = TURN.load(Ordering::Relaxed);
+    if whose(turn) == Some(slot) {
+        let mine = NOT_YET << SLOT_BITS | (slot as u64 + 1);
         let _ = TURN.compare_exchange(turn, mine, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
@@ -220,7 +233,19 @@ pub(crate) mod tests {
 
     /// Until [`is_over`], however long this test takes.
     pub(crate) fn has_the_turn_for_long(slot: usize) {
-        TURN.store(1 << 63 | (slot as u64 + 1), Ordering::Relaxed);
+        TURN.store(NOT_YET << SLOT_BITS | (slot as u64 + 1), Ordering::Relaxed);
+    }
+
+    /// Since long ago.
+    pub(crate) fn has_had_the_turn_for_too_long(slot: usize) {
+        *BEGAN;
+        thread::sleep(LONGEST_TURN);
+        TURN.store(slot as u64 + 1, Ordering::Relaxed);
+    }
+
+    /// Where there is room.
+    fn takes(slot: usize, tenant: u32, now: Instant) -> bool {
+        takes_its_turn(slot, tenant, now, || true)
     }
 
     #[test]
@@ -232,18 +257,60 @@ pub(crate) mod tests {
         }
         let begun = *BEGAN;
         let after = |part: u32| begun + LONGEST_TURN / 4 * part;
-        assert!(takes_its_turn(0, 1, after(0)));
-        assert!(!takes_its_turn(1, 2, after(3)));
+        assert!(takes(0, 1, after(0)));
+        assert!(!takes(1, 2, after(3)));
         has_taken(0, after(3));
-        assert!(!takes_its_turn(1, 2, after(6)));
-        assert!(takes_its_turn(0, 1, after(6)), "it has it still");
-        assert!(takes_its_turn(1, 2, after(7)));
+        assert!(!takes(1, 2, after(6)));
+        assert!(takes(0, 1, after(6)), "it has it still");
+        assert!(takes(1, 2, after(7)));
         // What it does now says nothing about the other one.
         has_taken(0, after(20));
+        is_collecting(0);
         is_over(0);
-        assert!(has_the_turn(1) && !takes_its_turn(0, 1, after(10)));
-        is_over(1);
-        assert!(takes_its_turn(0, 1, after(10)));
+        assert!(has_the_turn(1) && !takes(0, 1, after(10)));
+        assert!(takes(0, 1, after(11)));
+        is_over(0);
+        assert!(takes(1, 2, after(11)));
+    }
+
+    /// V8 can need seconds for that, and the program can do nothing meanwhile.
+    #[test]
+    fn nobody_loses_its_turn_while_its_garbage_is_collected() {
+        if !is_alone("to_stop::tests::nobody_loses_its_turn_while_its_garbage_is_collected") {
+            return;
+        }
+        let after = |turns: u32| *BEGAN + LONGEST_TURN * turns;
+        assert!(takes(0, 1, after(0)));
+        is_collecting(0);
+        assert!(!takes(1, 2, after(100)));
+        has_taken(0, after(100));
+        assert!(!takes(1, 2, after(100)));
+        assert!(takes(1, 2, after(101)));
+    }
+
+    /// Without room the next one would be refused what it needs, and lost, though it can still wait.
+    #[test]
+    fn nobody_takes_over_a_turn_without_room_before_the_end_of_its_wait() {
+        if !is_alone(
+            "to_stop::tests::nobody_takes_over_a_turn_without_room_before_the_end_of_its_wait",
+        ) {
+            return;
+        }
+        has_had_the_turn_for_too_long(0);
+        assert!(!takes_its_turn(1, 2, Instant::now(), || false));
+        let left = Cell::new(Duration::MAX);
+        let looks = Cell::new(0);
+        let is_room = || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        wait(1, 2, &left, is_room, || false);
+        assert!(has_the_turn(1));
+
+        has_had_the_turn_for_too_long(0);
+        left.set(Duration::from_millis(5));
+        wait(1, 2, &left, || false, || false);
+        assert!(has_the_turn(1), "it tries at least");
     }
 
     /// Whoever comes by when a turn is over does not go before those that wait.
@@ -253,16 +320,16 @@ pub(crate) mod tests {
             return;
         }
         let now = Instant::now();
-        assert!(takes_its_turn(0, 1, now));
+        assert!(takes(0, 1, now));
         line().comes(1, 1);
         line().comes(2, 2);
         is_over(0);
-        assert!(!takes_its_turn(3, 3, now) && !takes_its_turn(1, 1, now));
-        assert!(takes_its_turn(2, 2, now));
+        assert!(!takes(3, 3, now) && !takes(1, 1, now));
+        assert!(takes(2, 2, now));
         is_over(2);
-        assert!(takes_its_turn(1, 1, now));
+        assert!(takes(1, 1, now));
         is_over(1);
-        assert!(takes_its_turn(3, 3, now), "nobody waits any more");
+        assert!(takes(3, 3, now), "nobody waits any more");
     }
 
     #[test]
@@ -272,31 +339,32 @@ pub(crate) mod tests {
         }
         has_the_turn_for_long(0);
         let left = Cell::new(Duration::from_millis(5));
-        assert!(!wait(1, 1, &left, || false));
-        assert!(left.get().is_zero());
-        assert!(line().first().is_none());
-        // The next one does not wait any more.
         let looks = Cell::new(0);
         let looks_once_more = || {
             looks.set(looks.get() + 1);
             false
         };
-        assert!(!wait(1, 1, &left, looks_once_more));
+        wait(1, 1, &left, || true, looks_once_more);
+        assert!(!has_the_turn(1) && left.get().is_zero());
+        assert!(line().first().is_none());
+        // The next one does not wait any more.
+        looks.set(0);
+        wait(1, 1, &left, || true, looks_once_more);
         assert_eq!(looks.get(), 1);
 
-        // Once it is told to stop there is little left, and that is all.
-        let left = Cell::new(Duration::MAX);
-        let looks = Cell::new(0);
-        let is_told = || {
-            looks.set(looks.get() + 1);
-            if looks.get() == 3 {
-                assert!(left.get() <= LONGEST_WAIT_AFTER_STOP);
+        // Once it has to go on it does so at once, and takes no turn then.
+        left.set(Duration::MAX);
+        wait(
+            1,
+            1,
+            &left,
+            || true,
+            || {
                 is_over(0);
-            }
-            looks.get() > 1
-        };
-        assert!(wait(1, 1, &left, is_told));
-        assert!(left.get() <= LONGEST_WAIT_AFTER_STOP);
+                true
+            },
+        );
+        assert!(!has_the_turn(1) && line().first().is_none());
     }
 
     /// All that wait, in the order in which they get their turns.

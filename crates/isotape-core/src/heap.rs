@@ -907,6 +907,7 @@ impl Share {
     /// V8 is about to collect garbage.
     pub(crate) fn collecting(&self) {
         self.is_collecting.set(true);
+        to_stop::is_collecting(self.slot);
         if self.refusal.collecting() {
             self.collects_for_a_refused_request();
         }
@@ -921,6 +922,9 @@ impl Share {
     pub(crate) fn collected(&self, isolate: &mut v8::Isolate, is_full: bool) -> After {
         let is_enough = self.count(isolate, is_full);
         self.is_collecting.set(false);
+        if to_stop::has_the_turn(self.slot) {
+            to_stop::has_taken(self.slot, Instant::now());
+        }
         if self.goes_on_taking() {
             // Some of that may be garbage, and a small collection does not see that of old objects. So all of it is collected
             // before the thread is given up. Once: a call can make garbage without end.
@@ -1092,36 +1096,53 @@ impl Share {
     /// `knows_how_much`: the request was [refused](Self::is_last_try) before. Otherwise V8 has come to its own limit, or finds no place, and does not say
     /// for how much: for a table of a `Map` it asks us only after that.
     ///
-    /// It waits for its turn only if it has to. Not if the other shares leave so much that it need not go past what is free for all. Not if V8 may be
-    /// here for machine code, which is not in the range. And not while others wait for this one, to [collect](InPlace) their garbage.
+    /// It waits for its turn only if it has to. Not if the other shares leave so much, or do so by then, that it need not go past what is free for all.
+    /// Not if it is told to stop, before or meanwhile: all its time is for that. Not if V8 may be here for machine code, which is not in the range. And
+    /// not while others wait for this one, to [collect](InPlace) their garbage.
     pub(crate) fn gets_room_to_stop(&self, limit: usize, knows_how_much: bool) {
         if !cfg!(feature = "ptrcomp") {
             return;
         }
-        if knows_how_much {
+        let leaves_room_for = |past| fits_beside_all_runs(past + LEFT_BY_THE_STOPPED);
+        let most_it_needs = if knows_how_much {
             let has = self.known_addresses.get() + self.since.get();
             let past = (has + self.refused.get()).saturating_sub(self.addresses + self.more.get());
-            let has_enough = past <= self.left_to_stop.get()
-                && fits_beside_all_runs(nobodys() + past + LEFT_BY_THE_STOPPED);
+            let has_enough = past <= self.left_to_stop.get() && leaves_room_for(nobodys() + past);
             if past == 0 || has_enough || past > TO_STOP_ALONE {
                 return;
             }
-        }
+            past
+        } else {
+            // Not to the last step: others may have got a little to stop in.
+            TO_STOP_ALONE - TO_STOP
+        };
+        // What it has past its share already is a part of what it needs.
+        let own = self.beyond.get();
+        let is_room = || {
+            leaves_room_for((BEYOND.load(Ordering::Acquire) + most_it_needs).saturating_sub(own))
+        };
+        let is_enough_for_all = || SHARED_HEAP_BYTES.saturating_sub(lock().taken) >= TO_STOP_ALONE;
         let tenant = self.account.tenant();
-        if to_stop::takes_its_turn(self.slot, tenant, Instant::now()) {
-            return;
+        if !to_stop::takes_its_turn(self.slot, tenant, Instant::now(), is_room) {
+            let may_be_for_code =
+                !knows_how_much && !code::is_enough_for_all() && !self.has_filled(limit);
+            let has_to_go_on = || self.account.is_over() || is_enough_for_all();
+            if may_be_for_code || HAS_THE_TURN.get() || has_to_go_on() {
+                return;
+            }
+            // Nobody else is to wait for this one meanwhile.
+            code::has_taken(self.slot);
+            let left = &self.time_to_wait_to_stop;
+            to_stop::wait(self.slot, tenant, left, is_room, has_to_go_on);
         }
-        let may_be_for_code =
-            !knows_how_much && !code::is_enough_for_all() && !self.has_filled(limit);
-        let free_for_all = SHARED_HEAP_BYTES.saturating_sub(lock().taken);
-        if may_be_for_code || free_for_all >= TO_STOP_ALONE || HAS_THE_TURN.get() {
-            return;
+        // The state in the isolate that no run waits for can be most of what is free for this one.
+        if to_stop::has_the_turn(self.slot)
+            && !is_enough_for_all()
+            && !leaves_room_for((nobodys() + most_it_needs).saturating_sub(own))
+        {
+            spare::let_go();
+            wait_until_the_spare_is_gone(For::AProgram);
         }
-        // Nobody else is to wait for this one meanwhile.
-        code::has_taken(self.slot);
-        let is_told_to_stop = || self.account.is_over();
-        let left = &self.time_to_wait_to_stop;
-        to_stop::wait(self.slot, tenant, left, is_told_to_stop);
     }
 
     /// Whether the program has all but a step of `limit`, which V8 has for the old objects and machine code. What there is for new objects is
@@ -4620,6 +4641,72 @@ pub(crate) mod tests {
         assert!((0..rest.addresses / PIECE).all(|_| rest.may_open(PIECE)));
     }
 
+    /// What the first one took is still there. Until it is closed, the turn alone is of no use.
+    #[test]
+    fn whoever_is_next_waits_for_the_room_too() {
+        if !is_alone("heap::tests::whoever_is_next_waits_for_the_room_too") {
+            return;
+        }
+        let ([first, second], _rest) = two_that_stop();
+        STEPS.store(
+            (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(asks_in_its_turn(&first, 200 * MIB));
+        to_stop::tests::has_had_the_turn_for_too_long(first.slot);
+        second.gets_room_to_stop(0, false);
+        assert!(!to_stop::has_the_turn(second.slot));
+        // It has closed most of that, and the rest is left for others.
+        finds(&first, first.addresses + TO_STOP);
+        second.gets_room_to_stop(0, false);
+        assert!(to_stop::has_the_turn(second.slot));
+    }
+
+    /// V8 can need longer for its garbage than a turn lasts in which nothing is taken.
+    #[test]
+    fn whoever_has_its_garbage_collected_keeps_its_turn() {
+        if !is_alone("heap::tests::whoever_has_its_garbage_collected_keeps_its_turn") {
+            return;
+        }
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        let (program, next) = (program(), program());
+        program.gets_room_to_stop(0, false);
+        to_stop::tests::has_had_the_turn_for_too_long(program.slot);
+        program.collecting();
+        next.gets_room_to_stop(0, false);
+        assert!(!to_stop::has_the_turn(next.slot));
+        program.account.stop();
+        program.collected(&mut isolate, true);
+        next.gets_room_to_stop(0, false);
+        assert!(!to_stop::has_the_turn(next.slot));
+        to_stop::tests::has_had_the_turn_for_too_long(program.slot);
+        next.gets_room_to_stop(0, false);
+        assert!(to_stop::has_the_turn(next.slot));
+    }
+
+    /// The shares that are taken leave none free, until one of them is given back.
+    #[test]
+    fn nobody_waits_for_its_turn_once_there_is_room_for_all() {
+        if !is_alone("heap::tests::nobody_waits_for_its_turn_once_there_is_room_for_all") {
+            return;
+        }
+        to_stop::tests::has_the_turn_for_long(SLOTS - 1);
+        let program = program();
+        program.time_to_wait_to_stop.set(Duration::MAX);
+        let taken = std::mem::replace(&mut lock().taken, SHARED_HEAP_BYTES);
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                while counts::counts().waits_to_stop == 0 {
+                    thread::yield_now();
+                }
+                lock().taken = taken;
+            });
+            program.gets_room_to_stop(0, false);
+        });
+        assert_eq!(counts::counts().waits_to_stop, 1);
+        assert!(!to_stop::has_the_turn(program.slot));
+    }
+
     /// Another one has the turn, and does not give it back.
     #[test]
     fn nobody_waits_for_a_turn_that_it_may_not_need() {
@@ -4662,6 +4749,8 @@ pub(crate) mod tests {
         others.account.javascript.fill_for_tests();
         assert!(!waits(&program, RANGE_BYTES, false), "it may be for code");
         assert!(waits(&program, 0, false), "its heap is full");
+        program.account.stop();
+        assert!(!waits(&program, 0, false), "its time to stop runs");
     }
 
     /// The program goes on, so others need not wait for it.

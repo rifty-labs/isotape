@@ -601,14 +601,14 @@ one turn took between 0.07 and 0.6 seconds, and the last of eight that came to i
 - **Turns go round by tenant:** next is whoever had none for the longest time. So a tenant with many such programs has
   another one wait for one of them, not for all. We let one tenant have eight such programs at work all the time, and
   another one start its own beside them, twelve times: none of those waited for more than 0.25 seconds.
-- **The wait counts for `wallMs`,** not for `cpuMs`. Once the program is told to stop, by its `signal` or by a limit, it
-  waits for half a second at most.
+- **The wait counts for `wallMs`,** not for `cpuMs`. It is over once the program is told to stop, by its `signal` or by
+  a limit, and once the other programs leave enough free.
 - **If its turn does not come in time,** it gets what is free then. If that is too little, its process ends with it, as
   it would without the wait.
 - **A program that has its turn and does not stop** keeps what it has taken, and its process ends for it, as for any
   [program that does not stop](#by-a-program-that-does-not-stop). A turn in which nothing is taken for a second goes to
-  the next one, but there may be no room for that one. So a hostile tenant can cost those that wait these 3 seconds, and
-  the process that they were in.
+  the next one if there is room for it by then. Otherwise that one waits until its 3 seconds are over. So a hostile
+  tenant can cost those that wait these 3 seconds, and the process that they were in.
 - **Who does not wait:** a program that neither has come to its `heapMiB` nor asks for more than its part. There is one
   exception. If the heaps are so full of holes that V8 finds no place for an object, it says no more than for a full
   heap, and such a program can wait here as well.

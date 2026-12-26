@@ -2647,6 +2647,26 @@ scenes! {
         }
     }
 
+    /// No run waits for the isolate made ahead, and its state has 120 MiB of what the program needs. So it goes.
+    fn a_state_loaded_ahead_is_not_in_the_way_of_a_program_that_stops() {
+        let state = state_of("globalThis.all = Array.from({ length: 15 }, () => new Array(2 << 20).fill(null))");
+        isotape_core::keep_a_spare(|_| std::process::abort());
+        for _ in 0..2 {
+            let run = program(200 * MIB, "return all.length").snapshot(&state);
+            let run = Actor::of(run.keep_ready(KeepReady::Everything));
+            assert_eq!(run.end(), ended("15"));
+            run.gone();
+        }
+        assert!(isotape_core::has_spare());
+        let nothing = |heap: usize, code: &str| Actor::of(program(heap * MIB, code).keep_ready(KeepReady::Nothing));
+        let others = [1656, 1656].map(|heap| nothing(heap, "await host.go()"));
+        others.iter().for_each(|other| assert!(other.waits().is_ok()));
+        assert!(isotape_core::has_spare());
+        let end = nothing(128, GROWS_FAR[1].1).end_for_good();
+        assert_eq!(end, ended("memory"));
+        assert!(!isotape_core::has_spare());
+    }
+
     /// There is room for one of them at a time to be so far past its share, so the other one waits. A neighbour takes all but a
     /// little of its share meanwhile, and is refused nothing.
     fn programs_that_need_far_more_than_their_shares_at_once_keep_their_threads() {
@@ -2654,9 +2674,10 @@ scenes! {
             for (let i = 0; i < 540; i++) all.push(new Array(16_800).fill(1.5));
             return all.length").tenant(9));
         let call = neighbour.waits().unwrap();
-        let others = all_others(3584 - 148 - 2 * 176);
-        let map = GROWS_FAR[1].1;
-        let grow = [1, 2].map(|tenant| Actor::of(program(128 * MIB, map).tenant(tenant).among_strangers()));
+        let others = all_others(3584 - 148 - 2 * 304);
+        // Its turn takes a few hundredths of a second, so the wait is long enough on a slow machine too.
+        let array = GROWS_FAR[0].1;
+        let grow = [1, 2].map(|tenant| Actor::of(program(256 * MIB, array).tenant(tenant)));
         neighbour.go(call);
         for program in grow {
             assert_eq!(program.end_for_good(), ended("memory"));
