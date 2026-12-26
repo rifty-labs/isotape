@@ -42,17 +42,6 @@ interface WorkerBuild {
   value?: string;
 }
 
-/** A pending worker check can see changes observed since it began. */
-interface WorkerObservation {
-  readonly build?: WorkerBuild;
-  next?: WorkerObservation;
-}
-
-function observedBuild(seen: WorkerObservation, identity: string): WorkerBuild | undefined {
-  while (seen.next && seen.build?.identity !== identity) seen = seen.next;
-  return seen.build?.identity === identity ? seen.build : undefined;
-}
-
 /** The name as it was when a shared read failed. A replacement can be tried afresh. */
 interface FailedRead {
   readonly failed: true;
@@ -94,8 +83,11 @@ export class Keeper {
   readonly #directory: string;
   readonly #worker: string;
   readonly #mostBytes: number;
-  #firstWorker: WorkerObservation = {};
-  #lastWorker = this.#firstWorker;
+  /** Both an active prepare and a worker stat that has not returned can need a previous build. */
+  readonly #builds = new Map<string, WorkerBuild & { calls: number }>();
+  #checking = 0;
+  #hashes = 0;
+  #verified?: { worker: WorkerBuild; order: number };
   #lastSaved?: WrittenFile;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
@@ -139,11 +131,20 @@ export class Keeper {
       this.#warn(error.cause);
     });
     if (directory === undefined) return setUp();
-    const worker = await this.#lookAtWorker();
+    this.#checking++;
+    const identity = await this.#lookAtWorker();
+    this.#checking--;
     // `setUp` will say what is wrong with it.
-    if (worker === undefined) return setUp();
+    if (identity === undefined) {
+      this.#forgetUnused();
+      return setUp();
+    }
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
+    let worker = this.#builds.get(identity);
+    if (!worker) this.#builds.set(identity, (worker = { identity, calls: 0 }));
+    worker.calls++;
+    this.#forgetUnused();
     let pending = this.#pending.get(key);
     if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0, completed: 0 }));
     pending.calls++;
@@ -249,6 +250,7 @@ export class Keeper {
       // Later calls neither use nor prolong the life of the last saved state.
       if (pending.writes !== initialWrites && pending.saved && --pending.saved.remaining === 0) delete pending.saved;
       if (--pending.calls === 0) this.#pending.delete(key);
+      if (--worker.calls === 0) this.#forgetUnused();
     }
   }
 
@@ -268,7 +270,7 @@ export class Keeper {
     try {
       const build = await hashing;
       // Asked last. If somebody has installed another one, nobody knows which of the two made the state.
-      if (build !== undefined && (await this.#lookAtWorker())?.identity === worker.identity) {
+      if (build !== undefined && (await this.#lookAtWorker()) === worker.identity) {
         const head = { key, build, worker: worker.identity, output: prepared.output };
         return (await this.#write(directory, file, head, prepared.bytes, recheck)) ?? prepared;
       }
@@ -407,30 +409,20 @@ export class Keeper {
     return { bytes: found.state, output: { ...found.head.output } };
   }
 
-  /** A stat can finish before a worker change but reach us after other callers verified the new build. */
-  async #lookAtWorker(): Promise<WorkerBuild | undefined> {
-    const first = this.#firstWorker;
-    const last = this.#lastWorker;
-    let identity: string;
+  /** A worker stat can return after other prepares have checked another build and finished. */
+  #forgetUnused(): void {
+    if (this.#checking || this.#builds.size <= 1) return;
+    for (const worker of this.#builds.values()) {
+      if (!worker.calls && !worker.hashing && worker !== this.#verified?.worker) this.#builds.delete(worker.identity);
+    }
+  }
+
+  async #lookAtWorker(): Promise<string | undefined> {
     try {
-      identity = identityOf(await stat(this.#worker, { bigint: true }));
+      return identityOf(await stat(this.#worker, { bigint: true }));
     } catch {
       return undefined;
     }
-    const known = observedBuild(this.#firstWorker, identity);
-    const earlier = first !== this.#firstWorker && !known ? observedBuild(first, identity) : undefined;
-    const build = known ?? earlier ?? { identity };
-    if (first === this.#firstWorker && last === this.#lastWorker) {
-      // No other identity arrived during this check. Keep only its result.
-      // Earlier callers can still follow the links they started with.
-      if (last.build !== build) this.#lastWorker = last.next = { build };
-      this.#firstWorker = this.#lastWorker;
-    } else if (!known) {
-      // Overlapping checks can finish in either order. Keep both candidates
-      // until the next check tells us which worker is still installed.
-      this.#lastWorker = this.#lastWorker.next = { build };
-    }
-    return build;
   }
 
   /** An unreadable program cannot confirm a hit, from disk or from a local write. */
@@ -448,14 +440,19 @@ export class Keeper {
     if (this.#isCancelled) return Promise.resolve(undefined);
     if (worker.hashing === undefined) {
       // It stays, and the caller's context must not.
+      const order = ++this.#hashes;
       worker.hashing = inNoContext(() => hashOf(this.#worker, worker.identity));
-      const forget = () => {
+      const done = (build?: string) => {
         delete worker.hashing;
+        if (build !== undefined) {
+          worker.value = build;
+          // Only a successful check can replace a verified build. Hashes
+          // can finish in the opposite order from the requests for them.
+          if (!this.#verified || order > this.#verified.order) this.#verified = { worker, order };
+        }
+        this.#forgetUnused();
       };
-      worker.hashing.then((build) => {
-        if (build === undefined) forget();
-        else worker.value = build;
-      }, forget);
+      worker.hashing.then(done, () => done());
     }
     return worker.hashing;
   }

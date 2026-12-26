@@ -2290,6 +2290,97 @@ test("switching back to the first worker while a check is delayed preserves both
   assert.ok(!paths.includes(worker));
 });
 
+function selectWorker(worker: string, path: string) {
+  symlinkSync(path, worker + ".next");
+  renameSync(worker + ".next", worker);
+}
+
+test("separate hits on the original worker keep the copied worker's verified build", time, async (t) => {
+  const { cacheDirectory, worker, install, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const prepare = service();
+  const copy = worker + ".copy";
+  copyFileSync(workerBinary(), copy);
+  selectWorker(worker, copy);
+  assert.deepEqual(await prepare(), saved);
+  selectWorker(worker, workerBinary());
+  assert.deepEqual(await prepare(), saved);
+  selectWorker(worker, copy);
+  const read = holdFirst(t, fileIn(cacheDirectory));
+  const last = prepare();
+  await read.opened;
+  install();
+  read.resume();
+  assert.deepEqual(await last, saved);
+  assert.ok(!read.paths.includes(worker));
+});
+
+test("a shared read keeps a worker check across a switch away and back", time, (t) => sharedBuild(t, false));
+
+test("a late joiner keeps the verified build when the worker moves again", time, (t) => sharedBuild(t, true));
+
+async function sharedBuild(t: TestContext, restore: boolean) {
+  const { cacheDirectory, worker, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const prepare = service();
+  const copy = worker + ".copy";
+  copyFileSync(workerBinary(), copy);
+  const file = fileIn(cacheDirectory);
+  const read = holdFirst(t, file);
+  const { lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let checks = 0;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && ++checks === 1) joined.resolve();
+    else if (path === file && checks === 2) {
+      delayed.resolve();
+      await resume.promise;
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  selectWorker(worker, copy);
+  const first = prepare();
+  await read.opened;
+  selectWorker(worker, workerBinary());
+  const second = prepare();
+  await joined.promise;
+  selectWorker(worker, copy);
+  const third = prepare();
+  await delayed.promise;
+  read.resume();
+  const pair = await Promise.all([first, second]);
+  if (restore) selectWorker(worker, workerBinary());
+  resume.resolve();
+  assert.deepEqual([...pair, await third], [saved, saved, saved]);
+  assert.equal(read.paths.filter((path) => path === worker).length, 1);
+}
+
+test("an earlier worker hash finishing last cannot displace a newer verified build", time, async (t) => {
+  const { worker, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const prepare = service();
+  const move = (copy: string) => {
+    copyFileSync(workerBinary(), copy);
+    symlinkSync(copy, worker + ".next");
+    renameSync(worker + ".next", worker);
+  };
+  move(worker + ".one");
+  const hash = holdFirst(t, worker);
+  const first = prepare();
+  await hash.opened;
+  move(worker + ".two");
+  const second = await prepare();
+  hash.resume();
+  assert.deepEqual([await first, second, await prepare()], [saved, saved, saved]);
+  assert.equal(hash.paths.filter((path) => path === worker).length, 2);
+});
+
 async function delayedWorker(t: TestContext, during: boolean) {
   const { cacheDirectory, worker, install, service } = workerCopies(t);
   const prepare = service();

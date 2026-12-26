@@ -60,13 +60,31 @@ program open and no new setup in either order. Both checks and the next hit
 took three worker metadata calls in total. Switching back to the first
 worker during another pair of checks also preserved the verified builds.
 
-Each cache starts with one empty record and keeps one more reference than
-before. When overlapping checks see different workers, the cache keeps
-their identities and build checks until a lookup sees no further change.
-That lookup keeps just its match. Appending a worker or selecting an
-earlier one can add one small record. A pending lookup may also examine
-records from the start of its check. An ordinary warm hit adds no file
-operation or record for this.
+In another probe three prepares overlapped, but their worker checks ran
+one at a time. They saw a copy, the original worker, then the same copy
+again. The last caller waited for the first two to finish. On `121f8644`
+the program opened twice. Switching back to the original before releasing
+the last caller took three opens and an extra setup with a different result.
+Main and this revision used one program open and no setup in either order.
+Installing a different build at that point still let the next call prepare
+its own state. With two hashes finishing out of order, both main and this
+revision kept the newer check. Three calls took two program opens.
+
+Even without overlap, five hits alternating between a copy and the original
+worker opened the program three times on `121f8644` and once on both main
+and this revision. A hit on the original needs no hash and leaves the copy’s
+verified hash available. Installing another copy during the third hit still
+gave the saved result without another setup.
+
+The cache keeps a map of worker identities. Each prepare looks up one record
+and counts itself until it finishes. A new identity takes one record, and
+the cache remembers the most recently requested successful hash and its
+order. After the first setup, 32 warm calls with the same worker added no
+worker records. A name check still in progress delays removal of unused
+records. With 12 worker replacements and a delayed worker check, the map
+grew to 13 entries. With a state file held open instead it peaked at three.
+Both fell to one entry after the last call. Removing unused entries scans
+the map only when it has more than one entry. This adds no file operations.
 
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker
@@ -225,6 +243,13 @@ successful local setup without opening the file twice more. With eight callers,
 the failed name check and failed retry cases took three and five opens instead
 of five and seven. A later caller still checks the file. There is one new
 boolean per saved result while calls overlap.
+
+With eight equal calls in a fresh pool, a state file of mode 000 and a
+directory of mode 500, opens rose from 15 on main to 19 here. Both ran
+eight setups. Each failed writer checks for another service’s repair
+before trying to replace the file. When the directory was writable, opens
+fell from 15 to four with one setup on both versions. If the same pool had
+saved the file and recognized it, both directory cases took three opens here.
 
 The counts below for reads exclude the ordinary directory scan before writing.
 
