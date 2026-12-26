@@ -505,7 +505,32 @@ fn all_modules_of_a_program_have_only_so_many_functions() {
         r#"[true,false,"{TOO_MANY_FUNCTIONS}",undefined,"{TOO_MANY_FUNCTIONS}",true]"#
     ));
 }
+/// V8 never sees one of these.
+#[test]
+fn the_functions_of_a_module_that_is_too_large_do_not_count() {
+    run(&format!(
+        "{CLAIMING}
+         const large = wasm(T0, section(3, leb(1e6), new Uint8Array(3e6)));
+         const all = [0, 1].map(() => attempt(() => new WebAssembly.Module(large)).slice(0, 47));
+         [...all, claim(1e6).slice(0, 12)]"
+    ))
+    .assert_value(
+        r#"["RangeError: the WebAssembly module is too large","RangeError: the WebAssembly module is too large","CompileError"]"#,
+    );
+}
+
 const TOO_MANY_FUNCTIONS: &str = "RangeError: too many WebAssembly functions: all modules of a program together can have 1310720";
+
+/// These would be too many together. The isolate of one may still be there when the next begins, so eight of them have room at a time.
+#[test]
+fn functions_have_places_only_as_long_as_their_program() {
+    let mut service = Service::new();
+    let source = format!("{CLAIMING} claim(400000).slice(0, 12)");
+    for _ in 0..16 {
+        service.run(&job(&source)).assert_value("\"CompileError\"");
+    }
+    service.close().assert_quiet();
+}
 
 /// V8 has one table for the functions of all programs, and ends the process when it is full. Imports have places there too.
 #[test]
@@ -514,17 +539,6 @@ fn programs_that_fill_the_table_of_functions_cost_their_neighbour_nothing() {
     command.arg("--shared-process");
     let mut service = Service::with(command);
     assert!(matches!(service.next(), Message::Hello));
-    // What a program has goes with it: these would be too many together.
-    for _ in 0..5 {
-        let all = format!("{CLAIMING} [1e6, 310720].map((n) => claim(n).slice(0, 12))");
-        let job = Job {
-            tenant: 3,
-            ..job(&all)
-        };
-        service
-            .run(&job)
-            .assert_value(r#"["CompileError","CompileError"]"#);
-    }
     let mut start = |tenant, before: &str, after: &str| {
         let run = service.start(&Job {
             tenant,

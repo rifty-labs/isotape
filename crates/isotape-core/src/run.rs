@@ -121,6 +121,9 @@ pub trait Outlet: Send + Sync + 'static {
     /// WebAssembly to JavaScript, and tables in its working memory, such as those of `Intl` and of the functions
     /// that modules import.
     ///
+    /// One kind is no leftover: the places for functions of WebAssembly, which come back when a program is gone. Then
+    /// a program has found no room for its own because those that run have too many, and `by` is whose programs have the most now.
+    ///
     /// Can come after `ended`: how much is left shows only when the isolate is gone. And more than once, if there
     /// is too much of more than one kind.
     ///

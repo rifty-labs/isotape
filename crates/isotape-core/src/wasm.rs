@@ -443,7 +443,6 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
     }
     gate.modules.set(gate.modules.get() + 1);
     gate.count_types(size.types, Some(hasher.finish()))?;
-    gate.count_functions(size.functions)?;
     if !malloc::would_fit(size.kept) {
         // Modules that nobody holds may still be there. V8 lets go of them only when it is asked to
         // collect everything.
@@ -463,6 +462,8 @@ fn admit(scope: &mut v8::PinScope<'_, '_>, bytes: &[u8]) -> Result<(), String> {
         }
     }
     let gate = scope.get_slot::<Gate>().ok_or("no program runs here")?;
+    // Not before: V8 never sees one that is too large, so that one takes no place.
+    gate.count_functions(size.functions)?;
     gate.paid.set(true);
     (gate.running.control.memory).lets_begin_a_module(size.kept);
     Ok(())

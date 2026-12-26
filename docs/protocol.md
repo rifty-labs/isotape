@@ -209,6 +209,10 @@ for no more. The service ends the process as soon as nothing is left in it. If a
 later, `leaving` still comes, and the 10 seconds begin then. If most of the code is from a time when no program ran, `leaving`
 comes instead, with the reason `unknown-owner`: there is nobody to name.
 
+It also comes when a program found no room for its [functions of WebAssembly](api.md#webassembly), because the programs
+that run have too many. That is nothing they leave: their places come back when they are gone. Then `tenant` is the one
+whose programs have the most at that moment.
+
 The worker also sends `worn-out` for the memory of the whole process, see [its bound](api.md#a-whole-process-has-a-bound): with `--shared-process` when it is near its bound,
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
 a tenant that ever had one there a process of its own for a while, see [there](neighbours.md#by-the-memory-of-the-process).

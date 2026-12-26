@@ -1754,10 +1754,10 @@ It works as in a browser, with these differences:
 - **All modules of a program together can have 1,310,720 functions.** One module more than fits is a `RangeError` that
   says so, and those that failed or are gone count too. Of 76 npm packages the largest module has 649,730, a pandoc. The
   next one, a clang, has 134,405, and three of five packages have fewer than 16,384.
-- **All programs of a process together have room for about four million functions**, and imports count there too. 16,384
-  of them each program can have for certain. If one needs more and the others have taken the rest, that is a `RangeError`
-  too. isotape then replaces the process, so the same program can be run again at once. Five programs that each compile
-  that pandoc at the same time are too many for one process.
+- **Each program can have 16,384 functions for certain, and all programs of a process share about three million more.**
+  Imports count there too. If a program needs more than its 16,384 and the others have taken the rest, that is a
+  `RangeError` too. isotape then replaces the process, so the same program can be run again at once. Five programs that
+  each compile a module with 650,000 functions at the same time are too many for one process.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.

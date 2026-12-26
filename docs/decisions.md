@@ -58,8 +58,9 @@ replaced. The number of instances is there because V8 looks after each of them i
 with 140,000 in a full heap a program did not stop in time, and its process was lost. All instances of a program together
 can have 65,536 imports, because V8 also keeps a note for each kind of imported function in one list for the whole process, which it copies
 to make it longer: so that copy takes 128 MiB at the most, and a program always has room for it. And all its modules together can have 1,310,720
-functions, twice what the largest module we know has, because V8 has one table for them that cannot grow. All programs of a process
-together can have a quarter of its places, 16,384 of them each for certain; when they are taken, the process is replaced. V8 also does not collect
+functions, twice what the largest module we know has, because V8 has one table for them that cannot grow. Each program
+can have 16,384 for certain, and all programs of a process share about three million more, so that never more than a quarter
+of the table is taken; when they are gone, the process is replaced. V8 also does not collect
 machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
 Linux allows. So what it makes for calls to JavaScript stays, and 64 MiB of it replace a process too, as do 256 MiB of
 working memory that programs left when they ended; from 320 on nothing begins in it any more. Cost: a program waits
