@@ -499,6 +499,12 @@ pub(crate) fn pretend_left(bytes: usize) {
     LEFT.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
 }
 
+/// For tests: so much of what programs have left was only [`hold`].
+#[cfg(test)]
+pub(crate) fn pretend_gone(bytes: usize) {
+    LEFT.fetch_sub(bytes.cast_signed(), Ordering::Relaxed);
+}
+
 /// For tests: does `body` while programs that are not there hold `bytes`.
 #[cfg(test)]
 pub(crate) fn while_others_hold<R>(bytes: usize, body: impl FnOnce() -> R) -> R {

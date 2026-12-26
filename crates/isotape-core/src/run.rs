@@ -621,13 +621,12 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
     if !has_isolate {
         return None;
     }
-    // Before another one gets its room: V8 has room for what those leave that run, and for no more.
+    // Others may wait for that room, and what follows can take a while.
+    share.has_no_isolate_any_more();
+    // While this has its share, so that never more programs add to what is left than have room: see `wasm::MAX_IMPORTS`.
     if malloc::nothing_may_begin() {
         heap::leave(|| say_if_worn_out(&running));
-        share.has_no_isolate_any_more();
     } else {
-        // Others may wait for that room, and what follows can take a while.
-        share.has_no_isolate_any_more();
         say_if_worn_out(&running);
     }
     let snapshot = program.snapshot.take();
@@ -2248,6 +2247,8 @@ pub(crate) mod tests {
                 assert_eq!(said.recv().ok(), None);
             });
             assert_eq!(counts().forms_made, made);
+            // Nothing begins in a process in which programs have left too much, and these bytes were never there.
+            malloc::pretend_gone(own);
             // It is not given up.
             let said: Vec<_> = run(&code, 0).iter().collect();
             assert_eq!(said, [Said::Ended("it", OK), Said::Back("it")]);
