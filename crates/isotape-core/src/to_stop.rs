@@ -52,7 +52,11 @@ static NEEDS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 static LOST: AtomicU64 = AtomicU64::new(0);
 const _: () = assert!(SLOTS <= u64::BITS as usize);
 
+#[cfg(not(test))]
 static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// Long enough ago for a turn to be over.
+#[cfg(test)]
+static BEGAN: LazyLock<Instant> = LazyLock::new(|| Instant::now() - LONGEST_TURN);
 
 static LINE: Mutex<Line> = Mutex::new(Line::new());
 
@@ -98,6 +102,8 @@ pub(crate) struct Asks {
     pub(crate) tenant: u32,
     /// The most that it can take of what the shares leave, until it asks again.
     pub(crate) needs: usize,
+    /// Whether it can get that without the turn too.
+    pub(crate) is_little: bool,
 }
 
 struct Line {
@@ -202,7 +208,8 @@ pub(crate) struct Room<Rest, Beside> {
 /// Whether the program can go on: it has the turn now, or the shares leave enough for it and all others that go on. It gets the turn if nobody has it
 /// any more, and nobody else is to have it first. If somebody has had it for too long, only if there is room beside what that one keeps.
 ///
-/// `is_last`: it does not wait any more. So it takes the turn also without that room, and from one that still takes something.
+/// `is_last`: it does not wait any more. So it takes the turn also without that room, and from one that still takes something, unless it needs only
+/// a little.
 pub(crate) fn goes_on(
     asks: Asks,
     now: Instant,
@@ -214,17 +221,19 @@ pub(crate) fn goes_on(
     let now = after_began(now);
     // In this order: if one of them takes something meanwhile that is counted twice, and never too little.
     let others = line.needed_by_others(slot, now);
-    let is_enough = (room.rest)().saturating_sub(others) >= asks.needs;
+    let is_first = line.first().is_none_or(|first| first == slot);
+    // Not before one that needs more: others could go by for as long as that one waits.
+    let is_enough = is_first && (room.rest)().saturating_sub(others) >= asks.needs;
     let had = whose_turn();
     let is_free = match had {
         None => is_enough || is_last || others == 0,
         Some(had) if had == slot => true,
         Some(had) => {
             is_too_long(GOING[had].load(Ordering::Relaxed), now) && (room.is_beside)()
-                || is_last && is_too_long(line.turn_began, now)
+                || is_last && !asks.is_little && is_too_long(line.turn_began, now)
         }
     };
-    let is_mine = is_free && line.first().is_none_or(|first| first == slot);
+    let is_mine = is_free && is_first;
     if is_mine && had != Some(slot) {
         // Whoever had it can be through meanwhile, or take something: then its own thread sees that it has the turn no longer.
         TURN.swap(slot + 1, Ordering::Acquire);
@@ -283,11 +292,22 @@ pub(crate) fn has_the_turn(slot: usize) -> bool {
     whose_turn() == Some(slot)
 }
 
-/// The program in this slot has taken `bytes`, or V8 has collected its garbage. So it is on its way. Call this once the bytes are counted.
-pub(crate) fn has_taken(slot: usize, bytes: usize, now: Instant) {
+/// The program in this slot has got `bytes` past its share. Call this once they are counted.
+pub(crate) fn needs_less(slot: usize, bytes: usize) {
     if is_going(slot) {
         let needs = NEEDS[slot].load(Ordering::Relaxed);
         NEEDS[slot].store(needs.saturating_sub(bytes), Ordering::Release);
+    }
+}
+
+/// Whether anybody has the turn.
+pub(crate) fn is_taken() -> bool {
+    whose_turn().is_some()
+}
+
+/// The program in this slot has taken something, or V8 has collected its garbage. So it is on its way.
+pub(crate) fn has_taken(slot: usize, now: Instant) {
+    if is_going(slot) {
         GOING[slot].store(after_began(now), Ordering::Relaxed);
     }
 }
@@ -331,8 +351,6 @@ pub(crate) mod tests {
 
     /// Since long ago.
     pub(crate) fn has_had_the_turn_for_too_long(slot: usize) {
-        LazyLock::force(&BEGAN);
-        thread::sleep(LONGEST_TURN);
         let mut line = line();
         line.turn_began = 1;
         GOING[slot].store(1, Ordering::Relaxed);
@@ -350,6 +368,7 @@ pub(crate) mod tests {
             slot,
             tenant,
             needs: 1,
+            is_little: false,
         }
     }
 
@@ -369,12 +388,12 @@ pub(crate) mod tests {
         let after = |part: u32| begun + LONGEST_TURN / 4 * part;
         assert!(takes(0, 1, after(0)));
         assert!(!takes(1, 2, after(3)));
-        has_taken(0, 0, after(3));
+        has_taken(0, after(3));
         assert!(!takes(1, 2, after(6)));
         assert!(takes(0, 1, after(6)), "it has it still");
         assert!(takes(1, 2, after(7)));
         // What it does now says nothing about the other one.
-        has_taken(0, 0, after(20));
+        has_taken(0, after(20));
         is_collecting(0);
         is_over(0);
         assert!(has_the_turn(1) && !takes(0, 1, after(10)));
@@ -393,7 +412,7 @@ pub(crate) mod tests {
         assert!(takes(0, 1, after(0)));
         is_collecting(0);
         assert!(!takes(1, 2, after(100)));
-        has_taken(0, 0, after(100));
+        has_taken(0, after(100));
         assert!(!takes(1, 2, after(100)));
         assert!(takes(1, 2, after(101)));
     }
@@ -443,6 +462,32 @@ pub(crate) mod tests {
         assert!(takes(3, 3, now), "nobody waits any more");
     }
 
+    /// What is left is enough for it, and not for the first in the line. One after the other would keep that one waiting.
+    #[test]
+    fn whoever_needs_less_does_not_go_before_the_first_in_the_line() {
+        if !is_alone("to_stop::tests::whoever_needs_less_does_not_go_before_the_first_in_the_line")
+        {
+            return;
+        }
+        let now = *BEGAN;
+        let left = Room {
+            rest: || 3,
+            is_beside: || true,
+        };
+        let much = Asks {
+            needs: 9,
+            ..asks(9, 2)
+        };
+        assert!(goes_on(asks(0, 1), now, &left, false));
+        line().comes(9, 2);
+        line().comes(1, 1);
+        assert!(!goes_on(much, now, &left, false));
+        assert!(!goes_on(asks(1, 1), now, &left, false));
+        is_over(0);
+        assert!(!goes_on(asks(1, 1), now, &left, false));
+        assert!(goes_on(much, now, &left, false));
+    }
+
     #[test]
     fn a_wait_has_an_end_and_leaves_the_line() {
         if !is_alone("to_stop::tests::a_wait_has_an_end_and_leaves_the_line") {
@@ -483,10 +528,15 @@ pub(crate) mod tests {
         }
         let after = |turns: u32| *BEGAN + LONGEST_TURN * turns;
         assert!(takes(0, 1, after(0)));
-        has_taken(0, 0, after(1));
+        has_taken(0, after(1));
         let is_last = |now| goes_on(asks(1, 2), now, &beside(|| false), true);
         assert!(!takes(1, 2, after(1)));
         assert!(!is_last(after(1) - LONGEST_TURN / 2), "it began just now");
+        let little = Asks {
+            is_little: true,
+            ..asks(1, 2)
+        };
+        assert!(!goes_on(little, after(1), &beside(|| false), true));
         assert!(is_last(after(1)) && has_the_turn(1));
     }
 
@@ -519,7 +569,7 @@ pub(crate) mod tests {
         assert!(goes_on(asks(0, 1), now, &leaves(2), false));
         assert!(goes_on(asks(1, 2), now, &leaves(2), false) && !has_the_turn(1));
         assert!(!goes_on(asks(2, 3), now, &leaves(2), false));
-        has_taken(0, 1, now);
+        needs_less(0, 1);
         assert!(!goes_on(asks(2, 3), now, &leaves(1), false));
         assert!(goes_on(asks(2, 3), now, &leaves(2), false));
         is_over(2);

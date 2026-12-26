@@ -924,7 +924,7 @@ impl Share {
         let is_enough = self.count(isolate, is_full);
         self.is_collecting.set(false);
         if to_stop::is_going(self.slot) {
-            to_stop::has_taken(self.slot, 0, Instant::now());
+            to_stop::has_taken(self.slot, Instant::now());
         }
         if self.goes_on_taking() {
             // Some of that may be garbage, and a small collection does not see that of old objects. So all of it is collected
@@ -1122,6 +1122,7 @@ impl Share {
             slot: self.slot,
             tenant: self.account.tenant(),
             needs,
+            is_little: knows_how_much && needs <= self.left_to_stop.get(),
         };
         let leaves_room_for =
             |nobodys| fits_beside_all_runs(nobodys + most_it_takes + LEFT_BY_THE_STOPPED);
@@ -1254,7 +1255,7 @@ impl Share {
         if is_granted {
             self.refusal.granted();
             if to_stop::is_going(self.slot) {
-                to_stop::has_taken(self.slot, len, Instant::now());
+                to_stop::has_taken(self.slot, Instant::now());
                 if len > PIECE && self.account.is_over() {
                     self.is_last_lift.set(false);
                 }
@@ -1323,6 +1324,7 @@ impl Share {
         if may {
             self.left_to_stop.set(left.saturating_sub(past));
             self.charge(self.known_addresses.get() + self.since.get() + len);
+            to_stop::needs_less(self.slot, past);
         }
         drop(heap);
         may
@@ -1368,6 +1370,8 @@ impl Share {
         heap.taken = others + more;
         let is_tight = heap.is_tight();
         drop(heap);
+        // What it has got in its turn was counted then.
+        to_stop::needs_less(self.slot, more.saturating_sub(had).saturating_sub(beyond));
         if is_tight {
             spare::let_go();
         }
@@ -2166,8 +2170,8 @@ impl Room {
         Some(Self(()))
     }
 
-    /// For an isolate that no run waits for: it is nobody's. `None` if less than `beside` would be left with it, or if
-    /// the process is about to end.
+    /// For an isolate that no run waits for: it is nobody's. `None` if less than `beside` would be left with it, if
+    /// the process is about to end, or while a program has the [turn](to_stop) to take what is nobody's.
     pub(crate) fn ahead(beside: usize) -> Option<Self> {
         Self::ahead_if(steps_for_isolate(0), beside, |_| true)
     }
@@ -2183,7 +2187,9 @@ impl Room {
     fn ahead_if(steps: u64, beside: usize, may_be: impl FnOnce(usize) -> bool) -> Option<Self> {
         let needs = steps as usize * PIECE;
         let heap = lock();
-        if heap.leaving != Leaving::No
+        // Whoever gets the turn takes this lock after that. So it finds the isolate and has it go, or we find the turn.
+        if to_stop::is_taken()
+            || heap.leaving != Leaving::No
             || heap.is_short(heap.awaited + needs + beside)
             || !may_be(nobodys() + needs)
         {
@@ -4819,6 +4825,56 @@ pub(crate) mod tests {
         // Nor does it take the room of the one that came first.
         assert!(!lines_up(&little, Some(10 * MIB)));
         assert!(lines_up(&late, None));
+    }
+
+    /// V8 collects garbage before it asks, and a run can end by then. The next isolate for its state waits for the end of the turn.
+    #[test]
+    fn no_isolate_is_made_ahead_in_the_room_of_a_turn() {
+        if !is_alone("heap::tests::no_isolate_is_made_ahead_in_the_room_of_a_turn") {
+            return;
+        }
+        let ([program, _], _rest) = two_that_stop();
+        STEPS.store(
+            (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        let ahead = || {
+            Room::ahead_for_a_state(Held {
+                bytes: 0,
+                addresses: 64 * MIB,
+            })
+        };
+        assert!(ahead().is_some());
+        program.gets_room_to_stop(0, false);
+        assert!(ahead().is_none());
+        assert!(asks(&program, 200 * MIB));
+        drop(program);
+        STEPS.store(
+            (CHARGED.load(Ordering::Relaxed) / PIECE) as u64,
+            Ordering::Relaxed,
+        );
+        assert!(ahead().is_some());
+    }
+
+    /// What it opens within its share is nothing that the others count on.
+    #[test]
+    fn what_a_program_takes_of_its_own_share_is_no_part_of_what_it_needs() {
+        if !is_alone(
+            "heap::tests::what_a_program_takes_of_its_own_share_is_no_part_of_what_it_needs",
+        ) {
+            return;
+        }
+        let programs = [(); 2].map(|()| share(128 * MIB, Held::default()));
+        let rest = SHARED_HEAP_BYTES - lock().taken - HEAP_CUSHION;
+        let _others = share(rest - TO_STOP_ALONE, Held::default());
+        let [first, second] = programs;
+        finds(&first, first.addresses);
+        finds(&second, second.addresses);
+        assert!(!lines_up(&first, None));
+        // V8 has collected its garbage.
+        finds(&first, first.addresses - 100 * MIB);
+        assert!(first.may_open(100 * MIB));
+        assert!(lines_up(&second, Some(100 * MIB)));
     }
 
     /// V8 empties its store for the program, and what is opened for that is not the program's.
