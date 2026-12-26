@@ -11,8 +11,8 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use isotape_core::{
-    Answer, Answered, BytesFile, Error, Input, KeptText, Limits, Lost, Outlet, Program, Run, Setup,
-    SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
+    Answer, Answered, BytesFile, Error, Input, KeptText, Limits, Lost, Outlet, Part, Program, Run,
+    Setup, SharedBytes, SharedBytesById, SharedBytesInParts, Snapshot, Text,
 };
 use isotape_protocol::{
     self as protocol, ALIGNED_FROM, Code, FrameReader, Header, Kind, PREPARE_OUTPUT_BYTES, Prepare,
@@ -137,6 +137,10 @@ impl Outlet for Line {
             let body = write_worn_out(by);
             self.0.worker.outbox.send_first(Kind::WornOut, 0, body);
         }
+    }
+
+    fn last(&self, part: Part) {
+        self.0.last(part);
     }
 
     fn ended(&self, body: Vec<u8>) {

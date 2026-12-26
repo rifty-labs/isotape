@@ -344,6 +344,58 @@ fn nobody_goes_for_the_heaps_of_programs_that_have_ended() {
     goes_on(service);
 }
 
+/// The results of four runs, 440 MiB, wait in the process. That is far more than the 288 MiB that the one beside them may have:
+/// they are in the part of the runs that sent them.
+#[test]
+fn nobody_goes_for_what_the_service_has_not_read_yet() {
+    const SENDS_MUCH: &str = "export default async (_, host) => {
+        const result = new Uint8Array(110 * 2 ** 20).fill(1);
+        await host.meet();
+        return result;
+      }";
+    let works = |ms: u32| {
+        format!(
+            "export default async (_, host) => {{
+                await host.meet();
+                const until = Date.now() + {ms};
+                while (Date.now() < until);
+                return 'done';
+            }}"
+        )
+    };
+    // Without the parts the watchdog needed 0.9 to 1.6 seconds: the runs that have ended are given some time first.
+    let (stays, lasts_longer) = (works(4000), works(4500));
+    let mut service = with_little_room(Whose::One);
+    let stays = service.start(&job(1, &stays));
+    let first = service.call_of(stays);
+    // So much that a part which stays would leave room for all that comes at the end.
+    let sends_much = Job {
+        value_bytes: 1000 << 20,
+        ..job(1, SENDS_MUCH)
+    };
+    let others = [(); 4].map(|()| service.start(&sends_much));
+    let calls = others.map(|run| service.call_of(run));
+    service.stops_reading();
+    for call in calls.iter().chain([&first]) {
+        service.answer(call, &Model::Undefined);
+    }
+    // One in another process says when the one here has worked long enough: it cannot say so itself.
+    let mut elsewhere = Service::new();
+    let last = elsewhere.start(&job(1, &lasts_longer));
+    let call = elsewhere.call_of(last);
+    elsewhere.answer(&call, &Model::Undefined);
+    elsewhere.end_of(last).assert_value("\"done\"");
+    service.reads_on();
+    service.end_of(stays).assert_value("\"done\"");
+    // When all is read, nothing is left of the parts of the others.
+    for run in others {
+        assert!(matches!(service.end_of(run).outcome, Outcome::Ok(_)));
+        service.back(run);
+    }
+    whoever_leaves_holes_goes(&mut service);
+    service.close().assert_quiet();
+}
+
 /// A cache that has been large, and now holds one entry in ten, whichever.
 const HONEST_CACHE: &str = "export default async (seed, host) => {
     const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;

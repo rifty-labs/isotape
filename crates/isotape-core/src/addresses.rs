@@ -362,7 +362,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::control::Stop;
     use crate::malloc::{Account, PRETENDED_OF_POOL};
-    use crate::process::Place;
+    use crate::process::{Part, Place};
     use crate::run::tests::{is_alone, is_alone_with, running_with};
     use crate::{Limits, Lost, Outlet, Program};
 
@@ -799,6 +799,7 @@ pub(crate) mod tests {
         let (says, said) = mpsc::channel();
         let sleeps = "export default await new Promise((done) => setTimeout(done, 2_000_000))";
         // The watchdog looks by itself when one of them may be over, or the timer: so late that only a wake can end the program.
+        // Without one this waits for ever.
         let limits = Limits {
             cpu_time: Duration::from_secs(6_000),
             wall_time: Duration::from_secs(6_000),
@@ -1048,7 +1049,13 @@ pub(crate) mod tests {
             fn ended(&self, _: Vec<u8>) {
                 self.0.0.send("ended".into()).unwrap();
             }
+            fn last(&self, part: Part) {
+                assert_eq!(process::runs(), 1);
+                self.0.0.send("last".into()).unwrap();
+                drop(part);
+            }
             fn back(&self) {
+                assert_eq!(process::runs(), 0);
                 self.0.0.send("back".into()).unwrap();
             }
             fn broken(&self, violation: Violation) -> ! {
@@ -1062,8 +1069,12 @@ pub(crate) mod tests {
         assert_eq!(said.recv().unwrap(), "ended");
         assert!(run.finish().is_none());
         pretend(NO_MORE_RUNS);
-        run.say_back_if_awaited();
+        // Its thread would be lost with the locks of the service if this counted for the program.
+        std::thread::spawn(move || {
+            malloc::without_room(&run.control.memory, || run.say_back_if_awaited());
+        });
         assert_eq!(said.recv().unwrap(), "worn out by 0");
+        assert_eq!(said.recv().unwrap(), "last");
         assert_eq!(said.recv().unwrap(), "back");
     }
 

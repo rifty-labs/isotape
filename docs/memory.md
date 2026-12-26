@@ -197,7 +197,7 @@ Past 3 GiB it can also happen that the other programs in the process do not get 
 comes on top. The same sum is [the bound](#how-does-isotape-hold-the-bound-of-a-process) that isotape holds the process
 to.
 
-A run counts from when the process gets it until its end is said, and longer if it [does not
+A run counts from when the process gets it until its result has gone out to your service, and longer if it [does not
 stop](api.md#programs-that-do-not-stop), if its [compiled form](api.md#calling-the-same-function-many-times) is being
 made, or if it held much and that [is not free yet](#when-is-the-place-of-a-run-free-again). Only the sum counts, not
 each line of the table: while other programs leave room, the heaps can take more than theirs, up to 4 GiB for all in the
@@ -217,12 +217,11 @@ run](api.md#what-a-run-costs), with its `ArrayBuffer`s: none with
 environment is in the line for working memory.
 
 What has no line of its own in the table takes room from the others: what ended programs have [left in
-V8](#what-stays-when-a-program-has-ended), what your service has not read yet of the results of runs that have ended,
-answers on their way to programs, and small blocks that threads keep after their run, which are few unless a program
-sets out to fill them. Without an environment the isolate made ahead takes 1 to 3 MB, for no tenant. V8 keeps the heaps
-of programs that have ended for about half a minute, with those of the runs at most 4 GiB. When the process comes near
-its bound, isotape has V8 give them back at once. Once for all processes together come the 256 MiB for [large
-bytes](api.md#large-bytes).
+V8](#what-stays-when-a-program-has-ended), answers on their way to programs, and small blocks that threads keep after
+their run, which are few unless a program sets out to fill them. Without an environment the isolate made ahead takes 1
+to 3 MB, for no tenant. V8 keeps the heaps of programs that have ended for about half a minute, with those of the runs
+at most 4 GiB. When the process comes near its bound, isotape has V8 give them back at once. Once for all processes
+together come the 256 MiB for [large bytes](api.md#large-bytes).
 
 Honest programs take far less: the last four lines of the table are mostly there for hostile ones. The process can pass
 the sum by what programs take between two [looks](#how-does-isotape-hold-the-bound-of-a-process) at it, a few times a

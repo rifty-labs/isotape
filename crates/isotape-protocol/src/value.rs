@@ -520,9 +520,10 @@ impl<S: Source> Encoder<'_, S> {
     }
 
     /// A `Vec` that is full doubles. For a large message that would be up to twice what the limit
-    /// allows, so from here on it never gets more than the rest of the value can fill.
+    /// allows, so from here on it never gets more than the rest of the value can fill, and the source hears of it.
     fn keep_room(&mut self, content: usize) {
-        const LARGE: usize = 1 << 20;
+        /// 1,024 calls of this size, the most that can wait together, are no large part of what V8 may hold for a program.
+        const LARGE: usize = 16 << 10;
         /// What a tag, a number, the padding and [`ENDED_TAIL`] take at most.
         const HEAD: usize = 1 + 5 + (ALIGNMENT - 1) + ENDED_TAIL;
         /// For small values that follow a large one. Without it the first of them would double the message.

@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use isotape_core::Answered;
+use isotape_core::{Answered, Part};
 use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD, Session, TAKEN_STEP, write_taken};
 
 use crate::serve::{Open, Worker};
@@ -35,6 +35,8 @@ struct Held {
     has_ended: bool,
     /// The thread of the run is back, and its end was not sent yet.
     is_back: bool,
+    /// Goes along with the last message.
+    part: Option<Part>,
     calls: Vec<u32>,
     /// Their messages, each a frame.
     frames: Vec<u8>,
@@ -82,7 +84,8 @@ impl Calls {
     fn send_held(&self, held: &mut Held, open: &mut Open) {
         self.tell(held, &mut open.session);
         if !held.frames.is_empty() {
-            self.worker.outbox.send_frames(self.run, &mut held.frames);
+            let outbox = &self.worker.outbox;
+            outbox.send_frames(self.run, &mut held.frames, None);
             held.frames.clear();
         }
     }
@@ -164,6 +167,11 @@ impl Calls {
         }
     }
 
+    /// The next message is the last one of the run.
+    pub fn last(&self, part: Part) {
+        self.held().part = Some(part);
+    }
+
     /// Sends the end of the run, and before it what is held. Nothing is held after that.
     pub fn ended(&self, mut body: Vec<u8>) {
         let mut held = self.held();
@@ -176,16 +184,19 @@ impl Calls {
         } else {
             self.send_held(&mut held, &mut open);
         }
+        let outbox = &self.worker.outbox;
+        // None if the thread goes on.
+        let part = if held.is_back { None } else { held.part.take() };
         if open.session.ended(self.run) {
             if goes_along {
                 held.push(Kind::Ended, self.run, &body);
-                self.worker.outbox.send_frames(self.run, &mut held.frames);
+                outbox.send_frames(self.run, &mut held.frames, part);
             } else {
-                self.worker.outbox.send(Kind::Ended, self.run, &mut body);
+                outbox.send_last(Kind::Ended, self.run, &mut body, part);
             }
         }
         if held.is_back {
-            self.send_back();
+            self.send_back(&mut held);
         }
         drop(open);
         self.worker.turns.is_over();
@@ -197,15 +208,14 @@ impl Calls {
         let mut held = self.held();
         held.is_back = true;
         if held.has_ended {
-            self.send_back();
+            self.send_back(&mut held);
         }
     }
 
     /// After the end. The service gives the id to no other run before this.
-    fn send_back(&self) {
-        self.worker
-            .outbox
-            .send(Kind::Back, self.run, &mut Vec::new());
+    fn send_back(&self, held: &mut Held) {
+        let (outbox, part) = (&self.worker.outbox, held.part.take());
+        outbox.send_last(Kind::Back, self.run, &mut Vec::new(), part);
     }
 }
 

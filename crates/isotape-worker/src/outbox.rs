@@ -7,6 +7,7 @@ use std::io::{self, IoSlice, Write};
 use std::os::fd::AsRawFd;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
+use isotape_core::Part;
 use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD};
 
 use crate::end::end;
@@ -38,6 +39,8 @@ struct Message {
     before: usize,
     /// Bytes of the current frame that went out, its header included.
     sent: usize,
+    /// Of the run whose last message this is: all that the run has sent waits in its part of the memory. Ends after `body`.
+    part: Option<Part>,
 }
 
 enum Header {
@@ -62,6 +65,7 @@ impl Message {
             body,
             before: 0,
             sent: 0,
+            part: None,
         }
     }
 
@@ -72,6 +76,7 @@ impl Message {
             body: frames,
             before: 0,
             sent: 0,
+            part: None,
         }
     }
 
@@ -81,6 +86,10 @@ impl Message {
 
     /// Writes the current frame, or what is left of it. False if the pipe is full.
     fn write_frame(&mut self, mut pipe: &File) -> io::Result<bool> {
+        if self.body.len() <= MAX_PAYLOAD {
+            // This is all of it, and next to nothing. Whoever has read it may send the next run at once.
+            self.part = None;
+        }
         let rest = &self.body[self.before..];
         let payload = &rest[..rest.len().min(MAX_PAYLOAD)];
         // All headers of a message are the same but for this.
@@ -124,14 +133,21 @@ impl Outbox {
     /// Sends a message after all others with this id. Takes `body` if it cannot go out at once;
     /// otherwise its memory stays with the caller.
     pub fn send(&self, kind: Kind, id: u32, body: &mut Vec<u8>) {
-        let message = Message::new(kind, id, std::mem::take(body));
+        self.send_last(kind, id, body, None);
+    }
+
+    /// The same. `part`: that of the run, if this is its last message. Is dropped when that is out.
+    pub fn send_last(&self, kind: Kind, id: u32, body: &mut Vec<u8>, part: Option<Part>) {
+        let mut message = Message::new(kind, id, std::mem::take(body));
+        message.part = part;
         self.send_message(id, message, body);
     }
 
     /// Sends whole messages, each in one frame, in one write if the pipe has room. They are all about
-    /// `id`, and together at most [`MAX_PAYLOAD`] long. Otherwise like [`Self::send`].
-    pub fn send_frames(&self, id: u32, frames: &mut Vec<u8>) {
-        let message = Message::of_frames(std::mem::take(frames));
+    /// `id`, and together at most [`MAX_PAYLOAD`] long. Otherwise like [`Self::send_last`].
+    pub fn send_frames(&self, id: u32, frames: &mut Vec<u8>, part: Option<Part>) {
+        let mut message = Message::of_frames(std::mem::take(frames));
+        message.part = part;
         self.send_message(id, message, frames);
     }
 
@@ -253,7 +269,7 @@ mod tests {
                 frame.write_to(&mut together).unwrap();
             }
         }
-        outbox.send_frames(2, &mut together);
+        outbox.send_frames(2, &mut together, None);
         outbox.send_first(Kind::Leaving, 0, Vec::new());
         std::thread::spawn(|| outbox.write_out());
 

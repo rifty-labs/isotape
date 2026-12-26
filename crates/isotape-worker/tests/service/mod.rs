@@ -15,9 +15,9 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use isotape_protocol::{FrameReader, frames, write_hello};
@@ -138,6 +138,23 @@ pub struct Service {
     errors: JoinHandle<String>,
     last_run: u32,
     last_object: u32,
+    pause: Arc<Pause>,
+}
+
+/// Whether the service reads what the worker sends.
+#[derive(Default)]
+struct Pause(Mutex<bool>, Condvar);
+
+impl Pause {
+    fn set(&self, is_on: bool) {
+        *self.0.lock().unwrap() = is_on;
+        self.1.notify_all();
+    }
+
+    fn wait(&self) {
+        let is_on = self.0.lock().unwrap();
+        drop(self.1.wait_while(is_on, |is_on| *is_on).unwrap());
+    }
 }
 
 /// Counts the reads that brought something.
@@ -208,6 +225,15 @@ impl Service {
         Self::over(command, Stdio::piped(), |output| output.unwrap())
     }
 
+    /// From the next frame on nothing is read, until it [reads on](Self::reads_on).
+    pub fn stops_reading(&self) {
+        self.pause.set(true);
+    }
+
+    pub fn reads_on(&self) {
+        self.pause.set(false);
+    }
+
     /// A worker that has said hello, and how often it has written to its pipe since it started. The
     /// pipe keeps every write of up to 4096 bytes apart, and gives one at a time.
     #[cfg(target_os = "linux")]
@@ -247,9 +273,12 @@ impl Service {
         let output = output(child.stdout.take());
         let mut errors = child.stderr.take().unwrap();
         let (sender, messages) = channel();
+        let pause = Arc::new(Pause::default());
+        let paused = pause.clone();
         thread::spawn(move || {
             let mut reader = FrameReader::new(output);
             while let Some(header) = reader.next_frame().unwrap_or(None) {
+                paused.wait();
                 let Ok(body) = reader.body(header, u32::MAX) else {
                     return;
                 };
@@ -266,6 +295,7 @@ impl Service {
             String::from_utf8_lossy(&said).into_owned()
         });
         Self {
+            pause,
             input: child.stdin.take(),
             together: None,
             child,
@@ -581,6 +611,7 @@ impl Service {
 
     /// Waits until the worker ends by itself.
     pub fn end(mut self) -> End {
+        self.reads_on();
         let status = self.child.wait().unwrap();
         let said = self.errors.join().unwrap();
         End {
