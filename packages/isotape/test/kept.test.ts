@@ -2360,6 +2360,64 @@ async function sharedBuild(t: TestContext, restore: boolean) {
   assert.equal(read.paths.filter((path) => path === worker).length, 1);
 }
 
+test("returning to a worker while its hash is pending keeps the joined check", time, (t) => reuseWorker(t, true));
+
+test("returning to a worker with a completed hash keeps the reused check", time, (t) => reuseWorker(t, false));
+
+async function reuseWorker(t: TestContext, pending: boolean) {
+  const { worker, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const other = readPrepareOptions({ trustedCode: "console.log('other')" });
+  const expected = pending ? saved : await seed(other);
+  const prepare = service();
+  const a = worker + ".a";
+  const b = worker + ".b";
+  copyFileSync(workerBinary(), a);
+  copyFileSync(workerBinary(), b);
+  selectWorker(worker, a);
+  const { open } = files;
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  let opens = 0;
+  let phase: "start" | "hold" | "second" | "return" | "last" = "start";
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    const state = String(path).endsWith(".state");
+    if (path === worker) opens++;
+    if (phase === "hold" && (pending ? path === worker : state)) {
+      held.resolve();
+      await resume.promise;
+    } else if (phase === "return" && state) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        setImmediate(closed.resolve);
+      };
+    } else if (phase === "last" && state) selectWorker(worker, workerBinary());
+    return handle;
+  });
+  if (!pending) assert.deepEqual(await prepare(), saved);
+  phase = "hold";
+  const first = prepare(pending ? undefined : other);
+  await held.promise;
+  phase = "second";
+  selectWorker(worker, b);
+  assert.deepEqual(await prepare(), saved);
+  phase = "return";
+  selectWorker(worker, a);
+  const again = prepare();
+  if (pending) await closed.promise;
+  else await again;
+  resume.resolve();
+  assert.deepEqual(await first, expected);
+  assert.deepEqual(await again, saved);
+  phase = "last";
+  assert.deepEqual(await prepare(), saved);
+  assert.equal(opens, 2);
+}
+
 test("an earlier worker hash finishing last cannot displace a newer verified build", time, async (t) => {
   const { worker, service } = workerCopies(t);
   const seed = service();

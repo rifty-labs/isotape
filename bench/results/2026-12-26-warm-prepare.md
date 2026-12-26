@@ -77,14 +77,24 @@ verified hash available. Installing another copy during the third hit still
 gave the saved result without another setup.
 
 The cache keeps a map of worker identities. Each prepare looks up one record
-and counts itself until it finishes. A new identity takes one record, and
-the cache remembers the most recently requested successful hash and its
-order. After the first setup, 32 warm calls with the same worker added no
-worker records. A name check still in progress delays removal of unused
-records. With 12 worker replacements and a delayed worker check, the map
+and counts itself until it finishes. A new identity takes one record.
+Each worker lookup increments one counter. Each record stores the order of
+the last request that needed its hash, including a caller that joined an
+unfinished hash or used a completed one. The cache keeps a reference to
+the most recently requested verified record. After the first setup, 32
+warm calls with the same worker added no worker records. A name check
+still in progress delays removal of unused records. With 12 worker replacements and a delayed worker check, the map
 grew to 13 entries. With a state file held open instead it peaked at three.
 Both fell to one entry after the last call. Removing unused entries scans
 the map only when it has more than one entry. This adds no file operations.
+
+Switching from one copy of the program to another and back took three
+program opens on main and two here. That held both when the first hash was
+still running and when a different state read held the first record open.
+Switching back to the original program during the next hit kept the saved
+output on both versions. On `85718936`, each case took four opens and ran
+setup again. When the older state read finished last without a switch back,
+the newer verification still held here, with two opens and no extra setup.
 
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker

@@ -38,6 +38,7 @@ const NAME = /^[0-9a-f]{64}\.state(\.[0-9a-f-]{36}\.new)?$/;
 /** Callers that saw the same worker keep sharing its check even if the next caller sees a new one. */
 interface WorkerBuild {
   readonly identity: string;
+  requested: number;
   hashing?: Promise<string | undefined>;
   value?: string;
 }
@@ -86,8 +87,8 @@ export class Keeper {
   /** Both an active prepare and a worker stat that has not returned can need a previous build. */
   readonly #builds = new Map<string, WorkerBuild & { calls: number }>();
   #checking = 0;
-  #hashes = 0;
-  #verified?: { worker: WorkerBuild; order: number };
+  #requests = 0;
+  #verified?: WorkerBuild;
   #lastSaved?: WrittenFile;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
@@ -131,6 +132,7 @@ export class Keeper {
       this.#warn(error.cause);
     });
     if (directory === undefined) return setUp();
+    const order = ++this.#requests;
     this.#checking++;
     const identity = await this.#lookAtWorker();
     this.#checking--;
@@ -142,7 +144,7 @@ export class Keeper {
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let worker = this.#builds.get(identity);
-    if (!worker) this.#builds.set(identity, (worker = { identity, calls: 0 }));
+    if (!worker) this.#builds.set(identity, (worker = { identity, calls: 0, requested: 0 }));
     worker.calls++;
     this.#forgetUnused();
     let pending = this.#pending.get(key);
@@ -187,7 +189,7 @@ export class Keeper {
           // check the name before opening it ourselves. An error can arrive after a repair.
           beforeError = pending.making && pending.replacing !== null ? pending.replacing : await stateIdentity(file);
         }
-        found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, retryRead);
+        found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, order, retryRead);
         // An ordinary miss or a shared failure can wait for a local repair.
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
@@ -197,7 +199,7 @@ export class Keeper {
         if (saved && typeof found !== "string" && pending.writes === writes && !this.#isCancelled) {
           // A moved worker can still have the same build. The file can be
           // replaced and the pool can close while the program is being hashed.
-          const matches = sameWorker || saved.build === (worker.value ?? await this.#checkedBuild(worker));
+          const matches = sameWorker || saved.build === (this.#requestedBuild(worker, order) ?? await this.#checkedBuild(worker));
           if (matches && pending.writes === writes && !this.#isCancelled) {
             return { bytes: saved.bytes, output: { ...saved.output } };
           }
@@ -228,7 +230,7 @@ export class Keeper {
         waited = (await making) === worker.identity;
         miss = rechecked && pending.writes === writes ? found : null;
       }
-      const made = this.#make(directory, file, key, worker, setUp, failedRead !== undefined);
+      const made = this.#make(directory, file, key, worker, order, setUp, failedRead !== undefined);
       ours = made.then(
         () => worker.identity,
         () => worker.identity,
@@ -260,12 +262,13 @@ export class Keeper {
     file: string,
     key: string,
     worker: WorkerBuild,
+    order: number,
     setUp: () => Promise<Prepared>,
     recheck: boolean,
   ): Promise<Prepared> {
     const settingUp = setUp();
     // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
-    const hashing = worker.value ?? this.#build(worker);
+    const hashing = this.#requestedBuild(worker, order) ?? this.#build(worker);
     const prepared = await settingUp;
     try {
       const build = await hashing;
@@ -380,7 +383,7 @@ export class Keeper {
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
-  async #find(file: string, key: string, worker: WorkerBuild, retry: Retry): Promise<Lookup> {
+  async #find(file: string, key: string, worker: WorkerBuild, order: number, retry: Retry): Promise<Lookup> {
     if (this.#isCancelled) return undefined;
     // Keep the original group through all attempts, even when checking the
     // name or reading a replacement also fails. Only a lone error is independent.
@@ -399,7 +402,7 @@ export class Keeper {
     // The state is closed before hashing. If the worker cannot be read, the identity of
     // the state is still known and we have not used up a retry of the state read.
     if (found.head.worker !== worker.identity) {
-      const build = worker.value ?? await this.#checkedBuild(worker);
+      const build = this.#requestedBuild(worker, order) ?? await this.#checkedBuild(worker);
       if (build === undefined || found.head.build !== build) return source.identity;
     }
     if (source.used !== true && !this.#isCancelled) {
@@ -413,7 +416,7 @@ export class Keeper {
   #forgetUnused(): void {
     if (this.#checking || this.#builds.size <= 1) return;
     for (const worker of this.#builds.values()) {
-      if (!worker.calls && !worker.hashing && worker !== this.#verified?.worker) this.#builds.delete(worker.identity);
+      if (!worker.calls && !worker.hashing && worker !== this.#verified) this.#builds.delete(worker.identity);
     }
   }
 
@@ -423,6 +426,18 @@ export class Keeper {
     } catch {
       return undefined;
     }
+  }
+
+  /** Count a check even when it joins a hash or uses its result. A delayed stat
+   * or state read must not displace a later request for a different build. */
+  #requestedBuild(worker: WorkerBuild, order: number): string | undefined {
+    worker.requested = Math.max(worker.requested, order);
+    if (worker.value !== undefined) this.#remember(worker);
+    return worker.value;
+  }
+
+  #remember(worker: WorkerBuild): void {
+    if (!this.#verified || worker.requested > this.#verified.requested) this.#verified = worker;
   }
 
   /** An unreadable program cannot confirm a hit, from disk or from a local write. */
@@ -440,15 +455,12 @@ export class Keeper {
     if (this.#isCancelled) return Promise.resolve(undefined);
     if (worker.hashing === undefined) {
       // It stays, and the caller's context must not.
-      const order = ++this.#hashes;
       worker.hashing = inNoContext(() => hashOf(this.#worker, worker.identity));
       const done = (build?: string) => {
         delete worker.hashing;
         if (build !== undefined) {
           worker.value = build;
-          // Only a successful check can replace a verified build. Hashes
-          // can finish in the opposite order from the requests for them.
-          if (!this.#verified || order > this.#verified.order) this.#verified = { worker, order };
+          this.#remember(worker);
         }
         this.#forgetUnused();
       };
@@ -580,7 +592,7 @@ class ReadError extends Error {
 }
 
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(path: string, key: string, worker: WorkerBuild) {
+async function read(path: string, key: string, worker: Pick<WorkerBuild, "identity" | "value">) {
   const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
   let identity: string | undefined;
