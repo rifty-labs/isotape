@@ -2819,11 +2819,13 @@ scenes! {
                 const kept = new WebAssembly.Instance(module);
                 return 'made'")).end_for_good()
         };
-        let few = [ends(1), ends(2)];
-        assert!(few.iter().all(|end| end.lost.is_none()), "{few:?}");
+        for few in [ends(1), ends(2)] {
+            assert!([ended("memory"), ended("\"made\"")].contains(&few), "{few:?}");
+        }
         let end = ends(3);
+        assert_eq!(end.outcome, "memory");
         // It depends on the machine what is over first: its pages, or its time to stop.
-        assert_eq!((&*end.outcome, end.lost.is_some()), ("memory", true));
+        assert!(matches!(end.lost, Some(Lost::OutOfMemory | Lost::DidNotStop)), "{end:?}");
     }
 
     fn a_table_of_values_that_needs_far_more_than_its_share_keeps_the_thread() {

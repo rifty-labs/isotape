@@ -43,7 +43,7 @@ cases others in its process had a part in it, and a repeat may succeed.
   numbers has room for 4 million entries. With a large `heapMiB` a bound of V8's own can come first, such as 16 million
   entries for a `Map`: that is a `RangeError`, and the run goes on.
 - **A `WebAssembly.Table` of functions needs two such pieces at once,** 4 and 12 bytes for each of its places, also for
-  empty ones. When V8 needs larger ones, it mostly doubles them, and has both old ones and both new ones at the same time.
+  empty ones. When V8 needs larger ones, it mostly doubles them, and can have both old ones and both new ones at the same time.
   The largest that V8 makes has ten million places, so it takes 160 MB, which is 153 MiB. A table of other values
   (`externref`) has only the piece with 4 bytes for each.
 - A program that goes on adding to an object, an array or a `Map` ends with `'memory'` too, if not one of its time
