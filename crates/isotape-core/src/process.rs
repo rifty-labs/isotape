@@ -169,7 +169,7 @@ static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
 /// Whether there is one, without the lock.
 static IS_BOUND: AtomicBool = AtomicBool::new(false);
 
-/// The runs that are here, and their `heap_bytes` and `array_buffer_bytes` added up. See [`Place`].
+/// The runs that are here, and what their [`Limits`] let them have, added up. See [`Place`].
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 static LIMITS: AtomicUsize = AtomicUsize::new(0);
 
@@ -264,10 +264,20 @@ pub(crate) struct Place {
     is_over: AtomicBool,
 }
 
+/// What the limits let one run have.
+///
+/// Output and values count twice. A program can have arguments under way and write as many again, for a call that has to
+/// wait or as its result. What it has printed is copied into the message that says its end.
+fn allowed(limits: &Limits) -> usize {
+    // These two can be any number, and here they are added up: more than 1 TiB is no limit.
+    let any = |bytes: usize| bytes.min(1 << 40);
+    let messages = 2 * (any(limits.output_bytes) + limits.value_bytes as usize);
+    limits.heap_bytes + any(limits.array_buffer_bytes) + messages
+}
+
 impl Place {
     pub(crate) fn take(limits: &Limits) -> Self {
-        // `array_buffer_bytes` can be any number, and here they are added up: more than 1 TiB is no limit.
-        let limits = limits.heap_bytes + limits.array_buffer_bytes.min(1 << 40);
+        let limits = allowed(limits);
         LIMITS.fetch_add(limits, Ordering::Relaxed);
         // Whoever sees the run has to see its limits.
         RUNS.fetch_add(1, Ordering::Release);
@@ -1314,13 +1324,12 @@ mod tests {
         if !cfg!(feature = "ptrcomp") {
             return;
         }
-        let limits = Limits::default();
-        let limits = limits.heap_bytes + limits.array_buffer_bytes;
+        let limits = allowed(&Limits::default());
         // A Mac with an Apple chip has figures of its own there.
         let documented = if cfg!(target_arch = "aarch64") {
-            [(1, 1.8), (8, 6.5), (20, 10.4)]
+            [(1, 1.8), (8, 6.6), (20, 10.8)]
         } else {
-            [(1, 2.0), (8, 6.7), (20, 10.6)]
+            [(1, 2.0), (8, 6.9), (20, 11.0)]
         };
         for (runs, expected) in documented {
             let sum = TABLE.sum(runs, runs * limits);
@@ -1341,6 +1350,8 @@ mod tests {
             Place::take(&Limits {
                 heap_bytes: heap,
                 array_buffer_bytes: buffers,
+                output_bytes: 0,
+                value_bytes: 0,
                 ..Limits::default()
             })
         };
@@ -1355,6 +1366,30 @@ mod tests {
         let without = [(); 3].map(|()| place(0, usize::MAX));
         assert_eq!(places(), (3, 3 << 40));
         drop(without);
+    }
+
+    /// Whoever allows a program large values or much output allows the process that memory too.
+    #[test]
+    fn what_a_run_may_write_and_send_is_a_part_of_the_bound() {
+        if !is_alone("process::tests::what_a_run_may_write_and_send_is_a_part_of_the_bound") {
+            return;
+        }
+        let place = |output_bytes, value_bytes| {
+            Place::take(&Limits {
+                heap_bytes: 64,
+                array_buffer_bytes: 5,
+                output_bytes,
+                value_bytes,
+                ..Limits::default()
+            })
+        };
+        let run = place(1000, 100);
+        assert_eq!(places(), (1, 69 + 2 * 1100));
+        drop(run);
+        let without = [(); 3].map(|()| place(usize::MAX, u32::MAX));
+        assert!(places().1 < 1 << 50);
+        drop(without);
+        assert_eq!(places(), (0, 0));
     }
 
     /// A text that comes or goes while the system is asked is not on one side only.

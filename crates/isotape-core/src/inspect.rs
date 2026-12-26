@@ -27,6 +27,13 @@ pub(crate) struct Line {
     cut: bool,
 }
 
+/// Makes room for `more` bytes of output. It doubles, but never takes more than the `left` bytes that may still come.
+pub(crate) fn reserve(bytes: &mut Vec<u8>, more: usize, left: usize) {
+    if bytes.capacity() - bytes.len() < more {
+        bytes.reserve_exact(more.max(bytes.capacity().min(left)));
+    }
+}
+
 /// The objects around the one that is shown.
 struct Around<'a> {
     object: v8::Local<'a, v8::Object>,
@@ -91,6 +98,11 @@ impl Line {
         &self.bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn room_taken(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     /// Whether something did not fit.
     pub(crate) fn is_cut(&self) -> bool {
         self.cut
@@ -126,7 +138,8 @@ impl Line {
     /// Output has a limit of its own, which bounds this too.
     fn reserve(&mut self, more: usize) {
         if self.bytes.capacity() - self.bytes.len() < more {
-            malloc::uncounted(|| self.bytes.reserve(more));
+            let left = self.room - self.bytes.len();
+            malloc::uncounted(|| reserve(&mut self.bytes, more, left));
         }
     }
 
