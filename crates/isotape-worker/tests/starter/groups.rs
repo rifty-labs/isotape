@@ -278,7 +278,9 @@ fn looks(group: &Path, times: usize) {
         let pages = 1 + PAGES.fetch_add(1, Ordering::Relaxed) % 100;
         let size = (size.next_multiple_of(MIB) - pages * 4096).to_string();
         fs::write(group.join("memory.max"), &size).unwrap();
-        until(|| read(group.join(SERVICE).join("memory.max")) == size);
+        // The group of the service is there when the starter has made it.
+        let copy = group.join(SERVICE).join("memory.max");
+        until(|| fs::read_to_string(&copy).is_ok_and(|text| text.trim() == size));
     }
 }
 
