@@ -1930,6 +1930,8 @@ fn hears_of_ends(args: &[String]) {
     }
     .spawn()
     .unwrap();
+    // As the checker does. The other one does not read them.
+    let _ = Rules::make().send(child.stdin.take().unwrap());
     let hears = |most_ms| {
         let mut message = [0_u32; 256];
         // SAFETY: there is room for the message.
