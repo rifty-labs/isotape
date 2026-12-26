@@ -16,7 +16,7 @@
 //! - V8's table of WebAssembly functions, one for the process: all that it can ever have, [`FOR_WEBASSEMBLY`];
 //! - all else that V8 and we have: [`FOR_THE_PROCESS`].
 //!
-//! `tests/mappings.rs` compares this with what the system says. If a new V8 maps something that is not here, it turns red.
+//! `tests/mappings.rs` compares this with what the system says. If a new V8 maps something that is not here, and more of it than a few hundred, it turns red.
 //!
 //! What to do when they get short is in [`addresses`]: what the others have too many of counts there as if `malloc` had taken it.
 
@@ -118,14 +118,25 @@ pub(crate) fn earlier() -> usize {
     earlier_by(COUNT.load(Ordering::Relaxed), ROOM.load(Ordering::Relaxed))
 }
 
+/// Whether the marks come earlier by now. Never, if nobody has said how many the system allows.
+pub(crate) fn are_many() -> bool {
+    COUNT.load(Ordering::Relaxed) > ROOM.load(Ordering::Relaxed)
+}
+
 fn earlier_by(count: isize, room: isize) -> usize {
     let too_many = count.saturating_sub(room).max(0) as usize;
     (too_many.div_ceil(FOR_A_PIECE).saturating_mul(PIECE)).min(malloc::POOL)
 }
 
-#[cfg(all(test, feature = "ptrcomp", target_os = "linux"))]
+#[cfg(all(test, feature = "ptrcomp"))]
 pub(crate) fn count() -> isize {
     COUNT.load(Ordering::Relaxed)
+}
+
+/// As if the system allowed so few that the marks begin to come earlier as soon as one more is counted.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn no_more_fit() {
+    ROOM.store(count(), Ordering::Relaxed);
 }
 
 /// The most that the process can have now, and how many of these are set aside for the process itself and for larger buffers that nobody has yet.
@@ -137,7 +148,8 @@ pub fn mappings() -> (usize, usize) {
     let aside = FOR_THE_PROCESS + FOR_WEBASSEMBLY;
     let all = aside + of_malloc + count + addresses::shared() * FOR_A_LARGE_ONE;
     let for_large_ones = process::FOR_LARGE_BUFFERS * process::runs();
-    (all, aside + for_large_ones)
+    // Of a program that has ended less is set aside than for one that runs.
+    (all, all.min(aside + for_large_ones))
 }
 
 /// So many are there for as long as this is.
@@ -159,7 +171,7 @@ impl Drop for Counted {
 /// Where one mapping of the range of all heaps can end and the next begin.
 ///
 /// Linux joins two neighbours only if they are open or closed alike and were not first written to apart from each other. It remembers that for
-/// closed ones too, so a step that has been open once counts for all time. V8 opens whole steps, and writes to them at once. So within a step
+/// closed ones too, so a step that has been open once counts for all time. V8 writes to steps as soon as it has opened them. So within a step
 /// there is only what it closes there: when an object of several pages was cut short, V8 closes what the object had, and leaves open what is
 /// behind that in the last step.
 ///
@@ -178,7 +190,6 @@ impl<const WORDS: usize> Shape<WORDS> {
     pub(crate) fn opens(&self, start: usize, end: usize) {
         let steps = start / heap::PIECE..end.div_ceil(heap::PIECE);
         self.change(steps, |word, bits| (word | bits) & !(bits << STEPS));
-        // V8 never does that, and it would count all the same.
         self.is_cut_at(end);
     }
 

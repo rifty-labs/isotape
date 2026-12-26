@@ -30,8 +30,7 @@ use crate::snapshot::Snapshot;
 use crate::spare::{self, Job, Reserved, Spare};
 use crate::timers::{Callback, Timers};
 use crate::{
-    Error, counts, engine, guest_error, host, json, kept_pages, pages, process, threads, wasm,
-    watchdog,
+    Error, counts, engine, guest_error, host, json, kept_pages, pages, threads, wasm, watchdog,
 };
 
 /// What the native operations work on. Lives in a slot of the isolate.
@@ -373,7 +372,7 @@ pub(crate) struct Running {
     pub(crate) claim: heap::Claim,
     pub(crate) outlet: Arc<dyn Outlet>,
     is_setup: bool,
-    place: Place,
+    pub(crate) place: Place,
     /// With what it brought: its state, its input, its program. As long as it is not, nothing of it has begun. If its thread is
     /// lost then, another process can take the run.
     is_at_work: AtomicBool,
@@ -705,8 +704,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         return None;
     };
     let has_isolate = isolate::guarded(&running, || {
-        // Goes after the isolate.
-        let _still_there;
         let (mut isolate, start) = match spare {
             Some(spare) => {
                 let (context, blank) = spare.give_to(&share);
@@ -747,8 +744,6 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             }
         };
         let ended = in_isolate(&mut isolate.isolate, &mut program, &running, start);
-        // With the end the next run may have its place, and what was set aside for larger buffers.
-        _still_there = process::larger_buffers_in(isolate.array_buffer_bytes());
         // Before the isolate goes: that takes a while, and the service need not wait for it.
         if let Some(body) = ended {
             running.say_end(body);
@@ -930,7 +925,7 @@ fn in_isolate(
     });
     // Whatever guest code returned, a limit it reached on the way is the outcome.
     let mut finish = running.finish()?;
-    finish.clears_up = isolate::watched(scope).is_large();
+    finish.clears_up = isolate::watched(scope).ends();
     // Nothing of the program runs any more, so the number stays what it is.
     finish.calls_not_sent = host::not_sent(scope);
     match written {
@@ -979,7 +974,7 @@ fn in_isolate(
 /// The end of a run whose program has not begun. Its input may be large all the same.
 fn finish_early(control: &Control, isolate: &v8::Isolate) -> Option<Finish> {
     let mut finish = control.finish().ok()?;
-    finish.clears_up = isolate::watched(isolate).is_large();
+    finish.clears_up = isolate::watched(isolate).ends();
     Some(finish)
 }
 
@@ -2465,6 +2460,100 @@ pub(crate) mod tests {
         });
         assert!(start(program, CountsPlaces(says)).is_err());
         assert_eq!(process::places(), (0, 0));
+    }
+
+    /// What counts for mappings when something is said of a run. It drops the part that comes with the end.
+    #[cfg(feature = "ptrcomp")]
+    struct CountsMappings(mpsc::Sender<(&'static str, isize)>);
+
+    #[cfg(feature = "ptrcomp")]
+    impl CountsMappings {
+        fn say(&self, what: &'static str) {
+            self.0.send((what, crate::mappings::count())).unwrap();
+        }
+    }
+
+    #[cfg(feature = "ptrcomp")]
+    impl Outlet for CountsMappings {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {
+            self.say("call");
+        }
+        fn leaving(&self, _: Lost) {
+            self.say("leaving");
+        }
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, _: Vec<u8>) {
+            self.say("ended");
+        }
+        fn ended_with(&self, _: Vec<u8>, part: Part) {
+            drop(part);
+            self.say("ended with");
+        }
+        fn back(&self) {
+            self.say("back");
+        }
+        fn back_with(&self, part: Part) {
+            drop(part);
+            self.say("back with");
+        }
+        fn broken(&self, violation: Violation) -> ! {
+            panic!("{violation}")
+        }
+    }
+
+    /// Else the process could have more mappings than we count, or be replaced because we count some twice.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn larger_buffers_count_until_their_isolate_is_gone_and_never_twice() {
+        if !is_alone("run::tests::larger_buffers_count_until_their_isolate_is_gone_and_never_twice")
+        {
+            return;
+        }
+        let said = |held: &str, end: &str| {
+            let (says, hears) = mpsc::channel();
+            let code = format!(
+                "globalThis.held = {held};
+                 export default async (_, host) => {{ await Promise.race([host.call(), 0]); {end} }}"
+            );
+            let program = Program::new(code).host_function("call");
+            drop(start(program, CountsMappings(says)).unwrap());
+            hears.iter().collect::<Vec<_>>()
+        };
+        // The heap of the first run counts for good.
+        said("0", "return 1");
+        let of_one = crate::mappings::FOR_A_LARGE_ONE as isize;
+        for end in ["return 1", "throw 1", "return 'x'.repeat(9 << 20)"] {
+            let none = said("0", end);
+            let eight = said(
+                "Array.from({ length: 8 }, () => new ArrayBuffer(1 << 20))",
+                end,
+            );
+            let large = said("new ArrayBuffer(64 << 20)", end);
+            for said in [&none, &eight, &large] {
+                assert_eq!(said[0].0, "call");
+                assert!(said.is_sorted_by(|a, b| a.1 >= b.1), "{end}: {said:?}");
+            }
+            // The isolate is still there.
+            assert_eq!([none[1].0, eight[1].0], ["ended with"; 2]);
+            assert!(
+                eight[1].1 >= none[1].1 + 8 * of_one,
+                "{end}: {none:?}, {eight:?}"
+            );
+            assert_eq!(large[1].0, "ended");
+            // What was set aside for more is free, since the next run may come.
+            assert!(none[1].1 <= none[0].1 - 63 * of_one, "{end}: {none:?}");
+            // And here it is gone, as after a program that had none.
+            assert_eq!(large[2].0, "back with");
+        }
+        let (says, hears) = mpsc::channel();
+        drop(start(Program::new("export default 1"), CountsMappings(says)).unwrap());
+        hears.iter().for_each(drop);
+        let before = crate::mappings::count();
+        said(
+            "Array.from({ length: 8 }, () => new ArrayBuffer(1 << 20))",
+            "return 1",
+        );
+        assert!((crate::mappings::count() - before).abs() < of_one * 8);
     }
 
     /// What is said of a run, how many runs have a place then, and how many isolates are there whose program has ended.

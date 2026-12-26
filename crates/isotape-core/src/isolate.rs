@@ -20,10 +20,12 @@ use crate::isolate_tables::Tables;
 use crate::limits::Limits;
 use crate::lost::Lost;
 use crate::malloc::{self, Account};
+use crate::mappings;
 use crate::modules::{self, Modules};
 use crate::ops;
 use crate::outcome::Limit;
 use crate::pages;
+use crate::process::LargerBuffers;
 use crate::program::Program;
 use crate::run::{RunState, Running};
 use crate::shared_bytes::Views;
@@ -47,6 +49,7 @@ pub(crate) struct Watched {
     pub(crate) array_buffers: Arc<Budget>,
     pub(crate) share: Rc<Share>,
     tables: Rc<Tables>,
+    larger_buffers: LargerBuffers,
     /// When the last full collection began.
     collects_since: Cell<Instant>,
     /// Memory that V8 points into and never frees.
@@ -76,9 +79,11 @@ impl Watched {
         }
     }
 
-    /// As far as we know, and it can collect them in a short time.
+    /// As far as we know, and it can collect them in a short time, and the process needs what that gives back.
     fn has_many_functions_that_are_gone(&self) -> bool {
-        self.tables.is_worth_a_collection() && !self.running.control.garbage.may_take_long()
+        mappings::are_many()
+            && self.tables.is_worth_a_collection()
+            && !self.running.control.garbage.may_take_long()
     }
 
     /// V8 gets its limit back if it is done with what it had another for.
@@ -91,8 +96,9 @@ impl Watched {
         }
     }
 
-    /// Whether the program holds so much that its run keeps its place until the isolate is gone. To be asked on its thread.
-    pub(crate) fn is_large(&self) -> bool {
+    /// The program has ended, on its thread. Whether it holds so much that its run keeps its place until the isolate is gone.
+    pub(crate) fn ends(&self) -> bool {
+        self.larger_buffers.are_at_most(self.array_buffers.used());
         let memory = &self.running.control.memory;
         self.share.counted_with_code() + self.array_buffers.used() + memory.held() >= LARGE
     }
@@ -189,7 +195,6 @@ impl Blank {
 pub(crate) struct RunIsolate {
     _is_over: IsOver,
     pub(crate) isolate: v8::OwnedIsolate,
-    tables: Rc<Tables>,
     watched: Rc<Watched>,
     _snapshot: Option<Snapshot>,
     pages: pages::Owner,
@@ -285,10 +290,11 @@ impl RunIsolate {
         } = blank;
         let is_here = IsHere::new(&running.control.memory, &array_buffers);
         let watched = Rc::new(Watched {
+            larger_buffers: running.place.larger_buffers(),
             running,
             array_buffers,
             share,
-            tables: tables.clone(),
+            tables,
             collects_since: Cell::new(Instant::now()),
             views: Views::default(),
         });
@@ -308,7 +314,6 @@ impl RunIsolate {
         Self {
             _is_over: IsOver,
             isolate,
-            tables,
             watched,
             _snapshot: snapshot,
             pages,
@@ -360,13 +365,7 @@ impl RunIsolate {
         wasm_places::this_thread_makes_none();
         drop((self.pages, self.heap, self.memory));
         // But its mappings are there as before, those of the heap too.
-        std::mem::forget((
-            self.isolate,
-            self.tables,
-            self.watched,
-            self._snapshot,
-            self.is_here,
-        ));
+        std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
     }
 }
 

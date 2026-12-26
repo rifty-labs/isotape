@@ -425,6 +425,9 @@ mod tests {
             });
             FULL_ONES.load(Ordering::Relaxed) - before
         };
+        // The system allows enough.
+        assert_eq!(full_ones(8, 0), 0);
+        mappings::no_more_fit();
         assert_eq!(full_ones(WORTH, 0), 0);
         let asked = full_ones(8, 0);
         assert!((1..50).contains(&asked), "{asked}");
