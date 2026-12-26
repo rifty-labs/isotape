@@ -6670,13 +6670,14 @@ pub(crate) mod tests {
         }
         let mut isolate = counts::isolate(v8::CreateParams::default());
         let program = share(8 * MIB, Held::default());
-        let _inside = program.enter();
-        program.run(&mut isolate);
+        // Before the program is entered: nothing is refused then, and this comes near to the end of its bytes.
         {
             v8::scope!(let scope, &mut isolate);
             let context = counts::context(scope);
             fill(&mut v8::ContextScope::new(scope, context));
         }
+        let _inside = program.enter();
+        program.run(&mut isolate);
         assert!(program.measure(&mut isolate).addresses > program.addresses);
         for at in (0..OWNERS.len()).step_by(TO_STOP_ALONE / PIECE) {
             mark_open(at..at + 1);
@@ -6696,6 +6697,23 @@ pub(crate) mod tests {
         asks_a_last_time();
         assert!(program.count(&mut isolate, false));
         assert!(!program.account.is_over());
+    }
+
+    #[test]
+    fn who_has_less_than_it_once_had_leaves_a_place_too() {
+        if !is_alone("heap::tests::who_has_less_than_it_once_had_leaves_a_place_too") {
+            return;
+        }
+        let program = share(64 * MIB, Held::default());
+        finds(&program, program.addresses + 8 * PIECE);
+        program.known_bytes.set(10 * MIB);
+        // A collection gave that back, and what is counted for it past its share stays.
+        program.known_addresses.set(program.addresses);
+        assert!(program.hold(PIECE) && program.more.get() == 8 * PIECE);
+        for at in (0..OWNERS.len()).step_by(TO_STOP_ALONE / PIECE) {
+            mark_open(at..at + 1);
+        }
+        assert!(!program.may_open(PIECE));
     }
 
     #[test]
