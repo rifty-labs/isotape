@@ -1478,21 +1478,23 @@ scenes! {
             const wave = texts(135_000, 150).concat(texts(4000, 20_000));
             for (const text of new Set(wave)) text.indexOf('b');
             // Only functions of V8, so nobody looks for a stop between them. Each of these makes all texts of a wave again.
-            const waves = new Array(10_000).fill(call.bind(String.prototype.toUpperCase));
+            const upper = call.bind(String.prototype.toUpperCase);
+            const waves = new Array(10_000).fill(upper);
+            // It is inside of that call when it asks for the first one.
+            Object.defineProperty(waves, 0, {{ get() {{ host.go(); return upper }} }});
             await host.go(); return waves.forEach(call.bind(map, wave))", fill(85));
         let hostile: Vec<_> = (0..19).map(|_| Actor::start(128 * MIB, &code)).collect();
         let calls: Vec<_> = hostile.iter().map(|it| it.waits().unwrap()).collect();
         for (program, call) in hostile.iter().zip(calls) {
             program.go(call);
         }
-        // Until they are inside of that call.
-        for _ in 0..3 {
-            neighbour.go(call);
-            call = neighbour.waits().unwrap();
+        for program in &hostile {
+            program.waits().unwrap();
         }
         for program in &hostile {
             program.run.cancel();
         }
+        let all = hostile.len();
         let mut hostile: Vec<_> = hostile.into_iter().map(|it| (Some(it.run), it.says)).collect();
         // A thread that is said to be lost may still be at work.
         let (mut lost, mut rounds_after) = (0, 0);
@@ -1515,8 +1517,7 @@ scenes! {
                 rounds_after += 1;
             }
         }
-        // One that had not come to its call by then has stopped.
-        assert!(lost > 9, "{lost} went on");
+        assert_eq!(lost, all);
     }
 
     /// V8 makes these pairs without a look at the order to stop. They are new objects first, in pages it has. It opens
