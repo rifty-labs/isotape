@@ -58,8 +58,8 @@ export class Keeper {
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, ReturnType<typeof read>>();
-  /** By key, the setups that go on now. Each settles when its file is there, or there will be none, and never rejects. */
-  readonly #making = new Map<string, Promise<void>>();
+  /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
+  readonly #pending = new Map<string, { calls: number; finished: number; making?: Promise<void> }>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -91,28 +91,34 @@ export class Keeper {
     if (worker === undefined) return setUp();
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
-    // A repair can finish and leave the map while this call still reads the old file.
-    const repairing = this.#making.get(key);
-    let found = await this.#find(file, key, worker);
-    if (found !== undefined) return found;
-    const equal = this.#making.get(key) ?? repairing;
-    if (equal !== undefined) {
-      // Only once: a setup that takes long to fail would else keep all that are equal to it one after the other.
-      await equal;
-      found = await this.#find(file, key, worker);
-      if (found !== undefined) return found;
-    }
-    const made = this.#make(directory, file, key, worker, setUp);
-    const over = made.then(
-      () => {},
-      () => {},
-    );
-    this.#making.set(key, over);
+    let pending = this.#pending.get(key);
+    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, finished: 0 }));
+    pending.calls++;
+    const { finished } = pending;
+    let ours: Promise<void> | undefined;
     try {
+      let found = await this.#find(file, key, worker);
+      if (found !== undefined) return found;
+      if (pending.making !== undefined || pending.finished !== finished) {
+        // Only once: a setup that takes long to fail would else keep all equal calls one after the other.
+        if (pending.making !== undefined) await pending.making;
+        found = await this.#find(file, key, worker);
+        if (found !== undefined) return found;
+      }
+      const made = this.#make(directory, file, key, worker, setUp);
+      ours = made.then(
+        () => {},
+        () => {},
+      );
+      pending.making = ours;
       return await made;
     } finally {
-      // Not that of another one that waited for the same.
-      if (this.#making.get(key) === over) this.#making.delete(key);
+      if (--pending.calls === 0) this.#pending.delete(key);
+      else if (ours !== undefined && pending.making === ours) {
+        // Readers already here must look again. Later calls have no reason to wait for this setup.
+        pending.finished++;
+        delete pending.making;
+      }
     }
   }
 

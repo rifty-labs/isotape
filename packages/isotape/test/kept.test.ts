@@ -437,6 +437,44 @@ test("a new call after a repair sees the new file even while another still reads
   assert.equal(opens, 2);
 });
 
+test("a read that spans the whole repair after a worker update uses the repaired file", time, async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  assert.equal(await prepare(), "set up");
+  const file = fileIn(directory);
+  writeFileSync(program, "new worker");
+  const hashing = Promise.withResolvers<void>();
+  const allowHash = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  const allowRead = Promise.withResolvers<void>();
+  const { open } = files;
+  let reads = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const handle = await open(path, ...more);
+    if (path === program) {
+      hashing.resolve();
+      await allowHash.promise;
+    } else if (path === file && ++reads === 2) {
+      opened.resolve();
+      await allowRead.promise;
+    }
+    return handle;
+  });
+  const first = prepare();
+  await hashing.promise;
+  const second = prepare();
+  await opened.promise;
+  allowHash.resolve();
+  assert.equal(await first, "set up");
+  // While the old reader is still there, deleting the replacement needs just one more setup.
+  rmSync(file);
+  const next = await Promise.all([prepare(), prepare()]);
+  allowRead.resolve();
+  assert.equal(await second, "kept");
+  assert.deepEqual(next.sort(), ["kept", "set up"]);
+});
+
 test("close with cancellation ends both prepares during a shared read", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });

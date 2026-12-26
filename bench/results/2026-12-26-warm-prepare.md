@@ -14,6 +14,8 @@ environments are live. It releases all but one and checks a run with the last. T
 many calls overlap. The file size depends on the worker and the file system.
 
 Each pool with a cache adds a map, each read a promise for cleanup, and each hit a shallow copy of the output.
+Equal calls share one small record until the last one ends. It counts completed setups so a late reader can
+recognize that its file was replaced, even if the whole repair took place during the read.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
