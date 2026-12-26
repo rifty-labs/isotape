@@ -762,6 +762,7 @@ in the buffer, so none is lost or read twice.
   run a thread.
 - **Any other wait of the program is as without all this**: it sleeps, and the reader wakes it. So it is beside another
   run, after a longer answer, and on macOS when a timer is due within a millisecond: `poll` cannot wait for less there.
+  After such a wait the reader keeps the turn until the program has waited for longer.
 
 Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
 

@@ -38,6 +38,9 @@ struct Turn {
     sleeps: bool,
     /// The reader has to have it as soon as the program lets go.
     is_wanted: bool,
+    /// The last wait of the program was for less than [`SHORTEST`]. The next one may be too, and to give the turn there and back
+    /// takes longer than it saves. So the reader keeps it.
+    is_brief: bool,
 }
 
 /// Its lock is the last one that a thread takes, and nobody waits for anything else with it.
@@ -59,6 +62,7 @@ impl Turns {
                 looks: false,
                 sleeps: false,
                 is_wanted: false,
+                is_brief: false,
             }),
             news: Condvar::new(),
             pipe: input.as_raw_fd(),
@@ -83,7 +87,10 @@ impl Turns {
 
     /// The reader lets go. Under the lock of the run that is to read, in one step with its answers.
     pub fn rest(&self) {
-        self.lock().holder = Holder::Nobody;
+        let mut turn = self.lock();
+        if !turn.is_brief {
+            turn.holder = Holder::Nobody;
+        }
     }
 
     /// Returns when the reader has the turn.
@@ -113,12 +120,13 @@ impl Turns {
     /// The program is about to wait, or only to look if `until` is over. False if it has to sleep, and the reader reads.
     /// Under the lock of its run, while that goes on: a thread that comes late cannot have the turn of the next one.
     pub fn take(&self, until: Option<Instant>) -> bool {
+        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
         let mut turn = self.lock();
+        turn.is_brief = left.is_some_and(|left| left < SHORTEST && !left.is_zero());
         if turn.holder != Holder::Nobody {
             return false;
         }
-        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
-        if left.is_some_and(|left| left < SHORTEST && !left.is_zero()) {
+        if turn.is_brief {
             turn.holder = Holder::Reader;
             drop(turn);
             self.news.notify_one();
@@ -360,6 +368,28 @@ mod tests {
         assert!(turns.wait_for_news(Some(Instant::now())));
         drop(writer);
         assert!(turns.wait_for_news(None), "the end is news too");
+    }
+
+    /// `poll` cannot wait for a part of a millisecond there.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_program_that_waits_too_briefly_leaves_the_turn_to_the_reader() {
+        let (turns, _writer) = turns();
+        turns.rest();
+        // It may be over by the time it is looked at, on a busy machine: then the program looks, and lets go.
+        while turns.take(Some(Instant::now() + SHORTEST / 2)) {
+            turns.let_go(false);
+        }
+        assert_eq!(turns.holder(), Holder::Reader);
+        turns.rest();
+        assert_eq!(
+            turns.holder(),
+            Holder::Reader,
+            "the next wait may be so too"
+        );
+        assert!(!turns.take(None));
+        turns.rest();
+        assert!(turns.take(None), "it was not");
     }
 
     /// Nobody empties it for a program that does not wait.

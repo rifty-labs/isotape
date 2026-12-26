@@ -813,8 +813,7 @@ mod tests {
         fn new(shared: bool) -> Self {
             let (theirs, input) = io::pipe().unwrap();
             let (output, ours) = io::pipe().unwrap();
-            let [theirs, ours] =
-                [OwnedFd::from(theirs), OwnedFd::from(ours)].map(|end| File::from(end));
+            let [theirs, ours] = [OwnedFd::from(theirs), OwnedFd::from(ours)].map(File::from);
             let turns = Turns::new(theirs, None, Bell::new().unwrap());
             let worker = Worker::new(thread::current(), Outbox::new(ours), turns, shared);
             let worker: &'static Worker = Box::leak(Box::new(worker));
