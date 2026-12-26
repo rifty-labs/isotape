@@ -344,9 +344,9 @@ which its tenant had a run, and a run that was handed back another turn.
 other run. If it does the same there, it harms only itself. If several tenants lose a program in one process, each of
 them is separated, and nobody else is.
 
-Its runs that were at work before that stay where they are, at most `maxRunsPerTenant`. If some are in other processes
-of all, these take no new runs any more. **So under one name a tenant can do this only to runs that are beside its own
-when the first program is lost,** in each of these processes once. It can come back when the time is over, about twice
+Its runs that a process has been sent before that stay where they are, at most `maxRunsPerTenant`. If some are in other
+processes of all, these take no new runs any more. **So under one name a tenant can do this only to runs that are beside
+its own when isotape hears that the first program is lost,** in each of these processes once. It can come back when the time is over, about twice
 in eleven minutes at the most, and under new names again and again.
 
 - *For how long.* As [after a process that has too much memory](#by-the-memory-of-the-process): one minute, if one of
@@ -361,6 +361,8 @@ in eleven minutes at the most, and under new names again and again.
   garbage. **A hostile tenant can bring that about.** With enough programs at work it takes the processors that a
   program of its neighbour needs to stop in time. Then the neighbour is separated, and the hostile tenant is not, so it
   can go on with that under one name. isotape cannot tell these from an attack.
+- *A program that has broken out of V8* can say in its process that programs are lost there, also of other tenants, but
+  only of those that have a run in it. Then these are separated, and their other processes of all take no new runs.
 - *When nobody is separated.* If V8 finds an error in itself, or the system ends the process, all its runs are lost at
   once, and nobody knows whose doing that was. Nor does isotape know it if V8 finds [no place for an empty
   isolate](memory.md#why-did-a-run-end-with-lost), or if a thread is lost only after the end of its program, while it

@@ -69,8 +69,9 @@ test("who comes under new names all the time leaves no more of them than there w
 });
 
 /** One process for all, and room for five runs. */
-function shared(t: TestContext, name: string, maxProcesses = 1) {
-  const pool = new Pool(readPoolOptions({ placement: "shared-process", maxProcesses, maxRuns: 5, maxRunsPerTenant: 2 }), starterOf(name));
+function shared(t: TestContext, name: string, maxProcesses = 1, mostTenants?: number) {
+  const options = readPoolOptions({ placement: "shared-process", maxProcesses, maxRuns: 5, maxRunsPerTenant: 2 });
+  const pool = new Pool({ ...options, ...(mostTenants !== undefined && { mostTenants }) }, starterOf(name));
   const seen = watchSteps(t);
   const all = () => [...pool.state.processes];
   t.after(async () => {
@@ -315,26 +316,55 @@ test("who loses a cancelled program beside another tenant is separated, and the 
   assert.equal(neighbour.process()!.isForOne, false);
 });
 
-// Two such heaps have no room in one process. With one process at a time the second run waits, and it begins in the next one as soon
-// as the worker says that nobody is to come any more, which is before it says whose program is lost.
-for (const maxProcesses of [8, 1]) {
-  test(`nobody new comes to the other runs of one that has lost a program: at most ${maxProcesses}`, time, async (t) => {
-    const { pool, run } = shared(t, "loses a cancelled one", maxProcesses);
-    const [first, second] = [run("a", 2048), run("a", 2048)];
-    assert.equal(second.process() !== undefined, maxProcesses === 8);
-    await until(() => first.process()!.isReady);
-    first.abort.abort();
-    assert.equal((await first.result).status, "cancelled");
-    const other = second.process()!;
-    assert.equal(other.isForOne, false);
-    const neighbour = run("neighbour");
-    assert.ok(neighbour.process() !== undefined, "it waits");
-    assert.notEqual(neighbour.process(), other);
-    // The run that was there goes on.
-    assert.equal(second.process(), other);
-    assert.ok(!pool.state.turns.separated.has(numberOf("neighbour")));
-  });
-}
+// Two such heaps have no room in one process.
+test("nobody new comes to the other runs of one that has lost a program", time, async (t) => {
+  const { pool, run } = shared(t, "loses a cancelled one", 8);
+  const [first, second] = [run("a", 2048), run("a", 2048)];
+  const other = second.process()!;
+  assert.notEqual(first.process(), other);
+  await until(() => first.process()!.isReady && other.isReady);
+  first.abort.abort();
+  assert.equal((await first.result).status, "cancelled");
+  const neighbour = run("neighbour");
+  assert.ok(neighbour.process() !== undefined, "it waits");
+  assert.notEqual(neighbour.process(), other);
+  // The run that was there goes on.
+  assert.equal(second.process(), other);
+  assert.equal(other.isForOne, false);
+  assert.ok(!pool.state.turns.separated.has(numberOf("neighbour")));
+});
+
+// With one process at a time these wait for the first. They get the next one as soon as the worker says that nobody is to come any
+// more, which is before it says whose program is lost.
+test("a run that was sent nothing yet when its tenant loses a program goes to a process of its own", time, async (t) => {
+  const { run } = shared(t, "loses a cancelled one");
+  const [first, second, neighbour] = [run("a", 2048), run("a", 1500), run("neighbour", 1500)];
+  assert.deepEqual([second.process(), neighbour.process()], [undefined, undefined]);
+  await until(() => first.process()!.isReady);
+  first.abort.abort();
+  assert.equal((await first.result).status, "cancelled");
+  assert.equal(second.process()!.isForOne, true);
+  assert.equal(neighbour.process()!.isForOne, false);
+  assert.equal(neighbour.process()!.isLeaving, false);
+});
+
+test("the same for one whose process waits for the end of another", time, async (t) => {
+  const { all, run } = shared(t, "loses a cancelled one", 1, 2);
+  const [first] = [run("a"), run("b")];
+  await until(() => first.process()!.isReady && first.process()!.isLeaving);
+  const ending = run("c").process()!;
+  await until(() => ending.isReady);
+  ending.end();
+  const [second, neighbour] = [run("a"), run("neighbour")];
+  const next = neighbour.process()!;
+  assert.equal(second.process(), next);
+  assert.ok(all().includes(ending) && !next.isLaunched, "it has not to wait");
+  first.abort.abort();
+  await until(() => second.process() !== next);
+  assert.equal(second.process()!.isForOne, true);
+  assert.equal(neighbour.process(), next);
+  assert.equal(next.isLeaving, false);
+});
 
 // As a program does that owns the process: it could have each tenant separated that comes.
 test("nobody new comes to a process that has lost a program, also if it never says that it takes no more", time, async (t) => {
@@ -376,6 +406,20 @@ test("those beside its other runs keep all their time, and a process without a r
   assert.equal(other.isLeaving, true);
   assert.equal(other.state.leavingSince, Infinity, "its runs have only 10 seconds");
   assert.equal(third.isLeaving, false, "it has no run of that tenant");
+});
+
+test("a process that only keeps a text of one that has lost a program stays open", time, async (t) => {
+  const { run } = shared(t, "loses a cancelled one, and ends the second", 8);
+  const [neighbour, ended] = [run("b", 2048), run("a")];
+  const process = neighbour.process()!;
+  assert.equal(ended.process(), process);
+  assert.equal((await ended.result).status, "ok");
+  const first = run("a", 2048);
+  assert.notEqual(first.process(), process);
+  await until(() => first.process()!.isReady);
+  first.abort.abort();
+  assert.equal((await first.result).status, "cancelled");
+  assert.equal(process.isLeaving, false);
 });
 
 for (const name of ["loses one, and is too full", "is too full, and loses one"]) {

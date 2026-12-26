@@ -460,11 +460,7 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     run.stoppedAt = performance.now();
     // A worker that does not take what it is sent has to be ended in time, and a run it still owes an end is what
     // does that. So then this one stays, with its place: or without a limit, runs would come, go and leave texts.
-    if (!this.#child.outbox.isBusy && this.#child.outbox.withdraw(run.start!)) {
-      // The worker never hears of it.
-      this.#given--;
-      this.#child.session.forget(run.id);
-      this.#releaseTexts(run);
+    if (this.#withdraws(run)) {
       run.endUnstarted();
       this.#free(run);
       return;
@@ -476,6 +472,16 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     this.#moved();
   }
 
+  /** Whether the start of a run is still here and can stay here. Then the worker never hears of it. */
+  #withdraws(run: Run): boolean {
+    const { outbox, session } = this.#child;
+    if (outbox.isBusy || !outbox.withdraw(run.start!)) return false;
+    this.#given--;
+    session.forget(run.id);
+    this.#releaseTexts(run);
+    return true;
+  }
+
   /** It is to be forgotten here. No message that names it is on its way. */
   release(held: Held): void {
     const message = this.#held.get(held);
@@ -484,9 +490,12 @@ export class WorkerProcess implements ChildOwner, Holder, Place {
     this.#forgetObject(held.id, message);
   }
 
-  /** Whether a run of this tenant has its place here. */
-  hasRunOf(tenant: string): boolean {
-    return (this.#tenants.get(tenant)?.runs ?? 0) > 0;
+  /** Hands the runs of this tenant back that were not sent yet. False if others of its runs have their place here. */
+  handsBackAllOf(tenant: string): boolean {
+    for (const run of this.#runs.values()) {
+      if (run.request.tenant === tenant && !run.settled && !run.cancelled && this.#withdraws(run)) this.#free(run);
+    }
+    return (this.#tenants.get(tenant)?.runs ?? 0) === 0;
   }
 
   /** Takes no more runs. Those it has go on with all their time. */

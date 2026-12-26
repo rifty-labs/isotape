@@ -262,8 +262,21 @@ const attacks: Record<string, () => void> = {
   "loses a cancelled one": () => {
     send(Kind.hello, 0, writeHello);
     on(Kind.cancel, (run) => {
+      output.cork();
       send(Kind.leaving, 0);
       ended(run, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** The same, and its second run ends at once. */
+  "loses a cancelled one, and ends the second": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 2 && ended(run, ok));
+    on(Kind.cancel, (run) => {
+      output.cork();
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(3), { stays: true });
+      output.uncork();
     });
   },
   /** Loses the program of its first run, and then the other two have to go for the memory of the process. */

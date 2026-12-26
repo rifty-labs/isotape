@@ -279,11 +279,12 @@ export class Pool implements Owner, HeldOwner {
 
   /**
    * Its other runs may do the same, and are in processes of all since before it was separated. Those beside them stay with them,
-   * but nobody new comes there. Nor to the process that has lost the program, also if a worker does not say so itself.
+   * but nobody new comes there. Nor to the process that has lost the program, also if a worker does not say so itself. Runs that
+   * were not sent yet go to processes of their own.
    */
   hasLost(tenant: string): void {
     if (!this.#options.shared) return;
-    for (const process of this.#processes) if (process.hasRunOf(tenant)) process.takesNoMore();
+    for (const process of this.#processes) if (!process.handsBackAllOf(tenant)) process.takesNoMore();
   }
 
   separate(tenants: Iterable<number>): void {
