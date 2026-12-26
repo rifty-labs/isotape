@@ -632,7 +632,7 @@ in our count.
 | A larger buffer | 3. For 64 of each program from its start, and for the 960 more that all programs share |
 | A `WebAssembly.Memory` or a resizable buffer | 3 |
 | A range for the machine code of a module | 2 |
-| 256 KiB of the 4 GiB for heaps | 1 to 2 from the first time they are used, 1 more while all of them are open, and 2 more while V8 has closed only a part of them. A string or an array that takes more counts once, however long it is |
+| 256 KiB of the 4 GiB for heaps | 1 to 2 from the first time they are used, 1 more while all of them are open, and 2 more while V8 has closed only a part of them. A string or an array that takes more counts for 3 to 4, however long it is |
 | 128 KiB for what V8 keeps of some objects, such as those of `Temporal`, outside the heaps | 2 |
 | 64 KiB of the tables that V8 has for each program: for its functions, its buffers, and such objects | 2 |
 | [Shared bytes](api.md#shared-bytes) in a run | 1 |
@@ -653,8 +653,9 @@ happens at them:
    neighbours](neighbours.md#by-the-addresses-for-buffers).
 
 In step 2 a program has what goes with it: its memories, resizable buffers and modules, V8's tables for it, what V8 keeps
-of its objects outside the heaps, and what is open of its heap. Not what `malloc` keeps for ever, nor the addresses for
-heaps that have been used once: those are nobody's. Its larger buffers and shared bytes are not looked at either. What
+of its objects outside the heaps, and what is open of its heap. And what `malloc` has taken for its buffers since step 1,
+also if it has given these back: `malloc` keeps that for ever. Not looked at are what was taken before that, addresses for
+heaps that have been used once, larger buffers, shared bytes, and pages that V8 opens while it collects garbage. What
 stopped programs still have is waited for, but not for long: 3,072 mappings after step 2 the next tenant goes.
 
 With 65,530 the first comes when all but `malloc` and larger buffers has 39,000 in our count if one program runs, 33,000 with 32, and 27,000

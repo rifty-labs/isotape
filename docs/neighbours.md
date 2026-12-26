@@ -470,10 +470,18 @@ While they are that short, no heap gets more addresses than its part: a program 
 think of, with 65,530: none ended a run of another tenant. Nor did twelve programs of up to eight tenants that worked
 together: then one of these tenants went after the other.
 
-**What stays open:** a neighbour that has the most itself goes first, though others have brought the process there. That
-takes more than an equal part of 3,072 mappings. With two tenants that is 1,536, and programs with ordinary work have a
-hundred or two. With 32 tenants it is 96, and then an honest one can be the one that goes. And if programs of many tenants grow at the same moment, all can still end before enough of them have stopped. With a
-higher `vm.max_map_count` both come later.
+**What stays open:**
+
+- *A neighbour that has the most itself goes first,* though others have brought the process there. All programs of the
+  tenant count together, and it goes if they have more than an equal part of 3,072 mappings. With two tenants that is
+  1,536, with 32 it is 96. A program with ordinary work has a hundred or two. So beside many tenants an honest one can be
+  the one that goes. What others took of `malloc` since the process takes no more runs counts for them, but not what they
+  took before.
+- *If programs of many tenants grow at the same moment,* all can still end before enough of them have stopped.
+- *One call of V8's own code cannot be stopped half way.* If all programs of a tenant make very much in such a call at the
+  same moment, as with `JSON.parse`, they can come nearer to the end than anything else we have seen.
+
+With a higher `vm.max_map_count` all of this comes later.
 
 In the default placement a tenant can do all this only to itself.
 
