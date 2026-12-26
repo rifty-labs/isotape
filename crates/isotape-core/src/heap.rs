@@ -1148,10 +1148,16 @@ impl Share {
         // before this one asks.
         spare::let_go_if_large();
         wait_until_the_spare_is_gone(For::AProgram);
-        // Others can have what counts as nobody's, within their shares. They are through with that before V8 has collected all garbage.
-        if nobodys() > READ_ONLY + self.beyond.get() {
+        // Others can have what counts as nobody's, within their shares. Mostly they have looked before V8 has collected all garbage. What V8 keeps
+        // for nobody goes then, see `count`.
+        if self.is_too_much_nobodys() {
             ask_all(Question::Look);
         }
+    }
+
+    /// Whether more than what V8 always has for itself is missing in what the [turn](to_stop) gives.
+    fn is_too_much_nobodys(&self) -> bool {
+        nobodys() > READ_ONLY + self.beyond.get()
     }
 
     /// How much of `len` bytes more would be past its share. V8 gives it pages that it has kept, and asks nobody. So it can be past that already, and
@@ -1563,6 +1569,11 @@ impl Share {
             if is_held && lock().is_short(0) {
                 ask_all(Question::Count);
             }
+        }
+        // Neighbours have collected garbage while V8 did so for the last try of this one: that fills V8's store again.
+        if self.refusal.is_last() && to_stop::has_the_turn(self.slot) && self.is_too_much_nobodys()
+        {
+            empty_the_store_beside_the_spare(For::AProgram);
         }
         if is_awaited {
             // Less may be nobody's than before.
@@ -4830,6 +4841,37 @@ pub(crate) mod tests {
         // V8 always has a little for itself.
         assert!(!is_counted(READ_ONLY));
         assert!(is_counted(READ_ONLY + PIECE));
+    }
+
+    /// V8 empties its store when the last collections begin, and neighbours that collect meanwhile fill it again: also where all have room, that is
+    /// room which the program may need now.
+    #[test]
+    fn the_store_is_emptied_once_more_before_the_last_try_of_a_turn() {
+        if !is_alone("heap::tests::the_store_is_emptied_once_more_before_the_last_try_of_a_turn") {
+            return;
+        }
+        let program = program();
+        let _inside = program.enter();
+        let mut isolate = counts::isolate(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let context = counts::context(scope);
+        program.run(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let is_emptied = |scope: &mut v8::Isolate, nobodys: usize| {
+            let open = CHARGED.load(Ordering::Relaxed) + nobodys;
+            STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+            let is_empty = Rc::new(Cell::new(false));
+            let then = is_empty.clone();
+            when_the_store_is_empty(move || then.set(true));
+            program.count(scope, true);
+            is_empty.get()
+        };
+        assert!(!is_emptied(scope, 100 * MIB));
+        program.refusal.last_try();
+        assert!(!is_emptied(scope, 100 * MIB), "it has no turn");
+        program.gets_room_to_stop(0, false);
+        assert!(!is_emptied(scope, READ_ONLY));
+        assert!(is_emptied(scope, READ_ONLY + PIECE));
     }
 
     /// Others can need the turn to take machine code in the time that this one waits for another turn.
