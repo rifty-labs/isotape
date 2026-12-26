@@ -241,7 +241,8 @@ Nothing to do if they are green. If one is red, begin here.
       and from how many on its objects are of another kind (128). `Local` is still a
       pointer to a handle (V8 is built without `V8_ENABLE_DIRECT_HANDLE`), and `std::span` a pointer and a number.
 - [ ] **`wasm_places.rs`** reads a number in the middle of an object of V8's: how much of the table of WebAssembly functions is not
-      open. Compare with the sources of the new V8, in words of 8 bytes:
+      open. Compare with the sources of the new V8, in words of 8 bytes. That is the V8 that is linked, 15.8.62.113 today. The
+      sources in the crate are of an older one, 15.8.62.23, and lack things that are in it:
 
       | In `table` in `wasm_places.rs` | In V8 |
       |---|---|
@@ -263,7 +264,14 @@ Nothing to do if they are green. If one is red, begin here.
       - V8 opens at most one segment for each place it takes (`AllocateUninitializedEntry`). `SweepSegments`, in each full collection, takes the
         whole list of free places away for a while. So an instance can open as many segments as it has imports. A module takes its places in
         one loop with nothing else in it (`InitializeCodePointerTableHandles`), and opens one more than it needs for each such collection
-        that falls into the loop: [`TO_SPARE`](../crates/isotape-core/src/wasm_places.rs) is there for those.
+        that falls into the loop. So each full collection counts for one: `collection_begins` in [`wasm_places.rs`](../crates/isotape-core/src/wasm_places.rs).
+      - V8 calls the callbacks before and after each full collection (`Heap::CollectGarbage` in `src/heap/heap.cc`), the last ones before it
+        gives up included, but not for one that begins inside such a callback (`GCCallbacksScope`). It has its list back
+        before the second callback. isotape collects inside of one itself, in `collected` in `isolate.rs`, and counts with
+        `MOST_IN_A_ROW` there: `kMaxNumberOfAttempts` in `CollectAllAvailableGarbage`.
+      - Nobody holds a lock of the whole process in V8 while a collection begins. Else it could wait for a module that waits for that lock.
+      - No code of the program runs in the constructor of a module from the callback that `gate` in `wasm.rs` is to its end.
+      - V8 never opens the last segment: it ends the process instead (`AllocateUninitializedEntry`). So `SEGMENTS` is one less.
       - `SweepSegments` closes the segments in which no place is taken, so that `low_memory_notification` gives them back.
 - [ ] **What is new for a program.** Compare the names on `globalThis` and the features that came out of their flags. New
       memory outside the heap, new threads, new waiting (`Atomics`) and new clocks each need a limit, or have to go.

@@ -359,14 +359,18 @@ whoever fills it.
 **Very many functions of WebAssembly are not enough either.** V8 has a table with a place for each of them, for the whole
 process, and it cannot grow. V8 opens it in pieces, some two thousand in all, and nobody can stop V8 once it makes a module or an
 instance. So before that isotape reads how many pieces are open, and adds the most that all modules and instances can
-still open that are being made: a module as many as its functions fill and one more, an instance one for each import. That
-is not only on paper: one with 1,500 was seen to open 215. If the sum leaves fewer than 64 pieces, or 256 for a larger one, there is no room.
+still open that are being made: a module as many as its functions fill and nine more, an instance one for each import. That
+is not only on paper: one with 1,500 was seen to open 215. If the sum leaves fewer than 64 pieces, or 280 for a larger one, there is no room.
+
+The full collections of all programs open some too. V8 takes the list of free places away for each, and a module that is being
+made just then opens a piece it does not need. So each collection counts as one piece while it lasts. If there is no
+room for that, [it waits](#by-functions-of-webassembly-in-shared-process).
 
 **So a module or an instance can be refused because of others:** it is a `RangeError` then. No run ends by that, and isotape
 [replaces the process](#can-a-tenant-wear-out-processes). Before that it waits for the others for about a fifth of a second. That
 is far longer than an instance takes, but V8 asks a program for its imports while it makes one, and the program can stay
 there. Its room is kept for it all that time. Small ones still find room beside it: a module with up to 500,000 functions, or an
-instance with up to 64 imports.
+instance with up to 72 imports.
 
 ### By the memory of the process
 
@@ -635,6 +639,13 @@ a test written for this it was about 0.1 ms for each such piece. When there are 
 programs](#can-a-tenant-wear-out-processes). Those that are in it already keep the slow collections until they end, or the one
 that has the pieces open does. At the most that is about 0.2 seconds for each full collection, with all pieces open. That
 was measured on a busy machine, so take it as a hint and not as a bound.
+
+**When the table is nearly full, a full collection can also have to wait for the modules of others.** It waits until there is room for
+it, or until no module is being made. New modules find no room then, so nobody can make the wait longer, and the process takes no
+new programs any more as soon as one was refused. Eight modules with a million functions each, made at the same time, took 0.93 seconds. The
+table has room for about 16 like that, so we expect up to about 2 seconds with these, which is **not measured**. After 5 seconds the
+collection goes on in any case. The wait is not on the `cpuMs` of the program that waits, nor on its `wallMs` or on the time
+it has to stop, for up to 5 seconds in all of its life. So its process is not lost for that.
 
 ### By large bytes
 

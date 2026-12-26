@@ -29,7 +29,7 @@ use crate::outcome::GuestError;
 use crate::own_script::OwnScript;
 use crate::run::Running;
 use crate::wasm_places::{Call, MAX_FUNCTIONS, MAX_IMPORTS_AT_ONCE, Mine};
-use crate::{malloc, spare, wasm_size};
+use crate::{malloc, spare, wasm_places, wasm_size};
 
 /// What V8 calls the script below. A program sees it in `error.stack`.
 pub(crate) const SCRIPT: &str = "isotape/WebAssembly";
@@ -104,6 +104,8 @@ static OPENER: OwnScript = OwnScript::new(
   const make = ((what, args, newTarget) => {
     begun++;
     try {
+      // Ours hears when a module is made, also if the program is stopped in it or has no stack left.
+      if (what === Module) return countTagOrAsk(construct, what, args, newTarget);
       return construct(what, args, newTarget);
     } finally {
       if (--begun > 0) goOn();
@@ -477,7 +479,7 @@ unsafe extern "C" fn has_paid(context: v8::Local<v8::Context>, _: v8::Local<v8::
 }
 
 /// With `true` it counts a tag, or throws. With `false` it says whether the program has to stop. With nothing it hears that no module and no
-/// instance is being made any more. One function for all three: each run has to make it.
+/// instance is being made any more. With more it makes a module, see [`make_module`]. One function for all: each run has to make it.
 fn count_tag_or_ask(
     scope: &mut v8::PinScope<'_, '_>,
     arguments: v8::FunctionCallbackArguments,
@@ -485,6 +487,9 @@ fn count_tag_or_ask(
 ) {
     if arguments.length() == 0 {
         return have_returned(scope);
+    }
+    if arguments.length() > 1 {
+        return make_module(scope, &arguments, result);
     }
     let counts = arguments.get(0).is_true();
     let counted = match scope.get_slot::<Gate>() {
@@ -501,6 +506,28 @@ fn count_tag_or_ask(
     };
     if let Err(message) = counted {
         throw(scope, message);
+    }
+}
+
+/// Calls the first argument, `Reflect.construct`, with the others. Whatever comes of it, nobody waits for this thread after that.
+fn make_module(
+    scope: &mut v8::PinScope<'_, '_>,
+    arguments: &v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    let made = arguments
+        .get(0)
+        .try_cast::<v8::Function>()
+        .ok()
+        .and_then(|construct| {
+            let undefined = v8::undefined(scope).into();
+            let [what, with, new_target] = [1, 2, 3].map(|i| arguments.get(i));
+            construct.call(scope, undefined, &[what, with, new_target])
+        });
+    wasm_places::is_made();
+    // Else V8 throws on what it has thrown.
+    if let Some(made) = made {
+        result.set(made);
     }
 }
 

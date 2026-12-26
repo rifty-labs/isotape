@@ -1790,7 +1790,7 @@ It works as in a browser, with these differences:
 - **All programs of a process share one table of functions, which cannot grow.** Each function that a module defines takes a
   place there, and each import of an instance. The table has room for about 16 million. A module or an instance that may
   find none is a `RangeError` that says so, and isotape then replaces the process: the same program can be run again at once.
-  Small ones, a module with up to 500,000 functions or an instance with up to 64 imports, still find room when larger ones
+  Small ones, a module with up to 500,000 functions or an instance with up to 72 imports, still find room when larger ones
   no longer do. While other programs are in the middle of making a module or an instance, one that finds no room waits for
   them, up to about a fifth of a second.
 - **V8 can have more places open than programs have.** isotape looks at that as well. When it is far more than the programs

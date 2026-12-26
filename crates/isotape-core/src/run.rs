@@ -1798,8 +1798,8 @@ pub(crate) mod tests {
         if !is_alone("run::tests::a_note_for_an_import_stays") {
             return;
         }
-        /// From 30 instances, each with as many imports as one can have.
-        const NOTES: usize = 45_000;
+        /// From 40 instances, each with as many imports as one can have.
+        const NOTES: usize = 60_000;
         /// Hands on how the run has ended.
         struct Outcomes(mpsc::Sender<u8>);
         impl Outlet for Outcomes {
@@ -1820,7 +1820,7 @@ pub(crate) mod tests {
             let code = format!(
                 "{MODULES}
                  const module = new WebAssembly.Module(withImports(1500, 1500, 8));
-                 const names = Array.from({{ length: 30 }}, (_, i) => 'a' + i);
+                 const names = Array.from({{ length: 40 }}, (_, i) => 'a' + i);
                  const all = names.map((_, i) => new Function(...names.slice(i), ''));
                  let count = 0;
                  const next = () => all[Math.floor(count++ / 1500) % {functions}];
@@ -1834,13 +1834,13 @@ pub(crate) mod tests {
         };
         let of_the_module = leaves(1);
         // The table has two places of 8 bytes for each note at the most, and that is no part of what stays of one.
-        let notes = leaves(30).saturating_sub(16 * NOTES);
+        let notes = leaves(40).saturating_sub(16 * NOTES);
         assert!(
             notes > malloc::NOTE * (NOTES - 1500),
             "{} for each, {of_the_module}",
             notes / NOTES
         );
-        let again = leaves(30);
+        let again = leaves(40);
         assert!(again < notes / 10, "{again} after {notes}");
     }
 

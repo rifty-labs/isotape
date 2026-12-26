@@ -29,6 +29,7 @@ use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
 use crate::spare;
 use crate::sys::{self, Semaphore};
+use crate::wasm_places;
 use crate::watchdog;
 
 /// Heap, buffers and working memory together from which on the place of a run is free only when its isolate is gone. Else its
@@ -356,7 +357,30 @@ pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate 
     // there yet, at address 0 plus an offset. No handler of ours can be set before that.
     let mut isolate = malloc::uncounted(|| sys::lost_at_zero(make));
     isolate.set_oom_error_handler(out_of_memory);
+    // Before all other callbacks. So their clocks do not run yet while a collection waits here, and what is promised for it is given back
+    // as soon as V8 is done.
+    isolate.add_gc_prologue_callback(full_begins, ptr::null_mut(), FULL_COLLECTION);
+    isolate.add_gc_epilogue_callback(full_ends, ptr::null_mut(), FULL_COLLECTION);
     isolate
+}
+
+/// See [`wasm_places::collection_begins`].
+unsafe extern "C" fn full_begins(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    _: *mut c_void,
+) {
+    wasm_places::collection_begins();
+}
+
+unsafe extern "C" fn full_ends(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    _: *mut c_void,
+) {
+    wasm_places::collection_ends();
 }
 
 fn configure(isolate: &mut v8::Isolate) {
@@ -452,7 +476,8 @@ unsafe extern "C" fn collected(
     if after == After::CollectAllNow {
         after = match watched.share.may_collect_now() {
             Ok(_turn) => {
-                // V8 lets a callback collect garbage, and calls neither this one nor `collecting` for that.
+                // V8 lets a callback collect garbage, and calls none for that: neither this one nor `collecting`, nor those of `made`. The
+                // turn has promised that.
                 watched.collecting(true);
                 isolate.low_memory_notification();
                 took();
@@ -633,6 +658,7 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
 /// others.
 fn hand_over(why: Lost) {
     heap::this_thread_is_lost();
+    wasm_places::this_thread_makes_none();
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),

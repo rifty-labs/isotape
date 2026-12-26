@@ -61,7 +61,9 @@ to make it longer: so that copy takes 128 MiB at the most, and a program always 
 functions, twice what the largest module we know has, because V8 has one table for them that cannot grow. V8 can have
 more places open than programs have, and once it makes a module or an instance nobody can stop it. So isotape reads from V8 how much is
 open, adds the most that all can still open that are being made, and refuses what might not fit. For an instance that is one piece of
-the table for each import, so one instance can have only 1,500. When one is refused, or V8 has far more open than programs need, the
+the table for each import, so one instance can have only 1,500. A module opens more than it needs only for the full collections that fall
+into it, whoever's they are. How many come nobody knows before, so each collection counts for itself, and waits for the modules that are being made
+if there is no room for it. When one is refused, or V8 has far more open than programs need, the
 process is replaced. That number
 is in the middle of an object of V8's, so it has to be looked up again for each version. V8 also does not collect
 machine code: doing so, it charged one program for what another caused, and split memory into more pieces than
