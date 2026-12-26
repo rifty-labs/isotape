@@ -2465,6 +2465,70 @@ async function reuseWorker(t: TestContext, pending: boolean) {
   assert.equal(opens, 2);
 }
 
+test("all callers keep the saved state when a shared worker check opened another file", time, (t) => sharedHash(t, "moved"));
+
+test("all callers keep the saved state when a shared worker check missed the file", time, (t) => sharedHash(t, "missing"));
+
+test("a shared worker check keeps the saved state even when the other file checks finish late", time, (t) => sharedHash(t, "late"));
+
+test("after two failed worker checks late callers share the repair", time, (t) => sharedHash(t, "twice"));
+
+async function sharedHash(t: TestContext, how: "moved" | "missing" | "late" | "twice") {
+  const late = how === "late" || how === "twice";
+  const failures = how === "twice" ? 2 : 1;
+  const { worker, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const prepare = service();
+  const copy = worker + ".copy";
+  copyFileSync(workerBinary(), copy);
+  selectWorker(worker, copy);
+  const starts = watchStarts(t);
+  const checked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  holdReads(t, 8, undefined, late ? checked.promise : undefined);
+  const { open, lstat } = files;
+  if (late) {
+    let checks = 0;
+    replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+      const info = await lstat(path, options);
+      if (path.endsWith(".state")) {
+        if (++checks === 7) checked.resolve();
+        await resume.promise;
+      }
+      return info;
+    }) as unknown as typeof lstat);
+  }
+  let hashes = 0;
+  let writes = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (String(path).endsWith(".new")) writes++;
+    if (path !== worker || ++hashes > failures) return open(path, ...more);
+    if (how !== "moved") rmSync(worker);
+    else selectWorker(worker, workerBinary());
+    try {
+      return await open(path, ...more);
+    } finally {
+      selectWorker(worker, copy);
+      if (late && hashes === failures) setImmediate(resume.resolve);
+    }
+  });
+  const results = await Promise.all(Array.from({ length: 8 }, () => prepare()));
+  if (how === "twice") {
+    assert.deepEqual(results, Array(8).fill(results[0]));
+    assert.deepEqual(await prepare(), results[0]);
+    assert.equal(starts.length, 1);
+    assert.equal(writes, 1);
+    assert.equal(hashes, 3);
+    return;
+  }
+  assert.deepEqual(results, Array(8).fill(saved));
+  assert.deepEqual(await prepare(), saved);
+  assert.equal(starts.length, 0);
+  assert.equal(writes, 0);
+  assert.equal(hashes, 2);
+}
+
 test("a failed worker hash cannot cost a returning caller its saved state", time, (t) => failedHash(t, true));
 
 test("a failed worker hash cannot keep a returning caller from saving its setup", time, (t) => failedHash(t, false));

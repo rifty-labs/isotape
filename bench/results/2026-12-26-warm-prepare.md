@@ -106,21 +106,35 @@ output on both versions. On `85718936`, each case took four opens and ran
 setup again. When the older state read finished last without a switch back,
 the newer verification still held here, with two opens and no extra setup.
 
-An earlier check can see one worker and open another. A caller returning to
-the first worker can join that check. If it fails, the callers that joined it
-check the current worker once together. If it still matches, they use any
-newer check of that worker or start one more hash. This adds a shared promise
-and a rejection handler when a caller joins a hash. A failed check with joiners
-can add one worker metadata check and one hash. Ordinary warm hits add neither.
+An earlier check can see one worker and open another. If the hash fails while
+at least two callers are using that worker record, they check the worker path
+once more and retry the hash once if the identity still matches. All callers,
+including the first, get the same result. Each hash operation has one promise
+for this decision. Joining it creates no separate retry promise. A state read
+that cannot verify a worker records it in a set created only on failure. Late
+callers sharing those bytes then wait for the same repair. Ordinary warm hits
+need no worker hash, extra worker metadata or set.
+
+With eight calls for one saved file, the first worker open saw a different
+program. Main ran one new setup. On `b940310b`, one caller ran setup and
+overwrote the file while seven got the old result. Here all eight got the
+saved result and the next call did too. The same held when the first open
+failed because the program was missing. Both cases took two worker opens on
+all three revisions. Here there were nine worker metadata checks and no writes,
+including when the other seven callers finished checking the state file late.
+When both opens failed, the eight callers got the same new result after one
+setup and one write. The group made three worker open attempts and ten worker
+metadata checks. Delaying the other checks gave the same results with two or
+32 callers, with one setup and one write per group.
 
 With eight callers returning to eight different saved setups, `cb038e1c`
 overwrote all eight. Main and this revision kept all eight. The whole group,
-including the two earlier callers, ran nine setups on `cb038e1c` and one
-on main and this revision. Worker metadata checks totalled 19, 11 and 12
-respectively. All three opened the program three times. A read error during
-the first check gave the same counts. Cancelling the eight callers before the
-first check ended left all eight files intact and started no setups.
-A caller returning with a new setup also saved its file for the next start.
+including the two earlier callers, ran nine setups on `cb038e1c`, one on main
+and none here. Worker metadata checks totalled 19, 11 and 11 respectively.
+All three opened the program three times. A read error during the first check
+gave the same counts. Cancelling the eight callers before the first check
+ended left all eight files intact and started no setups. A caller returning
+with a new setup also saved its file for the next start.
 
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker

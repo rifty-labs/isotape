@@ -40,7 +40,7 @@ interface WorkerBuild {
   readonly identity: string;
   requested: number;
   hashing?: Promise<string | undefined>;
-  joined?: Promise<string | undefined>;
+  calls: number;
   value?: string;
 }
 
@@ -86,7 +86,7 @@ export class Keeper {
   readonly #worker: string;
   readonly #mostBytes: number;
   /** Both an active prepare and a worker stat that has not returned can need a previous build. */
-  readonly #builds = new Map<string, WorkerBuild & { calls: number }>();
+  readonly #builds = new Map<string, WorkerBuild>();
   #checking = 0;
   #requests = 0;
   #verified?: WorkerBuild;
@@ -403,8 +403,15 @@ export class Keeper {
     // The state is closed before hashing. If the worker cannot be read, the identity of
     // the state is still known and we have not used up a retry of the state read.
     if (found.head.worker !== worker.identity) {
+      // A late caller sharing these bytes must not accept them with the hash
+      // computed for a setup that is already replacing them.
+      if (found.unverified?.has(worker)) return source.identity;
       const build = this.#requestedBuild(worker, order) ?? await this.#checkedBuild(worker);
-      if (build === undefined || found.head.build !== build) return source.identity;
+      if (build === undefined) {
+        (found.unverified ??= new Set()).add(worker);
+        return source.identity;
+      }
+      if (found.head.build !== build) return source.identity;
     }
     if (source.used !== true && !this.#isCancelled) {
       await (source.used ||= touchIfUnchanged(file, source.identity).catch(() => {}));
@@ -451,36 +458,29 @@ export class Keeper {
     }
   }
 
-  /** A caller can return to this worker while an earlier check is reading a
-   * different file. Only the callers that joined that check share one retry. */
-  async #joinBuild(worker: WorkerBuild, hashing: Promise<string | undefined>): Promise<string | undefined> {
+  /** A caller may have opened another worker just before the path changed back.
+   * Other callers of this worker may still be checking their state files.
+   * Retry once for them and the original caller together. */
+  async #hash(worker: WorkerBuild): Promise<string | undefined> {
     try {
-      const build = await hashing;
-      if (build !== undefined) return build;
+      const build = await hashOf(this.#worker, worker.identity);
+      if (build !== undefined || worker.calls < 2) return build;
     } catch (error) {
-      if (!isOfSystem(error)) throw error;
+      if (worker.calls < 2 || !isOfSystem(error)) throw error;
     }
-    if (this.#isCancelled || (await this.#lookAtWorker()) !== worker.identity) return undefined;
-    return worker.value ?? worker.hashing ?? this.#build(worker);
+    if (this.#isCancelled) return undefined;
+    if ((await this.#lookAtWorker()) !== worker.identity || this.#isCancelled) return undefined;
+    return hashOf(this.#worker, worker.identity);
   }
 
   /** The hash of the program file that `worker` stands for. Undefined if it is not there any more, or not worth it. */
   #build(worker: WorkerBuild): Promise<string | undefined> {
     if (this.#isCancelled) return Promise.resolve(undefined);
-    const hashing = worker.hashing;
-    if (hashing !== undefined) {
-      if (!worker.joined) {
-        worker.joined = inNoContext(() => this.#joinBuild(worker, hashing));
-        // A failed setup can finish without ever awaiting the hash.
-        worker.joined.catch(() => {});
-      }
-      return worker.joined;
-    }
+    if (worker.hashing !== undefined) return worker.hashing;
     // It stays, and the caller's context must not.
-    worker.hashing = inNoContext(() => hashOf(this.#worker, worker.identity));
+    worker.hashing = inNoContext(() => this.#hash(worker));
     const done = (build?: string) => {
       delete worker.hashing;
-      delete worker.joined;
       if (build !== undefined) {
         worker.value = build;
         this.#remember(worker);
@@ -653,7 +653,7 @@ function touch(file: FileHandle): Promise<void> {
   return file.utimes(now, now).catch(() => {});
 }
 
-async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {
+async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array; unverified?: Set<WorkerBuild> } | undefined> {
   const size = Number(info.size);
   if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
   // What is checked are the bytes in memory, which V8 gets. The file may change.
