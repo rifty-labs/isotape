@@ -52,10 +52,21 @@ got the original output and opened the program once in total. This also held
 when a third caller verified the first copy during the delay. With a different
 build, the earlier caller kept the original output and the new build ran setup.
 
-The cache starts with one empty record. Each new worker identity adds a small
-record pointing to its build. A pending metadata check can follow one link
-per intervening change. Only those checks keep the earlier records alive.
-There is no additional file operation or record per ordinary warm hit.
+In a fresh pool, the first two checks saw different copies of the worker.
+When the older check arrived last on `552a3a1a`, the next hit opened the
+program a second time. Replacing the program again during that hit gave
+three opens in total and another setup. Main and this revision used one
+program open and no new setup in either order. Both checks and the next hit
+took three worker metadata calls in total. Switching back to the first
+worker during another pair of checks also preserved the verified builds.
+
+Each cache starts with one empty record and keeps one more reference than
+before. When overlapping checks see different workers, the cache keeps
+their identities and build checks until a lookup sees no further change.
+That lookup keeps just its match. Appending a worker or selecting an
+earlier one can add one small record. A pending lookup may also examine
+records from the start of its check. An ordinary warm hit adds no file
+operation or record for this.
 
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker

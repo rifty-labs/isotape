@@ -2169,7 +2169,7 @@ test("a delayed worker check keeps a build verified before the check", time, (t)
 
 test("a delayed worker check keeps a build verified during the check", time, (t) => delayedWorker(t, true));
 
-async function delayedWorker(t: TestContext, during: boolean) {
+function workerCopies(t: TestContext) {
   const at = place(t);
   const cacheDirectory = join(at, "states");
   const worker = join(at, "worker");
@@ -2178,14 +2178,121 @@ async function delayedWorker(t: TestContext, during: boolean) {
     renameSync(worker + ".next", worker);
   };
   symlinkSync(workerBinary(), worker);
-  const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker));
-  t.after(() => pool.close(true));
   const request = readPrepareOptions({ trustedCode: "console.log(Math.random())" });
-  const prepare = async () => {
-    const env = await pool.prepare(request);
-    env.release();
-    return env.output;
+  const service = () => {
+    const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker));
+    t.after(() => pool.close(true));
+    return async (setup = request) => {
+      const env = await pool.prepare(setup);
+      env.release();
+      return env.output;
+    };
   };
+  return { cacheDirectory, worker, install, service };
+}
+
+test("a fresh pool keeps the build verified while its first worker check was delayed", time, (t) => firstWorker(t, true));
+
+test("a fresh pool keeps the next build when overlapping worker checks finish in order", time, (t) => firstWorker(t, false));
+
+test("overlapping worker checks need no further stat to select a build", time, (t) => firstWorker(t, false, true));
+
+async function firstWorker(t: TestContext, late: boolean, noExtraCheck = false) {
+  const { cacheDirectory, worker, install, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const prepare = service();
+  const { stat } = files;
+  const old = Promise.withResolvers<void>();
+  const next = Promise.withResolvers<void>();
+  const deliverOld = Promise.withResolvers<void>();
+  const deliverNext = Promise.withResolvers<void>();
+  let checks = 0;
+  let waiting = true;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === worker && ++checks === 1) {
+      old.resolve();
+      await deliverOld.promise;
+    } else if (path === worker && checks === 2) {
+      next.resolve();
+      await deliverNext.promise;
+    }
+    if (path === worker && noExtraCheck && waiting && checks > 2) {
+      throw Object.assign(new Error("additional check failed"), { code: "EIO" });
+    }
+    return info;
+  }) as unknown as typeof stat);
+  const first = prepare();
+  await old.promise;
+  install();
+  const second = prepare();
+  await next.promise;
+  if (late) {
+    deliverNext.resolve();
+    await second;
+    deliverOld.resolve();
+  } else {
+    deliverOld.resolve();
+    await first;
+    deliverNext.resolve();
+  }
+  assert.deepEqual(await Promise.all([first, second]), [saved, saved]);
+  waiting = false;
+  if (noExtraCheck) assert.equal(checks, 2);
+  const read = holdFirst(t, fileIn(cacheDirectory));
+  const hit = prepare();
+  await read.opened;
+  install();
+  read.resume();
+  assert.deepEqual(await hit, saved);
+  assert.ok(!read.paths.includes(worker));
+}
+
+test("switching back to the first worker while a check is delayed preserves both builds", time, async (t) => {
+  const { worker, install, service } = workerCopies(t);
+  const seed = service();
+  const original = await seed();
+  const prepare = service();
+  const other = readPrepareOptions({ trustedCode: "console.log(2, Math.random())" });
+  const { stat } = files;
+  let checked = Promise.withResolvers<void>();
+  let deliver = Promise.withResolvers<void>();
+  let delay = true;
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === worker && delay) {
+      delay = false;
+      checked.resolve();
+      await deliver.promise;
+    }
+    return info;
+  }) as unknown as typeof stat);
+  const first = prepare();
+  await checked.promise;
+  install();
+  const saved = await prepare(other);
+  deliver.resolve();
+  assert.deepEqual(await first, original);
+
+  delay = true;
+  checked = Promise.withResolvers<void>();
+  deliver = Promise.withResolvers<void>();
+  const second = prepare();
+  await checked.promise;
+  symlinkSync(workerBinary(), worker + ".next");
+  renameSync(worker + ".next", worker);
+  assert.deepEqual(await prepare(other), saved);
+  deliver.resolve();
+  assert.deepEqual(await second, original);
+  const paths = watchOpens(t);
+  assert.deepEqual(await prepare(other), saved);
+  assert.ok(!paths.includes(worker));
+});
+
+async function delayedWorker(t: TestContext, during: boolean) {
+  const { cacheDirectory, worker, install, service } = workerCopies(t);
+  const prepare = service();
   const saved = await prepare();
   install();
   if (!during) assert.deepEqual(await prepare(), saved);

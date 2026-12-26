@@ -42,10 +42,15 @@ interface WorkerBuild {
   value?: string;
 }
 
-/** A pending worker check can see changes observed since it began. Only the latest record stays. */
+/** A pending worker check can see changes observed since it began. */
 interface WorkerObservation {
   readonly build?: WorkerBuild;
   next?: WorkerObservation;
+}
+
+function observedBuild(seen: WorkerObservation, identity: string): WorkerBuild | undefined {
+  while (seen.next && seen.build?.identity !== identity) seen = seen.next;
+  return seen.build?.identity === identity ? seen.build : undefined;
 }
 
 /** The name as it was when a shared read failed. A replacement can be tried afresh. */
@@ -89,7 +94,8 @@ export class Keeper {
   readonly #directory: string;
   readonly #worker: string;
   readonly #mostBytes: number;
-  #current: WorkerObservation = {};
+  #firstWorker: WorkerObservation = {};
+  #lastWorker = this.#firstWorker;
   #lastSaved?: WrittenFile;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
@@ -403,19 +409,27 @@ export class Keeper {
 
   /** A stat can finish before a worker change but reach us after other callers verified the new build. */
   async #lookAtWorker(): Promise<WorkerBuild | undefined> {
-    let seen = this.#current;
+    const first = this.#firstWorker;
+    const last = this.#lastWorker;
     let identity: string;
     try {
       identity = identityOf(await stat(this.#worker, { bigint: true }));
     } catch {
       return undefined;
     }
-    // Reuse the matching check without displacing a more recent one. A caller
-    // keeps only the build, so old observations go away as their stats finish.
-    while (seen.next && seen.build?.identity !== identity) seen = seen.next;
-    if (seen.build?.identity === identity) return seen.build;
-    const build = { identity };
-    this.#current = seen.next = { build };
+    const known = observedBuild(this.#firstWorker, identity);
+    const earlier = first !== this.#firstWorker && !known ? observedBuild(first, identity) : undefined;
+    const build = known ?? earlier ?? { identity };
+    if (first === this.#firstWorker && last === this.#lastWorker) {
+      // No other identity arrived during this check. Keep only its result.
+      // Earlier callers can still follow the links they started with.
+      if (last.build !== build) this.#lastWorker = last.next = { build };
+      this.#firstWorker = this.#lastWorker;
+    } else if (!known) {
+      // Overlapping checks can finish in either order. Keep both candidates
+      // until the next check tells us which worker is still installed.
+      this.#lastWorker = this.#lastWorker.next = { build };
+    }
     return build;
   }
 
