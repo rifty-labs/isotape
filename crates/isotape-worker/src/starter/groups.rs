@@ -104,7 +104,7 @@ struct Group {
     has: Has,
     limit: File,
     set: u64,
-    /// What it had when it was read last what is left. 0 if it may have half of all in any case, and None if it could not be
+    /// What it had when it was read last what is left. 0 if that is little, see [`WorkerGroups::bound`], and None if it could not be
     /// read: then its limit stays.
     had: Option<u64>,
 }
@@ -241,25 +241,31 @@ impl WorkerGroups {
     pub fn bound(&mut self) -> io::Result<()> {
         let mut now = self.layout.have_and_left()?;
         let mut done = Ok(());
-        let most = half_of(&now.left);
-        let (beyond, before_all) = (now.beyond(), now.before_all());
-        // Then half is the limit of each, and what one has of files changes nothing. That is the longer one to read.
-        let is_plain = before_all >= most
-            && self.of.values_mut().all(|group| {
-                let all = group.has.all();
-                all.is_ok_and(|all| all.saturating_add(beyond) <= most)
-            });
+        // Most have little while much is left. Then it is enough to know that: each of them counts as if it had nothing, and gets so
+        // much less. The rest is longer to read, and there may be hundreds.
+        let little = if now.before_all() >= half_of(&now.left) {
+            now.little()
+        } else {
+            0
+        };
+        let mut have_all_little = true;
         for group in self.of.values_mut() {
-            let had = if is_plain { Ok(0) } else { group.keeps() };
+            let had = match group.has.all() {
+                Ok(all) if all <= little => Ok(0),
+                _ => {
+                    have_all_little = false;
+                    group.keeps()
+                }
+            };
             group.had = had.as_ref().ok().copied();
             done = done.and(had.map(drop));
         }
-        if !is_plain {
+        if !have_all_little {
             // What one takes or gives back meanwhile would count twice: as what it has, and as what is left. Then its limit and what the
             // others have would be more than that of all. So the smaller of what it had before and after counts.
             now = self.layout.have_and_left()?;
             for group in self.of.values_mut() {
-                if let Some(had) = group.had {
+                if let Some(had @ 1..) = group.had {
                     group.had = group.keeps().ok().map(|has| has.min(had));
                 }
             }
@@ -299,10 +305,12 @@ impl WorkerGroups {
         let (beyond, before_all) = (now.beyond(), now.before_all());
         let mut done = Ok(());
         for group in self.of.values_mut() {
-            if let Some(had) = group.had {
-                let limit = most.max(had.saturating_add(beyond));
-                done = done.and(group.allow(limit.min(had.saturating_add(before_all))));
-            }
+            let Some(had) = group.had else { continue };
+            let limit = most.max(had.saturating_add(beyond));
+            let limit = limit.min(had.saturating_add(before_all));
+            // What is left is never quite the same, and each new limit is a call.
+            let step = if had == 0 { now.little() / 16 } else { 1 };
+            done = done.and(group.allow(limit - limit % step.max(1)));
         }
         done
     }
@@ -359,6 +367,12 @@ impl Now {
     /// And never more than that: then it would meet the limit of all before its own.
     fn before_all(&self) -> u64 {
         self.left_but_for(|size| 2 * margin(size))
+    }
+
+    /// What one may have and still count as if it had nothing: a thirty-second part of all.
+    fn little(&self) -> u64 {
+        let margins = self.left.iter().map(|one| margin(one.size));
+        margins.min().unwrap_or(0)
     }
 
     /// The smallest, but for a part of each.
