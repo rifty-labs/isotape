@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::{Process, forget_workers, plain, send_with, wait};
-use super::limits::{Level, Limits, One, Reading, Rest, STILL, TO_BE_SURE};
+use super::limits::{Level, Limits, Reading, Rest, STILL, TO_BE_SURE};
 use super::{
     Groups, Kept, Memory, groups, kept_by, limit_in, line, machine_by, number, own_groups,
     status_in,
@@ -108,7 +108,7 @@ struct Group {
     swap: Option<File>,
     /// What was last set for memory, and for the disk.
     set: Option<u64>,
-    set_for_swap: u64,
+    set_for_swap: Option<u64>,
     /// So much it could have on the disk beside what it could in memory, if memory was short and there was swap. Else 0.
     may_have_on_disk: u64,
     /// What it had at the last look. None if that could not be read: then its limit stays.
@@ -119,6 +119,8 @@ struct Had {
     bytes: u64,
     /// Some of it may be files: it has little, and nobody looked.
     is_with_files: bool,
+    /// What it has moved there. 0 if that does not count now, or if this kernel does not say.
+    on_disk: u64,
 }
 
 /// Where a worker is to start.
@@ -195,7 +197,7 @@ impl WorkerGroups {
                 limit,
                 swap,
                 set: None,
-                set_for_swap: 0,
+                set_for_swap: None,
                 may_have_on_disk: 0,
                 had: None,
             })),
@@ -269,15 +271,20 @@ impl WorkerGroups {
                     Ok(Had {
                         bytes: all,
                         is_with_files: true,
+                        on_disk: 0,
                     })
                 }
-                _ => group.has.kept().map(|kept| {
+                _ => group.has.kept().and_then(|kept| {
                     of_large += kept.bytes;
                     files = files.saturating_sub(kept.files);
-                    Had {
+                    Ok(Had {
                         bytes: kept.bytes,
                         is_with_files: false,
-                    }
+                        on_disk: match limits.is_with_disk() {
+                            true => group.on_disk()?,
+                            false => 0,
+                        },
+                    })
                 }),
             };
             group.had = match had {
@@ -336,9 +343,11 @@ impl WorkerGroups {
                     true => had.bytes.saturating_sub(files),
                     false => had.bytes,
                 };
-                let mut limit = limits.for_one(least, all.saturating_sub(least));
+                let mut limit = limits.for_one(least, had.on_disk, all.saturating_sub(least));
                 limit.in_memory = limit.in_memory.max(had.bytes);
-                done = done.and(group.allow(least, &limit, limits.most));
+                // Half of all as long as memory is not short.
+                let on_disk = limit.more_on_disk.map(|more| had.on_disk + more);
+                done = done.and(group.allow(least, limit.in_memory, on_disk, limits.most));
             }
         }
         done
@@ -402,33 +411,35 @@ impl Group {
 
     /// It is asked for only when memory is short and there is swap, so no file stays open for it.
     fn on_disk(&self) -> io::Result<u64> {
+        if self.swap.is_none() {
+            return Ok(0);
+        }
         let bytes = fs::read_to_string(self.folder.join("memory.swap.current"))?;
         bytes.trim().parse().map_err(io::Error::other)
     }
 
-    fn allow(&mut self, has: u64, limit: &One, most: u64) -> io::Result<()> {
-        let bytes = limit.in_memory;
+    /// So much in memory, and so much on the disk: `most` if None. `has`: what it has in memory.
+    fn allow(&mut self, has: u64, bytes: u64, disk: Option<u64>, most: u64) -> io::Result<()> {
+        // What it cannot keep in memory it may not move to the disk without a bound either.
+        let on_disk = self.swap.as_ref().map(|_| disk.unwrap_or(most));
+        let beside_memory = on_disk.and(disk).unwrap_or(0);
+        let is_new = self.set != Some(bytes)
+            || self.set_for_swap != on_disk
+            || self.may_have_on_disk != beside_memory;
         // What it could have when it ended is told to the service, which may take a while. Its memory is back by then.
-        let falls = self.set.is_some_and(|set| bytes < set);
-        if falls && has <= STILL && self.is_empty() {
+        if !is_new || self.set.is_some() && has <= STILL && self.is_empty() {
             return Ok(());
         }
         if self.set != Some(bytes) {
             put(&self.limit, bytes)?;
             self.set = Some(bytes);
         }
-        // What it cannot keep in memory it may not move to the disk without a bound either.
-        if let Some(swap) = &self.swap {
-            let of_both = match limit.more_on_disk {
-                Some(more) => Some(most.min(self.on_disk()? + more)),
-                None => None,
-            };
-            self.may_have_on_disk = of_both.unwrap_or(0);
-            let on_disk = of_both.unwrap_or(most);
-            if self.set_for_swap != on_disk {
-                put(swap, on_disk)?;
-                self.set_for_swap = on_disk;
-            }
+        self.may_have_on_disk = beside_memory;
+        if let (Some(swap), Some(on_disk)) = (&self.swap, on_disk)
+            && self.set_for_swap != Some(on_disk)
+        {
+            put(swap, on_disk)?;
+            self.set_for_swap = Some(on_disk);
         }
         Ok(())
     }
@@ -667,9 +678,12 @@ impl Layout {
             after
         };
         // The names of what is open cannot be taken back. The workers may have many files open, and hardly any other name: a program could
-        // hide that much there. So all of theirs count as taken, and of the others as many as are open.
+        // hide that much there. So all of theirs count as taken, and of the others as many as are open. Those that have ended leave hardly
+        // any, because the lock of a worker lets it ask for no file by its name.
         let names = levels.iter().map(|(_, names)| *names).max();
+        // Without a limit on any group there is only what the service has.
         let names = names.unwrap_or(0).saturating_sub(have.names);
+        let names = names.max(service.names);
         // Of fewer it makes no difference, and it takes some calls to find out.
         let some = levels.iter().map(|(level, _)| level.size / 512).min();
         let open = if Some(names) > some {
@@ -686,7 +700,7 @@ impl Layout {
             open,
             is_steady,
         });
-        let limits = Limits::new(&all, have.bytes, 0);
+        let limits = Limits::new(&all, have.bytes, None);
         if limits.is_room(have.bytes) {
             return Ok(Now { have, limits });
         }
@@ -721,21 +735,28 @@ impl Layout {
 
     /// What the kernel can still move to the disk of a group so far in, or of the machine if that is 0: no more than each one around it
     /// may have there. What is in memory at the same time counts there, and not here once more: while the kernel
-    /// moves much there would seem to be too little left, and the largest worker would end for it.
-    fn swap_left(&mut self) -> io::Result<u64> {
+    /// moves much there would seem to be too little left, and the largest worker would end for it. None if it may never move anything
+    /// there, which is not the same as when it is full.
+    fn swap_left(&mut self) -> io::Result<Option<u64>> {
         let machine = self.machine.read()?.as_bytes();
         let says = |name| number(machine, name).unwrap_or(0);
+        if says("SwapTotal") == 0 {
+            return Ok(None);
+        }
         let mut left = says("SwapFree") + says("SwapCached");
         for group in &mut self.above {
             if let Some((most, has)) = &mut group.swap
                 && let Some(most) = limit_in(most.read()?)
             {
+                if most == 0 {
+                    return Ok(None);
+                }
                 let has: u64 = has.read()?.trim().parse().map_err(io::Error::other)?;
                 let has = has.saturating_sub(group.has.kept()?.on_disk_too);
                 left = left.min(most.saturating_sub(has));
             }
         }
-        Ok(left)
+        Ok(Some(left))
     }
 
     /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
@@ -1376,5 +1397,35 @@ mod tests {
         drop(other.stdin.take());
         other.wait().unwrap();
         assert_eq!(name_of(other.id()), None);
+    }
+
+    /// The keeper has written half of all there, which is not what a worker may have when the disk is full.
+    #[test]
+    fn a_new_worker_gets_its_first_limits_also_if_they_are_nothing() {
+        let folder = std::env::temp_dir().join(format!("isotape-limits-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let file = |name: &str| {
+            fs::write(folder.join(name), "").unwrap();
+            to_write(&folder.join(name)).unwrap()
+        };
+        let mut group = Group {
+            number: 1,
+            limit: file("memory.max"),
+            swap: Some(file("memory.swap.max")),
+            has: {
+                file("memory.current");
+                file("memory.stat");
+                Has::open(&folder).unwrap()
+            },
+            folder: folder.clone(),
+            set: None,
+            set_for_swap: None,
+            may_have_on_disk: 0,
+            had: None,
+        };
+        group.allow(5, 7, Some(0), 100).unwrap();
+        let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!([read("memory.max"), read("memory.swap.max")], ["7", "0"]);
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

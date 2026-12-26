@@ -836,6 +836,44 @@ fn a_worker_that_takes_all_the_swap_there_is_costs_no_other() {
     fs::remove_file(program).unwrap();
 }
 
+/// It may have half of all, and what it has moved there is part of that. Else it could take as much again after each look.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_may_use_the_disk_gets_no_more_than_half_of_all() {
+    let name = "a_worker_that_may_use_the_disk_gets_no_more_than_half_of_all";
+    let Some(group) = inside() else {
+        let case = Case::new("swap-half", 500);
+        let _ = fs::write(case.group.join("memory.swap.max"), (400 * MIB).to_string());
+        if !has_swap(&case.group) {
+            assert!(std::env::var_os("ISOTAPE_TEST_SWAP").is_none());
+            return eprintln!("not tried: no swap here");
+        }
+        return case.run(name);
+    };
+    let program = takes("swap-half");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    let used: u64 = read(group.join(SERVICE).join("memory.current"))
+        .parse()
+        .unwrap();
+    let has = vec![1_u8; (300 * MIB - used) as usize];
+    // 210 it gets, with a look after each piece, and with what it had before no more than 40 beside them.
+    for _ in 0..7 {
+        tell(&mut worker, 30, "own");
+        hear(&mut worker);
+        looks(&group, 2);
+    }
+    tell(&mut worker, 80, "own");
+    let line = starter.line();
+    let bytes = line
+        .split_once(r#""filled":"#)
+        .and_then(|(_, rest)| rest.strip_suffix('}')?.parse::<u64>().ok());
+    let bytes = bytes.unwrap_or_else(|| panic!("{line}"));
+    assert!(bytes <= 250 * MIB, "{line}");
+    assert!(has.iter().all(|byte| *byte == 1));
+    fs::remove_file(program).unwrap();
+}
+
 /// Whether a program in the group could have 400 MiB there.
 fn has_swap(group: &Path) -> bool {
     let about = fs::read_to_string("/proc/meminfo").unwrap();
@@ -1339,13 +1377,16 @@ fn a_worker_that_has_ended_is_not_ended_again() {
     let mut starter = Starter::new(&program);
     let mut worker = starter.start_without_answers(1);
     hear(&mut worker);
+    let before = vec![1_u8; 40 * MIB as usize];
     looks(&group, 2);
-    let limit: u64 = read(group_of(worker.id).join("memory.max"))
-        .parse()
-        .unwrap();
+    let own = group_of(worker.id);
     tell(&mut worker, 500, "hidden");
     until(|| worker.state() == Some('Z'));
-    // First less than half of what it could have, and then so much that there is too little for the service at each look.
+    let limit: u64 = read(own.join("memory.max")).parse().unwrap();
+    // First it could have more, then less than half, and then there is too little for the service at each look.
+    assert_eq!(before[0], 1);
+    drop(before);
+    looks(&group, 2);
     let mut has = vec![vec![1_u8; 200 * MIB as usize]];
     looks(&group, 2);
     has.push(vec![1_u8; 285 * MIB as usize]);
