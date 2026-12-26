@@ -1033,13 +1033,14 @@ hashing at the start of your service, and a slower first start.
   delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at a time.
 - **Overlapping reads.** When several calls of `prepare` on one `Isotape` read the same file at once, they
   [read and hash it once](../bench/results/2026-12-26-warm-prepare.md). A call joining the read checks the file
-  metadata and reads separately if it changed. Each environment has its own output and can
-  be released separately. Shared state bytes stay in the service until the last environment using them is released
-  and its runs have finished. A call after the read finishes reads the file again.
-- **When a saved file cannot be opened.** If callers shared a read, those already waiting can keep a reference
-  to the next local setup’s state while they try to open the file it saved. When those attempts fail, the callers
-  can use that setup if the worker build and the write still match. This adds no copy of the state. The pool drops
-  its reference when the write succeeds. Later calls still check the file themselves.
+  metadata. If it changed, callers can share a second read. After another change each caller reads separately.
+  Each environment has its own output and can be released separately. Shared state bytes stay in the service
+  until the last environment using them is released and its runs have finished. A call after the read finishes
+  reads the file again.
+- **When a saved file cannot be opened.** If other calls for the same setup are in progress when the pool saves
+  the file, it keeps a reference to the state until those calls finish or another write replaces it. A caller that
+  saw a cache miss or shared a read failure can use that result if opening the saved file fails and the worker
+  build still matches. This adds no copy of the state. Later calls cannot use the reference or extend its life.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it
   deletes those that were not used for the longest time. A file is a little larger than its state, at most about 2 GiB.
   You may delete files at any time.

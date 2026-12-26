@@ -1391,6 +1391,61 @@ for (const state of ["absent", "damaged", "unreadable"]) {
   });
 }
 
+test("separate cold misses keep the setup they waited for after two read errors", time, async (t) => {
+  const { isotape } = open(t, { cacheDirectory: place(t) });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
+  const starts = watchStarts(t);
+  const { writing, proceed } = pauseWrite(t);
+  const calls = [prepare()];
+  await writing.promise;
+  const { open: openFile } = files;
+  let missed = Promise.withResolvers<void>();
+  let misses = 0;
+  let errors = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!String(path).endsWith(".state")) return openFile(path, ...more);
+    if (misses === 7 && errors++ < 2) throw Object.assign(new Error("cannot open repair"), { code: "EIO" });
+    try {
+      return await openFile(path, ...more);
+    } finally {
+      misses++;
+      setImmediate(missed.resolve);
+    }
+  });
+  for (let i = 1; i < 8; i++) {
+    missed = Promise.withResolvers<void>();
+    calls.push(prepare());
+    await missed.promise;
+  }
+  proceed.resolve();
+  const all = await Promise.all(calls);
+  for (const env of all) env.release();
+  assert.equal(errors, 2);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+});
+
+test("an old worker's write leaves the next setup available if its saved file cannot be opened", time, async (t) => {
+  const { program, start, get } = keeper(t);
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  const { writing, proceed } = pauseWrite(t);
+  const old = prepare();
+  await writing.promise;
+  writeFileSync(program, "new build of the worker");
+  // A cold miss, then the previous worker's file. Only the new file gives errors.
+  let attempts = 0;
+  const { missed, reads } = holdReads(t, 8, () => ++attempts === 3 || attempts === 4);
+  const next = Promise.all(Array.from({ length: 8 }, prepare));
+  await missed;
+  proceed.resolve();
+  assert.equal(await old, "set up");
+  const results = await next;
+  assert.equal(reads(), 4);
+  assert.equal(results.filter((result) => result === "set up").length, 1);
+  assert.equal(await prepare(), "kept");
+});
+
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });

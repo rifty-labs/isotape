@@ -108,13 +108,24 @@ the same probe took four opens and two setups on both versions, with one extra n
 
 When the state disappeared before any of seven joiners checked the name, the group made
 two open attempts and 14 name checks. On `326f5db6`, a second open error led to eight setups.
-Now the group uses one. Each active key has a small record for the next write, even with
-a single caller. The first join marks the record. When the pool saves a file after callers
-shared a read and other calls are still active, the write copies the output fields and
-shares a reference to the private state bytes. It detaches the record immediately. The
-original callers can use that setup if they cannot open the saved file after their usual
-attempts. The worker identity and write must still match. Each caller gets its own
-output. The handoff copies no state bytes.
+Now the group uses one. If other calls for the key are still in progress when the
+pool saves a file, it keeps a reference to the private state bytes with a copy of the
+output fields and the number of calls in progress. A later write replaces that record.
+The last of those calls to finish releases it. New arrivals cannot use it or keep it
+alive. A single call needs no such record. This handoff copies no state bytes.
+
+A caller that saw a miss or shared a read failure still tries the saved file. If the
+open attempts fail, it can use the result of a write that overlapped the call, provided
+the worker and the latest write still match. Independent open errors alone do not
+qualify. Each caller gets its own output.
+
+With eight staggered cold calls and two permission errors opening the saved file,
+`91c9b509` started eight setups. Now the callers use one. Both versions made ten open
+attempts. When a previous worker saved a file while eight callers were already waiting
+on a new build, two errors opening the new file took nine setups on `91c9b509`. Now
+the group uses two, one for each build, in the same five open attempts. None of the
+eight got the previous build’s result. With one error both versions ran just one setup
+per build in both cases.
 
 With eight callers, the first setup saved the file but the next two opens got permission
 errors. The probe serialized opens after the write and restored read access after two
