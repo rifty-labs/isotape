@@ -1139,8 +1139,8 @@ process are that last resort, and no limit to plan with.
 
 Most of what is said above has one cause: your service and all worker processes share one memory limit, so when it is
 reached Linux may end any of them. **Where your system lets it, isotape gives each worker process a memory group (cgroup
-v2) of its own, and all of them together another one.** Then a full machine or container costs a worker process, and as a
-rule only the one that took too much. On a Mac there is no such thing.
+v2) of its own, and all of them together another one.** Then a full machine or container costs worker processes and not your
+service, and a process that takes all it can costs no other. On a Mac there is no such thing.
 
 What it changes, tried with 500 MiB for a service that takes new memory all the time, a second process, and one that
 fills all it can, small programs in place of the three, 12 times with memory of its own and 12 times with files in memory:
@@ -1193,7 +1193,9 @@ memory is made of. All worker processes together may have what your service leav
 - **So a process that takes nearly everything ends earlier than without groups.** One program that had 448, 940 and 1932 MiB
   in containers with 500, 1000 and 2000 before Linux ended it, had 384, 812 and 1684 with groups.
 - **The reason tells the two apart.** "It wanted more memory than one process may have here" is about this process alone.
-  "Often the system does that because no memory is left" means that all together had too much: then the largest one ended.
+  "Often the system does that because no memory is left" means that all together had too much, though none of them more than
+  it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
+  ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.
 - **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
   processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
   what it has, another tenant's process can end. Your service does not.

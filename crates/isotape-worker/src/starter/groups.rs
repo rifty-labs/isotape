@@ -47,6 +47,11 @@ const PATIENCE: Duration = Duration::from_millis(500);
 const AGAIN: Duration = Duration::from_millis(10);
 const TIMES: u32 = 1000;
 
+/// If the workers have so many bytes more or less than a moment ago, it is read again what is left, and so many times at
+/// most. Half of the smallest [`margin`].
+const STILL: u64 = 8 * MIB;
+const READINGS: u32 = 4;
+
 /// What the two say to each other: one of these, and a number of 4 bytes with the lowest first.
 const WORD_BYTES: usize = 5;
 const MAKE_ONE: u8 = 1;
@@ -187,8 +192,7 @@ impl WorkerGroups {
     /// process in the group of all, and end others. By `held` such a process has little, so what it hides is taken off what it
     /// may have.
     pub fn bound(&mut self, held: &HashMap<u32, u64>) -> io::Result<()> {
-        let all = self.layout.memory()?;
-        let have = self.layout.have.number()?;
+        let (have, all) = self.layout.have_and_left()?;
         self.layout.allow(have + left_beyond(&all, margin))?;
         self.layout.repeat_limits()?;
         let beyond = left_beyond(&all, |size| size / SHORT_PART);
@@ -375,6 +379,24 @@ impl Layout {
             }
         }
         Ok(all)
+    }
+
+    /// What the workers have, and what is left beside that. The two are read one after the other, and in between a worker
+    /// may take memory or end and give it back. A sum of what they had after and what was left before would be too low by
+    /// all that one gave back, and the kernel would end another for it.
+    fn have_and_left(&mut self) -> io::Result<(u64, Vec<Memory>)> {
+        let mut before = self.have.number()?;
+        for _ in 1..READINGS {
+            let all = self.memory()?;
+            let after = self.have.number()?;
+            if after.abs_diff(before) <= STILL {
+                return Ok((after.max(before), all));
+            }
+            before = after;
+        }
+        // They take or give back all the time. Rather too much until the next look than an end for nothing.
+        let all = self.memory()?;
+        Ok((self.have.number()?.max(before), all))
     }
 
     fn allow(&mut self, bytes: u64) -> io::Result<()> {

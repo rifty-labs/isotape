@@ -322,6 +322,44 @@ fn a_worker_that_takes_all_it_can_costs_no_other() {
     fs::remove_file(program).unwrap();
 }
 
+/// None of them has more than half, so by the numbers of the processes the starter would end none. How many end is up to the
+/// kernel, which may take more than it has to. It is never the service or the starter, and the next worker starts.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
+    let name = "of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on";
+    let Some(group) = inside() else {
+        return Case::new("three", 1000).run(name);
+    };
+    let program = takes("three");
+    let mut starter = Starter::new(&program);
+    let mut workers = [1, 2, 3].map(|number| start_taker(&mut starter, number));
+    for worker in &mut workers {
+        tell(worker, 400, "own");
+    }
+    let has_ended = |worker: &mut Worker| {
+        let mut said = Vec::new();
+        let out = worker.waiting("stdout");
+        out.take(3).read_to_end(&mut said).unwrap();
+        said.is_empty()
+    };
+    let ended = workers.iter_mut().map(has_ended);
+    let ended: Vec<bool> = ended.collect();
+    assert!(ended.contains(&true));
+    for _ in ended.iter().filter(|ended| **ended) {
+        // Not by a limit of its own.
+        let line = starter.line();
+        assert!(
+            line.ends_with(r#","code":null,"signal":9,"unasked":true}"#),
+            "{line}"
+        );
+    }
+    start_taker(&mut starter, 4);
+    let service = read(group.join(SERVICE).join("memory.events"));
+    assert!(service.contains("oom_kill 0"), "{service}");
+    fs::remove_file(program).unwrap();
+}
+
 /// Whether it has something to say, now or in some milliseconds.
 fn wait_for(starter: &Starter) -> bool {
     let mut asked = libc::pollfd {

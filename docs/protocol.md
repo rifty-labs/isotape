@@ -492,8 +492,9 @@ the group of the service, such as a systemd unit or a container
   the container does not count for a limit further in.
 - *The end.* The keeper removes a group when the starter says that its worker has ended, and all when the starter is gone. If it is gone itself, new workers
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
-- *What it costs.* For a start, about 20 system calls more in the starter, and 15 in the keeper, which nobody waits for. For a look, `/proc/meminfo`, three
-  files of each group with a limit, and one write if something has changed.
+- *What it costs.* For a start, about 20 system calls more in the starter, and 15 in the keeper, which nobody waits for, with 3 more when
+  the worker has ended. For a look, `/proc/meminfo`, three files of each group with a limit, twice what the workers have, and one write if something
+  has changed. The files stay open.
 
 **Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before
 the worker is a program, so it cannot raise it). It would inherit the number of the service otherwise, which can be a million, and the kernel has
