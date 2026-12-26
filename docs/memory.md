@@ -80,7 +80,7 @@ They can be programs that have ended, too.
 - **Machine code.** Others hold so much of [the room for it](#who-gets-the-room-for-machine-code) that a regular
   expression, or a function that a WebAssembly module exports, finds none for its own.
 - **Large strings and arrays.** Those of the program took more than its part of the heaps, and the others needed [the
-  rest](#how-are-heaps-counted).
+  rest](#how-are-heaps-counted), or there was no place left that is large enough between what all of them have.
 - **No place in the 4 GiB,** though the program is within its part.
 
 **About the last of these.** All heaps of a process [share 4 GiB](#how-are-heaps-counted). isotape counts these parts,
@@ -533,14 +533,22 @@ The 4 GiB are given out in steps of 256 KiB, and a string or an array of more th
 take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one number each take
 about 1.2 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape which of its pages
 hold large objects. So a program with hundreds of them beside many small objects may count with up to twice what it
-takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+takes, and can end with `'memory'` below its `heapMiB` if there is not enough left for it, as told next.
 
-The `heapMiB` of a program and 48 MiB more of these addresses are its part. Before a program with more than that is
-stopped, V8 collects all of its garbage, for one program of the process after another. In `'shared-process'` it can wait
-there for the programs of [other tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps
-to its part does not wait there. It is not stopped because others need these addresses, but in [rare
-cases](#others-had-a-part-in-it) it finds no place among them. While a process is short of
-[mappings](#how-many-mappings-can-a-process-have), a program gets no more addresses past its part.
+The `heapMiB` of a program and 48 MiB more of these addresses are its part. **It can have more as long as no other
+program needs it,** and as long as about 290 MiB are free in one place: a stopped program may need up to 256. If it asks
+for a large object, there has to be room for that in the same place, too. Arrays that were made shorter can use up the
+places long before the 4 GiB are full, because what they gave back lies between them. A program that needs still more
+then ends with `'memory'`. If it is inside one long step of V8 at that moment, it may not hear that in time, and [its
+process ends with it](#why-did-a-run-end-with-lost). Within its part a program is not stopped for that. What the other
+programs have can lie so that there is no such place, also if each of them keeps to its part. And while a process is
+short of [mappings](#how-many-mappings-can-a-process-have), no program gets more past its part.
+
+Before a program with more than its part is stopped, V8 collects all of its garbage, for one program of the process
+after another. In `'shared-process'` it can wait there for the programs of [other
+tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps to its part does not wait there. It
+is not stopped because others need these addresses, but in [rare cases](#others-had-a-part-in-it) it finds no place
+among them.
 
 A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free, and one
 at a time up to 256 MiB. If that is not enough, its process may have to end with it: see [A full heap beside

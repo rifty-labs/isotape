@@ -50,7 +50,7 @@ pub struct Limits {
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
     /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
     /// that it makes shorter: the last step of each stays. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
+    /// the other programs need the rest, or if there is no place of about 290 MiB left in one piece, and until it ends, new ones may find [no room](crate::start). Each has its
     /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
     /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare.
     /// An array or a `Map` that grows can need far more. One program at a time gets that, up to 256 MiB. The others wait for their turn, for 3 seconds at
