@@ -83,3 +83,12 @@ test("CI tests the old C library in the image that the packages are built in", (
   assert.equal(images[0], images[1]);
   for (const text of [job, build]) assert.match(text, /docker run (?:.*\\\n)+ +"\$IMAGE" /);
 });
+
+test("a pull request builds the packages once, for all the paths that build them on main", () => {
+  const paths = (file: string) => {
+    const list = /^    paths:\n(?:      - .*\n)+/m.exec(read(`.github/workflows/${file}`))?.[0] ?? assert.fail(file);
+    return [...list.matchAll(/- "([^"]+)"/g)].map(([, path]) => path);
+  };
+  assert.doesNotMatch(read(".github/workflows/packaging.yml"), /^  pull_request:/m);
+  assert.deepEqual(paths("release.yml").sort(), [...paths("packaging.yml"), ".github/workflows/release.yml"].sort());
+});
