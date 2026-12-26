@@ -312,6 +312,7 @@ fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
 }
 
 /// What a group has beside files, which the kernel takes back when it needs memory.
+#[derive(Clone, Copy)]
 struct Kept {
     /// With `names`.
     bytes: u64,

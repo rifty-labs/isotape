@@ -2187,6 +2187,15 @@ fn group_keeper(args: &[String]) {
             call(libc::SYS_mmap, [at, bytes, 0, fixed, u64::MAX, 0]).unwrap();
             call(libc::SYS_munmap, [at, bytes, 0, 0, 0, 0])
         }
+        // The C library asks the kernel where the machine has no clock that it can read by itself.
+        "its clock" => {
+            let mut time = [0_u64; 2];
+            let clock = libc::CLOCK_MONOTONIC as u64;
+            call(
+                libc::SYS_clock_gettime,
+                [clock, time.as_mut_ptr() as u64, 0, 0, 0, 0],
+            )
+        }
         // Landlock sees where they lead.
         "make above" => make(path(c"../two")),
         "make by its name" => make(path(c"/tmp/isotape-made-by-the-keeper")),
@@ -2234,6 +2243,7 @@ fn the_keeper_of_groups_does_that_and_nothing_else() {
     let act = |what: &str| run("group_keeper", &[folder.to_str().unwrap(), what]);
     act("its work").assert_ok("done\n");
     act("its memory").assert_ok("done\n");
+    act("its clock").assert_ok("done\n");
     assert_eq!(std::fs::read(folder.join("file")).unwrap(), b"1");
     for what in [
         "make above",

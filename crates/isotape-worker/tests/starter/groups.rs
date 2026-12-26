@@ -615,13 +615,41 @@ fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() 
     fs::remove_file(program).unwrap();
 }
 
+/// What it took before the starter came stays with the group it was in. A program that loads its data first and renews it later gives
+/// that back and takes as much in its own group. That counts once.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_service_that_renews_what_it_had_before_ends_no_worker() {
+    let name = "a_service_that_renews_what_it_had_before_ends_no_worker";
+    let Some(group) = inside() else {
+        return Case::new("renews", 500).run(name);
+    };
+    // So large that `malloc` gives each back at once.
+    let piece = || vec![1_u8; 40 * MIB as usize];
+    let mut has: Vec<_> = (0..4).map(|_| piece()).collect();
+    let program = takes("renews");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    tell(&mut worker, 235, "hidden");
+    hear(&mut worker);
+    for one in &mut has {
+        *one = Vec::new();
+        *one = piece();
+        looks(&group, 1);
+    }
+    tell(&mut worker, 2, "own");
+    hear(&mut worker);
+    assert!(is_alive(&worker));
+    fs::remove_file(program).unwrap();
+}
+
 /// The kernel keeps the names of files that somebody asked for, also of those that are not there, until it needs the memory.
 #[test]
 #[ignore = "needs in-groups.sh"]
 fn what_the_kernel_keeps_of_names_ends_no_worker() {
     let name = "what_the_kernel_keeps_of_names_ends_no_worker";
     let Some(group) = inside() else {
-        return Case::new("names", 200).run(name);
+        return Case::new("names", 400).run(name);
     };
     let program = takes("names");
     let mut starter = Starter::new(&program);
@@ -631,8 +659,12 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
     // It is on a disk: of files in memory it keeps no name that is not there.
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let long = "x".repeat(200);
+    // They have little open, however many they are.
+    let mut others: Vec<_> = (0..70)
+        .map(|_| Command::new("/bin/sleep").arg("60").spawn().unwrap())
+        .collect();
     let mut number = 0;
-    while read(group.join("memory.current")).parse::<u64>().unwrap() < 190 * MIB {
+    while read(group.join("memory.current")).parse::<u64>().unwrap() < 390 * MIB {
         for _ in 0..1000 {
             number += 1;
             assert!(!folder.join(format!("{number}-{long}")).exists());
@@ -646,6 +678,10 @@ fn what_the_kernel_keeps_of_names_ends_no_worker() {
     tell(&mut next, 30, "own");
     hear(&mut next);
     assert!(is_alive(&worker));
+    for other in &mut others {
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
     fs::remove_file(program).unwrap();
 }
 
@@ -839,15 +875,6 @@ fn while_one_ends_for_the_service_the_others_go_on() {
     };
     let program = takes("go-on");
     let bytes = |file: &str| read(group.join(WORKERS).join(file)).parse::<u64>().unwrap();
-    // Of files, such as those of Python. They count as left.
-    let files = || {
-        let text = read(group.join(WORKERS).join("memory.stat"));
-        let of = |what: &str| {
-            let line = text.lines().find_map(|line| line.strip_prefix(what));
-            line.unwrap().trim().parse::<u64>().unwrap()
-        };
-        of("file ") - of("shmem ")
-    };
     for _ in 0..3 {
         let mut starter = Starter::new(&program);
         let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
@@ -856,9 +883,12 @@ fn while_one_ends_for_the_service_the_others_go_on() {
             hear(&mut workers[worker]);
         }
         let mut has = vec![vec![1_u8; 100 * MIB as usize]];
+        // What the kernel has of files and their names, such as those of Python, it would give back in the middle of this. It cannot give
+        // back as much as it is asked for.
+        let _ = fs::write(group.join(WORKERS).join("memory.reclaim"), "400M");
         looks(&group, 2);
         // Then all may have some more than they have. And then the service takes that, and some of what is kept for it.
-        let more = bytes("memory.max") + files() - bytes("memory.current") - 14 * MIB;
+        let more = bytes("memory.max") - bytes("memory.current") - 14 * MIB;
         has.push(vec![1_u8; more as usize]);
         looks(&group, 2);
         has.push(vec![1_u8; 22 * MIB as usize]);

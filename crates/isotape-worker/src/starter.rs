@@ -575,12 +575,13 @@ impl Starter {
             return Ok(());
         };
         // Its number stays its own until `look` has told the service, so here nobody asks how it ended.
-        let is_ending = |one: &Process| {
-            system::was_killed(one.id)
+        let is_ending = |(number, one): (&u32, &Process)| {
+            self.killed_here.contains(number)
+                || system::was_killed(one.id)
                 || system::held_by(one.id)
                     .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
         };
-        if self.workers.values().any(is_ending) {
+        if self.workers.iter().any(is_ending) {
             return Ok(());
         }
         let fullest = match groups.fullest()? {

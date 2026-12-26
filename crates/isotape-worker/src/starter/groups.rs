@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::{Process, forget_workers, plain, send_with, wait};
-use super::limits::{Level, Limits, Reading, Rest, STILL};
+use super::limits::{Level, Limits, Reading, Rest, STILL, TO_BE_SURE};
 use super::{
     Groups, Kept, Memory, groups, kept_by, limit_in, line, machine_by, number, own_groups,
     status_in,
@@ -61,10 +61,9 @@ const READINGS: u32 = 4;
 
 /// What the kernel keeps at least of the name of a file that is open: a socket takes 1100 bytes, a file on a disk 1300.
 const BYTES_OF_OPEN: u64 = 1280;
-/// So old may be what is known of the files that the service has open.
+/// So old may be what is known of the files that the service has open, or so many times as old as it took to ask all its processes.
 const OPEN_FOR: Duration = Duration::from_millis(100);
-/// Of so many processes beside the service it is asked at most how many files they have open.
-const PROCESSES: usize = 64;
+const OPEN_FOR_TIMES: u32 = 20;
 
 /// What the two say to each other: one of these, and a number of 4 bytes with the lowest first.
 const WORD_BYTES: usize = 5;
@@ -421,7 +420,7 @@ struct Layout {
     repeated: Vec<(Again, File, String)>,
     /// The processes in the group of the service.
     beside: Again,
-    /// How much the names of what they have open take, and since when that is known.
+    /// How much the names of what they have open take, and until when that is good enough.
     open: Option<(Instant, u64)>,
 }
 
@@ -568,23 +567,24 @@ impl Layout {
 
     fn read(&mut self, rest: &mut Rest) -> io::Result<Now> {
         let mut before = self.have.kept()?;
-        for reading in 1.. {
+        let (mut unsteady, mut readings) = (0, 0);
+        loop {
             let (service, levels) = self.beside_workers()?;
             let after = self.have.kept()?;
             // They are read one after the other, and in between a worker may take memory or end and give it back.
             let is_steady = after.bytes.abs_diff(before.bytes) <= STILL;
-            if !is_steady && reading < READINGS {
+            unsteady += u32::from(!is_steady);
+            if !is_steady && unsteady < READINGS {
                 before = after;
                 continue;
             }
-            let have = if before.bytes > after.bytes {
-                before
-            } else {
-                after
-            };
-            return self.now(rest, have, service, levels, is_steady);
+            let now = self.now(rest, [before, after], service, levels, is_steady)?;
+            readings += 1;
+            if !is_steady || readings == TO_BE_SURE || !rest.is_in_doubt() {
+                return Ok(now);
+            }
+            before = after;
         }
-        unreachable!("the last reading counts")
     }
 
     /// What the group of the service has, and the machine and each group with a limit, from the outside in.
@@ -615,11 +615,16 @@ impl Layout {
     fn now(
         &mut self,
         rest: &mut Rest,
-        have: Kept,
+        [before, after]: [Kept; 2],
         service: Kept,
         levels: Vec<Beside>,
         is_steady: bool,
     ) -> io::Result<Now> {
+        let have = if before.bytes > after.bytes {
+            before
+        } else {
+            after
+        };
         // The names of what is open cannot be taken back. The workers may have many files open, and hardly any other name: a program could
         // hide that much there. So all of theirs count as taken, and of the others as many as are open.
         let names = levels.iter().map(|(_, names, _)| *names).max();
@@ -636,7 +641,8 @@ impl Layout {
             .map(|(level, _, depth)| (level, depth))
             .unzip();
         let all = rest.see(&Reading {
-            have: have.without_names(),
+            // Between the two, for the others were read between them.
+            have: before.without_names().midpoint(after.without_names()),
             service: service.without_names(),
             levels,
             open,
@@ -660,8 +666,9 @@ impl Layout {
     /// What the names of all that the service and those beside it have open take, about. Rather too much: a process says how many it has
     /// room for, and that it doubles.
     fn held_by_open(&mut self) -> u64 {
-        if let Some((since, bytes)) = self.open
-            && since.elapsed() < OPEN_FOR
+        let begun = Instant::now();
+        if let Some((until, bytes)) = self.open
+            && begun < until
         {
             return bytes;
         }
@@ -670,14 +677,13 @@ impl Layout {
             line(&about, "FDSize")?.parse::<u64>().ok()
         };
         let bytes = match self.beside.read() {
-            Ok(all) if all.lines().count() <= PROCESSES => {
-                // One that has just ended has none.
-                all.lines().filter_map(files).sum::<u64>() * BYTES_OF_OPEN
-            }
+            // One that has just ended has none.
+            Ok(all) => all.lines().filter_map(files).sum::<u64>() * BYTES_OF_OPEN,
             // Then all names count as those of open files.
-            _ => u64::MAX,
+            Err(_) => u64::MAX,
         };
-        self.open = Some((Instant::now(), bytes));
+        let pause = OPEN_FOR.max(begun.elapsed() * OPEN_FOR_TIMES);
+        self.open = Some((Instant::now() + pause, bytes));
         bytes
     }
 

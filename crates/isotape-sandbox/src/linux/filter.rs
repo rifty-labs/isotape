@@ -593,6 +593,8 @@ pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_
             libc::SYS_madvise,
             one_of(2, &[libc::MADV_DONTNEED, libc::MADV_FREE]),
         ),
+        // How long it waits. The C library asks the kernel only where the machine has no clock that it can read by itself.
+        (libc::SYS_clock_gettime, one_of(0, &[libc::CLOCK_MONOTONIC])),
         // The name of a piece of memory.
         (
             libc::SYS_prctl,

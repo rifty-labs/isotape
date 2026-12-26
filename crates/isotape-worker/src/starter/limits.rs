@@ -13,7 +13,9 @@ const SHORT_PART: u64 = super::SHORT_PART;
 /// smallest [`margin`]. And so much they may have in any case, together.
 pub const STILL: u64 = 8 * MIB;
 /// So many readings have to agree before it is believed that the rest of the group has more or less than it had.
-const TO_BE_SURE: usize = 8;
+pub const TO_BE_SURE: usize = 8;
+/// If a reading differs by more from what was believed, it is read again at once.
+const IN_DOUBT: u64 = 4 * MIB;
 
 /// What the service can take between two looks without meeting its limit before the workers meet theirs.
 fn margin(size: u64) -> u64 {
@@ -32,7 +34,7 @@ pub struct Level {
 
 /// What was read at one look.
 pub struct Reading {
-    /// The workers of all starters, rather too much.
+    /// The workers of all starters.
     pub have: u64,
     /// The group of the service.
     pub service: u64,
@@ -78,6 +80,16 @@ impl Rest {
             })
             .collect()
     }
+
+    /// The last reading says something else than what is believed. If the service gives back what it had before the workers and takes as
+    /// much again, that would count twice until enough readings agree.
+    pub fn is_in_doubt(&self) -> bool {
+        let differs = |known: &Known| {
+            let last = known.last.back();
+            last.is_some_and(|last| last.abs_diff(known.bytes) > IN_DOUBT)
+        };
+        self.0.iter().any(differs)
+    }
 }
 
 impl Known {
@@ -86,7 +98,7 @@ impl Known {
             self.bytes = bytes;
             return;
         }
-        // It hardly ever changes. A single reading can be wrong by all that a worker took or gave back just then, though it looks
+        // It changes only with what was there before the workers. A single reading can be wrong by all that a worker took or gave back just then, though it looks
         // steady. That it is so all the time, and always in the same direction, no worker can bring about.
         self.last.push_back(bytes);
         if self.last.len() > TO_BE_SURE {
@@ -192,6 +204,23 @@ mod tests {
         // What the service takes counts at once, whatever they do.
         assert_eq!(left(&mut rest, &reading(90, 200, 150, false)), 370);
         assert_eq!(left(&mut rest, &reading(90, 200, 150, true)), 370);
+    }
+
+    /// A reading that says something else is not believed, but it is a reason to read again.
+    #[test]
+    fn what_differs_from_before_is_in_doubt_until_it_is_believed() {
+        let mut rest = Rest::default();
+        left(&mut rest, &reading(60, 0, 100, true));
+        assert!(!rest.is_in_doubt());
+        // The service had 30 of the 40 that were there before, and has them in its own group now.
+        for _ in 1..TO_BE_SURE {
+            assert_eq!(left(&mut rest, &reading(90, 0, 100, true)), 370);
+            assert!(rest.is_in_doubt());
+        }
+        assert_eq!(left(&mut rest, &reading(90, 0, 100, true)), 400);
+        assert!(!rest.is_in_doubt());
+        left(&mut rest, &reading(90, 0, 104, true));
+        assert!(!rest.is_in_doubt(), "it is hardly another one");
     }
 
     #[test]
