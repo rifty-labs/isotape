@@ -35,7 +35,7 @@ pub(crate) const ALL_GO: usize = POOL / 16 * 13;
 
 /// From here on the tenant that has the most mappings goes, if those are the reason for it. Before [`ALL_GO`] by as much as programs can take until
 /// they have stopped: they hear of it a few milliseconds later. We saw twelve that did nothing else take 5,000 until then, and there is room for 9,000.
-const A_TENANT_GOES: usize = POOL / 16 * 10;
+pub(crate) const A_TENANT_GOES: usize = POOL / 16 * 10;
 
 /// What counts for the marks.
 fn used() -> usize {

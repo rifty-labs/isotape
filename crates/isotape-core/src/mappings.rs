@@ -175,16 +175,20 @@ pub(crate) fn stop_a_tenant(running: &[Arc<Running>]) -> bool {
 
 /// Of these programs the tenant that has the most, if there are `too_many` also without what `goes` anyway.
 ///
+/// But what goes takes its time, and the others grow meanwhile. So a third of the way to where all have to go, the next tenant does not wait for
+/// that any more. Else a few tenants that grow together would get there.
+///
 /// Not if that is no more than an equal part of what comes between the last two marks: at the first of these a program is refused all that can be
 /// refused, so with no more than that in all nobody gets the process to the last one. And nobody if there is only one, for then all others are its
 /// own.
 fn who_goes(programs: &[(u32, usize)], goes: usize, too_many: usize) -> Option<u32> {
     const SHARED: usize = (addresses::ALL_GO - addresses::NO_MORE_BUFFERS) / PIECE * FOR_A_PIECE;
+    const IN_TIME: usize = (addresses::ALL_GO - addresses::A_TENANT_GOES) / PIECE / 3 * FOR_A_PIECE;
     let mut tenants: HashMap<u32, usize> = HashMap::new();
     for (tenant, has) in programs {
         *tenants.entry(*tenant).or_default() += has;
     }
-    if too_many <= goes || tenants.len() < 2 {
+    if too_many <= goes.min(IN_TIME) || tenants.len() < 2 {
         return None;
     }
     let part = SHARED / tenants.len();
@@ -398,6 +402,11 @@ mod tests {
         assert_eq!(with((2, 2_200), 0), Some(2));
         assert_eq!(with((2, 2_000), 99), Some(1));
         assert_eq!(with((2, 2_000), 100), None);
+        // It does not go in time.
+        assert_eq!(who_goes(&hostile, 9_000, 3_072), None);
+        let two = [(1, 2_000), (2, 1_000)];
+        assert_eq!(who_goes(&two, 9_000, 3_072), None);
+        assert_eq!(who_goes(&two, 9_000, 3_073), Some(1));
         // The others are its own.
         assert_eq!(who_goes(&[(1, 9_000), (1, 100)], 0, 100), None);
         // Nobody has much. An equal part is 1,536.
