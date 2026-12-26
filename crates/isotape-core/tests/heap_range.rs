@@ -143,9 +143,14 @@ impl Actor {
     /// The same, however often it calls before. A thread that does not come back is known to be lost only a while
     /// after the end is said, so this waits for one or the other.
     fn end_for_good(self) -> End {
-        let mut end = std::iter::repeat_with(|| self.waits())
+        let end = std::iter::repeat_with(|| self.waits())
             .find_map(Result::err)
             .unwrap();
+        self.for_good(end)
+    }
+
+    /// The same if it has said its `end`.
+    fn for_good(self, mut end: End) -> End {
         drop(self.run);
         while end.lost.is_none()
             && let Ok(said) = self.says.recv()
@@ -521,17 +526,23 @@ fn hold(steps: usize) -> String {
     )
 }
 
-/// Takes about 100 MiB of the range.
+/// Takes about 100 MiB of the range, and keeps them until the test lets it end.
 fn fill() -> String {
-    format!("{}; return 'whole'", hold(400))
+    hold_and_wait(400)
+}
+
+/// The same with so many `steps`.
+fn hold_and_wait(steps: usize) -> String {
+    format!("{}; await host.go(); return 'whole'", hold(steps))
 }
 
 /// So many expressions are nearly all that a program with the usual limits is guaranteed. V8 has pages for small
 /// functions too.
 const WITHIN: usize = GUARANTEED / STEP - 6;
 
-/// V8 cannot stop a program that is here.
-const ENDLESS: &str = "[].indexOf.call({ length: 2 ** 53 - 1 }, 1)";
+/// V8 cannot stop a program that is here. It says so to the test, which has to wait for that: before it, the program can still be stopped, and
+/// all it has is free again.
+const ENDLESS: &str = "[].indexOf.call({ length: 2 ** 53 - 1, get 0() { host.go() } }, 1)";
 
 /// Takes up to `most` of the range, a piece at a time, while nobody else takes any. Then it waits for the test.
 fn takes(actor: &Actor, most: usize) -> u32 {
@@ -555,7 +566,7 @@ fn fill_the_range_for_code() -> usize {
 
 /// The same for programs that have begun.
 fn end_filling(fillers: Vec<Actor>) -> usize {
-    let ends: Vec<_> = fillers.into_iter().map(Actor::end_for_good).collect();
+    let ends = end_together(fillers);
     for end in &ends {
         assert!(
             *end == ended("\"whole\"") || *end == ended("process-memory"),
@@ -567,15 +578,33 @@ fn end_filling(fillers: Vec<Actor>) -> usize {
         .count()
 }
 
+/// Whoever has all it wants keeps that until each of the others has it too, or has ended. So they need the room at the same time, however
+/// the machine runs them.
+fn end_together(programs: Vec<Actor>) -> Vec<End> {
+    let said: Vec<_> = programs.iter().map(Actor::waits).collect();
+    let programs = programs.into_iter().zip(said);
+    programs
+        .map(|(program, said)| match said {
+            Ok(call) => {
+                program.go(call);
+                program.end_for_good()
+            }
+            Err(end) => program.for_good(end),
+        })
+        .collect()
+}
+
 /// A program that has more than each of the others, but has dropped it, does `then` while they fill the range. Returns it
 /// once it has collected that. The others wait for that: else the speed of the machine decides who comes first, and
 /// it can have to go before it is ready.
 #[track_caller]
 fn collects_dropped_code(then: &str) -> Actor {
-    let fill = fill().replace("return 'whole'", "all = []");
     let dropped = with_code(
         1,
-        &format!("{fill}; await host.go(); {then}; return 'whole'"),
+        &format!(
+            "{}; all = []; await host.go(); {then}; return 'whole'",
+            hold(400)
+        ),
     );
     let call = dropped.waits().unwrap();
     let has = isotape_core::javascript_code();
@@ -741,8 +770,7 @@ scenes! {
         let call = neighbour.waits().unwrap();
         // Up to the mark nobody is asked or stopped. Beyond it these can be, and do not hear it: each says so from inside a call
         // of V8's own code that does not end. So all they have stays.
-        let endless = "[].indexOf.call({ length: 2 ** 53 - 1, get 0() { host.go() } }, 1)";
-        let deaf = format!("{}; {endless}", hold((mark / 3 - 2 * MIB) / STEP));
+        let deaf = format!("{}; {ENDLESS}", hold((mark / 3 - 2 * MIB) / STEP));
         let deaf: Vec<_> = (0..3).map(|_| with_code_and_heap(1, 512, &deaf)).collect();
         for it in &deaf {
             it.waits().unwrap();
@@ -781,7 +809,7 @@ scenes! {
         // V8 keeps the code of an expression for the next one with the same words.
         let body = format!("{}; await host.go();
             for (let i = 0; i < 160; i++) all.push(make(1000 + i));
-            return 'whole'", hold(steps));
+            await host.go(); return 'whole'", hold(steps));
         let others: Vec<_> = (0..6).map(|i| with_code_and_heap(2 + i, 200, &body)).collect();
         let calls: Vec<_> = others.iter().map(|it| it.waits().unwrap()).collect();
         for (program, call) in slow.iter().zip(slow_calls) {
@@ -808,6 +836,7 @@ scenes! {
         let stuck = with_code(1, &format!("{}; await host.go(); {ENDLESS}", hold(400)));
         let call = stuck.waits().unwrap();
         stuck.go(call);
+        stuck.waits().unwrap();
         assert!(fill_the_range_for_code() > 0);
         assert_eq!(stuck.end_for_good(), End { outcome: "process-memory".to_owned(), lost: Some(Lost::DidNotStop) });
         // The same when nobody watches it any more.
@@ -817,21 +846,29 @@ scenes! {
         assert!(end_filling(later) > 0);
     }
 
-    /// The gap: next to all that such a program keeps, the parts of the others do not fit. V8 cannot do without the code of
-    /// an expression, so whoever comes too late is lost, and the process with it.
+    /// The gap: next to all that such a program keeps, the parts of the others do not fit at the same time. V8 cannot do without the code of
+    /// an expression, so whoever comes too late is lost, and the process with it. Those that come one after the other go on.
     fn without_room_for_code_a_program_is_lost() {
-        let body = format!("await host.go(); {}; return 'whole'", hold(WITHIN));
-        let small: Vec<_> = (0..8).map(|_| with_code(1, &body)).collect();
+        let body = format!("await host.go(); {}", hold_and_wait(WITHIN));
+        let small: Vec<_> = (0..13).map(|_| with_code(1, &body)).collect();
         let calls: Vec<_> = small.iter().map(|it| it.waits().unwrap()).collect();
         let reserved = if cfg!(target_arch = "aarch64") { 256 } else { 512 } * MIB;
         let steps = (reserved * 27 / 32) / STEP;
         let stuck = with_code_and_heap(1, 1024, &format!("{}; await host.go(); {ENDLESS}", hold(steps)));
         let call = stuck.waits().unwrap();
         stuck.go(call);
-        for (program, call) in small.iter().zip(calls) {
+        stuck.waits().unwrap();
+        let mut small = small.into_iter().zip(calls);
+        // More than there is room for, but each has gone before the next one comes.
+        for (program, call) in small.by_ref().take(5) {
             program.go(call);
+            assert_eq!(end_together(vec![program]), [ended("\"whole\"")]);
         }
-        let ends: Vec<_> = small.into_iter().map(Actor::end_for_good).collect();
+        let small = small.map(|(program, call)| {
+            program.go(call);
+            program
+        });
+        let ends = end_together(small.collect());
         let lost = End { outcome: "memory".to_owned(), lost: Some(Lost::OutOfMemory) };
         assert!(ends.iter().all(|end| *end == ended("\"whole\"") || *end == lost), "{ends:?}");
         assert!(ends.contains(&lost), "{ends:?}");
@@ -847,7 +884,7 @@ scenes! {
 
     /// Two of them could.
     fn few_programs_with_large_heaps_cannot_fill_the_range_for_code() {
-        let body = format!("{}; return 'whole'", hold(700));
+        let body = hold_and_wait(700);
         let programs: Vec<_> = (0..4).map(|i| with_code_and_heap(i % 2, 512, &body)).collect();
         let stopped = end_filling(programs);
         assert!((1..4).contains(&stopped), "{stopped}");
