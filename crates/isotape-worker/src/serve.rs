@@ -516,8 +516,8 @@ impl Reading {
             }
             ToWorker::Answer { call, answer } => {
                 let len = body.len() as u32;
-                // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run by
-                // `give`, once, and nothing here looks at `body` after this.
+                // SAFETY: `bytes` is of this body, which has not changed since. The answer goes to its run
+                // once, by `give` or `answers_for`, and nothing here looks at `body` after this.
                 let answer = unsafe { in_message(&body, bytes, answer, &self.objects) };
                 let answer = Answered {
                     call,
