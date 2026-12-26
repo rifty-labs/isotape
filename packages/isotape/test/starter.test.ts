@@ -369,30 +369,38 @@ const takesMuch = `
   };
 `;
 
-test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", time, async (t) => {
-  const level = join(folder, "short");
-  writeFileSync(level, "2");
-  const starter = withLevel(level);
-  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
-  t.after(() => pool.close(true));
-  const begun = Promise.withResolvers<void>();
-  const wait = () => (begun.resolve(), new Promise<never>(() => {}));
-  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
-  await begun.promise;
-  const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
-  for (const result of await Promise.all([takes, beside])) {
-    assert.ok(result.status === "lost", JSON.stringify(result));
-    assert.match(
-      result.reason,
-      isMac
-        ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
-        : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
-    );
-    // Only with memory groups another one can be meant.
-    assert.match(result.reason, / MiB for this process, more than one may have then\. That need not /);
-  }
-  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
-});
+/** The same for a service that asks for memory groups where there can be none. */
+const withoutItsGroups = (level: string) => {
+  const none = `echo '{"gap":"groups","why":"a test says so"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`;
+  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, true);
+};
+
+for (const [groups, starterOf] of [["", withLevel], [", also where memory groups cannot be", withoutItsGroups]] as const) {
+  test(`a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them${groups}`, time, async (t) => {
+    const level = join(folder, "short");
+    writeFileSync(level, "2");
+    const starter = starterOf(level);
+    const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
+    t.after(() => pool.close(true));
+    const begun = Promise.withResolvers<void>();
+    const wait = () => (begun.resolve(), new Promise<never>(() => {}));
+    const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+    await begun.promise;
+    const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
+    for (const result of await Promise.all([takes, beside])) {
+      assert.ok(result.status === "lost", JSON.stringify(result));
+      assert.match(
+        result.reason,
+        isMac
+          ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
+          : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
+      );
+      // Only with memory groups another one can be meant.
+      assert.match(result.reason, / MiB for this process, more than one may have then\. That need not /);
+    }
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  });
+}
 
 test("the file of a worker that is ended for its memory gives its room back, and the next long input has it", { ...time, skip: isMac && "macOS has no such files" }, async (t) => {
   const level = join(folder, "short-with-a-file");

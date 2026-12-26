@@ -141,7 +141,8 @@ interface Entry {
 class StarterProcess {
   readonly #process: ChildProcess;
   readonly #program: string;
-  readonly #groups: boolean;
+  /** Whether it gives workers memory groups, as far as it has said. */
+  #groups: boolean;
   readonly #askers = new Map<number, Entry>();
   #last = 0;
   /** When the orders were given that it has not answered, the oldest first. By the worker, one to kill it with a minus. */
@@ -250,6 +251,7 @@ class StarterProcess {
       goByMemory(message.total);
     } else if ("gap" in message) {
       const { gap, why } = message;
+      if (gap === "groups") this.#groups = false;
       // Of groups whole: it ends with what to do.
       warn(gap, isOfGroups(gap) ? printable(why, MAX_ERROR_TEXT) : printable(why));
     } else if ("unavailable" in message) {
@@ -390,7 +392,7 @@ function shortOfMemory(bytes: number, inGroups: boolean): string {
   );
 }
 
-/** If the starter has ended it by itself. `inGroups`: whether it was told to give workers memory groups. */
+/** If the starter has ended it by itself. `inGroups`: whether workers have memory groups. */
 function whyEnded({ memory, threads, headless, filled }: Extract<Message, { readonly ended: number }>, inGroups: boolean): string | undefined {
   if (filled !== undefined) {
     return (
