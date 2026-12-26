@@ -230,12 +230,17 @@ fn held_by(program: &Program) -> Held {
 }
 
 /// Does now what is done once in a process, so that the first run need not: starts V8, the
-/// threads that watch over all runs and one for a run, and makes an isolate, which is gone when this is done. There V8 also
+/// threads that watch over all runs and one for a run, and makes an isolate. There V8 also
 /// compiles our own scripts, for all runs: those around `JSON.parse`, `JSON.stringify` and `WebAssembly`. Returns at once.
 ///
-/// For a process that is started before anybody needs it. No code but ours runs in that isolate, and the next
-/// run gets one of its own as always. It is small and has no share of the heap, so runs that start
-/// meanwhile wait for nothing.
+/// For a process that is started before anybody needs it. No code but ours runs in that isolate. It is small and has no share of
+/// the heap, so runs that start meanwhile wait for nothing, and make their own.
+///
+/// After [`keep_a_spare`](crate::keep_a_spare), and before any run, the isolate stays for the first run, if that has the
+/// [default](crate::Limits::default) `heap_bytes` and `array_buffer_bytes`, no [`Snapshot`], and not
+/// [`KeepReady::Nothing`](isotape_protocol::KeepReady::Nothing). It takes some 1 to 3 MB. If the first run does not take it, it goes when a
+/// run is over, unless the last two runs without a [`Snapshot`] were like it. It goes sooner if a run needs the room. In all other
+/// cases it is gone when this is done.
 ///
 /// ```
 /// isotape_core::warm_up()?;
@@ -243,6 +248,9 @@ fn held_by(program: &Program) -> Held {
 /// ```
 pub fn warm_up() -> Result<(), Error> {
     start_engine()?;
+    if let Some(reserved) = spare::reserve_for_the_first() {
+        return on_a_thread_ahead(reserved);
+    }
     let make = || {
         let params = v8::CreateParams::default().heap_limits(0, Limits::MIN_HEAP_BYTES);
         let mut isolate = counts::isolate(params);
@@ -513,10 +521,11 @@ fn on_threads(job: Job) {
     one_after_another(Some((job, None)));
 }
 
-/// The same, but it begins with an isolate that no run was before: see [`spare::load_ahead`].
+/// The same, but it begins with an isolate that no run was before: see [`warm_up`] and [`spare::load_ahead`].
 pub(crate) fn on_a_thread_ahead(reserved: Reserved) -> Result<(), Error> {
     threads::run(Box::new(move || {
-        one_after_another(reserved.make().map(|(job, spare)| (job, Some(spare))));
+        let first = (reserved.make()).or_else(|| spare::reserve_next().and_then(Reserved::make));
+        one_after_another(first.map(|(job, spare)| (job, Some(spare))));
     }))
     .map_err(|error| Error::System("a thread", error))
 }
@@ -543,6 +552,8 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         running,
         mut program,
     } = job;
+    // Goes before these two, and after the isolate.
+    let over = spare::RunIsOver;
     let least = program.snapshot.as_ref().map(Snapshot::least_limits);
     if let Some(least) = least.filter(|least| !least.fit(&program.limits)) {
         // V8 ends the process if there is no room for a state, so that must not be tried.
@@ -564,6 +575,7 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
             counts::spare_dropped();
         }
         // The isolate goes after the outlet, for which others may wait.
+        drop(over);
         drop(program);
         drop(running);
         if let Some(spare) = spare {

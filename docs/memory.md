@@ -814,7 +814,15 @@ its memory a little longer. One without an environment can stay. A lower `maxPro
 
 ### When is one made?
 
-- It is made when a run has ended and its result is on its way, if the last two of its kind, with an environment or
+- **Before the first run** the [spare process](api.md#processes-and-keepready) makes one as it starts, for a run without
+  an environment and with the default `heapMiB` and `buffersMiB`. Any run like that finds it, until the first run in the
+  process is over, or if several go on at once, the first of them to end. Then it goes if nobody took it, unless the last
+  two runs without an environment were like that. It goes sooner if two runs come one after the other that are the same
+  and of another kind. It took 1.4 MiB as we measured, in that one process. A tenant whose first run is of another kind
+  has that much more in its process while it goes on, not in the limits of the run. If the spare process [loads an
+  environment](#how-does-an-environment-stay-loaded), that takes its place. A service with a `heapMiB` or `buffersMiB` of
+  its own, or whose runs all start from an environment, cannot use this isolate and has the 1.4 MiB all the same.
+- **Later** it is made when a run has ended and its result is on its way, if the last two of its kind, with an environment or
   without, had the same `heapMiB` and `buffersMiB`, and the same environment if they have one. Runs for which none is
   made at all do not count: those from an environment that is [too large for it](#and-with-an-environment), or with
   limits too small for theirs. Two calls of `prepare` make two environments, also from the same code. It serves one run
@@ -997,8 +1005,9 @@ form](api.md#calling-the-same-function-many-times) is there.
 Two short scripts of isotape's go with the context of a run. The one around `WebAssembly` runs before the program. The
 one around [`JSON.parse` and `JSON.stringify`](api.md#what-a-program-finds) runs when the program first uses them, or
 with an [isolate made ahead](#what-does-an-isolate-made-ahead-take). A prepared environment has the work of both in it.
-V8 compiles each script once for the process: in a [spare process](api.md#processes-and-keepready) at its start, in any
-other with the first isolate it makes ahead for runs without a prepared environment. Until then a run without a prepared
+V8 compiles each script once for the process: in a [spare process](api.md#processes-and-keepready) at its start, unless
+it is sent an environment to load before it gets to that. There, and in any other process, it does so with the first
+isolate it makes ahead for runs without a prepared environment. Until then a run without a prepared
 environment compiles them itself.
 
 On one busy machine that took about 70 µs for `WebAssembly`, and about 40 µs for `JSON` if the run uses it: a hint, no
@@ -1021,8 +1030,8 @@ does this once and not for each worker. For the three pipes of a worker, Node re
 answer to each. A run in a process that is there costs none of this.
 
 On macOS the first worker process of an `Isotape` also waits until isotape has [tried the
-sandbox](api.md#versions-of-macos). On a virtual Mac of GitHub with 3 processors and macOS 26 it was ready about 12 ms
-later for that (medians of 60 starts with and 60 without: 9 and 15 ms in two rounds).
+sandbox](api.md#versions-of-macos). On a virtual Mac of GitHub with 3 processors and macOS 26 its first run ended about
+9 ms later for that (medians of 40 starts with and 40 without: 8, 9 and 11 ms in three rounds).
 
 ## Where do large bytes lie?
 
