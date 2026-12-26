@@ -945,6 +945,10 @@ test("when files can be written but never read, equal calls wait for only one se
 
 test("failed writes cannot keep a caller rereading the same damaged file", time, (t) => failedWrites(t, "read-only"));
 
+test("failed writes do not cause repeated reads of an older build's state", time, (t) => failedWrites(t, "read-only", "old build"));
+
+test("failed writes do not cause repeated reads of a state under the wrong key", time, (t) => failedWrites(t, "read-only", "wrong key"));
+
 test("fresh callers share a setup when writes resume after two failures", time, (t) => failedWrites(t, "new setup"));
 
 test("a late caller uses a third write that succeeds after two failures", time, (t) => failedWrites(t, "pending setup"));
@@ -960,12 +964,20 @@ test("a read error during the second failure does not hide another pool's repair
 async function failedWrites(
   t: TestContext,
   recovery: "read-only" | "new setup" | "pending setup" | "earlier setup" | "another pool" | "second read" | "read error",
+  state: "damaged" | "old build" | "wrong key" = "damaged",
 ) {
   const duringRead = recovery === "second read" || recovery === "read error";
-  const { directory, get, start } = keeper(t);
+  const { directory, get, start, program } = keeper(t);
   await get();
   const file = fileIn(directory);
-  truncateSync(file, bytes.length);
+  if (state === "damaged") truncateSync(file, bytes.length);
+  if (state === "old build") writeFileSync(program, "another build");
+  if (state === "wrong key") {
+    rmSync(file);
+    await get({ trustedCode: "other" });
+    renameSync(fileIn(directory), file);
+  }
+  utimesSync(file, 1, 1);
   const service = start();
   const request = readPrepareOptions({ trustedCode: "one" });
   const { open, lstat, readdir } = files;
@@ -1066,7 +1078,8 @@ async function failedWrites(
         assert.equal(await prepare(), "kept");
       } else {
         assert.equal(await late, "set up");
-        assert.ok(reads <= 2, `the same damaged file was opened ${reads} times`);
+        assert.ok(reads <= 2, `the same file was opened ${reads} times`);
+        assert.equal(statSync(file).mtimeMs, 1000, "a rejected state was not used");
       }
     }
   });
@@ -1232,15 +1245,18 @@ test("a file that changes while it is read never gives other bytes than those th
 });
 
 test("the program of the worker is only read if it is another file than the last time", async (t) => {
-  const { at, program, get } = keeper(t);
+  const { at, directory, program, get } = keeper(t);
   assert.equal(await get(), "set up");
   const opened = watchOpens(t);
   assert.equal(await get(), "kept");
   assert.equal(opened.length, 1);
+  const file = fileIn(directory);
+  utimesSync(file, 1, 1);
   copyFileSync(program, join(at, "copy"));
   renameSync(join(at, "copy"), program);
   assert.equal(await get(), "kept");
   assert.equal(opened.filter((path) => path === program).length, 1);
+  assert.notEqual(statSync(file).mtimeMs, 1000, "the same build at another location still used the state");
 });
 
 test("nothing is kept if the worker was replaced during the setup, and the service sees the new one", async (t) => {

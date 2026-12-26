@@ -27,6 +27,12 @@ After two checks of a damaged file, each further failed write that overlaps the 
 a metadata check. The caller reads a replacement in full, including one left by another pool.
 When the second write failed during the second read, a two-pool probe counted four starts and
 the next cache hit returned the other pool’s saved output. The same held for an I/O error during that read.
+Only a state accepted for the requested key and build has its eviction time updated. With three
+overlapping failed writes, a late caller opened a 6.4 MB state from an older build twice and read
+14 pieces, down from four opens and 28 pieces before this correction. An intact file under the
+wrong key gave the same counts. The read takes a callback for checking a changed worker. New callers
+can start their own read while that check runs. A caller with a different worker can reread a state
+the first worker rejected.
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 

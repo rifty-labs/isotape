@@ -175,13 +175,17 @@ export class Keeper {
     return prepared;
   }
 
-  async #read(file: string, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
+  async #read(file: string, key: string, worker: string, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
     const reading = this.#reading.get(file);
     if (reading === undefined) {
       const current = {
         joined: false,
         retryFailure,
-        result: read(file)
+        result: read(file, key, worker, () => {
+          // The file is read. A later caller need not wait for this worker's hash.
+          if (this.#reading.get(file) === current) this.#reading.delete(file);
+          return this.#build(worker);
+        })
           // Retry only for the original callers. Later ones may already have a readable replacement.
           .finally(() => {
             if (this.#reading.get(file) === current) this.#reading.delete(file);
@@ -191,7 +195,7 @@ export class Keeper {
             if (!current.joined || !current.retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
             if (!info?.isFile() || this.#isCancelled) throw error;
-            return read(file);
+            return read(file, key, worker, () => this.#build(worker));
           }),
       };
       this.#reading.set(file, current);
@@ -202,21 +206,24 @@ export class Keeper {
     reading.retryFailure ||= retryFailure;
     // Another pool can replace the file while this pool still has its old handle open.
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
-    if (shared?.identity === current) return shared;
+    // Another build may be able to use a state that the first caller rejected.
+    if (shared?.identity === current && (!shared?.rejectedBy || shared.rejectedBy === worker)) return shared;
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
-    if (current !== null && shareReplacement) return this.#read(file, retryFailure, false);
-    return read(file);
+    if (current !== null && shareReplacement) return this.#read(file, key, worker, retryFailure, false);
+    return read(file, key, worker, () => this.#build(worker));
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
   async #find(file: string, key: string, worker: string, retry: boolean): Promise<Prepared | string | undefined | null> {
     if (this.#isCancelled) return undefined;
     try {
-      const source = await this.#read(file, retry);
+      const source = await this.#read(file, key, worker, retry);
       const found = source?.found;
-      if (found === undefined || found.head.key !== key) return source?.identity;
-      if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return source?.identity;
+      if (found === undefined) return source?.identity;
+      if (source?.acceptedBy !== worker && found.head.worker !== worker && found.head.build !== (await this.#build(worker))) {
+        return source?.identity;
+      }
       // The bytes stay private and never change. The service can change its copy of the output.
       return { bytes: found.state, output: { ...found.head.output } };
     } catch (error) {
@@ -316,13 +323,20 @@ function stateIdentityOf({ dev, ino, size, mtimeNs, ctimeNs, uid, mode }: BigInt
 }
 
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(path: string) {
+async function read(path: string, key: string, worker: string, build: () => Promise<string | undefined>) {
   // Something else may be there. No link is followed, and a pipe does not wait for a writer.
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(unlessGone);
   if (file === undefined) return undefined;
   try {
     const info = await file.stat({ bigint: true });
-    return { identity: stateIdentityOf(info), found: await contents(file, info) };
+    const identity = stateIdentityOf(info);
+    const found = await contents(file, info);
+    if (!found || found.head.key !== key) return { identity };
+    if (found.head.worker !== worker && found.head.build !== (await build())) return { identity, rejectedBy: worker };
+    // Only a hit counts as a use. Touching a miss would make it look like a replacement.
+    const now = new Date();
+    await file.utimes(now, now).catch(() => {});
+    return { identity, found, acceptedBy: worker };
   } finally {
     await file.close();
   }
@@ -344,9 +358,6 @@ async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly
   if (!bytes.subarray(MARK.length, HASHED).equals(hash.digest())) return undefined;
   const end = HEAD + bytes.readUInt32LE(HASHED);
   const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
-  // It was used last now. If that cannot be written, it only goes earlier.
-  const now = new Date();
-  await file.utimes(now, now).catch(() => {});
   return { head, state: bytes.subarray(end) };
 }
 
