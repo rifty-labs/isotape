@@ -580,19 +580,21 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   only three fit where four would. `buffersMiB` does not count that, but [the whole
   process](api.md#a-whole-process-has-a-bound) does: it has 512 MiB for this and all else that no limit knows. If a
   program keeps very many of them, take one large buffer and cut it into parts.
-- **There are limits for the addresses they take, too.** An honest program reaches them only with a very high `buffersMiB`.
-  Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the buffers have taken 12 GiB of
-  addresses in a process, there is no new buffer of that size. What buffers have taken stays taken, also when they are gone.
-  Larger ones have addresses of their own and give them back. A program can have 8,192 of them at a time. If others run in the
-  same process and there are 4,096 in all, it can have its equal part of 8,192, and 64 in any case. For one more it gets the same
-  `RangeError`. What that means [for neighbours](neighbours.md#by-the-addresses-for-buffers). Resizable buffers and
-  WebAssembly memories do not count here.
+- **There are limits for the addresses they take, too.** An honest program reaches them only with a very high
+  `buffersMiB`. Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the
+  buffers have taken 8 GiB of addresses in a process, each program there gets an equal part of the next 4 GiB, and then
+  no new buffer of that size. What buffers have taken stays taken, also when they are gone. Larger ones have addresses
+  of their own and give them back. A program can have 2,048 of them at a time. If others run in the same process, it can
+  have its equal part of that, and 64 in any case. For one more it gets the same `RangeError`. The buffers of a prepared
+  environment count too, but are never refused: if there is no room for them, the run begins in another process. What
+  that means [for neighbours](neighbours.md#by-the-addresses-for-buffers). Resizable buffers and WebAssembly memories do
+  not count here.
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
-holds too: a run has about 300 of them, a larger buffer two or three, a WebAssembly memory two, a module up to three, and `malloc` some 25,000
-when it has taken all it gets. In our test 16 programs that took all the buffers, memories and modules they could came to
-44,865 with that. By what we measured twenty stay below the limit. With far more at once they could reach it, and then the process ends.
+holds too: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three, and `malloc` about
+37,000 when the programs have taken all they get from it. In our test 16 programs that took all the buffers, memories and
+modules they could came to 46,160 with that. With far more at once they could reach the limit, and then the process ends.
 
 ## What is working memory?
 

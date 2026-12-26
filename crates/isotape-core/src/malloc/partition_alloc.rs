@@ -574,9 +574,12 @@ mod pool {
         // SAFETY: gives out a pointer that it keeps.
         let now = totals_of(unsafe { root(0) });
         let is_so = || {
-            // SAFETY: the struct is far longer than `TOTALS_AT` in the version above, aligned to more than a number, and never freed.
-            let ours = unsafe { sum(&*now) };
-            ours > 0 && ours.wrapping_add(used_by_others()) == taken()
+            // SAFETY: the struct is far longer than `TOTALS_AT` in the version above, and never freed. There it has two
+            // `std::atomic<size_t>`, one after the other.
+            let ours = unsafe { &*now };
+            // This partition has small blocks by now. If that number were none, it would be another one, and the next the one for all.
+            ours[0].load(Ordering::Relaxed) > 0
+                && sum(ours).wrapping_add(used_by_others()) == taken()
         };
         // Another thread, if there is one, can take or give back a piece between the two. It gets the time to finish.
         let finds = (0..100).any(|_| {

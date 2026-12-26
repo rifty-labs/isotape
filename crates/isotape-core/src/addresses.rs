@@ -48,10 +48,15 @@ thread_local! {
 /// While V8 loads a state in `body` a buffer is refused only if the system has no room: V8 ends the process when it gets none. There is
 /// room for all of them, see [`ForAState`]. No code of a program runs in `body`.
 pub(crate) fn refuses_nobody<R>(body: impl FnOnce() -> R) -> R {
+    struct Until;
+    impl Drop for Until {
+        fn drop(&mut self) {
+            REFUSES_NOBODY.set(false);
+        }
+    }
     REFUSES_NOBODY.set(true);
-    let result = body();
-    REFUSES_NOBODY.set(false);
-    result
+    let _until = Until;
+    body()
 }
 
 /// Addresses for the buffers of states that are being loaded, or about to be.
@@ -61,13 +66,15 @@ static FOR_STATES: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct ForAState(usize);
 
 impl ForAState {
-    /// `None` if [`ALL_GO`] could be passed. `bytes`: of all its buffers. No size takes twice as many addresses as it has bytes, once there
-    /// are some of it.
+    /// `None` if [`ALL_GO`] could be passed, or twice [`MOST`]. `bytes`: of all its buffers. No size takes twice as many addresses as it has
+    /// bytes, once there are some of it. In a process of its own each state fits: it has no more than 1 GiB.
     pub(crate) fn take(bytes: usize) -> Option<Self> {
-        let room = Self(bytes.saturating_mul(2).min(POOL));
+        let room = Self(bytes.min(POOL / 2) * 2);
         let all = FOR_STATES.fetch_add(room.0, Ordering::Relaxed) + room.0;
+        // If all of them are large.
+        let mappings = MAPPINGS.load(Ordering::Relaxed) + all / 2 / malloc::LARGEST_BLOCK;
         // What does not fit is given back here.
-        (malloc::pool_used() + all <= ALL_GO).then_some(room)
+        (malloc::pool_used() + all <= ALL_GO && mappings <= 2 * MOST).then_some(room)
     }
 }
 
@@ -90,7 +97,7 @@ pub(crate) fn allocate(taken: &Taken, len: usize, is_zeroed: bool) -> *mut c_voi
     if is_zeroed && !block.is_null() {
         // Here and not above, so that nobody has to wait for it.
         // SAFETY: `len` bytes that are ours, and nobody else knows them yet.
-        unsafe { block.write_bytes(0, len) };
+        unsafe { block.cast::<u8>().write_bytes(0, len) };
     }
     block
 }
@@ -115,10 +122,17 @@ fn allocate_of_the_rest(taken: &Taken, get: impl FnOnce() -> *mut c_void) -> *mu
     /// parts of the others. No program is lost in here, see [`malloc::uncounted`].
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     say_if_new();
+    let is_refused = || {
+        let is_over = malloc::pool_used() >= NO_MORE_BUFFERS
+            || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest();
+        is_over && !REFUSES_NOBODY.get()
+    };
+    // Who has nothing left to get does not hold up the others.
+    if is_refused() {
+        return ptr::null_mut();
+    }
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    let is_over = malloc::pool_used() >= NO_MORE_BUFFERS
-        || taken.of_the_rest.load(Ordering::Relaxed) >= part_of_the_rest();
-    if is_over && !REFUSES_NOBODY.get() {
+    if is_refused() {
         return ptr::null_mut();
     }
     let before = malloc::pool_kept();
@@ -178,29 +192,30 @@ pub(crate) fn all_have_to_go() -> bool {
 
 static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
-/// As long as there are fewer in all, nobody is asked how many of them are its own.
-const PLENTY: usize = 4096;
-/// All together, but for the first [`FEW`] of each program. Past [`PLENTY`] each has an equal part of this. The system counts two or three for
-/// each: the memory, and the closed pages around it, which can be one with those of the next. That leaves room for `malloc` and the isolates: docs/memory.md has the sum.
+/// All together, but for the first [`FEW`] of each program, and what states bring. Each has an equal part of this. The system counts two or
+/// three for each: the memory, and the closed pages around it, which can be one with those of the next. `malloc` has six for each piece.
+/// docs/memory.md has the sum, and a test.
 ///
-/// Measured with `malloc` filled to 12 GiB and 16 programs at the most they can have of buffers, memories and modules: the process had 44,865
-/// of the 65,530 that Linux often allows.
-const MOST: usize = 8192;
+/// Measured with `malloc` filled to 12 GiB, which is 37,000 of them, and 16 programs at the most they can have of buffers, no two of them side
+/// by side, of memories and of modules: the process had 46,160 of the 65,530 that Linux often allows.
+const MOST: usize = 2048;
 const FEW: usize = 64;
 
 /// Whether a program that has `own` mappings can have one more.
 fn may_map(own: usize, all: usize, runs: usize) -> bool {
-    own < FEW || all < PLENTY || all < MOST && own < MOST / runs.max(1)
+    own < FEW || all < MOST && own < MOST / runs.max(1)
 }
 
 fn map(taken: &Taken, len: usize) -> *mut c_void {
-    let own = taken.mappings.fetch_add(1, Ordering::Relaxed);
-    let all = MAPPINGS.fetch_add(1, Ordering::Relaxed);
-    let data = if may_map(own, all, process::runs()) || REFUSES_NOBODY.get() {
-        Mapping::of(len).take()
-    } else {
-        ptr::null_mut()
-    };
+    let own = taken.mappings.load(Ordering::Relaxed);
+    let runs = process::runs();
+    // Whoever is refused is never in the count: else programs that go on asking would seem to have what is left for another.
+    let one_more = |all| (REFUSES_NOBODY.get() || may_map(own, all, runs)).then_some(all + 1);
+    if (MAPPINGS.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more)).is_err() {
+        return ptr::null_mut();
+    }
+    taken.mappings.fetch_add(1, Ordering::Relaxed);
+    let data = Mapping::of(len).take();
     if data.is_null() {
         is_unmapped(taken);
     }
@@ -417,13 +432,16 @@ pub(crate) mod tests {
     #[test]
     fn whoever_has_many_mappings_is_refused_and_the_others_are_not() {
         // Alone it can have all.
-        assert!(may_map(PLENTY, PLENTY, 1) && may_map(MOST - 1, MOST - 1, 1));
+        assert!(may_map(MOST - 1, MOST - 1, 1));
         assert!(!may_map(MOST, MOST, 1));
-        // One of 8 has taken all that nobody asks about.
-        assert!(!may_map(PLENTY, PLENTY, 8));
-        for own in [0, FEW, MOST / 8 - 1] {
-            assert!(may_map(own, PLENTY + own, 8), "{own}");
-        }
+        // Four that are there from the start get the same, however fast the first one is.
+        let mut all = 0;
+        let parts = [(); 4].map(|()| {
+            let own = (0..).find(|own| !may_map(*own, all + own, 4)).unwrap();
+            all += own;
+            own
+        });
+        assert_eq!(parts, [MOST / 4; 4]);
         // The first few there are always.
         assert!(!may_map(FEW, MOST, 8) && may_map(FEW - 1, MOST, 8));
         assert!(may_map(0, 0, 0));
@@ -580,6 +598,86 @@ pub(crate) mod tests {
         assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
     }
 
+    #[test]
+    fn whoever_is_refused_takes_no_mapping_from_another() {
+        if !is_alone("addresses::tests::whoever_is_refused_takes_no_mapping_from_another") {
+            return;
+        }
+        let _places = [(); 2].map(|()| Place::take(&Limits::default()));
+        // One mapping is left. These have more than their part, and go on asking.
+        MAPPINGS.store(MOST - 1, Ordering::Relaxed);
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let taken = Taken::default();
+                    taken.mappings.store(MOST / 2, Ordering::Relaxed);
+                    while !is_over.load(Ordering::Relaxed) {
+                        assert!(allocate(&taken, MIB, true).is_null());
+                    }
+                });
+            }
+            let taken = Taken::default();
+            taken.mappings.store(FEW, Ordering::Relaxed);
+            let refused = (0..2000).filter(|_| {
+                let data = allocate(&taken, MIB, true);
+                if !data.is_null() {
+                    // SAFETY: from `allocate`, once.
+                    unsafe { free(&taken, data, MIB) };
+                }
+                data.is_null()
+            });
+            let refused = refused.count();
+            is_over.store(true, Ordering::Relaxed);
+            assert_eq!(refused, 0);
+        });
+        assert_eq!(MAPPINGS.load(Ordering::Relaxed), MOST - 1);
+    }
+
+    /// If V8 comes to need more of them for its blocks, [`MOST`] is too high.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn all_that_programs_can_have_fits_into_the_mappings_of_linux() {
+        if !is_alone("addresses::tests::all_that_programs_can_have_fits_into_the_mappings_of_linux")
+        {
+            return;
+        }
+        let maps = || {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            maps.lines().count()
+        };
+        let at_first = maps();
+        // The blocks stay: this process ends soon.
+        let (before, used) = (at_first, malloc::pool_kept());
+        for len in [9_000, 50_000, 300_000, malloc::LARGEST_BLOCK] {
+            for _ in 0..50 * PIECE / len {
+                assert!(!malloc::block_or_null(len, false).is_null());
+            }
+        }
+        let pieces = (malloc::pool_kept() - used) / PIECE;
+        assert!(pieces >= 150, "{pieces}");
+        let for_malloc = (maps() - before) * (NO_MORE_BUFFERS / PIECE) / pieces;
+
+        let before = maps();
+        let taken = Taken::default();
+        let buffers = [(); 200].map(|()| allocate(&taken, MIB, true));
+        // Every other one goes, so that no two are side by side.
+        for data in buffers.iter().step_by(2) {
+            // SAFETY: from `allocate`, once.
+            unsafe { free(&taken, *data, MIB) };
+        }
+        let for_a_buffer = (maps() - before).div_ceil(buffers.len() / 2);
+
+        // An isolate, its WebAssembly memories, and its modules: docs/memory.md.
+        const FOR_A_PROGRAM: usize = 312 + 256 * 3;
+        let sum =
+            at_first + for_malloc + MOST * for_a_buffer + 16 * (FEW * for_a_buffer + FOR_A_PROGRAM);
+        assert!(
+            sum <= 65_530,
+            "{sum}: {for_malloc} for malloc, {for_a_buffer} for a buffer"
+        );
+    }
+
     struct Says(mpsc::Sender<String>);
 
     impl Outlet for Says {
@@ -696,6 +794,12 @@ pub(crate) mod tests {
         let end = said.recv().unwrap();
         assert!(end.starts_with("ended: \u{8}"), "{end}");
         drop(others);
+        // Room for the bytes, and too many mappings for a large buffer more.
+        MAPPINGS.store(2 * MOST, Ordering::Relaxed);
+        assert!(ForAState::take(malloc::LARGEST_BLOCK).is_none());
+        MAPPINGS.store(2 * MOST - 1, Ordering::Relaxed);
+        assert!(ForAState::take(malloc::LARGEST_BLOCK).is_some());
+        MAPPINGS.store(0, Ordering::Relaxed);
         assert_eq!(FOR_STATES.load(Ordering::Relaxed), 0);
     }
 
