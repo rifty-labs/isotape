@@ -1444,6 +1444,7 @@ memory and fewer starts of processes.
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
 | [Working memory of V8](memory.md#what-is-working-memory), 2 GiB for a process, and [the bound of the whole process](#a-whole-process-has-a-bound) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | [Machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all in it, and each run has a part that is its own: one with more can end with `'process-memory'` because of another tenant's |
+| V8's list of the [functions that WebAssembly imports](#webassembly) | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports. The one that makes the list grow is [charged for the whole longer list](memory.md#others-had-a-part-in-it), up to 128 MiB, also if others filled it |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1751,6 +1752,10 @@ It works as in a browser, with these differences:
   Attempts count: `WebAssembly.validate` as compiling, a module or an instance that failed, and those that are gone. The
   types of a module count each time it is compiled. A `WebAssembly.Tag` counts as 25 types, so a program that defines
   nothing else can make 1,008.
+- **All instances of a program together can have 65,536 imports**, of any kind. One instance more than fits is a
+  `RangeError` that says so, and those that failed or are gone count too. So a program can make 78 instances of a module
+  with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as sql.js has. The bound is
+  there for the [neighbours](neighbours.md#by-programs-that-work-together) in a process.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.

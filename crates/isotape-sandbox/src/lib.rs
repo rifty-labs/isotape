@@ -348,6 +348,10 @@ pub unsafe fn lock_down(closed: Closed) -> Result<OwnMemory, Unavailable> {
 /// [`lock_down`] with [`Rules`] that were made before. Only on macOS, where making them takes several milliseconds. What is
 /// forbidden is the same.
 ///
+/// **Do not use the locked process before [`check`] has said once that all is well, and with the same rules**: give it those that
+/// the workers get, not some that it makes itself. What it shows for some rules says nothing about others, and this function
+/// cannot know whether the kernel goes by them.
+///
 /// ```standalone_crate,ignore-x86_64-apple,ignore-linux
 /// use std::io::{stderr, stdin, stdout};
 /// use std::os::fd::AsFd;
