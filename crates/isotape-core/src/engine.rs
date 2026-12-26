@@ -412,7 +412,22 @@ mod tests {
     #[test]
     fn the_baseline_has_as_many_threads_of_v8() {
         const SIDE: &str = "ISOTAPE_TEST_SIDE";
-        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        // The system lists a thread for a moment after `join` has returned for it. Such a one has this flag, the kernel's
+        // `PF_EXITING`, from before that.
+        const ENDS: u32 = 4;
+        let is_there = |task: std::io::Result<std::fs::DirEntry>| {
+            let stat = std::fs::read_to_string(task.unwrap().path().join("stat"));
+            stat.is_ok_and(|stat| {
+                // The name can have blanks. Behind it the flags are the 7th.
+                let (_, behind) = stat.rsplit_once(") ").unwrap();
+                let flags: u32 = behind.split(' ').nth(6).unwrap().parse().unwrap();
+                flags & ENDS == 0
+            })
+        };
+        let threads = || {
+            let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+            tasks.map(is_there).filter(|&is_there| is_there).count()
+        };
         if let Some(side) = std::env::var_os(SIDE) {
             let before = threads();
             if side == "baseline" {
