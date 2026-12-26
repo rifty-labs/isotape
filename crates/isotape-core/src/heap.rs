@@ -1087,12 +1087,9 @@ impl Share {
     /// V8 has collected garbage and tries once more. See [`code::wait_for_room`].
     pub(crate) fn wait_for_room_for_code(&self) {
         if let Some(left) = self.waits_for_code.get() {
-            if to_stop::has_the_turn(self.slot) {
-                // Others wait for this one, and V8 finds room.
-                if !code::is_short() {
-                    return;
-                }
-                // So V8 most likely wants room for machine code.
+            // It waits with its turn if there is room in all: we cannot tell what V8 wants. Without any it most likely wants this. If it is told to stop it keeps
+            // the turn in any case, so others can wait for it that much longer.
+            if to_stop::has_the_turn(self.slot) && code::is_short() {
                 self.may_go_on();
             }
             let left = Cell::new(left);
@@ -1313,15 +1310,22 @@ impl Share {
     /// tenth of its share on top, [`TO_STOP`] at most, for once and in pieces of any size, as long as that is free beside all
     /// shares, also those that nobody has yet, and [`LEFT_BY_THE_STOPPED`] too. Whether it gets `len`; then that is open.
     ///
-    /// The one that has the [turn](to_stop) gets as much as is free that way: [`TO_STOP_ALONE`].
+    /// The one that has the [turn](to_stop) gets as much as is free that way: [`TO_STOP_ALONE`]. It can be here before it is told to stop: its share is
+    /// full of addresses, and its heap not of bytes. So it is told now.
     ///
     /// Only for the last try of a request: V8 has collected all garbage then, and cannot go on without. Sooner it would be
     /// room for garbage, and that counts against the program and against runs that begin.
     ///
     /// Nothing is kept for it. If others have the room, it has [a few steps](Self::goes_on_to_stop).
     fn takes_what_is_free(&self, len: usize) -> bool {
-        if !self.account.is_over() || !self.refusal.is_last() {
+        if !self.refusal.is_last() {
             return false;
+        }
+        if !self.account.is_over() {
+            if !to_stop::has_the_turn(self.slot) {
+                return false;
+            }
+            self.account.stop();
         }
         let past = self.past_with(len);
         let left = self.left_to_stop.get();
@@ -4481,12 +4485,18 @@ pub(crate) mod tests {
 
     /// Two programs that are stopped at the end of their shares. The other shares take the rest.
     fn two_that_stop() -> ([Rc<Share>; 2], Rc<Share>) {
+        let (both, rest) = two_that_run();
+        both.iter().for_each(|program| program.account.stop());
+        (both, rest)
+    }
+
+    /// The same, and nobody has told them to stop.
+    fn two_that_run() -> ([Rc<Share>; 2], Rc<Share>) {
         let both = [(); 2].map(|()| share(128 * MIB, Held::default()));
         let rest = SHARED_HEAP_BYTES - 2 * both[0].addresses - HEAP_CUSHION;
         let rest = share(rest, Held::default());
         for program in &both {
             finds(program, program.addresses);
-            program.account.stop();
         }
         (both, rest)
     }
@@ -6398,10 +6408,12 @@ pub(crate) mod tests {
         assert_eq!(CHARGED.load(Ordering::Relaxed), before);
     }
 
-    /// Others wait for that turn, and as long as there is some room V8 finds it.
+    /// What is free can be in pieces too small, also if it is enough in all. Without any it needs that rather than room on the heap.
     #[test]
-    fn whoever_has_the_turn_does_not_wait_for_machine_code() {
-        if !is_alone("heap::tests::whoever_has_the_turn_does_not_wait_for_machine_code") {
+    fn whoever_has_the_turn_waits_for_machine_code_too_and_gives_it_back_if_there_is_none() {
+        if !is_alone(
+            "heap::tests::whoever_has_the_turn_waits_for_machine_code_too_and_gives_it_back_if_there_is_none",
+        ) {
             return;
         }
         let [program, other] = [(); 2].map(|()| share(64 * MIB, Held::default()));
@@ -6415,12 +6427,30 @@ pub(crate) mod tests {
             program.wait_for_room_for_code();
             counts::counts().waits_for_code - before
         };
-        assert_eq!(waits(), 0);
+        assert_eq!(waits(), 1);
         assert!(to_stop::has_the_turn(program.slot));
-        // Then it needs that rather than room on the heap.
         other.account.javascript.fill_for_tests();
         assert_eq!(waits(), 1);
         assert!(!to_stop::has_the_turn(program.slot));
+    }
+
+    /// Objects can take more addresses than bytes. So the heap is not full when the share is, nobody has told the program to stop, and V8 cannot
+    /// go on without what it asks for.
+    #[test]
+    fn whoever_has_the_turn_is_stopped_with_what_its_last_try_gets_past_its_share() {
+        if !is_alone(
+            "heap::tests::whoever_has_the_turn_is_stopped_with_what_its_last_try_gets_past_its_share",
+        ) {
+            return;
+        }
+        let ([program, _other], _rest) = two_that_run();
+        program.known_bytes.set(10 * MIB);
+        program.gets_room_to_stop(0, false);
+        assert!(!program.may_open(100 * MIB));
+        assert!(!program.account.is_over(), "some of it may be garbage");
+        program.refusal.last_try();
+        assert!(program.may_open(100 * MIB));
+        assert!(program.account.is_over());
     }
 
     /// V8 has no limit for the request it has come to its own for.

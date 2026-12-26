@@ -2679,6 +2679,16 @@ scenes! {
         }
     }
 
+    /// The arrays leave the end of their last steps empty. So the share is full before the heap is.
+    fn a_map_that_grows_beside_arrays_with_gaps_keeps_the_thread() {
+        let others = all_others(3584 - 128 - 48);
+        let end = Actor::start(128 * MIB, "const kept = [];
+            for (let i = 0; i < 590; i++) kept.push(new Array(16_800).fill(1.5));
+            const all = new Map(); for (let i = 0;; i++) all.set(i, i)").end_for_good();
+        assert_eq!(end, ended("memory"));
+        others.into_iter().for_each(Actor::stop);
+    }
+
     fn an_array_that_needs_far_more_than_its_share_keeps_the_thread() {
         grows_far_beside_full_shares("array");
     }
