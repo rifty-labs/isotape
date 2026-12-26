@@ -225,12 +225,8 @@ struct Order {
 /// A worker, and the service's ends of its pipes.
 type Started = (Process, [OwnedFd; 3]);
 
-/// That, the group it is in, and why it got none of its own.
-type InGroup = (
-    io::Result<Started>,
-    Option<system::Place>,
-    Option<io::Error>,
-);
+/// The group it is in too, and why it got none of its own.
+type InGroup<Of = Started> = (io::Result<Of>, Option<system::Place>, Option<io::Error>);
 
 /// A child of this one. Nobody else can have its number before its end was looked at, so nothing here hits another.
 struct Process {
@@ -638,7 +634,7 @@ impl Starter {
         } else {
             system::Checker::start(self.checker.as_deref())
         };
-        let (spawned, place, no_group) = self.start_in_group(sort, file.as_ref())?;
+        let (spawned, place, no_group) = self.start(sort, file.as_ref())?;
         if let Some(error) = no_group {
             self.tell_gap("group", &error)?;
         }
@@ -701,13 +697,24 @@ impl Starter {
         }
     }
 
-    /// Starts a worker in a group of its own if there can be one, and says why if not. In any case it starts.
+    /// Starts a worker, in a group of its own if there can be one, and says why if not. The service gets its ends of the pipes.
+    fn start(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
+        match pipes() {
+            Ok((ours, theirs)) => {
+                let (worker, place, no_group) = self.start_in_group(sort, theirs, file)?;
+                Ok((worker.map(|worker| (worker, ours)), place, no_group))
+            }
+            Err(error) => Ok((Err(error), None, None)),
+        }
+    }
+
     #[cfg(target_os = "linux")]
-    fn start_in_group(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
-        let (ours, theirs) = match pipes() {
-            Ok(pipes) => pipes,
-            Err(error) => return Ok((Err(error), None, None)),
-        };
+    fn start_in_group(
+        &mut self,
+        sort: u8,
+        pipes: [OwnedFd; 3],
+        file: Option<&File>,
+    ) -> Result<InGroup<Process>, String> {
         let mut is_first = true;
         let no_group = loop {
             let mut seat = match self.take_seat()? {
@@ -719,10 +726,10 @@ impl Starter {
                 Some(Err(error)) => break Some(error),
             };
             let no_group = seat.no_group.take();
-            let pipes = theirs.each_ref().map(OwnedFd::as_fd);
-            let (worker, place) = seat.take(sort, pipes, file.map(File::as_fd));
+            let theirs = pipes.each_ref().map(OwnedFd::as_fd);
+            let (worker, place) = seat.take(sort, theirs, file.map(File::as_fd));
             let error = match worker {
-                Ok(worker) => return Ok((Ok((worker, ours)), Some(place), no_group)),
+                Ok(worker) => return Ok((Ok(worker), Some(place), no_group)),
                 Err(error) => error,
             };
             self.give_back(place);
@@ -734,15 +741,32 @@ impl Starter {
             is_first = false;
         };
         // Whether the group or the program is at fault shows without the first.
-        let started = self.among_first_to_end(|starter| starter.start(sort, file))?;
-        let no_group = no_group.filter(|_| started.is_ok());
-        Ok((started, None, no_group))
+        let worker = self.start_beside(sort, pipes, file)?;
+        let no_group = no_group.filter(|_| worker.is_ok());
+        Ok((worker, None, no_group))
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn start_in_group(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
-        let started = self.among_first_to_end(|starter| starter.start(sort, file))?;
-        Ok((started, None, None))
+    fn start_in_group(
+        &mut self,
+        sort: u8,
+        pipes: [OwnedFd; 3],
+        file: Option<&File>,
+    ) -> Result<InGroup<Process>, String> {
+        Ok((self.start_beside(sort, pipes, file)?, None, None))
+    }
+
+    /// In the group of this process.
+    fn start_beside(
+        &mut self,
+        sort: u8,
+        pipes: [OwnedFd; 3],
+        file: Option<&File>,
+    ) -> Result<io::Result<Process>, String> {
+        self.among_first_to_end(|this| {
+            let mut command = this.command(std::process::id(), sort, pipes, file)?;
+            Ok(Process::new(command.spawn()?.id()))
+        })
     }
 
     /// The process that stands ready, or a new one. None if there are no groups.
@@ -798,16 +822,6 @@ impl Starter {
             self.tell_gap("end-first", &error)?;
         }
         Ok(started)
-    }
-
-    /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
-    /// where a program is started.
-    fn start(&self, sort: u8, file: Option<&File>) -> io::Result<Started> {
-        let (ours, theirs) = pipes()?;
-        let worker = self
-            .command(std::process::id(), sort, theirs, file)?
-            .spawn()?;
-        Ok((Process::new(worker.id()), ours))
     }
 
     /// The program of a worker, which finds `file` at descriptor 3.
@@ -956,7 +970,8 @@ impl Starter {
     }
 }
 
-/// Our ends of the three pipes of a worker, and its ends.
+/// The service's ends of the three pipes of a worker, and its own. Nobody else has them, or will: they close by themselves where
+/// a program is started.
 fn pipes() -> io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
     // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
     let [input, output, errors] = [

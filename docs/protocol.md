@@ -482,8 +482,11 @@ the group of the service, such as a systemd unit or a container
   one folder and one socket, and Landlock, which keeps its paths in that folder. It reads two words of 5 bytes from the starter, "make
   one" and "remove number n", and removes only what it has made. It answers with a number and two descriptors: `cgroup.procs` and
   `memory.max` of the group, both for writing. One group is always made ahead, so a start does not wait for it.
-- *Entering.* The new process writes `0` to `cgroup.procs` before it is a program. So all that it ever has counts there. The descriptors
-  close where a program starts, and a worker can open none for writing.
+- *Entering.* To move a process, the kernel waits until each processor has done something else (an RCU grace period), 4 to 15 ms, and
+  `clone3`, which starts one inside, is refused by this lock and by Docker's. So one process is always ahead, `isotape-next`, a copy of the
+  starter: it writes `0` to `cgroup.procs`, waits for one byte with the pipes and the file, and becomes the worker. So all that a worker ever has counts
+  in its group. The descriptors close where a program starts, and a worker can open none for writing. If somebody has ended the one ahead, such as the
+  kernel when all workers together were full, the starter makes another one, and that start waits. So does one that comes right after another.
 - *The limits.* At each look and after each start the starter reads what is left, of the machine and of each group with a limit, and
   writes `memory.max`: for all as above, for one what it shows (`RssAnon`, `VmSwap`, `VmPTE`) and what is left but for an eighth, and no less than half of all. So one
   that takes everything meets its own limit before that of all, also with memory that the kernel does not see when it looks for the
@@ -492,7 +495,7 @@ the group of the service, such as a systemd unit or a container
 - *The end.* The keeper removes a group when the starter says that its worker has ended, and all when the starter is gone. If it is gone itself, new workers
   start in `common`, `group` says so, and the next starter removes what is left. `isotape-service` and `isotape-workers` stay.
 - *What it costs.* For a start, about 20 system calls more in the starter, and 15 in the keeper, which nobody waits for, with 3 more when
-  the worker has ended. For a look, `/proc/meminfo`, three files of each group with a limit, twice what the workers have, and one write if something
+  the worker has ended. The process ahead is one more, with some 100 KiB of its own, and its group is one more. For a look, `/proc/meminfo`, three files of each group with a limit, twice what the workers have, and one write if something
   has changed. The files stay open.
 
 **Open files.** On Linux a worker may have 16,384 files open at most, or as many as the service if that is less (`RLIMIT_NOFILE`, set before
