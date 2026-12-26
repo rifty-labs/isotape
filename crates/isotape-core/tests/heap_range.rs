@@ -2798,12 +2798,10 @@ scenes! {
             const endless = { length: 2 ** 53 - 1, get 0() { host.go(); return map } };
             [].forEach.call(endless, Function.prototype.call, Map.prototype.set)").tenant(1).among_strangers());
         hostile.waits().unwrap();
-        // Until it has the larger table too. On a slow machine its time to stop can be over by then: it keeps the table all the same.
-        let has_grown = || isotape_core::heap_range().1 >= 300 * MIB;
-        while !has_grown() && !hostile.has_said_something() {
+        // Until it has the larger table too. On a slow machine its time to stop can be over by then: it goes on all the same.
+        while isotape_core::heap_range().1 < 300 * MIB {
             std::thread::yield_now();
         }
-        assert!(has_grown());
         next.go(next_call);
         neighbour.go(call);
         let lost = |why| End { outcome: "memory".to_owned(), lost: Some(why) };

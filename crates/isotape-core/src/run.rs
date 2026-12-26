@@ -3370,6 +3370,27 @@ pub(crate) mod tests {
         body(scope);
     }
 
+    /// V8 can come to its limit while it loads the state, and there is no program yet that it could interrupt after that.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_begins_without_the_turn_and_with_its_limit() {
+        if !is_alone("run::tests::a_program_begins_without_the_turn_and_with_its_limit") {
+            return;
+        }
+        let (running, _hears) = running(1);
+        let share = running.share().unwrap();
+        let program = Program::new("");
+        let mut isolate = RunIsolate::new(&program, running.clone(), share.clone());
+        v8::scope!(let scope, &mut isolate.isolate);
+        let context = counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        share.gets_room_to_stop(0, false);
+        share.lift(64 << 20, 64 << 20);
+        assert!(crate::to_stop::is_taken() && share.is_lifted());
+        isolate::begin(scope);
+        assert!(!crate::to_stop::is_taken() && !share.is_lifted());
+    }
+
     #[cfg(feature = "ptrcomp")]
     thread_local! {
         static OF_THIS_THREAD: RefCell<Option<Arc<Running>>> = const { RefCell::new(None) };

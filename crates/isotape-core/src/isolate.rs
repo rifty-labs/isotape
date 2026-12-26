@@ -104,7 +104,10 @@ pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
 
 /// Everything V8 needs for the program is there. From here on its heap is bounded.
 pub(crate) fn begin(isolate: &mut v8::Isolate) {
-    watched(isolate).share.run(isolate);
+    let watched = watched(isolate);
+    watched.share.run(isolate);
+    // V8 can have come to its limit while it loaded the state. It interrupts only a program, and none has run.
+    watched.lower_limit(isolate);
 }
 
 /// The input is there too, and the program is about to run. Nothing of all that is garbage yet.

@@ -1159,9 +1159,10 @@ impl Share {
         }
     }
 
-    /// Whether more than what V8 always has for itself is missing in what the [turn](to_stop) gives.
+    /// Whether so much is missing in what the [turn](to_stop) gives that it is worth an isolate to have V8 give it back. It keeps what programs have
+    /// past their shares, and a small isolate made ahead stays.
     fn is_too_much_nobodys(&self) -> bool {
-        nobodys() > READ_ONLY + self.beyond.get()
+        nobodys() > SMALL_AHEAD + BEYOND.load(Ordering::Acquire)
     }
 
     /// How much of `len` bytes more would be past its share. V8 gives it pages that it has kept, and asks nobody. So it can be past that already, and
@@ -1321,7 +1322,7 @@ impl Share {
     /// shares, also those that nobody has yet, and [`LEFT_BY_THE_STOPPED`] too. Whether it gets `len`; then that is open.
     ///
     /// The one that has the [turn](to_stop) gets as much as is free that way: [`TO_STOP_ALONE`]. It can be here before it is told to stop: its share is
-    /// full of addresses, and its heap not of bytes. So it is told now.
+    /// full of addresses, and its heap not of bytes. So it is told with what it gets; if it gets nothing, all is as for one without the turn.
     ///
     /// Only for the last try of a request: V8 has collected all garbage then, and cannot go on without. Sooner it would be
     /// room for garbage, and that counts against the program and against runs that begin.
@@ -1331,15 +1332,10 @@ impl Share {
         if !self.refusal.is_last() {
             return false;
         }
-        if !self.account.is_over() {
-            if !to_stop::has_the_turn(self.slot) {
-                return false;
-            }
-            self.account.stop();
-        }
         let past = self.past_with(len);
         let left = self.left_to_stop.get();
-        if past > left && !to_stop::has_the_turn(self.slot) {
+        let has_enough_left = self.account.is_over() && past <= left;
+        if !has_enough_left && !to_stop::has_the_turn(self.slot) {
             return false;
         }
         // Until it is charged: another one could find the same room free.
@@ -1351,6 +1347,9 @@ impl Share {
             self.charge(self.known_addresses.get() + self.since.get() + len);
         }
         drop(heap);
+        if may {
+            self.account.stop();
+        }
         may
     }
 
@@ -1407,7 +1406,8 @@ impl Share {
 
     /// The isolate is gone, and its machine code with it. The rest is kept until this goes.
     pub(crate) fn has_no_isolate_any_more(&self) {
-        // Whoever has the turn next looks at once at what is nobody's.
+        // Whoever has the turn next looks at once at what is nobody's. Pages of this one that are kept count twice until this goes, there and with
+        // what all have: whoever finds no room for that reason has them given back first.
         self.charge(0);
         to_stop::is_over(self.slot);
         self.account.javascript.end(self.slot);
@@ -1573,10 +1573,12 @@ impl Share {
             if is_held && lock().is_short(0) {
                 ask_all(Question::Count);
             }
-        }
-        // Neighbours have collected garbage while V8 did so for the last try of this one: that fills V8's store again.
-        if self.refusal.is_last() && to_stop::has_the_turn(self.slot) && self.is_too_much_nobodys()
+        } else if is_full
+            && self.refusal.is_last()
+            && to_stop::has_the_turn(self.slot)
+            && self.is_too_much_nobodys()
         {
+            // Neighbours have collected garbage while V8 did so for the last try of this one: that fills V8's store again.
             empty_the_store_beside_the_spare(For::AProgram);
         }
         if is_awaited {
@@ -4852,9 +4854,9 @@ pub(crate) mod tests {
             assert_eq!(asked[Question::Count as usize], 0);
             asked[Question::Look as usize] == 1 << neighbour.slot
         };
-        // V8 always has a little for itself.
-        assert!(!is_counted(READ_ONLY));
-        assert!(is_counted(READ_ONLY + PIECE));
+        // V8 always has a little for itself, and a small isolate made ahead stays.
+        assert!(!is_counted(SMALL_AHEAD));
+        assert!(is_counted(SMALL_AHEAD + PIECE));
     }
 
     /// V8 empties its store when the last collections begin, and neighbours that collect meanwhile fill it again: also where all have room, that is
@@ -4871,23 +4873,34 @@ pub(crate) mod tests {
         let context = counts::context(scope);
         program.run(scope);
         let scope = &mut v8::ContextScope::new(scope, context);
-        let is_emptied = |scope: &mut v8::Isolate, nobodys: usize| {
+        let is_emptied_after = |scope: &mut v8::Isolate, nobodys: usize, is_full: bool| {
             let open = CHARGED.load(Ordering::Relaxed) + nobodys;
             STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
             let is_empty = Rc::new(Cell::new(false));
             let then = is_empty.clone();
             when_the_store_is_empty(move || then.set(true));
-            program.count(scope, true);
+            let before = counts::counts().isolates;
+            program.count(scope, is_full);
+            // It takes an isolate each time.
+            assert_eq!(
+                counts::counts().isolates - before,
+                u64::from(is_empty.get()) as _
+            );
             is_empty.get()
         };
+        let is_emptied = |scope: &mut v8::Isolate, nobodys| is_emptied_after(scope, nobodys, true);
         assert!(!is_emptied(scope, 100 * MIB));
         program.refusal.last_try();
         assert!(!is_emptied(scope, 100 * MIB), "it has no turn");
         program.gets_room_to_stop(0, false);
-        assert!(!is_emptied(scope, READ_ONLY));
-        assert!(is_emptied(scope, READ_ONLY + PIECE));
+        assert!(!is_emptied(scope, SMALL_AHEAD));
+        assert!(is_emptied(scope, SMALL_AHEAD + PIECE));
+        // V8 has not collected all garbage for the last try yet.
+        assert!(!is_emptied_after(scope, 100 * MIB, false));
+        // Nor twice if all are short of room.
+        assert!(is_emptied(scope, ROOM));
 
-        // What it has past its share itself is nobody's too, and no reason to empty the store after each of its collections.
+        // What programs have past their shares is nobody's too, and no reason to empty the store after each of its collections.
         let taken = std::mem::replace(&mut lock().taken, SHARED_HEAP_BYTES);
         finds(&program, program.addresses + 100 * MIB);
         lock().taken = taken;
@@ -4897,8 +4910,11 @@ pub(crate) mod tests {
             STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
             program.is_too_much_nobodys()
         };
-        assert!(!is_too_much(READ_ONLY));
-        assert!(is_too_much(READ_ONLY + PIECE));
+        assert!(!is_too_much(SMALL_AHEAD));
+        assert!(is_too_much(SMALL_AHEAD + PIECE));
+        BEYOND.fetch_add(40 * MIB, Ordering::Relaxed);
+        assert!(!is_too_much(40 * MIB + SMALL_AHEAD));
+        BEYOND.fetch_sub(40 * MIB, Ordering::Relaxed);
     }
 
     /// Others can need the turn to take machine code in the time that this one waits for another turn.
@@ -6523,6 +6539,16 @@ pub(crate) mod tests {
         program.gets_room_to_stop(0, false);
         assert!(!program.may_open(100 * MIB));
         assert!(!program.account.is_over(), "some of it may be garbage");
+        program.refusal.last_try();
+        // V8 can come back for less, or find a place: so nobody is stopped for nothing.
+        let leave_nobodys = |bytes: usize| {
+            let open = CHARGED.load(Ordering::Relaxed) + bytes;
+            STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
+        };
+        leave_nobodys(200 * MIB);
+        assert!(!program.may_open(100 * MIB));
+        assert!(!program.account.is_over());
+        leave_nobodys(0);
         program.refusal.last_try();
         assert!(program.may_open(100 * MIB));
         assert!(program.account.is_over());
