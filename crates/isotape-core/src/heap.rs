@@ -1158,7 +1158,7 @@ impl Share {
         }
         // Others can have what counts as nobody's, within their shares. They are through with that before V8 has collected all garbage.
         if !has_enough() {
-            ask_all(Question::Count);
+            ask_all(Question::Look);
         }
     }
 
@@ -1204,7 +1204,7 @@ impl Share {
     /// that V8 opens while it collects garbage.
     ///
     /// Once the program is stopped, V8 gets that one time more. A call that does not stop when told would go on growing. In its [turn](to_stop)
-    /// it gets it again after each large object, as long as it has no more than that gives: if many arrays grow, V8 comes to its limit for one after
+    /// it gets it again after each object of more than one step, as long as that limit leaves it no more than the turn gives: if many arrays grow, V8 comes to its limit for one after
     /// the other. Not for pages: V8 opens those while it collects garbage too, and then nobody is asked.
     pub(crate) fn lift(&self, current: usize, initial: usize) -> usize {
         let limit = initial + HEAP_CUSHION;
@@ -4803,7 +4803,8 @@ pub(crate) mod tests {
         assert!(asks(&program, needs));
     }
 
-    /// V8 can have given them pages that it had kept, which nobody has counted as theirs since.
+    /// V8 can have given them pages that it had kept, which nobody has counted as theirs since. They can be past their shares with these, and that
+    /// is no reason to stop them as long as nobody is short of room.
     #[test]
     fn neighbours_are_counted_for_a_program_that_may_not_find_enough() {
         if !is_alone("heap::tests::neighbours_are_counted_for_a_program_that_may_not_find_enough") {
@@ -4820,7 +4821,9 @@ pub(crate) mod tests {
             let open = CHARGED.load(Ordering::Relaxed) + nobodys;
             STEPS.store((open / PIECE) as u64, Ordering::Relaxed);
             stops.gets_room_to_stop(0, false);
-            lock().asked[Question::Count as usize] == 1 << neighbour.slot
+            let asked = lock().asked;
+            assert_eq!(asked[Question::Count as usize], 0);
+            asked[Question::Look as usize] == 1 << neighbour.slot
         };
         assert!(!is_counted(0));
         assert!(is_counted(MIB));
