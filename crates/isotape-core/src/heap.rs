@@ -2192,7 +2192,7 @@ impl Room {
     }
 
     /// For an isolate that no run waits for: it is nobody's. `None` if less than `beside` would be left with it, if
-    /// the process is about to end, or if it is large and a program has the [turn](to_stop) to take what is nobody's.
+    /// the process is about to end, or if it is large and a program has the [turn](to_stop) to take what is nobody's, or waits for it.
     pub(crate) fn ahead(beside: usize) -> Option<Self> {
         Self::ahead_if(steps_for_isolate(0), beside, |_| true)
     }
@@ -2207,10 +2207,12 @@ impl Room {
     /// `may_be`: whether so much may be nobody's with it.
     fn ahead_if(steps: u64, beside: usize, may_be: impl FnOnce(usize) -> bool) -> Option<Self> {
         let needs = steps as usize * PIECE;
-        let heap = lock();
         // Whoever gets the turn has a large one go after that, see `spare`. So it finds this one, or we find the turn.
-        if to_stop::is_taken() && needs > SMALL_AHEAD
-            || heap.leaving != Leaving::No
+        if needs > SMALL_AHEAD && to_stop::is_taken() {
+            return None;
+        }
+        let heap = lock();
+        if heap.leaving != Leaving::No
             || heap.is_short(heap.awaited + needs + beside)
             || !may_be(nobodys() + needs)
         {
@@ -2451,11 +2453,11 @@ fn empty_the_store_for(whom: For) {
 /// nothing comes of it.
 pub(crate) fn empty_the_store_ahead_for(state: Held) -> bool {
     let isolate = steps_for_isolate(state.addresses) as usize * PIECE;
-    let could_fit = {
+    let is_in_the_way = isolate > SMALL_AHEAD && to_stop::is_taken();
+    let could_fit = !is_in_the_way && {
         let heap = lock();
         let shares = heap.taken + heap.awaited;
-        (!to_stop::is_taken() || isolate <= SMALL_AHEAD)
-            && heap.leaving == Leaving::No
+        heap.leaving == Leaving::No
             && shares + isolate + ENOUGH_FOR_A_SPARE <= ROOM
             && fits_beside_all_runs(BEYOND.load(Ordering::Acquire) + isolate)
             && nobodys() > READ_ONLY
@@ -4797,6 +4799,10 @@ pub(crate) mod tests {
             assert_eq!(is_large_ahead(state), is_large);
             assert_eq!(ahead(addresses).is_none(), is_large);
         }
+        // Between two turns too: the next program would wait until all of it is loaded.
+        to_stop::tests::waits_in_line(SLOTS - 1);
+        to_stop::is_over(program.slot);
+        assert!(ahead(16 * MIB).is_some() && ahead(16 * MIB + PIECE).is_none());
     }
 
     /// V8 can have given them pages that it had kept, which nobody has counted as theirs since. They can be past their shares with these, and that

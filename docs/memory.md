@@ -151,7 +151,7 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   nothing back for it. An array or a `Map` that grows without end can need far more, because its next size is one piece,
   which can be larger than all the program may have. **One program at a time gets that: up to 256 MiB past its part.**
   What V8 has open for itself and a small [isolate made ahead](#what-does-an-isolate-made-ahead-take) come off that, 2
-  to 20 MiB. Others that need it then [wait for their
+  to 26 MiB. Others that need it then [wait for their
   turn](neighbours.md#by-large-strings-and-arrays-in-shared-process), for at most 3 seconds each. In [the bound of the whole process](api.md#a-whole-process-has-a-bound) all of this is part of
   the 512 MiB for all else.
 

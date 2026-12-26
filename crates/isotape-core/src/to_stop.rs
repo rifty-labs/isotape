@@ -186,9 +186,11 @@ pub(crate) fn has_the_turn(slot: usize) -> bool {
     TURN.load(Ordering::Relaxed) == slot + 1
 }
 
-/// Whether anybody has the turn.
+/// Whether anybody has the turn or waits for it. Between two turns nobody has it for a moment.
 pub(crate) fn is_taken() -> bool {
-    TURN.load(Ordering::Relaxed) != 0
+    // Nobody can go from the line to the turn while we look.
+    let line = line();
+    line.first().is_some() || TURN.load(Ordering::Relaxed) != 0
 }
 
 /// The turn of the program in this slot is over, if it has it.
@@ -213,6 +215,11 @@ pub(crate) mod tests {
     /// Until [`is_over`].
     pub(crate) fn has_the_turn_for_long(slot: usize) {
         assert!(takes(slot, u32::MAX));
+    }
+
+    /// Until the test is over.
+    pub(crate) fn waits_in_line(slot: usize) {
+        line().comes(slot, u32::MAX);
     }
 
     /// Whoever comes by when a turn is over does not go before those that wait.

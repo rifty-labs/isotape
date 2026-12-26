@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -711,30 +711,39 @@ const GROWS_FAR: [(&str, &str, &[usize]); 5] = [
 /// The program keeps arrays of so many numbers for ever, in a loop where V8 does not look for a stop.
 fn grows_no_further_than_its_turn(heap: usize, numbers: usize) {
     let before = isotape_core::heap_range().1;
-    let hostile = Actor::of(program(heap * MIB, &format!("const all = [];
+    let (end, most) = most_open_until_the_end_of(|| {
+        Actor::of(program(heap * MIB, &format!("const all = [];
         const take = turns => {{ for (let i = 0; i < turns; i++) all.push(new Array({numbers}).fill(1.5)) }};
         for (let i = 0; i < 20; i++) {{ take(50); all.length = 0 }}
-        take(1e9)")).among_strangers());
-    let is_over = AtomicBool::new(false);
-    let most = std::thread::scope(|threads| {
-        let watches = threads.spawn(|| {
-            let mut most = before;
-            while !is_over.load(Ordering::Relaxed) {
-                most = most.max(isotape_core::heap_range().1);
-                std::thread::yield_now();
-            }
-            most
-        });
-        let end = hostile.end_for_good();
-        is_over.store(true, Ordering::Relaxed);
-        assert_eq!(end.outcome, "memory");
-        watches.join().unwrap()
+        take(1e9)")).among_strangers())
     });
+    assert_eq!(end.outcome, "memory");
     let (took, share) = ((most - before) / MIB, heap + 48);
-    println!("STOP took {took} of {}", share + 256);
     assert!(took > share, "it had no turn: {took} MiB");
     // With what V8 opens for itself.
     assert!(took <= share + 256 + 32, "{took} MiB");
+}
+
+/// How the program ended, and the most that was open in the range meanwhile. It starts, or goes on, once somebody watches.
+fn most_open_until_the_end_of(goes: impl FnOnce() -> Actor) -> (End, usize) {
+    let [watches, is_over] = [(); 2].map(|()| AtomicBool::new(false));
+    let most = AtomicUsize::new(0);
+    let end = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !is_over.load(Ordering::Relaxed) {
+                most.fetch_max(isotape_core::heap_range().1, Ordering::Relaxed);
+                watches.store(true, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        });
+        while !watches.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        let end = goes().end_for_good();
+        is_over.store(true, Ordering::Relaxed);
+        end
+    });
+    (end, most.into_inner())
 }
 
 /// Each of them alone at the end of its share, beside programs that have been promised all the rest.
@@ -2611,7 +2620,7 @@ scenes! {
         let neighbour = Actor::of(program(100 * MIB, "await host.go(); const all = [];
             for (let i = 0; i < 540; i++) all.push(new Array(16_800).fill(1.5));
             return all.length").tenant(2).among_strangers());
-        let call = neighbour.waits().unwrap();
+        let neighbours_call = neighbour.waits().unwrap();
         let _others = all_others(3584 - 148 - 176);
         let before = isotape_core::heap_range().1;
         let hostile = Actor::of(program(128 * MIB, &format!("{CUT_SHORT}
@@ -2626,27 +2635,17 @@ scenes! {
             }};
             // V8 compiles it, and leaves out the look for a stop.
             for (let i = 0; i < 20; i++) take(100);
-            some = []; cutShort(680); host.go(); take(1e9)")).tenant(1).among_strangers());
-        hostile.waits().unwrap();
-        let is_over = AtomicBool::new(false);
-        let most = std::thread::scope(|threads| {
-            let watches = threads.spawn(|| {
-                let mut most = before;
-                while !is_over.load(Ordering::Relaxed) {
-                    most = most.max(isotape_core::heap_range().1);
-                    std::thread::yield_now();
-                }
-                most
-            });
-            let end = hostile.end_for_good();
-            is_over.store(true, Ordering::Relaxed);
-            assert_eq!((&*end.outcome, end.lost), ("memory", Some(Lost::DidNotStop)));
-            watches.join().unwrap()
+            some = []; cutShort(680); await host.go(); take(1e9)")).tenant(1).among_strangers());
+        let call = hostile.waits().unwrap();
+        let (end, most) = most_open_until_the_end_of(|| {
+            hostile.go(call);
+            hostile
         });
+        assert_eq!((&*end.outcome, end.lost), ("memory", Some(Lost::DidNotStop)));
         let took = most - before;
         assert!(took > (176 + 16) * MIB, "it had no turn: {} MiB", took / MIB);
         assert!(took <= (176 + 256) * MIB, "{} MiB", took / MIB);
-        neighbour.go(call);
+        neighbour.go(neighbours_call);
         assert_eq!(neighbour.end_for_good(), ended("540"));
     }
 

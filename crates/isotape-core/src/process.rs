@@ -44,7 +44,7 @@ const MIB: usize = 1024 * 1024;
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
 /// of it. What a stopped program can get past its share comes from here too: 16 MiB for each, and [`TO_STOP_ALONE`] for one at a time, but no more than
 /// that for all together, and beside it 1 MiB for each in small pieces. That is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE)
-/// before that is over.
+/// before that is over, as long as nothing else comes on top. What the program had not taken of its own share does too.
 const REST: usize = 512 * MIB;
 
 /// The table in docs/api.md, under "Memory to plan for". The limits of the runs come on top.
