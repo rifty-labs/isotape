@@ -1545,8 +1545,11 @@ pub(crate) mod tests {
         let left = Cell::new(Duration::from_millis(1));
         assert!(!wait_for_room(1, &left));
         assert_eq!((left.get(), WAITS.get()), (Duration::ZERO, 1));
-        let first = thread::spawn(move || waits(1));
-        code_of(&other).set(MARK - PIECE);
+        let leaves = other.clone();
+        let first = thread::spawn(move || {
+            ONCE_IT_WAITS.set(Some(Box::new(move || code_of(&leaves).set(MARK - PIECE))));
+            waits(1)
+        });
         assert!(first.join().unwrap());
         assert_eq!(takes(), Some(1));
         // V8 collects several times before it tries again. It stays the turn of this one, and no new one begins.

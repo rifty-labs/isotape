@@ -3478,29 +3478,43 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The same, and one more that has taken all but a step or two and waits itself.
+    /// The same, and one more that has taken all but a step or two and waits itself. It leaves after the others.
     #[cfg(feature = "ptrcomp")]
     fn fill_the_range_to_the_end(
         leave: &Arc<std::sync::Barrier>,
     ) -> Vec<std::thread::JoinHandle<()>> {
-        let mut others = fill_the_range(leave);
+        let others = fill_the_range(leave);
         let (fills, has_filled) = mpsc::channel();
-        let leaves = leave.clone();
-        others.push(std::thread::spawn(move || {
+        let leave = leave.clone();
+        let last = std::thread::spawn(move || {
             let (running, _hears) = running(1);
             in_an_isolate(&running, |scope| {
                 evaluate(scope, MAKE);
-                ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    fills.send(()).unwrap();
-                    leaves.wait();
-                })));
+                once_it_waits_they_leave(leave, others, move || fills.send(()).unwrap());
                 while WAITS.get() == 0 {
                     evaluate(scope, "make(20)");
                 }
             });
-        }));
+        });
         has_filled.recv().unwrap();
-        others
+        vec![last]
+    }
+
+    /// When this thread begins to wait for room, `others` may leave, and it looks for the room when they are gone. A program waits half a
+    /// second at most, and on a busy machine an isolate can take longer to go: no test of who waits is to depend on that.
+    #[cfg(feature = "ptrcomp")]
+    fn once_it_waits_they_leave(
+        leave: Arc<std::sync::Barrier>,
+        others: Vec<std::thread::JoinHandle<()>>,
+        it_waits: impl FnOnce() + 'static,
+    ) {
+        ONCE_IT_WAITS.set(Some(Box::new(move || {
+            it_waits();
+            leave.wait();
+            for other in others {
+                other.join().unwrap();
+            }
+        })));
     }
 
     /// V8 collects garbage a last time for a buffer too. That needs no room here, and who has filled the range is no reason to wait.
@@ -3633,9 +3647,7 @@ pub(crate) mod tests {
         let hears = on_a_thread(move |running| {
             in_an_isolate(running, |scope| {
                 evaluate(scope, MAKE);
-                ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    leave.wait();
-                })));
+                once_it_waits_they_leave(leave, others, || ());
                 evaluate(scope, "make(3550); make(3550)");
                 says.send(WAITS.get()).unwrap();
             });
@@ -3644,9 +3656,6 @@ pub(crate) mod tests {
         assert_eq!(hears.recv().ok(), None);
         // V8 has collected at least twice for that.
         assert_eq!(waited.try_recv(), Ok(1));
-        for other in others {
-            other.join().unwrap();
-        }
     }
 
     /// V8 has a limit for old objects and machine code, and that is less than `heapMiB`. The room for new ones, also if it is empty, is no reason to
@@ -3670,9 +3679,7 @@ pub(crate) mod tests {
                     scope,
                     "const held = Array.from({ length: 13312 }, () => new Array(1000).fill(1.5)); 0",
                 );
-                ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    leave.wait();
-                })));
+                once_it_waits_they_leave(leave, others, || ());
                 evaluate(scope, "make(450); make(450)");
                 says.send((running.control.is_stopped(), WAITS.get()))
                     .unwrap();
@@ -3680,9 +3687,6 @@ pub(crate) mod tests {
         });
         assert_eq!(hears.recv().ok(), None);
         assert_eq!(waited.try_recv(), Ok((false, 1)));
-        for other in others {
-            other.join().unwrap();
-        }
     }
 
     /// With small objects V8 comes to its limit bit by bit. Then the program is told to stop and does not wait. A large object, or a table that
@@ -3782,9 +3786,7 @@ pub(crate) mod tests {
                     for (let k = 0; k < 3000; k++) sum(500); 0",
                 );
                 assert_eq!(WAITS.get(), 0);
-                ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    leave.wait();
-                })));
+                once_it_waits_they_leave(leave, others, || ());
                 evaluate(scope, EXPORTS);
                 // The last of the others has collected its garbage before it waits, so there can be a step or two again.
                 for k in 0..64 {
@@ -3797,9 +3799,6 @@ pub(crate) mod tests {
         });
         assert_eq!(hears.recv().ok(), None);
         assert_eq!(waited.try_recv(), Ok(1));
-        for other in others {
-            other.join().unwrap();
-        }
     }
 
     /// Else a program that keeps exactly to its part counts as one with more, and is ended for its neighbours.
