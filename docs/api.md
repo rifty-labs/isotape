@@ -279,7 +279,7 @@ again](#when-memory-runs-out).
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
   not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for one that held 16 MiB or more at
-  its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, 0.3 seconds
+  its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, 0.4 seconds
   at the most that we have seen. So a tenant never has more than `maxRunsPerTenant` programs in memory, but for small
   ones that are about to be gone, and all together can have more than `maxRuns`: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).

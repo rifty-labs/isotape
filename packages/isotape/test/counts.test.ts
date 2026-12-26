@@ -250,7 +250,8 @@ test("answers of 2 MiB together cost one message, which says that the program ha
   const code = "export default async (times, host) => { for (let i = 0; i < times; i++) await host.get(); }";
   const calls = async (times: number, size: number) => {
     await run("a", { code, input: times, host: { get: () => "x".repeat(size) } });
-    return take().received.filter((kind) => kind !== "call" && kind !== "hello");
+    // A program that still holds an answer of 16 MiB when it ends costs a `back` too, now or later: see the test for that.
+    return take().received.filter((kind) => !["call", "hello", "back"].includes(kind));
   };
   const none = () => run("a", { code, input: 0, host: { get: () => 1 } });
   await none();

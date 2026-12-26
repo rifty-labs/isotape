@@ -153,7 +153,7 @@ process for as long as this one, "no room" is `out-of-order`: a worker that a pr
 
 **Leaving.** The `ended` of a program that does not stop when told comes one second after the stop, with its
 limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
-the worker says `back`, with the id of the run, once the isolate is gone too. Until the thread is back no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
+the worker says `back`, with the id of the run, once the isolate is gone too. That of a setup stays, and the process ends. Until the thread is back no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
 seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
 it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.

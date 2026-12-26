@@ -45,7 +45,7 @@ const STAYS_MS = 15_000;
 /**
  * How long a thread may go on for a program that has stopped: to make compiled forms, and to give back what the program held. The
  * worker makes forms only from a small heap, so that takes far less than a second for usual programs, and the most that a program can
- * hold was gone after 0.3 seconds. V8 cannot be stopped in either, and nobody is at fault if the machine is slow: so this is
+ * hold was gone after 0.4 seconds. V8 cannot be stopped in either, and nobody is at fault if the machine is slow: so this is
  * long. Without an end a worker that a program has taken over could keep the places of all tenants for ever.
  */
 const AFTER_MS = 60_000;

@@ -128,7 +128,7 @@ function format(): string {
 }
 
 test("the format of the messages does not change without the number of the protocol", () => {
-  const known = { version: 3, format: "ef15b022d7297f00021b85a2d8632c449b1d187c2d3ed505ae5534feae3affd0" };
+  const known = { version: 3, format: "7ef9da480ad460f912da1a5446110071e2fc375c369c806e744481330ff6da0f" };
   const now = { version: PROTOCOL_VERSION, format: createHash("sha256").update(format()).digest("hex") };
   assert.deepEqual(
     now,

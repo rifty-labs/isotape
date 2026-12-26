@@ -2152,6 +2152,17 @@ pub(crate) mod tests {
                 assert_eq!(said(&code), [("ended", 1, 1), ("back", 0, 0)], "{code}");
             }
         }
+        // Its form is made after the second run. That is no reason to say so before the memory is free.
+        let kept =
+            KeptText::from("globalThis.all = new Uint8Array(20 << 20); export default () => 1");
+        let made = counts().forms_made;
+        for forms in [0, 1, 1] {
+            let (says, hears) = mpsc::channel();
+            drop(start(Program::new(kept.clone()), CountsIsolates(says, || ())).unwrap());
+            let said = hears.iter().collect::<Vec<_>>();
+            assert_eq!(said, [("ended", 1, 1), ("back", 0, 0)]);
+            assert_eq!(counts().forms_made, made + forms);
+        }
     }
 
     /// Its end is said while it is still at work. Then the size does not matter: `back` comes in any case.
