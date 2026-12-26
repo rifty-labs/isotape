@@ -848,6 +848,10 @@ the reader's turn come and wakes it: part of a message, any other message, the e
 in the buffer, so none is lost or read twice, and the reader gives the program the answers that came before them: it sees
 first whether a `cancel` came along.
 
+While the program waits, the reader looks after 250 µs, once or twice, and then sleeps until the program lets go. If that comes
+without an answer, because a timer is due or the bell rang, the reader has the turn from then on, until it has given an answer
+again. The answer may take long, and else each timer would wake the reader once more.
+
 - **Who has other news for the program rings the bell**: a stop by any limit or by `cancel`, or that it is to collect its
   garbage. That is under the lock of the run, and the program said under the same lock that it goes to `poll`. When it is
   not there, it is woken as every waiting thread is.

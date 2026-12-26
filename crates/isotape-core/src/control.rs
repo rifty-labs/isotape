@@ -908,6 +908,7 @@ pub(crate) mod tests {
                 *self.bell.wait_while(rung, |rung| !*rung).unwrap() = false;
             }
             if let Some((control, call)) = self.given.lock().unwrap().take() {
+                assert!(control.is_waiting());
                 control.answer([answered(call)]);
             }
         }

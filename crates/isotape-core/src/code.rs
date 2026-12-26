@@ -148,6 +148,8 @@ struct OutOfReach {
     /// The steps that it has beyond its part, and above [`TENANT`] the tenant they still count for. In one number: the next program in this
     /// slot can be of another tenant.
     counts: AtomicU64,
+    /// When the program in this slot was told to stop for the others, as [`after_began`], or 0. It may not have come to its end yet.
+    told: AtomicU64,
 }
 
 const TENANT: u32 = 32;
@@ -257,24 +259,41 @@ pub(crate) fn opened(program: Option<(&Code, usize)>, start: usize, len: usize) 
 /// program if there is still none, whose thread is lost then. V8 does not say which one is the last, and others can take the room
 /// meanwhile. So the program comes here after each, and has [`LONGEST_WAIT`] for all together: `left` is what is left of it.
 ///
-/// If the range is nearly full, those that were told to stop are about to leave it, and this waits until they have. One program goes
-/// on at a time, also if there is still room: several that need much could find it at the same moment, and it is enough for one. The
-/// next one goes on once that one [has its piece](has_taken) or needs it no more, or has had [`LONGEST_WAIT`] for that. Whoever has no time
-/// left before goes on without a turn.
+/// If the range is nearly full, those that were told to stop are about to leave it, and this waits until they have. Also if there is
+/// room once the first of them is gone: V8 needs it in one piece, does not say how long that is, and may find it only when the next one
+/// has left too. There can always be a next one, so [`PATIENCE`] after it has let room pass for the first time a program takes the next
+/// that it finds, if nobody else has the turn then. It lets none pass once it has its turn or no time left.
+///
+/// One program goes on at a time, also if there is still room: several that need much could find it at the same moment, and it is enough
+/// for one. The next one goes on once that one [has its piece](has_taken) or needs it no more, or has had [`LONGEST_WAIT`] for that.
+/// Whoever has no time left before goes on without a turn.
 ///
 /// For the thread of the program, which holds no lock here that another one needs to stop. Returns whether it is its turn.
 pub(crate) fn wait_for_room(slot: usize, left: &Cell<Duration>) -> bool {
-    let may_go_on = || {
+    wait_with(slot, left, PATIENCE)
+}
+
+/// `patience`: for how long after the first time it lets room pass while others are about to go.
+fn wait_with(slot: usize, left: &Cell<Duration>, patience: Duration) -> bool {
+    let mut let_pass_first = None;
+    let mut may_go_on = || {
         if is_enough_for_all() {
             return true;
         }
         #[cfg(all(test, feature = "ptrcomp"))]
         tests::takes_its_turn();
+        let had_its_turn = whose(TAKES.load(Ordering::Relaxed)) == Some(slot);
         // In this order: whoever had the turn before has opened its piece in between.
         if !takes_its_turn(slot) {
             return false;
         }
-        let has_room = open() <= MARK;
+        let mut has_room = open() <= MARK;
+        if has_room && !had_its_turn && !left.get().is_zero() {
+            let now = Instant::now();
+            // Not for this one, which can have been told to stop too.
+            let others_go = about_to_go(now) & !(1 << slot) != 0;
+            has_room = !others_go || now - *let_pass_first.get_or_insert(now) >= patience;
+        }
         if !has_room {
             // The others wait for the room too, not for this one.
             ends_its_turn(slot);
@@ -561,8 +580,12 @@ impl Code {
     pub(crate) fn end(&self, slot: usize) {
         // In this order: see `look`.
         self.set(0);
-        if !OUT_OF_REACH[slot].is_empty() {
-            OUT_OF_REACH[slot].what.store(0, Ordering::SeqCst);
+        let place = &OUT_OF_REACH[slot];
+        if !place.is_empty() {
+            place.what.store(0, Ordering::SeqCst);
+        }
+        if place.told.load(Ordering::Relaxed) != 0 {
+            place.told.store(0, Ordering::Release);
         }
         has_taken(slot);
         // Whoever has this slot next sees that the last mark is gone, as we do.
@@ -578,6 +601,17 @@ impl Code {
     }
 }
 
+/// Whether `since` is no longer ago than `patience`. Not if it is 0.
+fn is_within(since: u64, now: Instant, patience: Duration) -> bool {
+    since != 0 && after_began(now) < since + patience.as_micros() as u64
+}
+
+/// One bit for each slot whose isolate [is about to go](OutOfReach::is_about_to_go).
+fn about_to_go(now: Instant) -> u64 {
+    let bit = |(slot, place): (usize, &OutOfReach)| u64::from(place.is_about_to_go(now)) << slot;
+    OUT_OF_REACH.iter().enumerate().map(bit).sum()
+}
+
 /// In microseconds, and never 0.
 fn after_began(at: Instant) -> u64 {
     at.saturating_duration_since(*BEGAN).as_micros() as u64 + 1
@@ -588,7 +622,15 @@ impl OutOfReach {
         Self {
             what: AtomicU64::new(0),
             counts: AtomicU64::new(0),
+            told: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the isolate here is mostly gone in a moment: its program has come to its end, or was told to stop, no longer than
+    /// [`PATIENCE`] ago.
+    fn is_about_to_go(&self, now: Instant) -> bool {
+        let told = self.told.load(Ordering::Acquire);
+        self.look(now, PATIENCE).is_ok() || is_within(told, now, PATIENCE)
     }
 
     fn is_empty(&self) -> bool {
@@ -610,7 +652,7 @@ impl OutOfReach {
     fn look(&self, now: Instant, patience: Duration) -> Result<usize, Holds> {
         let what = self.what.load(Ordering::Acquire);
         let since = what >> STEPS;
-        if since != 0 && after_began(now) < since + patience.as_micros() as u64 {
+        if is_within(since, now, patience) {
             return Ok(what as usize % (1 << STEPS) * PIECE);
         }
         let counts = if what == 0 {
@@ -809,6 +851,10 @@ pub(crate) fn look(runs: &[Arc<Running>], now: Instant) -> Look {
                 };
             }
         }
+        let slot = first.control.memory.javascript.slot.load(Ordering::Relaxed);
+        OUT_OF_REACH[slot]
+            .told
+            .store(after_began(now), Ordering::Relaxed);
         first.control.memory.stop_for_all();
     }
 }
@@ -1550,8 +1596,11 @@ pub(crate) mod tests {
         let left = Cell::new(Duration::from_millis(1));
         assert!(!wait_for_room(1, &left));
         assert_eq!((left.get(), WAITS.get()), (Duration::ZERO, 1));
-        let first = thread::spawn(move || waits(1));
-        code_of(&other).set(MARK - PIECE);
+        let leaves = other.clone();
+        let first = thread::spawn(move || {
+            ONCE_IT_WAITS.set(Some(Box::new(move || code_of(&leaves).set(MARK - PIECE))));
+            waits(1)
+        });
         assert!(first.join().unwrap());
         assert_eq!(takes(), Some(1));
         // V8 collects several times before it tries again. It stays the turn of this one, and no new one begins.
@@ -1712,6 +1761,177 @@ pub(crate) mod tests {
         })));
         assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
         assert_eq!(takes(), Some(1));
+    }
+
+    /// As if it had begun to go only now, however long the test takes.
+    pub(crate) fn goes_soon(run: &Arc<Running>) {
+        let code = code_of(run);
+        code.goes();
+        let place = &OUT_OF_REACH[code.slot.load(Ordering::Relaxed)];
+        place.what.fetch_or(1 << 63, Ordering::Relaxed);
+    }
+
+    fn is_gone(run: &Arc<Running>) {
+        code_of(run).end(code_of(run).slot.load(Ordering::Relaxed));
+    }
+
+    /// What happens when this thread looks for room the next times, one after the other.
+    pub(crate) fn at_each_look(happens: Vec<Box<dyn FnOnce()>>) {
+        let mut happens = happens.into_iter();
+        if let Some(first) = happens.next() {
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
+                first();
+                at_each_look(happens.collect());
+            })));
+        }
+    }
+
+    /// There is room in all once the first of them has left, but it can be in pieces too small for a long function. V8 tries once, and
+    /// then the thread is lost.
+    #[test]
+    fn whoever_waits_for_room_waits_for_all_that_are_about_to_go() {
+        if !is_alone("code::tests::whoever_waits_for_room_waits_for_all_that_are_about_to_go") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let half = MARK / MIB / 2;
+        let [stays, first, second] = [half + 1, half / 2, half / 2].map(|mib| {
+            static FROM: AtomicUsize = AtomicUsize::new(0);
+            with_code(1, 1, FROM.fetch_add(mib, Ordering::Relaxed), mib)
+        });
+        assert!(open() > MARK);
+        let sets = |run: &Arc<Running>, open| {
+            let run = run.clone();
+            move || code_of(&run).set(open)
+        };
+        let (fills, leaves_room) = (sets(&stays, MARK + PIECE), sets(&stays, MARK - PIECE));
+        let (first_too, second_too) = (first.clone(), second.clone());
+        let looks: Vec<Box<dyn FnOnce()>> = vec![
+            Box::new(move || {
+                goes_soon(&first);
+                is_gone(&second);
+            }),
+            // There was room, and the first one was still there. Now others have it.
+            Box::new(move || {
+                is_gone(&first_too);
+                fills();
+            }),
+            Box::new({
+                let second = second_too.clone();
+                move || {
+                    code_of(&second).set(PIECE);
+                    goes_soon(&second);
+                    leaves_room();
+                }
+            }),
+            // Again there was room, and the second one was still there.
+            Box::new(move || is_gone(&second_too)),
+        ];
+        ONCE_IT_WAITS.set(Some(Box::new(move || at_each_look(looks))));
+        // However long the test takes.
+        let hours = Duration::from_secs(10_000);
+        assert!(wait_with(1, &Cell::new(hours), hours));
+        assert!(ONCE_IT_TAKES_ITS_TURN.take().is_none());
+        assert_eq!((takes(), WAITS.get()), (Some(1), 1));
+    }
+
+    /// V8 collects several times before it tries again. If it gave its turn back for whoever ends meanwhile, the next one could take the room
+    /// that it has waited for.
+    #[test]
+    fn whoever_has_the_turn_keeps_it_when_another_is_about_to_go() {
+        if !is_alone("code::tests::whoever_has_the_turn_keeps_it_when_another_is_about_to_go") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let other = with_code(3, 1, 0, MARK / MIB);
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        goes_soon(&other);
+        assert!(wait_for_room(1, &Cell::new(LONGEST_WAIT)));
+        assert_eq!((takes(), WAITS.get()), (Some(1), 0));
+        // Now there is too little. So it waits for all again.
+        code_of(&other).set(MARK + PIECE);
+        assert!(!wait_for_room(1, &Cell::new(Duration::ZERO)));
+        assert_eq!(takes(), None);
+    }
+
+    /// It cannot wait for them. V8 tries once more in any case, and without a turn another one could take the room at the same time.
+    #[test]
+    fn whoever_has_no_time_left_takes_its_turn_though_another_is_about_to_go() {
+        if !is_alone(
+            "code::tests::whoever_has_no_time_left_takes_its_turn_though_another_is_about_to_go",
+        ) {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        goes_soon(&with_code(3, 1, 0, MARK / MIB));
+        assert!(wait_for_room(1, &Cell::new(Duration::ZERO)));
+        assert_eq!((takes(), WAITS.get()), (Some(1), 0));
+    }
+
+    /// Another tenant fills the range, leaves room for a moment now and then, and has always a program that is about to go. A program lets
+    /// room pass for that until [`PATIENCE`] after the first time, no shorter, and takes the next. There is a millisecond at least between
+    /// two looks, so a slow machine makes them fewer.
+    #[test]
+    fn a_tenant_whose_programs_end_all_the_time_does_not_keep_another_from_the_room() {
+        if !is_alone(
+            "code::tests::a_tenant_whose_programs_end_all_the_time_does_not_keep_another_from_the_room",
+        ) {
+            return;
+        }
+        const ROOM_AT_EACH: usize = 10;
+        const MOST: usize = PATIENCE.as_millis() as usize + 3 * ROOM_AT_EACH;
+        fn at_every_look(looks: usize, happens: impl Fn(usize) + 'static) {
+            assert!(looks < MOST, "it lets the room pass again and again");
+            ONCE_IT_TAKES_ITS_TURN.set(Some(Box::new(move || {
+                happens(looks);
+                at_every_look(looks + 1, happens);
+            })));
+        }
+        reserved(START, RANGE_BYTES);
+        let waits = with_code(1, 1, 0, 1);
+        let [fills, ends] = [1, 2].map(|from| with_code(2, 1, from, 1));
+        goes_soon(&ends);
+        code_of(&fills).set(MARK);
+        at_every_look(1, move |looks| {
+            let has_room = looks % ROOM_AT_EACH == 0;
+            code_of(&fills).set(if has_room { MARK - 8 * PIECE } else { MARK });
+        });
+        let slot = code_of(&waits).slot.load(Ordering::Relaxed);
+        let began = Instant::now();
+        assert!(wait_for_room(slot, &Cell::new(Duration::from_secs(10_000))));
+        assert!(began.elapsed() >= PATIENCE);
+        assert_eq!((takes(), WAITS.get()), (Some(slot), 1));
+    }
+
+    /// It was told to stop for the others, and has not come to its end yet. It has no more time for that than when it goes.
+    #[test]
+    fn whoever_was_told_to_stop_for_the_others_is_about_to_go() {
+        if !is_alone("code::tests::whoever_was_told_to_stop_for_the_others_is_about_to_go") {
+            return;
+        }
+        reserved(START, RANGE_BYTES);
+        let runs = [with_code(1, 1, 0, MARK / MIB + 1)];
+        have_collected(&runs);
+        let slot = code_of(&runs[0]).slot.load(Ordering::Relaxed);
+        // Times count from there, so it has to be before `now`.
+        LazyLock::force(&BEGAN);
+        let now = Instant::now();
+        assert_eq!(about_to_go(now), 0);
+        assert_eq!(asks_at(&runs, now), None);
+        assert_eq!(are_over(&runs), [true]);
+        assert_eq!(about_to_go(now), 1 << slot);
+        assert_eq!(about_to_go(now + PATIENCE), 0);
+        // It can be at a piece of machine code itself, and does not wait for its own end.
+        code_of(&runs[0]).set(MARK);
+        OUT_OF_REACH[slot].told.fetch_or(1 << 62, Ordering::Relaxed);
+        let moment = Duration::from_millis(1);
+        assert!(wait_for_room(slot, &Cell::new(moment)));
+        has_taken(slot);
+        assert_eq!(WAITS.get(), 0);
+        wait_for_room(slot + 1, &Cell::new(moment));
+        assert_eq!(WAITS.get(), 1);
+        is_gone(&runs[0]);
+        assert_eq!(about_to_go(now), 0);
     }
 
     /// It waits for its turn and no more for others to go.
