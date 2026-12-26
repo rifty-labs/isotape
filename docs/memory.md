@@ -1128,8 +1128,9 @@ goes through the pipe, slower and with the same result.
   pipe, if the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of
   modules and host functions are in that message too. So give large bytes alone, or with little beside them.
 - **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does.
-  Through the pipe large bytes that come alone cost none. The copy of an `input` counts toward no limit: it comes before
-  the time of the run begins, and is in `usage.waitedMs`.
+  Through the pipe large bytes that come alone cost none, or that of their first 16 KiB at most if the program [reads
+  its answers itself](api.md#limits). The copy of an `input` counts toward no limit: it comes before the time of the run
+  begins, and is in `usage.waitedMs`.
 - A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## What happens when the machine runs out of memory?

@@ -461,9 +461,17 @@ impl Reading {
         self.in_a_row >= ENOUGH_IN_A_ROW && self.reader.is_empty()
     }
 
+    /// Reads from the pipe if nothing is left of what was read. The program may have found the error before.
+    fn fill(&mut self) -> io::Result<()> {
+        match self.failed.take() {
+            Some(error) => Err(error),
+            None => self.reader.fill().map(drop),
+        }
+    }
+
     /// Takes the next frame, and does what the message says that is complete with it. An answer waits in `answers`.
     fn next(&mut self, worker: &'static Worker) {
-        if let Some(error) = self.failed.take().or_else(|| self.reader.fill().err()) {
+        if let Err(error) = self.fill() {
             end(&ReadError::from(error).to_string());
         }
         let is_whole = self.reader.has_next();
@@ -1251,7 +1259,7 @@ mod tests {
     #[test]
     fn beside_answers_that_are_not_read_at_once_the_reader_goes_on() {
         let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
-        for (together, lengths) in [(8, [3000, 3000]), (1, [100, 20_000])] {
+        for (together, lengths) in [(8, [3000, 3000]), (1, [100, 20_000]), (1, [100, 70_000])] {
             let mut played = Played::new(false);
             let calls = format!(
                 "export default async (_, {{ f }}) => {{
@@ -1274,6 +1282,42 @@ mod tests {
                 played.input.write_all(&answers).unwrap();
             }
         }
+    }
+
+    /// Until then the next one that is not read at once may come soon.
+    #[test]
+    fn the_reader_lets_go_after_answers_that_were_read_at_once_enough_times_in_a_row() {
+        let (theirs, _input) = io::pipe().unwrap();
+        let mut reading = Reading::new(File::from(OwnedFd::from(theirs)), None);
+        assert!(reading.may_rest(), "nothing has come yet");
+        for _ in 0..2 {
+            reading.at_once = false;
+            for _ in 0..16 {
+                assert!(!reading.may_rest());
+            }
+            assert!(reading.may_rest());
+            assert!(reading.may_rest());
+        }
+    }
+
+    /// A timer or the bell ends it. The reader would wake for each, for nothing: the answer may take long.
+    #[test]
+    fn the_reader_goes_on_after_a_long_wait_in_which_nothing_came() {
+        let _alone = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut played = Played::new(false);
+        played.start(1, CALLS);
+        let call = played.call_of(1);
+        played.until_it_reads(1, call);
+        let turns = &played.worker.turns;
+        while !turns.waits().1 {
+            thread::yield_now();
+        }
+        let before = turns.waits().0;
+        turns.ring();
+        while turns.waits().0 == before {
+            thread::yield_now();
+        }
+        assert_eq!(turns.holder(), Holder::Reader);
     }
 
     /// Its frames come between the answers, and the program would read the beginning of each, on its own processor time.
@@ -1405,15 +1449,20 @@ mod tests {
     fn why_the_pipe_failed_is_kept_for_the_reader() {
         use std::os::unix::net::UnixStream;
 
-        let (theirs, ours) = UnixStream::pair().unwrap();
-        (&theirs).write_all(b"never read").unwrap();
-        drop(ours);
+        let broken = || {
+            let (theirs, ours) = UnixStream::pair().unwrap();
+            (&theirs).write_all(b"never read").unwrap();
+            drop(ours);
+            Reading::new(File::from(OwnedFd::from(theirs)), None)
+        };
+        assert!(broken().fill().is_err(), "the reader finds it");
         let worker = Worker::for_tests(Outbox::new(File::open("/dev/null").unwrap()));
         let worker: &'static Worker = Box::leak(Box::new(worker));
-        let mut reading = Reading::new(File::from(OwnedFd::from(theirs)), None);
+        let mut reading = broken();
         let mut answers = VecDeque::new();
         assert!(reading.answers_for(worker, 1, &mut answers), "it lets go");
-        assert!(reading.failed.is_some());
+        assert!(reading.fill().is_err());
+        assert!(reading.fill().is_ok(), "the system does not say it again");
     }
 
     #[test]
