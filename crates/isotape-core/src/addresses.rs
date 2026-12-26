@@ -288,7 +288,7 @@ const SOON: Duration = Duration::from_millis(50);
 /// limit `process-memory`, or `process-memory-of-all` [among strangers](crate::Program::among_strangers). Without this call V8 ends the
 /// process when the system refuses it a mapping.
 ///
-/// If `most` is so high that programs cannot reach it, `count` is never asked, and neither without the feature `ptrcomp`. On macOS there is no
+/// If `most` is so high that programs cannot reach it by themselves, `count` is never asked, and neither without the feature `ptrcomp`. On macOS there is no
 /// such limit: do not call this there.
 ///
 /// ```
@@ -306,6 +306,7 @@ const SOON: Duration = Duration::from_millis(50);
 /// ```
 pub fn bound_mappings(most: usize, count: impl FnMut() -> io::Result<usize> + Send + 'static) {
     /// Three times what Linux allows by itself. By calculation 64 programs that take all of everything come to less than 150,000.
+    /// The [shared bytes](crate::SharedBytes) of the service are not in that: with thousands for each run they can be more.
     const NEVER_REACHED: usize = 200_000;
     if !cfg!(feature = "ptrcomp") || most >= NEVER_REACHED {
         return;

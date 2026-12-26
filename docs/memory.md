@@ -616,10 +616,11 @@ kept for the larger buffers it may take. It is less if `malloc` has taken much. 
 that took all they could at once stayed more than 6,000 below.
 
 - **`sysctl vm.max_map_count` says what your system allows.** Some newer ones allow a million. Programs cannot reach that,
-  so from 200,000 on isotape does not count while programs run.
+  so from 200,000 on isotape does not count while programs run. Then nothing here holds for what your service sends, see
+  below: 50 runs with 4,000 shared bytes each have 200,000 mappings, and if V8 gets no more, the process ends.
 - **With much less than 65,530** processes are replaced early, below about 40,000 with many programs even if those do
   nothing special. Below about 23,000 with 64 programs, or 8,000 with one, all runs that last a tenth of a
-  second end with `'process-memory'`. Raise it then.
+  second end with `'process-memory'`, also with `alone: true`, though it is not the program's doing. Raise it then.
 - **If the worker cannot read the limit,** as in a service of systemd with `ProcSubset=pid`, it takes it for 65,530.
 - **What your service sends counts, too:** each run maps each of its shared bytes, so 50 runs with 700 each are enough to
   have the process replaced.

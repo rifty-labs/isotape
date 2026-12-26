@@ -744,7 +744,7 @@ A small message costs the service no buffer of its own: messages are written int
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
 writing a value, a `call` or an `ended` into a buffer with room allocates nothing. From about 16 KiB on,
-room is 40 bytes more than the message needs, for a head and for the end of an `ended`: it is asked for before their exact size is known. If there is less,
+room has to be 40 bytes more than the value needs, for a head and for the end of an `ended`: it is asked for before their exact size is known. If there is less,
 the buffer doubles as any `Vec` does, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
@@ -753,7 +753,7 @@ A tenant's first run of a text in a process adds one there, with nothing to wait
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below
-64 KiB and find room in the pipe. The end of the run goes along with what is still held if it is short itself, has no more than 64 KiB of
+64 KiB and find room in the pipe. The end of the run goes along with what is still held if it is short itself, has no more than 65,524 bytes of
 memory, and finds room beside them. Else it goes alone, after them. If the program goes on
 without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
