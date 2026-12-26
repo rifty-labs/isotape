@@ -2529,6 +2529,51 @@ async function sharedHash(t: TestContext, how: "moved" | "missing" | "late" | "t
   assert.equal(hashes, 2);
 }
 
+test("a second read of the same file cannot use the worker check of its repair", time, async (t) => {
+  const { cacheDirectory, worker, service } = workerCopies(t);
+  const seed = service();
+  await seed();
+  const file = fileIn(cacheDirectory);
+  const prepare = service();
+  const copy = worker + ".copy";
+  copyFileSync(workerBinary(), copy);
+  selectWorker(worker, copy);
+  const starts = watchStarts(t);
+  const checking = Promise.withResolvers<void>();
+  const reading = Promise.withResolvers<void>();
+  const writing = Promise.withResolvers<void>();
+  const { open } = files;
+  let reads = 0;
+  let hashes = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === worker && ++hashes <= 2) {
+      checking.resolve();
+      await reading.promise;
+      rmSync(worker);
+      try {
+        return await open(path, ...more);
+      } finally {
+        selectWorker(worker, copy);
+      }
+    }
+    const handle = await open(path, ...more);
+    if (path === file && ++reads === 2) {
+      reading.resolve();
+      await writing.promise;
+    }
+    if (String(path).endsWith(".new")) writing.resolve();
+    return handle;
+  });
+  const first = prepare();
+  await checking.promise;
+  const second = prepare();
+  const [repair, result] = await Promise.all([first, second]);
+  assert.deepEqual(result, repair);
+  assert.deepEqual(await prepare(), repair);
+  assert.equal(starts.length, 1);
+  assert.equal(hashes, 3);
+});
+
 test("a failed worker hash cannot cost a returning caller its saved state", time, (t) => failedHash(t, true));
 
 test("a failed worker hash cannot keep a returning caller from saving its setup", time, (t) => failedHash(t, false));

@@ -110,10 +110,14 @@ An earlier check can see one worker and open another. If the hash fails while
 at least two callers are using that worker record, they check the worker path
 once more and retry the hash once if the identity still matches. All callers,
 including the first, get the same result. Each hash operation has one promise
-for this decision. Joining it creates no separate retry promise. A state read
-that cannot verify a worker records it in a set created only on failure. Late
-callers sharing those bytes then wait for the same repair. Ordinary warm hits
-need no worker hash, extra worker metadata or set.
+for this decision. Joining it creates no separate retry promise. Reads keep
+a reference to the 32-byte digest already computed when checking the file.
+If the worker check fails, the pending file records this digest and the count
+of completed setups in a weak map keyed by worker. This adds a map only on
+failure and a record per failed check. It needs no copy of the state or extra
+hash of the file. A caller reading the same bytes before the repair finishes
+can then wait for that repair. A different file from another pool can still
+pass its own check. Ordinary warm hits need no worker hash or extra map.
 
 With eight calls for one saved file, the first worker open saw a different
 program. Main ran one new setup. On `b940310b`, one caller ran setup and
@@ -126,6 +130,16 @@ When both opens failed, the eight callers got the same new result after one
 setup and one write. The group made three worker open attempts and ten worker
 metadata checks. Delaying the other checks gave the same results with two or
 32 callers, with one setup and one write per group.
+
+A second read can begin before the first worker check has finished. After
+two failed opens, seven of eight callers got the old result on `a60e1151`.
+Here all eight got the repair, including when another pool touched the file
+or the other callers could not check its name. Each case took one write and
+three worker opens. Including the next hit, state opens rose from three to
+four for staggered reads, four to five with a touch and nine to ten after
+a denied check. The extra open reads the repair. When another pool actually
+replaced the file during the write, the seven callers got that pool's new
+result on both versions.
 
 With eight callers returning to eight different saved setups, `cb038e1c`
 overwrote all eight. Main and this revision kept all eight. The whole group,

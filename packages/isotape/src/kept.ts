@@ -100,6 +100,8 @@ export class Keeper {
     calls: number;
     writes: number;
     completed: number;
+    /** Reads begun before a repair ended must agree on the bytes that needed it. */
+    unverified?: WeakMap<WorkerBuild, { digest: Buffer; completed: number }>;
     /** What the latest active setup is replacing. Null if the open failed. */
     replacing?: StateIdentity;
     /** Only calls in progress when we saved or recovered this file can use the result if reading it fails. */
@@ -190,7 +192,7 @@ export class Keeper {
           // check the name before opening it ourselves. An error can arrive after a repair.
           beforeError = pending.making && pending.replacing !== null ? pending.replacing : await stateIdentity(file);
         }
-        found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, order, retryRead);
+        found = miss !== null && before === miss ? miss : await this.#find(file, key, worker, order, retryRead, completed);
         // An ordinary miss or a shared failure can wait for a local repair.
         // Independent open errors alone still leave each caller to set up for itself.
         if (found !== null) waitingForRepair = true;
@@ -384,7 +386,7 @@ export class Keeper {
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
-  async #find(file: string, key: string, worker: WorkerBuild, order: number, retry: Retry): Promise<Lookup> {
+  async #find(file: string, key: string, worker: WorkerBuild, order: number, retry: Retry, completed: number): Promise<Lookup> {
     if (this.#isCancelled) return undefined;
     // Keep the original group through all attempts, even when checking the
     // name or reading a replacement also fails. Only a lone error is independent.
@@ -403,12 +405,14 @@ export class Keeper {
     // The state is closed before hashing. If the worker cannot be read, the identity of
     // the state is still known and we have not used up a retry of the state read.
     if (found.head.worker !== worker.identity) {
-      // A late caller sharing these bytes must not accept them with the hash
-      // computed for a setup that is already replacing them.
-      if (found.unverified?.has(worker)) return source.identity;
+      // The same file can be opened again, even after another pool touched it.
+      // A different state from that pool can still pass its own check.
+      const pending = this.#pending.get(file)!;
+      const failed = pending.unverified?.get(worker);
+      if (failed && completed <= failed.completed && failed.digest.equals(found.digest)) return source.identity;
       const build = this.#requestedBuild(worker, order) ?? await this.#checkedBuild(worker);
       if (build === undefined) {
-        (found.unverified ??= new Set()).add(worker);
+        (pending.unverified ??= new WeakMap()).set(worker, { digest: found.digest, completed });
         return source.identity;
       }
       if (found.head.build !== build) return source.identity;
@@ -653,7 +657,7 @@ function touch(file: FileHandle): Promise<void> {
   return file.utimes(now, now).catch(() => {});
 }
 
-async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array; unverified?: Set<WorkerBuild> } | undefined> {
+async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly head: Head; readonly state: Uint8Array; readonly digest: Buffer } | undefined> {
   const size = Number(info.size);
   if (!info.isFile() || !isPrivate(info) || size > MOST_FILE_BYTES) return undefined;
   // What is checked are the bytes in memory, which V8 gets. The file may change.
@@ -666,10 +670,11 @@ async function contents(file: FileHandle, info: BigIntStats): Promise<{ readonly
     at += bytesRead;
   }
   if (!bytes.subarray(0, MARK.length).equals(MARK)) return undefined;
-  if (!bytes.subarray(MARK.length, HASHED).equals(hash.digest())) return undefined;
+  const digest = hash.digest();
+  if (!bytes.subarray(MARK.length, HASHED).equals(digest)) return undefined;
   const end = HEAD + bytes.readUInt32LE(HASHED);
   const head: Head = JSON.parse(bytes.toString("utf8", HEAD, end));
-  return { head, state: bytes.subarray(end) };
+  return { head, state: bytes.subarray(end), digest };
 }
 
 /** Under another name until it is whole. Whether it reaches the disk before a power cut is not waited for: `read` sees it. */
