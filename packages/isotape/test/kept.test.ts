@@ -2191,6 +2191,53 @@ function workerCopies(t: TestContext) {
   return { cacheDirectory, worker, install, service };
 }
 
+test("redirecting the cache to another directory keeps each setup in its own file", time, (t) => redirectCache(t, true));
+
+test("redirecting the cache to the same directory still shares the setup", time, (t) => redirectCache(t, false));
+
+async function redirectCache(t: TestContext, different: boolean) {
+  const { cacheDirectory, service } = workerCopies(t);
+  const a = cacheDirectory + ".a";
+  const b = cacheDirectory + ".b";
+  mkdirSync(a, 0o700);
+  mkdirSync(b, 0o700);
+  symlinkSync(a, cacheDirectory);
+  const prepare = service();
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<void>();
+  const { open } = files;
+  let writing = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!writing && String(path).endsWith(".new")) {
+      writing = true;
+      held.resolve();
+      await resume.promise;
+    }
+    try {
+      return await open(path, ...more);
+    } finally {
+      if (writing && String(path).endsWith(".state")) checked.resolve();
+    }
+  });
+  const first = prepare();
+  await held.promise;
+  symlinkSync(different ? b : a + "/.", cacheDirectory + ".next");
+  renameSync(cacheDirectory + ".next", cacheDirectory);
+  const second = prepare();
+  await checked.promise;
+  resume.resolve();
+  const [one, two] = await Promise.all([first, second]);
+  fileIn(a);
+  if (different) fileIn(b);
+  else assert.deepEqual(two, one);
+  const fresh = service();
+  assert.deepEqual(await fresh(), two);
+  rmSync(cacheDirectory);
+  symlinkSync(a, cacheDirectory);
+  assert.deepEqual(await prepare(), one);
+}
+
 test("a fresh pool keeps the build verified while its first worker check was delayed", time, (t) => firstWorker(t, true));
 
 test("a fresh pool keeps the next build when overlapping worker checks finish in order", time, (t) => firstWorker(t, false));
@@ -2416,6 +2463,62 @@ async function reuseWorker(t: TestContext, pending: boolean) {
   phase = "last";
   assert.deepEqual(await prepare(), saved);
   assert.equal(opens, 2);
+}
+
+test("a failed worker hash cannot cost a returning caller its saved state", time, (t) => failedHash(t, true));
+
+test("a failed worker hash cannot keep a returning caller from saving its setup", time, (t) => failedHash(t, false));
+
+async function failedHash(t: TestContext, warm: boolean) {
+  const { worker, service } = workerCopies(t);
+  const seed = service();
+  const saved = await seed();
+  const other = readPrepareOptions({ trustedCode: "console.log('other', Math.random())" });
+  const previous = warm ? await seed(other) : undefined;
+  const prepare = service();
+  const a = worker + ".a";
+  const b = worker + ".b";
+  copyFileSync(workerBinary(), a);
+  copyFileSync(workerBinary(), b);
+  selectWorker(worker, a);
+  const { open } = files;
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let hashes = 0;
+  let returning = false;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === worker && ++hashes === 1) {
+      // The first caller saw A but opened B. Its check cannot confirm A.
+      selectWorker(worker, b);
+      const handle = await open(path, ...more);
+      held.resolve();
+      await resume.promise;
+      return handle;
+    }
+    const handle = await open(path, ...more);
+    if (returning && warm && String(path).endsWith(".state")) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        setImmediate(joined.resolve);
+      };
+    }
+    return handle;
+  });
+  const first = prepare();
+  await held.promise;
+  assert.deepEqual(await prepare(), saved);
+  selectWorker(worker, a);
+  returning = true;
+  if (!warm) watchStarts(t, () => setImmediate(joined.resolve));
+  const third = prepare(other);
+  await joined.promise;
+  resume.resolve();
+  const [, result] = await Promise.all([first, third]);
+  if (previous) assert.deepEqual(result, previous);
+  const fresh = service();
+  assert.deepEqual(await fresh(other), result);
 }
 
 test("an earlier worker hash finishing last cannot displace a newer verified build", time, async (t) => {

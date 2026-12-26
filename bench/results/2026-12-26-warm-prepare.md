@@ -18,8 +18,10 @@ another pool. The probe counted 0, 15 and 31 such checks respectively, up from z
 31 joined after the first reader updated the file times, the 32 callers used 61 metadata checks and
 14 pieces in two buffers. After another identity change a caller reads independently. A shared read
 that fails can also check for the file and retry once. The original read checks its open handle as before, now with full-size file numbers.
-Each pool with a cache adds a map, each read a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
-Equal calls share one small record until the last one ends. It counts saved or recovered files separately from
+Each pool with a cache now has three maps instead of one. The map of pending setups now tracks calls
+by the resolved file path. Two more maps track reads in progress and worker identities. Each read adds
+a record and promises for recovery and cleanup, and each hit a shallow copy of the output.
+Calls for the same file share one small record until the last one ends. It counts saved or recovered files separately from
 completed setups. A failed write prompts one fresh check for another pool's file. Repeated failed
 writes by the same worker do not each make that caller read the damaged file again.
 Only if several setups overlap does the pool allocate a set to track the earlier ones until they end.
@@ -31,6 +33,14 @@ Only a state accepted for the requested key and build has its eviction time upda
 overlapping failed writes, a late caller opened a 6.4 MB state from an older build twice and read
 14 pieces, down from four opens and 28 pieces before this correction. An intact file under the
 wrong key gave the same counts.
+
+When the cache link switched directories during a write, one call in each directory
+took two setups and left one file in each, as on main. On `cb038e1c`, the second call
+used the first directory’s result and left the second directory empty. The next call
+had to run setup again. With eight calls in the second directory, main took nine
+setups in total and this revision took two. A new link to the same directory still
+took only one setup on both versions. The lookup uses the path already built for
+the read. It needs no extra file check or map.
 
 A changed worker is checked after closing the state file. With one file descriptor free and an
 identical worker installed at a new inode, the hit succeeded. Each independent read before the first hash finishes
@@ -95,6 +105,22 @@ Switching back to the original program during the next hit kept the saved
 output on both versions. On `85718936`, each case took four opens and ran
 setup again. When the older state read finished last without a switch back,
 the newer verification still held here, with two opens and no extra setup.
+
+An earlier check can see one worker and open another. A caller returning to
+the first worker can join that check. If it fails, the callers that joined it
+check the current worker once together. If it still matches, they use any
+newer check of that worker or start one more hash. This adds a shared promise
+and a rejection handler when a caller joins a hash. A failed check with joiners
+can add one worker metadata check and one hash. Ordinary warm hits add neither.
+
+With eight callers returning to eight different saved setups, `cb038e1c`
+overwrote all eight. Main and this revision kept all eight. The whole group,
+including the two earlier callers, ran nine setups on `cb038e1c` and one
+on main and this revision. Worker metadata checks totalled 19, 11 and 12
+respectively. All three opened the program three times. A read error during
+the first check gave the same counts. Cancelling the eight callers before the
+first check ended left all eight files intact and started no setups.
+A caller returning with a new setup also saved its file for the next start.
 
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker

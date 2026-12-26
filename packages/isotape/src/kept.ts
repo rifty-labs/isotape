@@ -40,6 +40,7 @@ interface WorkerBuild {
   readonly identity: string;
   requested: number;
   hashing?: Promise<string | undefined>;
+  joined?: Promise<string | undefined>;
   value?: string;
 }
 
@@ -94,7 +95,7 @@ export class Keeper {
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
   readonly #reading = new Map<string, SharedRead>();
-  /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
+  /** Only callers of the same resolved file can use a setup saved while they check the old file. */
   readonly #pending = new Map<string, {
     calls: number;
     writes: number;
@@ -147,8 +148,8 @@ export class Keeper {
     if (!worker) this.#builds.set(identity, (worker = { identity, calls: 0, requested: 0 }));
     worker.calls++;
     this.#forgetUnused();
-    let pending = this.#pending.get(key);
-    if (pending === undefined) this.#pending.set(key, (pending = { calls: 0, writes: 0, completed: 0 }));
+    let pending = this.#pending.get(file);
+    if (pending === undefined) this.#pending.set(file, (pending = { calls: 0, writes: 0, completed: 0 }));
     pending.calls++;
     const { writes: initialWrites, completed: initialCompleted } = pending;
     let ours: Promise<string> | undefined;
@@ -251,7 +252,7 @@ export class Keeper {
       }
       // Later calls neither use nor prolong the life of the last saved state.
       if (pending.writes !== initialWrites && pending.saved && --pending.saved.remaining === 0) delete pending.saved;
-      if (--pending.calls === 0) this.#pending.delete(key);
+      if (--pending.calls === 0) this.#pending.delete(file);
       if (--worker.calls === 0) this.#forgetUnused();
     }
   }
@@ -299,7 +300,7 @@ export class Keeper {
   }
 
   async #join(reading: SharedRead, file: string, key: string, worker: WorkerBuild, retry: Retry, shareReplacement = true): Reading {
-    const pending = this.#pending.get(key)!;
+    const pending = this.#pending.get(file)!;
     reading.joinedAt ??= pending.writes;
     // One fresh caller is enough to allow the group a retry.
     if (reading.retry === "never" || retry === "once") reading.retry = retry;
@@ -350,7 +351,7 @@ export class Keeper {
     if (!isOfSystem(error) || this.#isCancelled || retry === "never") throw error;
     if (retry === "once") return read(file, key, worker);
     if (retry === "if shared" && joinedAt === undefined) throw error;
-    const pending = joinedAt === undefined ? undefined : this.#pending.get(key);
+    const pending = joinedAt === undefined ? undefined : this.#pending.get(file);
     if (pending?.writes !== joinedAt) return { failed: true, identity: undefined };
 
     // A handle identifies the file whose read failed. The name may already
@@ -450,22 +451,43 @@ export class Keeper {
     }
   }
 
+  /** A caller can return to this worker while an earlier check is reading a
+   * different file. Only the callers that joined that check share one retry. */
+  async #joinBuild(worker: WorkerBuild, hashing: Promise<string | undefined>): Promise<string | undefined> {
+    try {
+      const build = await hashing;
+      if (build !== undefined) return build;
+    } catch (error) {
+      if (!isOfSystem(error)) throw error;
+    }
+    if (this.#isCancelled || (await this.#lookAtWorker()) !== worker.identity) return undefined;
+    return worker.value ?? worker.hashing ?? this.#build(worker);
+  }
+
   /** The hash of the program file that `worker` stands for. Undefined if it is not there any more, or not worth it. */
   #build(worker: WorkerBuild): Promise<string | undefined> {
     if (this.#isCancelled) return Promise.resolve(undefined);
-    if (worker.hashing === undefined) {
-      // It stays, and the caller's context must not.
-      worker.hashing = inNoContext(() => hashOf(this.#worker, worker.identity));
-      const done = (build?: string) => {
-        delete worker.hashing;
-        if (build !== undefined) {
-          worker.value = build;
-          this.#remember(worker);
-        }
-        this.#forgetUnused();
-      };
-      worker.hashing.then(done, () => done());
+    const hashing = worker.hashing;
+    if (hashing !== undefined) {
+      if (!worker.joined) {
+        worker.joined = inNoContext(() => this.#joinBuild(worker, hashing));
+        // A failed setup can finish without ever awaiting the hash.
+        worker.joined.catch(() => {});
+      }
+      return worker.joined;
     }
+    // It stays, and the caller's context must not.
+    worker.hashing = inNoContext(() => hashOf(this.#worker, worker.identity));
+    const done = (build?: string) => {
+      delete worker.hashing;
+      delete worker.joined;
+      if (build !== undefined) {
+        worker.value = build;
+        this.#remember(worker);
+      }
+      this.#forgetUnused();
+    };
+    worker.hashing.then(done, () => done());
     return worker.hashing;
   }
 
@@ -480,7 +502,7 @@ export class Keeper {
         const repair = await this.#makeRoom(directory, HEAD + text.length + state.length, recheck ? head : undefined);
         if (this.#isCancelled) return;
         if (!repair) this.#lastSaved = await write(file, text, state);
-        const pending = this.#pending.get(head.key)!;
+        const pending = this.#pending.get(file)!;
         pending.writes++;
         // Replace the previous result even when the worker changed between setups.
         // A single caller already has the result and needs no copy.
