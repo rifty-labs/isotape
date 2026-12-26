@@ -53,7 +53,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering, fence,
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
@@ -250,7 +250,8 @@ pub(crate) struct Account {
     code: AtomicUsize,
     /// Bytes in pages for C++ halves. No part of `held`.
     pages: AtomicUsize,
-    /// [All of it](Self::working) after the last collection it was asked for, or less if it was seen to have less since.
+    /// [All of it](Self::working) after the last collection it was asked for, or less if V8 has closed pages since. What it gives
+    /// back to `malloc` does not lower it: that would be one write more for each block.
     left: AtomicUsize,
     /// Whether its collections can take long, as of the last one it was asked for.
     is_slow: AtomicBool,
@@ -430,7 +431,12 @@ impl Account {
     /// since then, another one is no use.
     fn has_to_collect(&self, held: usize) -> bool {
         let working = held + self.pages.load(Ordering::Relaxed);
-        if working <= STOP_AT || self.wants.load(Ordering::Relaxed) {
+        if working <= STOP_AT {
+            return false;
+        }
+        // See `wants`: one of the two threads sees what the other has written.
+        fence(Ordering::SeqCst);
+        if self.wants.load(Ordering::Relaxed) {
             return false;
         }
         let left = self.left.load(Ordering::Relaxed);
@@ -467,10 +473,15 @@ impl Account {
         if !self.wants.load(Ordering::Relaxed) {
             return false;
         }
+        if self.working() > STOP_AT {
+            return true;
+        }
+        self.wants.store(false, Ordering::Relaxed);
+        // The program can have passed it again meanwhile, and have found that this was said already.
+        fence(Ordering::SeqCst);
         let still = self.working() > STOP_AT;
-        if !still {
-            // If it is past that again at this very moment, it says so with the next block it takes.
-            self.wants.store(false, Ordering::Relaxed);
+        if still {
+            self.wants.store(true, Ordering::Relaxed);
         }
         still
     }
@@ -1176,7 +1187,7 @@ pub(crate) fn code_taken(bytes: usize) {
 pub(crate) fn would_fit(bytes: usize) -> bool {
     // SAFETY: as above.
     let account = unsafe { owner::get().as_ref() };
-    account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
+    account.is_none_or(|account| account.working().saturating_add(bytes) <= STOP_AT)
 }
 
 /// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
@@ -1288,8 +1299,8 @@ unsafe fn enter(owner: *const Account, address: usize, count: impl FnOnce(&Accou
 }
 
 /// V8 is about to open a page for C++ halves, see [`cpp_heap`]. If a program runs on this thread, it is one of its own. Does not return if
-/// that is too much, as for a large block of `malloc`: V8 holds no lock here but one of the isolate. For a small block that it takes just
-/// before, it holds one of the whole process, so what the program has in pages must not be what brings it past the bound for those.
+/// that is too much, as for a large block of `malloc`: V8 holds no lock here but one of the isolate. So one that takes little else is lost here,
+/// and not at a small block, for which there is [`SMALL_MORE`] and the limit that stays there.
 pub(crate) fn page_opens(start: usize, bytes: usize) {
     let owner = admit(bytes);
     if owner.is_null() || start == 0 {
@@ -1660,6 +1671,16 @@ mod tests {
         assert!(would_fit_after_the_end(100 * MIB));
         pretend_left(PROCESS_STOP_AT - 50 * MIB);
         assert!(!would_fit_after_the_end(100 * MIB));
+    }
+
+    /// Else the program would be stopped for a module or a form that it could have been refused.
+    #[test]
+    fn what_a_program_has_in_pages_is_no_room() {
+        let owner = Owner::enter(Arc::default());
+        assert!(would_fit(200 * MIB));
+        owner.0.add_page(100 * MIB);
+        assert!(would_fit(150 * MIB) && !would_fit(200 * MIB));
+        assert!(!would_fit_after_the_end(200 * MIB));
     }
 
     #[test]
