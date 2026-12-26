@@ -854,12 +854,13 @@ Whole numbers:
   Latin-1. What grows is copied into a larger place, and needs the old one and the new one at the same time: a `Map` of
   numbers has room for 4 million entries. An object, an array or a `Map` that goes on growing ends with `'memory'` too,
   if not one of its time limits comes first.
-- **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`, `normalize`,
-  `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that holds
+- **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`, `Temporal`,
+  `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that holds
   more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below: running the 9 MB
   TypeScript compiler takes 20 to 30 MiB. What can surprise you is a single very large function that runs often, one
-  array of more than about 8 million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one
-  `JSON.stringify`: see [Why did a run end with `'memory'`?](memory.md#why-did-a-run-end-with-memory)
+  array of more than about 8 million texts or objects in one `JSON.parse`, more than about 125 MB of text from one
+  `JSON.stringify`, or more than a million [objects of `Temporal`](memory.md#what-do-objects-of-temporal-take) kept at a
+  time: see [Why did a run end with `'memory'`?](memory.md#why-did-a-run-end-with-memory)
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
@@ -874,7 +875,8 @@ Whole numbers:
   figure for how far one program can pass its own limit. What holds is the [bound of the whole
   process](#a-whole-process-has-a-bound).
 - **The programs in one process share four bounds,** and one that has kept all its own limits can end for them:
-  - 2 GiB of [working memory](memory.md#what-is-working-memory). Past it, programs of the tenant who has the most at
+  - 2 GiB of [working memory](memory.md#what-is-working-memory), without [some pages for objects of
+    `Temporal`](memory.md#what-do-objects-of-temporal-take). Past it, programs of the tenant who has the most at
     that moment end with `'process-memory'` until the others fit.
   - The room for [machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB on x64 and 256 MiB on arm64. Each
     program has a part of it that nobody can take from it, 22 MiB with the default `heapMiB`, or 11 on arm64, though in
