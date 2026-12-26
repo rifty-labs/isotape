@@ -677,9 +677,14 @@ test("a process that gives back the memory of a program goes to a tenant that wa
   assert.deepEqual(ends, ["a1", "b", "a2"]);
 });
 
-for (const name of ["makes forms", "clears up"] as const) {
+for (const [name, reason] of [
+  ["makes forms", "It did not finish the compiled form of a program."],
+  ["clears up", "It did not give back the memory of a program."],
+  ["makes forms and clears up", "It did not finish the compiled form of a program, or did not give back its memory."],
+] as const) {
   test(`a process that ${name} has a minute for it`, time, async (t) => {
     const { worker, run, owner, early, late, gone } = lone(t, name);
+    const ends = t.mock.method(worker, "gone");
     const heard: unknown[] = [];
     owner.freed = (_process, _run, stays) => heard.push(stays);
     owner.back = (tenant) => heard.push(tenant);
@@ -690,6 +695,7 @@ for (const name of ["makes forms", "clears up"] as const) {
     assert.equal(worker.isEnding, true);
     await gone;
     assert.deepEqual(heard, [true, "a"]);
+    assert.deepEqual(ends.mock.calls.map(({ arguments: [why] }) => why), [`isotape ended the worker process. ${reason}`]);
   });
 }
 
