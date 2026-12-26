@@ -71,15 +71,28 @@ test("who comes under new names all the time leaves no more of them than there w
 /** One process for all, and room for five runs. */
 function shared(t: TestContext, name: string, maxProcesses = 1, more: { mostTenants?: number; maxRuns?: number; maxRunsPerTenant?: number } = {}) {
   const options = readPoolOptions({ placement: "shared-process", maxProcesses, maxRuns: 5, maxRunsPerTenant: 2 });
-  const pool = new Pool({ ...options, ...more }, starterOf(name));
+  const starter = starterOf(name);
+  const pool = new Pool({ ...options, ...more }, starter);
   const seen = watchSteps(t);
   const all = () => [...pool.state.processes];
+  let goOn = () => {};
   t.after(async () => {
+    goOn();
     const closed = pool.close(true);
     for (const process of all()) process.end();
     await closed;
     assert.deepEqual(seen.wrong, []);
   });
+  /** Until it is told to go on, the starter ends no process and starts none. */
+  const pauseStarter = () => {
+    const pid = starter.pid!;
+    process.kill(pid, "SIGSTOP");
+    goOn = () => {
+      goOn = () => {};
+      process.kill(pid, "SIGCONT");
+    };
+    return () => goOn();
+  };
   const run = (tenant: string, heapMiB?: number) => {
     const abort = new AbortController();
     const limits = { wallMs: 100_000, ...(heapMiB !== undefined && { heapMiB }) };
@@ -88,7 +101,7 @@ function shared(t: TestContext, name: string, maxProcesses = 1, more: { mostTena
     const process = () => all().find(({ runs }) => [...runs].some((run) => run.request === request));
     return { result, process, abort };
   };
-  return { all, pool, run };
+  return { all, pool, run, pauseStarter };
 }
 
 /** One hostile tenant with a new name each time ends the runs of all that share a process with it, and each of these is separated. */
@@ -349,18 +362,19 @@ test("a run that was sent nothing yet when its tenant loses a program goes to a 
 });
 
 test("the same for one whose process waits for the end of another", time, async (t) => {
-  const { all, run } = shared(t, "loses a cancelled one", 1, { mostTenants: 2 });
+  const { all, run, pauseStarter } = shared(t, "loses a cancelled one", 1, { mostTenants: 2 });
   const [first] = [run("a"), run("b")];
   await until(() => first.process()!.isReady && first.process()!.isLeaving);
   const ending = run("c").process()!;
   await until(() => ending.isReady);
+  pauseStarter();
   ending.end();
   const [second, neighbour] = [run("a"), run("neighbour")];
   const next = neighbour.process()!;
   assert.equal(second.process(), next);
-  assert.ok(all().includes(ending) && !next.isLaunched, "it has not to wait");
   first.abort.abort();
-  await until(() => second.process() !== next);
+  assert.equal((await first.result).status, "cancelled");
+  assert.ok(all().includes(ending) && !next.isLaunched, "it has not to wait");
   assert.equal(second.process()!.isForOne, true);
   assert.equal(neighbour.process(), next);
   assert.equal(next.isLeaving, false);
@@ -368,12 +382,13 @@ test("the same for one whose process waits for the end of another", time, async 
 
 // Each loss would hand it back once more, and the third time a run is rejected.
 test("a run stays in the process of its own that it got, however many programs its tenant loses at once", time, async (t) => {
-  const { all, run } = shared(t, "loses three cancelled ones", 1, { mostTenants: 2, maxRuns: 10, maxRunsPerTenant: 8 });
+  const { all, run, pauseStarter } = shared(t, "loses three cancelled ones", 1, { mostTenants: 2, maxRuns: 10, maxRunsPerTenant: 8 });
   const lost = [run("a"), run("a"), run("a")];
   run("b");
   await until(() => lost[0]!.process()!.isReady && lost[0]!.process()!.isLeaving);
   const ending = run("c").process()!;
   await until(() => ending.isReady);
+  const goOn = pauseStarter();
   ending.end();
   const next = run("a");
   let rejected: unknown;
@@ -381,6 +396,7 @@ test("a run stays in the process of its own that it got, however many programs i
   assert.ok(!next.process()!.isForOne && !next.process()!.isLaunched);
   for (const { abort } of lost) abort.abort();
   for (const { result } of lost) assert.equal((await result).status, "cancelled");
+  goOn();
   await until(() => rejected !== undefined || next.process()?.isReady === true);
   assert.equal(rejected, undefined);
   assert.equal(next.process()!.isForOne, true);
