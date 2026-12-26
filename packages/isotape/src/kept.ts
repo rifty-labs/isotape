@@ -35,6 +35,18 @@ const UNFINISHED = ".new";
 
 const NAME = /^[0-9a-f]{64}\.state(\.[0-9a-f-]{36}\.new)?$/;
 
+/** Callers that saw the same worker keep sharing its check even if the next caller sees a new one. */
+interface WorkerBuild {
+  readonly identity: string;
+  hashing?: Promise<string | undefined>;
+  value?: string;
+}
+
+/** A shared open failed even though there was no regular file to read. */
+const NO_FILE_TO_RETRY = Symbol();
+type Reading = Promise<Awaited<ReturnType<typeof read>> | typeof NO_FILE_TO_RETRY>;
+type Lookup = Prepared | string | undefined | null | typeof NO_FILE_TO_RETRY;
+
 interface Head {
   /** Of the setup. Also the name of the file, which anyone who moves files about can change. */
   readonly key: string;
@@ -53,11 +65,11 @@ export class Keeper {
   readonly #directory: string;
   readonly #worker: string;
   readonly #mostBytes: number;
-  #hashed: { readonly worker: string; readonly build: Promise<string | undefined>; value?: string } | undefined;
+  #current: WorkerBuild | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** Only while the file is being read. Each caller checks the worker it saw for itself. */
-  readonly #reading = new Map<string, { joined: boolean; retryFailure: boolean; result: ReturnType<typeof read> }>();
+  readonly #reading = new Map<string, { joined: boolean; retryFailure: boolean; result: Reading }>();
   /** Equal calls remember a setup even if it starts and finishes while they check the old file. */
   readonly #pending = new Map<string, {
     calls: number;
@@ -92,11 +104,11 @@ export class Keeper {
       this.#warn(error.cause);
     });
     if (directory === undefined) return setUp();
-    const worker = await this.#lookAtWorker();
+    const identity = await this.#lookAtWorker();
     // `setUp` will say what is wrong with it.
-    if (worker === undefined) return setUp();
-    // Keep the build we verified for this worker even if another caller sees a new worker.
-    const knownBuild = this.#hashed?.worker === worker ? this.#hashed.value : undefined;
+    if (identity === undefined) return setUp();
+    if (this.#current?.identity !== identity) this.#current = { identity };
+    const worker = this.#current;
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
     let pending = this.#pending.get(key);
@@ -105,6 +117,7 @@ export class Keeper {
     let ours: Promise<string> | undefined;
     let waited = false;
     let rechecked = false;
+    let retryShared = true;
     let failed = false;
     let miss: string | undefined | null = null;
     try {
@@ -113,10 +126,16 @@ export class Keeper {
         const retry = !failed;
         // After repeated failed writes, check the name before reading the same damaged file
         // again. A replacement by another pool still needs a full read.
-        const found: Prepared | string | undefined | null =
+        let found: Lookup =
           miss !== null && !this.#isCancelled && (await stateIdentity(file)) === miss
             ? miss
-            : await this.#find(file, key, worker, knownBuild, retry);
+            : await this.#find(file, key, worker, retryShared);
+        // If even opening a missing file failed, allow just the read after setup.
+        // Otherwise errors on the old file do not spend the retry of its replacement.
+        if (found === NO_FILE_TO_RETRY) {
+          retryShared = false;
+          found = null;
+        }
         if (found === null) failed = true;
         else if (typeof found === "object") return found;
         // A successful write can replace the file even while we check a previous repair.
@@ -134,13 +153,13 @@ export class Keeper {
         if (waited) break;
         const making = pending.making ?? pending.earlier?.values().next().value;
         if (making === undefined) break;
-        waited = (await making) === worker;
+        waited = (await making) === worker.identity;
         miss = rechecked && pending.writes === writes ? found : null;
       }
-      const made = this.#make(directory, file, key, worker, knownBuild, setUp);
+      const made = this.#make(directory, file, key, worker, setUp);
       ours = made.then(
-        () => worker,
-        () => worker,
+        () => worker.identity,
+        () => worker.identity,
       );
       // Only after a failure can several setups run at once. Any of them may finish first.
       if (pending.making !== undefined) (pending.earlier ??= new Set()).add(pending.making);
@@ -160,16 +179,16 @@ export class Keeper {
   }
 
   /** Sets up, and writes the file. */
-  async #make(directory: string, file: string, key: string, worker: string, knownBuild: string | undefined, setUp: () => Promise<Prepared>): Promise<Prepared> {
+  async #make(directory: string, file: string, key: string, worker: WorkerBuild, setUp: () => Promise<Prepared>): Promise<Prepared> {
     const settingUp = setUp();
     // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
-    const hashing = knownBuild ?? this.#build(worker);
+    const hashing = worker.value ?? this.#build(worker);
     const prepared = await settingUp;
     try {
       const build = await hashing;
       // Asked last. If somebody has installed another one, nobody knows which of the two made the state.
-      if (build !== undefined && (await this.#lookAtWorker()) === worker) {
-        await this.#write(directory, file, { key, build, worker, output: prepared.output }, prepared.bytes);
+      if (build !== undefined && (await this.#lookAtWorker()) === worker.identity) {
+        await this.#write(directory, file, { key, build, worker: worker.identity, output: prepared.output }, prepared.bytes);
       }
     } catch (error) {
       this.#warn(error);
@@ -177,23 +196,24 @@ export class Keeper {
     return prepared;
   }
 
-  async #read(file: string, key: string, worker: string, knownBuild: string | undefined, retryFailure: boolean, shareReplacement = true): ReturnType<typeof read> {
+  async #read(file: string, key: string, worker: WorkerBuild, retryFailure: boolean, shareReplacement = true): Reading {
     const reading = this.#reading.get(file);
     if (reading === undefined) {
       const current = {
         joined: false,
         retryFailure,
-        result: read(file, key, worker, knownBuild)
+        result: read(file, key, worker)
           // Retry only for the original callers. Later ones may already have a readable replacement.
           .finally(() => {
             if (this.#reading.get(file) === current) this.#reading.delete(file);
           })
-          .catch(async (error) => {
+          .catch(async (error): Reading => {
             // One transient failure should not turn a shared read into a setup for every caller.
             if (!current.joined || !current.retryFailure || !isOfSystem(error) || this.#isCancelled) throw error;
             const info = await lstat(file).catch(unlessGone);
-            if (!info?.isFile() || this.#isCancelled) throw error;
-            return read(file, key, worker, knownBuild);
+            if (!info?.isFile()) return NO_FILE_TO_RETRY;
+            if (this.#isCancelled) throw error;
+            return read(file, key, worker);
           }),
       };
       this.#reading.set(file, current);
@@ -204,29 +224,30 @@ export class Keeper {
     reading.retryFailure ||= retryFailure;
     // Another pool can replace the file while this pool still has its old handle open.
     const [shared, current] = await Promise.all([reading.result, stateIdentity(file)]);
-    if (shared?.identity === current) return shared;
+    if (shared === NO_FILE_TO_RETRY || shared?.identity === current) return shared;
     if (this.#isCancelled) return undefined;
     // A touch for eviction can change the times for many callers at once. Share the next read too.
-    if (current !== null && shareReplacement) return this.#read(file, key, worker, knownBuild, retryFailure, false);
-    return read(file, key, worker, knownBuild);
+    if (current !== null && shareReplacement) return this.#read(file, key, worker, retryFailure, false);
+    return read(file, key, worker);
   }
 
   /** On a miss, return the identity of the unusable file, undefined for no file or null for a read error. */
-  async #find(file: string, key: string, worker: string, knownBuild: string | undefined, retry: boolean): Promise<Prepared | string | undefined | null> {
+  async #find(file: string, key: string, worker: WorkerBuild, retry: boolean): Promise<Lookup> {
     if (this.#isCancelled) return undefined;
     let source;
     try {
-      source = await this.#read(file, key, worker, knownBuild, retry);
+      source = await this.#read(file, key, worker, retry);
     } catch (error) {
       if (isOfSystem(error)) return null;
       throw error;
     }
+    if (source === NO_FILE_TO_RETRY) return source;
     if (!source?.found) return source?.identity;
     const { found } = source;
     // The state is closed before hashing. If the worker cannot be read, the identity of
     // the state is still known and we have not used up a retry of the state read.
-    if (found.head.worker !== worker) {
-      let build = knownBuild;
+    if (found.head.worker !== worker.identity) {
+      let build = worker.value;
       if (build === undefined) {
         try {
           build = await this.#build(worker);
@@ -253,20 +274,20 @@ export class Keeper {
   }
 
   /** The hash of the program file that `worker` stands for. Undefined if it is not there any more, or not worth it. */
-  #build(worker: string): Promise<string | undefined> {
+  #build(worker: WorkerBuild): Promise<string | undefined> {
     if (this.#isCancelled) return Promise.resolve(undefined);
-    if (this.#hashed?.worker !== worker) {
+    if (worker.hashing === undefined) {
       // It stays, and the caller's context must not.
-      const hashed = (this.#hashed = { worker, build: inNoContext(() => hashOf(this.#worker, worker)) });
+      worker.hashing = inNoContext(() => hashOf(this.#worker, worker.identity));
       const forget = () => {
-        if (this.#hashed === hashed) this.#hashed = undefined;
+        delete worker.hashing;
       };
-      hashed.build.then((build) => {
+      worker.hashing.then((build) => {
         if (build === undefined) forget();
-        else if (this.#hashed === hashed) this.#hashed.value = build;
+        else worker.value = build;
       }, forget);
     }
-    return this.#hashed.build;
+    return worker.hashing;
   }
 
   /** One at a time, so that each sees what those before it take, and none takes away what another is writing. */
@@ -339,7 +360,7 @@ function stateIdentityOf({ dev, ino, size, mtimeNs, ctimeNs, uid, mode }: BigInt
 const READ_STATE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 /** The identity of the file actually opened, even when its contents are unusable. */
-async function read(path: string, key: string, worker: string, knownBuild: string | undefined) {
+async function read(path: string, key: string, worker: WorkerBuild) {
   const file = await open(path, READ_STATE).catch(unlessGone);
   if (file === undefined) return undefined;
   try {
@@ -348,7 +369,7 @@ async function read(path: string, key: string, worker: string, knownBuild: strin
     const found = await contents(file, info);
     if (!found || found.head.key !== key) return { identity };
     // Only a hit counts as a use. A changed worker must pass its build check first.
-    const used = found.head.worker === worker || (knownBuild !== undefined && found.head.build === knownBuild);
+    const used = found.head.worker === worker.identity || (worker.value !== undefined && found.head.build === worker.value);
     if (used) await touch(file);
     return { identity, found, used: used as boolean | Promise<void> };
   } finally {

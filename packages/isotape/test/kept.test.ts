@@ -930,6 +930,60 @@ test("one read failure does not make every caller repeat a successful setup", ti
   assert.equal(starts.length, 1);
 });
 
+test("a failed read of an old file leaves one retry for its replacement", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const request = { trustedCode: "console.log(Math.random())" };
+  (await isotape.prepare(request)).release();
+  const file = fileIn(cacheDirectory);
+  const previous = statSync(file, { bigint: true }).ino;
+  const starts = watchStarts(t);
+  let failed = false;
+  const { reads } = holdReads(t, 8, () => {
+    if (statSync(file, { bigint: true }).ino === previous) return true;
+    if (failed) return false;
+    failed = true;
+    return true;
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => isotape.prepare(request)));
+  for (const env of all) env.release();
+  assert.ok(failed);
+  assert.equal(starts.length, 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(reads(), 4, "one read and one retry for each file");
+});
+
+test("separate failed reads can still share a retry of the repaired file", time, async (t) => {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(42)" });
+  (await prepare()).release();
+  const file = fileIn(cacheDirectory);
+  const previous = statSync(file, { bigint: true }).ino;
+  const starts = watchStarts(t);
+  const { writing, proceed } = pauseWrite(t);
+  const { open: openFile } = files;
+  let missed = Promise.withResolvers<void>();
+  let attempts = 0;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path !== file) return openFile(path, ...more);
+    if (statSync(file, { bigint: true }).ino === previous) setImmediate(missed.resolve);
+    else if (++attempts > 1) return openFile(path, ...more);
+    throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+  });
+  const jobs = [prepare()];
+  await writing.promise;
+  for (let i = 0; i < 3; i++) {
+    missed = Promise.withResolvers<void>();
+    jobs.push(prepare());
+    await missed.promise;
+  }
+  proceed.resolve();
+  for (const env of await Promise.all(jobs)) env.release();
+  assert.equal(starts.length, 1);
+  assert.equal(attempts, 2);
+});
+
 test("when files can be written but never read, equal calls wait for only one setup", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory, maxProcesses: 4 });
@@ -1275,6 +1329,45 @@ test("a caller keeps the build it verified when the next worker takes its place"
   assert.equal(await prepare("three"), "set up");
   assert.equal(result, "kept");
   assert.equal(hashes, 1);
+});
+
+test("a delayed caller keeps the build another caller verified during the shared read", time, async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const move = () => {
+    copyFileSync(program, join(at, "copy"));
+    utimesSync(join(at, "copy"), 1, 1);
+    renameSync(join(at, "copy"), program);
+  };
+  move();
+  const service = start();
+  const prepare = () => get({}, () => {}, service);
+  const file = fileIn(directory);
+  const opened = watchOpens(t);
+  const read = holdFirst(t, file);
+  const { lstat } = files;
+  const joined = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    const info = await lstat(path, options);
+    if (path === file && options?.bigint) {
+      joined.resolve();
+      await resume.promise;
+    }
+    return info;
+  }) as unknown as typeof lstat);
+  const first = prepare();
+  await read.opened;
+  const late = prepare();
+  await joined.promise;
+  read.resume();
+  assert.equal(await first, "kept");
+  move();
+  assert.equal(await prepare(), "kept");
+  resume.resolve();
+  assert.equal(await late, "kept");
+  assert.equal(await prepare(), "kept");
+  assert.equal(opened.filter((path) => path === program).length, 2);
 });
 
 test("a worker read error leaves the state read retry available after repair", time, async (t) => {

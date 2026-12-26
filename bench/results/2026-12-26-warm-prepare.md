@@ -41,10 +41,20 @@ each. Both versions read the state 32 times and the program once. When checking 
 for one caller, the other caller could still use the shared state. The two callers together took
 two state opens, down from three before this correction.
 
+Callers that saw the same worker share a record of its identity and, when needed, its hash.
+A delayed caller can use a check that finished while it waited. Moving an identical worker twice
+during four hits took two program opens, down from five and one extra setup on `db473078`.
 A caller keeps the build it already verified. When another worker replaced a moved worker during
 a hit, that hit kept the saved output and the program took one open instead of four. A worker
 read error followed by an error reading the repaired state took one setup for four callers,
 down from four. The worker error leaves the retry of the state read available.
+
+With an unreadable state and one transient failure opening its replacement, eight callers got one
+setup and one output, down from eight of each on `db473078`. That took four state opens instead
+of three when the calls shared the old read, and ten instead of nine when they arrived separately.
+For each group the extra open was one retry of the replacement. With all state opens failing
+even before a file exists, six synchronized callers still made only two attempts in total.
+
 Each caller still checks the directory and the worker. A warm hit starts no setup and sends no messages to V8.
 If the header is large, each environment can still copy its state to let go of the header.
 
