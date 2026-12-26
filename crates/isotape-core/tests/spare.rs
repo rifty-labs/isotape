@@ -638,6 +638,8 @@ scenes! {
 
     /// The end of the first run takes only what was made before it.
     fn the_end_of_the_first_run_leaves_an_isolate_that_was_made_later() {
+        // A call comes a moment before its program waits, and until then that needs a processor.
+        keep_a_spare_beside(100);
         warm_up().unwrap();
         assert!(has_spare());
         let (first, called) = waits(program(WAITS));
@@ -690,6 +692,10 @@ scenes! {
         load_ahead(&state, &small()).unwrap();
         warm_up().unwrap();
         assert!(has_spare());
+        // It warms up in one of its own then, beside this. That must not count as the run's.
+        while sums()[..2] != [1, 1] {
+            std::thread::yield_now();
+        }
         let first = program("export default one").snapshot(&state).keep_ready(KeepReady::Everything);
         assert_eq!(cost(first).1, FOUND_ONE);
     }
