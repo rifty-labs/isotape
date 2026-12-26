@@ -3985,8 +3985,6 @@ pub(crate) mod tests {
             in_an_isolate(&its, |scope| {
                 evaluate(scope, MAKE);
                 ONCE_IT_WAITS.set(Some(Box::new(move || {
-                    // V8 collects its garbage a last time here. It would go on in a moment, and does not in this test.
-                    crate::to_stop::tests::is_nobodys();
                     fills.send(()).unwrap();
                     goes.recv().unwrap();
                     others.into_iter().for_each(Other::goes);

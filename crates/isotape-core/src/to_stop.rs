@@ -215,12 +215,6 @@ pub(crate) mod tests {
         assert!(takes(slot, u32::MAX));
     }
 
-    /// For a program that a test keeps from going on in the middle of its turn.
-    #[cfg(feature = "ptrcomp")]
-    pub(crate) fn is_nobodys() {
-        TURN.store(0, Ordering::Relaxed);
-    }
-
     /// Whoever comes by when a turn is over does not go before those that wait.
     #[test]
     fn a_turn_goes_to_whoever_is_first_in_the_line() {

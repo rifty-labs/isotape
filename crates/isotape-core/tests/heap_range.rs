@@ -2621,6 +2621,34 @@ scenes! {
         assert_eq!(neighbour.end_for_good(), ended("540"));
     }
 
+    /// V8 does not look for a stop in this loop, and all the rest is free. The program keeps what it takes, and gets no more of it than its turn
+    /// gives.
+    fn who_goes_on_growing_after_the_stop_gets_no_more_than_its_turn_gives() {
+        let before = isotape_core::heap_range().1;
+        let hostile = Actor::of(program(64 * MIB, "const all = [];
+            const take = turns => { for (let i = 0; i < turns; i++) all.push(new Array(35_000).fill(1.5)) };
+            for (let i = 0; i < 20; i++) { take(50); all.length = 0 }
+            take(1e9)").among_strangers());
+        let is_over = AtomicBool::new(false);
+        let most = std::thread::scope(|threads| {
+            let watches = threads.spawn(|| {
+                let mut most = 0;
+                while !is_over.load(Ordering::Relaxed) {
+                    most = most.max(isotape_core::heap_range().1);
+                    std::thread::yield_now();
+                }
+                most
+            });
+            let end = hostile.end_for_good();
+            is_over.store(true, Ordering::Relaxed);
+            assert_eq!(end.outcome, "memory");
+            watches.join().unwrap()
+        });
+        let took = (most - before) / MIB;
+        // Its share, its turn, and what V8 opens for itself.
+        assert!(took <= 112 + 256 + 32, "{took} MiB");
+    }
+
     /// An array that grows needs its next size in one piece while the old one is there: 113 MiB beside 76 here, and the
     /// share has 176.
     fn an_array_that_grows_past_the_share_keeps_the_thread() {
