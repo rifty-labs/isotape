@@ -398,8 +398,9 @@ never given back, also when the memory is, but for what V8's own blocks of more 
 many with little memory in them. Without a rule the process would crash when the last ones are gone. **In
 `'shared-process'` one tenant can use them up for all.** What that costs the others, step by step:
 
-- *When half of them are taken,* the process takes no more runs and is replaced. Those inside go on. The others lose
-  the start of a process, as [before the bound](#by-the-memory-of-the-process).
+- *When half of them are taken,* the process takes no more runs and is replaced, also if only the buffers of a [prepared
+  environment](api.md#prepared-environment) would take more than is left of that half. Those inside go on. The others
+  lose the start of a process, as [before the bound](#by-the-memory-of-the-process).
 - *From then on* each program there has an equal part of the next 4 GiB, with eight at once 512 MiB. One that has used
   up its part gets a `RangeError` for each new buffer of up to 960 KiB until it ends. **No buffer of a program counts for
   another,** so an honest one notices only if it takes more than its part of new addresses in the time it has left, or
@@ -414,8 +415,10 @@ In the default placement a tenant can do all this only to itself.
 each program its equal part of that, with eight at once 192. **What each program can have for certain is 64,** whatever
 the others have: one that was there first can keep more than its part until it ends. The buffers of a [prepared
 environment](api.md#prepared-environment) are never refused, so runs that begin from one with hundreds of large buffers
-can have more than their part, too. When there is no room for them, the process is replaced, and no tenant is separated
-for it.
+can have more than their part, too. When others have so many that there is no room for them, such a run goes to another
+process, as [for room in the heaps](#for-room-in-the-heaps-because-of-a-program-that-goes-on). It waits only for programs
+that had ended before it came. So one program that holds all 1,536 can cost each run from an environment with large
+buffers that way, for as long as it goes on.
 
 ### By working memory, machine code or heaps
 

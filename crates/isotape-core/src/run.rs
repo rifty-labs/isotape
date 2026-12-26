@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use isotape_protocol::{DecodeError, EncodeError, Ended, Outcome, Violation};
 
-use crate::addresses::ForAState;
+use crate::addresses::{ForAState, Short};
 use crate::clock::{self, Clock};
 use crate::codec::{self, NoRoom};
 use crate::control::{Control, Finish, GivenUp, Grace, Late, News, Stop};
@@ -646,12 +646,13 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
                         return false;
                     }
                 }
-                let Some(for_buffers) = Snapshot::room_for_buffers(program.snapshot.as_ref())
-                else {
-                    // Another process has room for them.
-                    running.wear_out(0);
-                    running.end_unstarted(Outcome::NotBegun);
-                    return false;
+                let state = program.snapshot.as_ref();
+                let for_buffers = match room_for_buffers(state, &running, &share) {
+                    Ok(room) => room,
+                    Err(outcome) => {
+                        running.end_unstarted(outcome);
+                        return false;
+                    }
                 };
                 let Some(room) = Room::make(&share, is_cancelled) else {
                     running.end_unstarted(Outcome::NotBegun);
@@ -697,6 +698,36 @@ fn on_thread(job: Job, mut spare: Option<Spare>) -> Option<Reserved> {
         return None;
     }
     spare::reserve(snapshot.as_ref())
+}
+
+/// Room for the buffers of its state, or how the run ends: another process has room for them.
+fn room_for_buffers(
+    state: Option<&Snapshot>,
+    running: &Running,
+    share: &Share,
+) -> Result<ForAState, Outcome<'static>> {
+    let is_cancelled = || running.control.is_stopped();
+    let mut one_goes_on = None;
+    loop {
+        match (Snapshot::room_for_buffers(state), one_goes_on) {
+            (Ok(room), _) => return Ok(room),
+            // That one has them, and they come back with it: nothing is wrong with the process.
+            (Err(Short::Mappings), Some(true)) => return Err(Outcome::NoRoom),
+            (Err(Short::Mappings), None) => {}
+            (Err(Short::Addresses), _) | (Err(Short::Mappings), Some(false)) => {
+                running.wear_out(0);
+                return Err(Outcome::NotBegun);
+            }
+        }
+        // First what no run needs, and what is about to come back.
+        spare::let_go();
+        if !heap::wait_until_the_spare_is_gone(heap::For::ARunToBegin) {
+            heap::wait_until_it_is_said(is_cancelled);
+            return Err(Outcome::NotBegun);
+        }
+        one_goes_on =
+            Some(heap::wait_for_those_that_ended(share, is_cancelled).ok_or(Outcome::NotBegun)?);
+    }
 }
 
 /// Tells the service if programs that are gone have left too much. If `nothing_begins`, it has been told when this returns,

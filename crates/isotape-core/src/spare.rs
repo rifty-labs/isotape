@@ -786,7 +786,7 @@ impl Spare {
             room = take_room();
         }
         let room = room?;
-        let for_buffers = Snapshot::room_for_buffers(snapshot.as_ref())?;
+        let for_buffers = Snapshot::room_for_buffers(snapshot.as_ref()).ok()?;
         let pieces = is_from_a_state.then(heap::Pieces::note);
         let fills = snapshot.as_ref().map(Snapshot::fills);
         let ahead = fills.map(process::Ahead::new);
@@ -1086,6 +1086,19 @@ pub(crate) mod tests {
         assert!(lock().next.is_none());
     }
 
+    /// Returns when it is there. It stays when a run comes that it does not fit, like one that was made after a run.
+    #[cfg(feature = "ptrcomp")]
+    pub(crate) fn load_ahead_now(state: &Snapshot) {
+        keep_a_spare(|_| std::process::abort());
+        // As if the process had just begun.
+        lock().is_new = true;
+        load_ahead(state, &Limits::default()).unwrap();
+        while !has_spare() || lock().place == Place::Making {
+            std::thread::yield_now();
+        }
+        lock().is_for_the_first = false;
+    }
+
     /// Ahead of a run, and for one.
     #[cfg(feature = "ptrcomp")]
     #[test]
@@ -1094,17 +1107,12 @@ pub(crate) mod tests {
         if !is_alone("spare::tests::addresses_stay_promised_until_the_state_is_loaded") {
             return;
         }
-        keep_a_spare(|_| std::process::abort());
         let state = crate::snapshot::tests::stored("globalThis.bytes = Uint8Array.of(1, 2, 3)");
         let loaded = || LOADED.each_ref().map(|count| count.load(Ordering::Relaxed));
         // Without those of the setup.
         let before = loaded();
         let since = || [loaded()[0] - before[0], loaded()[1] - before[1]];
-        lock().is_new = true;
-        load_ahead(&state, &Limits::default()).unwrap();
-        while !has_spare() || lock().place == Place::Making {
-            std::thread::yield_now();
-        }
+        load_ahead_now(&state);
         assert_eq!(since(), [0, 1]);
         // It is for a run with other limits, so this one loads its own.
         let limits = Limits {

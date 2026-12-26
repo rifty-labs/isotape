@@ -580,12 +580,12 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   only three fit where four would. `buffersMiB` does not count that, but [the whole
   process](api.md#a-whole-process-has-a-bound) does: it has 512 MiB for this and all else that no limit knows. If a
   program keeps very many of them, take one large buffer and cut it into parts.
-- **There are limits for the addresses they take, too.** An honest program reaches them only with a very high
-  `buffersMiB`. Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the
+- **There are limits for the addresses they take, too.** An honest program rarely reaches
+  them. Buffers of up to 960 KiB, 8 bytes less to be exact, lie among V8's own blocks. When those and the
   buffers have taken 8 GiB of addresses in a process, each program there gets an equal part of the next 4 GiB, and then
   no new buffer of that size. What buffers have taken stays taken, also when they are gone. Larger ones have addresses
-  of their own and give them back. A program can have 1,536 of them at a time. If others run in the same process, it can
-  have its equal part of that, and 64 in any case. For one more it gets the same `RangeError`. The buffers of a prepared
+  of their own and give them back. A program can have 1,536 of them at a time. If others run in the same process, it can have its
+  equal part of that, and 64 in any case. For one more it gets the same `RangeError`. The buffers of a prepared
   environment count too, but are never refused: if there is no room for them, the run begins in another process. What
   that means [for neighbours](neighbours.md#by-the-addresses-for-buffers). Resizable buffers and WebAssembly memories do
   not count here.
@@ -594,7 +594,10 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
 programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings, often 65,530 on Linux,
 holds too: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three, and `malloc` about
 37,000 when the programs have taken all they get from it. In our test 16 programs that took all the buffers, memories and
-modules they could came to 44,963 with that. With far more at once they could reach the limit, and then the process ends.
+modules they could came to 44,963 with that. Two things come on top, by calculation. V8's own blocks can take `malloc` to
+13 GiB before all programs stop: 3,000 more. And each hole that garbage leaves in a heap has up to two, which is 14,000 at
+most for all heaps of a process. That makes 62,000. With far more programs at once they could reach the limit, and then the
+process ends.
 
 ## What is working memory?
 

@@ -466,7 +466,7 @@ mod pool {
 
     /// `kPoolMaxSize` in `partition_alloc_public_constants.h`.
     pub(crate) const POOL: usize = 16 << 30;
-    /// `kSuperPageSize` in `partition_alloc_constants.h`.
+    /// `kSuperPageSize` in `partition_alloc_public_constants.h`.
     pub(crate) const PIECE: usize = 2 << 20;
     /// `kMaxBucketSize` in `bucket_lookup.h`, without the 8 bytes that PartitionAlloc has in each block for itself.
     pub(crate) const LARGEST_BLOCK: usize = 960 * 1024 - 8;

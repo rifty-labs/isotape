@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use isotape_protocol::Violation;
 
-use crate::addresses::{self, ForAState};
+use crate::addresses::{self, ForAState, Short};
 use crate::allocator::{self, Budget, Measured};
 use crate::heap::{self, Claim, Held};
 use crate::limits::Limits;
@@ -130,8 +130,8 @@ impl Snapshot {
         (needs.held.bytes).saturating_add(needs.array_buffer_bytes)
     }
 
-    /// To hold until it is loaded. `None` if the process has too little room for its buffers.
-    pub(crate) fn room_for_buffers(state: Option<&Self>) -> Option<ForAState> {
+    /// To hold until it is loaded, if the process has room for its buffers.
+    pub(crate) fn room_for_buffers(state: Option<&Self>) -> Result<ForAState, Short> {
         ForAState::take(state.map_or_else(Default::default, |state| state.needs().for_buffers))
     }
 
@@ -190,6 +190,8 @@ impl Snapshot {
             named: None,
         };
         snapshot.set_needs(snapshot.load()?);
+        // Else the empty program would be sent back, without a reason.
+        Self::room_for_buffers(Some(&snapshot)).map_err(|_| USED_UP)?;
         snapshot.prove_needs()?;
         Ok(snapshot.state)
     }
@@ -305,10 +307,7 @@ impl Snapshot {
             .map_err(|error| error.to_string())?
             .take(&account, || false, || ())
             // It is alone in its process.
-            .map_err(|_| {
-                "The process of the setup takes no more programs, so nothing could be started from what the setup left. It has \
-                 used too much memory, or more than 8 GiB of addresses for buffers. Let the setup do less at once."
-            })?;
+            .map_err(|_| USED_UP)?;
         let _inside = share.enter();
         let mut isolate = counts::isolate_from_a_state(params);
         // Only now, as for a run. The buffers come with the context.
@@ -428,6 +427,9 @@ fn build_with(format: &str, names: &[&str], flags: &[&str]) -> [u8; 16] {
     mark
 }
 
+const USED_UP: &str = "The process of the setup takes no more programs, so nothing could be started from what the setup left. It has \
+     used too much memory, or more than 8 GiB of addresses for buffers. Let the setup do less at once.";
+
 const DOES_NOT_RUN: &str = "An empty program does not run from what the setup left";
 
 /// Of a run whose outlet is a [`Proof`], when its thread is done with it: that says the end first, and takes
@@ -527,6 +529,25 @@ pub(crate) mod tests {
         addresses::tests::pretend(addresses::NO_MORE_BUFFERS);
         assert!(addresses::allocate(&addresses::Taken::default(), 1, false).is_null());
         assert_eq!(state.load().unwrap().array_buffer_bytes, 3);
+    }
+
+    /// The setup itself has made so many buffers.
+    #[cfg(feature = "ptrcomp")]
+    #[test]
+    fn a_setup_that_leaves_no_addresses_hears_why() {
+        if !is_alone("snapshot::tests::a_setup_that_leaves_no_addresses_hears_why") {
+            return;
+        }
+        addresses::tests::pretend(addresses::NO_MORE_RUNS - 48 * MIB);
+        let ended = end_of_setup(
+            "globalThis.all = Array.from({ length: 24 }, () => new Uint8Array(640 << 10))",
+        );
+        assert_eq!(ended[0], 7);
+        let why = String::from_utf8_lossy(&ended);
+        assert!(
+            why.contains("more than 8 GiB of addresses for buffers"),
+            "{why}"
+        );
     }
 
     /// V8 has far more for each than its bytes.

@@ -86,7 +86,7 @@ string, or `2` and a double. The outcomes:
 | 6 | environment | varint length, the state | `prepare` |
 | 7 | cannot be kept | a text: what the setup left | `prepare` |
 | 8 | not begun | nothing of it has begun or will | both, after `leaving` or `worn-out` |
-| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs, or have left it in pieces that are too small | run, if there was another one in the process while it was |
+| 9 | no room | nothing of it has begun or will: programs that go on there have the heap it needs, or have left it in pieces that are too small, or they have so many large buffers that there is no room for those of its environment | run, if there was another one in the process while it was |
 
 **Start and end.** Both sides send `hello` first, but a worker that cannot run programs `unavailable`; the service need not wait for the worker's before it
 sends more. To one with `--ahead` it sends nothing before that: its runs may go to another process if it is never up,
@@ -153,6 +153,9 @@ for that program. The worker begins each run whose share is free and that finds 
 - If there is room, but no free piece of the 4 GiB is as large as the run's `heapMiB`, or 1 GiB if that is less, and 256 KiB more, the run
   ends as "no room" at once. It waits for that only while the isolate made ahead is on its way out, 250 ms at most, and for the isolates of runs that had ended before, as above. Once no other isolate of a run is
   there it begins all the same.
+- If its environment has more large buffers than there is room for beside those of others, the isolate made ahead goes, and the run waits
+  for the isolates of runs that had ended before, as above. Then it ends as "no room" if a program goes on. If none does, the process
+  has lost count, and says `worn-out`.
 
 Once a run was read, no program there gets more than its share if that is in the way of the run. The service gives the run to
 another process, see [there](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on). As long as a run goes on that was there then, later runs go to the one that said "no room" only if there is no other, but they do
@@ -220,7 +223,7 @@ The worker also sends `worn-out` for the memory of the whole process, see [its b
 and in any case just before it stops all its runs because it is past it. With `--shared-process` these then end at limit `5`. The service gives each run of
 a tenant that ever had one there a process of its own for a while, see [there](neighbours.md#by-the-memory-of-the-process).
 When [the addresses for buffers](neighbours.md#by-the-addresses-for-buffers) get short, `worn-out` comes without a tenant in every placement, once: when half of them
-are taken, or when a prepared environment has no room for its buffers. If the worker then has to stop all runs, they end at limit `5`.
+are taken, or when what is left of that half has no room for the buffers of a prepared environment. If the worker then has to stop all runs, they end at limit `4`, or `5` with `--shared-process`.
 
 `worn-out` names a tenant by its number in `start`: the one whose programs have left the most of what is too much, all
 of them together. It may have no program there any more, and the last bit may be another one's. 0 is no tenant: it comes for
@@ -256,13 +259,13 @@ read.
 program may have been there. The worker ends loudly if a `prepare` comes after anything but `hello`, or anything
 but `cancel` comes after it. The service starts a process for each `prepare` and ends it after the `ended`.
 
-**A state** is 48 bytes of isotape's, then V8's. The 48 are the 8 bytes `isotape\0`; 8 that stand for the version
-of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and four
-numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, and the addresses
-that takes. V8 believes every byte of its part. So the service
+**A state** is 64 bytes of isotape's, then V8's. The 64 are the 8 bytes `isotape\0`; 8 that stand for the version
+of isotape and of this format, for V8, how it was built and its flags, and for the native functions a state can refer to; and six
+numbers of 8 bytes: what loading it takes of the heap and in `ArrayBuffer`s, what the heap has then, the addresses
+that takes, the addresses its buffers take from `malloc`, and how many of them have a mapping of their own. V8 believes every byte of its part. So the service
 sends only what came as outcome 6 from a process it had started for that `prepare`, now or, with `cacheDirectory`,
 before it was started again: from a file that only its user can write, in a directory that only its user can change,
-checked as a whole in memory. Nothing in its API takes such bytes or gives them out. The 48 bytes find a mistake, such
+checked as a whole in memory. Nothing in its API takes such bytes or gives them out. The 64 bytes find a mistake, such
 as a worker that was replaced while the service ran. They are no protection.
 
 **Order.** Frames of different messages may take turns, with three rules for the writer:
@@ -720,7 +723,7 @@ On top of that:
   that goes along. Both only up to 4096 bytes.
 - **An answer that waits in the service** is copied once more if the buffer it was written into is more than an eighth
   longer: a small one, which shares its buffer with others, and a large one whose buffer grew beyond it.
-- **A state**, in the setup's process: V8's own bytes → one buffer with the 48 bytes in front → `ended`. The service
+- **A state**, in the setup's process: V8's own bytes → one buffer with the 64 bytes in front → `ended`. The service
   keeps the body it read and writes from it to each process. In the worker the body it read is the state: ordinary
   memory that nobody writes to, cut to its length if it grew beyond, which can copy it once more. V8 reads it anew
   for each isolate.
