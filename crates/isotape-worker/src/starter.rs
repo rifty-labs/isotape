@@ -2,6 +2,9 @@
 //! tables of its whole memory for each start. This process is small, so it is quick. It runs no program of a
 //! guest, does not start V8, and is given nothing to read but the orders below. docs/protocol.md, "The starter".
 
+#[cfg(target_os = "linux")]
+#[path = "starter/seat.rs"]
+mod seat;
 #[cfg_attr(target_os = "macos", path = "starter/macos.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "starter/linux.rs")]
 mod system;
@@ -16,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -155,7 +158,7 @@ struct Starter {
     /// The process that has started this one.
     service_id: u32,
     /// Those that have not ended, or whose end was not looked at. So the system gives their ids to nobody else.
-    workers: HashMap<u32, Child>,
+    workers: HashMap<u32, Process>,
     /// Those that the system had no room for yet, in the order of the service.
     waiting: VecDeque<Order>,
     /// More than this no worker needs, so one that has more is not ours any longer.
@@ -164,6 +167,9 @@ struct Starter {
     first_to_end: Option<system::FirstToEnd>,
     /// A group for each worker, by which the kernel bounds it. None where the system lets this process make none.
     groups: Option<system::WorkerGroups>,
+    /// The next worker, which is in its group already.
+    #[cfg(target_os = "linux")]
+    seat: Option<seat::Seat>,
     /// The most bytes a worker may have while the machine is short of memory. None as long as the system has not said.
     most_memory: Option<u64>,
     /// What says whether it is, if not the system.
@@ -209,14 +215,68 @@ enum NotShown {
 /// To start a worker.
 struct Order {
     number: u32,
-    options: &'static [&'static str],
+    /// Which of [`OPTIONS`] it gets.
+    sort: u8,
     file: Option<File>,
     /// How often this process has looked at the workers since it could not follow it.
     looks: u32,
 }
 
 /// A worker, and the service's ends of its pipes.
-type Started = (Child, [OwnedFd; 3]);
+type Started = (Process, [OwnedFd; 3]);
+
+/// That, the group it is in, and why it got none of its own.
+type InGroup = (
+    io::Result<Started>,
+    Option<system::Place>,
+    Option<io::Error>,
+);
+
+/// A child of this one. Nobody else can have its number before its end was looked at, so nothing here hits another.
+struct Process {
+    id: u32,
+    ended: Option<ExitStatus>,
+}
+
+impl Process {
+    fn new(id: u32) -> Self {
+        Self { id, ended: None }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.wait_with(libc::WNOHANG)
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        while self.wait_with(0)?.is_none() {}
+        Ok(())
+    }
+
+    fn wait_with(&mut self, how: libc::c_int) -> io::Result<Option<ExitStatus>> {
+        while self.ended.is_none() {
+            let mut status = 0;
+            // SAFETY: the call fills `status`.
+            match unsafe { libc::waitpid(self.id as i32, &raw mut status, how) } {
+                0 => break,
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+                _ => self.ended = Some(ExitStatus::from_raw(status)),
+            }
+        }
+        Ok(self.ended)
+    }
+
+    fn kill(&mut self) {
+        if self.ended.is_none() {
+            // SAFETY: the call takes two numbers. It may have ended just now, and nothing else can go wrong with a child.
+            unsafe { libc::kill(self.id as i32, libc::SIGKILL) };
+        }
+    }
+}
 
 impl Starter {
     fn new(
@@ -235,6 +295,8 @@ impl Starter {
             most_threads,
             first_to_end: None,
             groups: None,
+            #[cfg(target_os = "linux")]
+            seat: None,
             most_memory: None,
             level,
             held: HashMap::new(),
@@ -331,6 +393,11 @@ impl Starter {
         let mut buffer = [0; 4096];
         let mut length = 0;
         loop {
+            // While nobody waits. If there is no room for it now, there may be at the next start.
+            #[cfg(target_os = "linux")]
+            if self.seat.is_none() {
+                self.seat = self.new_seat()?.and_then(Result::ok);
+            }
             let ready = wait(
                 [orders.as_fd(), self.service.as_fd(), ended.as_fd()],
                 self.looks_again_in(),
@@ -413,7 +480,7 @@ impl Starter {
             if self.killed_here.contains(&number) {
                 continue;
             }
-            let held = match system::held_by(worker.id()) {
+            let held = match system::held_by(worker.id) {
                 Ok(held) => held,
                 // It has ended.
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
@@ -424,7 +491,7 @@ impl Starter {
                 }
             };
             if held.threads > self.most_threads {
-                kill(worker);
+                worker.kill();
                 self.killed_here.insert(number);
                 self.out_of_control
                     .insert(number, ("threads", held.threads));
@@ -433,7 +500,7 @@ impl Starter {
             // An honest one ends with its first thread, which reads the orders of the service to the end and leaves by `_exit`.
             // In one that a program has taken over the others may go on, and then nothing says here what memory they have.
             if held.is_headless {
-                kill(worker);
+                worker.kill();
                 self.killed_here.insert(number);
                 self.out_of_control
                     .insert(number, ("headless", held.threads));
@@ -448,7 +515,7 @@ impl Starter {
             }
             match system::is_short_of_memory(self.level.as_deref()) {
                 Ok(true) => {
-                    kill(worker);
+                    worker.kill();
                     self.killed_here.insert(number);
                     self.out_of_control.insert(number, ("memory", bytes));
                 }
@@ -488,9 +555,10 @@ impl Starter {
             self.killed.push(number);
             return self.tell_killed();
         }
-        let Some(options) = OPTIONS.get((what - 1) as usize) else {
+        let sort = what - 1;
+        if OPTIONS.get(sort as usize).is_none() {
             return Err(format!("there is no order {what}"));
-        };
+        }
         let mut waiting = self.waiting.iter();
         if self.workers.contains_key(&number) || waiting.any(|order| order.number == number) {
             return Err(format!("worker {number} was started already"));
@@ -502,7 +570,7 @@ impl Starter {
             .flatten();
         let order = Order {
             number,
-            options,
+            sort: sort as u8,
             file,
             looks: 0,
         };
@@ -553,7 +621,7 @@ impl Starter {
     fn follow(&mut self, order: Order) -> Result<Option<Order>, String> {
         let Order {
             number,
-            options,
+            sort,
             ref file,
             ..
         } = order;
@@ -570,21 +638,12 @@ impl Starter {
         } else {
             system::Checker::start(self.checker.as_deref())
         };
-        let begun = (self.first_to_end.as_ref()).map_or(Ok(()), system::FirstToEnd::begin);
-        let (spawned, place, no_group) = self.spawn_in_group(options, file.as_ref());
-        let ended = (self.first_to_end.as_ref()).map_or(Ok(()), system::FirstToEnd::end);
-        // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
-        if let Err(error) = begun.and(ended) {
-            self.tell_gap("end-first", &error)?;
-        }
+        let (spawned, place, no_group) = self.start_in_group(sort, file.as_ref())?;
         if let Some(error) = no_group {
             self.tell_gap("group", &error)?;
         }
         if let (Some(groups), Some(place)) = (&mut self.groups, place) {
-            match &spawned {
-                Ok(_) => groups.started(number, place),
-                Err(_) => groups.give_back(place),
-            }
+            groups.started(number, place);
             // While it gets ready. It may be about to take all it can, and what is left has changed since the last look.
             if let Err(error) = self.bound_groups() {
                 self.cannot_look(&error)?;
@@ -595,14 +654,14 @@ impl Starter {
         match spawned {
             Ok((mut worker, _)) if !matches!(is_shown, Ok(true)) => {
                 // It is in no list yet, and the service has not heard of it. The end comes at once.
-                kill(&mut worker);
+                worker.kill();
                 let _ = worker.wait();
                 is_shown.map(|_| Some(order))
             }
             Ok((worker, ends)) => {
                 let mut message = format!(
                     r#"{{"started":{number},"pid":{},"file":{}}}"#,
-                    worker.id(),
+                    worker.id,
                     file.is_some()
                 );
                 message.push('\n');
@@ -643,77 +702,134 @@ impl Starter {
     }
 
     /// Starts a worker in a group of its own if there can be one, and says why if not. In any case it starts.
-    fn spawn_in_group(
-        &mut self,
-        options: &[&str],
-        file: Option<&File>,
-    ) -> (
-        io::Result<Started>,
-        Option<system::Place>,
-        Option<io::Error>,
-    ) {
-        let (place, no_group) = match self.groups.as_mut().map(system::WorkerGroups::next) {
-            None => (None, None),
-            Some(Ok((place, no_group))) => (Some(place), no_group),
-            Some(Err(error)) => (None, Some(error)),
+    #[cfg(target_os = "linux")]
+    fn start_in_group(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
+        let (ours, theirs) = match pipes() {
+            Ok(pipes) => pipes,
+            Err(error) => return Ok((Err(error), None, None)),
         };
-        let entry = place.as_ref().map(|place| &place.entry);
-        match self.spawn(options, file, entry) {
-            // Whether the group or the program is at fault shows without the first.
-            Err(error) if entry.is_some() && error.raw_os_error() != Some(libc::EAGAIN) => {
-                let spawned = self.spawn(options, file, None);
-                let no_group = spawned.is_ok().then_some(error);
-                if let (Some(groups), Some(place)) = (&mut self.groups, place) {
-                    groups.give_back(place);
+        let mut is_first = true;
+        let no_group = loop {
+            let mut seat = match self.take_seat()? {
+                None => break None,
+                Some(Ok(seat)) => seat,
+                Some(Err(error)) if error.raw_os_error() == Some(libc::EAGAIN) => {
+                    return Ok((Err(error), None, None));
                 }
-                (spawned, None, no_group)
+                Some(Err(error)) => break Some(error),
+            };
+            let no_group = seat.no_group.take();
+            let pipes = theirs.each_ref().map(OwnedFd::as_fd);
+            let (worker, place) = seat.take(sort, pipes, file.map(File::as_fd));
+            let error = match worker {
+                Ok(worker) => return Ok((Ok((worker, ours)), Some(place), no_group)),
+                Err(error) => error,
+            };
+            self.give_back(place);
+            // Somebody has just killed it.
+            let is_gone = [io::ErrorKind::ConnectionReset, io::ErrorKind::BrokenPipe];
+            if !is_first || !is_gone.contains(&error.kind()) {
+                break Some(error);
             }
-            spawned => (spawned, place, no_group),
+            is_first = false;
+        };
+        // Whether the group or the program is at fault shows without the first.
+        let started = self.among_first_to_end(|starter| starter.start(sort, file))?;
+        let no_group = no_group.filter(|_| started.is_ok());
+        Ok((started, None, no_group))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_in_group(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
+        let started = self.among_first_to_end(|starter| starter.start(sort, file))?;
+        Ok((started, None, None))
+    }
+
+    /// The process that stands ready, or a new one. None if there are no groups.
+    #[cfg(target_os = "linux")]
+    fn take_seat(&mut self) -> Result<Option<io::Result<seat::Seat>>, String> {
+        if let Some(mut seat) = self.seat.take() {
+            if seat.is_there() {
+                return Ok(Some(Ok(seat)));
+            }
+            self.give_back(seat.leave());
+        }
+        self.new_seat()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_seat(&mut self) -> Result<Option<io::Result<seat::Seat>>, String> {
+        let Some(groups) = &mut self.groups else {
+            return Ok(None);
+        };
+        let (place, no_group) = match groups.next() {
+            Ok(next) => next,
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        let starter = std::process::id();
+        let seat = self.among_first_to_end(|this| {
+            seat::Seat::new(place, no_group, |sort, pipes, file| {
+                match this.command(starter, sort, pipes, file.as_ref()) {
+                    Ok(mut command) => command.exec(),
+                    Err(error) => error,
+                }
+            })
+        })?;
+        Ok(Some(seat.map_err(|(error, place)| {
+            self.give_back(place);
+            error
+        })))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn give_back(&mut self, place: system::Place) {
+        if let Some(groups) = &mut self.groups {
+            groups.give_back(place);
         }
     }
 
-    /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
-    /// where a program is started. The worker finds `file` at descriptor 3. By `entry` it goes into a group.
-    fn spawn(
-        &self,
-        options: &[&str],
-        file: Option<&File>,
-        entry: Option<&File>,
-    ) -> io::Result<Started> {
-        // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
-        let [input, output, errors] = [
-            UnixStream::pair()?,
-            UnixStream::pair()?,
-            UnixStream::pair()?,
-        ];
-        // Node takes them as they come, and must never wait in a call.
-        for ours in [&input.0, &output.0, &errors.0] {
-            ours.set_nonblocking(true)?;
+    /// What `start` starts, the kernel ends first when no memory is left.
+    fn among_first_to_end<T>(&mut self, start: impl FnOnce(&Self) -> T) -> Result<T, String> {
+        let begun = (self.first_to_end.as_ref()).map_or(Ok(()), system::FirstToEnd::begin);
+        let started = start(self);
+        let ended = (self.first_to_end.as_ref()).map_or(Ok(()), system::FirstToEnd::end);
+        // If the second failed, the starter stands among the first until a next start: it is smaller than any worker.
+        if let Err(error) = begun.and(ended) {
+            self.tell_gap("end-first", &error)?;
         }
-        let stdio = |stream: UnixStream| Stdio::from(OwnedFd::from(stream));
+        Ok(started)
+    }
+
+    /// The worker, and the service's ends of its pipes. Nobody else has them, or will: they close by themselves
+    /// where a program is started.
+    fn start(&self, sort: u8, file: Option<&File>) -> io::Result<Started> {
+        let (ours, theirs) = pipes()?;
+        let worker = self
+            .command(std::process::id(), sort, theirs, file)?
+            .spawn()?;
+        Ok((Process::new(worker.id()), ours))
+    }
+
+    /// The program of a worker, which finds `file` at descriptor 3.
+    #[cfg_attr(target_os = "macos", expect(unused_variables))]
+    fn command(
+        &self,
+        starter: u32,
+        sort: u8,
+        [input, output, errors]: [OwnedFd; 3],
+        file: Option<&File>,
+    ) -> io::Result<Command> {
         let mut command = Command::new(&self.program);
         #[cfg(target_os = "linux")]
         // SAFETY: the functions make three system calls and nothing else, which is allowed after `fork`.
         unsafe {
-            command.pre_exec(end_with(std::process::id()));
+            command.pre_exec(end_with(starter));
             command.pre_exec(allow_few_files()?);
-        }
-        // Before it is a program, so that all it ever takes counts there. Zero is whoever writes it.
-        if let Some(entry) = entry {
-            let entry = entry.as_raw_fd();
-            // SAFETY: the function makes one system call, which is allowed after `fork`. `entry` is open until `spawn` has
-            // returned.
-            unsafe {
-                command.pre_exec(move || match libc::write(entry, c"0".as_ptr().cast(), 1) {
-                    1 => Ok(()),
-                    _ => Err(io::Error::last_os_error()),
-                });
-            }
         }
         if let Some(file) = file {
             let number = file.as_raw_fd();
-            // SAFETY: the function makes one system call, which is allowed after `fork`. `file` is open until `spawn` has
-            // returned. In the new process 3 is the copy of the service's socket, which would close at the start of
+            // SAFETY: the function makes one system call, which is allowed after `fork`. `file` is open until the program has
+            // started. In the new process 3 is the copy of the service's socket, which would close at the start of
             // the program, and nothing of the standard library: here the number was never free.
             unsafe {
                 command.pre_exec(move || match libc::dup2(number, FILE) {
@@ -722,19 +838,18 @@ impl Starter {
                 });
             }
         }
-        let worker = command
+        command
             .arg("serve")
-            .args(options)
+            .args(OPTIONS[usize::from(sort)])
             .args(file.map(|_| "--file"))
             .env_clear()
             .envs([("TZ", "UTC"), ("LC_ALL", "en_US.UTF-8")])
             // Ctrl+C in a terminal goes to the service, which may want to finish.
             .process_group(0)
-            .stdin(stdio(input.1))
-            .stdout(stdio(output.1))
-            .stderr(stdio(errors.1))
-            .spawn()?;
-        Ok((worker, [input.0, output.0, errors.0].map(OwnedFd::from)))
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::from(errors));
+        Ok(command)
     }
 
     /// Tells the service which workers have ended. One whose pipes are still on their way has to wait: Node hands on
@@ -829,16 +944,34 @@ impl Starter {
     fn kill(&mut self, number: u32) {
         if let Some(worker) = self.workers.get_mut(&number) {
             // The service gives the order also when it sees a pipe close, which the end of a worker does.
-            if !system::was_killed(worker.id()) {
+            if !system::was_killed(worker.id) {
                 self.killed_here.insert(number);
             }
-            kill(worker);
+            worker.kill();
         }
     }
 
     fn kill_all(&mut self) {
-        self.workers.values_mut().for_each(kill);
+        self.workers.values_mut().for_each(Process::kill);
     }
+}
+
+/// Our ends of the three pipes of a worker, and its ends.
+fn pipes() -> io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
+    // What Node calls a pipe is a socket too, and only one descriptor of a pipe can be read.
+    let [input, output, errors] = [
+        UnixStream::pair()?,
+        UnixStream::pair()?,
+        UnixStream::pair()?,
+    ];
+    // Node takes them as they come, and must never wait in a call.
+    for ours in [&input.0, &output.0, &errors.0] {
+        ours.set_nonblocking(true)?;
+    }
+    Ok((
+        [input.0, output.0, errors.0].map(OwnedFd::from),
+        [input.1, output.1, errors.1].map(OwnedFd::from),
+    ))
 }
 
 /// The file behind a descriptor of the service, for reading only: whoever has this cannot write by it, nor map it to
@@ -905,12 +1038,6 @@ fn allow_few_files() -> io::Result<impl FnMut() -> io::Result<()>> {
             _ => Err(io::Error::last_os_error()),
         },
     )
-}
-
-/// Cannot hit another process: whoever has a [`Child`] that was not waited for keeps its id from being used again.
-fn kill(worker: &mut Child) {
-    // It may have ended just now. Nothing else can go wrong with a child.
-    let _ = worker.kill();
 }
 
 /// One line, with a descriptor of ours beside it, which the service gets a copy of.
@@ -1069,6 +1196,17 @@ fn plain(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// It ends with its input.
+    #[expect(
+        clippy::zombie_processes,
+        reason = "whoever has the process waits for it"
+    )]
+    fn cat() -> (Process, std::process::ChildStdin) {
+        let cat = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
+        let mut cat = cat.unwrap();
+        (Process::new(cat.id()), cat.stdin.take().unwrap())
+    }
+
     #[test]
     fn what_the_system_did_not_say_at_the_beginning_is_asked_again() {
         let (service, _hears) = UnixStream::pair().unwrap();
@@ -1079,8 +1217,8 @@ mod tests {
             .unwrap();
         assert!(starter.told.contains("look"));
         assert!(starter.looks_again_in().is_none(), "there is no worker");
-        let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
-        starter.workers.insert(1, worker.unwrap());
+        let (worker, _input) = cat();
+        starter.workers.insert(1, worker);
         assert!(starter.looks_again_in().is_some());
         starter.look_at_workers().unwrap();
         assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
@@ -1094,11 +1232,11 @@ mod tests {
         let (service, _hears) = UnixStream::pair().unwrap();
         // One thread is too many.
         let mut starter = Starter::new("/bin/cat".into(), service, 0, None, None);
-        let worker = Command::new("/bin/cat").stdin(Stdio::piped()).spawn();
-        starter.workers.insert(1, worker.unwrap());
+        let (worker, _input) = cat();
+        starter.workers.insert(1, worker);
         let order = Order {
             number: 2,
-            options: &[],
+            sort: 0,
             file: None,
             looks: 0,
         };

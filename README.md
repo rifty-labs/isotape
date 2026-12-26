@@ -261,7 +261,7 @@ the system then ends a worker process first, and your service usually goes on, i
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
 - **Let isotape give each worker process [a memory group](docs/memory.md#a-memory-group-for-each-worker-process) below that limit.** Then
-  a full one costs a worker process, and not your service or the runs of other tenants: `Delegate=yes` in the systemd unit,
+  a full one costs worker processes and not your service, and one that takes all it can costs no other: `Delegate=yes` in the systemd unit,
   `--security-opt writable-cgroups=true` for Docker from version 28 on. The warning `ISOTAPE_NO_MEMORY_GROUPS` says that it cannot.
 - **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.

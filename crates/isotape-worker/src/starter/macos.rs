@@ -33,20 +33,10 @@ pub fn most_memory() -> io::Result<u64> {
 /// Groups with limits of their own, for workers: there are none here. docs/memory.md says so.
 pub enum WorkerGroups {}
 
-pub struct Place {
-    pub entry: fs::File,
-}
+pub enum Place {}
 
 impl WorkerGroups {
-    pub fn next(&mut self) -> io::Result<(Place, Option<io::Error>)> {
-        match *self {}
-    }
-
     pub fn started(&mut self, _: u32, _: Place) {
-        match *self {}
-    }
-
-    pub fn give_back(&mut self, _: Place) {
         match *self {}
     }
 

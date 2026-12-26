@@ -752,7 +752,9 @@ impl Keeper {
                 "the process that makes groups for them does not answer",
             ));
         }
-        let (heard, files) = receive(&self.socket)?;
+        let mut bytes = [0; WORD_BYTES];
+        let (read, files) = receive(&self.socket, &mut bytes)?;
+        let heard = (read == WORD_BYTES).then(|| read_word(bytes));
         let _ = self.say(MAKE_ONE, 0);
         match (heard, <[OwnedFd; 2]>::try_from(files)) {
             (Some((MADE, number)), Ok([entry, limit])) => Ok((number, entry.into(), limit.into())),
@@ -780,9 +782,9 @@ fn read_word(bytes: [u8; WORD_BYTES]) -> Word {
 /// Which, and a number.
 type Word = (u8, u32);
 
-/// One word, and what came with it. None if the other side has closed the socket.
-fn receive(socket: &UnixStream) -> io::Result<(Option<Word>, Vec<OwnedFd>)> {
-    let mut bytes = [0; WORD_BYTES];
+/// Fills `bytes`, and gives how many there were and the descriptors that came with them. Fewer if the other side has closed the
+/// socket.
+pub fn receive(socket: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
     // Aligned as the header in it wants.
     let mut room = [0_u64; 8];
     let mut piece = libc::iovec {
@@ -828,7 +830,7 @@ fn receive(socket: &UnixStream) -> io::Result<(Option<Word>, Vec<OwnedFd>)> {
             header = libc::CMSG_NXTHDR(&raw const message, header);
         }
     }
-    Ok(((read == WORD_BYTES).then(|| read_word(bytes)), files))
+    Ok((read, files))
 }
 
 /// The keeper. It ends when the starter has, and all groups it has made are gone.

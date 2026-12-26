@@ -188,18 +188,32 @@ fn is_alive(worker: &Worker) -> bool {
 
 /// The keeper is a child of the starter by a name of its own.
 fn keeper_of(starter: &Starter) -> u32 {
+    child_of(starter, "isotape-groups\n").expect("there is one")
+}
+
+/// The next worker, as soon as it is in its group.
+fn seat_of(starter: &Starter) -> u32 {
+    let mut seat = None;
+    until(|| {
+        seat = child_of(starter, "isotape-next\n")
+            .filter(|seat| group_of(*seat).parent().unwrap().ends_with(WORKERS));
+        seat.is_some()
+    });
+    seat.unwrap()
+}
+
+fn child_of(starter: &Starter, name: &str) -> Option<u32> {
     let id = starter.process.id();
     let children = read(PathBuf::from(format!("/proc/{id}/task/{id}/children")));
-    let is_keeper = |child: &&str| {
-        fs::read_to_string(format!("/proc/{child}/comm"))
-            .is_ok_and(|name| name == "isotape-groups\n")
+    let is_it = |child: &&str| {
+        fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|of_child| of_child == name)
     };
-    let keeper = children.split_whitespace().find(is_keeper);
-    keeper.expect("there is one").parse().unwrap()
+    let child = children.split_whitespace().find(is_it)?;
+    Some(child.parse().unwrap())
 }
 
 /// For what another process does soon. In vain it ends by the time limit of the job.
-fn until(what: impl Fn() -> bool) {
+fn until(mut what: impl FnMut() -> bool) {
     while !what() {
         thread::sleep(Duration::from_millis(5));
     }
@@ -280,9 +294,40 @@ read line"#,
         said.push(byte[0].into());
     }
     fs::remove_file(tries).unwrap();
-    // `mkdir` has its own words for it.
-    assert_eq!(said.matches("Operation not permitted").count(), 5, "{said}");
+    // Not every `mkdir` says it in these words.
+    assert!(
+        said.matches("Operation not permitted").count() >= 5,
+        "{said}"
+    );
     assert!(!said.contains("did "), "{said}");
+}
+
+/// The kernel moves a process into a group within some 10 ms, and nobody is to wait for that.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn the_next_worker_is_in_its_group_before_anybody_asks() {
+    let name = "the_next_worker_is_in_its_group_before_anybody_asks";
+    if inside().is_none() {
+        return Case::new("next", 400).run(name);
+    }
+    let mut starter = Starter::new(WORKER);
+    let seat = seat_of(&starter);
+    let place = group_of(seat);
+    let mut worker = starter.start(1);
+    worker.greets();
+    assert_eq!((worker.id, group_of(worker.id)), (seat, place));
+    // The kernel may have ended the next one: it lies in the group of all workers. Then there is another.
+    let seat = seat_of(&starter);
+    let place = group_of(seat);
+    // SAFETY: it is a child of the starter, which does not look at its end before the next start.
+    assert_eq!(unsafe { libc::kill(seat as i32, libc::SIGKILL) }, 0);
+    until(|| processes(&place).is_empty());
+    let mut worker = starter.start(2);
+    worker.greets();
+    assert_ne!(worker.id, seat);
+    assert_eq!(processes(&group_of(worker.id)), [worker.id]);
+    assert_eq!(starter.no_groups, None);
+    until(|| !place.exists());
 }
 
 /// Memory of its own, and such that no number of a process shows. Kubernetes has the kernel end a container as a whole
@@ -427,8 +472,8 @@ fn the_group_of_a_worker_goes_with_it_and_all_with_the_service() {
         let mut starter = Starter::new(YES);
         let all = |count: usize| {
             let workers = group.join(WORKERS);
-            // One is ready for the next worker, and one is common.
-            until(|| children(&workers).len() == count + 2);
+            // The next worker is in one, one is ready for the one after it, and one is common.
+            until(|| children(&workers).len() == count + 3);
         };
         let workers = [1, 2, 3].map(|number| starter.start(number));
         all(3);
@@ -482,10 +527,26 @@ fn a_group_that_somebody_else_may_manage_is_left_alone() {
 
     let case = Case::new("undelegated", 400);
     case.withdraw();
-    check(
-        &case,
-        "nobody has said that this service may divide its group",
-    );
+    // As with `DelegateSubgroup=`, the group above may be the one that is handed down. Then the group of this program is in it.
+    let why = if is_marked(ground()) {
+        "it has a group `"
+    } else {
+        "nobody has said that this service may divide its group"
+    };
+    check(&case, why);
+}
+
+fn is_marked(group: &Path) -> bool {
+    let path = CString::new(group.to_str().unwrap()).unwrap();
+    // SAFETY: both names end with a zero, and nothing is written into no bytes.
+    unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"user.delegate".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        ) > 0
+    }
 }
 
 impl Case {
@@ -572,11 +633,11 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
         pipes: BTreeMap::new(),
     };
     state.wait_for_end();
-    // One was made ahead, and is still good.
+    // Two were made ahead, and are still good: the next worker is in one.
     starter.order(START, 2);
     let mut said = Vec::new();
     let mut workers = Vec::new();
-    for number in 2..5 {
+    for number in 2..6 {
         if number > 2 {
             starter.order(START, number);
         }
@@ -599,7 +660,12 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     for worker in &mut workers {
         worker.greets();
     }
-    assert_eq!(group_of(workers[2].id), common);
+    for worker in &workers[..2] {
+        assert_ne!(group_of(worker.id), common);
+    }
+    for worker in &workers[2..] {
+        assert_eq!(group_of(worker.id), common);
+    }
     assert!(is_alive(&first));
     // Nobody removes a group of that keeper before a next starter comes, and then only what is empty.
     let places = [group_of(first.id), group_of(workers[0].id)];

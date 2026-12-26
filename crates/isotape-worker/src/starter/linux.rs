@@ -10,7 +10,7 @@ use super::NotShown;
 
 mod groups;
 
-pub use groups::{Place, WorkerGroups};
+pub use groups::{Place, WorkerGroups, receive};
 
 /// How often it looks how much memory each worker has.
 pub const LOOK_WITHIN: Duration = Duration::from_millis(250);
