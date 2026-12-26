@@ -104,7 +104,7 @@ const fn room(opens: usize) -> usize {
 static PROMISED: AtomicUsize = AtomicUsize::new(0);
 /// How many threads are making a module.
 static MAKING: AtomicUsize = AtomicUsize::new(0);
-/// The places of all programs whose isolate is there.
+/// The places of all programs whose isolate is there. Changed only under the lock of [`AMOUNTS`].
 static PLACES: AtomicUsize = AtomicUsize::new(0);
 /// Whether the service has been told that the process is worn out for this.
 static IS_WORN_OUT: AtomicBool = AtomicBool::new(false);
@@ -159,6 +159,8 @@ pub(crate) struct Mine {
     taking: AtomicUsize,
     /// How many segments were open when the first of them began.
     before: AtomicUsize,
+    /// How many of those other tenants needed at the least, see [`Amounts::needed_by_others`].
+    others_needed: AtomicUsize,
 }
 
 /// There is no room, and the program has got none.
@@ -189,9 +191,14 @@ impl Mine {
         // In a row.
         let mut looks_alone = 0;
         let mut fits_without_own = false;
-        let open = loop {
+        let (open, others_need) = loop {
+            // Before it reads what is open. Who begins in between has opened nothing yet.
+            let others_need = with(|amounts| {
+                amounts.forget_what_is_closed();
+                amounts.needed_by_others(tenant).at_least
+            });
             match fits(call, own) {
-                Fits::Yes { open } => break open,
+                Fits::Yes { open } => break (open, others_need),
                 Fits::WithoutOwn => fits_without_own = true,
                 Fits::No => (),
             }
@@ -216,29 +223,40 @@ impl Mine {
         };
         if own == 0 {
             self.before.store(open, Ordering::Relaxed);
+            self.others_needed.store(others_need, Ordering::Relaxed);
         }
         self.promised.store(own + call.opens, Ordering::Relaxed);
         self.taking.fetch_add(call.places, Ordering::Relaxed);
-        // Before V8 takes them. Else somebody could see more open than there are places for.
-        PLACES.fetch_add(call.places, Ordering::Relaxed);
         self.places.fetch_add(call.places, Ordering::Relaxed);
         if call.is_a_module {
             self.of_a_module.store(call.places, Ordering::Relaxed);
         }
-        change(tenant, |amount| amount.holds += call.opens);
+        // Before V8 takes the places. Else somebody could see more open than there are places for.
+        change(tenant, |amount| {
+            amount.holds += call.opens;
+            amount.places += call.places;
+            if call.is_a_module {
+                amount.being_made += call.places;
+            }
+        });
         Ok(())
     }
 
     /// V8 has returned from the constructor of a module, or never came to begin with it. If nothing came of it, V8 has given its places back, so
     /// what it has opened for them is open beyond what is needed.
-    pub(crate) fn is_made(&self, has_failed: bool) {
+    pub(crate) fn is_made(&self, tenant: u32, has_failed: bool) {
         this_thread_makes_none();
         let places = self.of_a_module.swap(0, Ordering::Relaxed);
-        if has_failed && places > 0 {
-            self.taking.fetch_sub(places, Ordering::Relaxed);
-            self.places.fetch_sub(places, Ordering::Relaxed);
-            PLACES.fetch_sub(places, Ordering::Relaxed);
+        if places == 0 {
+            return;
         }
+        let gives_back = if has_failed { places } else { 0 };
+        self.taking.fetch_sub(gives_back, Ordering::Relaxed);
+        self.places.fetch_sub(gives_back, Ordering::Relaxed);
+        change(tenant, |amount| {
+            amount.being_made -= places;
+            amount.places -= gives_back;
+        });
     }
 
     /// No call of the program goes on any more. Whether far more is open than there are places for: if it still is after a full collection,
@@ -259,22 +277,31 @@ impl Mine {
         });
         // V8 has written on this thread what the calls have opened, so whoever sees that they promise no more sees that too.
         PROMISED.fetch_sub(promised, Ordering::Release);
-        // Others can have opened some of it meanwhile. But no more than these calls could.
-        let opened = open.saturating_sub(before).min(promised);
         let fills = whole(self.places.load(Ordering::Relaxed));
         let filled = self.filled.swap(fills, Ordering::Relaxed);
-        change(tenant, |amount| {
-            amount.holds = amount.holds + fills - filled - promised;
-            amount.wasted += opened.saturating_sub(needed);
+        with(|amounts| {
+            // After it has read what is open. Who begins in between can only seem to need more of it.
+            let others_need = amounts
+                .needed_by_others(tenant)
+                .at_most
+                .saturating_sub(self.others_needed.load(Ordering::Relaxed));
+            // The rest can be of others too, if they have wasted it. But no more than these calls could open.
+            let opened = open.saturating_sub(before + others_need).min(promised);
+            amounts.change(tenant, |amount| {
+                amount.holds = amount.holds + fills - filled - promised;
+                amount.wasted += opened.saturating_sub(needed);
+            });
+            amounts.forget_what_is_closed();
         });
-        with(Amounts::forget_what_is_closed);
         !is_worn_out && open > most_open()
     }
 
     /// After a full collection, which closes the segments in which no place is taken. Whom to name if the process is worn out now, see [`wear_out`].
     pub(crate) fn wears_out() -> Option<u32> {
         let most = most_open();
-        (look(most) > most).then(|| wear_out(|amount| amount.wasted))?
+        let open = look(most);
+        // Somebody can have begun meanwhile and opened what it needs. Or it is gone, and what it has filled is open until the next collection.
+        (open > most.max(most_open())).then(|| wear_out(|amount| amount.wasted))?
     }
 
     /// The isolate is gone, and with it what V8 had of the program. If it was stopped in the middle of a call, that has not returned.
@@ -288,9 +315,13 @@ impl Mine {
         let places = self.places.swap(0, Ordering::Relaxed);
         let promised = self.promised.swap(0, Ordering::Relaxed);
         let filled = self.filled.swap(0, Ordering::Relaxed);
+        let being_made = self.of_a_module.swap(0, Ordering::Relaxed);
         PROMISED.fetch_sub(promised, Ordering::Release);
-        PLACES.fetch_sub(places, Ordering::Relaxed);
-        change(tenant, |amount| amount.holds -= promised + filled);
+        change(tenant, |amount| {
+            amount.holds -= promised + filled;
+            amount.places -= places;
+            amount.being_made -= being_made;
+        });
     }
 }
 
@@ -467,13 +498,24 @@ fn whole(places: usize) -> usize {
     places / table::PLACES_IN_A_SEGMENT
 }
 
-/// What one tenant has of the table, in segments.
+/// What one tenant has of the table. Segments, if it does not say something else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Amount {
     /// What its programs fill, and what their calls can still open that have begun. As long as they are there.
     holds: usize,
     /// What its calls have opened beyond what their places need, but no more than is open: see [`Amounts::forget_what_is_closed`].
     wasted: usize,
+    /// How many places all its programs have, also those that V8 has not taken yet.
+    places: usize,
+    /// How many of these are for modules that are being made. Those of an instance need one segment at the most, so they do not matter here.
+    being_made: usize,
+}
+
+/// How many segments the places of some programs need. V8 has not yet taken all that are for the modules that are being made, and nobody
+/// knows how many it has.
+struct Needed {
+    at_least: usize,
+    at_most: usize,
 }
 
 #[derive(Default)]
@@ -482,27 +524,51 @@ struct Amounts {
     of: HashMap<u32, Amount>,
     /// Nobody has wasted more.
     most_wasted: usize,
+    /// Of all tenants, see [`Amount::being_made`]. The sum of [`Amount::places`] is [`PLACES`].
+    being_made: usize,
 }
 
 static AMOUNTS: Mutex<Option<Amounts>> = Mutex::new(None);
 
 fn change(tenant: u32, act: impl FnOnce(&mut Amount)) {
-    with(|amounts| {
-        let amount = amounts.of.entry(tenant).or_default();
-        act(amount);
-        amounts.most_wasted = amounts.most_wasted.max(amount.wasted);
-        if *amount == Amount::default() {
-            amounts.of.remove(&tenant);
-        }
-    });
+    with(|amounts| amounts.change(tenant, act));
 }
 
 impl Amounts {
+    fn change(&mut self, tenant: u32, act: impl FnOnce(&mut Amount)) {
+        let amount = self.of.entry(tenant).or_default();
+        let before = *amount;
+        act(amount);
+        let places = PLACES.load(Ordering::Relaxed) - before.places + amount.places;
+        PLACES.store(places, Ordering::Relaxed);
+        self.being_made = self.being_made - before.being_made + amount.being_made;
+        self.most_wasted = self.most_wasted.max(amount.wasted);
+        if *amount == Amount::default() {
+            self.of.remove(&tenant);
+        }
+    }
+
+    /// What the programs of all other tenants need. What they open for that while a call goes on is not wasted by that call.
+    ///
+    /// Not what other programs of the same tenant need: one of them could fill what the call has left empty, and go. Then nobody would
+    /// have wasted it.
+    fn needed_by_others(&self, tenant: u32) -> Needed {
+        let own = self.of.get(&tenant).copied().unwrap_or_default();
+        let places = PLACES.load(Ordering::Relaxed) - own.places;
+        Needed {
+            at_least: segments(places - (self.being_made - own.being_made)),
+            at_most: segments(places),
+        }
+    }
+
     /// Nobody can have wasted more than is open now. The rest of it was closed, and is forgotten.
     ///
     /// It does not ask whether more is open than programs need. Only what they say is known of that, and they can say too much: what a module
     /// needs counts until its program ends, also if the module is gone. So one could have its waste forgotten while it is open.
     fn forget_what_is_closed(&mut self) {
+        if self.most_wasted == 0 {
+            return;
+        }
         // Under the lock: whoever has added something to its waste had opened that before, so this number has it.
         let open = table::open();
         if self.most_wasted <= open {
@@ -1056,7 +1122,7 @@ mod tests {
         let module = Call::module(600_000);
         has_open(0);
         assert_eq!(honest.begin(1, module), Ok(()));
-        honest.is_made(false);
+        honest.is_made(1, false);
         has_open(74);
         assert!(!honest.have_returned(1));
         assert_eq!(wastes.begin(2, Call::instance(100)), Ok(()));
@@ -1083,14 +1149,155 @@ mod tests {
         for _ in 0..10 {
             wastes(1, 0, 31);
         }
-        // Each time all was closed before, but nobody has looked then.
-        assert_eq!(amounts(), [(1, 0, 31)]);
-        // Another one looks when only 2 are open.
-        wastes(3, 1, 2);
+        // Each time all was closed before.
+        assert_eq!(amounts(), [(1, 0, 30)]);
+        // Another one begins when only 2 are open.
+        wastes(3, 2, 3);
         assert_eq!(amounts(), [(1, 0, 2)]);
-        wastes(2, 2, 2 + 67);
+        wastes(2, 3, 3 + 67);
         assert_eq!(amounts(), [(1, 0, 2), (2, 0, 66)]);
         assert_eq!(Mine::wears_out(), Some(2));
+    }
+
+    fn wasted_by(tenant: u32) -> usize {
+        with(|amounts| amounts.of.get(&tenant).map_or(0, |amount| amount.wasted))
+    }
+
+    /// Ends the call of `mine` in which it has made a module.
+    fn has_made_a_module(mine: &Mine, tenant: u32) {
+        mine.is_made(tenant, false);
+        mine.have_returned(tenant);
+    }
+
+    /// A program can stay in the middle of an instance as long as it likes, and others go on meanwhile.
+    #[test]
+    fn what_other_tenants_need_is_nobodys_waste() {
+        if !is_alone("wasm_places::tests::what_other_tenants_need_is_nobodys_waste") {
+            return;
+        }
+        let instance = Call::instance(100);
+        let module = Call::module(600_000);
+        let needs = segments(module.places);
+        let new = || (Mine::default(), Mine::default());
+        // Each time the instance opens one segment, and needs it. The module begins and is made in between.
+        let (stays, other) = new();
+        has_open(0);
+        assert_eq!(stays.begin(1, instance), Ok(()));
+        assert_eq!(other.begin(2, module), Ok(()));
+        has_open(1 + needs);
+        has_made_a_module(&other, 2);
+        assert!(!stays.have_returned(1));
+        assert_eq!(wasted_by(1), 0);
+        // It goes in between, and what it has filled stays open.
+        assert_eq!(stays.begin(1, instance), Ok(()));
+        other.go(2);
+        stays.have_returned(1);
+        assert_eq!(wasted_by(1), 0);
+        stays.go(1);
+        // It has begun before.
+        let (stays, other) = new();
+        has_open(0);
+        assert_eq!(other.begin(2, module), Ok(()));
+        assert_eq!(stays.begin(1, instance), Ok(()));
+        has_open(1 + needs);
+        has_made_a_module(&other, 2);
+        assert!(!stays.have_returned(1));
+        assert_eq!(wasted_by(1), 0);
+        stays.go(1);
+        other.go(2);
+        // It is half made when the instance returns.
+        let (stays, other) = new();
+        has_open(0);
+        assert_eq!(stays.begin(1, instance), Ok(()));
+        assert_eq!(other.begin(2, module), Ok(()));
+        has_open(1 + needs / 2);
+        assert!(!stays.have_returned(1));
+        assert_eq!(wasted_by(1), 0);
+    }
+
+    /// It could fill what the first one has left empty, and go.
+    #[test]
+    fn nobody_hides_its_waste_behind_another_program_of_its_own() {
+        if !is_alone("wasm_places::tests::nobody_hides_its_waste_behind_another_program_of_its_own")
+        {
+            return;
+        }
+        let module = Call::module(500_000);
+        // The module begins before the instance does, or after it, and is made before that has returned, or not.
+        for (is_before, is_made) in [(true, true), (true, false), (false, true), (false, false)] {
+            let [wastes, fills] = [Mine::default(), Mine::default()];
+            has_open(0);
+            if is_before {
+                assert_eq!(fills.begin(1, module), Ok(()));
+            }
+            assert_eq!(wastes.begin(1, Call::instance(100)), Ok(()));
+            has_open(67);
+            if !is_before {
+                assert_eq!(fills.begin(1, module), Ok(()));
+            }
+            if is_made {
+                has_made_a_module(&fills, 1);
+            }
+            wastes.have_returned(1);
+            fills.go(1);
+            wastes.go(1);
+            assert!(wasted_by(1) >= 66, "{}", wasted_by(1));
+            has_open(0);
+            with(Amounts::forget_what_is_closed);
+            assert_eq!(amounts(), []);
+        }
+    }
+
+    /// The next one has opened its own by the time it returns.
+    #[test]
+    fn what_was_closed_before_a_call_is_forgotten() {
+        if !is_alone("wasm_places::tests::what_was_closed_before_a_call_is_forgotten") {
+            return;
+        }
+        let wastes = |tenant, open| {
+            let mine = Mine::default();
+            has_open(0);
+            assert_eq!(mine.begin(tenant, Call::instance(100)), Ok(()));
+            has_open(open);
+            mine.have_returned(tenant);
+            mine.go(tenant);
+        };
+        for tenant in 1..=3 {
+            wastes(tenant, 31);
+            assert_eq!(amounts(), [(tenant, 0, 30)]);
+        }
+        wastes(4, 67);
+        assert_eq!(amounts(), [(4, 0, 66)]);
+        assert_eq!(Mine::wears_out(), Some(4));
+    }
+
+    #[test]
+    fn who_begins_or_goes_while_somebody_looks_wears_nothing_out() {
+        if !is_alone(
+            "wasm_places::tests::who_begins_or_goes_while_somebody_looks_wears_nothing_out",
+        ) {
+            return;
+        }
+        let module = Call::module(600_000);
+        let needs = segments(module.places);
+        has_open(MOST_BEYOND + 1);
+        let other = std::rc::Rc::new(Mine::default());
+        let begins = other.clone();
+        on_look(move |look| match look {
+            1 => assert_eq!(begins.begin(2, module), Ok(())),
+            2 => has_open(needs),
+            _ => (),
+        });
+        assert_eq!(Mine::wears_out(), None);
+        // What it has filled is still open when it is gone, until the next full collection.
+        on_look(move |look| {
+            if look == 1 {
+                other.go(2);
+            }
+        });
+        assert_eq!(Mine::wears_out(), None);
+        assert!(!IS_WORN_OUT.load(Ordering::Relaxed));
+        assert_eq!(PLACES.load(Ordering::Relaxed), 0);
     }
 
     /// Its module is gone, and still counts as needed until the program ends. So that says nothing of what is wasted.

@@ -530,7 +530,10 @@ fn make_module(
             construct.call(scope, undefined, &[what, with, new_target])
         });
     match scope.get_slot::<Gate>() {
-        Some(gate) => (gate.running.control.memory.table).is_made(made.is_none()),
+        Some(gate) => {
+            let memory = &gate.running.control.memory;
+            memory.table.is_made(memory.tenant(), made.is_none());
+        }
         None => wasm_places::this_thread_makes_none(),
     }
     // Else V8 throws on what it has thrown.

@@ -500,7 +500,7 @@ memory](api.md#a-whole-process-has-a-bound) in `'shared-process'`, or whose runs
 runs either, but names nobody.
 
 The table for [functions of WebAssembly](#by-programs-that-work-together) is another reason. A process is worn out when a
-module or an instance has found no room there because of others, and also when V8 has 64 pieces more open than the functions and imports of all
+module or an instance has found no room there because of others, and also when V8 has more than 64 pieces open beyond what the functions and imports of all
 programs in it need. That is looked at each time a program has made one. If there seem to be so many, V8 first closes the empty
 ones in a full collection, and the program that has just made one pays for that with its `cpuMs`, whoever has opened them. That happens
 without any bad intent too, such as after a program with a very large module is gone.
@@ -508,12 +508,16 @@ without any bad intent too, such as after a program with a very large module is 
 Which tenant is named depends on the reason. isotape keeps two sums for each: the pieces that it **holds**, because its programs
 fill them or because they are kept for what it is making, and the pieces that it has **wasted**, opened beyond what its programs
 needed. What it holds goes with its programs. What it has wasted stays, but is never more than all that is open in the process: isotape looks at that
-each time a program has made something, and forgets the rest. So an old sum goes when the pieces are closed, and no program can have
+each time a program begins to make something or has made it, and forgets the rest. So an old sum goes when the pieces are closed, and no program can have
 it forgotten while its pieces are open.
 
 - **A module or an instance has found no room:** the tenant that has more of both than all others together. What was asked for just then does
   not count, since the program has got nothing.
 - **V8 has far more open than programs need:** the tenant that has wasted more than all others together. A large module that fills its pieces does not count.
+
+A program can take long to make an instance, and others go on meanwhile. What the modules of other tenants need in that time is not
+counted as its waste. But V8 does not say who has opened a piece. So what others waste in that time is counted for it too, and so is what
+other programs of the same tenant need. And if another tenant makes a large module just then, some of its own waste may not be counted.
 
 A module that failed needs no place, so what V8 has opened for it is wasted. **If no tenant has more than all others together, the process names
 nobody,** and is only replaced.
@@ -646,7 +650,7 @@ smallest runs also take some 5% more processor time.
 In each full collection of any program V8 goes through all free places of its [table of WebAssembly
 functions](#by-programs-that-work-together), and that is on the `cpuMs` of that program. The table is for the whole process. So
 **a tenant that has many pieces of it open and nearly empty makes the full collections of all others in the process slower.** In
-a test written for this it was about 0.1 ms for each such piece. When there are 64 more than programs need, the process [takes no new
+a test written for this it was about 0.1 ms for each such piece. When there are more than 64 beyond what programs need, the process [takes no new
 programs](#can-a-tenant-wear-out-processes). Those that are in it already keep the slow collections until they end, or the one
 that has the pieces open does. At the most that is about 0.2 seconds for each full collection, with all pieces open. That
 was measured on a busy machine, so take it as a hint and not as a bound.
