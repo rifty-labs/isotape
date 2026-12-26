@@ -463,7 +463,9 @@ An honest worker process has up to 23 threads, one for each run that it may have
 programs that are over are taken down. Those for runs stay for the next ones. As a rule it is far fewer. A program that
 has broken out of V8 can start more. So the [starter](api.md#life-cycle) looks at least four times a second, at moments
 that a program cannot foresee, and ends a worker process with more than 128 threads and 4 for each run: more than 160
-with the defaults, or 256 with `'shared-process'`. Its runs end `'lost'`, and the reason says how many it had.
+with the defaults, or 256 with `'shared-process'`. However high you set `maxRuns`, 385 are always too many, because at
+most 64 runs have [room in the heap of a process](#how-are-heaps-counted). The runs in it end `'lost'`, and the reason
+says how many it had.
 
 **What stays open.** Between two looks such a program can start as many as the system allows. A start of a process that
 is refused then is tried again for one to two seconds, so as a rule it only takes longer. But if another worker process
@@ -667,10 +669,20 @@ happen if a program compiles a regular expression with many MiB of machine code,
 can need more than 80 MiB in one piece, and V8 does not hear while it compiles one.
 
 **How long a program waits for room.** Each time that a program finds no room, now and then also for something else on
-its heap, it waits up to half a second for those that were told to stop, or for one that takes its room first, also for
-another tenant's. Once it is told to stop, it gets no new half second for the next piece, only what it has not yet
-waited. That counts for its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait
-so for faster code of its JavaScript, each time that V8 tries to make some, though it could do without.
+its heap, it waits up to half a second for those that were told to stop or have just ended, or for one that takes its
+room first, also for another tenant's. As soon as more than half of the room is taken it also waits if there is enough
+in all, while somebody has just ended or was told to stop for this room: what is free can be in pieces too small, and
+this may be its last try. It does that for 50 milliseconds from the first time that there was enough, however often
+other tenants' programs end or fill the room again. Then it takes the next room there is, unless another program has its
+turn to take some: it waits for that one too, within the same half second. V8 can try a few times for one piece. If the
+program has lost its turn between two of these tries, mostly because the room was filled again, the 50 milliseconds
+begin anew within that half second. The room that it lets pass can be the last: if others fill all of it right after
+that and do not stop when told, the program can end as under "The gaps", though it had found room. Without this wait
+that would happen more often: a program would go on with a piece too small, a moment before a large one is free.
+
+Once it is told to stop, it gets no new half second for the next piece, only what it has not yet waited. That counts for
+its own `wallMs`. One that has compiled a WebAssembly module, or only checked one, can also wait so for faster code of
+its JavaScript, each time that V8 tries to make some, though it could do without.
 
 And on macOS isotape cannot always see that code is gone. A program that had far more than its part before can count
 with up to twice what it has left, and be ended for that.
@@ -991,10 +1003,15 @@ hashing at the start of your service, and a slower first start.
   isotape also hashes that, 50 MB, once for each `Isotape`. It does so at every start until the state is made again:
   delete the files if you want to be rid of it. The hashing runs on the thread of your service, 1 MiB at a time.
 - **How large it gets.** The files take up to 4 GiB together. Before isotape writes one that would be too much, it
-  deletes those that were not used for the longest time, also what a service has left that was killed while it wrote. A
-  file is a little larger than its state, at most about 2 GiB. You may delete files at any time. Several services of the
-  same user can share a directory. While they write at the same time, the files can be over the 4 GiB by one file for
-  each `Isotape` that writes, until one of them writes again.
+  deletes those that were not used for the longest time. A file is a little larger than its state, at most about 2 GiB.
+  You may delete files at any time.
+- **Files that are not whole yet.** Several services of the same user can share a directory. What one of them is still
+  writing stays, as long as something was written to it within the last minute. After a minute without that it counts as
+  left by a service that was killed, and is the first to go when room is short. If that service was only stopped for so
+  long, or the clock of a network file system is a minute off, it warns as below. So the files can be over the 4 GiB for
+  a while: by one file for each `Isotape` that writes at the same time, and by one for each time that a service was
+  killed in the last minute while it wrote. As long as those are there, files that are whole go to make room, all if need be.
+  The next file that is written after that brings them back below.
 - **If the file cannot be written,** `prepare` still gives the environment, and leaves nothing of the file. isotape does
   not look at how much room there is: on a full disk nothing new is kept until you make room. Nor is anything kept where
   a network file system gives every file the mode of its mount, unless only this user has rights by it, as with 600. You
@@ -1126,8 +1143,9 @@ goes through the pipe, slower and with the same result.
   pipe, if the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of
   modules and host functions are in that message too. So give large bytes alone, or with little beside them.
 - **The copy of an answer from the file to the program counts toward `cpuMs`,** as the copy of any other answer does.
-  Through the pipe large bytes that come alone cost none. The copy of an `input` counts toward no limit: it comes before
-  the time of the run begins, and is in `usage.waitedMs`.
+  Through the pipe large bytes that come alone cost none, or that of their first 16 KiB at most if the program [reads
+  its answers itself](api.md#limits). The copy of an `input` counts toward no limit: it comes before the time of the run
+  begins, and is in `usage.waitedMs`.
 - A run that waits for its turn costs one copy more, because you may change your array as soon as `run` has returned.
 
 ## What happens when the machine runs out of memory?

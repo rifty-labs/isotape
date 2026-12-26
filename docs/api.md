@@ -1312,7 +1312,8 @@ const result = await isotape.run({
   setup runs, and its file takes the place of the old one.
 - **The files take up to 4 GiB together.** Those not used for the longest time go first. You may delete files at any
   time. Several services of the same user can share a directory. While they write at the same time, the files can be
-  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again.
+  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again, and for a minute also by
+  what a service left that was killed while it wrote.
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
@@ -1504,7 +1505,8 @@ points an honest one can cause the same without meaning to.
 - [slow others down](neighbours.md#can-a-tenant-slow-others-down):
   - their programs are compiled anew;
   - their runs wait for memory, mostly some milliseconds, but up to half a second each time for [machine
-    code](memory.md#who-gets-the-room-for-machine-code);
+    code](memory.md#who-gets-the-room-for-machine-code), and up to 50 milliseconds of that also if there is enough,
+    while programs of others are about to leave it;
   - runs with more than their part of the heaps [wait for each
     other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow;
   - they find no [isolate made ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);

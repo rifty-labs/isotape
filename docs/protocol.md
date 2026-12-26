@@ -469,12 +469,13 @@ All of them come back whole, so code that has broken out of V8 can hide memory i
 stands still and has not read what the starter said about many starts, the starter waits for it and does not look.
 The kernel there refuses a limit set ahead (`setrlimit` with `EINVAL`), because a process maps far more than it uses.
 
-**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`. A worker cannot be kept from starting
+**Threads.** At the same look the starter kills a worker with more threads than `128 + 4 × <runs>`, and counts at most 64 runs. A worker cannot be kept from starting
 threads, and all processes and threads of the user, or of the container, count toward one number. When that is reached
 no worker of anybody starts. We count at most 87 in an honest worker beside its runs: 16 of V8, the first one, 6 of isotape, and 64 on which the isolate of a run
 that is over is still taken down, because the heap of a process has a place for so many. Each run needs one more. Threads for runs
 wait for the next one and do not end. The rest is there so that no honest worker comes near the bound. The service says
-`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less. On Linux the number stands in the file
+`maxRuns` for `<runs>`, or with a process for each tenant `maxRunsPerTenant`, if that is less, and never more than 64: so many have room in the
+heap of a process. On Linux the number stands in the file
 that is read for the memory. On macOS it takes one more call for each worker (`proc_pidinfo`). What stays open: between two looks a
 worker can make as many as the system lets it, and then a start waits, as above, and a thread that another worker needs is
 refused, which ends that worker. Only a group of its own for each worker would rule that out (#183).
@@ -776,6 +777,10 @@ run, it takes them, by the same checks as the reader. Then nobody has the turn. 
 the reader's turn come and wakes it: part of a message, any other message, the end of the pipe or an error. The bytes stay
 in the buffer, so none is lost or read twice, and the reader gives the program the answers that came before them: it sees
 first whether a `cancel` came along.
+
+While the program waits, the reader looks after 250 µs, once or twice, and then sleeps until the program lets go. If that comes
+without an answer, because a timer is due or the bell rang, the reader has the turn from then on, until it has given an answer
+again. The answer may take long, and else each timer would wake the reader once more.
 
 - **Who has other news for the program rings the bell**: a stop by any limit or by `cancel`, or that it is to collect its
   garbage. That is under the lock of the run, and the program said under the same lock that it goes to `poll`. When it is

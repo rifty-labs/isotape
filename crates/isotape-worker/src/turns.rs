@@ -76,6 +76,13 @@ impl Turns {
         self.lock().holder
     }
 
+    /// How often a program began or ended a wait with the turn, and whether the reader sleeps until it lets go.
+    #[cfg(test)]
+    pub fn waits(&self) -> (u64, bool) {
+        let turn = self.lock();
+        (turn.changes, turn.sleeps)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Turn> {
         self.turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -140,7 +147,10 @@ impl Turns {
 
     /// The program has the turn, and lets go. `to_reader`: there is something in the buffer or the pipe that is not for it.
     pub fn let_go(&self, to_reader: bool) {
-        let mut turn = self.lock();
+        self.hand_on(self.lock(), to_reader);
+    }
+
+    fn hand_on(&self, mut turn: MutexGuard<'_, Turn>, to_reader: bool) {
         turn.changes += u64::from(!turn.looks);
         let is_wanted = std::mem::take(&mut turn.is_wanted);
         let to_reader = to_reader || is_wanted;
@@ -153,6 +163,14 @@ impl Turns {
             drop(turn);
             self.news.notify_one();
         }
+    }
+
+    /// The same if nothing has come. If the reader sleeps, it is woken by that, and goes on: the answer may take long, and a program
+    /// with a timer would wake it each time.
+    pub fn let_go_without_news(&self) {
+        let turn = self.lock();
+        let to_reader = turn.sleeps;
+        self.hand_on(turn, to_reader);
     }
 
     /// The program has ended. The next message is for the reader, and is not to wait for it.
@@ -240,7 +258,9 @@ impl Bell {
 
     fn ring(&self) {
         // Full: then it has rung often enough.
-        let _ = (&self.rings).write(&[1]);
+        while matches!((&self.rings).write(&[1]), Err(error) if error.kind() == io::ErrorKind::Interrupted)
+        {
+        }
     }
 
     fn is_heard(&self) {
@@ -278,6 +298,25 @@ mod tests {
         assert!(turns.take(None));
         turns.let_go(true);
         assert!(!turns.take(None), "there is something for the reader");
+    }
+
+    #[test]
+    fn the_reader_goes_on_after_a_long_wait_without_news_but_not_after_a_short_one() {
+        let (turns, _writer) = turns();
+        turns.rest();
+        assert!(turns.take(None));
+        turns.let_go_without_news();
+        assert_eq!(turns.holder(), Holder::Nobody);
+        assert!(turns.take(None));
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| turns.wait_for_turn());
+            while !turns.lock().sleeps {
+                thread::yield_now();
+            }
+            turns.let_go_without_news();
+            assert_eq!(turns.holder(), Holder::Reader);
+            reader.join().unwrap();
+        });
     }
 
     #[test]
