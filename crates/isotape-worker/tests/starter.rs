@@ -1437,10 +1437,15 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
 #[test]
 fn the_checker_and_every_worker_get_the_same_rules_first() {
     let level = Level::new("rules");
-    let heard = std::env::temp_dir().join(format!("isotape-heard-{}", std::process::id()));
+    let file = |name| std::env::temp_dir().join(format!("isotape-{name}-{}", std::process::id()));
+    let (heard, told) = (file("heard"), file("told"));
     let checker = script(
         "checker-hears",
-        &format!("/bin/cat > '{}'; echo yes", heard.display()),
+        &format!(
+            "echo \"$@\" > '{}'; /bin/cat > '{}'; echo yes",
+            told.display(),
+            heard.display()
+        ),
     );
     let worker = script("says-it-back", "exec /bin/cat");
     let mut starter = Starter::with(&worker, &["400", level.file(), &checker]);
@@ -1458,7 +1463,9 @@ fn the_checker_and_every_worker_get_the_same_rules_first() {
         assert_eq!(starter.line(), ended);
     }
     assert_eq!(fs::read(&heard).unwrap(), rules);
-    for file in [checker.into(), worker.into(), heard] {
+    // Without the option it would try out rules of its own, and say yes to those that no worker has.
+    assert_eq!(fs::read_to_string(&told).unwrap(), "check --rules\n");
+    for file in [checker.into(), worker.into(), heard, told] {
         fs::remove_file(file).unwrap();
     }
 }
