@@ -537,7 +537,8 @@ pub(super) fn program_of_starter() -> Vec<sock_filter> {
 pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_filter> {
     use Rule::{Allow, AllowIf};
 
-    let on_socket = || AllowIf(vec![vec![is(0, INT, socket)]]);
+    // Without flags: some of them reach code of the kernel that nobody else uses.
+    let on_socket = |flags| AllowIf(vec![vec![is(0, INT, socket), is(flags, INT, 0)]]);
     let to_write = Condition {
         argument: 2,
         mask: INT & !((libc::O_NONBLOCK | O_LARGEFILE) as u64),
@@ -545,8 +546,8 @@ pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_
     };
     let rules = [
         (libc::SYS_poll, Allow),
-        (libc::SYS_recvfrom, on_socket()),
-        (libc::SYS_sendmsg, on_socket()),
+        (libc::SYS_recvfrom, on_socket(3)),
+        (libc::SYS_sendmsg, on_socket(2)),
         (libc::SYS_mkdirat, AllowIf(vec![vec![is(0, INT, folder)]])),
         (
             libc::SYS_unlinkat,
@@ -572,11 +573,14 @@ pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_
             libc::SYS_mmap,
             AllowIf(vec![vec![
                 only(2, LONG, libc::PROT_READ | libc::PROT_WRITE),
+                only(
+                    3,
+                    INT,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                ),
                 is(4, INT, -1),
             ]]),
         ),
-        // The handler that the starter had for the end of a worker.
-        (libc::SYS_rt_sigreturn, Allow),
         (libc::SYS_restart_syscall, Allow),
         (libc::SYS_exit_group, Allow),
     ];

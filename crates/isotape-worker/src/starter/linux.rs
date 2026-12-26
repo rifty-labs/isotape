@@ -296,6 +296,12 @@ fn limit_in(most: &str) -> Option<u64> {
 
 /// By what its files say.
 fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
+    let left = size.saturating_sub(kept_by(used, kinds)?);
+    Ok(Memory { size, left })
+}
+
+/// What a group has, but for files: the kernel would take those back.
+fn kept_by(used: &str, kinds: &str) -> io::Result<u64> {
     let used: u64 = used.trim().parse().map_err(io::Error::other)?;
     let files: u64 = kinds
         .lines()
@@ -303,8 +309,7 @@ fn group_by(size: u64, used: &str, kinds: &str) -> io::Result<Memory> {
         .filter(|(kind, _)| ["active_file", "inactive_file"].contains(kind))
         .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
         .sum();
-    let left = size.saturating_sub(used.saturating_sub(files));
-    Ok(Memory { size, left })
+    Ok(used.saturating_sub(files))
 }
 
 /// In bytes. The kernel writes `Name:   123 kB`.

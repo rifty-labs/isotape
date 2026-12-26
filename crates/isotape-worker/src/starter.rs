@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use isotape_sandbox::{close_inherited, lock_starter};
 
-use crate::end::{end, exit};
+use crate::end::{end, end_where_it_panics, exit};
 use crate::serve::FILE;
 
 /// Of an order: what to do, the number of the worker, and a descriptor of the service, each 4 bytes with the lowest
@@ -76,6 +76,7 @@ const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 /// Ends all workers then. `runs`: how many one of them may have at a time. `for_tests` stands in for what the system says: the MiB a worker may have while
 /// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
 pub fn start(program: OsString, runs: &str, for_tests: &[&str]) -> ! {
+    end_where_it_panics();
     let Ok(runs) = runs.parse::<u32>() else {
         end(&format!("{} is no number of runs", plain(runs)))
     };
@@ -174,6 +175,9 @@ struct Starter {
     /// The next worker, which is in its group already.
     #[cfg(target_os = "linux")]
     seat: Option<seat::Seat>,
+    /// There could be none a moment ago. Tried again after the next look, or when a worker is to start.
+    #[cfg(target_os = "linux")]
+    no_seat: bool,
     /// The most bytes a worker may have while the machine is short of memory. None as long as the system has not said.
     most_memory: Option<u64>,
     /// What says whether it is, if not the system.
@@ -297,6 +301,8 @@ impl Starter {
             groups: None,
             #[cfg(target_os = "linux")]
             seat: None,
+            #[cfg(target_os = "linux")]
+            no_seat: false,
             most_memory: None,
             level,
             looked: Instant::now(),
@@ -393,10 +399,12 @@ impl Starter {
         let mut buffer = [0; 4096];
         let mut length = 0;
         loop {
-            // While nobody waits. If there is no room for it now, there may be at the next start.
+            // While nobody waits.
             #[cfg(target_os = "linux")]
-            if self.seat.is_none() {
-                self.seat = self.new_seat()?.and_then(Result::ok);
+            if self.seat.is_none() && !self.no_seat {
+                let seat = self.new_seat()?;
+                self.no_seat = matches!(seat, Some(Err(_)));
+                self.seat = seat.and_then(Result::ok);
             }
             let ready = wait(
                 [orders.as_fd(), self.service.as_fd(), ended.as_fd()],
@@ -462,6 +470,10 @@ impl Starter {
     fn look_at_workers(&mut self) -> Result<(), String> {
         self.looked = Instant::now();
         self.pause = pause();
+        #[cfg(target_os = "linux")]
+        {
+            self.no_seat = false;
+        }
         match self.end_those_with_too_much() {
             Ok(()) => Ok(()),
             Err(error) => self.cannot_look(&error),
@@ -777,7 +789,8 @@ impl Starter {
         Ok((self.start_beside(sort, pipes, file)?, None, None))
     }
 
-    /// In the group of this process.
+    /// Without a process that stood ready. In the group of this one, or if workers have groups in the common one: never beside the
+    /// service then, and if it cannot get in there, no worker starts.
     fn start_beside(
         &mut self,
         sort: u8,
@@ -786,6 +799,17 @@ impl Starter {
     ) -> Result<io::Result<Process>, String> {
         self.among_first_to_end(|this| {
             let mut command = this.command(std::process::id(), sort, pipes, file)?;
+            #[cfg(target_os = "linux")]
+            if let Some(groups) = &this.groups {
+                let common = groups.common().as_raw_fd();
+                // SAFETY: the function makes one system call, which is allowed after `fork`, and the groups keep the file open.
+                unsafe {
+                    command.pre_exec(move || match libc::write(common, b"0".as_ptr().cast(), 1) {
+                        1 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    });
+                }
+            }
             Ok(Process::new(command.spawn()?.id()))
         })
     }
@@ -1166,19 +1190,30 @@ fn send_with(
     }
 }
 
+/// For a copy of this process that has no workers, and closes what [`one_ended`] writes to.
+#[cfg(target_os = "linux")]
+fn forget_workers() {
+    // SAFETY: the call takes two numbers.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+}
+
 /// Which of them have something to read, or were closed. Waits until there is one, or for `most`.
 fn wait<const N: usize>(
     descriptors: [BorrowedFd<'_>; N],
     most: Option<Duration>,
 ) -> io::Result<[bool; N]> {
-    // Rounded up, or it would come back too early again and again.
-    let most = most.map_or(-1, |most| most.as_micros().div_ceil(1000) as libc::c_int);
+    let begun = Instant::now();
     let mut asked = descriptors.map(|descriptor| libc::pollfd {
         fd: descriptor.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     });
     loop {
+        // Signals can come one after the other, and each ends the call. Rounded up, or it would come back too early again and again.
+        let most = most.map_or(-1, |most| {
+            let rest = most.saturating_sub(begun.elapsed());
+            rest.as_micros().div_ceil(1000) as libc::c_int
+        });
         // SAFETY: `asked` has `N` places.
         if unsafe { libc::poll(asked.as_mut_ptr(), N as _, most) } >= 0 {
             return Ok(asked.map(|one| one.revents != 0));

@@ -14,14 +14,19 @@ const WORKERS: &str = "isotape-workers";
 const INSIDE: &str = "ISOTAPE_TEST_GROUP";
 
 /// Takes so many MiB in pieces of one, when it is told to, and says so. `hidden` memory counts for no process: the kernel
-/// finds it only in the group. It ends by itself if nobody ends it.
+/// finds it only in the group. If it is told a path, it reads so much of that file. It ends by itself if nobody ends it.
 const TAKES: &str = r#"exec /usr/bin/python3 -I -c '
 import mmap, os, signal
 signal.alarm(60)
 kept = []
-def take(mib, hidden):
+def take(mib, how):
+    if how.startswith(b"/"):
+        with open(how, "rb") as file:
+            for _ in range(mib):
+                file.read(1 << 20)
+        return
     for _ in range(mib):
-        if hidden:
+        if how == b"hidden":
             file = os.memfd_create("x")
             os.write(file, bytes(1 << 20))
             kept.append(file)
@@ -32,9 +37,9 @@ line = b""
 while byte := os.read(0, 1):
     line += byte
     if byte == b"\n":
-        mib, hidden = line.split()
+        mib, how = line.split()
         line = b""
-        take(int(mib), hidden == b"hidden")
+        take(int(mib), how)
         os.write(1, b"ok\n")
 '"#;
 
@@ -171,6 +176,21 @@ fn start_taker(starter: &mut Starter, number: u32) -> Worker {
     let mut worker = starter.start(number);
     hear(&mut worker);
     worker
+}
+
+/// A worker, and what the starter said about a gap before it.
+fn start_and_hear(starter: &mut Starter, number: u32) -> (Worker, Option<String>) {
+    starter.order(START, number);
+    let mut line = starter.line();
+    let gap = line.starts_with(r#"{"gap":"#).then(|| {
+        let next = starter.line();
+        std::mem::replace(&mut line, next)
+    });
+    let id = line
+        .split(['"', ':', ',', '}'])
+        .filter_map(|part| part.parse().ok())
+        .nth(1);
+    (starter.pipes_of(number, id.unwrap()), gap)
 }
 
 fn hear(worker: &mut Worker) {
@@ -330,6 +350,29 @@ fn the_next_worker_is_in_its_group_before_anybody_asks() {
     until(|| !place.exists());
 }
 
+/// Somebody has stopped the next one. The starter does not wait for it for ever, and no worker gets into the group of the service.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_worker_that_cannot_get_a_group_of_its_own_is_not_in_that_of_the_service() {
+    let name = "a_worker_that_cannot_get_a_group_of_its_own_is_not_in_that_of_the_service";
+    let Some(group) = inside() else {
+        return Case::new("stopped", 400).run(name);
+    };
+    let mut starter = Starter::new(WORKER);
+    let seat = seat_of(&starter);
+    // SAFETY: it is a child of the starter, which has not looked at its end.
+    assert_eq!(unsafe { libc::kill(seat as i32, libc::SIGSTOP) }, 0);
+    starter.order(START, 1);
+    let line = starter.line();
+    assert!(line.starts_with(r#"{"gap":"group","why":""#), "{line}");
+    let mut worker = starter.started(1);
+    worker.greets();
+    assert_eq!(group_of(worker.id), group.join(WORKERS).join("common"));
+    until(|| !Path::new(&format!("/proc/{seat}")).exists());
+    let next = starter.start(2);
+    assert_ne!(group_of(next.id), group.join(WORKERS).join("common"));
+}
+
 /// Memory of its own, and such that no number of a process shows. Kubernetes has the kernel end a container as a whole
 /// when it is full, and here only the group of the worker is.
 #[test]
@@ -409,13 +452,21 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
 #[ignore = "needs in-groups.sh"]
 fn a_worker_costs_no_other_also_while_more_than_half_is_taken() {
     let name = "a_worker_costs_no_other_also_while_more_than_half_is_taken";
-    if inside().is_none() {
-        return Case::new("large", 500).run(name);
-    }
+    let Some(group) = inside() else {
+        Case::new("large", 500).run(name);
+        // An eighth of it is no more than what the service keeps.
+        return Case::new("small", 128).run(name);
+    };
     let program = takes("large");
+    let is_large = read(group.join("memory.max")) == (500 * MIB).to_string();
     // What the service has, and what the neighbour has.
-    for (service, neighbours, how) in [(220, 60, "hidden"), (20, 235, "own")] {
-        let has = vec![1_u8; service * MIB as usize];
+    let cases = if is_large {
+        [(220, 60, "hidden"), (20, 235, "own")]
+    } else {
+        [(30, 25, "hidden"), (0, 30, "own")]
+    };
+    for (service, neighbours, how) in cases {
+        let has = vec![1_u8; service * MIB as usize + 1];
         let mut starter = Starter::new(&program);
         let mut neighbour = start_taker(&mut starter, 1);
         tell(&mut neighbour, neighbours, "own");
@@ -431,6 +482,92 @@ fn a_worker_costs_no_other_also_while_more_than_half_is_taken() {
         hear(&mut neighbour);
         assert_eq!(has[service], 1);
     }
+    fs::remove_file(program).unwrap();
+}
+
+/// The kernel gives the memory of files back when it is needed. So it is left, and not beside that something that workers have.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn what_workers_have_read_of_files_does_not_raise_their_limit() {
+    let name = "what_workers_have_read_of_files_does_not_raise_their_limit";
+    if inside().is_none() {
+        let case = Case::new("files", 400);
+        // If the group of the service is full, all of it ends, and so does this test.
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    }
+    let program = takes("files");
+    let has = vec![1_u8; 100 * MIB as usize];
+    let mut starter = Starter::new(&program);
+    let mut workers = [1, 2].map(|number| start_taker(&mut starter, number));
+    let files = [1, 2].map(|number| NotInMemory::new(number, 60));
+    for (worker, file) in workers.iter_mut().zip(&files) {
+        tell(worker, 60, file.0.to_str().unwrap());
+        hear(worker);
+    }
+    // A look later.
+    thread::sleep(Duration::from_millis(300));
+    for worker in &mut workers {
+        tell(worker, 170, "own");
+    }
+    assert!(starter.line().starts_with(r#"{"ended":"#));
+    assert_eq!(has[1], 1);
+    fs::remove_file(program).unwrap();
+}
+
+/// A file on a disk, of which the kernel has nothing in memory: whoever reads it first has it.
+struct NotInMemory(PathBuf);
+
+impl NotInMemory {
+    fn new(number: u32, mib: u64) -> Self {
+        let name = format!("not-in-memory-{number}-{}", std::process::id());
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&vec![1; (mib * MIB) as usize]).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: the call takes numbers.
+        let error =
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(error, 0);
+        Self(path)
+    }
+}
+
+impl Drop for NotInMemory {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// What it has shows in no number of a process, and it takes nothing more. So nobody but the starter can see to it that the
+/// service has room.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself() {
+    let name = "a_service_that_grows_slowly_ends_a_worker_that_does_nothing_and_not_itself";
+    if inside().is_none() {
+        let case = Case::new("slowly", 400);
+        fs::write(case.group.join("memory.oom.group"), "1").unwrap();
+        return case.run(name);
+    }
+    let program = takes("slowly");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    tell(&mut worker, 190, "hidden");
+    hear(&mut worker);
+    let mut has = Vec::new();
+    // Less between two looks than what is kept free for it.
+    while !wait_for(&starter) {
+        has.push(vec![1_u8; 2 * MIB as usize]);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let line = starter.line();
+    assert!(
+        line.starts_with(r#"{"ended":1,"code":null,"signal":9,"unasked":true"#),
+        "{line}"
+    );
+    assert!(has.iter().all(|piece| piece[0] == 1));
+    start_taker(&mut starter, 2);
     fs::remove_file(program).unwrap();
 }
 
@@ -681,23 +818,12 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     };
     state.wait_for_end();
     // Two were made ahead, and are still good: the next worker is in one.
-    starter.order(START, 2);
     let mut said = Vec::new();
     let mut workers = Vec::new();
     for number in 2..6 {
-        if number > 2 {
-            starter.order(START, number);
-        }
-        let mut line = starter.line();
-        if line.starts_with(r#"{"gap":"#) {
-            said.push(line);
-            line = starter.line();
-        }
-        let id = line
-            .split(['"', ':', ',', '}'])
-            .filter_map(|part| part.parse().ok())
-            .nth(1);
-        workers.push(starter.pipes_of(number, id.unwrap()));
+        let (worker, gap) = start_and_hear(&mut starter, number);
+        workers.push(worker);
+        said.extend(gap);
     }
     assert_eq!(
         said,
@@ -724,6 +850,39 @@ fn without_its_keeper_workers_go_on_in_a_common_group_and_the_service_hears_once
     let other = next.start(1);
     assert!(is_alive(&other));
     assert_eq!(places.map(|place| place.exists()), [false, true]);
+}
+
+/// The group is there without the keeper, and says it.
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn also_without_its_keeper_it_is_told_that_a_worker_has_filled_its_group() {
+    let name = "also_without_its_keeper_it_is_told_that_a_worker_has_filled_its_group";
+    if inside().is_none() {
+        return Case::new("filled-later", 400).run(name);
+    }
+    let program = takes("filled-later");
+    let mut starter = Starter::new(&program);
+    let mut worker = start_taker(&mut starter, 1);
+    // SAFETY: it is a child of the starter, which has not waited for it.
+    let done = unsafe { libc::kill(keeper_of(&starter) as i32, libc::SIGKILL) };
+    assert_eq!(done, 0);
+    // Two groups were ready.
+    let mut others: Vec<_> = (2..5)
+        .map(|number| start_and_hear(&mut starter, number))
+        .collect();
+    assert!(others.iter().any(|(_, gap)| gap.is_some()));
+    for (other, _) in &mut others {
+        hear(other);
+    }
+    tell(&mut worker, 400, "hidden");
+    let line = loop {
+        let line = starter.line();
+        if line.starts_with(r#"{"ended":1,"#) {
+            break line;
+        }
+    };
+    assert!(line.contains(r#""unasked":true,"filled":"#), "{line}");
+    fs::remove_file(program).unwrap();
 }
 
 /// The limit of one goes by what it has at that moment. Else a tenant could end the runs of another by starting one of its own.

@@ -1197,7 +1197,8 @@ a service that yours starts. They stay when the first one closes.
 that without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the memory is
 made of. When only a sixteenth of all is left, 32 to 512 MiB, no process gets more than it has: so the one that wants more ends,
 and not a larger one beside it. All worker processes together may have what your service leaves, but for a thirty-second part of
-all, 16 to 256 MiB.
+all, 16 to 256 MiB. If your service grows into that part, a worker process ends for it, also one that takes nothing more. What
+Linux keeps of files counts as left everywhere here, because it gives that back when it is needed.
 
 - **So a process that takes nearly everything ends earlier than without groups.** One program that had 448, 940 and 1932 MiB
   in containers with 500, 1000 and 2000 before Linux ended it, had 380, 816 and 1684 with groups.

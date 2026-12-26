@@ -9,14 +9,19 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use isotape_sandbox::close_inherited;
 
 use super::system::{Place, receive};
-use super::{Process, end_with, send_with};
+use super::{Process, end_with, forget_workers, send_with, wait};
 
 /// How many bytes the number of an error has, with the lowest first. It is all that a seat ever says.
 const ERROR_BYTES: usize = 4;
+
+/// So long the starter waits for it to become a worker. It may still be on its way into its group, so this is for one that somebody has
+/// stopped.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 pub struct Seat {
     process: Process,
@@ -81,14 +86,16 @@ impl Seat {
         let ask = || {
             let files: Vec<_> = pipes.into_iter().chain(file).collect();
             send_with(&self.socket, &[sort], &files)?;
-            // It closes where the program starts.
-            let mut error = Vec::new();
-            (&self.socket)
-                .take(ERROR_BYTES as u64)
-                .read_to_end(&mut error)?;
-            match <[u8; ERROR_BYTES]>::try_from(error) {
-                Ok(error) => Err(io::Error::from_raw_os_error(i32::from_le_bytes(error))),
-                Err(_) => Ok(()),
+            if wait([self.socket.as_fd()], Some(PATIENCE))? == [false] {
+                return Err(io::Error::other(
+                    "the process that was to be the next worker does not answer",
+                ));
+            }
+            // It closes where the program starts. Also where somebody ends it just then, as with any other start: that is seen soon.
+            let mut error = [0; ERROR_BYTES];
+            match (&self.socket).read(&mut error)? {
+                ERROR_BYTES => Err(io::Error::from_raw_os_error(i32::from_le_bytes(error))),
+                _ => Ok(()),
             }
         };
         match ask() {
@@ -105,10 +112,11 @@ fn sit(
     socket: &UnixStream,
     become_worker: impl FnOnce(u8, [OwnedFd; 3], Option<File>) -> io::Error,
 ) -> io::Result<()> {
+    forget_workers();
     end_with(starter)()?;
     // SAFETY: the calls take numbers, and a name that ends with a zero.
     unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"isotape-next".as_ptr());
+        libc::prctl(libc::PR_SET_NAME, c"isotape-next".as_ptr(), 0, 0, 0);
         // Ctrl+C in a terminal goes to the service, which may want to finish.
         libc::setpgid(0, 0);
     }
@@ -119,8 +127,8 @@ fn sit(
         unsafe { BorrowedFd::borrow_raw(number) }
     });
     let kept = [&kept[..], &[entry.as_fd(), socket.as_fd()]].concat();
-    // SAFETY: from here on this process uses no other descriptors, and no environment. It is a copy of one with one thread, and it
-    // ends without dropping what it does not use.
+    // SAFETY: from here on this process uses no other descriptors: it has no handler for a signal, and it ends, also where it panics,
+    // without dropping what it does not use. It is a copy of one with one thread.
     unsafe { close_inherited(&kept) }.map_err(|error| io::Error::other(error.to_string()))?;
     // Zero is whoever writes it. Before it is a worker, so that all a worker ever takes counts there.
     entry.write_all(b"0")?;

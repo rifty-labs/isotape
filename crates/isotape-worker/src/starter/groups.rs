@@ -6,7 +6,7 @@
 //! ├── isotape-service        the service, and all other processes that were in the group
 //! └── isotape-workers        bounded by what the service leaves
 //!     ├── common             workers that got no group of their own
-//!     └── <keeper>-<number>  one worker
+//!     └── <keeper>-<number>  one worker. The keeper by its number and when it began
 //! ```
 //!
 //! The kernel wants it so: a group that hands memory on to groups below it holds no processes. docs/protocol.md, "Groups".
@@ -15,6 +15,7 @@
 //! leaves a small process behind, the keeper, that makes and removes the groups of workers and can do nothing else.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -24,8 +25,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::super::{Process, plain, send_with, wait};
-use super::{Groups, Memory, group_by, groups, limit_in, machine_by, own_groups};
+use super::super::{Process, forget_workers, plain, send_with, wait};
+use super::{Groups, Memory, groups, kept_by, limit_in, machine_by, own_groups};
 
 const SERVICE: &str = "isotape-service";
 const WORKERS: &str = "isotape-workers";
@@ -77,7 +78,8 @@ pub struct WorkerGroups {
 /// A group of one worker.
 struct Group {
     number: u32,
-    have: Again,
+    folder: PathBuf,
+    has: Has,
     limit: File,
     set: u64,
 }
@@ -115,42 +117,46 @@ impl WorkerGroups {
 
     /// Where the next worker starts. With an error, for people, if that is not a group of its own.
     pub fn next(&mut self) -> io::Result<(Place, Option<io::Error>)> {
-        let made = match &mut self.keeper {
-            Some(keeper) => keeper.next().and_then(|(number, entry, limit)| {
-                let group = self.layout.workers.join(name(keeper.process.id, number));
-                let have = Again::open(&group.join("memory.current"))?;
-                Ok((number, entry, have, limit))
-            }),
-            // It was told when that happened.
-            None => Err(gone()),
+        let error = match self.next_of_its_own() {
+            Ok(place) => return Ok((place, None)),
+            Err(error) => error,
         };
-        match made {
-            Ok((number, entry, have, limit)) => {
-                let group = Group {
-                    number,
-                    have,
-                    limit,
-                    set: self.most,
-                };
-                Ok((
-                    Place {
-                        entry,
-                        group: Some(group),
-                    },
-                    None,
-                ))
-            }
-            Err(error) => {
-                if error.kind() == io::ErrorKind::UnexpectedEof {
-                    self.keeper = None;
-                }
-                let place = Place {
-                    entry: self.layout.common.try_clone()?,
-                    group: None,
-                };
-                Ok((place, Some(error)))
-            }
+        if error.kind() == io::ErrorKind::UnexpectedEof
+            && let Some(mut keeper) = self.keeper.take()
+        {
+            keeper.process.kill();
+            let _ = keeper.process.wait();
         }
+        let place = Place {
+            entry: self.layout.common.try_clone()?,
+            group: None,
+        };
+        Ok((place, Some(error)))
+    }
+
+    fn next_of_its_own(&mut self) -> io::Result<Place> {
+        // It was told when that happened.
+        let keeper = self.keeper.as_mut().ok_or_else(gone)?;
+        let (number, entry, limit) = keeper.next()?;
+        let folder = self.layout.workers.join(name(&keeper.name, number));
+        let has = Has::open(&folder).inspect_err(|_| {
+            let _ = keeper.say(REMOVE, number);
+        })?;
+        Ok(Place {
+            entry,
+            group: Some(Group {
+                number,
+                folder,
+                has,
+                limit,
+                set: self.most,
+            }),
+        })
+    }
+
+    /// The group for those that get none of their own: whoever writes `0` there is in it.
+    pub fn common(&self) -> BorrowedFd<'_> {
+        self.layout.common.as_fd()
     }
 
     /// The worker has started there.
@@ -171,13 +177,8 @@ impl WorkerGroups {
     /// for that.
     pub fn ended(&mut self, worker: u32) -> Option<u64> {
         let group = self.of.remove(&worker)?;
-        let keeper = self.keeper.as_ref()?.process.id;
-        let events = self
-            .layout
-            .workers
-            .join(name(keeper, group.number))
-            .join("memory.events.local");
-        let was_full = fs::read_to_string(events).is_ok_and(|events| {
+        let events = fs::read_to_string(group.folder.join("memory.events.local"));
+        let was_full = events.is_ok_and(|events| {
             let mut lines = events.lines().filter_map(|line| line.split_once(' '));
             lines.any(|(what, times)| what == "oom" && times != "0")
         });
@@ -201,19 +202,28 @@ impl WorkerGroups {
     /// But never so much that all together would be at their limit: one that takes all it can meets its own limit first, and costs
     /// no other. Else the kernel would look for the largest process in the group of all, and it does not find memory that no number
     /// of a process shows.
+    ///
+    /// All of that is without what the kernel keeps of files: it gives that back when it is needed, so it counts as left. The first
+    /// error comes when all limits are set.
     pub fn bound(&mut self) -> io::Result<()> {
         let (have, all) = self.layout.have_and_left()?;
-        put(&self.layout.limit, have + left_beyond(&all, margin))?;
-        self.layout.repeat_limits()?;
+        let for_all = |one: &Memory| (have + one.left).saturating_sub(margin(one.size));
+        let for_all = all.iter().map(for_all).min().unwrap_or(0);
+        // Those that take nothing more would keep what they have, and the service would meet the limit of the machine or container.
+        let has_to_end = for_all < have;
+        let limit = if has_to_end {
+            &self.layout.limit_at_once
+        } else {
+            &self.layout.limit
+        };
+        put(limit, for_all)?;
+        let mut done = self.layout.repeat_limits();
         let beyond = left_beyond(&all, |size| size / SHORT_PART);
         let before_all = left_beyond(&all, |size| 2 * margin(size));
         for group in self.of.values_mut() {
-            // After what is left. If it has grown in between, that is a little too much and not an end for nothing.
-            let has = group.have.number()?;
-            let most = self.most.max(has.saturating_add(beyond));
-            group.allow(most.min(has.saturating_add(before_all)))?;
+            done = done.and(group.bound(self.most, beyond, before_all));
         }
-        Ok(())
+        done
     }
 
     /// When all workers have ended or are about to. Nobody else may be there to ask how the keeper ended: Node as process 1 of a
@@ -222,6 +232,7 @@ impl WorkerGroups {
         if let Some(Keeper {
             mut process,
             socket,
+            ..
         }) = self.keeper
         {
             drop(socket);
@@ -231,6 +242,9 @@ impl WorkerGroups {
                 }
                 let _ = wait([], Some(SHORTLY));
             }
+            // The next starter removes what it leaves behind.
+            process.kill();
+            let _ = process.wait();
         }
     }
 }
@@ -249,6 +263,18 @@ fn margin(size: u64) -> u64 {
 }
 
 impl Group {
+    fn bound(&mut self, most: u64, beyond: u64, before_all: u64) -> io::Result<()> {
+        // Else what it has of files changes nothing, and that is the longer one to read.
+        let is_plain = before_all >= most && self.has.all()?.saturating_add(beyond) <= most;
+        if is_plain {
+            return self.allow(most);
+        }
+        // After what is left. If it has grown in between, that is a little too much and not an end for nothing.
+        let has = self.has.kept()?;
+        let limit = most.max(has.saturating_add(beyond));
+        self.allow(limit.min(has.saturating_add(before_all)))
+    }
+
     fn allow(&mut self, bytes: u64) -> io::Result<()> {
         if bytes != self.set {
             put(&self.limit, bytes)?;
@@ -258,8 +284,8 @@ impl Group {
     }
 }
 
-/// If the group has more already, the kernel ends processes in it. The files are open so that this process does not wait
-/// for that, from Linux 6.16 on.
+/// If the group has more already, the kernel takes back what it has of files, and then ends processes in it. From Linux 6.16 on it
+/// does that when the group wants more, if the file is open for not waiting, and else at once.
 fn put(mut file: &File, text: impl ToString) -> io::Result<()> {
     // At once: each write is an order of its own.
     file.write_all(text.to_string().as_bytes())
@@ -278,7 +304,9 @@ struct Layout {
     /// `workers`, for the keeper.
     folder: File,
     limit: File,
-    have: Again,
+    /// The same, for a limit that is to hold also if nobody there wants more.
+    limit_at_once: File,
+    have: Has,
     common: File,
     machine: Again,
     /// The group of the service as it was, and all it lies in.
@@ -290,8 +318,31 @@ struct Layout {
 /// What says how much a group may have and has.
 struct Above {
     most: Again,
-    used: Again,
+    has: Has,
+}
+
+/// What a group has.
+struct Has {
+    all: Again,
     kinds: Again,
+}
+
+impl Has {
+    fn open(group: &Path) -> io::Result<Self> {
+        Ok(Self {
+            all: Again::open(&group.join("memory.current"))?,
+            kinds: Again::open(&group.join("memory.stat"))?,
+        })
+    }
+
+    fn all(&mut self) -> io::Result<u64> {
+        self.all.read()?.trim().parse().map_err(io::Error::other)
+    }
+
+    /// But for files, which the kernel would give back.
+    fn kept(&mut self) -> io::Result<u64> {
+        kept_by(self.all.read()?, self.kinds.read()?)
+    }
 }
 
 /// A file of the kernel that is read again and again. It is made anew each time it is read from its beginning, and staying open
@@ -325,10 +376,6 @@ impl Again {
             }
             self.room.resize(self.room.len() * 2, 0);
         }
-    }
-
-    fn number(&mut self) -> io::Result<u64> {
-        self.read()?.trim().parse().map_err(io::Error::other)
     }
 }
 
@@ -368,7 +415,7 @@ impl Layout {
         }
         remove_left_behind(&workers)?;
         let mut repeated = Vec::new();
-        if !site.has_leaf {
+        if site.leaf.is_none() {
             for name in ["memory.max", "memory.high"] {
                 // The group of the whole machine has none.
                 if let Some(limit) = Again::open_if_there(&site.root.join(name))? {
@@ -379,52 +426,47 @@ impl Layout {
         }
         let mut above = Vec::new();
         for group in &site.above {
-            let of = |name| Again::open_if_there(&group.join(name));
-            if let (Some(most), Some(used), Some(kinds)) =
-                (of("memory.max")?, of("memory.current")?, of("memory.stat")?)
-            {
-                above.push(Above { most, used, kinds });
+            if let Some(most) = Again::open_if_there(&group.join("memory.max"))? {
+                let has = Has::open(group)?;
+                above.push(Above { most, has });
             }
         }
         Ok(Self {
             folder: File::open(&workers)?,
             limit: to_write(&workers.join("memory.max"))?,
+            limit_at_once: File::options()
+                .write(true)
+                .open(workers.join("memory.max"))?,
             common: to_write(&common.join("cgroup.procs"))?,
             repeated,
             above,
             machine: Again::open(Path::new("/proc/meminfo"))?,
-            have: Again::open(&workers.join("memory.current"))?,
+            have: Has::open(&workers)?,
             workers,
         })
     }
 
-    /// Of the machine, and of each group with a limit.
-    fn memory(&mut self) -> io::Result<Vec<Memory>> {
-        let mut all = vec![machine_by(self.machine.read()?.as_bytes())?];
-        for group in &mut self.above {
-            if let Some(size) = limit_in(group.most.read()?) {
-                all.push(group_by(size, group.used.read()?, group.kinds.read()?)?);
-            }
-        }
-        Ok(all)
-    }
-
-    /// What the workers have, and what is left beside that. The two are read one after the other, and in between a worker
-    /// may take memory or end and give it back. A sum of what they had after and what was left before would be too low by
-    /// all that one gave back, and the kernel would end another for it.
+    /// What the workers have, and what is left beside that, of the machine and of each group with a limit.
     fn have_and_left(&mut self) -> io::Result<(u64, Vec<Memory>)> {
-        let mut before = self.have.number()?;
-        for _ in 1..READINGS {
-            let all = self.memory()?;
-            let after = self.have.number()?;
-            if after.abs_diff(before) <= STILL {
-                return Ok((after.max(before), all));
-            }
-            before = after;
-        }
-        // They take or give back all the time. Rather too much until the next look than an end for nothing.
-        let all = self.memory()?;
-        Ok((self.have.number()?.max(before), all))
+        let Self {
+            have,
+            machine,
+            above,
+            ..
+        } = self;
+        at_one_time(
+            || have.kept(),
+            || {
+                let mut all = vec![machine_by(machine.read()?.as_bytes())?];
+                for group in &mut *above {
+                    if let Some(size) = limit_in(group.most.read()?) {
+                        let left = size.saturating_sub(group.has.kept()?);
+                        all.push(Memory { size, left });
+                    }
+                }
+                Ok(all)
+            },
+        )
     }
 
     /// The service was in a group with these limits, and a program looks at its own group only: Node does, for the size of its
@@ -441,14 +483,35 @@ impl Layout {
     }
 }
 
+/// The two are read one after the other, and in between a worker may take memory or end and give it back. A sum of what they had after
+/// and what was left before would be too low by all that one gave back, and the kernel would end another for it.
+fn at_one_time<Left>(
+    mut have: impl FnMut() -> io::Result<u64>,
+    mut left: impl FnMut() -> io::Result<Left>,
+) -> io::Result<(u64, Left)> {
+    let mut before = have()?;
+    for _ in 1..READINGS {
+        let all = left()?;
+        let after = have()?;
+        if after.abs_diff(before) <= STILL {
+            return Ok((after.max(before), all));
+        }
+        before = after;
+    }
+    // They take and give back all the time, as a program would that wants the sum to be too high. Then it is rather too low until the
+    // next look: that can end a worker, and the other one the service.
+    let all = left()?;
+    Ok((have()?.min(before), all))
+}
+
 /// Where the groups are to be.
 struct Site {
     root: PathBuf,
     /// `root` and all it lies in, as far as they are to be seen.
     above: Vec<PathBuf>,
-    /// Whether the service was started in a group below `root` by whoever made that: systemd does it with
+    /// The group below `root` that the service was started in by whoever made that: systemd does it with
     /// `DelegateSubgroup=`. Nothing has to be moved then.
-    has_leaf: bool,
+    leaf: Option<OsString>,
 }
 
 impl Site {
@@ -485,7 +548,9 @@ impl Site {
                 return Ok(Self {
                     root: root.into(),
                     above,
-                    has_leaf: !is_laid_out,
+                    leaf: (group.file_name())
+                        .filter(|_| !is_laid_out)
+                        .map(OsString::from),
                 });
             }
         }
@@ -497,7 +562,7 @@ impl Site {
         Ok(Self {
             root: group,
             above,
-            has_leaf: false,
+            leaf: None,
         })
     }
 
@@ -528,14 +593,13 @@ impl Site {
                 "somebody else divides its group already, and hands down `{kind}`"
             ));
         }
-        let own_leaf = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         for entry in fs::read_dir(&self.root).map_err(|error| cannot(&self.root, &error))? {
             let entry = entry.map_err(|error| cannot(&self.root, &error))?;
             let name = entry.file_name();
             let is_known = [SERVICE, WORKERS, OF_SYSTEMD]
                 .iter()
                 .any(|one| name == *one)
-                || self.has_leaf && Path::new(own_leaf.trim()).ends_with(&name);
+                || self.leaf.as_ref() == Some(&name);
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !is_known {
                 return Err(format!(
                     "somebody else divides its group already: it has a group `{}`",
@@ -544,18 +608,18 @@ impl Site {
             }
         }
         let all = processes(&self.root).map_err(|error| cannot(&self.root, &error))?;
-        if let Some(stranger) = all.iter().find(|process| !is_related(**process, service)) {
+        if let Some(stranger) = all.iter().find(|process| is_stranger(**process, service)) {
             return Err(format!(
                 "its group has a process that is neither above nor below the service: {}",
                 described(*stranger)
             ));
         }
         self.divide(service, &of_service, &workers)
-            .inspect_err(|_| self.undo(&of_service, &workers))
+            .inspect_err(|_| self.undo(&of_service, &workers, &handed))
     }
 
     fn divide(&self, service: u32, of_service: &Path, workers: &Path) -> Result<(), String> {
-        let new: &[&Path] = if self.has_leaf {
+        let new: &[&Path] = if self.leaf.is_some() {
             &[workers]
         } else {
             &[of_service, workers]
@@ -576,13 +640,12 @@ impl Site {
                 break;
             }
             rounds += 1;
-            if rounds > 20 || self.has_leaf {
+            if rounds > 20 || self.leaf.is_some() {
                 return Err("processes come into its group all the time".into());
             }
             for process in all {
                 // One that came by another way than a start.
-                if !is_related(process, service) && Path::new(&format!("/proc/{process}")).exists()
-                {
+                if is_stranger(process, service) {
                     return Err(format!(
                         "somebody else uses its group: {}",
                         described(process)
@@ -599,14 +662,16 @@ impl Site {
         Ok(())
     }
 
-    /// As far as that goes. The first error is the one to tell.
-    fn undo(&self, of_service: &Path, workers: &Path) {
-        for group in [workers, &self.root] {
-            let kinds = KINDS.map(|kind| format!("-{kind}")).join(" ");
-            let _ = fs::write(group.join("cgroup.subtree_control"), kinds);
-        }
+    /// As far as that goes. The first error is the one to tell. `handed`: what the group handed down before.
+    fn undo(&self, of_service: &Path, workers: &Path, handed: &[String]) {
         let _ = fs::remove_dir(workers);
-        if !self.has_leaf {
+        for kind in KINDS {
+            if handed.iter().all(|one| one != kind) {
+                let kind = format!("-{kind}");
+                let _ = fs::write(self.root.join("cgroup.subtree_control"), kind);
+            }
+        }
+        if self.leaf.is_none() {
             for process in processes(of_service).unwrap_or_default() {
                 let _ = move_to(process, &self.root);
             }
@@ -670,9 +735,10 @@ fn move_to(process: u32, group: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether it is the service, one that it comes from, or one that comes from it.
-fn is_related(process: u32, service: u32) -> bool {
-    process != 0 && (is_above(process, service) || is_above(service, process))
+/// Whether it is there, and neither the service nor one that it comes from or that comes from it.
+fn is_stranger(process: u32, service: u32) -> bool {
+    let is_related = || is_above(process, service) || is_above(service, process);
+    process == 0 || !is_related() && Path::new(&format!("/proc/{process}")).exists()
 }
 
 fn is_above(process: u32, mut other: u32) -> bool {
@@ -690,11 +756,21 @@ fn is_above(process: u32, mut other: u32) -> bool {
 }
 
 fn parent_of(process: u32) -> Option<u32> {
+    about(process, 1)?.parse().ok()
+}
+
+/// What `/proc/<process>/stat` says at the place `at` after the name.
+fn about(process: u32, at: usize) -> Option<String> {
     // Its name, in brackets, may hold anything.
     let text = fs::read(format!("/proc/{process}/stat")).ok()?;
     let end = text.iter().rposition(|byte| *byte == b')')?;
     let rest = str::from_utf8(&text[end + 1..]).ok()?;
-    rest.split_whitespace().nth(1)?.parse().ok()
+    Some(rest.split_whitespace().nth(at)?.to_owned())
+}
+
+/// Its number and when it began. The number alone may be that of another process later.
+fn name_of(process: u32) -> Option<String> {
+    Some(format!("{process}-{}", about(process, 19)?))
 }
 
 fn described(process: u32) -> String {
@@ -706,7 +782,7 @@ fn described(process: u32) -> String {
     format!("number {process}, `{name}`")
 }
 
-fn name(keeper: u32, number: u32) -> String {
+fn name(keeper: &str, number: u32) -> String {
     format!("{keeper}-{number}")
 }
 
@@ -715,10 +791,11 @@ fn remove_left_behind(workers: &Path) -> io::Result<()> {
     for entry in fs::read_dir(workers)? {
         let entry = entry?;
         let name = entry.file_name();
-        let keeper = name.to_str().and_then(|name| name.split_once('-'));
+        let keeper = name.to_str().and_then(|name| name.rsplit_once('-'));
         if let Some((keeper, _)) = keeper
-            && keeper.parse::<u32>().is_ok()
-            && !Path::new("/proc").join(keeper).exists()
+            && let Some((process, _)) = keeper.split_once('-')
+            && let Ok(process) = process.parse()
+            && name_of(process).as_deref() != Some(keeper)
         {
             let _ = fs::remove_dir(entry.path());
         }
@@ -735,6 +812,8 @@ struct Limits {
 /// What the starter has of the keeper.
 struct Keeper {
     process: Process,
+    /// See [`name_of`]. Its groups begin with it.
+    name: String,
     socket: UnixStream,
 }
 
@@ -748,15 +827,25 @@ fn gone() -> io::Error {
 impl Keeper {
     fn start(folder: &File, limits: &Limits) -> io::Result<Self> {
         let (socket, theirs) = UnixStream::pair()?;
+        // It answers at once, unless somebody has stopped it.
+        socket.set_read_timeout(Some(PATIENCE))?;
+        socket.set_write_timeout(Some(PATIENCE))?;
         // SAFETY: this process has one thread, so nothing is in the middle of anything.
-        match unsafe { libc::fork() } {
-            -1 => Err(io::Error::last_os_error()),
+        let mut process = match unsafe { libc::fork() } {
+            -1 => return Err(io::Error::last_os_error()),
             0 => keep(folder.as_fd(), &theirs, limits),
-            id => Ok(Self {
-                process: Process::new(id as u32),
-                socket,
-            }),
-        }
+            id => Process::new(id as u32),
+        };
+        let Some(name) = name_of(process.id) else {
+            process.kill();
+            let _ = process.wait();
+            return Err(io::Error::other("/proc does not say when it began"));
+        };
+        Ok(Self {
+            process,
+            name,
+            socket,
+        })
     }
 
     fn say(&self, what: u8, number: u32) -> io::Result<()> {
@@ -774,15 +863,20 @@ impl Keeper {
         }
         let mut bytes = [0; WORD_BYTES];
         let (read, files) = receive(&self.socket, &mut bytes)?;
-        let heard = (read == WORD_BYTES).then(|| read_word(bytes));
+        if read != WORD_BYTES {
+            return Err(gone());
+        }
+        let (what, number) = read_word(bytes);
         let _ = self.say(MAKE_ONE, 0);
-        match (heard, <[OwnedFd; 2]>::try_from(files)) {
-            (Some((MADE, number)), Ok([entry, limit])) => Ok((number, entry.into(), limit.into())),
-            (Some((FAILED, error)), _) => Err(io::Error::from_raw_os_error(error as i32)),
-            _ => {
-                let _ = self.process.try_wait();
-                Err(gone())
+        match (what, <[OwnedFd; 2]>::try_from(files)) {
+            (MADE, Ok([entry, limit])) => Ok((number, entry.into(), limit.into())),
+            // This process may have no more files open, so they are lost.
+            (MADE, Err(_)) => {
+                let _ = self.say(REMOVE, number);
+                Err(io::Error::from_raw_os_error(libc::EMFILE))
             }
+            (FAILED, _) => Err(io::Error::from_raw_os_error(number as i32)),
+            _ => Err(gone()),
         }
     }
 }
@@ -853,24 +947,27 @@ pub fn receive(socket: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Vec<
 
 /// The keeper. It ends when the starter has, and all groups it has made are gone.
 fn keep(folder: BorrowedFd<'_>, socket: &UnixStream, limits: &Limits) -> ! {
+    forget_workers();
     // SAFETY: the calls take numbers, and a name that ends with a zero.
     let own = unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"isotape-groups".as_ptr());
+        libc::prctl(libc::PR_SET_NAME, c"isotape-groups".as_ptr(), 0, 0, 0);
         // What ends the starter, such as a signal to its group, is not to end this before the groups are gone.
         libc::setpgid(0, 0);
         libc::getpid() as u32
     };
-    // SAFETY: from here on this process uses no other descriptors, and no environment. It is a copy of one with one thread.
+    let own = name_of(own);
+    // SAFETY: from here on this process uses no other descriptors: it has no handler for a signal, and ends where it panics. It is a
+    // copy of one with one thread.
     let locked = unsafe { isotape_sandbox::close_inherited(&[folder, socket.as_fd()]) }
         .and_then(|closed| isotape_sandbox::lock_group_keeper(closed, folder, socket.as_fd()));
     // The starter sees that the socket has closed.
-    if locked.is_ok() {
-        serve(folder, socket, limits, own);
+    if let (Ok(()), Some(own)) = (&locked, own) {
+        serve(folder, socket, limits, &own);
     }
     crate::end::exit(i32::from(locked.is_err()))
 }
 
-fn serve(folder: BorrowedFd<'_>, socket: &UnixStream, limits: &Limits, own: u32) {
+fn serve(folder: BorrowedFd<'_>, socket: &UnixStream, limits: &Limits, own: &str) {
     let mut last = 0;
     // In use, and to be removed.
     let (mut made, mut over): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
@@ -977,5 +1074,40 @@ fn remove(folder: BorrowedFd<'_>, name: &str) -> io::Result<()> {
     match unsafe { libc::unlinkat(folder.as_raw_fd(), path.as_ptr(), libc::AT_REMOVEDIR) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program can take memory and give it back just as the starter reads. That may not raise what all workers may have.
+    #[test]
+    fn who_takes_and_gives_back_all_the_time_gets_no_more_for_it() {
+        // The service has 100 of 400. Whenever it is read what is left, the workers have 100.
+        let sum = |have: [u64; 5]| {
+            let mut have = have.into_iter();
+            let (have, left) = at_one_time(|| Ok(have.next().unwrap() * MIB), || Ok(200 * MIB))?;
+            io::Result::Ok((have + left) / MIB)
+        };
+        assert_eq!(sum([100, 100, 0, 0, 0]).unwrap(), 300);
+        assert_eq!(sum([200, 100, 100, 0, 0]).unwrap(), 300);
+        assert_eq!(sum([100, 200, 100, 200, 100]).unwrap(), 300);
+    }
+
+    #[test]
+    fn a_process_is_known_by_more_than_its_number() {
+        let own = std::process::id();
+        let name = name_of(own).unwrap();
+        assert!(name.starts_with(&format!("{own}-")));
+        assert_eq!(name_of(own), Some(name));
+        let mut other = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(about(other.id(), 19) >= about(own, 19));
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert_eq!(name_of(other.id()), None);
     }
 }
