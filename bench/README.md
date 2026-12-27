@@ -283,6 +283,8 @@ counted as quiet. The `.txt` next to it is the table, made from the `.json`. Com
 of their own. `src/report.rs` describes the fields. [Format 6](src/format-6.json) has an example with invented
 numbers. Each baseline has a separate repeat, named with `again`. Its `base` is the zero-based position of that
 baseline in the scenario, just as for each comparison. The table folds the repeats into the spreads.
+`show` checks that all seven sides are present, the launch and sample counts match the plan, and both
+groups use the same V8. Only the default-flags side can use different flags.
 
 `show` also reads [format 4](src/format-4.json). Those runs repeated only `bare V8`. Where a file includes
 Node, the table shows the recorded medians and says `no result: bare V8 to its result was not repeated`.

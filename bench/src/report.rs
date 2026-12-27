@@ -148,6 +148,7 @@ impl Report {
                 let whole = sides.len() >= 2
                     && sides.len() == build.v8.len()
                     && launches > 0
+                    && (format == 4 || scenario.matches_plan(&report.plan, launches))
                     && sides.iter().all(|side| {
                         side.launches.len() == launches
                             && side.base.is_none_or(|base| base < sides.len())
@@ -253,9 +254,26 @@ impl fmt::Display for Report {
 }
 
 impl Measured {
+    /// Format 6 takes two rounds per side. Only first-run starts a process for each sample.
+    fn matches_plan(&self, plan: &Plan, launches: usize) -> bool {
+        let per_turn = if self.id == "first-run" {
+            plan.processes_per_turn
+        } else {
+            plan.per_turn
+        };
+        launches == plan.launches
+            && per_turn > 0
+            && per_turn.checked_mul(2 * driver::SIDES.len()) == Some(self.samples_per_launch)
+    }
+
     /// Check the recorded links before using one engine's samples to judge another.
     fn controls_match(&self, format: u32, v8: &[Identity]) -> bool {
         let sides = &self.sides;
+        // Unique known names then guarantee the full set, even if a whole group went missing.
+        if format == FORMAT && sides.len() != driver::SIDES.len() {
+            return false;
+        }
+        let mut common = None;
         for (index, side) in sides.iter().enumerate() {
             let Some(known) = driver::SIDES.iter().find(|s| s.name == side.name) else {
                 // Older files can have other comparisons, but only the original bare control.
@@ -272,21 +290,20 @@ impl Measured {
             if format == 4 && side.name == RESULT_AGAIN.name {
                 return false;
             }
-            if let Some(base) = side.base {
-                // The default-flags engine alone changes flags. A misplaced V8 identity
-                // would reverse the subtraction and label Node's overhead as a flag cost.
-                if side.name == driver::DEFAULT_FLAGS.name {
-                    if v8[base].flags == v8[index].flags {
-                        return false;
-                    }
-                } else if v8[base] != v8[index] {
+            // Both baselines use the same V8. Only the default-flags engine changes
+            // flags and may therefore have a different cache tag.
+            let identity = &v8[index];
+            if side.name == driver::DEFAULT_FLAGS.name {
+                let Some(base) = side.base.map(|i| &v8[i]) else {
+                    return false;
+                };
+                if identity.flags == base.flags
+                    || identity.version != base.version
+                    || identity.heap_ceiling != base.heap_ceiling
+                {
                     return false;
                 }
-            } else if format == FORMAT
-                && !sides
-                    .iter()
-                    .any(|s| s.base == Some(index) && s.is_control())
-            {
+            } else if *common.get_or_insert(identity) != identity {
                 return false;
             }
         }
@@ -672,6 +689,59 @@ mod tests {
         report.builds[0].scenarios[0].sides.swap(3, 6);
         let file = serde_json::to_string(&report).unwrap();
         assert!(Report::parse(&file).is_err(), "{report}");
+    }
+
+    #[test]
+    fn format_six_needs_the_whole_set_of_sides() {
+        for keep in [4, 6] {
+            let mut report = Report::parse(CURRENT).unwrap();
+            let build = &mut report.builds[0];
+            build.v8.truncate(keep);
+            build.scenarios[0].sides.truncate(keep);
+            assert!(Report::parse(&serde_json::to_string(&report).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn one_build_cannot_mix_v8_identities_even_between_groups() {
+        for damage in ["version", "heap", "flags", "tag"] {
+            let mut report = Report::parse(CURRENT).unwrap();
+            let v8 = &mut report.builds[0].v8;
+            match damage {
+                "version" => v8[3].version = "2.0".into(),
+                "heap" => v8[3].heap_ceiling /= 2,
+                "flags" => {
+                    let defaults = v8[3].clone();
+                    v8[4..].fill(defaults);
+                }
+                "tag" => {
+                    for identity in &mut v8[4..] {
+                        identity.cache_tag += 1;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let file = serde_json::to_string(&report).unwrap();
+            assert!(Report::parse(&file).is_err(), "{damage}");
+        }
+    }
+
+    #[test]
+    fn format_six_needs_all_the_planned_launches_and_samples() {
+        let mut report = Report::parse(CURRENT).unwrap();
+        let scenario = &mut report.builds[0].scenarios[0];
+        scenario.id = "first-run".into();
+        scenario.samples_per_launch = 28;
+        let reload = |report: &Report| Report::parse(&serde_json::to_string(report).unwrap());
+        assert!(reload(&report).is_ok());
+        report.builds[0].scenarios[0].samples_per_launch = 24;
+        assert!(reload(&report).is_err());
+        let scenario = &mut report.builds[0].scenarios[0];
+        scenario.samples_per_launch = 28;
+        for side in &mut scenario.sides {
+            side.launches.truncate(1);
+        }
+        assert!(reload(&report).is_err());
     }
 
     #[test]
