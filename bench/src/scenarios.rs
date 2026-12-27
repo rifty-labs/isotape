@@ -118,7 +118,7 @@ const SHARED_ARRAYS: u32 = 64;
 /// flags begins to collect garbage because of them. The time to map does not depend on it.
 const SHARED_BYTES: usize = 512 * 1024;
 
-/// Those that a result has.
+/// Those measured by default.
 pub fn all() -> Vec<Scenario> {
     every()
         .into_iter()
@@ -126,7 +126,7 @@ pub fn all() -> Vec<Scenario> {
         .collect()
 }
 
-/// Measured only by `try` with its name: a full run would take far longer with them.
+/// Measured by name with `only` or `try`. The default run would take far longer with them.
 pub fn is_on_request(scenario: &Scenario) -> bool {
     scenario.calls_host
 }
