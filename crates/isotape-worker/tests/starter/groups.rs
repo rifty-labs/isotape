@@ -1050,8 +1050,11 @@ fn a_starter_that_finds_swap_beside_groups_makes_none_and_leaves_no_old_limit() 
     drop(first);
     fs::write(group.join("memory.swap.max"), (400 * MIB).to_string()).unwrap();
     fs::write(group.join("memory.max"), (800 * MIB).to_string()).unwrap();
-    // Its keeper removes its groups.
-    until(|| children(&group.join(WORKERS)) == ["common"]);
+    // Its keeper removes its groups. Linux 7.0 lets it do so while a worker is still on its way out, and that one counts here until it is
+    // gone. A starter that comes before that goes by the groups that are there, since somebody is in them.
+    let workers = group.join(WORKERS);
+    until(|| children(&workers) == ["common"]);
+    until(|| read(workers.join("cgroup.events")).contains("populated 0"));
     let mut second = Starter::with_groups(WORKER);
     let mut worker = second.start(1);
     worker.greets();
