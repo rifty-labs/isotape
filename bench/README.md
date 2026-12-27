@@ -45,9 +45,9 @@ cargo run -p isotape-bench -- check            # build, then run every scenario 
 A GitHub-hosted runner will not do: a process of the runner's own wakes up whenever isolates or processes are
 made and takes a good part of the machine. The harness refuses such a machine, and it is right to.
 
-`new-tenant` may never give a valid result on a Mac. On an Apple M2 that nobody used, macOS itself and others took about
-0.33 processors while processes were started one after another, and 0.25 are allowed: see
-[what took them](results/2026-12-27-resource-control.md#no-valid-overhead-over-bare-v8). A full run has that scenario in
+`new-tenant` may be refused on a Mac that nobody uses. On an Apple M2 other activity took about 0.33 processors while
+it ran, and 0.25 are allowed: see
+[what was seen](results/2026-12-27-resource-control.md#no-valid-overhead-over-bare-v8). A full run has that scenario in
 it, so name the others with `only`. To see whether a change makes the start slower, measure before and after in turns.
 
 Use `try` while you work on the harness. Every line with a time ends in `[NOT VALID]`, and it writes to

@@ -3,16 +3,20 @@
 Between `00e906e3` (#424) and `53a0601a` (#484) isotape learned to count and bound far more of what programs take: #408
 to #484. This says whether a service that uses the Node package pays for it.
 
-**It does not, as far as this can tell: nothing became 10 % or more slower or larger.** Three things became much faster.
+**Nothing stood out as 10 % or more slower or larger, beyond the spread in all three series.** Some measurements are too
+noisy to rule it out, shared bytes most of all. Three things became much faster.
+
+Two things became a little slower. An empty WebAssembly module takes 4 to 5 % more on Linux, beyond the spread in every
+series, and 3 to 7 % more on macOS. A small function that is new takes about 3 % more after a pause on macOS.
 
 **None of this is a valid result of the harness.** It was measured with a script of its own, which notes the load and
 does not refuse a busy machine. Why there is no valid one: [below](#no-valid-overhead-over-bare-v8).
 
 - **How:** in each turn a new Node process with the commit before, one with the commit after, and one more with the
-  commit before, in an order that changes. A series is 12 turns, for memory 5. The three changes in a row are of three
-  series.
+  commit before, in an order that changes. A series is 12 turns, for memory 5. Each turn gives a change in percent, and
+  the change of a series is the median of them. The three changes in a row are of three series.
 - **± is the spread:** how far the turns of a series lie from the change given, without the one that is furthest, and no
-  less than how far the commit before is from itself. The range is that of the three series.
+  less than the median change between the two runs of the commit before. The range is that of the three series.
 - **macOS arm64:** Apple M2, on power, not used by anybody else, Node 24.18.0.
 - **Linux x64: a hint only.** Virtual machines of GitHub with 4 processors, not the same one for all rows, Node 24.14.1.
 - Do not compare the two platforms with each other: they are different machines.
@@ -34,14 +38,14 @@ does not refuse a busy machine. Why there is no valid one: [below](#no-valid-ove
 | One empty WebAssembly module, 200 in a run | 16.7 → 17.5 µs | +4.8, +3.1, +7.1 ±4 to 6 ² | 9.0 → 9.3 µs | +4.8, +4.2, +4.7 ±3 |
 | One WebAssembly module of 1000 functions | 0.112 → 0.112 ms | +0.6, +0.7, +0.3 ±1 to 3 | 0.159 → 0.160 ms | +0.1, +0.7, +0.9 ±2 |
 | Memory of an idle worker process ³ | 4.58 → 4.67 MiB | +1.7, +2.8, +1.7 ±1 to 3 | 2.15 → 2.18 MiB | −0.4, +4.4, +3.5 ±2 to 5 |
-| Memory of all processes of an idle `Isotape` | 15.6 → 15.7 MiB | +1.0, +0.8, +1.6 ±1 | 8.02 → 8.05 MiB | −0.8, +0.1, +1.9 ±1 to 2 |
+| Memory of all processes of an idle `Isotape` | 15.6 → 15.7 MiB | +1.0, +0.8, +1.6 ±0.1 to 1.3 | 8.02 → 8.05 MiB | −0.8, +0.1, +1.9 ±1 to 2 |
 | Memory of a waiting program | 1.37 → 1.37 MiB | −0.2, +0.1, +0.1 ±1 to 2 | 1.09 → 1.10 MiB | +0.6, +0.8, +0.4 ±1 |
 
 ¹ Series of 60 turns, since the starts differ much: six series of 12 turns had said +5 to +15 %, with a spread of 16 to
-36. Given is the mean of the turns, each against the mean of its two before. Over all 180 it is +2.9 %, with a standard
-error of 1.2.
+36. Given is the mean difference of the turns, each against the mean of its two before, in percent of the mean of all
+before. Over all 180 turns it is +2.9 %, with a standard error of 1.2.
 
-² With 100 modules in a run one took less time, and the change was a little larger: 7.6 → 8.2 µs, +8.6, +10.8 and
+² With 100 modules in a run one took less time, and the change was a little larger: 7.65 → 8.22 µs, +8.6, +10.8 and
 +6.9 % ±7 to 8. That is about 0.6 µs for each module.
 
 ³ After 5 runs, with `keepReady: 'nothing'`, so without an isolate made ahead.
@@ -64,10 +68,11 @@ messages. One is new: a program that holds much memory at its end costs one mess
 
 The harness itself was to say what `53a0601a` costs over bare V8. It refused three times on the same M2, though nobody
 used it: 21 starts were disturbed each time, and 20 are allowed. Two full runs ended in `new-tenant`, which had 9 and 10
-of these starts. A third one without that scenario ended in `first-run` of the second build. The limits stay as they
-are, so the [last valid figures](2026-12-25-macos-arm64-73a85e5c.md) are those of `73a85e5c`.
+of these starts. A third one left that scenario out, with a switch added to the harness for it (`ca411b35`, not on
+`main`), and ended in `first-run` of the second build. The limits stay as they are, so the
+[last valid figures](2026-12-25-macos-arm64-73a85e5c.md) are those of `73a85e5c`.
 
-`new-tenant` disturbs itself there. While processes are started one after another, others take about 0.33 processors, and
-the harness allows 0.25. With runs of a small function it is 0.1, and 0.13 to 0.18 when nothing is measured. Of the 0.33
-the kernel has about 0.1, and `syspolicyd`, which checks programs that are started, 0.03. The rest was in no process
-that `ps` lists before and after.
+The harness allows others 0.25 processors. On this M2 they took about 0.33 while `new-tenant` ran and 0.37 in one look
+at `first-run`; with runs of a small function it was 0.1, and 0.13 to 0.18 when nothing was measured. Of the 0.33 the
+kernel had about 0.1, and `syspolicyd`, which checks programs that are started, 0.03. The samples of the processes do
+not account for all of it: they leave out the smallest, and those that ended in between.
