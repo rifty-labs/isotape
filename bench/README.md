@@ -299,6 +299,8 @@ cannot be checked against the right control.
 These are summaries, written by hand, and without those two files:
 
 - [isotape over bare V8 on macOS arm64](results/2026-12-25-macos-arm64-73a85e5c.md): the first valid measurement.
+- [Three scenarios over bare V8 on macOS arm64](results/2026-12-27-macos-arm64-71065586.md): an agent's turn and calls of
+  a host function. Valid.
 - [What each protection costs](results/2026-12-26-price-of-protections.md): with one switched off at a time, on Linux
   and macOS. Not valid in the harness's sense: starts that something disturbed are in it, and Linux is only a hint.
 - [Before and after the work on resource control](results/2026-12-27-resource-control.md): whether #408 to #484 made
