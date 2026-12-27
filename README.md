@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/rifty-labs/isotape/main/docs/isotape.png" width="112" height="112" alt="A roll of blue electrical tape with a lightning bolt for a tail">
+  <img src="https://raw.githubusercontent.com/rifty-labs/isotape/main/docs/isotape.png" width="112" height="112" alt="V8 with a V made of blue electrical tape and a chrome 8">
 </p>
 
 # isotape
