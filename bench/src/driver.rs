@@ -15,28 +15,49 @@ use crate::stats::median;
 use crate::sys;
 
 /// One of the things that are compared.
+#[derive(Clone, Copy)]
 pub struct Side {
     /// For the reader.
     pub name: &'static str,
     pub engine: &'static str,
-    /// The place of the side it is compared with. A baseline has none.
-    pub base: Option<usize>,
+    /// The name of the baseline. Only the file needs a position in the list.
+    pub base: Option<&'static str>,
 }
 
-const fn side(name: &'static str, engine: &'static str, base: Option<usize>) -> Side {
-    Side { name, engine, base }
+impl Side {
+    const fn against(self, name: &'static str, engine: &'static str) -> Self {
+        Self {
+            name,
+            engine,
+            base: Some(self.name),
+        }
+    }
 }
 
-/// The baseline comes first and once more after it: two equal programs must come out equal, or the
-/// method is at fault. A new layer of isotape is one more line here, and an engine that speaks the
-/// same protocol. A side with other flags than its baseline shows what isotape's flags cost.
+const BARE: Side = Side {
+    name: "bare V8",
+    engine: "bare",
+    base: None,
+};
+const RESULT: Side = Side {
+    name: "bare V8 to its result",
+    engine: "bare-result",
+    base: None,
+};
+pub const DEFAULT_FLAGS: Side = BARE.against("bare V8, default flags", "bare-default-flags");
+pub const BARE_AGAIN: Side = BARE.against("bare V8 again", BARE.engine);
+pub const RESULT_AGAIN: Side = RESULT.against("bare V8 to its result again", RESULT.engine);
+
+/// Each baseline runs twice in separate processes. Every scenario uses this same list, including
+/// those that start a process for each sample. The order only sets who takes which turn.
 pub const SIDES: &[Side] = &[
-    side("bare V8", "bare", None),
-    side("bare V8 again", "bare", Some(0)),
-    side("isotape-core", "isotape-core", Some(0)),
-    side("bare V8, default flags", "bare-default-flags", Some(0)),
-    side("bare V8 to its result", "bare-result", None),
-    side("isotape from Node", CLIENT, Some(4)),
+    BARE,
+    BARE_AGAIN,
+    BARE.against("isotape-core", "isotape-core"),
+    DEFAULT_FLAGS,
+    RESULT,
+    RESULT_AGAIN,
+    RESULT.against("isotape from Node", CLIENT),
 ];
 
 /// The engine in `engine/client.ts`.
@@ -400,6 +421,26 @@ mod tests {
         }
         let first = [0, 1, 2, 3].map(|launch| turns(4, launch)[0]);
         assert_eq!(first, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn each_baseline_has_two_separate_turns_in_every_round() {
+        let turns = turns(SIDES.len(), 0);
+        assert_eq!(turns.len(), 2 * SIDES.len() * SIDES.len());
+        for round in turns.chunks(SIDES.len()) {
+            for (engine, baseline) in [
+                ("bare", "bare V8"),
+                ("bare-result", "bare V8 to its result"),
+            ] {
+                let pair = round
+                    .iter()
+                    .map(|&i| SIDES[i])
+                    .filter(|s| s.engine == engine);
+                let mut bases: Vec<_> = pair.map(|s| s.base).collect();
+                bases.sort();
+                assert_eq!(bases, [None, Some(baseline)]);
+            }
+        }
     }
 
     fn identity(flag: &str, cache_tag: u32, gib: usize) -> Identity {

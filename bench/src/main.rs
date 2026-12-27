@@ -203,14 +203,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         let mut measured = Vec::new();
         for scenario in &scenarios {
             eprintln!("measuring {} with {}", scenario.id, v8.name);
-            let mut sides: Vec<Side> = SIDES
-                .iter()
-                .map(|side| Side {
-                    name: side.name.into(),
-                    base: side.base,
-                    launches: Vec::new(),
-                })
-                .collect();
+            let mut sides = Side::for_measurement(SIDES);
             let mut samples_per_launch = 0;
             let mut number = 0;
             while number < plan.launches {
