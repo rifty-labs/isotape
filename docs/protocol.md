@@ -449,7 +449,8 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
   the one that is ending. With groups of their own for the workers that takes a service which itself takes more at once than what is
   kept for it, see **Groups**.
-- *The starter looks* while there are workers, each time 125 to 250 ms after the last one. How long is left to chance, or a worker
+- *The starter schedules the next look* 125 to 250 ms after the last one while there are workers. A slow worker start
+  can delay it. How long to wait is left to chance, or a worker
   that a program has taken over could have little whenever it looks. It reads `/proc/<pid>/status`, one file for each. If the first thread
   of a worker has ended, that file says nothing of memory, and the starter ends the worker. An honest one ends with its first thread,
   so a program has taken this one over. Else it adds `RssAnon`,
@@ -555,14 +556,14 @@ the group of the service, such as a systemd unit or a container
 - *The order.* Limits that fall fall for each worker first and then for all, and those that rise rise the other way round. The starter never
   writes the limit of all below what they have beside files. If that of one falls below what it has by then, the kernel takes the rest back or ends that worker;
   before Linux 6.16 the starter waits for that. With two starters in one service each writes the limits of its own workers and the one of all.
-  They look at different moments, so when the limits fall those of the other one's workers can be too high until it looks, a quarter of
-  a second at most: then the kernel may choose among all workers.
+  They look at different moments, so when the limits fall those of the other one's workers can be too high until it looks.
+  During that time the kernel may choose among all workers.
 - *When the service needs more.* Workers that take nothing more would keep all they have, and a service that grows slowly would meet the limit
   of the container. So if the workers have some of what is kept for the service, the starter kills the one whose group has most, and says `memory`
   with that number; in `common` it is the process that has most by its own numbers. It kills no other while one is still ending, and none if the largest is that of another starter, which
   sees the same. Right before it does, it looks once more whether it is still too much: that one may have ended meanwhile. All limits stay as they were meanwhile, because the kernel would end one after the other until the memory of the first is
   back; only a worker that has just started gets one that leaves it what it has. If there is no worker yet, the limit of all falls to 8 MiB, so that
-  the next one ends and not the service. Between two looks, a quarter of a second at most, the service can take what is kept for it. If it takes more while the workers have all
+  the next one ends and not the service. Between two looks the service can take what is kept for it. If it takes more while the workers have all
   they may, the group above is full, and the kernel chooses among all as without groups.
 - *The other limits.* `pids.max` is 16 more than the starter allows. `memory.oom.group` stays 0,
   and that of the container does not count for a limit further in.

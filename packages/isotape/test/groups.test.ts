@@ -7,15 +7,25 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { memoryGroupPath } from "./processes.ts";
 
 const MIB = 2 ** 20;
 const time = { timeout: 60_000, skip: process.env.ISOTAPE_TEST_GROUPS !== "1" && "needs a group to divide" };
 const index = JSON.stringify(new URL("../src/index.ts", import.meta.url).href);
 
+test("the service check reads only the cgroup v2 path, including spaces", () => {
+  assert.equal(memoryGroupPath("1:cpu:/x\n0::/a\n"), "/a");
+  assert.equal(memoryGroupPath("0::/a b/leaf \n1:cpu:/x\n"), "/a b/leaf ");
+  assert.equal(memoryGroupPath("0::/\n"), "/");
+  assert.equal(memoryGroupPath("1:cpu:/x\n"), undefined);
+  assert.equal(memoryGroupPath("0::/../outside\n"), undefined);
+});
+
 /** The groups of this process as it began: a service in it would be one that somebody else has laid out. */
 function groupOf(name: string, mib: number): string {
-  const own = join("/sys/fs/cgroup", readFileSync("/proc/self/cgroup", "utf8").trim().replace("0::", ""));
-  const ground = dirname(own);
+  const own = memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8"));
+  assert.ok(own && own !== "/", "run in a subgroup of a delegated cgroup v2 group");
+  const ground = join("/sys/fs/cgroup", dirname(own));
   writeFileSync(join(ground, "cgroup.subtree_control"), "+memory +pids");
   const group = join(ground, `case-${name}-${process.pid}`);
   mkdirSync(group);
@@ -33,8 +43,9 @@ function serve(name: string, mib: number, script: string): { readonly stdout: st
     assert.equal(spawnSync("python3", ["-I", "-c", mark, group]).status, 0);
     const enter = 'echo 0 > "$0/cgroup.procs" && exec "$@"';
     const command = [process.execPath, "--input-type=module", "-e", script];
-    const { stdout, stderr, signal } = spawnSync("/bin/sh", ["-c", enter, group, ...command], { encoding: "utf8", timeout: 50_000 });
+    const { stdout, stderr, signal, status } = spawnSync("/bin/sh", ["-c", enter, group, ...command], { encoding: "utf8", timeout: 50_000 });
     assert.equal(signal, null, `the service has ended: ${stderr}`);
+    assert.equal(status, 0, stdout + stderr);
     return { stdout, stderr };
   } finally {
     for (const below of ["isotape-workers/common", "isotape-workers", "isotape-service", ""]) remove(join(group, below));
@@ -54,12 +65,24 @@ function remove(group: string): void {
   }
 }
 
+test("the memory groups example runs in a delegated group without withdrawing readiness", time, () => {
+  const example = new URL("../examples/memory-groups.ts", import.meta.url);
+  const { stdout, stderr } = serve("example", 700, `
+    import { readFileSync } from "node:fs";
+    import { memoryGroupPath } from ${JSON.stringify(new URL("./processes.ts", import.meta.url).href)};
+    await import(${JSON.stringify(example.href)});
+    console.log(memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8")));
+  `);
+  assert.equal(stderr, "");
+  assert.match(stdout, /^42\n.*\/isotape-service\n$/);
+});
+
 // A program meets the limit of its own, where an eighth of all is left. If the service takes a little more just then, isotape may come
 // before Linux, for a process with more than half. In both cases it is this process and no other.
 const alone = "It wanted more memory than one process may have here now, \\d+ MiB, and Linux ended it\\. No other process was ended";
 const short = "The machine or its container is short of memory, and Linux counts \\d+ MiB for this process";
 const itself = `isotape ended the worker process\\. (${alone}|${short})`;
-/** All together had too much. */
+/** Linux can also end a worker when the group fills. The signal alone does not tell us why. */
 const anyOfAll = "The worker process ended with signal SIGKILL\\. Often the system does that because no memory is left";
 
 /** What becomes of three runs that take all they can, and then of one of a neighbour that waits meanwhile. The service does `work` all the time. */
@@ -102,7 +125,7 @@ test("a tenant that fills its process costs no other its run, and the service go
 
 // Until V8 collects them these are more than 100 MiB between two looks, and 22 are kept for the service here. So all together may have too
 // much, and then Linux chooses among them: docs/memory.md, "A memory group for each worker process".
-test("a service that leaves much garbage goes on, and each process that ends says why", time, () => {
+test("a service that leaves much garbage goes on, and workers can also be lost to SIGKILL", time, () => {
   const { hostile, neighbour } = besideOneThatFills("garbage", "Buffer.alloc(8 * 2 ** 20, 1)");
   for (const line of hostile) assert.match(line, new RegExp(`^lost (${itself}|${anyOfAll})`));
   assert.match(neighbour, new RegExp(`^(ok|lost (${itself}|${anyOfAll}).*)$`));
