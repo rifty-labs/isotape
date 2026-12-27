@@ -84,9 +84,9 @@ export interface IsotapeOptions {
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
   /**
-   * On Linux: gives each worker process a memory group with a limit of its own, so that a full machine or container costs a
-   * worker process and not your service. Needs a system that lets your service do that: if it cannot be done, programs run as without, and your
-   * service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once. Can end a process that would go on without. Default false.
+   * Ask Linux to limit each worker process and all workers together. This can save your service when memory runs
+   * out, but it can still end, and a worker can end sooner. Listen for ISOTAPE_NO_MEMORY_GROUPS before the first
+   * run or prepare. Programs can still run without the requested limits. Default false.
    */
   readonly memoryGroups?: boolean;
 }
@@ -104,7 +104,7 @@ export interface IsotapeOptions {
   under [Waiting for a place](#waiting-for-a-place).
 - **`maxProcesses`, `keepReady` and `idleProcessMs`** weigh memory against waiting for the start of a process: see
   [Processes and `keepReady`](#processes-and-keepready).
-- **`memoryGroups`** protects your service when memory runs out, on Linux: see [A limit around your
+- **`memoryGroups`** can reduce the risk of losing your service on Linux. See [A limit around your
   service](#a-limit-around-your-service).
 - **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
   [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
@@ -120,6 +120,8 @@ export interface IsotapeOptions {
 - isotape knows tenants by the names you give; a customer with many names gets many turns.
 - The queue has no maximum length, and each run holds its input and the source texts you gave it until it ends: to give
   up on a waiting run, pass a `signal`.
+- The [bounded service example](../packages/isotape/examples/bounded-service.ts) limits requests and bytes per customer
+  and in total before reading a body. It counts host writes separately, since they can outlast a run.
 - Waiting never counts against the program's limits. It is in [`usage.waitedMs`](#results).
 - With a `maxProcesses` of at least `maxRuns`, as by default, a run never waits for programs of others to end, but for
   its turn in `maxRuns`. With fewer processes it can: see [How long can others make a run
@@ -983,25 +985,42 @@ has to cover swap too, or they can fill that.
 - **systemd:** `MemoryMax=6G` and `MemorySwapMax=0`.
 - **macOS:** run both in a virtual machine.
 
-**On Linux isotape can divide that limit,** so that a full one costs a worker process and not your service. Each worker process gets a
-memory group of its own then. It is off unless you ask for it:
+**On Linux isotape can divide that limit** between your service and its worker processes. It asks for a memory group
+for each worker and one for all workers together. Linux can still end your service or another tenant's worker,
+especially if your service [grows quickly](memory.md#what-else-is-there-to-know). The option is off by default.
+
+Run [this check](../packages/isotape/examples/memory-groups.ts) in the same unit or container configuration as your
+service, with its user and memory limits. It starts a worker with a program you control.
 
 ```ts
 import { Isotape } from 'isotape';
 
-// If the limit around the service is reached, it costs a worker process and not the service.
-await using isotape = new Isotape({ memoryGroups: true });
+// Listen before the first run or prepare. A service should stop taking traffic on this warning.
+process.on('warning', (warning: NodeJS.ErrnoException) => {
+  if (warning.code !== 'ISOTAPE_NO_MEMORY_GROUPS') return;
+  console.error('Not ready.', warning.code, warning.message);
+  process.exitCode = 1; // Fail this deployment check even if the program succeeds.
+});
 
+await using isotape = new Isotape({ memoryGroups: true });
 const result = await isotape.run({
-  tenant: 'customer-42',
+  tenant: 'deployment-check',
   code: 'export default (x) => x * 2',
   input: 21,
-}); // result.value is 42
+});
+if (result.status !== 'ok' || result.value !== 42) throw new Error(JSON.stringify(result));
+console.log(result.value); // Even 42 with no warning does not prove the worker had a limit.
 ```
+
+The `ISOTAPE_NO_MEMORY_GROUPS` warning fails this check even if you see `42`. **Exit code 0 does not establish readiness.**
+In a running service, keep listening, withdraw readiness on the warning and alert the operator. Setting
+`process.exitCode` alone only changes how Node exits. [Check the groups and limits](memory.md#how-do-you-know-and-what-can-you-change)
+before sending traffic.
 
 - Your system has to let your service do it: `Delegate=yes` for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
   others](memory.md#a-memory-group-for-each-worker-process). The limit has to allow no swap, as above, or the machine has none.
-- If it cannot be done, on a Mac too, programs run as without, and your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing.
+- If groups cannot be set up, including on macOS, programs can still run. The same warning code can come later for
+  a worker that has to share a group or when the groups lose their limits.
 - It can end a worker process that would go on without. Read [when](memory.md#when-can-a-group-end-a-process-that-would-go-on-without) before you switch it on.
 - Switch it on for each `Isotape` of a service or for none: the worker processes of one without count as part of your service for the others.
 
@@ -1678,8 +1697,8 @@ also need more together than there is, and the bound of one process, [6.9 GiB](#
 lies above half of the memory of a machine that has less than about 14 GiB (22 with `'shared-process'`): there the last
 resort below can come first. Two things outside the worker process are a last resort then, and no limit to plan with:
 
-- **Linux ends worker processes before every other program,** the largest first, and as a rule your service stays, if
-  its own `oom_score_adj` is 0 or less, as is usual. The runs in the process resolve `'lost'`.
+- **Linux usually ends a worker process first** if your service has an `oom_score_adj` of 0 or less, as is usual.
+  The runs in the process resolve `'lost'`.
 - **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
   [memory groups](memory.md#a-memory-group-for-each-worker-process) also the one that has most, if your service needs the
   last 16 to 256 MiB. The reason says "short of memory".
@@ -1693,8 +1712,8 @@ What you have to know:
   neighbour with a larger process its runs. To keep one from costing another its runs, give each a service in a
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
-  weaker, and why. `ISOTAPE_NO_MEMORY_GROUPS` says that you asked for such groups and there are none, or that they have no limit any more, and what to change. They come by
-  `process.on('warning')`, by default on your service's error output. Programs run all the same.
+  weaker, and why. [`ISOTAPE_NO_MEMORY_GROUPS`](#a-limit-around-your-service) reports missing, shared or unbounded
+  worker groups. Both come by `process.on('warning')` and by default on your service's error output. Programs can still run.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).
 

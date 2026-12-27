@@ -66,6 +66,7 @@ export interface Long {
  */
 export class Writer {
   #buffer = Buffer.allocUnsafeSlow(SLAB_BYTES);
+  #words: DataView | undefined;
   #start = 0;
   #position = 0;
   /** Takes the long bytes of the message, which are not written into it then. */
@@ -95,6 +96,7 @@ export class Writer {
   #dropLarge(): void {
     if (this.#buffer.length <= SLAB_BYTES) return;
     this.#buffer = NOTHING;
+    this.#words = undefined;
     this.#start = 0;
   }
 
@@ -115,6 +117,7 @@ export class Writer {
     const next = Buffer.allocUnsafeSlow(size);
     this.#buffer.copy(next, 0, this.#start, this.#position);
     this.#buffer = next;
+    this.#words = undefined;
     this.#start = 0;
     this.#position = written;
   }
@@ -132,6 +135,13 @@ export class Writer {
       value >>>= 7;
     }
     this.#buffer[this.#position++] = value;
+  }
+
+  u64(value: bigint): void {
+    this.#reserve(8);
+    this.#words ??= new DataView(this.#buffer.buffer, this.#buffer.byteOffset, this.#buffer.length);
+    this.#words.setBigUint64(this.#position, value, true);
+    this.#position += 8;
   }
 
   f64(value: number): void {

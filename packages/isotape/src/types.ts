@@ -30,9 +30,9 @@ export interface IsotapeOptions {
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
   /**
-   * On Linux: gives each worker process a memory group with a limit of its own, so that a full machine or container costs a
-   * worker process and not your service. Needs a system that lets your service do that: if it cannot be done, programs run as without, and your
-   * service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once. Can end a process that would go on without. Default false.
+   * Ask Linux to limit each worker process and all workers together. This can save your service when memory runs
+   * out, but it can still end, and a worker can end sooner. Listen for ISOTAPE_NO_MEMORY_GROUPS before the first
+   * run or prepare. Programs can still run without the requested limits. Default false.
    */
   readonly memoryGroups?: boolean;
 }

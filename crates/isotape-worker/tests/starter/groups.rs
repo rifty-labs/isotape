@@ -238,10 +238,17 @@ fn tell(worker: &mut Worker, mib: u64, how: &str) {
     worker.waiting("stdin").write_all(line.as_bytes()).unwrap();
 }
 
+fn local_events(group: &Path, event: &str) -> u64 {
+    let events = read(group.join("memory.events.local"));
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix(event)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no count for {event} in {events}"))
+}
+
 /// Whether all workers together have met their limit. Then the kernel has ended the largest of them, whoever wanted more.
 fn was_all_full(group: &Path) -> bool {
-    let events = read(group.join(WORKERS).join("memory.events.local"));
-    !events.lines().any(|line| line == "oom 0")
+    local_events(&group.join(WORKERS), "oom") > 0
 }
 
 fn is_alive(worker: &Worker) -> bool {
@@ -519,8 +526,8 @@ fn a_worker_that_takes_all_it_can_costs_no_other() {
     fs::remove_file(program).unwrap();
 }
 
-/// None of them has more than half, so by the numbers of the processes the starter would end none. How many end is up to the
-/// kernel, which may take more than it has to. It is never the service or the starter, and the next worker starts.
+/// Even with each below half, the starter can end the fullest if together they reach into the service's reserve.
+/// Let the kernel alone act on the limits already set. It may end more than one worker.
 #[test]
 #[ignore = "needs in-groups.sh"]
 fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
@@ -529,8 +536,30 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
         return Case::new("three", 1000).run(name);
     };
     let program = takes("three");
-    let mut starter = Starter::with_groups(&program);
+    // If the service itself is killed while the starter is stopped, it cannot resume it or run Starter::drop.
+    let before = || {
+        let signal = libc::SIGKILL as libc::c_ulong;
+        let zero: libc::c_ulong = 0;
+        // SAFETY: a Linux system call before exec. All four variadic arguments are unsigned longs.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal, zero, zero, zero) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    let mut starter = Starter::under(before, WORKER, &program, &["--groups"]);
     let mut workers = [1, 2, 3].map(|number| start_taker(&mut starter, number));
+    let places = workers.each_ref().map(|worker| group_of(worker.id));
+    let id = starter.process.id();
+    // The workers have their own pipes. Only the starter stops. On panic Starter::drop kills and waits for it even then.
+    // SAFETY: our child has not been reaped. WNOWAIT keeps its number ours even if it exits. The kernel fills in info.
+    unsafe {
+        assert_eq!(libc::kill(id as i32, libc::SIGSTOP), 0);
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let events = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+        assert_eq!(libc::waitid(libc::P_PID, id, &raw mut info, events), 0);
+        assert_eq!(info.si_code, libc::CLD_STOPPED);
+    }
     for worker in &mut workers {
         tell(worker, 400, "own");
     }
@@ -544,11 +573,28 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
         let asked = worker.waiting("stdin").write_all(b"0 own\n");
         *ended |= asked.is_err() || !answers(worker);
     }
-    assert!(ended.contains(&true));
-    for _ in ended.iter().filter(|ended| **ended) {
+    // The starter removes the groups as it collects the workers. Check the kernel's choice before letting it do that.
+    assert!(was_all_full(&group));
+    assert_eq!(local_events(&group, "oom"), 0);
+    let mut expected = HashSet::new();
+    for ((number, place), ended) in (1..).zip(places).zip(ended) {
+        assert_eq!(local_events(&place, "oom"), 0);
+        assert_eq!(local_events(&place, "oom_kill"), u64::from(ended));
+        if ended {
+            expected.insert(format!(
+                r#"{{"ended":{number},"code":null,"signal":9,"unasked":true}}"#
+            ));
+        }
+    }
+    assert!(!expected.is_empty());
+    // SAFETY: the starter is still our unreaped child.
+    assert_eq!(unsafe { libc::kill(id as i32, libc::SIGCONT) }, 0);
+    while !expected.is_empty() {
         let line = starter.line();
-        let why = r#","code":null,"signal":9,"unasked":true"#;
-        assert!(line.contains(why), "{line}");
+        assert!(
+            expected.remove(&line),
+            "{line}, expected one of {expected:?}"
+        );
     }
     start_taker(&mut starter, 4);
     let service = read(group.join(SERVICE).join("memory.events"));
@@ -1142,10 +1188,19 @@ fn a_service_that_grows_slowly_ends_no_more_than_one_worker() {
         grow(&mut has, &group, &starter);
         let line = starter.line();
         let start = format!(r#"{{"ended":{most},"code":null,"signal":9,"memory":"#);
-        assert!(line.starts_with(&start), "{line}");
+        assert!(
+            line.strip_prefix(&start)
+                .and_then(|rest| rest.strip_suffix('}'))
+                .is_some_and(|bytes| bytes.parse::<u64>().is_ok()),
+            "{line}"
+        );
         looks(&group, 3);
-        let alive = workers.iter().filter(|worker| is_alive(worker)).count();
-        assert_eq!(alive, case.len() - 1);
+        let events = read(group.join("memory.events"));
+        assert!(events.lines().any(|line| line == "oom_kill 0"), "{events}");
+        for (number, worker) in (1..).zip(&workers) {
+            assert_eq!(is_alive(worker), number != most, "worker {number}");
+        }
+        start_taker(&mut starter, workers.len() as u32 + 1);
         assert!(has.iter().all(|piece| piece[0] == 1));
     }
     fs::remove_file(program).unwrap();

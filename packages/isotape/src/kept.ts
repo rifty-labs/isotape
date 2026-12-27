@@ -45,6 +45,11 @@ interface Head {
   readonly output: Output;
 }
 
+interface Found {
+  readonly head: Head;
+  readonly state: Uint8Array;
+}
+
 /**
  * Keeps what setups gave in files, for the next start of the service. Only bytes that came from the process of a setup
  * get there, and no program ever ran in one.
@@ -58,6 +63,8 @@ export class Keeper {
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
   /** By key, the setups that go on now. Each settles when its file is there, or there will be none, and never rejects. */
   readonly #making = new Map<string, Promise<void>>();
+  /** By file, the reads that go on now: who wants the same file meanwhile gets what that read gives, also if it fails. */
+  readonly #reading = new Map<string, Promise<Found | undefined>>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -133,15 +140,28 @@ export class Keeper {
   async #find(file: string, key: string, worker: string): Promise<Prepared | undefined> {
     if (this.#isCancelled) return undefined;
     try {
-      const found = await read(file);
+      const found = await this.#read(file);
       if (found === undefined || found.head.key !== key) return undefined;
       if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
-      return { bytes: found.state, output: found.head.output };
+      // The bytes may be those of others too, and nobody changes them. The output goes to the service, which may.
+      return { bytes: found.state, output: { ...found.head.output } };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
       if (isOfSystem(error)) return undefined;
       throw error;
     }
+  }
+
+  /** Nothing of a read is left here once it has ended: who comes later reads and checks the file anew. */
+  #read(file: string): Promise<Found | undefined> {
+    const known = this.#reading.get(file);
+    if (known !== undefined) return known;
+    const reading = read(file).finally(() => {
+      // Not that of another one, begun after the file was written.
+      if (this.#reading.get(file) === reading) this.#reading.delete(file);
+    });
+    this.#reading.set(file, reading);
+    return reading;
   }
 
   /** Changes whenever somebody writes to the file or puts another in its place: nobody can set the time of the last change. */
@@ -178,6 +198,8 @@ export class Keeper {
         await this.#makeRoom(directory, HEAD + text.length + state.length);
         if (this.#isCancelled) return;
         await write(file, text, state);
+        // One that goes on may be of the file before, and those that waited for this one are not to get that.
+        this.#reading.delete(file);
       });
       this.#lastWrite = written.catch(() => {});
       return written;
@@ -220,7 +242,7 @@ export class Keeper {
 }
 
 /** Undefined for one that is not whole, or that somebody else could have written or changed. */
-async function read(path: string): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {
+async function read(path: string): Promise<Found | undefined> {
   // Something else may be there. No link is followed, and a pipe does not wait for a writer.
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
