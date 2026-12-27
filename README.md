@@ -185,6 +185,7 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
 - A turn starts from the prepared state without running the setup again, so a fresh start costs little.
 - When your service starts again it runs the setup again, unless you give `new Isotape` a
   [`cacheDirectory`](docs/api.md#keep-it-for-the-next-start).
+- For a growing binary history, [have each turn return only the new bytes](packages/isotape/examples/agent-history.ts).
 
 ## Bring a runtime of your own
 
