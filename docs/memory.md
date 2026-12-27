@@ -1043,11 +1043,10 @@ hashing at the start of your service, and a slower first start.
   just saved is still there. This works even when the two calls saw different copies of the worker.
   If the file was replaced or removed, the caller keeps the state it verified. If the name check
   fails, it keeps that state unless the open file already had no links.
-  A caller that saw a cache miss or shared a failed read before the write can use the saved result
-  if the file has been evicted or a read fails, provided the worker build still matches.
-  Callers that saw the old file but failed to open it separately can also use the saved result
-  if they share a failed attempt to read the replacement. This also works after a failed metadata check
-  or a failed retry of the shared read.
+  Callers that miss the file or share a failed read can use the saved result for the same worker build.
+  This includes callers that first failed to open the file separately and then saw the replacement
+  evicted or shared a failed retry. If the file was initially absent, they can try the saved file once
+  more. Callers whose last attempts fail independently can still run their own setups.
   Keeping the reference copies no state bytes. Later calls cannot use the reference or extend its life.
   To decide whether to retry a failed open, the pool also remembers the path, device, inode and creation
   time of the last file it saved. This record holds no state bytes or output.

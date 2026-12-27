@@ -191,9 +191,33 @@ attempts. On `65136b48` the callers shared the two denied attempts but
 ran 32 setups and wrote 32 files. Here they use one setup and one write.
 Both PR revisions took 34 attempts. With 128 callers, setups and writes
 fell from 128 to one in the same 130 attempts. Each caller got its own
-output object and the next hit ran no setup. This uses the old file identity
-already checked before the failed open. The single waiter in a two-caller
+output object and the next hit ran no setup. The single waiter in a two-caller
 control had nobody to share the retry with and still ran its own setup.
+
+When directory permissions also prevented checking the old file, the 32
+callers ran 32 setups on `6a0ddf2b` and one here. Both made 34 open attempts.
+With eight staggered callers and a 700,000-byte cache, another key evicted
+the repair before it could be opened. Setups fell from eight to one with
+ten attempts on both versions. Denying the first open before eviction added
+one attempt on each version. Main ran eight setups in 15 attempts in both cases.
+
+With no old file, the first caller saw a miss. The others ran out of file
+descriptors on separate opens, then the first two opens of the saved file
+also failed. The callers now get a last attempt that they can share.
+
+| Callers | Main, setups / opens | `6a0ddf2b`, setups / opens | Here, setups / opens |
+| ---: | ---: | ---: | ---: |
+| 16 | 3 / 31 | 16 / 18 | 1 / 19 |
+| 32 | 3 / 63 | 32 / 34 | 1 / 35 |
+
+For 16 callers and three immediate denials on the saved file, one caller
+failed independently on its last attempt. The group ran two setups in 20
+attempts, versus four in 31 on main. Delaying the third denial until the
+waiters shared that attempt left one setup in 19 attempts. If every open
+failed immediately, including the first, each caller still ran setup.
+That cost 33 attempts here versus 31 on main and 18 on `6a0ddf2b`.
+This extra attempt only applies to recovery. It can add a read record and
+its promises per independent attempt. It adds no work to ordinary warm hits.
 
 With an unreadable state and one transient failure opening its replacement, eight callers got one
 setup and one output, down from eight of each on `db473078`. That took four state opens instead

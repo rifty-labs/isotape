@@ -1334,6 +1334,93 @@ async function separateFailures(t: TestContext, denied: 1 | 2) {
   assert.equal(starts.length, 1);
 }
 
+test("separate open errors on a cold start still allow a shared retry to recover", time, (t) => lostRepair(t, "cold"));
+
+test("a delayed failure on the last cold retry does not start a setup for every waiter", time, (t) => lostRepair(t, "late"));
+
+test("separate failed reads can share the repair after failed name checks", time, (t) => lostRepair(t, "metadata"));
+
+test("separate failed reads keep the repair after eviction", time, (t) => lostRepair(t, "eviction"));
+
+test("separate failed reads keep the repair after a denial and eviction", time, (t) => lostRepair(t, "retry"));
+
+async function lostRepair(t: TestContext, how: "metadata" | "eviction" | "retry" | "cold" | "late") {
+  const cacheDirectory = place(t);
+  const worker = workerBinary();
+  const pool = new Pool(readPoolOptions({ cacheDirectory }), new Starter(worker), new Keeper(cacheDirectory, worker, 1));
+  t.after(() => pool.close(true));
+  const request = readPrepareOptions({ trustedCode: "console.log(Math.random())" });
+  const prepare = () => pool.prepare(request);
+  const evict = how === "eviction" || how === "retry";
+  const cold = how === "cold" || how === "late";
+  const denials = evict ? Number(how === "retry") : 2;
+  if (!cold) (await prepare()).release();
+  let file = cold ? undefined : fileIn(cacheDirectory);
+  const starts = watchStarts(t);
+  const { writing, proceed } = pauseWrite(t);
+  const { open, lstat } = files;
+  let missed = Promise.withResolvers<void>();
+  const reopening = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  let previous = true;
+  let attempts = 0;
+  let checks = 0;
+  const denial = () => Object.assign(new Error("cannot access the state"), { code: "EACCES" });
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path === file && previous && how === "metadata") {
+      checks++;
+      throw denial();
+    }
+    // Hold the last open until both other waiters have joined it.
+    if (path === file && how === "late" && attempts === 3 && ++checks === 2) joined.resolve();
+    return lstat(path, options);
+  }) as unknown as typeof lstat);
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (!file && String(path).endsWith(".state")) {
+      file = String(path);
+      return open(path, ...more);
+    }
+    if (path !== file) return open(path, ...more);
+    if (previous) {
+      setImmediate(missed.resolve);
+      throw denial();
+    }
+    attempts++;
+    if (how === "late" && attempts === 3) {
+      await joined.promise;
+      throw denial();
+    }
+    if (attempts <= denials) throw denial();
+    reopening.resolve();
+    await resume.promise;
+    return open(path, ...more);
+  });
+  const jobs = [prepare()];
+  await writing.promise;
+  for (let i = 1; i < 4; i++) {
+    missed = Promise.withResolvers<void>();
+    jobs.push(prepare());
+    await missed.promise;
+  }
+  previous = false;
+  proceed.resolve();
+  if (evict) {
+    await reopening.promise;
+    (await pool.prepare(readPrepareOptions({ trustedCode: "console.log(42)" }))).release();
+    assert.ok(file && !existsSync(file));
+  }
+  resume.resolve();
+  const all = await Promise.all(jobs);
+  for (const env of all) env.release();
+  if (how === "metadata") assert.ok(checks > 0);
+  assert.equal(starts.length, evict ? 2 : 1);
+  assert.equal(new Set(all.map((env) => env.output.stdout)).size, 1);
+  assert.equal(new Set(all.map((env) => env.output)).size, jobs.length);
+  (await prepare()).release();
+  assert.equal(starts.length, evict ? 3 : 1);
+}
+
 test("callers that saw a file before its removal can retry its replacement", time, async (t) => {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });
