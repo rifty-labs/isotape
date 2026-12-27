@@ -7,15 +7,25 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { memoryGroupPath } from "./processes.ts";
 
 const MIB = 2 ** 20;
 const time = { timeout: 60_000, skip: process.env.ISOTAPE_TEST_GROUPS !== "1" && "needs a group to divide" };
 const index = JSON.stringify(new URL("../src/index.ts", import.meta.url).href);
 
+test("the service check reads only the cgroup v2 path, including spaces", () => {
+  assert.equal(memoryGroupPath("1:cpu:/x\n0::/a\n"), "/a");
+  assert.equal(memoryGroupPath("0::/a b/leaf \n1:cpu:/x\n"), "/a b/leaf ");
+  assert.equal(memoryGroupPath("0::/\n"), "/");
+  assert.equal(memoryGroupPath("1:cpu:/x\n"), undefined);
+  assert.equal(memoryGroupPath("0::/../outside\n"), undefined);
+});
+
 /** The groups of this process as it began: a service in it would be one that somebody else has laid out. */
 function groupOf(name: string, mib: number): string {
-  const own = join("/sys/fs/cgroup", readFileSync("/proc/self/cgroup", "utf8").trim().replace("0::", ""));
-  const ground = dirname(own);
+  const own = memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8"));
+  assert.ok(own && own !== "/", "run in a subgroup of a delegated cgroup v2 group");
+  const ground = join("/sys/fs/cgroup", dirname(own));
   writeFileSync(join(ground, "cgroup.subtree_control"), "+memory +pids");
   const group = join(ground, `case-${name}-${process.pid}`);
   mkdirSync(group);
@@ -59,11 +69,12 @@ test("the memory groups example runs in a delegated group without withdrawing re
   const example = new URL("../examples/memory-groups.ts", import.meta.url);
   const { stdout, stderr } = serve("example", 700, `
     import { readFileSync } from "node:fs";
+    import { memoryGroupPath } from ${JSON.stringify(new URL("./processes.ts", import.meta.url).href)};
     await import(${JSON.stringify(example.href)});
-    console.log(readFileSync("/proc/self/cgroup", "utf8").trim());
+    console.log(memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8")));
   `);
   assert.equal(stderr, "");
-  assert.match(stdout, /^42\n0::.*\/isotape-service\n$/);
+  assert.match(stdout, /^42\n.*\/isotape-service\n$/);
 });
 
 // A program meets the limit of its own, where an eighth of all is left. If the service takes a little more just then, isotape may come

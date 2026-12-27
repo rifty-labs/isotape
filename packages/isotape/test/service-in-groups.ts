@@ -8,9 +8,9 @@
  * It fails if that is not so, or if the warning does not fit: it has to name all the settings that would bring groups, and none that is there.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Isotape } from "../src/index.ts";
-import { workers } from "./processes.ts";
+import { memoryGroupPath, workers } from "./processes.ts";
 
 const [expected, ...missing] = process.argv.slice(2);
 /** Each stands in the warning if one of the three things is missing. */
@@ -43,8 +43,9 @@ process.exitCode = isRight ? 0 : 1;
 
 /** Check the running workers. A group with just isotape-next in it says nothing about them. */
 function groupsOfWorkers(): string[] {
-  const own = join("/sys/fs/cgroup", readFileSync("/proc/self/cgroup", "utf8").trim().replace("0::", ""));
-  const root = join(own, "../isotape-workers");
+  const own = memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8"));
+  if (own === undefined || own === "/") return []; // No visible sibling for the workers.
+  const root = join("/sys/fs/cgroup", dirname(own), "isotape-workers");
   if (!existsSync(root)) return [];
   const names = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== "common");
   const checkLimit = (folder: string) => {

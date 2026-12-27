@@ -55,6 +55,12 @@ export function workers(): number[] {
   return startedBy(starters(all), all);
 }
 
+/** Path of the process's memory group under /sys/fs/cgroup. */
+export function memoryGroupPath(cgroups: string): string | undefined {
+  const path = cgroups.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
+  return path?.startsWith("/") && !path.includes("/..") ? path : undefined;
+}
+
 /** The group a process is in. */
 export function groupOf(id: number): number | undefined {
   return processes().find((one) => one.id === id)?.group;
