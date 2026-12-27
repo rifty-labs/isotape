@@ -228,6 +228,22 @@ pub fn every() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         )),
+        after_pause(Scenario {
+            snapshot: Some(include_str!("../scenarios/runtime.js").into()),
+            shared_bytes: Some(SharedBytes { len: SHARED_BYTES }),
+            program: Program {
+                source: include_str!("../scenarios/agent-turn.js").into(),
+                // The prepared log entry, then CRC-32 of 64 ones and 64 twos, in order.
+                result: serde_json::json!({ "log": ["AQID", 198011567, 2299359236_u32], "mark": 0 }),
+                shared: 2,
+            },
+            ..run(
+                "agent-turn-after-pause",
+                "one agent turn, new program with prepared helpers and two shared inputs",
+                "",
+                "null",
+            )
+        }),
         Scenario {
             is_known: true,
             ..run(
@@ -348,6 +364,17 @@ fn program(expression: &str, result: &str) -> Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reusing compiled code or skipping the pause would give the same answer.
+    #[test]
+    fn each_agent_turn_compiles_a_new_program_after_a_pause() {
+        let turn = all()
+            .into_iter()
+            .find(|one| one.id == "agent-turn-after-pause")
+            .unwrap();
+        assert!(!turn.is_known);
+        assert!(matches!(turn.measure, Measure::RunAfterPause));
+    }
 
     #[test]
     fn a_scenario_is_read_with_all_of_its_fields_and_no_others() {

@@ -581,11 +581,26 @@ mod tests {
 
     #[test]
     fn only_runs_the_named_scenarios_once_each_in_suite_order() {
-        let args = ["only", "host-call-full-heap", "empty", "host-call", "empty"];
+        let args = [
+            "only",
+            "host-call-full-heap",
+            "empty",
+            "host-call",
+            "agent-turn-after-pause",
+            "empty",
+        ];
         let run = selection(&args).unwrap();
         assert!(run.strict);
         let ids: Vec<_> = run.scenarios.iter().map(|one| one.id.as_str()).collect();
-        assert_eq!(ids, ["empty", "host-call", "host-call-full-heap"]);
+        assert_eq!(
+            ids,
+            [
+                "empty",
+                "agent-turn-after-pause",
+                "host-call",
+                "host-call-full-heap"
+            ]
+        );
         let trial = selection(&["try", "host-call"]).unwrap();
         assert!(!trial.strict);
         assert_eq!(trial.scenarios.len(), 1);
@@ -612,6 +627,12 @@ mod tests {
         for (args, strict) in [(&[][..], true), (&["try"][..], false)] {
             let run = selection(args).unwrap();
             assert_eq!(run.strict, strict);
+            assert_eq!(run.scenarios.len(), 13);
+            assert!(
+                run.scenarios
+                    .iter()
+                    .any(|one| one.id == "agent-turn-after-pause")
+            );
             assert!(run.scenarios.iter().any(|one| one.id == "empty"));
             for id in ["host-call", "host-call-full-heap"] {
                 assert!(!run.scenarios.iter().any(|one| one.id == id));
@@ -621,7 +642,12 @@ mod tests {
 
     #[test]
     fn the_rebuilt_harness_gets_the_selection_verbatim() {
-        let args = ["only", "host-call-full-heap", "host-call"];
+        let args = [
+            "only",
+            "host-call-full-heap",
+            "agent-turn-after-pause",
+            "host-call",
+        ];
         let command = rebuilt(Path::new("isotape-bench"), "commit", &args);
         assert!(command.get_args().eq(args.map(std::ffi::OsStr::new)));
     }
