@@ -1368,12 +1368,11 @@ process are that last resort, and no limit to plan with.
 
 ### A memory group for each worker process
 
-Most of what is said above has one cause: your service and all worker processes share one memory limit, so when it is
-reached Linux may end any of them. **With `memoryGroups: true` isotape gives each worker process a memory group (cgroup v2) of its own,
-and all of them together another one.** Then a full machine or container costs worker processes and not your service, and a process that
-takes all it can costs no other. It is an option of [`new Isotape`](api.md#a-limit-around-your-service), off unless you ask for it, because
-[in some cases](#when-can-a-group-end-a-process-that-would-go-on-without) it ends a process that would go on without. Without it nothing of
-this section happens.
+When your service and its workers reach a shared memory limit, Linux may end any of them.
+**[`memoryGroups: true`](api.md#a-limit-around-your-service) asks for a memory group (cgroup v2) for each worker
+and one for all workers together.** This leaves room for your service and can keep one worker from costing another
+its runs. If your service [grows quickly](#what-else-is-there-to-know), Linux can still end it or a neighbour.
+The option is off by default because it can also [end workers sooner](#when-can-a-group-end-a-process-that-would-go-on-without).
 
 What it gives, tried with 500 MiB for a service that takes new memory all the time, a second process with 60 MiB, and one that
 fills all it can. isotape's starter ran them, with small programs in place of the workers, half of the tries with memory of its own and half
@@ -1461,14 +1460,42 @@ Why none beside swap? A full container goes on there, because Linux moves memory
 instead: we saw an honest one end in 3 of 24 tries with Linux 7.0, and in none without groups. A service that has to answer fast is better off
 without swap in any case: two tenants that take all they may, and pass no limit, can have much of your service moved to the disk, and
 it becomes slow for as long as they like. isotape looks before it makes the groups, and at each look at the memory after that: if swap is
-switched on later, for the machine or for the container, the limits in which it can be used stop to count at once. If none is left, the groups have none: they stay and protect nobody, and your
-service hears `ISOTAPE_NO_MEMORY_GROUPS`, "have no limit any more". It hears that too from a further `Isotape` that joins such groups.
+switched on later, for the machine or for the container, the limits in which it can be used stop to count.
+If none is left, the groups stay but lose their limits. A starter that joins groups in that state reports the same
+problem as one that saw the change.
 
 #### How do you know, and what can you change?
 
-If you asked for groups and have none, your service hears the warning `ISOTAPE_NO_MEMORY_GROUPS` once, with all that is missing and what to do
-about it, on a Mac too. Programs run all the same, as without the option. If you can live with that, start Node with
-`--disable-warning=ISOTAPE_NO_MEMORY_GROUPS`.
+**Listen from startup.** Install the [warning handler](api.md#a-limit-around-your-service) in each Node thread that
+uses isotape. The constructor starts nothing. The first worker can start for `run` or for a `prepare` that misses
+the cache. Keep listening between runs too. After the first run starts, isotape can start a
+[spare worker](neighbours.md#for-the-spare-process) in the background. Limits can also change while workers run.
+
+**`ISOTAPE_NO_MEMORY_GROUPS` covers three cases.** The message says which and why.
+
+- isotape could not set up groups at all, including on macOS. Programs can run as without the option.
+- A worker got no group of its own. It shares `isotape-workers/common` with others that got none.
+- The groups are there but [no limit counts](#which-limits-count) any more.
+
+Each kind warns once per loaded copy of isotape in a Node thread, across all its `Isotape` instances. A different
+kind can warn again with the same code. A new instance does not reset this. Node delivers warnings asynchronously,
+without identifying the instance, tenant or run. Do not assign one to the run that happened to finish next.
+`--disable-warning=ISOTAPE_NO_MEMORY_GROUPS` silences Node's own output for this code. The listener still runs.
+
+**If you require groups, withdraw readiness on any of these warnings.** Alert the operator with the message, fix
+the setting and check again in a fresh service. A warning does not stop work. There is no success event, and
+neither a quiet log nor a successful run proves that a worker has a limit.
+
+**Check on Linux.** From the repository after `cargo build -p isotape-worker`, run
+`node packages/isotape/test/service-in-groups.ts yes` in the intended unit or container with the settings below.
+To check the warning, try the same command with `no Delegate=yes` instead of `yes` in a systemd unit with
+`MemoryMax=6G` and `MemorySwapMax=0` but no delegation. The test runs two instances and expects one warning there.
+
+To check a live worker, find its PID under the starter while a program runs. From the service's namespace, read
+the `0::` line of `/proc/<pid>/cgroup`. Look up that path under `/sys/fs/cgroup`. Expect a folder under `isotape-workers`,
+outside `common`, with the PID in `cgroup.procs`. Check that `memory.max` in both that folder and `isotape-workers`
+gives a number of bytes. The value `max` means that level sets no hard limit. An empty folder or one holding
+`isotape-next` can already exist for a future worker. These checks describe only the workers you checked at that moment.
 
 **What to change:**
 
@@ -1496,15 +1523,17 @@ a service that yours starts. They stay when the first one closes.
 
 #### What does it do to your service?
 
-- **It moves,** with all processes that it comes from and has started, such as `npm` above it, into a group
-  `isotape-service` below the one it was in. Linux wants that: a group that is divided has no processes itself. The limits
-  of the old group hold for all as before. isotape writes `memory.max` and `memory.high` of it into the new one too, and
-  keeps them up to date, because Node looks only there, for `process.constrainedMemory()` and for the size of its heap. After
-  `close()` nobody does: if you raise the limit then, the old one holds for your service until a new `Isotape` with `memoryGroups: true` starts a process.
-- **Two small processes more** for each `Isotape`. `isotape-groups` makes and removes the groups. It ends after the last worker
-  process, also when your service is killed. If somebody kills it, new worker processes share one group, and you hear
-  `ISOTAPE_NO_MEMORY_GROUPS`. `isotape-next` is in a group already and becomes the next worker process, because Linux takes some
-  10 ms to move one.
+- **Your service normally moves into `isotape-service`** along with its parents and children. Linux requires an
+  empty parent group to divide memory among its children. With systemd's `DelegateSubgroup=` the service can
+  stay in that subgroup. The original limits still apply to all. In `isotape-service`, isotape also keeps copies
+  of `memory.max` and `memory.high` up to date because Node looks there for `process.constrainedMemory()` and
+  the size of its heap. After the last starter closes, raising the outer limit leaves the old copy in force
+  until a new `Isotape` with `memoryGroups: true` starts a process.
+- **Two extra helpers** once a starter sets up groups. `isotape-groups` makes and removes the groups. It ends after the last worker
+  process, also when your service is killed. If somebody kills the helper, the starter can use a group it
+  already has. When a new worker has to share `common`, the starter reports it. The other helper,
+  `isotape-next`, waits in a group to become a worker. It is separate from the pool's spare worker and can be
+  there even with `keepReady: 'nothing'`.
 
 #### How much may a worker process have?
 
@@ -1519,12 +1548,13 @@ cannot give back.
 
 #### What else is there to know?
 
-- **The reason tells them apart.** "It wanted more memory than one process may have here now" is about this process alone. "Short of
-  memory" is what isotape says when it has ended one itself, because of your service or because the process had more than half.
-  "Often the system does that because no memory is left" means that all together had too much, though none of them more than
-  it may. Then Linux ends the largest, and it may end more than it has to: of three that wanted 40 % each, one to three
-  ended when we tried it with Linux 7.0, with isotape and without. Your service stays, and the next run gets a new process.
-- **It is renewed with each start of a process, and at least four times a second.** What stays open lies in between: if two
+- **What a `'lost'` result tells you.** "It wanted more memory than one process may have here now" means the
+  worker's own group recorded an out-of-memory event. "Short of memory" means isotape ended a worker under
+  memory pressure. Neither tells you which run was responsible. A plain `SIGKILL` with "Often the system does
+  that because no memory is left" does not even establish that memory ran out. Check the kernel log and the
+  group's `memory.events.local` while it still exists. When workers together fill their group Linux can end more
+  than one. Of three that wanted 40 % each, one to three ended when we tried it with Linux 7.0, with isotape and without.
+- **isotape updates limits at each worker start and at least four times a second while workers run.** If two
   processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
   what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
   because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
@@ -1537,7 +1567,7 @@ cannot give back.
 
 ### Whose runs are lost then, on Linux?
 
-- *In the default placement* isotape ends a process only if the runs of its own tenant hold more than half of all
+- *In the default placement without memory groups* isotape ends a process for memory pressure only if it has more than half of all
   memory. Other tenants may have used up the rest, but they cannot make it choose a process that has less. The system
   itself, when nothing is left, takes the largest process, and not the one that asked last. So a tenant whose process
   grows fast, or many tenants together, can cost a neighbour with a larger process its runs.
