@@ -1016,15 +1016,16 @@ test("a read that fails does so for all that wait for it, and for nobody who com
   const { seen, hold } = watchReads(t, program, (opened) => {
     if (opened === fails) throw Object.assign(new Error("EIO: made for this test"), { code: "EIO" });
   });
-  const four = (service: Keeper) => Promise.all(Array.from({ length: 4 }, () => get({}, () => {}, service)));
-  // There is no file yet. The others wait for that of the first, and then read it together.
+  // Sorted: nobody says which of them is the first to look for the file.
+  const four = async (service: Keeper) => (await Promise.all(Array.from({ length: 4 }, () => get({}, () => {}, service)))).sort();
+  // There is no file yet. The others wait for that of the one that sets up, and then read it together.
   hold(4);
-  assert.deepEqual(await four(start()), ["set up", "kept", "kept", "kept"]);
+  assert.deepEqual(await four(start()), ["kept", "kept", "kept", "set up"]);
   assert.equal(seen.opened.length, 2);
   // There is one, and it cannot be read.
   fails = 3;
   hold(4);
-  assert.deepEqual(await four(start()), ["set up", "kept", "kept", "kept"]);
+  assert.deepEqual(await four(start()), ["kept", "kept", "kept", "set up"]);
   assert.equal(seen.opened.length, 4);
   // The setup fails too, and leaves the file as it was. It was only that one read.
   fails = 5;
@@ -1032,7 +1033,7 @@ test("a read that fails does so for all that wait for it, and for nobody who com
   const service = start();
   const request = readPrepareOptions({ trustedCode: "one" });
   const ends = await Promise.allSettled(Array.from({ length: 3 }, () => service.get(request, never)));
-  assert.deepEqual(ends.map(({ status }) => status), ["rejected", "fulfilled", "fulfilled"]);
+  assert.deepEqual(ends.map(({ status }) => status).sort(), ["fulfilled", "fulfilled", "rejected"]);
   assert.equal(await get({}, () => {}, service), "kept");
   assert.equal(seen.opened.length, 7);
   fileIn(directory);
@@ -1047,19 +1048,20 @@ test("who waited for a new file does not get what a read of the one before gives
   const request = readPrepareOptions({ trustedCode: "one" });
   let late: Promise<string> | undefined;
   let goOn = () => {};
-  hold(2);
-  const first = service.get(request, async () => {
+  const setUp = t.mock.fn(async () => {
     // Comes during the setup, and has the damaged file open while the new one is written.
     goOn = hold(Infinity);
     late = get({}, () => {}, service);
     await until(() => seen.opened.length === 2);
     return { bytes, output };
   });
-  const second = get({}, () => {}, service);
-  await first;
-  // By now the second one looks for the new file.
+  hold(2);
+  const both = [service.get(request, setUp), service.get(request, setUp)];
+  await Promise.race(both);
+  // By now the other one looks for the new file.
   setImmediate(goOn);
-  assert.equal(await second, "kept");
+  await Promise.all(both);
+  assert.equal(setUp.mock.callCount(), 1);
   assert.equal(await late, "set up");
 });
 
