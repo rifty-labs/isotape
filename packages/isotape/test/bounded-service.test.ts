@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { service } from "../examples/bounded-service.ts";
 import { open } from "./open.ts";
@@ -104,6 +106,25 @@ test("charge source and input together, in bytes, while reading and until the ru
   finish.resolve();
   assert.equal((await active).status, "ok");
   assert.equal(await value(handle("a", request(payload().padEnd(64 * KiB), 64 * KiB))), "42");
+});
+
+test("the deadline timer lasts only as long as the request", async (t) => {
+  const { isotape } = open(t);
+  const handle = service(isotape, async () => {});
+  const body = pending();
+  const timers = new Set<number>();
+  const hook = createHook({
+    init(id, type) { if (type === "Timeout") timers.add(id); },
+    destroy(id) { timers.delete(id); },
+  }).enable();
+  t.after(() => hook.disable());
+  const result = handle("a", body.request);
+  await body.reading;
+  assert.equal(timers.size, 1);
+  body.controller.abort();
+  assert.equal((await result).status, "cancelled");
+  await turn(); // Node delivers destroy events after the current turn.
+  assert.equal(timers.size, 0);
 });
 
 test("a bad body never reaches run or holds a place", async (t) => {

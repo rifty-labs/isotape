@@ -70,7 +70,10 @@ export function service(isotape: Isotape, save: (text: string, context: HostCont
       const place = requestPlace(tenant, size);
       if (typeof place === 'string') return { status: place };
       using reservation = place;
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
+      // Dispose of the timer with the request, even when it finishes well before the deadline.
+      const deadline = new AbortController();
+      using timer = setTimeout(() => deadline.abort(), 30_000);
+      const signal = AbortSignal.any([request.signal, deadline.signal]);
       using onAbort = addAbortListener(signal, stop);
 
       // Never trust Content-Length. Check each chunk before copying it into one fixed buffer.
@@ -108,7 +111,10 @@ if (import.meta.main) {
   await using isotape = new Isotape({ maxRuns: 2, maxRunsPerTenant: 1 });
   const handle = service(isotape, async (text, { tenant, signal }) => {
     signal.throwIfAborted();
-    console.log(tenant, text);
+    // A pipe can still be writing after console.log returns.
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write(`${tenant} ${text}\n`, error => error ? reject(error) : resolve());
+    });
   });
   const body = JSON.stringify({ code: 'export default (x, host) => host.save(x)', input: 'hello' });
   const request = new Request('https://example.org/run', {
