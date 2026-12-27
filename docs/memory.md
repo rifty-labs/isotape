@@ -1337,8 +1337,8 @@ process are that last resort, and no limit to plan with.
   `oom_score_adj` of 300. Linux has a published fault of this kind in 6.19.9 to 7.3.9, for containers and other groups
   with a limit: [CVE-2026-157470](https://www.cve.org/CVERecord?id=CVE-2026-157470), mended in 7.3.10 and 7.4. We have
   not shown that this is what we saw, so on every system let something start the service again.
-- **isotape ends a worker process that has too much before that.** At least four times a second the
-  [starter](api.md#life-cycle) looks how much memory each worker process has. It ends one that has more than half of all
+- **isotape can end a worker process that has too much before that.** The [starter](api.md#life-cycle)
+  normally checks each worker's memory every 125 to 250 ms. It ends one that has more than half of all
   there is, if less than an eighth is left, and the reason says "short of memory". "All there is" means the machine, or
   the smallest memory limit of the groups (cgroups v2) your service was in when the starter began, such as that of its
   container. A limit of the older cgroups v1 it does not go by, and warns you. One above what your container can see,
@@ -1354,7 +1354,7 @@ process are that last resort, and no limit to plan with.
   read are such, and Linux would count them once for each run. What a program writes there is its own, and the starter
   does count that. A program that has broken out of V8 can hide memory in shared places, and then only the first point
   helps. The files in memory for [large bytes](api.md#large-bytes) do not count for a worker process either; isotape
-  bounds them on its own. Also what a process takes within a quarter of a second.
+  bounds them on its own. The starter can also miss what a process takes between checks.
 - **If your service ends as a whole when the system ends one of its processes,** it does not help that Linux ends a
   worker process first, only that isotape ends one before that. systemd ends the whole service by default: write
   `OOMPolicy=continue` into the unit of your service. Kubernetes does it too with cgroups v2, by `memory.oom.group`.
@@ -1538,7 +1538,7 @@ a service that yours starts. They stay when the first one closes.
 #### How much may a worker process have?
 
 Half of all there is, or more as long as an eighth of all stays free. isotape goes by
-that without groups too, but there it looks four times a second, and here Linux holds it at once, whatever the memory is
+that without groups too, but there it checks periodically, and here Linux holds it at once, whatever the memory is
 made of. All worker processes together may have what your service leaves, but for a thirty-second part of all, 16 to 256 MiB.
 When they come within the same distance of that, each may still take half of what is left until there: so the one that wants
 more ends, and not a larger one beside it. If your service grows into that part, isotape ends the worker process that has most, also one that takes nothing
@@ -1551,11 +1551,15 @@ cannot give back.
 - **What a `'lost'` result tells you.** "It wanted more memory than one process may have here now" means the
   worker's own group recorded an out-of-memory event. "Short of memory" means isotape ended a worker under
   memory pressure. Neither tells you which run was responsible. A plain `SIGKILL` with "Often the system does
-  that because no memory is left" does not even establish that memory ran out. Check the kernel log and the
-  group's `memory.events.local` while it still exists. When workers together fill their group Linux can end more
+  that because no memory is left" does not even establish that memory ran out. The worker's own group may
+  already be gone when you get the result. Check the kernel log and track `oom` in
+  `isotape-workers/memory.events.local`. An increase means the workers together hit their limit. It cannot
+  tell you whether that caused this loss. When workers together fill their group Linux can end more
   than one. Of three that wanted 40 % each, one to three ended when we tried it with Linux 7.0, with isotape and without.
-- **isotape updates limits at each worker start and at least four times a second while workers run.** If two
-  processes of an attacker that has broken out of V8 fill more than about a tenth of all memory in that time, and one hides
+- **The service can grow faster than the limits change.** The starter checks limits at each worker start
+  and schedules checks 125 to 250 ms apart while workers run. A slow start or a service that stops reading
+  the starter's replies can delay the next check. If two processes of an attacker that has broken out of V8
+  fill more than about a tenth of all memory between checks, and one hides
   what it has, another tenant's process can end. With two `Isotape` in one service that can happen a little more easily,
   because each sets the limits of its own processes at its own time. And if your service itself takes more than that thirty-second part in that
   time, while the worker processes have all they may, Linux chooses among all again. With 500 MiB, two processes with 190 each and a
