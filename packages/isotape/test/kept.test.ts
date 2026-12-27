@@ -23,13 +23,14 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Isotape, type PrepareOptions, type RunResult } from "isotape";
+import { Isotape, type PreparedEnvironment, type PrepareOptions, type RunResult } from "isotape";
+import { workerBinary } from "../src/binary.ts";
 import { stateOf } from "../src/environment.ts";
 import { Keeper } from "../src/kept.ts";
 import { readPrepareOptions } from "../src/options.ts";
 import type { Prepared } from "../src/setup.ts";
 import { open } from "./open.ts";
-import { workers } from "./processes.ts";
+import { until, workers } from "./processes.ts";
 import { watchStarts } from "./starts.ts";
 
 const time = { timeout: 60_000 };
@@ -947,4 +948,231 @@ test("a setup that does not begin reads nothing of the worker's program", async 
   };
   await assert.rejects(start().get(readPrepareOptions({ trustedCode: "" }), closed), /closed/);
   assert.ok(!opened.includes(program));
+});
+
+/**
+ * Notes each file of a state that is opened to be read, and each piece that is read of one. `read` is called before a piece, with
+ * how many files were opened until then.
+ */
+function watchReads(t: TestContext, program: string, read: (opened: number) => void = () => {}) {
+  const seen = { opened: [] as string[], pieces: 0 };
+  let missing = Infinity;
+  let then: () => unknown = () => {};
+  let gate = Promise.withResolvers<void>();
+  gate.resolve();
+  /** What is opened from here on is given to nobody before so many prepares look for their file, and `last` is over after that. */
+  const hold = (prepares: number, last: () => unknown = () => {}) => {
+    [missing, then, gate] = [prepares, last, Promise.withResolvers<void>()];
+    return gate.resolve;
+  };
+  const { open, stat } = files;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    const opening = open(path, ...more);
+    if (!String(path).endsWith(".state")) return opening;
+    await Promise.allSettled([opening]);
+    const opened = seen.opened.push(String(path));
+    await gate.promise;
+    const handle = await opening;
+    const piece = handle.read.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+    const counted = async (...args: unknown[]) => {
+      seen.pieces++;
+      read(opened);
+      return piece(...args);
+    };
+    return Object.assign(handle, { read: counted });
+  });
+  // The look at the worker is the last thing a prepare waits for before it wants its file.
+  replaceInFiles(t, "stat", (async (path: string, options: { bigint: true }) => {
+    const info = await stat(path, options);
+    if (path === program && --missing === 0) setImmediate(async () => (await then(), gate.resolve()));
+    return info;
+  }) as unknown as typeof stat);
+  return { seen, hold };
+}
+
+const never = () => Promise.reject(new Error("There is a file, and no setup was to run"));
+
+test("equal prepares at the same time read and check their file once, and a later one does it again", async (t) => {
+  const { program, start, get } = keeper(t);
+  await get();
+  const { seen, hold } = watchReads(t, program);
+  const service = start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  hold(32);
+  const all = await Promise.all(Array.from({ length: 32 }, () => service.get(request, never)));
+  assert.deepEqual([seen.opened.length, seen.pieces], [1, 3]);
+  // One copy of the state for all, and to each what it may change.
+  assert.equal(new Set(all.map((prepared) => prepared.bytes)).size, 1);
+  assert.equal(new Set(all.map((prepared) => prepared.output)).size, 32);
+  for (const prepared of all) assert.deepEqual(prepared.output, output);
+  assert.ok(Buffer.from(bytes).equals(all[0]!.bytes));
+  assert.equal(await get({}, () => {}, service), "kept");
+  assert.deepEqual([seen.opened.length, seen.pieces], [2, 6]);
+});
+
+test("a read that fails does so for all that wait for it, and for nobody who comes later", async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  let fails = 0;
+  const { seen, hold } = watchReads(t, program, (opened) => {
+    if (opened === fails) throw Object.assign(new Error("EIO: made for this test"), { code: "EIO" });
+  });
+  const four = (service: Keeper) => Promise.all(Array.from({ length: 4 }, () => get({}, () => {}, service)));
+  // There is no file yet. The others wait for that of the first, and then read it together.
+  hold(4);
+  assert.deepEqual(await four(start()), ["set up", "kept", "kept", "kept"]);
+  assert.equal(seen.opened.length, 2);
+  // There is one, and it cannot be read.
+  fails = 3;
+  hold(4);
+  assert.deepEqual(await four(start()), ["set up", "kept", "kept", "kept"]);
+  assert.equal(seen.opened.length, 4);
+  // The setup fails too, and leaves the file as it was. It was only that one read.
+  fails = 5;
+  hold(3);
+  const service = start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  const ends = await Promise.allSettled(Array.from({ length: 3 }, () => service.get(request, never)));
+  assert.deepEqual(ends.map(({ status }) => status), ["rejected", "fulfilled", "fulfilled"]);
+  assert.equal(await get({}, () => {}, service), "kept");
+  assert.equal(seen.opened.length, 7);
+  fileIn(directory);
+});
+
+test("who waited for a new file does not get what a read of the one before gives", async (t) => {
+  const { directory, program, start, get } = keeper(t);
+  await get();
+  truncateSync(fileIn(directory), 1000);
+  const { seen, hold } = watchReads(t, program);
+  const service = start();
+  const request = readPrepareOptions({ trustedCode: "one" });
+  let late: Promise<string> | undefined;
+  let goOn = () => {};
+  hold(2);
+  const first = service.get(request, async () => {
+    // Comes during the setup, and has the damaged file open while the new one is written.
+    goOn = hold(Infinity);
+    late = get({}, () => {}, service);
+    await until(() => seen.opened.length === 2);
+    return { bytes, output };
+  });
+  const second = get({}, () => {}, service);
+  await first;
+  // By now the second one looks for the new file.
+  setImmediate(goOn);
+  assert.equal(await second, "kept");
+  assert.equal(await late, "set up");
+});
+
+test("a file that was changed or replaced since the last prepare is read and checked anew", async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const file = fileIn(directory);
+  const service = start();
+  const { seen } = watchReads(t, program);
+  assert.equal(await get({}, () => {}, service), "kept");
+  // By another service, which had the same setup.
+  const request = readPrepareOptions({ trustedCode: "one" });
+  const others = { bytes: bytes.slice(1), output: { ...output, stdout: "of another" } };
+  await new Keeper(join(at, "other"), program).get(request, async () => others);
+  renameSync(fileIn(join(at, "other")), file);
+  const found = await service.get(request, never);
+  assert.deepEqual(found.output, others.output);
+  assert.ok(Buffer.from(others.bytes).equals(found.bytes));
+  for (const spoil of [() => chmodSync(file, 0o620), () => truncateSync(file, 1000), () => rmSync(file)]) {
+    spoil();
+    assert.equal(await get({}, () => {}, service), "set up");
+    assert.equal(await get({}, () => {}, service), "kept");
+  }
+  // Two before, one of the other service, and two each time.
+  assert.equal(seen.opened.length, 9);
+});
+
+test("setups that differ in anything do not share a read, nor do two services", async (t) => {
+  const { program, start } = keeper(t);
+  const others: Partial<PrepareOptions>[] = [
+    {},
+    { trustedCode: "two" },
+    { modules: { a: "b" } },
+    { modules: { b: "a" } },
+    { limits: { heapMiB: 127 } },
+    { limits: { buffersMiB: 127 } },
+    { limits: { cpuMs: 1 } },
+    { limits: { wallMs: 1 } },
+  ];
+  const requests = others.map((other) => readPrepareOptions({ trustedCode: "one", ...other }));
+  const left = requests.map((_, i) => ({ bytes: Uint8Array.of(i, 1, 2), output: { ...output, stdout: `${i}` } }));
+  for (const [i, request] of requests.entries()) await start().get(request, async () => left[i]!);
+  const { seen, hold } = watchReads(t, program);
+  const services = [start(), start()];
+  hold(requests.length * 4);
+  const calls = [...services, ...services].map((service) => Promise.all(requests.map((request) => service.get(request, never))));
+  for (const found of await Promise.all(calls)) {
+    assert.deepEqual(found.map((one) => ({ bytes: Uint8Array.from(one.bytes), output: one.output })), left);
+  }
+  assert.equal(seen.opened.length, requests.length * 2);
+  assert.equal(new Set(seen.opened).size, requests.length);
+});
+
+test("each prepare that shares a read still looks at the directory and the worker itself", async (t) => {
+  const { at, directory, program, start, get } = keeper(t);
+  await get();
+  const { seen, hold } = watchReads(t, program);
+  const service = start();
+  const goOn = hold(Infinity);
+  const first = get({}, () => {}, service);
+  await until(() => seen.opened.length === 1);
+  chmodSync(directory, 0o770);
+  await assert.rejects(get({}, () => {}, service), unsafe(directory, /which can be written to by its group, /));
+  chmodSync(directory, 0o700);
+  writeFileSync(join(at, "new"), "another build of the worker");
+  renameSync(join(at, "new"), program);
+  // The second one waits for the same read by then.
+  hold(1, goOn);
+  assert.deepEqual(await Promise.all([first, get({}, () => {}, service)]), ["kept", "set up"]);
+  assert.equal(seen.opened.length, 1);
+});
+
+test("a service that is told to end does not take the read from those that wait for it, and nobody joins them", async (t) => {
+  const { program, start, get } = keeper(t);
+  await get();
+  const { seen, hold } = watchReads(t, program);
+  const service = start();
+  let late: string | undefined;
+  hold(2, async () => {
+    service.cancel();
+    late = await get({}, () => {}, service);
+  });
+  assert.deepEqual(await Promise.all([get({}, () => {}, service), get({}, () => {}, service)]), ["kept", "kept"]);
+  assert.equal(late, "set up");
+  assert.equal(seen.opened.length, 1);
+});
+
+test("environments of one read are released one by one, and closing one Isotape ends no read of another", time, async (t) => {
+  const cacheDirectory = place(t);
+  const options = { trustedCode: "console.log('ready'); globalThis.x = Math.random()" };
+  const { isotape: before } = open(t, { cacheDirectory });
+  await before.prepare(options);
+  const { isotape: stays, run } = open(t, { cacheDirectory });
+  const { isotape: closes } = open(t, { cacheDirectory });
+  const starts = watchStarts(t);
+  const { seen, hold } = watchReads(t, workerBinary());
+  let closed: Promise<void> | undefined;
+  // Not waited for there: it ends only after the read.
+  hold(5, () => void (closed = closes.close({ cancelRuns: true })));
+  const cut = [1, 2].map(() => assert.rejects(closes.prepare(options), { code: "ISOTAPE_CLOSED" }));
+  const [first, second, third] = await Promise.all([1, 2, 3].map(() => stays.prepare(options)));
+  await Promise.all([...cut, closed]);
+  assert.equal(seen.opened.length, 2);
+  assert.equal(starts.length, 0);
+  const x = async (environment: PreparedEnvironment) => valueOf(await run("a", { environment, code: "export default x" }));
+  first!.release();
+  await assert.rejects(x(first!), { code: "ISOTAPE_RELEASED" });
+  const value = await x(second!);
+  assert.equal(typeof value, "number");
+  second!.release();
+  assert.equal(await x(third!), value);
+  assert.equal(third!.output.stdout, "ready\n");
+  // The read is over. What still has its bytes gives them to nobody.
+  assert.equal(await x(await stays.prepare(options)), value);
+  assert.equal(seen.opened.length, 3);
 });
