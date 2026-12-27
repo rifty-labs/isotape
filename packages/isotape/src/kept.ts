@@ -215,15 +215,18 @@ export class Keeper {
           found = await this.#find(reads, worker, order, "never");
         }
         if (found && typeof found === "object" && !("failed" in found)) {
-          // A rename or a recovery scan can finish after another pool replaced
-          // the file again. Only prefer a repair that still owns the name.
-          const repair = pending.writes !== writes ? pending.saved : undefined;
-          if (repair && repair.build === found.head.build && !this.#isCancelled) {
-            const current = await stateInfo(file);
-            // If the check failed, prefer a verified hit unless it was already unlinked.
-            const useRepair = current === null ? found.info.nlink === 0n : current && sameFile(repair.file, file, current);
-            if (useRepair && pending.saved === repair && !this.#isCancelled) {
-              return { bytes: repair.bytes, output: { ...repair.output } };
+          // Only prefer a repair that still owns the name. If another local
+          // write finishes during the check, the result may already be stale.
+          // Refresh once so a stream of writes cannot keep this caller waiting.
+          const checking = pending.writes;
+          if (checking !== writes && pending.saved?.build === found.head.build && !this.#isCancelled) {
+            let current = await stateInfo(file);
+            if (pending.writes !== checking && !this.#isCancelled) current = await stateInfo(file);
+            const repair = pending.saved;
+            if (repair?.build === found.head.build && !this.#isCancelled) {
+              // If the check failed, prefer a verified hit unless it was already unlinked.
+              const useRepair = current === null ? found.info.nlink === 0n : current && sameFile(repair.file, file, current);
+              if (useRepair) return { bytes: repair.bytes, output: { ...repair.output } };
             }
           }
           return { bytes: found.state, output: { ...found.head.output } };

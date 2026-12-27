@@ -717,6 +717,58 @@ function holdFirst(t: TestContext, file: string) {
   return { opened: opened.promise, resume: resume.resolve, paths };
 }
 
+test("a delayed name check recognizes a second repair by the same pool", time, (t) => secondRepair(t, false));
+
+test("a delayed name check result cannot hide a second repair by the same pool", time, (t) => secondRepair(t, true));
+
+async function secondRepair(t: TestContext, delayResult: boolean) {
+  const cacheDirectory = place(t);
+  const { isotape } = open(t, { cacheDirectory });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
+  (await prepare()).release();
+  const file = fileIn(cacheDirectory);
+  const { writing, proceed } = pauseWrite(t);
+  const { open: openFile, lstat } = files;
+  let fail = true;
+  replaceInFiles(t, "open", async (path, ...more) => {
+    if (path === file && fail) {
+      fail = false;
+      throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
+    }
+    return openFile(path, ...more);
+  });
+  const first = prepare();
+  await writing.promise;
+  const read = holdFirst(t, file);
+  const delayed = prepare();
+  await read.opened;
+  proceed.resolve();
+  (await first).release();
+
+  const checking = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let pause = true;
+  replaceInFiles(t, "lstat", (async (path: string, options: { bigint: true }) => {
+    if (path !== file || !pause) return lstat(path, options);
+    pause = false;
+    const previous = delayResult && await lstat(path, options);
+    checking.resolve();
+    await finish.promise;
+    return previous || lstat(path, options);
+  }) as unknown as typeof lstat);
+  read.resume();
+  await checking.promise;
+  fail = true;
+  const second = await prepare();
+  finish.resolve();
+  const result = await delayed;
+  const next = await prepare();
+  for (const env of [second, result, next]) env.release();
+  assert.deepEqual(result.output, second.output);
+  assert.deepEqual(next.output, second.output);
+  assert.notEqual(result.output, second.output);
+}
+
 test("a delayed rename completion cannot supersede a newer verified file", time, (t) => lateSave(t, "rename"));
 
 test("a delayed repair scan cannot supersede a newer verified file", time, (t) => lateSave(t, "scan"));

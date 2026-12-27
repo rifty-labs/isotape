@@ -1041,8 +1041,10 @@ hashing at the start of your service, and a slower first start.
   the file, it keeps a reference to the state until those calls finish or another write replaces it.
   A call still checking an older file can use the new state if the worker builds match and the file
   just saved is still there. This works even when the two calls saw different copies of the worker.
-  If the file was replaced or removed, the caller keeps the state it verified. If the name check
-  fails, it keeps that state unless the open file already had no links.
+  If the pool saves another repair during the check, the caller checks the name once more against
+  the latest repair. If another service replaced the file or the file was removed, the caller keeps
+  the state it verified. If the name check fails, it keeps that state unless the open file already
+  had no links.
   Callers that miss the file or share a failed read can use the saved result for the same worker build.
   This includes callers that first failed to open the file separately and then saw the replacement
   evicted or shared a failed retry. If the file was initially absent, they can try the saved file once

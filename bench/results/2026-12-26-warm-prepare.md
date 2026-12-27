@@ -331,6 +331,17 @@ If the name check fails with an I/O error, the link count helps choose
 between otherwise valid states. A delayed handle for an unlinked old file
 still gave the repair. A queued open of the newer file still gave that file.
 
+A second local repair can finish during the name check. On `647d5bb7`
+a delayed reader returned the original output even when the check saw
+the second repair. With two read errors and two writes, the delayed caller
+and the next hit now both get the second repair. This also held when the
+file system checked the name before the second write but reported it later.
+Both cases took three name checks, up from two. If both writes finished
+before the check, the count stayed at two. The caller checks the name at
+most once more, then compares the latest saved build and file identity.
+After a worker upgrade, eviction or replacement by a different pool,
+the delayed reader still kept the state it verified.
+
 A caller that saw a miss or shared a read failure still tries the saved file. If the
 open attempts fail, it can use the result of a write that overlapped the call, provided
 the worker and the latest write still match. Independent open errors alone do not
