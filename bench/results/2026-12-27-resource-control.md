@@ -70,7 +70,8 @@ The harness itself was to say what `53a0601a` costs over bare V8. It refused thr
 used it: 21 starts were disturbed each time, and 20 are allowed. Two full runs ended in `new-tenant`, which had 9 and 10
 of these starts. A third one left that scenario out, with a switch added to the harness for it (`ca411b35`, not on
 `main`), and ended in `first-run` of the second build. The limits stay as they are, so the
-[last valid figures](2026-12-25-macos-arm64-73a85e5c.md) are those of `73a85e5c`.
+last valid figures of these scenarios are [those of `73a85e5c`](2026-12-25-macos-arm64-73a85e5c.md). Three others gave
+[a valid result](2026-12-27-macos-arm64-71065586.md) later that day.
 
 The harness allows others 0.25 processors. On this M2 they took about 0.33 while `new-tenant` ran and 0.37 in one look
 at `first-run`; with runs of a small function it was 0.1, and 0.13 to 0.18 when nothing was measured. Of the 0.33 the
