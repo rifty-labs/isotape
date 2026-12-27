@@ -45,6 +45,11 @@ cargo run -p isotape-bench -- check            # build, then run every scenario 
 A GitHub-hosted runner will not do: a process of the runner's own wakes up whenever isolates or processes are
 made and takes a good part of the machine. The harness refuses such a machine, and it is right to.
 
+`new-tenant` may never give a valid result on a Mac. On an Apple M2 that nobody used, macOS itself and others took about
+0.33 processors while processes were started one after another, and 0.25 are allowed: see
+[what took them](results/2026-12-27-resource-control.md#no-valid-overhead-over-bare-v8). A full run has that scenario in
+it, so name the others with `only`. To see whether a change makes the start slower, measure before and after in turns.
+
 Use `try` while you work on the harness. Every line with a time ends in `[NOT VALID]`, and it writes to
 `target/bench/`, not to `results/`. Do not quote its figures.
 
@@ -275,11 +280,15 @@ the V8 version, its features and flags, the processor, the operating system, how
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
 of their own. `src/report.rs` describes the fields; `src/format-4.json` is an example with invented numbers.
 
-So far there are two summaries, written by hand, and without those two files:
+These are summaries, written by hand, and without those two files:
 
 - [isotape over bare V8 on macOS arm64](results/2026-12-25-macos-arm64-73a85e5c.md): the first valid measurement.
 - [What each protection costs](results/2026-12-26-price-of-protections.md): with one switched off at a time, on Linux
   and macOS. Not valid in the harness's sense: starts that something disturbed are in it, and Linux is only a hint.
+- [Before and after the work on resource control](results/2026-12-27-resource-control.md): whether #408 to #484 made
+  anything slower or larger. Not valid in the same sense.
+- [Three changes before and after](results/2026-12-27-queue-bigint-console.md): #463, #459 and #464, in six pairs each.
+  Not valid in the same sense.
 
 Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
 place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the
