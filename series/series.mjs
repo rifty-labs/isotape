@@ -154,6 +154,8 @@ let turn = 0;
 for (const id of all) {
   const scenario = SCENARIOS[id] ?? ON_REQUEST[id];
   if (!scenario) throw new Error(`no scenario ${id}`);
+  // For those that differ much from start to start.
+  if (scenario.take) scenario.take *= Number(process.env.TAKES ?? 1);
   const isBytes = scenario.memory !== undefined;
   const count = isBytes ? Math.min(5, Number(rounds)) : Number(rounds);
   const kept = [];
