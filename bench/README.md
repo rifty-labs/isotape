@@ -19,9 +19,20 @@ Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24 from 24.14.1 on
 the same processor, a commit without local changes, no `config.toml` for cargo but the one of the repository
 (such as `~/.cargo/config.toml`, or `.cargo/config.toml` above the repository), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
-agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
-scenarios, prints the table and writes it to `results/`. That takes well over half an hour; about 29 minutes of it are the
-[pauses](#after-a-pause).
+agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures the
+default set of [scenarios](#the-scenarios), prints the table and writes it to `results/`. That takes well over
+half an hour. About 32 minutes of it are the [pauses](#after-a-pause).
+
+`only` measures just the scenarios you name, with the same two builds, 12 starts, checks and [result files](#results).
+For example, to see what keeping 80 MiB on the heap does to the cost of a host call, run this on a quiet machine.
+
+```sh
+cargo run -p isotape-bench -- only host-call host-call-full-heap
+```
+
+Give at least one name from either scenario table below. An unknown name stops the harness before it builds the
+engines. Each scenario appears once per build, in table order. Its heading says `selected scenario` and gives its
+name, also when read back with `show`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
@@ -126,9 +137,10 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
 | `empty` | An isolate and a context from nothing | |
-| `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
+| `empty-after-pause` | `empty` with a pause of 10 ms before each run, see [below](#after-a-pause) | The pause, and what an engine does in it |
+| `snapshot` | An isolate and a context from a startup snapshot with a few helpers and tables. The program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | What the first run in a process costs on top. Every run is one of a program that is new: from Node its text is sent each time |
-| `empty-after-pause`, `function-after-pause` | `empty` and `function`, with a pause of 10 ms before each run, see [below](#after-a-pause) | The pause, and what an engine does in it |
+| `function-after-pause` | `function` with a pause of 10 ms before each run, see [below](#after-a-pause) | The pause, and what an engine does in it |
 | `agent-turn-after-pause` | One turn for a returning tenant in a warm service. Each side compiles a fresh module, maps two 512 KiB shared arrays and returns the CRC-32 of each 64-byte header in a small log. The turn marks the first header and updates the prepared log. `check` runs it twice per side to verify both start fresh. Try `cargo run -p isotape-bench -- try agent-turn-after-pause` | All sides prepare [the same runtime](scenarios/runtime.js) and store the data before sampling. Node and its bare V8 baseline can make the isolate [during the pause](#after-a-pause). The measurement excludes the pause, startup, first delivery and transfer of history between turns |
 | `function-again` | The same function when the process has run it many times. Both sides start from what V8 compiled before (its code cache) | Making the code cache, once for a program: isotape does it when a run has ended |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
@@ -138,8 +150,8 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `new-tenant` | The first run of a tenant of an `Isotape` that has just run the first one of another, up to the result of `1 + 1`. No process is ready for it, so one is started, with V8, isotape and the sandbox. Bare V8 and `isotape-core` know no tenants: there it is a run in the process they have, so the overhead of `isotape from Node` is what a process of its own costs | The run of the other tenant, and the end of both processes |
 | `new-tenant-ready` | The same when the process for the next tenant is ready: with the default `keepReady` it starts when the first run of the one before is over. There is a [pause](#after-a-pause) before each run | The start of that process |
 
-Two more are measured only by `try` with their names, since they would make a full run far longer. So there are no valid
-figures of them; `check` runs them.
+These two would make the default run far longer. Name them with `only` for a measurement or `try` for a trial.
+`check` always runs both tables.
 
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
