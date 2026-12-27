@@ -538,8 +538,10 @@ fn of_workers_that_do_not_fit_together_some_end_and_the_service_goes_on() {
     let program = takes("three");
     // If the service itself is killed while the starter is stopped, it cannot resume it or run Starter::drop.
     let before = || {
-        // SAFETY: a Linux system call with numbers only, before exec.
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } == 0 {
+        let signal = libc::SIGKILL as libc::c_ulong;
+        let zero: libc::c_ulong = 0;
+        // SAFETY: a Linux system call before exec. All four variadic arguments are unsigned longs.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal, zero, zero, zero) } == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
