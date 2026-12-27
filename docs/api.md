@@ -120,6 +120,8 @@ export interface IsotapeOptions {
 - isotape knows tenants by the names you give; a customer with many names gets many turns.
 - The queue has no maximum length, and each run holds its input and the source texts you gave it until it ends: to give
   up on a waiting run, pass a `signal`.
+- The [bounded service example](../packages/isotape/examples/bounded-service.ts) limits requests and bytes per customer
+  and in total before reading a body. It counts host writes separately, since they can outlast a run.
 - Waiting never counts against the program's limits. It is in [`usage.waitedMs`](#results).
 - With a `maxProcesses` of at least `maxRuns`, as by default, a run never waits for programs of others to end, but for
   its turn in `maxRuns`. With fewer processes it can: see [How long can others make a run

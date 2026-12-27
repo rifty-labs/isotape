@@ -1226,7 +1226,7 @@ form](api.md#calling-the-same-function-many-times) is there.
 | a run whose program holds [16 MiB or more](#when-is-the-place-of-a-run-free-again) at its end | one more back, which the result does not wait for; the run's place does | none |
 | the first run of a tenant that has no process | one more there if it has a prepared environment, which nothing waits for; none if the [spare process](api.md#an-environment-that-stays-loaded) has that already, which was sent two for it | a process starts, unless one stood ready; the prepared state goes to it once |
 | `prepare` | one there, one back, in a process of its own | the state: twice in that process, and once into your service; with `cacheDirectory` once more into a file |
-| `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service |
+| `prepare` that finds its file in `cacheDirectory` | none | the state: once from the file into your service, and that once for all equal calls that wait for the same read |
 | each host call | one to the service, and one with the answer unless the run has ended by then; without waiting for each other: `Promise.all` overlaps them, but for [answers of 4 MiB and more together](#how-much-can-the-answers-to-one-run-take) that go through the pipe. For each 2 MiB of these at most one more to the service | its argument and its answer, as above; an answer that waits in your service may be copied there once more |
 | `shareBytes` | one to each process that uses them | the bytes: once when you call it, once into each such process, where all its runs map them |
 | `SharedBytes` in an input or an answer | none of its own | none; the system maps them once for the run, and copies only pages the program writes to |
