@@ -335,6 +335,15 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             "names",
             "T0, F0, section(10, [1, 2, 0, 0x0b]), section(0, [4, 110, 97, 109, 101], section(1, leb(n), times(n, [0, 0])))",
         ),
+        (
+            "hints for functions",
+            "section(0, [25], HINTS, leb(n), noHints(n))",
+        ),
+        // Sizes between those: each kind is tried only with twice as many as before.
+        (
+            "hints for more functions",
+            "section(0, [25], HINTS, leb(1.6 * n), noHints(1.6 * n))",
+        ),
     ];
     // Each in a process of its own, as many at a time as there are threads for tests of a small machine.
     std::thread::scope(|threads| {
@@ -343,6 +352,19 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
                 for (kind, sections) in part {
                     let source = script(&format!(
                         "const vec = (id, entry) => section(id, leb(n), times(n, entry));
+                         const HINTS = Array.from('metadata.code.branch_hint', (letter) => letter.charCodeAt());
+                         // For each function its number, one after the other, and that it has none.
+                         const noHints = (n) => {{
+                           const all = new Uint8Array(5 * n);
+                           let at = 0;
+                           for (let i = 0; i < n; i++) {{
+                             let rest = i;
+                             for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+                             all[at++] = rest;
+                             at++;
+                           }}
+                           return all.subarray(0, at);
+                         }};
                          let n = 1000, error;
                          while (!error && n < 2e7) {{
                            const bytes = wasm({sections});
@@ -369,6 +391,155 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             });
         }
     });
+}
+
+/// `named(n, step, len)`: a module with `n` empty names of functions, whose numbers are `step` apart. `len`: what the part with them says
+/// it has. It exports `f`, which calls its import.
+const NAMED: &str = "
+    const named = (n, step, len = 'names.length') => {
+      const all = new Uint8Array(5 * n);
+      let at = 0;
+      for (let i = 0; i < n; i++) {
+        let rest = Math.floor(i * step);
+        for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+        all[at++] = rest;
+        // An empty name.
+        at++;
+      }
+      const names = cat(leb(n), all.subarray(0, at));
+      return wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [1, 1, 102, 0, 1]),
+        section(10, [1, 4, 0, 0x10, 0, 0x0b]),
+        section(0, [4, 110, 97, 109, 101, 1], leb(len === 'names.length' ? names.length : len), names));
+    };
+    const link = (module, f) => new WebAssembly.Instance(module, { '': { '': f } }).exports.f;
+    let stack;
+    const get = () => { stack = new Error('x').stack };
+    // These take a good part of what a program may have beside the names.
+    const kept = [];
+    const fill = (n) => { for (let i = 0; i < n; i++) kept.push(new ArrayBuffer(1)) };
+    ";
+const TOO_MANY_NAMES: &str = "RangeError: too many or too long names in WebAssembly modules: those of the functions in all modules \
+    of a program together can take 120 MiB. Names of imports and exports count too. A module without the section `name` needs less, \
+    and so do fewer or shorter names";
+
+/// V8 makes a map of the names of functions when an error is made with such a function in its stack, long after it has made the module.
+#[test]
+fn names_of_functions_cost_no_thread() {
+    // V8 reads all of them, whatever length the part with them says it has.
+    let cases = [
+        ("6e6, 1", true),
+        ("6e6, 1, 0", true),
+        ("1.6e6, 1", true),
+        ("1.5e6, 1", false),
+        // V8 needs the most when they are just so far apart.
+        ("1.5e6, 4", false),
+        ("1.5e6, 4.1", false),
+    ];
+    for (names, is_refused) in cases {
+        let source = script(&format!(
+            "{NAMED}
+             const module = attempt(() => new WebAssembly.Module(named({names})));
+             if (typeof module === 'string') {{
+               module.split(':')[0];
+             }} else {{
+               fill(6e5);
+               link(module, get)();
+               typeof stack;
+             }}"
+        ));
+        // It fails if the process has gone.
+        let ended = hostile_job(&Job {
+            heap_mib: 1000,
+            buffers_mib: 1000,
+            ..Job::script(&source)
+        });
+        if is_refused {
+            ended.assert_value(r#""RangeError""#);
+        } else {
+            assert_is_text_or_memory(&ended);
+        }
+    }
+}
+
+fn assert_is_text_or_memory(ended: &Ended) {
+    let is_fine = match &ended.outcome {
+        Outcome::Ok(kind) => *kind == string("string"),
+        outcome => *outcome == Outcome::Limit("memory"),
+    };
+    assert!(is_fine, "{ended:?}");
+}
+
+/// One error can come through many modules. A module that is refused does not count, so a smaller one still fits.
+#[test]
+fn names_of_functions_count_together_for_all_modules() {
+    run(&format!(
+        "{NAMED}
+         const large = named(5e5, 1), small = named(6e4, 1);
+         const [made, error] = count(() => new WebAssembly.Module(large));
+         [made, error, count(() => WebAssembly.validate(small))[0]]"
+    ))
+    .assert_value(&format!(r#"[3,"{TOO_MANY_NAMES}",1]"#));
+
+    // As many as fit, beside much else.
+    for step in [1.0, 4.0, 4.1] {
+        let source = script(&format!(
+            "{NAMED}
+             const all = [];
+             for (let i = 0; i < 3; i++) all.push(new WebAssembly.Module(named(5e5 + i, {step})));
+             fill(1.2e6);
+             all.reduce((f, module) => link(module, f), get)();
+             typeof stack"
+        ));
+        assert_is_text_or_memory(&hostile_job(&Job {
+            heap_mib: 1000,
+            buffers_mib: 1000,
+            ..Job::script(&source)
+        }));
+    }
+}
+
+/// V8 copies the names of all functions that a module imports or exports, if one without a name of its own is in the stack of an error, and
+/// it makes a string of a name.
+#[test]
+fn long_names_count_together_for_all_modules_too() {
+    let import =
+        "wasm(T0, section(2, [1], leb(len), long, leb(len), long, [0, 0]), section(3, [1, 0]),
+        section(7, [1, 1, 102, 0, 1]), code)";
+    let export = "wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [2], leb(len), long, [0, 1], [1, 102, 0, 1]), code)";
+    let own = "cat(wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [1, 1, 102, 0, 1]), code),
+        section(0, [4, 110, 97, 109, 101, 1, 0, 1, 1], leb(len), wide))";
+    for (module, len, fit) in [
+        (import, 5e5, 20),
+        (export, 1e6, 20),
+        (own, 4e6, 7),
+        (own, 3e7, 1),
+    ] {
+        for buffers in [0.0, 6e5] {
+            let source = script(&format!(
+                "{NAMED}
+                 const len = {len}, long = new Uint8Array(len).fill(97), code = section(10, [1, 4, 0, 0x10, 0, 0x0b]);
+                 // One character that is not Latin-1, so V8 needs the most for it.
+                 const wide = long.slice();
+                 wide.set([0xc4, 0x81]);
+                 const all = [];
+                 const error = attempt(() => {{ for (;;) all.push(new WebAssembly.Module({module})) }});
+                 fill({buffers});
+                 const name = String.fromCharCode(...long.subarray(0, 1)).repeat(len);
+                 const from = (f) => ({{ '': {{ '': f }}, [name]: {{ [name]: f }} }});
+                 all.reduce((f, module) => new WebAssembly.Instance(module, from(f)).exports.f, get)();
+                 [all.length, error, typeof stack]"
+            ));
+            // It fails if the process has gone.
+            let ended = hostile_job(&Job {
+                heap_mib: 1000,
+                buffers_mib: 1000,
+                ..Job::script(&source)
+            });
+            if ended.outcome != Outcome::Limit("memory") || buffers == 0.0 {
+                ended.assert_value(&format!(r#"[{fit},"{TOO_MANY_NAMES}","string"]"#));
+            }
+        }
+    }
 }
 
 /// Each way to a module counts, those that only check one too.
@@ -499,6 +670,57 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
     // And the process takes the next one.
     service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
     service.close().assert_quiet();
+}
+
+/// Alone and beside a program of another tenant, which goes on as if nothing had been. The process stays, whatever the program has done.
+#[test]
+fn tables_that_grow_without_end_end_only_their_program() {
+    let grows = |element: &str, first: &str| {
+        script(&format!(
+            "for (const all = [];;) {{
+               const it = new WebAssembly.Table({{ element: '{element}', initial: {first} }});
+               all.push(it);
+               while (it.length <= 9_800_000) it.grow(200_000);
+             }}"
+        ))
+    };
+    for has_neighbour in [false, true] {
+        let mut command = service::command();
+        command.arg("--shared-process");
+        let mut service = Service::with(command);
+        assert!(matches!(service.next(), Message::Hello));
+        for element in ["anyfunc", "externref"] {
+            for heap_mib in [16, 32, 128] {
+                // In small steps, and as large as one can be in a single one.
+                for first in ["1000", "10_000_000"] {
+                    let what = format!("{element}, {heap_mib} MiB, {first} at first");
+                    eprintln!("{what}");
+                    let beside = has_neighbour.then(|| {
+                        let beside = service.start(&Job {
+                            tenant: 1,
+                            ..waits(
+                                "const all = new WebAssembly.Table({ element: 'anyfunc', initial: 100_000 })",
+                                "all.grow(100_000) + all.length",
+                            )
+                        });
+                        (beside, service.call_of(beside))
+                    });
+                    let ended = service.run(&Job {
+                        tenant: 2,
+                        heap_mib,
+                        ..Job::script(&grows(element, first))
+                    });
+                    assert_eq!(ended.outcome, Outcome::Limit("memory"), "{what}");
+                    if let Some((beside, call)) = beside {
+                        service.answer(&call, &Model::Undefined);
+                        service.end_of(beside).assert_value("300000");
+                    }
+                }
+            }
+        }
+        service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+        service.close().assert_quiet();
+    }
 }
 
 /// `claiming(n)`: a module that has a type for each of `n` functions and no code. V8 looks at it and refuses it. `having(n)`: one that

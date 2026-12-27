@@ -101,6 +101,16 @@ pub(super) fn size(block: *mut c_void) -> usize {
     }
 }
 
+/// What PartitionAlloc keeps for itself in each block, at the least: `kInSlotMetadataSizeAdjustment`, on macOS too. In a block from
+/// `malloc` or `new` it is up to 4 more, see `GetExternalUsableSize`.
+const KEEPS: usize = 8;
+
+/// All that a small block takes, with room for `size` bytes. They are multiples of 16 bytes, which makes good what [`KEEPS`] leaves out.
+/// In a large one it is some bytes too many or too few.
+pub(super) fn takes(size: usize) -> usize {
+    (size + KEEPS).next_multiple_of(16)
+}
+
 /// The next table has a function where ours has one, or `install` would have refused.
 macro_rules! forward {
     ($function:ident($($argument:expr),*)) => {
@@ -760,11 +770,11 @@ impl Asks {
         }
     }
 
-    /// Whether `block` of `len` bytes or somewhat more counts, and does no more when it is gone.
+    /// Whether `block` counts, which has `len` bytes and takes up to twice as many, and does no more when it is gone.
     fn look(&mut self, block: *mut c_void, len: usize, free: impl Fn(*mut c_void)) {
         // Compilers know what these functions do, and leave out a block that nobody uses.
         let block = black_box(block);
-        self.seen &= !block.is_null() && (len..2 * len).contains(&self.account.held());
+        self.seen &= !block.is_null() && (len..=2 * len).contains(&self.account.held());
         free(block);
         self.seen &= self.account.held() == 0;
     }

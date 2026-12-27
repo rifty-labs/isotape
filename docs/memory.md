@@ -12,7 +12,8 @@ What there is, and how it is counted: [the sum for one process](#what-is-in-the-
 together](#what-can-all-processes-together-take) · [`maxProcesses`](#how-do-i-choose-maxprocesses) · [your
 service](#what-does-your-service-hold) · [threads](#how-many-processes-and-threads-can-there-be) · [open
 files](#how-many-files-does-isotape-open) · [heaps](#how-are-heaps-counted) ·
-[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) · [working
+[garbage](#when-does-what-a-program-has-dropped-go) · [buffers](#how-are-buffers-counted) ·
+[mappings](#how-many-mappings-can-a-process-have) · [working
 memory](#what-is-working-memory) · [machine code](#who-gets-the-room-for-machine-code) · [small
 blocks](#what-are-the-small-blocks-that-threads-keep) · [what ended programs
 leave](#what-stays-when-a-program-has-ended)
@@ -42,6 +43,10 @@ cases others in its process had a part in it, and a repeat may succeed.
   Latin-1. What grows is copied into a larger place, and needs the old one and the new one at the same time: a `Map` of
   numbers has room for 4 million entries. With a large `heapMiB` a bound of V8's own can come first, such as 16 million
   entries for a `Map`: that is a `RangeError`, and the run goes on.
+- **A `WebAssembly.Table` of functions needs two such pieces at once,** 4 and 12 bytes for each of its places, also for
+  empty ones. When V8 needs larger ones, it mostly doubles them, and can have both old ones and both new ones at the same time.
+  The largest that V8 makes has ten million places, so it takes 160 MB, which is 153 MiB. A table of other values
+  (`externref`) has only the piece with 4 bytes for each.
 - A program that goes on adding to an object, an array or a `Map` ends with `'memory'` too, if not one of its time
   limits comes first, and its process keeps running. Only if the other programs of the process need the room that the
   larger place takes, the process ends, and the others in it have 10 seconds to finish.
@@ -56,14 +61,36 @@ cases others in its process had a part in it, and a repeat may succeed.
   another process. In `'shared-process'` the time is one second, so it happens sooner, and the other runs in the process
   have 10 seconds to finish. A larger part of a processor helps, and mostly a smaller `heapMiB`: there is less to
   collect.
-- **It needed much [working memory](#what-is-working-memory).** Two things can surprise you. One is a single function
+- **It needed much [working memory](#what-is-working-memory).** Some things can surprise you. One is a single function
   that is very large and runs often. V8 takes four times the memory to compile one twice the size. A generated function
   with 500 variables and as many `if`s took 160 MiB, and one with 1000 more than is allowed. Split such a function.
   Large JSON is another: one array of more than about 8 million texts or objects in one `JSON.parse`, or more than about
   125 MB of text from one `JSON.stringify`, passes the bound, because V8 holds a list twice while it grows. Do it in
-  parts.
+  parts. A third is very many [objects of `Temporal`](#what-do-objects-of-temporal-take) kept at a time.
 - **An answer of yours was too large for it.** An answer whose bytes do not fit `buffersMiB` makes only that call
   reject; one that does not fit `heapMiB` ends the run.
+
+### A large JSON text
+
+**Short:** parse it in parts, or give the run a larger `heapMiB`. The text and all values made of it have to fit into
+the heap at the same time.
+
+V8 does not look whether it has to stop before a `JSON.parse` is over. If the values pass the limit by a little, the run
+ends with `'memory'` and nothing else happens. If they pass it by more, the run ends with `'memory'` too, and [its
+process ends with it](api.md#programs-that-do-not-stop).
+
+What that means for a list of small objects of 85 characters each, with nothing else in the program:
+
+| Text | `heapMiB` | What happened |
+|---|---|---|
+| 51 MB | 128, the default | it went well |
+| 68 MB | 128 | `'memory'` |
+| 85 MB | 128 | `'memory'`, and the process ended |
+| 102 MB | 128 | `'memory'`, and the process ended |
+| 102 MB | 256 | it went well |
+
+It depends on what is in the text. Lists of 1000 numbers of one digit take more room than their text: 40 MB of them went
+well with 128, and 56 MB ended the process.
 
 ### Others had a part in it
 
@@ -80,7 +107,7 @@ They can be programs that have ended, too.
 - **Machine code.** Others hold so much of [the room for it](#who-gets-the-room-for-machine-code) that a regular
   expression, or a function that a WebAssembly module exports, finds none for its own.
 - **Large strings and arrays.** Those of the program took more than its part of the heaps, and the others needed [the
-  rest](#how-are-heaps-counted).
+  rest](#how-are-heaps-counted), or there was no place left that is large enough between what all of them have.
 - **No place in the 4 GiB,** though the program is within its part.
 
 **About the last of these.** All heaps of a process [share 4 GiB](#how-are-heaps-counted). isotape counts these parts,
@@ -123,9 +150,9 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   cases](neighbours.md#by-programs-that-work-together). Which programs do that: [Programs that do not
   stop](api.md#programs-that-do-not-stop), and the next points.
 - **Memory limits are checked as memory is taken.** Some work of V8 cannot be stopped half way, such as `JSON.parse` of
-  a text with millions of arrays, or making a `WebAssembly.Table` of ten million functions. If it passes the limit and
-  does not come to its end soon after, V8 has no way to stop the program alone. The run still reports `'memory'`, and
-  its process ends the same way.
+  [a text whose values do not fit into the heap](#a-large-json-text), or making a WebAssembly instance that has three
+  tables of functions with ten million places each. If it passes the limit and does not come to its end soon after, V8 has no way to stop
+  the program alone. The run still reports `'memory'`, and its process ends the same way.
 - The same goes for modules that export names from one another in a chain of ten thousand and more: V8 follows such a
   chain until its stack is full. A module that imports the next one in a chain that long gets a `RangeError`.
 - The process can also be given up before the 5 seconds are over that a stopped program has: if a stopped program goes
@@ -137,8 +164,9 @@ reference](api.md#a-run-that-was-lost) has both. This is what can stand behind i
   its own limit. What holds is [the bound of the whole process](api.md#a-whole-process-has-a-bound).
 - **Past 3 GiB of [working memory](#what-is-working-memory) in all, a program that was told to stop cannot go on** if it
   asks for more, and the process ends the same way (64 MiB later if it asks for small pieces). Here everything counts
-  that is still held. It does not matter why the program was told: for memory, for its time or by your cancel. That
-  stays the reason its run reports. [What V8 cannot stop](#past-3-gib-of-working-memory) is an exception.
+  that is still held, but for [some pages for objects of `Temporal`](#what-do-objects-of-temporal-take). It does not
+  matter why the program was told: for memory, for its time or by your cancel. That stays the reason its run reports.
+  [What V8 cannot stop](#past-3-gib-of-working-memory) is an exception.
 - Some of V8's functions do not stop when told. A program that takes more than 512 MiB of working memory (576 if it does
   so in small pieces or while V8 collects garbage, and 896 while V8 makes a WebAssembly instance, or collects garbage
   after the program has begun to make one) inside one of them cannot go on. Nor can one that still has more than 576
@@ -317,7 +345,7 @@ out for it ends, that is the one more, with up to `maxRunsPerTenant` programs th
 
 | Who attacks | Worker processes that exist with `maxProcesses: 1` | with 64, 128 or 256 | Hostile programs in memory at once |
 |---|---|---|---|
-| nobody | 1, those that are [worn out](neighbours.md#can-a-tenant-wear-out-processes) or have had 50,000 tenants, until their runs have ended, and one for each run that found [no room](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on) beside programs with large strings and arrays; with `'shared-process'` also one for each run of a tenant that has left the most in one of these, or was in one [past its bound](neighbours.md#by-the-memory-of-the-process) | up to 64, 128 or 256 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
+| nobody | 1, those that are [worn out](neighbours.md#can-a-tenant-wear-out-processes) or have had 50,000 tenants, until their runs have ended, and one for each run that found [no room](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on) beside programs with large strings and arrays; with `'shared-process'` also one for each run of a tenant that has left the most in one of these, was in one [past its bound](neighbours.md#by-the-memory-of-the-process), or had a program that [did not stop](neighbours.md#by-a-program-that-does-not-stop) | up to 64, 128 or 256 | none. All others are at most 32, the maximum of `maxRuns`: 8 GiB |
 | one tenant | up to 9; with `'shared-process'` up to 33, because runs of the others get [their own](neighbours.md#for-room-in-the-heaps-because-of-a-program-that-goes-on) while its programs take their room | up to 64, 128 or 256 | up to 8: 2 GiB. The others may have 32 beside them |
 | many tenants | up to 33 | up to 64, 128 or 256 | up to 8 for each: 2 GiB. All together up to 264 with `maxProcesses: 1`, which is 66 GiB; 512 with 64, 128 GiB; 1,024 with 128, 256 GiB; 2,048 with 256, 512 GiB. With `'shared-process'` up to 450 with any of these, 113 GiB |
 
@@ -532,13 +560,21 @@ The 4 GiB are given out in steps of 256 KiB, and a string or an array of more th
 take 256, and 260 take 512. An array that you make shorter keeps its last step, so 5000 arrays of one number each take
 about 1.2 GiB if they were long before; `slice` makes one that does not. V8 does not tell isotape which of its pages
 hold large objects. So a program with hundreds of them beside many small objects may count with up to twice what it
-takes, and can end with `'memory'` below its `heapMiB` if the other programs need the rest.
+takes, and can end with `'memory'` below its `heapMiB` if there is not enough left for it, as told next.
 
-The `heapMiB` of a program and 48 MiB more of these addresses are its part. Before a program with more than that is
-stopped, V8 collects all of its garbage, for one program of the process after another. In `'shared-process'` it can wait
-there for the programs of [other tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps
-to its part does not wait there. It is not stopped because others need these addresses, but in [rare
-cases](#others-had-a-part-in-it) it finds no place among them.
+The `heapMiB` of a program and 48 MiB more of these addresses are its part. **It can have more as long as no other
+program needs it,** and as long as about 290 MiB are free in one place: a stopped program may need up to 256. If it asks
+for a large object, there has to be room for that in the same place, too. Arrays that were made shorter can use up the
+places long before the 4 GiB are full, because what they gave back lies between them. A program that needs still more
+then ends with `'memory'`. If it is inside one long step of V8 at that moment, it may not hear that in time, and [its
+process ends with it](#why-did-a-run-end-with-lost). Within its part a program is not stopped for that. What the other
+programs have can lie so that there is no such place, also if each of them keeps to its part.
+
+Before a program with more than its part is stopped, V8 collects all of its garbage, for one program of the process
+after another. In `'shared-process'` it can wait there for the programs of [other
+tenants](neighbours.md#by-large-strings-and-arrays-in-shared-process). One that keeps to its part does not wait there. It
+is not stopped because others need these addresses, but in [rare cases](#others-had-a-part-in-it) it finds no place
+among them.
 
 A program that is stopped can get a little more, a tenth of its part and at most 16 MiB, if that much is free, and one
 at a time up to 256 MiB. If that is not enough, its process may have to end with it: see [A full heap beside
@@ -561,7 +597,8 @@ grows is not asked again. isotape looks each time a program has grown by 8 MiB.
 It is reached between two steps, also in a loop without `await`, and while it waits for your service. One long call of
 V8's own, such as `indexOf` on a huge array, takes no notice until it is over; after a second the tenant's next program
 is asked. A program with more than 128 MiB on its heap is not asked, since that would take V8 longer. What it has
-dropped stays until its heap or its `buffersMiB` is nearly full.
+dropped stays until its heap or its `buffersMiB` is nearly full. One that would otherwise have to end for its
+[objects of `Temporal`](#what-do-objects-of-temporal-take) is asked all the same.
 
 What other tenants hold in heaps and buffers does not matter, also in `'shared-process'`: many tenants there with less
 than 64 MiB each are not asked, however much that is together, and only their own limits bound it. All this is about
@@ -571,10 +608,12 @@ when the room for that gets short, a program with more than its part of it is as
 
 **While V8 looks through the whole heap, a program does not hear that it has to stop.** Mostly that is a matter of
 milliseconds, but it goes by what is on the heap, and not only by how much: in rare cases it takes a second and more,
-also with less than 128 MiB. Once that took longer than 200 ms, isotape does not ask this program again. So for what
-isotape asks, a stop can come late like that once in a run, and else only when V8 looks of its own accord because a
-limit is near. In `'shared-process'` a program that has not stopped after a second [costs all tenants in the process
-their process](neighbours.md#by-a-program-that-does-not-stop).
+also with less than 128 MiB. Once that took longer than 200 ms, isotape does not ask this program again. So a stop can come
+late like that once in a run for what isotape asks, and else only when V8 looks of its own accord because a limit is
+near. The exception are programs with very many [objects of `Temporal`](#what-do-objects-of-temporal-take) and others
+like them: they are asked again, because they would have to end otherwise. In `'shared-process'` a program
+that has not stopped after a second [costs all tenants in the process their
+process](neighbours.md#by-a-program-that-does-not-stop).
 
 ## How are buffers counted?
 
@@ -600,25 +639,75 @@ their process](neighbours.md#by-a-program-that-does-not-stop).
   WebAssembly memories do not count here.
 
 **Why there is no limit for the addresses of all else.** On Linux and macOS a process has 128 TiB of them. The 64
-programs that V8 has room for can reserve 1 TiB each, and that is half. The number of mappings is what can run out
-first, often 65,530 on Linux: a larger buffer has two or three of them, a WebAssembly memory two, a module up to three,
-and `malloc` about 40,000 when the programs have taken all they get from it. In our test 32 programs that took all the
-memories and modules they could, 64 larger buffers each, and left holes in their heaps came to 56,655 with that. It is
-not the most there can be: a hole in a heap has up to two, and heaps full of them would come to 14,000. So with many
-programs that do all of it at once the limit can be reached, and then the process ends, with all runs in it. Some newer
-systems allow a million: `sysctl vm.max_map_count` says how many.
+programs that V8 has room for can reserve 1 TiB each, and that is half. What can run
+out first is [the number of mappings](#how-many-mappings-can-a-process-have).
+
+## How many mappings can a process have?
+
+**Short:** if you use `'shared-process'` on Linux, set `vm.max_map_count` to 1048576, or leave it if it is more. With less, hostile programs of one
+tenant can end the process, and the runs of all others in it are lost.
+
+A mapping is a piece of the addresses of a process that the system keeps apart from the rest. V8 needs more of them as programs take
+memory in many pieces. Linux allows each process only so many, often 65,530, on some newer systems 1,048,576. If it refuses
+V8 one, V8 usually ends the process, and its runs are `'lost'`. isotape does not count them, and ends nobody before that happens. In the default placement a tenant
+can only end its own runs like this.
+
+```sh
+sysctl vm.max_map_count                                                      # how many there are
+sudo sysctl -w vm.max_map_count=1048576                                      # until the next restart
+echo 'vm.max_map_count=1048576' | sudo tee /etc/sysctl.d/90-isotape.conf     # and after it
+```
+
+It is one number for the whole machine, so if your service is in a container, do this on the machine around it. With `'shared-process'` and
+fewer than that, your service hears the warning `ISOTAPE_FEW_MAPPINGS` once (`process.on('warning')`, by default on its error
+output), also if isotape cannot read the number. `--disable-warning=ISOTAPE_FEW_MAPPINGS` keeps it off that.
+
+**How near do programs come?** What hostile programs reached in our tests, 19 of them at once in one process, which is nearly
+as many as [fit](api.md#placement) with the default `heapMiB`:
+
+| Limits | Mappings |
+|---|---|
+| the default ones | 42,343 |
+| `cpuMs` and `wallMs` 100,000, the others as by default | 66,132 |
+
+So with 65,530 it takes more processor time than the default, as far as we have seen. In the second row the system allowed more, and nothing
+ended. 63 programs with a `heapMiB` of 8 had fewer. An older test with 20 programs and the default `heapMiB` came to 53,931, and we
+did not write down its time limits. We never came to 262,144.
+
+**Where 1,048,576 comes from.** It is a calculation: the most that 64 programs can have, as many as V8 has room for in a process.
+
+| What | How it is counted | Mappings at most |
+|---|---|---|
+| V8's tables of functions, if nearly all of the functions are gone and V8 has not cleared up yet | 512 MiB for each program, in segments of 64 KiB | 524,288 |
+| V8's tables of what else its objects need outside the heap | 2 for each 64 KiB of the heaps | 131,072 |
+| `malloc` | 16 GiB in pieces of 2 MiB, 6 each | 49,152 |
+| the heaps | 4 GiB in steps of 256 KiB, 3 each | 49,152 |
+| the C++ halves of objects | 3 GiB in pages of 128 KiB, 2 each | 49,152 |
+| WebAssembly modules | 256 for each program, 3 each | 49,152 |
+| WebAssembly memories and resizable buffers | 128 for each program, 3 each | 24,576 |
+| larger buffers | 5,056 for all, 3 each | 15,168 |
+| machine code of JavaScript | 512 MiB in steps of 256 KiB, 3 each | 6,144 |
+| the table of WebAssembly functions | 128 MiB in segments of 64 KiB | 2,048 |
+| threads, libraries and the rest | an estimate from what we measured | 2,048 |
+| together | | 901,952 |
+
+It is no guarantee. Into how many mappings a piece of a heap falls is measured, not enforced, and the last number is an estimate.
+[Shared bytes](api.md#shared-bytes) come on top, one mapping for each of them in each run that has them. On macOS there is no such setting,
+and we have not looked for a limit there.
 
 ## What is working memory?
 
 **Short:** what V8 needs outside the heap to do its work. A program that holds more than 256 MiB of it ends with
-`'memory'`, and all of a process together may hold 2 GiB.
+`'memory'`, and all of a process together may hold 2 GiB, without [some
+pages](#what-do-objects-of-temporal-take).
 
-**V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`, `normalize`,
-`JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that holds
+**V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`, `Temporal`,
+`normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that holds
 more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below: running the 9 MB
 TypeScript compiler takes 20 to 30 MiB.
 
-**The programs in one process share a bound too**, 2 GiB of working memory, and what ended programs have [left
+**The programs in one process share a bound too**, 2 GiB of working memory without [some
+pages](#what-do-objects-of-temporal-take), and what ended programs have [left
 behind](#what-stays-when-a-program-has-ended) is part of it. What a program still holds after it was told to stop is
 not. Past the bound, programs end with `'process-memory'` until the others fit: those of the tenant who has the most at
 that moment, the largest first, whoever took the last of it. What its ended programs left counts for a tenant. One that
@@ -626,6 +715,42 @@ has no more than an equal part of the 2 GiB, shared by all tenants that hold or 
 for this, unless there are more than 3 GiB. For [the whole process](api.md#a-whole-process-has-a-bound) that promise
 does not hold. In the default placement all programs of a process are one tenant's. In rare cases a program can also end
 because of others through the [heaps](#others-had-a-part-in-it) of a process, with `'memory'`.
+
+**A small block counts with all that it takes.** V8 asks for this memory in blocks, and its allocator keeps some bytes of
+its own in each and rounds up to 16. So on average a block of 100 bytes counts as 112, and one of a single byte as 16. That matters
+only for a program that makes V8 take millions of them.
+
+### What do objects of `Temporal` take?
+
+**Short:** a program can keep about 1.5 million of the smallest at a time, and those that it drops do not end it.
+
+V8 keeps a part of each object of `Temporal` outside the heap, and that counts as working memory: some 175 bytes for a
+`Temporal.PlainTime`, and 250 for a `Temporal.Duration`. So 256 MiB are enough for about 1.5 million of the first or 1
+million of the second, if the `heapMiB` has room for the rest of them, some 30 bytes each. A program that needs more can
+keep numbers or texts, and make the objects when it works with them.
+
+- **A good part of it is in pages of 128 KiB,** and V8 cannot give one back while a single object in it is still in use.
+  Each page counts in full. So a program that made very many and has kept a few of each thousand still holds much.
+- **What a program drops is no reason to end it.** V8 frees nothing in these pages before it collects all garbage, and
+  is in no hurry to do so. So when a program is past 256 MiB with them, isotape first asks V8 to collect, and ends the
+  program only if it is still past that afterwards. A program that lives close to the bound and drops many collects often,
+  which costs processor time.
+- **So the bound is less sharp here.** A program that has grown by less than a sixteenth since the last collection is not
+  asked again, so it can hold 16 MiB more than 256. If collecting takes it more than 200 ms, or it has more than 128 MiB
+  on its heap, that is half instead of a sixteenth, so 128 MiB more. And in one long call of V8's own nobody can ask it:
+  there it is lost past 512 MiB, like one that takes any other working memory.
+- **It does not hear that it has to stop while it collects,** and on a busy machine many such programs at once make that
+  long. In `'shared-process'` this can [cost all tenants in the process their
+  process](neighbours.md#by-a-program-that-does-not-stop). Close to the bound each new module of WebAssembly can have it
+  collect, too.
+- **For the 2 and 3 GiB of all programs together these pages do not count,** only the rest of such objects does. What [the whole
+  process](api.md#a-whole-process-has-a-bound) may have includes them, as it includes all memory.
+
+The C++ halves of some other objects are in these pages too, such as those of `Intl.PluralRules`, `Intl.DisplayNames`,
+`Intl.Segmenter`, `Intl.v8BreakIterator`, and of modules and memories of WebAssembly. So is what V8 needs to call a function
+of WebAssembly with more than ten parameters. They count in the same way.
+
+### What else counts, and what does not?
 
 Starting from the state of an `environment` takes working memory that is not counted, because your own setup decides how
 much, and no program: see [what it takes](#what-does-a-prepared-environment-take). What a program makes V8 take once it
@@ -1062,9 +1187,11 @@ a busy machine or one with a single processor, the form can be made a run or a f
 - **It is made only after a run** that ended `'ok'` and has no more than 16 MiB on its heap then, without its newest
   small objects. The prepared environment, the input and the program's own data count too. And the run may hold no more
   than 160 MiB of [working memory](#what-is-working-memory) then: V8 needs some for the form, and could not go on
-  without it. A program that always has more is compiled in each run, as if it were new. Nor is a form made while the
-  programs of the process fill more than half of the room for [machine code](#who-gets-the-room-for-machine-code); a
-  later run makes it then. A form that is there is used, whatever a run has on its heap.
+  without it. Objects that the program has dropped can still be in it, such as those of
+  [`Temporal`](#what-do-objects-of-temporal-take). A program that always has more is compiled in each run, as if it were
+  new. Nor is a form made while the programs of the process fill more than half of the room for [machine
+  code](#who-gets-the-room-for-machine-code); a later run makes it then. A form that is there is used, whatever a run has
+  on its heap.
 - **It is for one prepared environment**, or for none: the first that the text runs from twice in a row. Runs of the
   same text from others compile it each time, until you release that environment. If a text takes turns between two from
   the start, there may be no form.

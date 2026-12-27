@@ -64,8 +64,8 @@
 //!
 //! WebAssembly is compiled on the program's thread. A program can make 256 modules and 16,384 instances and
 //! define about 26,000 types or 1,008 tags. All its modules together can have 1,310,720 functions, one instance
-//! 1,500 imports, and all together 65,536. It gets a `RangeError` for one more, or if there is no room for more functions in the process. Attempts that fail
-//! count too, but not the functions and imports of those that isotape refuses. `WebAssembly.promising` and `Suspending` throw: we cannot suspend it yet. V8 keeps types until the process ends, see [`Outlet::worn_out`].
+//! 1,500 imports, and all together 65,536. The names of the functions in all modules can take 120 MiB. It gets a `RangeError` for one more, or if there is no room for more functions in the process. Attempts that fail
+//! count too, but not the functions, names and imports of those that isotape refuses. `WebAssembly.promising` and `Suspending` throw: we cannot suspend it yet. V8 keeps types until the process ends, see [`Outlet::worn_out`].
 //!
 //! ```
 //! # use std::sync::mpsc;
@@ -103,6 +103,7 @@ mod code;
 mod codec;
 mod control;
 mod counts;
+mod cpp_heap;
 mod encoding;
 mod engine;
 mod error;
@@ -130,6 +131,7 @@ mod output;
 mod own_script;
 mod pages;
 mod platform;
+mod priority;
 mod process;
 mod program;
 mod run;
@@ -169,6 +171,7 @@ pub use lost::Lost;
 pub use outcome::GuestError;
 #[doc(hidden)]
 pub use pages::{javascript_code, javascript_code_reserved};
+pub use priority::programs_give_way;
 #[doc(hidden)]
 pub use process::bound_process_at;
 #[doc(hidden)]
