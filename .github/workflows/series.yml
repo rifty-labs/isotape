@@ -12,6 +12,8 @@ jobs:
       matrix:
         scenarios:
           - wasm,wasm-1000-functions
+          - empty,function,many-at-once
+          - many-at-once,wasm-1000-functions
     timeout-minutes: 120
     env:
       RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda

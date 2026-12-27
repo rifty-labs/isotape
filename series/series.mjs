@@ -38,10 +38,10 @@ const withModule = (count) => {
 };
 
 const SCENARIOS = {
-  empty: { way: "run", program: EMPTY, warm: 30, take: 30 },
+  empty: { way: "run", program: EMPTY, warm: 50, take: 400 },
   "empty-after-pause": { way: "paused", program: EMPTY, warm: 30, take: 20 },
   snapshot: { way: "paused", snapshot: read("runtime.js"), program: program("runtime.check", 3421780262), warm: 20, take: 15 },
-  function: { way: "run", program: priceOrder, warm: 30, take: 30 },
+  function: { way: "run", program: priceOrder, warm: 50, take: 400 },
   "function-after-pause": { way: "paused", program: priceOrder, warm: 20, take: 20 },
   "function-again": { way: "paused", isKnown: true, program: priceOrder, warm: 30, take: 20 },
   "hot-functions": { way: "paused", program: program(read("sales-report.js").trim().replace(/;$/, ""), JSON.parse(read("sales-report.result.json"))), warm: 5, take: 10 },
@@ -56,10 +56,10 @@ const SCENARIOS = {
   "growing-array": each(1_000_000, "(globalThis.kept ??= []).push(i)"),
   "growing-map": each(200_000, "(globalThis.kept ??= new Map()).set(i, i)"),
   intl: each(300, "new Intl.NumberFormat('de-DE', { minimumFractionDigits: i % 5 }).format(i)"),
-  wasm: each(100, "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))"),
-  "wasm-1000-functions": { way: "paused", program: withModule(20), without: withModule(0), count: 20, take: 6 },
+  wasm: each(1000, "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))"),
+  "wasm-1000-functions": { way: "paused", program: withModule(150), without: withModule(0), count: 150, take: 6 },
   "host-call": { way: "paused", callsHost: true, program: calls(3000), without: calls(0), count: 3000, take: 5 },
-  "many-at-once": { way: "many", program: priceOrder, warm: 3, take: 5 },
+  "many-at-once": { way: "many", program: priceOrder, warm: 5, take: 25 },
   "first-run": { way: "first", program: ONE, warm: 3, take: 6 },
   "new-tenant": { way: "newTenant", program: ONE, warm: 3, take: 6 },
   "new-tenant-ready": { way: "newTenantReady", program: ONE, warm: 2, take: 5 },
