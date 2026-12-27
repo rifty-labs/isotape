@@ -236,14 +236,7 @@ fn measure(args: &[&str]) -> Result<(), String> {
         let mut measured = Vec::new();
         for scenario in &scenarios {
             eprintln!("measuring {} with {}", scenario.id, v8.name);
-            let mut sides: Vec<Side> = SIDES
-                .iter()
-                .map(|side| Side {
-                    name: side.name.into(),
-                    base: side.base,
-                    launches: Vec::new(),
-                })
-                .collect();
+            let mut sides = Side::for_measurement(SIDES);
             let mut samples_per_launch = 0;
             let mut number = 0;
             while number < plan.launches {
@@ -620,6 +613,59 @@ mod tests {
         let shown = Report::parse(&text).unwrap().to_string();
         assert!(shown.contains("selected scenario empty: fresh isolate, empty program"));
         assert!(shown.contains("[NOT VALID]"));
+    }
+
+    #[test]
+    fn show_keeps_each_selected_scenarios_own_controls() {
+        let args = [
+            "only",
+            "agent-turn-after-pause",
+            "host-call",
+            "host-call-full-heap",
+        ];
+        let run = selection(&args).unwrap();
+        let example = || Report::parse(include_str!("format-6.json")).unwrap();
+        let mut report = example();
+        let measured = &mut report.builds[0].scenarios;
+        measured.clear();
+        for scenario in run.scenarios {
+            let mut entry = example().builds[0].scenarios.pop().unwrap();
+            entry.title = heading(&args, &scenario);
+            entry.id = scenario.id;
+            // Only the full-heap scenario fails its Node control.
+            if entry.id == "host-call-full-heap" {
+                let again = entry
+                    .sides
+                    .iter_mut()
+                    .find(|s| s.name == driver::RESULT_AGAIN.name)
+                    .unwrap();
+                again.launches.fill(7e6);
+            }
+            measured.push(entry);
+        }
+        let saved = serde_json::to_string(&report).unwrap();
+        let shown = Report::parse(&saved).unwrap().to_string();
+        let sections: Vec<_> = shown.split("selected scenario ").skip(1).collect();
+        assert_eq!(sections.len(), 3, "{shown}");
+        for (section, id) in sections.iter().zip(&args[1..]) {
+            assert!(section.starts_with(&format!("{id}: ")), "{shown}");
+            assert!(
+                section.contains("overhead +1.000 ms (1.20x), spread 0.010 ms"),
+                "{shown}"
+            );
+            if *id == "host-call-full-heap" {
+                assert!(
+                    section.contains("no result: bare V8 to its result measured twice"),
+                    "{shown}"
+                );
+                assert!(!section.contains("isotape from Node"), "{shown}");
+            } else {
+                assert!(
+                    section.contains("overhead +2.000 ms (1.50x), spread 0.200 ms"),
+                    "{shown}"
+                );
+            }
+        }
     }
 
     #[test]

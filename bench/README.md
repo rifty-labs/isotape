@@ -20,8 +20,7 @@ the same processor, a commit without local changes, no `config.toml` for cargo b
 (such as `~/.cargo/config.toml`, or `.cargo/config.toml` above the repository), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
 agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures the
-default set of [scenarios](#the-scenarios), prints the table and writes it to `results/`. That takes well over
-half an hour. About 32 minutes of it are the [pauses](#after-a-pause).
+default set of [scenarios](#the-scenarios), prints the table and writes it to `results/`.
 
 `only` measures just the scenarios you name, with the same two builds, 12 starts, checks and [result files](#results).
 For example, to see what keeping 80 MiB on the heap does to the cost of a host call, run this on a quiet machine.
@@ -39,6 +38,7 @@ cargo run -p isotape-bench -- try              # any machine, short, never valid
 cargo run -p isotape-bench -- try empty        # one scenario
 cargo run -p isotape-bench -- try host-call    # one that is measured only on request
 cargo run -p isotape-bench -- show FILE.json   # print a result again
+cargo run -p isotape-bench -- show bench/src/format-6.json  # try the table with invented numbers
 cargo run -p isotape-bench -- check            # build, then run every scenario once, no times
 ```
 
@@ -108,13 +108,18 @@ Two more lines follow:
 - **bare V8 to its result** is what that line is compared with. The worker sends the result before it takes the
   isolate down, and the service does not wait for that. So this baseline stops its clock at the same place. It
   still takes the isolate down before the next run.
+- For **spread 0.200 ms**, only the repeat of `bare V8 to its result` can widen the spread of the Node
+  comparison. This holds for every scenario, including `first-run`, `new-tenant`, `new-tenant-ready` and
+  the host calls measured with `only`.
+  The repeat of `bare V8` sets the minimum spread for the core and the cost of flags.
 
 Three other endings:
 
 - **no difference found: it is within the spread**: the starts do not agree well enough to name an overhead.
   There may be one, smaller than the spread. This is not the same as "no overhead".
-- **no result: bare V8 measured twice differs from itself**: bare V8 is measured against itself in every
-  scenario. If that shows a difference, the method failed there, and nothing is said about isotape.
+- **no result: bare V8 measured twice differs from itself** means the two runs of that baseline differ
+  by more than their spread. The table omits the core and the cost of flags. If the message names
+  `bare V8 to its result`, the table omits the Node comparison. Each baseline can fail independently.
 - **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong. For
   `isotape from Node` in runs right after each other there is a known reason, see [After a pause](#after-a-pause).
 
@@ -234,7 +239,9 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
 
 - **Same conditions.** Each of the 12 starts runs every side in a process of its own. The sides take turns, 10
   runs each (in `first-run`: 2 processes each), first in one order and then in the other. Only one is at work
-  at a time; the others wait. All warm up with the same number of runs.
+  at a time; the others wait. All warm up with the same number of runs. With seven sides, including the two
+  repeats, each takes 14 turns per start. That gives 140 samples per side, or 28 in `first-run`, after dropping
+  the first sample of each turn.
 - **A quiet machine.** Before the run others may take at most a quarter of one processor, and on Linux the
   load average must be at most 1. Others are all other processes and, on a virtual machine, the time its host
   gave to somebody else ("stolen"). The harness waits up to 5 minutes for that, then gives up. On macOS the
@@ -273,7 +280,16 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
 `results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit,
 the V8 version, its features and flags, the processor, the operating system, how much was measured and what
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
-of their own. `src/report.rs` describes the fields; `src/format-4.json` is an example with invented numbers.
+of their own. `src/report.rs` describes the fields. [Format 6](src/format-6.json) has an example with invented
+numbers. Each baseline has a separate repeat, named with `again`. Its `base` is the zero-based position of that
+baseline in the scenario, just as for each comparison. The table folds the repeats into the spreads.
+`show` checks that all seven sides are present, the launch and sample counts match the plan, and both
+groups use the same V8. Only the default-flags side can use different flags.
+
+`show` also reads [format 4](src/format-4.json). Those runs repeated only `bare V8`. Where a file includes
+Node, the table shows the recorded medians and says `no result: bare V8 to its result was not repeated`.
+The old table used the other baseline's repeat for Node, so its spread and its conclusion about the difference
+cannot be checked against the right control.
 
 So far there are two summaries, written by hand, and without those two files:
 
