@@ -1294,10 +1294,14 @@ async function movedRepair(t: TestContext, upgrade: boolean) {
   assert.equal(await prepare(), "kept");
 }
 
-test("separate failed reads can still share a retry of the repaired file", time, async (t) => {
+test("separate failed reads can still share a retry of the repaired file", time, (t) => separateFailures(t, 1));
+
+test("separate failed reads keep the repair when both shared opens fail", time, (t) => separateFailures(t, 2));
+
+async function separateFailures(t: TestContext, denied: 1 | 2) {
   const cacheDirectory = place(t);
   const { isotape } = open(t, { cacheDirectory });
-  const prepare = () => isotape.prepare({ trustedCode: "console.log(42)" });
+  const prepare = () => isotape.prepare({ trustedCode: "console.log(Math.random())" });
   (await prepare()).release();
   const file = fileIn(cacheDirectory);
   const previous = statSync(file, { bigint: true }).ino;
@@ -1309,7 +1313,7 @@ test("separate failed reads can still share a retry of the repaired file", time,
   replaceInFiles(t, "open", async (path, ...more) => {
     if (path !== file) return openFile(path, ...more);
     if (statSync(file, { bigint: true }).ino === previous) setImmediate(missed.resolve);
-    else if (++attempts > 1) return openFile(path, ...more);
+    else if (++attempts > denied) return openFile(path, ...more);
     throw Object.assign(new Error("cannot read the state"), { code: "EIO" });
   });
   const jobs = [prepare()];
@@ -1320,10 +1324,15 @@ test("separate failed reads can still share a retry of the repaired file", time,
     await missed.promise;
   }
   proceed.resolve();
-  for (const env of await Promise.all(jobs)) env.release();
+  const all = await Promise.all(jobs);
+  for (const env of all) env.release();
   assert.equal(starts.length, 1);
   assert.equal(attempts, 2);
-});
+  const next = await prepare();
+  next.release();
+  for (const env of all) assert.deepEqual(env.output, next.output);
+  assert.equal(starts.length, 1);
+}
 
 test("callers that saw a file before its removal can retry its replacement", time, async (t) => {
   const cacheDirectory = place(t);

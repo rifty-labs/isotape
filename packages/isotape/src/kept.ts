@@ -191,7 +191,7 @@ export class Keeper {
         // Another pool can save a replacement even if our write failed.
         const changed: boolean = beforeError !== null && before !== null && before !== beforeError;
         const canRetryAlone: boolean = writes !== initialWrites || (reads !== initialReads && (!afterError || changed));
-        const saved = waitingForRepair && writes !== initialWrites ? pending.saved : undefined;
+        const saved = writes !== initialWrites ? pending.saved : undefined;
         const sameWorker = saved?.worker === worker.identity;
         // The scan before the write may already have tried to read a replacement
         // twice. Those waiting on the same worker can take the successful setup.
@@ -208,9 +208,6 @@ export class Keeper {
           beforeError = pending.making && pending.replacing !== null ? pending.replacing : await stateIdentity(file);
         }
         found = miss !== null && before === miss ? miss : await this.#find(reads, worker, order, retryRead);
-        // An ordinary miss or a shared failure can wait for a local repair.
-        // Independent open errors alone still leave each caller to set up for itself.
-        if (found !== null) waitingForRepair = true;
         if (found && typeof found === "object" && !("failed" in found)) {
           // A rename or a recovery scan can finish after another pool replaced
           // the file again. Only prefer a repair that still owns the name.
@@ -225,9 +222,13 @@ export class Keeper {
           }
           return { bytes: found.state, output: { ...found.head.output } };
         }
+        // Even callers that failed to open the old file independently may now
+        // share a failed read of its replacement. Without an old file, independent
+        // open errors alone still leave each caller to set up for itself.
+        const sharedRetry: boolean = typeof beforeError === "string" && !!found && typeof found === "object";
         // A saved file may have been evicted before its waiters could open it.
         // A file we actually checked and rejected still requires a new setup.
-        if (saved && typeof found !== "string" && pending.writes === writes && !this.#isCancelled) {
+        if ((waitingForRepair || sharedRetry) && saved && typeof found !== "string" && pending.writes === writes && !this.#isCancelled) {
           // A moved worker can still have the same build. The file can be
           // replaced and the pool can close while the program is being hashed.
           const matches = sameWorker || saved.build === (this.#requestedBuild(worker, order) ?? await this.#checkedBuild(worker));
@@ -235,6 +236,8 @@ export class Keeper {
             return { bytes: saved.bytes, output: { ...saved.output } };
           }
         }
+        // An ordinary miss or a shared failure can wait for a local repair.
+        if (found !== null) waitingForRepair = true;
         if (typeof found === "object") {
           writesAtReadError = writes;
           if (found) {

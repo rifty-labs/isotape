@@ -184,6 +184,17 @@ a hit, that hit kept the saved output and the program took one open instead of f
 read error followed by an error reading the repaired state took one setup for four callers,
 down from four. The worker error leaves the retry of the state read available.
 
+With an unreadable state, 32 callers arrived one at a time while the first
+setup was saving the repair. The next two opens of the repair were denied
+before read access returned. Main ran three setups and made 63 state open
+attempts. On `65136b48` the callers shared the two denied attempts but
+ran 32 setups and wrote 32 files. Here they use one setup and one write.
+Both PR revisions took 34 attempts. With 128 callers, setups and writes
+fell from 128 to one in the same 130 attempts. Each caller got its own
+output object and the next hit ran no setup. This uses the old file identity
+already checked before the failed open. The single waiter in a two-caller
+control had nobody to share the retry with and still ran its own setup.
+
 With an unreadable state and one transient failure opening its replacement, eight callers got one
 setup and one output, down from eight of each on `db473078`. That took four state opens instead
 of three when the calls shared the old read, and ten instead of nine when they arrived separately.
