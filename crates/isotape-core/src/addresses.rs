@@ -249,7 +249,7 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// As many has a program that is alone. If there are several, each can have an equal part, and [`FEW`] in any case, also when others have
 /// all the rest: so a process can have up to [`FEW`] more for each further program. The system counts two or
 /// three for each: the memory, and the closed pages around it, which can be one with those of the next. `malloc` has six for each piece.
-/// docs/memory.md has the sum, and a test.
+/// A test has the sum. It is not all that a process can have: docs/memory.md, "How many mappings can a process have?".
 ///
 /// Measured with `malloc` filled nearly to [`ALL_GO`], which is 39,000 of them, and 32 programs with [`FEW`] buffers, all the memories and
 /// modules they can have, and holes in their heaps: the process had 56,655 of the 65,530 that Linux often allows. If V8's `malloc` maps such a
@@ -716,7 +716,8 @@ pub(crate) mod tests {
         assert_eq!(SHARED.load(Ordering::Relaxed), MOST - FEW - 1);
     }
 
-    /// If V8 comes to need more of them for its blocks, [`MOST`] is too high.
+    /// If V8 comes to need more of them for its blocks, [`MOST`] is too high. The sum is for 17 programs, and has not all in it that they can
+    /// have: see docs/memory.md.
     #[cfg(target_os = "linux")]
     #[test]
     fn all_that_programs_can_have_fits_into_the_mappings_of_linux() {
@@ -750,7 +751,7 @@ pub(crate) mod tests {
         }
         let for_a_buffer = (maps() - before).div_ceil(buffers.len() / 2);
 
-        // An isolate, its WebAssembly memories, and its modules: docs/memory.md. The holes in the heaps are not in this sum, see `MOST`
+        // An isolate, its WebAssembly memories, and its modules. The holes in the heaps are not in this sum, see `MOST`
         // for a measurement with them.
         const FOR_A_PROGRAM: usize = 312 + 256 * 3;
         let sum = at_first
