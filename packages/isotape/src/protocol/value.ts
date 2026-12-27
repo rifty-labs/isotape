@@ -235,12 +235,17 @@ function writeEntries(writer: Writer, value: object, shared: SharedBytesId, path
 }
 
 function writeBigInt(writer: Writer, value: bigint): void {
+  writer.u8(Tag.bigint);
+  if (value === 0n) return writer.u8(0);
   const negative = value < 0n;
   const magnitude = negative ? -value : value;
+  if (magnitude <= 0xffff_ffff_ffff_ffffn) {
+    writer.u8(negative ? 3 : 2);
+    return writer.u64(magnitude);
+  }
   // Through hexadecimal, which V8 converts in linear time; shifting word by word is quadratic.
-  const digits = magnitude === 0n ? "" : magnitude.toString(16);
+  const digits = magnitude.toString(16);
   const words = Math.ceil(digits.length / 16);
-  writer.u8(Tag.bigint);
   writer.varint(words * 2 + (negative ? 1 : 0));
   writer.raw(Buffer.from(digits.padStart(words * 16, "0"), "hex").reverse());
 }
