@@ -7,13 +7,6 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        scenarios:
-          - wasm,wasm-1000-functions
-          - empty,function,many-at-once
-          - many-at-once,wasm-1000-functions
     timeout-minutes: 120
     env:
       RUSTY_V8_ARCHIVE_SHA256: 9bb5597385b1038e802550fba892a9a2e5aca19d421329a0f8ffc94c86064cda
@@ -26,8 +19,8 @@ jobs:
         with:
           node-version: 24.14.1
       - run: rustup toolchain install
-      - run: series/build.sh "$RUNNER_TEMP/job" before=00e906e3 after=53a0601a
-      - run: node series/series.mjs "$RUNNER_TEMP/job" result.json ${{ matrix.scenarios }}
+      - run: HARNESS=base series/build.sh "$RUNNER_TEMP/job" base=4f9bbbae queue=59822d09 big=9a0486e2 console=44447efd
+      - run: node series/pairs.mjs "$RUNNER_TEMP/job" pairs.json
       - name: The raw results
         if: always()
-        run: cat result.json
+        run: cat pairs.json

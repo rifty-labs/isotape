@@ -12,4 +12,9 @@ for side in "$@"; do
   (cd "$folder/sides/$name" && CARGO_TARGET_DIR="$folder/target" cargo build --locked --release -q -p isotape-worker)
   cp "$folder/target/release/isotape-worker" "$folder/workers/$name"
 done
+# With HARNESS=<side>: the bench program of that side too, for the engine of bare V8.
+if [ -n "${HARNESS:-}" ]; then
+  (cd "$folder/sides/$HARNESS" && CARGO_TARGET_DIR="$folder/target" cargo build --locked --release -q -p isotape-bench)
+  cp "$folder/target/release/isotape-bench" "$folder/isotape-bench"
+fi
 (cd "$here" && rustc --edition 2024 -O -o "$folder/memory" series/memory.rs)
