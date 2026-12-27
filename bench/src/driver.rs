@@ -427,6 +427,11 @@ mod tests {
     fn each_baseline_has_two_separate_turns_in_every_round() {
         let turns = turns(SIDES.len(), 0);
         assert_eq!(turns.len(), 2 * SIDES.len() * SIDES.len());
+        for side in 0..SIDES.len() {
+            let count = turns.iter().filter(|&&i| i == side).count();
+            assert_eq!(count * crate::FULL.per_turn, 140);
+            assert_eq!(count * crate::FULL.processes_per_turn, 28);
+        }
         for round in turns.chunks(SIDES.len()) {
             for (engine, baseline) in [
                 ("bare", "bare V8"),
