@@ -2580,9 +2580,9 @@ mod tests {
 
     /// Takes this many blocks, and says how far one is from the next: what each takes.
     ///
-    /// Only for a test that is [alone](is_alone) in its process. The allocator hands out neighbours one after the other, unless another
-    /// thread takes every second one, or an earlier test has left only every second one free. Then no two of ours are neighbours, and
-    /// each seems to take twice as much.
+    /// That is right if at least two of them are neighbours. So only for a test that is [alone](is_alone) in its process: if another
+    /// one takes every second block at the same time, or has left only every second one free, no two of ours are neighbours, and each
+    /// seems to take twice as much.
     #[cfg(feature = "ptrcomp")]
     fn in_a_row(blocks: usize, allocate: impl Fn() -> *mut c_void) -> (Vec<*mut c_void>, usize) {
         let mut blocks: Vec<_> = (0..blocks).map(|_| black_box(allocate())).collect();
