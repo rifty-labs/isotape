@@ -1379,8 +1379,8 @@ the environment itself. Medians of 40 runs, on three of GitHub's Linux machines,
 - **Everything the setup leaves is the same in every run, also what a function remembers from your call,** and every
   tenant can read it. That can be, for example, a key, an id or a time, the options of the first call, or that there is
   no `WebAssembly`, which [the setup does not have](#prepared-environment). `prepare` cannot see this. So call only
-  functions of which you know that what they remember may be the same for all. If you do not know, leave the call out:
-  programs are slower then, and nothing else changes.
+  functions of which you know that what they remember is right for every run, and may be the same for all. If you do not
+  know, leave the call out: programs are slower then, and nothing else changes.
 - A function that makes something [that cannot be kept](#prepared-environment) at its first use, such as an
   `Intl.NumberFormat`, and keeps it, makes `prepare` reject. Leave that call out.
 
