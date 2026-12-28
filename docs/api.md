@@ -1325,6 +1325,63 @@ otherwise what V8 told, which is little.
   `usage.waitedMs`. V8 needs [working memory](memory.md#what-does-a-prepared-environment-take) for it, on top of those
   limits and for each run that starts.
 
+### Call once what programs will use
+
+V8 usually compiles a function when it is first called. A function that the setup has called is in the stored state with
+its compiled code. One that only programs call is compiled anew in each run that calls it, and that counts toward their
+`cpuMs` and `wallMs`. So call in the setup, once, what most programs will use:
+
+```ts
+import { Isotape } from 'isotape';
+
+await using isotape = new Isotape();
+
+const environment = await isotape.prepare({
+  trustedCode: `
+    const escape = (text) => text.replace(/[&<]/g, (c) => (c === '&' ? '&amp;' : '&lt;'));
+    globalThis.render = (template, values) =>
+      template.replace(/[$]([a-z]+)/g, (_, name) => escape(String(values[name])));
+
+    // Once, with invented values: now both functions are compiled in what every run starts from.
+    render('Hello $name', { name: 'A & B' });
+  `,
+});
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  environment,
+  code: `export default (order) => render('<b>$article</b>', order)`,
+  input: { article: 'Nuts & bolts' },
+}); // result.value is '<b>Nuts &amp; bolts</b>'
+```
+
+From the call of `run` to its result, for a program that uses the library once, where each run loaded the environment
+itself. Medians of 40 runs, on three of GitHub's Linux machines, so take them as a hint:
+
+| Library in the setup | Setup only loads it | Setup also calls it once | The state |
+|---|---|---|---|
+| TypeScript's compiler, 9 MB of source | 42 to 43 ms | 20 to 21 ms | 12.5 MiB, then 13.2 |
+| acorn, a parser, 0.24 MB | 5.9 to 7.0 ms | 2.8 to 3.2 ms | 0.96 MiB, then 1.02 |
+| Handlebars, templates, 0.2 MB | 6.4 to 9.1 ms | 3.5 to 5.2 ms | 0.77 MiB, then 0.83 |
+
+- **What it costs:** the time of the call in `prepare`, and a state that is larger by the code, in all [places that
+  hold it](memory.md#what-does-a-prepared-environment-take). A larger state takes longer to load: a run that loads
+  TypeScript itself and uses nothing of it took about 17.5 ms and not 16. If the environment was [loaded
+  ahead](#what-a-run-costs), such a run took as long as before.
+- **Call it the way programs will.** Only the functions that your call gets to are in the state with their code. With an
+  almost empty input we saw less than half of the gain with acorn and Handlebars, and most of it with TypeScript.
+- **Once, not in a loop.** V8 also stores which functions were called often, and in each run makes faster code for them
+  as soon as they are called. After 20 calls in the setup the program with TypeScript took 26 ms and not 21. It is worth
+  it only if programs call these functions often themselves.
+- **Give it invented values.** What the call leaves behind is in every run, and every tenant can read it: what a library
+  keeps in a cache, and also the last text a regular expression was used on, which is in `` RegExp['$_'] ``.
+- **Do not call what makes a key, an id, a random number or a time at its first use and keeps it,** such as
+  `key ??= crypto.getRandomValues(new Uint8Array(16))`. Without your call each run makes its own. After it, all runs of
+  all tenants have the same one, and can read it. If you do not know whether a library does that, do not call it in the
+  setup: programs are slower then, and nothing else changes.
+- A function that makes something [that cannot be kept](#prepared-environment) at its first use, such as an
+  `Intl.NumberFormat`, and keeps it, makes `prepare` reject. Leave that call out.
+
 ### An environment that stays loaded
 
 A worker process loads the environment of the next run [before that comes](#what-a-run-costs), but not a large one, and
@@ -2030,7 +2087,8 @@ raises one has to say why. The [full table](memory.md#what-does-a-run-cost-in-de
   together](memory.md#how-much-can-the-answers-to-one-run-take) that go through the pipe.
 - **In V8,** each run takes one isolate and one context in it, and nothing of them is used again. It compiles the
   program and each module it imports, unless their [compiled form](#calling-the-same-function-many-times) is there. A
-  new isolate loads the prepared state once.
+  new isolate loads the prepared state once. Functions in it that the setup never called are compiled when the program
+  calls them, in each run: [call them once in the setup](#call-once-what-programs-will-use).
 - **A run starts a process** only when none is there for it.
 - **`console`, clock, randomness, timers and `SharedBytes`** cost no message of their own.
 - **Give back large bytes in one array rather than in several.** The longest `Uint8Array` in a result is copied once, 64
