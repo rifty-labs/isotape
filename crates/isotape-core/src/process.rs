@@ -1091,6 +1091,44 @@ mod tests {
         }
     }
 
+    /// A cache that was larger once: 546 MiB lie between what it keeps. That fits while another run has a part of the bound too. Now
+    /// and then there is none, only short ones that come and go. The figures and the looks are those of a real worker with a
+    /// low bound. The cache does no wrong, and it goes on only because the time comes back: docs/decisions.md, "The time past the
+    /// bound of a process comes back".
+    #[test]
+    fn a_program_with_gaps_lives_on_because_the_time_comes_back() {
+        const HELD: isize = 546 * MIB.cast_signed();
+        const ALONE: isize = 416 * MIB.cast_signed();
+        const WITH_ANOTHER: isize = 672 * MIB.cast_signed();
+        let (mut bound, start) = (bound(), Instant::now());
+        let (mut now, mut past) = (start, Duration::ZERO);
+        // If the process takes no more, the others go elsewhere: the bound stays low, and nobody is there to wait for.
+        let mut takes_runs = true;
+        while now < start + 100 * PATIENCE {
+            let is_pause = (now - start).as_millis() % 1640 >= 1400;
+            let (may_have, leaves) = match (takes_runs, is_pause) {
+                (true, false) => (WITH_ANOTHER, Nobody),
+                (true, true) => (ALONE, Ended),
+                (false, _) => (ALONE, Nobody),
+            };
+            let found = Found {
+                excess: HELD - may_have,
+                held: HELD,
+            };
+            let (step, next) = bound.step(found, leaves, false, now);
+            assert!(
+                matches!(step, Step::Nothing | Step::NoMore),
+                "{step:?} after {past:?} past the bound"
+            );
+            takes_runs &= step != Step::NoMore;
+            if found.excess > 0 {
+                past += next - now;
+            }
+            now = next;
+        }
+        assert!(past > 5 * PATIENCE, "{past:?}");
+    }
+
     /// The bound is high for as long as a tenant has many programs there, and they can be short.
     #[test]
     fn a_moment_far_from_the_bound_is_no_new_patience() {
