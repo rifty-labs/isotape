@@ -579,6 +579,12 @@ impl Service {
         self.end()
     }
 
+    /// For the message of a test that fails: what came while it waited for something else, such as [`Message::Leaving`], and the end of
+    /// the process, which says why it was leaving.
+    pub fn last_words(mut self) -> (VecDeque<Message>, End) {
+        (std::mem::take(&mut self.kept), self.close())
+    }
+
     /// Waits until the worker ends by itself.
     pub fn end(mut self) -> End {
         let status = self.child.wait().unwrap();

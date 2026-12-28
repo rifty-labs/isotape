@@ -29,7 +29,7 @@ pub fn hostile_job(job: &Job) -> Ended {
     let mut service = Service::new();
     let first = service.run(job);
     let next = service.run(&Job::script(NEXT));
-    let end = service.close();
+    let (kept, end) = service.last_words();
     let value = match &next.outcome {
         Outcome::Ok(value) => show(value),
         _ => String::new(),
@@ -37,10 +37,9 @@ pub fn hostile_job(job: &Job) -> Ended {
     assert_eq!(
         value,
         NEXT_RESULT,
-        "after {:?} with {}, which ended as {:?}: {next:?} {end:?}",
+        "after {:?} with {}, which ended as {first:?}: {next:?}, beside {kept:?}, {end:?}",
         job.code,
         show(&job.input),
-        first.outcome
     );
     end.assert_quiet();
     first
