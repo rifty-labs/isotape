@@ -1368,17 +1368,21 @@ itself. Medians of 40 runs, on three of GitHub's Linux machines, so take them as
   hold it](memory.md#what-does-a-prepared-environment-take). A larger state takes longer to load: a run that loads
   TypeScript itself and uses nothing of it took about 17.5 ms and not 16. If the environment was [loaded
   ahead](#what-a-run-costs), such a run took as long as before.
-- **Call it the way programs will.** Only the functions that your call gets to are in the state with their code. With an
-  almost empty input we saw less than half of the gain with acorn and Handlebars, and most of it with TypeScript.
-- **Once, not in a loop.** V8 also stores which functions were called often, and in each run makes faster code for them
-  as soon as they are called. After 20 calls in the setup the program with TypeScript took 26 ms and not 21. It is worth
+- **Call it the way programs will.** The call adds the code of the functions it gets to, and of no others. With an
+  almost empty input we saw about half of the gain with acorn and Handlebars, and most of it with TypeScript.
+- **Once, not in a loop.** V8 also stores which functions were called often, and makes faster code for them early in
+  each run that calls them. After 20 calls in the setup the program with TypeScript took 26 ms and not 21. It is worth
   it only if programs call these functions often themselves.
 - **Give it invented values.** What the call leaves behind is in every run, and every tenant can read it: what a library
-  keeps in a cache, and also the last text a regular expression was used on, which is in `` RegExp['$_'] ``.
+  keeps in a cache, and also the last text in which a regular expression found something, which is in
+  `` RegExp['$_'] ``.
 - **Do not call what makes a key, an id, a random number or a time at its first use and keeps it,** such as
   `key ??= crypto.getRandomValues(new Uint8Array(16))`. Without your call each run makes its own. After it, all runs of
   all tenants have the same one, and can read it. If you do not know whether a library does that, do not call it in the
   setup: programs are slower then, and nothing else changes.
+- **Do not call what looks at its first use whether there is `WebAssembly`, and remembers the answer.** The same goes
+  for `SharedArrayBuffer`, `Temporal` and the other names that [setup does not have](#prepared-environment). It would
+  remember "no", and all runs would go without, although they have it. `prepare` cannot see this.
 - A function that makes something [that cannot be kept](#prepared-environment) at its first use, such as an
   `Intl.NumberFormat`, and keeps it, makes `prepare` reject. Leave that call out.
 
@@ -2087,8 +2091,8 @@ raises one has to say why. The [full table](memory.md#what-does-a-run-cost-in-de
   together](memory.md#how-much-can-the-answers-to-one-run-take) that go through the pipe.
 - **In V8,** each run takes one isolate and one context in it, and nothing of them is used again. It compiles the
   program and each module it imports, unless their [compiled form](#calling-the-same-function-many-times) is there. A
-  new isolate loads the prepared state once. Functions in it that the setup never called are compiled when the program
-  calls them, in each run: [call them once in the setup](#call-once-what-programs-will-use).
+  new isolate loads the prepared state once. Most functions in it that the setup never called are compiled when the
+  program calls them, in each run: [call them once in the setup](#call-once-what-programs-will-use).
 - **A run starts a process** only when none is there for it.
 - **`console`, clock, randomness, timers and `SharedBytes`** cost no message of their own.
 - **Give back large bytes in one array rather than in several.** The longest `Uint8Array` in a result is copied once, 64
