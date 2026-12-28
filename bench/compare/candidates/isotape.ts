@@ -32,7 +32,7 @@ export function open(options: IsotapeOptions = {}): Candidate {
           throw new Error(result.status);
       }
     },
-    prepare: (text) => isotape.prepare({ trustedCode: text }),
+    prepare: (text, used = "") => isotape.prepare({ trustedCode: text + used }),
     keep: (bytes) => isotape.shareBytes(bytes),
     close: () => isotape.close({ cancelRuns: true }),
   };

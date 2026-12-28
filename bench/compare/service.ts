@@ -114,10 +114,10 @@ interface Once {
   readonly kept?: unknown;
   readonly ms?: number;
 }
-async function once({ prepared: text, input }: Work): Promise<Once> {
+async function once({ prepared: text, used, input }: Work): Promise<Once> {
   const bytes = isBytes(input) && input.ready && candidate.keep ? new Uint8Array(input.bytes).fill(7) : undefined;
   const started = performance.now();
-  if (text !== undefined) return { prepared: await candidate.prepare(text), ms: performance.now() - started };
+  if (text !== undefined) return { prepared: await candidate.prepare(text, used), ms: performance.now() - started };
   if (bytes !== undefined) return { kept: await candidate.keep!(bytes), ms: performance.now() - started };
   return {};
 }

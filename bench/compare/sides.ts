@@ -18,6 +18,8 @@ export interface Side {
   readonly docs: string;
   /** What stands for a prepared environment: its state, or the code that runs again for each program. */
   readonly environment: string;
+  /** What it puts away of an environment has the functions that were called before, already compiled. */
+  readonly keepsUse?: true;
   /** How bytes that the service has ready come to a program. */
   readonly readyBytes: string;
   /** It keeps getting faster for longer than the others, so its service runs for so long before the clock counts. */
@@ -60,6 +62,7 @@ export const sides = (commit: string): readonly Side[] => {
     call: `\`run({ limits: { heapMiB: ${HEAP_MIB}, buffersMiB: ${BUFFERS_MIB}, cpuMs, wallMs } })\``,
     docs: "[docs/api.md](../../../docs/api.md)",
     environment: "`prepare`: the code has run once, and each program starts from the state it left",
+    keepsUse: true,
     readyBytes: "`shareBytes`: the same memory for all, a page is copied when a program writes to it, and no other program sees that",
   } as const;
   const isolatedVm = {
@@ -78,6 +81,7 @@ export const sides = (commit: string): readonly Side[] => {
       call: `a heap of ${HEAP_MIB} MiB`,
       docs: "[bench/README.md](../../README.md)",
       environment: "V8's startup snapshot: the code has run once",
+      keepsUse: true,
       readyBytes: "–",
     },
     { name: "isotape", candidate: "isotape", ...isotape },
@@ -100,6 +104,7 @@ export const sides = (commit: string): readonly Side[] => {
       call: `\`QuickJS.create({ memoryLimit: ${BYTES}, interruptHandler })\``,
       docs: readme("quickjs-wasi"),
       environment: "`snapshot` and `restore`: the code has run once, and each program starts from the state it left",
+      keepsUse: true,
       readyBytes: "copied for each program",
     },
     {
@@ -168,6 +173,7 @@ export const sides = (commit: string): readonly Side[] => {
       call: `\`resourceLimits: { maxOldGenerationSizeMb: ${HEAP_MIB} }\`; for the time a timer and \`terminate()\``,
       docs: `[worker_threads](${NODE_DOCS}/worker_threads.html)`,
       environment: "the code runs for each program, compiled once (`cachedData` of `vm.Script`)",
+      keepsUse: true,
       readyBytes: "a `SharedArrayBuffer`: the same memory for all, and programs see what others write there",
       warning: "no security boundary",
     },

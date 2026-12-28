@@ -47,9 +47,9 @@ export async function open(): Promise<Candidate> {
         throw error;
       }
     },
-    async prepare(text) {
+    async prepare(text, used = "") {
       using vm = await QuickJS.create({ wasm });
-      vm.evalCode(text).dispose();
+      vm.evalCode(text + used).dispose();
       return vm.snapshot();
     },
     close: async () => {},

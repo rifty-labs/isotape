@@ -113,6 +113,8 @@ export const median = (values: readonly number[]) => quantile(values, 0.5);
 
 const NO_SERVICE = { none: "the baseline has no service" };
 
+const NOTHING_TO_USE = { none: "as in the line without the call: the code runs for each program" };
+
 const warmUpMs = (side: Side, short: boolean) => (short ? 0 : (side.warmUpMs ?? 5_000));
 
 const happensOnce = ({ prepared, input }: Work) =>
@@ -122,6 +124,7 @@ export const speedMeasure = (speed: Speed): Measure => ({
   title: speed.title,
   figures: { time: "ms", busy: "ms", stop: "ms", ...(happensOnce(speed.work) && { once: "ms" }) },
   async take(tools, side, short) {
+    if (speed.work.used !== undefined && !side.keepsUse) return NOTHING_TO_USE;
     const { warmUp, samples } = short ? { warmUp: 1, samples: 2 } : speed;
     if (side.candidate === undefined) return bare(tools, speed, warmUp, samples);
     const answer = await withService(Service.of(tools, side), (service) =>
@@ -153,7 +156,7 @@ async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs }: Spe
     id: work.id,
     title: work.id,
     measure: newTenant ? "new_process" : bareIsReady ? "run_after_pause" : "run",
-    snapshot: work.prepared ?? null,
+    snapshot: work.prepared === undefined ? null : work.prepared + (work.used ?? ""),
     has_clock: false,
     shared_bytes: null,
     calls_host: false,

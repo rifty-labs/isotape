@@ -32,6 +32,8 @@ export interface Work {
   readonly host: readonly string[];
   /** Trusted text that has run before each program, or whose state each program starts from. */
   readonly prepared?: string;
+  /** Trusted text that calls what the program will call, once, before a candidate puts the environment away. */
+  readonly used?: string;
   /**
    * The text is new for each run, as when an agent writes each program: a number that no run has had stands for `TURN`.
    * The program gives a list of that number and of what is `expected`.
@@ -204,12 +206,24 @@ export function largeSpeeds(): readonly Speed[] {
     ),
     prepared,
   };
+  // Another text than the program's, and a short one, as somebody may write who only wants the function compiled.
+  const used = `ts.transpileModule("const a: number = 1", { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });\n`;
   const nobodyIsReady = "; bare V8 loads the environment while the clock runs";
   return [
     speed(`9 MB of code in the environment, of which the program uses next to nothing${nobodyIsReady}`, version, { ...few, bareIsReady: false }),
     speed("The same, 100 ms after the program before", { ...version, id: "large-version-after-pause" }, { ...few, pauseMs: 100 }),
     speed(`The same 9 MB, and the program works with them: TypeScript of 47 lines becomes JavaScript${nobodyIsReady}`, translate, { ...few, bareIsReady: false }),
     speed("The same work, 100 ms after the program before", { ...translate, id: "large-translate-after-pause" }, { ...few, pauseMs: 100 }),
+    speed(
+      `The same work, and the environment has called the function once before it was put away${nobodyIsReady}`,
+      { ...translate, id: "large-translate-used", used },
+      { ...few, bareIsReady: false },
+    ),
+    speed(
+      "The same work after such a call, 100 ms after the program before",
+      { ...translate, id: "large-translate-used-after-pause", used },
+      { ...few, pauseMs: 100 },
+    ),
     speed(
       "64 MiB of bytes that the service has ready, of which the program reads 16",
       work(

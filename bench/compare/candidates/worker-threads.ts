@@ -52,9 +52,9 @@ export const open = (): Candidate => ({
         reject(new Error(late ? "terminated by the timer" : `its worker ended: ${code}`));
       });
     }),
-  prepare: (text) =>
+  prepare: (text, used = "") =>
     new Promise<Environment>((resolve, reject) => {
-      const worker = new Worker(new URL("../inside/compile.cjs", import.meta.url), { workerData: text, env: {} });
+      const worker = new Worker(new URL("../inside/compile.cjs", import.meta.url), { workerData: { text, used }, env: {} });
       worker.on("message", (cachedData: Uint8Array) => {
         // Shared, so that it is not copied for each worker.
         resolve({ text, cachedData: shared(cachedData) });

@@ -8,8 +8,11 @@ export interface Candidate {
   /**
    * Takes trusted code that has to have run in the global scope before each program, and gives what the candidate can keep
    * of it: the state that the code left, its compiled form, or only the text, which then runs before every program.
+   *
+   * `used` is more of such code. It calls what programs will call, so that the engine has compiled that before the
+   * candidate puts anything away. Only for one that `keepsUse` in `sides.ts`: elsewhere it would run for each program.
    */
-  prepare(text: string): Promise<unknown>;
+  prepare(text: string, used?: string): Promise<unknown>;
   /** Keeps bytes that many programs get. Missing: they go in with each program, like any input. */
   keep?(bytes: Uint8Array): Promise<unknown>;
   close(): Promise<void>;
