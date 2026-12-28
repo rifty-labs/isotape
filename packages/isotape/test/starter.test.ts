@@ -17,7 +17,6 @@ import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { type Asker, Starter } from "../src/starter.ts";
-import { Isotape } from "../src/isotape.ts";
 import type { IsotapeOptions } from "../src/types.ts";
 import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
@@ -561,6 +560,21 @@ test("a service hears that its memory groups have no limit any more, with all of
   assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
 });
 
+test("a service hears once that its programs have the same turn as itself, with what to do, and they run", time, async (t) => {
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const binary = script("says-priority", `echo '{"gap":"priority","why":"Operation not permitted (os error 1)"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3"`);
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_PRIORITY"]);
+  assert.match(warnings[0]!.message, /same right to the processor .* `setpriority`.* The system says: Operation not permitted \(os error 1\)\. More: docs\/api\.md, "Who has the processor first\?"\.$/);
+});
+
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
   // A service of its own, which may raise its number, and has two starters. A warning comes once for each process.
   const text = (name: string) => JSON.stringify(new URL(`../src/${name}.ts`, import.meta.url).href);
@@ -952,12 +966,12 @@ test("who asks for memory groups where there can be none hears once why and wher
   assert.equal(said({}), "");
 });
 
-test("the example of docs/api.md for memory groups is a file, and runs also where there can be none", time, async (t) => {
+test("the memory groups example reports the warning even when the run succeeds and Node prints no warnings", time, () => {
   const file = "../examples/memory-groups.ts";
   const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
   assert.ok(read("../../../docs/api.md").includes(`\`\`\`ts\n${read(file)}\`\`\`\n`));
-  const run = t.mock.method(Isotape.prototype, "run");
-  await import(file);
-  const result = await run.mock.calls[0]!.result!;
-  assert.equal(result.status === "ok" && result.value, 42);
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-warnings", file], { cwd: import.meta.dirname, encoding: "utf8" });
+  assert.equal(status, 1, stderr);
+  assert.equal(stdout, "42\n");
+  assert.match(stderr, /Not ready.*ISOTAPE_NO_MEMORY_GROUPS.* Why: /);
 });

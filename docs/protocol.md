@@ -117,7 +117,7 @@ what was made ahead. Otherwise it goes when a run is over, or before if the room
 `load-ahead` then. That environment takes the place of the isolate: it is loaded when that is gone.
 From the moment it is sent one, the process is for a tenant whose first run was called with that environment, or for nobody: whoever breaks V8 can read in a process what it was sent, also after a `release`. So the service
 ends such a process when it releases the environment. If the `start` comes before `load-ahead` was sent, that does not follow. A setup is sent only to a process with neither option. With
-`--file` after these, descriptor 3 is [the file](#the-file).
+`--same-turn` after these its programs [do not give way](#which-threads-give-way), and with `--file` after that, descriptor 3 is [the file](#the-file).
 
 **The rules of the sandbox.** Only on macOS. To make them out of their text takes the system longer than all else that a
 worker does before its `hello`. So the starter makes them once, when the first worker is under way, and starts each with
@@ -164,7 +164,8 @@ process for as long as this one, "no room" is `out-of-order`: a worker that a pr
 limit, and says that the thread goes on. Mostly it comes back: V8 was collecting garbage, or the machine was busy. Then
 the worker says `back`, with the id of the run, once the isolate is gone too. That of a setup stays, and the process ends. Until the thread is back no run begins whose `start` came after that `ended`. A thread that is not back 5 seconds after the stop, or has worked for 0.9
 seconds since, full collections of garbage not counted, is lost, and its process has to end. With `--shared-process`
-it is lost when its `ended` comes: else a tenant could make all others wait again and again. The worker says
+it is lost when its `ended` comes: else a tenant could make all others wait again and again. That `ended` is also all that tells the
+service whose program it was, and the next runs of that tenant get [processes of their own](neighbours.md#by-a-program-that-does-not-stop) for a while. The worker says
 `leaving`: give me nothing more. This can come before the `ended` of that run or after it. The other runs go on.
 A `start` or `prepare` that was under way when the worker wrote `leaving` is no error: the worker does not begin
 it and ends it as "not begun", and the service gives it to another process, which nobody notices. After the second
@@ -423,7 +424,9 @@ says nothing of this. A program that has taken over the worker can end that one 
 `{"gap":"end-first","why":"…"}` says that the first of the two bounds for memory below cannot be, and why, and `"look"` in its place the
 same of the second. `"service"`: the kernel may end the service before a worker. `"limit"`: the starter cannot see the limit of its
 group, or it is one of cgroups v1, and goes by the machine. `"groups"`: it can make no groups, and `"group"`: a worker got none of its own, and `"unlimited"`: the groups are there and no limit counts for them any more, all three only with `--groups`. On macOS `"groups"` always comes then.
-They can come at any time, and each at most once from one starter, which tries again all the same. Workers run on, and the service emits a warning.
+`"priority"`: the system lets no thread change its nice value, so the programs of all workers have [the same turn on a
+processor](api.md#who-has-the-processor-first) as the service, see [Which threads give way](#which-threads-give-way).
+They can come at any time, and each at most once from one starter, which tries again all the same, but for `"priority"`. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
 `{"total":bytes}` comes once before the first worker, on Linux: the memory of the machine, or the smallest limit of the groups
@@ -446,7 +449,8 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   It is no guarantee for the service: the kernel can choose again before the memory of the worker is free, and may pass over
   the one that is ending. With groups of their own for the workers that takes a service which itself takes more at once than what is
   kept for it, see **Groups**.
-- *The starter looks* while there are workers, each time 125 to 250 ms after the last one. How long is left to chance, or a worker
+- *The starter schedules the next look* 125 to 250 ms after the last one while there are workers. A slow worker start
+  can delay it. How long to wait is left to chance, or a worker
   that a program has taken over could have little whenever it looks. It reads `/proc/<pid>/status`, one file for each. If the first thread
   of a worker has ended, that file says nothing of memory, and the starter ends the worker. An honest one ends with its first thread,
   so a program has taken this one over. Else it adds `RssAnon`,
@@ -552,14 +556,14 @@ the group of the service, such as a systemd unit or a container
 - *The order.* Limits that fall fall for each worker first and then for all, and those that rise rise the other way round. The starter never
   writes the limit of all below what they have beside files. If that of one falls below what it has by then, the kernel takes the rest back or ends that worker;
   before Linux 6.16 the starter waits for that. With two starters in one service each writes the limits of its own workers and the one of all.
-  They look at different moments, so when the limits fall those of the other one's workers can be too high until it looks, a quarter of
-  a second at most: then the kernel may choose among all workers.
+  They look at different moments, so when the limits fall those of the other one's workers can be too high until it looks.
+  During that time the kernel may choose among all workers.
 - *When the service needs more.* Workers that take nothing more would keep all they have, and a service that grows slowly would meet the limit
   of the container. So if the workers have some of what is kept for the service, the starter kills the one whose group has most, and says `memory`
   with that number; in `common` it is the process that has most by its own numbers. It kills no other while one is still ending, and none if the largest is that of another starter, which
   sees the same. Right before it does, it looks once more whether it is still too much: that one may have ended meanwhile. All limits stay as they were meanwhile, because the kernel would end one after the other until the memory of the first is
   back; only a worker that has just started gets one that leaves it what it has. If there is no worker yet, the limit of all falls to 8 MiB, so that
-  the next one ends and not the service. Between two looks, a quarter of a second at most, the service can take what is kept for it. If it takes more while the workers have all
+  the next one ends and not the service. Between two looks the service can take what is kept for it. If it takes more while the workers have all
   they may, the group above is full, and the kernel chooses among all as without groups.
 - *The other limits.* `pids.max` is 16 more than the starter allows. `memory.oom.group` stays 0,
   and that of the container does not count for a limit further in.
@@ -830,9 +834,9 @@ On top of that:
 A small message costs the service no buffer of its own: messages are written into 64 KiB slabs that
 all processes share. Only `cancel` and `release` have one, of 12 bytes: nothing counts how many `release` wait, and
 each would keep a slab. A larger one gets its own, which the writer does not keep. In `isotape-protocol`,
-writing a value, a `call` or an `ended` into a buffer with room allocates nothing. Past 16 KiB,
-room is 40 bytes more than the message needs: it is asked for before the exact size of a head is known. If there is less,
-it doubles as in any `Vec`, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
+writing a value, a `call` or an `ended` into a buffer with room allocates nothing. From about 16 KiB on,
+room is 40 bytes more than the message needs: the writer looks for a head and for the end of an `ended` before it knows how long they are. If there is less,
+the buffer usually doubles as any `Vec` does, but never past what the limit still allows. Reading a value allocates nothing either, except for bigints.
 Reading `start` and `prepare` makes their lists.
 
 A run without host calls is one message each way, a host call one each way. A `taken` comes each time the program was given 2 MiB of answers or more since the last, so at most one for each 2 MiB. A call whose run has ended gets no answer.
@@ -840,7 +844,8 @@ A tenant's first run of a text in a process adds one there, with nothing to wait
 
 The worker sends the first `call` a program makes at once. It holds back those that follow until the program
 waits, so that calls made together are two writes if they may all be in flight at once, are together below
-64 KiB and find room in the pipe. The end of the run takes along what is still held. If the program goes on
+64 KiB and find room in the pipe. The end of the run goes along with the calls that are still held if it has at most 4096 bytes, its
+buffer at most 65,524, and all of them together with their headers at most 65,524. Else it goes alone, after them. If the program goes on
 without waiting, a thread sends them after a millisecond, or two if it has just looked. A `call` of more than
 4096 bytes is not held, since that costs a copy; it goes after what was held before it. Answers that the worker
 reads together wake their program once, or twice if the program reads itself and one read of the pipe does not bring them
@@ -886,6 +891,27 @@ again. The answer may take long, and else each timer would wake the reader once 
   the turn until the program has waited for longer.
 
 Reading its answers counts toward the program's [`cpuMs`](api.md#limits).
+
+## Which threads give way
+
+On Linux each thread has a nice value of its own and takes it over from the thread that starts it. Without a right of its own it can raise it but
+not lower it again. Those that work for programs have 5 more than the worker was started with, 19 at most:
+
+| Threads | Nice value | Why |
+|---|---|---|
+| `isotape-run`: programs, `prepare`, compiled forms, isolates made ahead | 5 more | They are what the service should not wait for |
+| V8's own (`V8 DefaultWorke`): they help to collect the garbage of programs, and compile nothing here | 5 more | A program makes the work for them, and its thread waits until it is done. With the service's value 30 programs with a million objects each took so many turns from the service that a request of 5 ms took 21 ms, and 15 with 5 more |
+| the reader, `isotape-write`, `isotape-late` | the service's | All tenants of the process wait for them. If a program is alone in its process, [its own thread reads](#who-reads-the-pipe-in-the-worker) while it waits |
+| `isotape-watch`, `isotape-pages`, `isotape-lost`, `isotape-leave` | the service's | They hold programs to their limits, so they must not wait behind them |
+| the starter | the service's | It ends workers |
+
+A thread for programs does this once, when it starts. It sets a number and adds none, so a second time would change nothing. V8's
+own are lowered by the thread that has started V8, before the lock is on, which allows a thread no more than to change its own.
+They could not inherit it from a thread that starts V8 and has given way: where the processor has keys for memory, V8 wants all threads
+that use it to come from the one that has started it.
+
+Before the first worker the starter tries the call in a child, because the rules that a service was started under may end whoever makes
+it. If it is refused, the child ends for it, or `/proc` does not show the threads of this process by the numbers they have here, the service hears [`"priority"`](#the-starter), and all workers get `--same-turn`: they never make it.
 
 ## The seam to V8
 
