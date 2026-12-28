@@ -1173,6 +1173,8 @@ fn a_start_that_the_system_never_has_room_for_is_refused_and_no_worker_ends_for_
 #[test]
 fn a_worker_may_have_few_files_open_and_never_more_than_the_service() {
     let mut starter = Starter::new(YES);
+    // They keep their pipes: one without ends, and the next line could be about that.
+    let mut stay = Vec::new();
     for (service, most) in [(20_000, 16_384), (100, 100)] {
         starter.allow_descriptors(service);
         let worker = starter.start(most);
@@ -1182,6 +1184,7 @@ fn a_worker_may_have_few_files_open_and_never_more_than_the_service() {
             .find(|line| line.starts_with("Max open files"));
         let numbers: Vec<_> = line.unwrap().split_whitespace().skip(3).take(2).collect();
         assert_eq!(numbers, [most.to_string(), most.to_string()]);
+        stay.push(worker);
     }
 }
 
@@ -1337,10 +1340,13 @@ fn the_kernel_ends_workers_first_and_neither_the_starter_nor_the_service() {
     assert_ne!(own, "1000", "this test cannot tell them apart");
     for program in [WORKER, YES] {
         let mut starter = Starter::new(program);
+        // They keep their pipes: one without ends, and the next line could be about that.
+        let mut stay = Vec::new();
         for number in 1..=2 {
             let worker = starter.start(number);
             assert_eq!(end_first(worker.id), "1000");
             assert_eq!(end_first(starter.process.id()), own);
+            stay.push(worker);
         }
         // Also after a start that failed.
         let mut starter = Starter::new("/nowhere/isotape-worker");
@@ -1534,9 +1540,12 @@ fn workers_go_on_if_the_kernel_cannot_be_told_and_the_service_hears_of_it() {
         starter.line(),
         r#"{"gap":"end-first","why":"Permission denied (os error 13)"}"#
     );
+    // They keep their pipes: one without ends, and the next line could be about that.
+    let mut stay = Vec::new();
     for number in 1..=2 {
         let worker = starter.start(number);
         assert_eq!(end_first(worker.id), end_first(starter.process.id()));
+        stay.push(worker);
     }
 }
 
