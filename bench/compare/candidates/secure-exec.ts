@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createVm, hostDirMount, init, shutdown } from "secure-exec";
@@ -12,7 +12,9 @@ const PART = 4 * 1024 * 1024;
 /** Its docs: "Mount a host directory". A folder with one file, which every VM that needs it sees. */
 function folder(name: string, content: string | Uint8Array): string {
   const path = mkdtempSync(join(tmpdir(), "secure-exec-"));
-  writeFileSync(join(path, name), content);
+  // Its programs are a user of their own, who may not be the one that runs the service. Such a folder is for its owner alone.
+  chmodSync(path, 0o755);
+  writeFileSync(join(path, name), content, { mode: 0o644 });
   return path;
 }
 

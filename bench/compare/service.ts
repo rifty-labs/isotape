@@ -310,8 +310,12 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY, warmUpMs: nu
   return { alone, beside, refused, loopsRefused };
 }
 
-/** After so long without another call, no more of them are expected. Longer where each first runs much code. */
-const noMoreMs = (program: Work) => (program.prepared === undefined ? 10_000 : 60_000);
+/**
+ * After so long without another call, no more of them are expected. The first one may take longer, where each program
+ * runs much code before it. Not the others: secure-exec fails a call that has waited 31 seconds for its turn.
+ */
+const NO_MORE_MS = 10_000;
+const NONE_AT_ALL_MS = 120_000;
 
 let tenantsHeld = 0;
 
@@ -331,7 +335,7 @@ async function hold(count: number, settleMs: number, program: Work = WAITING, ag
   held.push(...mine);
   // A candidate can let fewer calls than these be on their way at once. Then no more of them come.
   const arriving = async () => {
-    while (waiting < count && performance.now() - last < noMoreMs(program)) await sleep(20);
+    while (waiting < count && performance.now() - last < (waiting === 0 ? NONE_AT_ALL_MS : NO_MORE_MS)) await sleep(20);
   };
   // One that has ended already has failed, and says why. Raced once: each race leaves something behind until they end.
   await Promise.race([Promise.all(mine), arriving()]);

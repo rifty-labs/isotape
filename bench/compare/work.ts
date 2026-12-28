@@ -241,8 +241,8 @@ export function largeSpeeds(): readonly Speed[] {
   ];
 }
 
-/** Waits in the large environment. */
-export const largeWaiting = (): Work => ({ ...WAITING, id: "large-waiting", prepared: compiler() });
+/** Waits in the large environment. For longer, because the last of them may come to it long after the first. */
+export const largeWaiting = (): Work => ({ ...WAITING, id: "large-waiting", prepared: compiler(), timeMs: 240_000 });
 
 /**
  * Many tenants, each with the small program, so many programs at once. isotape keeps a process for each tenant, by default
