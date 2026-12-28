@@ -562,9 +562,27 @@ it forgotten while its pieces are open.
 - **V8 has far more open than programs need:** the tenant that has wasted more than all others together. A large module that fills its pieces does not count.
 
 A program can take long to make an instance, and others go on meanwhile. What the modules of other tenants need in that time is not
-counted as its waste, if their programs are still there when the call returns. But V8 does not say who has opened a piece. So what a program has
-filled that came and went in that time is counted for the call too, and so is what others waste in that time and what other programs of the same
-tenant need. And if another tenant makes a large module just then, some of its own waste may not be counted.
+counted as its waste, if their programs are still there when the call returns. But V8 does not say who has opened a piece. So what others waste
+in that time is counted for the call too, and so is what other programs of the same tenant need. And if another tenant makes a large module just
+then, some of its own waste may not be counted.
+
+**In three rare cases isotape counts too much,** and each needs programs that meet at just the wrong moment:
+
+- **A program of another tenant comes and goes while a call goes on.** It begins after the call, makes a module and ends before the call returns.
+  The pieces that it has filled can still be open then, and they are counted as waste of the call, but never more than the call could have opened itself.
+- **One piece too many.** What the other tenants need is rounded up to whole pieces, once before the call and once after it. So a call can be
+  charged with one piece that another tenant needed.
+- **A program comes and goes while isotape looks whether the process is worn out.** isotape adds up what all programs need, looks how much is open, and adds
+  up again. If a program begins, fills its pieces and ends in between, it is in neither sum, and its pieces are still open. Then the process counts
+  as worn out though nothing is wrong with it, and names the tenant that has wasted more than all others together, even if that is a single piece.
+
+**The worst that can come of it for a tenant that has done nothing:** in `'shared-process'` it is named, and until the old process is gone each of
+its runs gets a process of its own. What that costs is told below, under "What an honest tenant can lose by it". No run is ended for it, and no
+module is refused. In the default placement its process is replaced, and that is all.
+
+**Why it stays so.** To forgive a call what may have been another tenant's would let a hostile one hide its waste. We tried it for the one piece: a
+tenant that opened one too many in each of 70 calls, each beside a tiny program under a second name, was charged with none of them, and the process
+named nobody. So isotape counts too much rather than too little.
 
 A module that failed needs no place, so what V8 has opened for it is wasted. **If no tenant has more than all others together, the process names
 nobody,** and is only replaced.
