@@ -20,7 +20,7 @@ const KILL = 0;
 /** Instead of the descriptor of a file. */
 const NO_FILE = 0xffff_ffff;
 /** Its pipes are closed, after it has ended. For macOS, where the starter gives only some workers pipes with more room. */
-const PIPES_CLOSED = 4;
+const PIPES_CLOSED = 5;
 const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, number>;
 
 const NAME = "process that starts the workers";

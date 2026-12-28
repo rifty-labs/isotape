@@ -42,7 +42,7 @@ const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
 
 /// Not in [`OPTIONS`]: both ends of all pipes of a worker that has ended are closed.
 #[cfg(target_os = "macos")]
-const PIPES_CLOSED: u32 = 4;
+const PIPES_CLOSED: u32 = 5;
 
 /// The threads of a worker beside those of its runs. We count 87 at most: 16 of V8, the first one, those by the names
 /// `isotape-lost`, `-leave`, `-write`, `-late`, `-watch` and `-pages`, and 64 on which the isolate of a run that is over

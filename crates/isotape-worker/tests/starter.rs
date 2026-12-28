@@ -1865,7 +1865,7 @@ const ROOM: usize = 128 * 1024;
 #[cfg(target_os = "macos")]
 const LITTLE: usize = 8 * 1024;
 #[cfg(target_os = "macos")]
-const PIPES_CLOSED: u32 = 4;
+const PIPES_CLOSED: u32 = 5;
 
 /// So many workers get pipes with more room: all that these can hold in pieces of 513 bytes, each in a block of 2 KiB, is an eighth
 /// of the blocks. The system keeps two thirds of its memory for sockets in such blocks.
@@ -1897,8 +1897,10 @@ impl Worker {
         assert!((room - 2048..=room).contains(&taken), "{taken} of {room}");
     }
 
-    /// Waits until its output holds so many bytes. It never holds more.
-    fn wait_for_output(&self, bytes: usize) {
+    /// Waits until its output has no room, and holds so many bytes. The system leaves up to 2 KiB of the room empty rather than
+    /// wake whoever writes for so little.
+    #[track_caller]
+    fn wait_for_output(&self, room: usize) {
         loop {
             let mut unread: libc::c_int = 0;
             // SAFETY: the socket is open, and the kernel writes one number, for which there is room.
@@ -1910,8 +1912,9 @@ impl Worker {
                 )
             };
             assert_eq!(done, 0, "{}", io::Error::last_os_error());
-            assert!(unread as usize <= bytes, "{unread} of {bytes}");
-            if unread as usize == bytes {
+            // It does nothing but write, so it sleeps only when there is no room.
+            if unread as usize > room - 2048 && self.state() == Some('S') {
+                assert!(unread as usize <= room, "{unread} of {room}");
                 return;
             }
             thread::sleep(Duration::from_millis(5));
