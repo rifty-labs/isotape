@@ -14,7 +14,7 @@
 //! some, by their address, and count each as `GRAIN` bytes, so that on average the sum is right. A
 //! program cannot choose which: it neither sees addresses nor knows [`SECRET`]. Those that count are
 //! in a [table](Table), and a block that is freed and not in there was not counted. So that the many
-//! others cost little, a filter in front of the table knows most of them, and the size of a small
+//! others cost little, two filters in front of the table know most of them, and the size of a small
 //! block comes from [a list](Sizes). They write nothing that another thread reads.
 //!
 //! What counts is all that a block takes, and that is more than the room in it: see [`source::takes`]. Of the smallest it is four times
@@ -209,10 +209,11 @@ fn left_by_tenant() -> HashMap<u32, usize> {
     uncounted(|| {
         let mut tenants = HashMap::new();
         // Has room for a whole shard: nothing may be allocated under its lock.
-        let mut found = Vec::with_capacity(SLOTS);
-        for shard in &TABLE.shards {
-            shard.with(|entries| {
-                for entry in entries.slots.iter().filter(|entry| entry.address != 0) {
+        let mut found = Vec::with_capacity(FEW + SLOTS);
+        for shard in 0..SHARDS {
+            TABLE.with(shard, |few, entries| {
+                let all = few.iter().chain(&entries.slots);
+                for entry in all.filter(|entry| entry.address != 0) {
                     // SAFETY: the entry holds a count of its account, and goes only under this lock.
                     let account = unsafe { &*entry.owner };
                     if account.is_closed() {
@@ -1002,6 +1003,9 @@ const SHARDS: usize = 256;
 /// Per shard, three quarters of them used at most: all together have room for 6 GiB of blocks of
 /// `GRAIN` bytes.
 const SLOTS: usize = 8192;
+/// So many blocks of a shard lie in the [`Shard`] itself, close to those of the others. Behind them each block takes a page of memory
+/// for itself in most cases, which the process keeps: some 100 pages for a small program. With 7 a `Shard` has 128 bytes.
+const FEW: usize = 7;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -1016,27 +1020,89 @@ const FREE: Entry = Entry {
     owner: ptr::null(),
 };
 
-/// A part of the table with a lock of its own. Not a `Mutex`: on some systems that allocates.
-struct Shard {
-    locked: AtomicBool,
-    inner: UnsafeCell<Entries>,
-}
-
 struct Entries {
     used: usize,
     slots: [Entry; SLOTS],
 }
 
-// SAFETY: `inner` is reached only through `Shard::with`, by one thread at a time. The pointers in it are
-// counted references to `Account`s, which are `Sync`.
-unsafe impl Sync for Shard {}
+/// A part of the table with a lock of its own. Not a `Mutex`: on some systems that allocates.
+///
+/// No two share a line of the processor's cache, on Apple's chips neither.
+#[repr(align(128))]
+struct Shard {
+    locked: AtomicBool,
+    /// For `few` what [`Table::filter`] is for `rest`: a byte for each place there, with the [`tag`] of its block. 0: none.
+    filter: AtomicU64,
+    few: UnsafeCell<[Entry; FEW]>,
+}
+
+const _: () = assert!(size_of::<Shard>() == 128);
 
 impl Shard {
+    /// Under the lock only.
+    fn set_tag(&self, at: usize, tag: u8) {
+        let mut tags = self.filter.load(Ordering::Relaxed).to_le_bytes();
+        tags[at] = tag;
+        self.filter
+            .store(u64::from_le_bytes(tags), Ordering::Relaxed);
+    }
+
+    fn has_tag(&self, tag: u8) -> bool {
+        const ONES: u64 = u64::from_le_bytes([1; 8]);
+        // Now a byte is 0 where the tag was. The next line is the usual way to ask whether any is: it can be wrong about which, not
+        // about whether.
+        let differs = self.filter.load(Ordering::Relaxed) ^ (ONES * u64::from(tag));
+        differs.wrapping_sub(ONES) & !differs & (ONES << 7) != 0
+    }
+}
+
+/// Which blocks belong to whom.
+struct Table {
+    /// All that a small program needs.
+    shards: [Shard; SHARDS],
+    /// So that a block that is not in the table costs one look here and one at its shard: how many entries there are in `rest`
+    /// whose search begins in this part of a shard. 0: none. [`MANY`]: any number, and it stays so.
+    ///
+    /// Both filters are written under the lock of the shard only, and read without it. A block is in the table before
+    /// `malloc` returns it, so whoever frees it does not read a 0 from before that. Until then it stays where it is.
+    filter: [[AtomicU8; PLACES]; SHARDS],
+    /// Of each shard the blocks that came when `few` was full.
+    rest: [UnsafeCell<Entries>; SHARDS],
+}
+
+// SAFETY: `few` and `rest` are reached only through `Table::with`, by one thread at a time for each shard. The pointers in them are
+// counted references to `Account`s, which are `Sync`.
+unsafe impl Sync for Table {}
+
+/// Parts of a shard that the filter tells apart.
+const PLACES: usize = 256;
+
+const MANY: u8 = u8::MAX;
+
+/// All zeros, so it takes no memory until it is used.
+static TABLE: Table = Table {
+    shards: [const {
+        Shard {
+            locked: AtomicBool::new(false),
+            filter: AtomicU64::new(0),
+            few: UnsafeCell::new([FREE; FEW]),
+        }
+    }; SHARDS],
+    filter: [const { [const { AtomicU8::new(0) }; PLACES] }; SHARDS],
+    rest: [const {
+        UnsafeCell::new(Entries {
+            used: 0,
+            slots: [FREE; SLOTS],
+        })
+    }; SHARDS],
+};
+
+impl Table {
     /// `body` must not allocate, free or panic.
-    fn with<R>(&self, body: impl FnOnce(&mut Entries) -> R) -> R {
+    fn with<R>(&self, shard: usize, body: impl FnOnce(&mut [Entry; FEW], &mut Entries) -> R) -> R {
+        let Shard { locked, few, .. } = &self.shards[shard];
         let mut tries = 0u32;
-        while self
-            .locked
+        while locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
@@ -1047,50 +1113,26 @@ impl Shard {
                 std::hint::spin_loop();
             }
         }
-        // SAFETY: `locked` was false and is now true, set by us. `body` does not allocate, free or
-        // panic, so it neither comes back here nor leaves the lock behind.
-        let result = body(unsafe { &mut *self.inner.get() });
-        self.locked.store(false, Ordering::Release);
+        // SAFETY: `locked` was false and is now true, set by us, so nobody else has a reference to this one. `body` does not
+        // allocate, free or panic, so it neither comes back here nor leaves the lock behind.
+        let few = unsafe { &mut *few.get() };
+        // SAFETY: the same lock is for both.
+        let rest = unsafe { &mut *self.rest[shard].get() };
+        let result = body(few, rest);
+        locked.store(false, Ordering::Release);
         result
     }
-}
 
-/// Which blocks belong to whom.
-struct Table {
-    /// So that a block that is not in the table costs one look: how many entries there are whose search
-    /// begins in this part of a shard. 0: none. [`MANY`]: any number, and it stays so.
-    ///
-    /// Written under the lock of the shard only, and read without it. A block is in the table before
-    /// `malloc` returns it, so whoever frees it does not read a 0 from before that.
-    filter: [[AtomicU8; PLACES]; SHARDS],
-    shards: [Shard; SHARDS],
-}
-
-/// Parts of a shard that the filter tells apart.
-const PLACES: usize = 256;
-
-const MANY: u8 = u8::MAX;
-
-/// All zeros, so it takes no memory until it is used.
-static TABLE: Table = Table {
-    filter: [const { [const { AtomicU8::new(0) }; PLACES] }; SHARDS],
-    shards: [const {
-        Shard {
-            locked: AtomicBool::new(false),
-            inner: UnsafeCell::new(Entries {
-                used: 0,
-                slots: [FREE; SLOTS],
-            }),
-        }
-    }; SHARDS],
-};
-
-impl Table {
     /// Writes a block down. False if there is no room.
     fn enter(&self, entry: Entry) -> bool {
         let scattered = scatter(entry.address);
-        self.shards[shard(scattered)].with(|entries| {
-            let is_in = entries.insert(home(scattered), entry);
+        self.with(shard(scattered), |few, rest| {
+            if let Some(at) = few.iter().position(|entry| entry.address == 0) {
+                few[at] = entry;
+                self.shards[shard(scattered)].set_tag(at, tag(scattered));
+                return true;
+            }
+            let is_in = rest.insert(home(scattered), entry);
             if is_in {
                 let filter = self.filter(scattered);
                 let count = filter.load(Ordering::Relaxed);
@@ -1102,20 +1144,28 @@ impl Table {
 
     /// False if a block is surely not in, which is so for most.
     fn may_have(&self, address: usize) -> bool {
-        self.filter(scatter(address)).load(Ordering::Relaxed) != 0
+        let scattered = scatter(address);
+        self.shards[shard(scattered)].has_tag(tag(scattered))
+            || self.filter(scattered).load(Ordering::Relaxed) != 0
     }
 
     /// Takes a block out. `None` if it is not in.
     fn leave(&self, address: usize) -> Option<*const Account> {
         let scattered = scatter(address);
-        self.shards[shard(scattered)].with(|entries| {
-            let owner = entries.remove(home(scattered), address)?;
+        self.with(shard(scattered), |few, rest| {
+            if let Some(at) = few.iter().position(|entry| entry.address == address) {
+                self.shards[shard(scattered)].set_tag(at, 0);
+                return Some(std::mem::replace(&mut few[at], FREE).owner);
+            }
             let filter = self.filter(scattered);
             let count = filter.load(Ordering::Relaxed);
+            if count == 0 {
+                // Without a look at `rest`: on macOS that alone takes a page.
+                return None;
+            }
+            let owner = rest.remove(home(scattered), address)?;
             if count != MANY {
-                // It is 1 at least. If it were 0 after all, it becomes `MANY`: that costs time, and denies no block.
-                // A panic would keep the lock.
-                filter.store(count.wrapping_sub(1), Ordering::Relaxed);
+                filter.store(count - 1, Ordering::Relaxed);
             }
             Some(owner)
         })
@@ -1128,6 +1178,11 @@ impl Table {
 
 fn shard(scattered: u64) -> usize {
     (scattered >> 40) as usize % SHARDS
+}
+
+/// What stands for an address in [`Shard::filter`]: 1 to 255.
+fn tag(scattered: u64) -> u8 {
+    ((home(scattered) / (SLOTS / PLACES)) as u8).max(1)
 }
 
 /// Where the search for an address begins.
@@ -2436,6 +2491,7 @@ mod tests {
         install();
         // SAFETY: zeros are a valid `Table`: free slots, open locks, nothing in the filter.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        fill_few(&table);
         // Always the same series.
         let mut random = 1u64;
         let mut next = |below: usize| {
@@ -2480,16 +2536,113 @@ mod tests {
         }
     }
 
-    /// Each thread has its own blocks, and all are in one place of the filter.
+    /// Blocks that lie in the shard itself and blocks behind them, while they come and go in both.
+    #[test]
+    fn a_block_is_found_whether_it_came_early_or_late() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        // Some with the same tag are among them.
+        let addresses: Vec<usize> = (0..6).flat_map(|place| addresses(place).take(4)).collect();
+        let mut is_in = vec![false; addresses.len()];
+        let mut random = 1u64;
+        let mut was_behind = 0;
+        for _ in 0..50_000 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let at = (random >> 33) as usize % addresses.len();
+            let address = addresses[at];
+            if is_in[at] {
+                assert!(table.leave(address).is_some(), "{address} is lost");
+            } else {
+                let owner = ptr::null();
+                assert!(table.enter(Entry { address, owner }));
+            }
+            assert!(table.leave(address + 16).is_none());
+            is_in[at] ^= true;
+            for (address, is_in) in addresses.iter().zip(&is_in) {
+                assert!(!is_in || table.may_have(*address), "{address} is denied");
+            }
+            let count = is_in.iter().filter(|&&is_in| is_in).count();
+            let used = table.with(3, |few, rest| {
+                few.iter().filter(|entry| entry.address != 0).count() + rest.used
+            });
+            assert_eq!(used, count);
+            was_behind += usize::from(table.with(3, |_, rest| rest.used > 0));
+        }
+        assert!(was_behind > 0);
+        for (address, is_in) in addresses.iter().zip(is_in) {
+            assert_eq!(table.leave(*address).is_some(), is_in);
+        }
+        assert!(addresses.iter().all(|&address| !table.may_have(address)));
+    }
+
+    /// Else each of them would cost a look at its size, and some the lock.
+    #[test]
+    fn the_filter_of_the_shard_denies_blocks_that_are_not_in() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        // One for each tag. Those that differ in the last bit only lie side by side.
+        let addresses: Vec<usize> = (1..PLACES)
+            .map(|place| addresses(place).next().unwrap())
+            .collect();
+        for some in addresses.chunks(FEW) {
+            for &address in some {
+                let owner = ptr::null();
+                assert!(table.enter(Entry { address, owner }));
+            }
+            for gone in 0..=some.len() {
+                for address in &addresses {
+                    let is_in = some[gone..].contains(address);
+                    assert_eq!(table.may_have(*address), is_in, "{address}");
+                }
+                if let Some(address) = some.get(gone) {
+                    assert!(table.leave(*address).is_some());
+                }
+            }
+        }
+    }
+
+    /// The process keeps each page that was used once.
+    #[test]
+    fn the_blocks_of_a_small_program_lie_close_together() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        for address in (1..=FEW * SHARDS).map(|at| at * 16) {
+            let shard = shard(scatter(address));
+            let has_place = table.with(shard, |few, _| few.iter().any(|e| e.address == 0));
+            let owner = ptr::null();
+            assert!(table.enter(Entry { address, owner }));
+            assert_eq!(table.with(shard, |_, rest| rest.used == 0), has_place);
+        }
+    }
+
+    /// Each thread has its own blocks, and all are in one place of the filter, first of the shard's own and then of the one behind.
     #[test]
     fn threads_that_change_one_place_of_the_filter_lose_no_block() {
         install();
         // SAFETY: as above.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        threads_change_one_place(&table);
+        fill_few(&table);
+        threads_change_one_place(&table);
+    }
+
+    /// From now on what comes to shard 3 lies behind it.
+    fn fill_few(table: &Table) {
+        for address in addresses(PLACES - 1).take(FEW) {
+            let owner = ptr::null();
+            assert!(table.enter(Entry { address, owner }));
+        }
+    }
+
+    fn threads_change_one_place(table: &Table) {
         let addresses: Vec<usize> = addresses(5).take(4).collect();
         assert_eq!(addresses.len(), 4);
-        let together = std::sync::Barrier::new(addresses.len());
-        let (table, together) = (&table, &together);
+        let together = &std::sync::Barrier::new(addresses.len());
         thread::scope(|scope| {
             for address in addresses {
                 scope.spawn(move || {
