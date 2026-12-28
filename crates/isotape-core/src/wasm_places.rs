@@ -1447,6 +1447,72 @@ mod tests {
         }
     }
 
+    /// Two programs stop in their first import. Both stay alive even after their constructors return,
+    /// so we can see exactly when a third gets room.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_third_large_instance_fits_when_one_returns() {
+        if !is_alone("wasm_places::tests::a_third_large_instance_fits_when_one_returns") {
+            return;
+        }
+        let hold = |places| {
+            let (says, hears) = mpsc::channel();
+            let (go_on, waits) = mpsc::channel();
+            let program = Program::new(
+                "export default (_, host) => {
+                     // 834 imports, four bytes each and two for their count.
+                     const module = new WebAssembly.Module(new Uint8Array([
+                         0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0,
+                         2, 0x8a, 26, 0xc2, 6, ...new Uint8Array(4 * 834)
+                     ]));
+                     let first = true;
+                     new WebAssembly.Instance(module, { '': { get ''() {
+                         if (first) { first = false; host.call(); }
+                         return () => {};
+                     } } });
+                     host.call();
+                 }",
+            )
+            .tenant(7)
+            .host_function("call");
+            let run = start(program, Hears(says, Mutex::new(waits))).unwrap();
+            assert_eq!(hears.recv(), Ok(("call", places, places)));
+            (run, go_on, hears)
+        };
+        let (first, resume_first, from_first) = hold(834);
+        let (second, resume_second, from_second) = hold(2 * 834);
+        let (third, hears) = running(1);
+        with_webassembly_in(&third, |scope, _| {
+            evaluate(scope, CLAIMING);
+            evaluate(
+                scope,
+                "const module = new WebAssembly.Module(withImports(1, 834, 0));
+                 const f = () => {};
+                 const make = () => new WebAssembly.Instance(module, { '': { 0: f, '': f } });
+                 says(why(make), 'RangeError: no room for more WebAssembly functions in this process'); 0",
+            );
+            assert_eq!(hears.try_recv(), Ok("worn out by 7"));
+            assert_eq!(promised(), 2 * 834);
+            resume_first.send(()).unwrap();
+            assert_eq!(from_first.recv(), Ok(("call", 2 * 834, 834)));
+            evaluate(
+                scope,
+                "check('made', make() instanceof WebAssembly.Instance); 0",
+            );
+            assert_eq!(promised(), 834);
+            resume_second.send(()).unwrap();
+            assert_eq!(from_second.recv(), Ok(("call", 3 * 834, 0)));
+        });
+        for (_run, go_on, hears) in [
+            (first, resume_first, from_first),
+            (second, resume_second, from_second),
+        ] {
+            go_on.send(()).unwrap();
+            assert_eq!(hears.recv().unwrap().0, "ended");
+        }
+        assert_eq!(promised(), 0);
+    }
+
     /// In the middle of an instance with five imports, and with its thread away. The end is said before the thread is back.
     #[test]
     fn a_program_that_is_gone_keeps_no_room() {

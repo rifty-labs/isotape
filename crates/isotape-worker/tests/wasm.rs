@@ -897,19 +897,50 @@ const NO_ROOM: &str = "RangeError: no room for more WebAssembly functions in thi
 const NO_ROOM_BESIDE_ITS_OWN: &str = "RangeError: no room for more WebAssembly functions beside the modules and \
      instances that this program is still making. Make this one when those are made";
 
-/// As many imports as the module with the most we know has, in as many programs at a time as a tenant can have. They wait for each other.
+/// All eight programs have made their module before any starts its instances, and all are halfway before any can finish.
+/// Two such instances fit together. A third could spend its whole wait beside a succession of pairs.
 #[test]
 fn large_instances_at_the_same_time_all_begin() {
     let mut service = Service::new();
     let source = format!(
-        "{IMPORTING} const module = new WebAssembly.Module(importing(834));
-         for (let i = 0; i < 20; i++) new WebAssembly.Instance(module, from);
-         true"
+        "{TOOLS}{IMPORTING}
+         export default async (_, host) => {{
+           const module = new WebAssembly.Module(importing(834));
+           await host.wait();
+           let made = 0;
+           for (let half = 0; half < 2; half++) {{
+             for (let i = 0; i < 10; i++) {{
+               if (new WebAssembly.Instance(module, from) instanceof WebAssembly.Instance) made++;
+             }}
+             await host.wait(made);
+           }}
+           return made;
+         }}"
     );
-    let runs = [(); 8].map(|()| service.start(&job(&source)));
-    for run in runs {
-        service.end_of(run).assert_value("true");
+    let job = Job {
+        host: &["wait"],
+        ..Job::new(&source)
+    };
+    let runs = [(); 8].map(|()| service.start(&job));
+    let mut calls = runs.map(|run| service.call_of(run));
+    for made in [10.0, 20.0] {
+        for pair in calls.chunks_mut(2) {
+            service.at_once(|service| {
+                for call in pair.iter() {
+                    service.answer(call, &Model::Undefined);
+                }
+            });
+            for call in pair {
+                *call = service.call_of(call.run);
+                assert_eq!(call.value, Model::Number(made));
+            }
+        }
     }
+    for call in calls {
+        service.answer(&call, &Model::Undefined);
+        service.end_of(call.run).assert_value("20");
+    }
+    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
     service.close().assert_quiet();
 }
 
