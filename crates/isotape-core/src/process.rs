@@ -1091,6 +1091,39 @@ mod tests {
         }
     }
 
+    /// A cache that was larger once: 546 MiB lie between what it keeps. That fits while another run has a part of the bound too. Now
+    /// and then there is none, only short ones that come and go. The figures and the looks are those of a real worker with a
+    /// low bound. The cache does no wrong, and it goes on only because the time comes back: docs/decisions.md, "The time past the
+    /// bound of a process comes back".
+    #[test]
+    fn a_program_with_gaps_lives_on_because_the_time_comes_back() {
+        const HELD: isize = 546 * MIB.cast_signed();
+        const ALONE: isize = 416 * MIB.cast_signed();
+        const WITH_ANOTHER: isize = 672 * MIB.cast_signed();
+        let (mut bound, start) = (bound(), Instant::now());
+        let (mut last, mut now, mut past) = (start, start, Duration::ZERO);
+        while now < start + 100 * PATIENCE {
+            let is_pause = (now - start).as_millis() % 1640 >= 1400;
+            let (may_have, leaves) = if is_pause {
+                (ALONE, Ended)
+            } else {
+                (WITH_ANOTHER, Nobody)
+            };
+            let found = Found {
+                excess: HELD - may_have,
+                held: HELD,
+            };
+            // As `step` does: each look counts for the time since the last one.
+            if found.excess > 0 {
+                past += now - last;
+            }
+            let (step, next) = bound.step(found, leaves, false, now);
+            assert_eq!(step, Step::Nothing, "after {past:?} past the bound");
+            (last, now) = (now, next);
+        }
+        assert!(past > 5 * PATIENCE, "{past:?}");
+    }
+
     /// The bound is high for as long as a tenant has many programs there, and they can be short.
     #[test]
     fn a_moment_far_from_the_bound_is_no_new_patience() {

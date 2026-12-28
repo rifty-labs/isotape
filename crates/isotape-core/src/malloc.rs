@@ -2578,7 +2578,11 @@ mod tests {
         }
     }
 
-    /// Blocks of `asked` bytes that lie in the same memory, and how far one is from the next: what each takes.
+    /// Takes this many blocks, and says how far one is from the next: what each takes.
+    ///
+    /// That is right if at least two of them are neighbours. So only for a test that is [alone](is_alone) in its process: if another
+    /// one takes every second block at the same time, or has left only every second one free, no two of ours are neighbours, and each
+    /// seems to take twice as much.
     #[cfg(feature = "ptrcomp")]
     fn in_a_row(blocks: usize, allocate: impl Fn() -> *mut c_void) -> (Vec<*mut c_void>, usize) {
         let mut blocks: Vec<_> = (0..blocks).map(|_| black_box(allocate())).collect();
@@ -2591,6 +2595,9 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn we_know_what_a_block_takes() {
+        if !is_alone("malloc::tests::we_know_what_a_block_takes") {
+            return;
+        }
         assert!(install() && cache_per_thread());
         for asked in (0..GRAIN - 64).step_by(4) {
             // SAFETY: plain use of `malloc` and `calloc`.
@@ -2613,6 +2620,9 @@ mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn a_program_pays_for_all_that_its_blocks_take() {
+        if !is_alone("malloc::tests::a_program_pays_for_all_that_its_blocks_take") {
+            return;
+        }
         assert!(install());
         const TENANT: u32 = 2_000_000_000;
         for asked in [1, 16, 33, 100, 1000] {

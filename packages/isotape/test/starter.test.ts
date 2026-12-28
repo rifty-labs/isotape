@@ -17,7 +17,6 @@ import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { type Asker, Starter } from "../src/starter.ts";
-import { Isotape } from "../src/isotape.ts";
 import type { IsotapeOptions } from "../src/types.ts";
 import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
@@ -967,12 +966,12 @@ test("who asks for memory groups where there can be none hears once why and wher
   assert.equal(said({}), "");
 });
 
-test("the example of docs/api.md for memory groups is a file, and runs also where there can be none", time, async (t) => {
+test("the memory groups example reports the warning even when the run succeeds and Node prints no warnings", time, () => {
   const file = "../examples/memory-groups.ts";
   const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
   assert.ok(read("../../../docs/api.md").includes(`\`\`\`ts\n${read(file)}\`\`\`\n`));
-  const run = t.mock.method(Isotape.prototype, "run");
-  await import(file);
-  const result = await run.mock.calls[0]!.result!;
-  assert.equal(result.status === "ok" && result.value, 42);
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-warnings", file], { cwd: import.meta.dirname, encoding: "utf8" });
+  assert.equal(status, 1, stderr);
+  assert.equal(stdout, "42\n");
+  assert.match(stderr, /Not ready.*ISOTAPE_NO_MEMORY_GROUPS.* Why: /);
 });
