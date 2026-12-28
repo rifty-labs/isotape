@@ -1,10 +1,20 @@
-import { createVm, init, shutdown } from "secure-exec";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createVm, hostDirMount, init, shutdown } from "secure-exec";
 import { z } from "zod";
 import type { Candidate } from "../candidate.ts";
 import { HEAP_MIB } from "../work.ts";
 
 /** One frame to its process does not hold 32 MiB, so bytes go in parts. */
 const PART = 4 * 1024 * 1024;
+
+/** Its docs: "Mount a host directory". A folder with one file, which every VM that needs it sees. */
+function folder(name: string, content: string | Uint8Array): string {
+  const path = mkdtempSync(join(tmpdir(), "secure-exec-"));
+  writeFileSync(join(path, name), content);
+  return path;
+}
 
 /** A host function takes one object, and needs a schema for it. */
 const inputSchema = z.object({ value: z.number().nullable() });
@@ -17,7 +27,7 @@ const inputSchema = z.object({ value: z.number().nullable() });
 export async function open(): Promise<Candidate> {
   await init();
   return {
-    async run({ program, input, host, timeMs }) {
+    async run({ program, input, host, prepared, kept, timeMs }) {
       const functions = Object.entries(host).map(([name, call]) => [
         name,
         {
@@ -34,6 +44,10 @@ export async function open(): Promise<Candidate> {
           if (fillPercent >= 100) reached = `, at its limit ${limit}`;
         },
         defaultSoftware: false,
+        mounts: [
+          ...(prepared !== undefined ? [hostDirMount("/mnt/environment", prepared as string)] : []),
+          ...(kept !== undefined ? [hostDirMount("/mnt/kept", kept as string)] : []),
+        ],
         // It ends a program after 30 seconds of a processor by default. Some have longer here.
         limits: { jsRuntime: { v8HeapLimitMb: HEAP_MIB, cpuTimeLimitMs: Math.max(timeMs, 30_000) } },
         ...(functions.length > 0 && { hostFunctions: { service: Object.fromEntries(functions) } }),
@@ -58,7 +72,15 @@ export async function open(): Promise<Candidate> {
             return input;
           })`;
         }
-        const result = await vm.javascript.evaluate(`(async () => (${program})(${given}, { ${names.join(", ")} }))()`, {
+        if (kept !== undefined) {
+          given = `await import("node:fs").then(({ readFileSync }) => {
+            const all = readFileSync("/mnt/kept/bytes");
+            return new Uint8Array(all.buffer, all.byteOffset, all.length);
+          })`;
+        }
+        // CommonJS, because a library that finds a Node may look for what only such a module has.
+        const environment = prepared === undefined ? "" : 'await import("/mnt/environment/environment.cjs"); ';
+        const result = await vm.javascript.evaluate(`(async () => { ${environment}return (${program})(${given}, { ${names.join(", ")} }); })()`, {
           ...(!(input instanceof Uint8Array) && { inputs: { input: input as null } }),
           timeoutMs: timeMs,
           output: { capture: "stderr" },
@@ -74,6 +96,8 @@ export async function open(): Promise<Candidate> {
         throw error;
       }
     },
+    prepare: async (text) => folder("environment.cjs", text),
+    keep: async (bytes) => folder("bytes", bytes),
     close: shutdown,
   };
 }

@@ -1,5 +1,6 @@
 import type { Report } from "./compare.ts";
 import { type Cell, type Damage, median, type Place } from "./driver.ts";
+import type { Part } from "./work.ts";
 
 const HINT = "hint";
 
@@ -17,12 +18,15 @@ const FIGURES: Readonly<Record<string, string>> = {
   stop: "longest stop of the event loop",
   rate: "rate",
   p99: "99 of 100 are done within",
+  once: "made once, before all programs",
+  first: "until the result",
+  up: "of it, until the service has its own code and begins with the candidate",
 };
 
 /** The middle one of all starts, and the least and the most. */
 function middle(cells: readonly Cell[], figure: string, warning?: string): string {
-  const none = cells.find((cell) => "none" in cell);
-  if (none) return none.none as string;
+  const nones = cells.flatMap((cell) => ("none" in cell ? [String(cell.none)] : []));
+  if (nones.length > 0) return counted([...nones, ...cells.slice(nones.length).map(() => "a figure")]);
   const values = cells.map((cell) => (cell as Record<string, number>)[figure]).filter((value) => value !== undefined);
   if (values.length === 0) return "–";
   const range = `${number(median(values))} (${number(Math.min(...values))}–${number(Math.max(...values))})`;
@@ -58,11 +62,17 @@ const damageRow = (name: string, place: string, all: readonly Damage[], warning?
   counted(all.map(({ neighbour }) => steady(neighbour))),
   counted(all.map(({ service }) => service)),
   counted(all.map(({ next }) => steady(next))),
-  `${number(median(all.map(({ grownMib }) => grownMib)))} (${number(Math.min(...all.map(({ grownMib }) => grownMib)))}–${number(Math.max(...all.map(({ grownMib }) => grownMib)))}) ${HINT}${warning ? `, ${warning}` : ""}`,
+  all.some(({ absent }) => absent) ? "–" : `${number(median(all.map(({ grownMib }) => grownMib)))} (${number(Math.min(...all.map(({ grownMib }) => grownMib)))}–${number(Math.max(...all.map(({ grownMib }) => grownMib)))}) ${HINT}${warning ? `, ${warning}` : ""}`,
 ];
 
 const placeOf = ({ process, filtered, secluded }: Place) =>
   `${process}${filtered ? ", with a filter on system calls" : ""}${secluded ? `${filtered ? " and" : ", with"} namespaces of its own` : ""}`;
+
+const ONLY: Readonly<Record<Part, string>> = {
+  cost: "Only what each costs.",
+  large: "Only what each costs with a large environment and large ready bytes.",
+  protection: "Only what each protects from.",
+};
 
 /** In Markdown, the parts that were taken: a table for each thing that is measured, and one for each hostile program. */
 export function show(report: Report): string {
@@ -97,12 +107,20 @@ Each hostile program ran ${attacks[0]?.alone.length} times with each. Where the 
 
 ${damages.join("\n\n")}
 `;
-  const other =
-    attacks.length === 0
-      ? "**Only what each costs.** What each protects from was not taken in this run.\n\n"
-      : speed.length === 0
-        ? "**Only what each protects from.** What each costs was not taken in this run.\n\n"
-        : "";
+  // Results from before there was a part "large" do not name theirs.
+  const part = report.part ?? (attacks.length === 0 ? "cost" : speed.length === 0 ? "protection" : undefined);
+  const other = part === undefined ? "" : `**${ONLY[part]}** The other parts were not taken in this run.\n\n`;
+  // Older results do not have it.
+  const ways = sides.some(({ environment }) => environment !== undefined)
+    ? `What stands for a prepared environment, and how bytes that the service has ready come to a program:
+
+${table(
+  ["", "a prepared environment", "ready bytes"],
+  sides.map(({ name, environment, readyBytes }) => [name, environment ?? "", readyBytes ?? ""]),
+)}
+
+`
+    : "";
   return `# isotape and others, ${report.at.slice(0, 10)}
 
 ${other}**Every figure here is a ${HINT}, not a measurement to quote**: it was not taken on a quiet machine. The README of
@@ -114,7 +132,7 @@ What each one is, the call that sets its limits, and the documentation it was us
 
 ${table(["", "version", "limits", "documentation"], sides.map(({ name, version, call, docs }) => [name, version, call, docs]))}
 
-Node's documentation says: "The \`node:vm\` module is not a security mechanism. Do not use it to run untrusted code." And
+${ways}Node's documentation says: "The \`node:vm\` module is not a security mechanism. Do not use it to run untrusted code." And
 its SECURITY.md: "Node.js trusts the code it is asked to run." Workers are such code. Both are here to show what they cost
 and what they let through.
 

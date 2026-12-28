@@ -30,8 +30,8 @@ const say = (message) => {
   while (bytes.length > 0) bytes = bytes.subarray(Deno.stdout.writeSync(bytes));
 };
 
-const { program, host, bytes, input } = await line();
-let given = input;
+const { program, host, bytes, input, file } = await line();
+let given = file === undefined ? input : Deno.readFileSync(file);
 if (bytes !== undefined) {
   given = new Uint8Array(bytes);
   given.set(rest);

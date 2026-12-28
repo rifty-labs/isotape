@@ -5,6 +5,7 @@
  * `node service.ts CANDIDATE`
  */
 import { deepStrictEqual } from "node:assert/strict";
+import { randomInt } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -13,6 +14,8 @@ import { type Bytes, type CROWDS, type GREEDY, SMALL, TIME_IS_UP, WAITING, type 
 
 /** What the harness asks for. */
 export type Command =
+  /** Gives what the program gave. */
+  | { readonly once: Work }
   /** `warmUpMs`: one tenant's programs run for so long first. Then so many without a clock, and then with one. */
   | {
       readonly speed: Work;
@@ -26,9 +29,9 @@ export type Command =
   | { readonly greedy: typeof GREEDY; readonly warmUpMs: number }
   /**
    * Starts so many programs, each of another tenant, that wait. `again`: of the tenant that came last. Answers when all of them do, or no more come to it, and
-   * `settleMs` have passed.
+   * `settleMs` have passed. `program` instead of `WAITING`.
    */
-  | { readonly hold: number; readonly again?: true; readonly settleMs: number }
+  | { readonly hold: number; readonly again?: true; readonly program?: Work; readonly settleMs: number }
   /** Lets them end. */
   | { readonly release: true; readonly settleMs: number }
   | { readonly attack: Work };
@@ -40,6 +43,8 @@ export interface Times {
   readonly busy?: readonly number[];
   /** The longest time it did nothing else, in a series of its own. */
   readonly stop?: number;
+  /** What took place once before all programs: `prepare` or `keep`. */
+  readonly once?: number;
 }
 export interface CrowdTimes {
   readonly each: readonly number[];
@@ -67,7 +72,12 @@ export interface AttackResult {
 export interface Held {
   readonly waiting: number;
 }
-export type Answer = Times | CrowdTimes | GreedyTimes | AttackResult | Held | { readonly cannot: string } | { readonly done: true };
+export interface Given {
+  readonly value: unknown;
+  /** When this service had its own code, and nothing of the candidate yet. Milliseconds since 1970. */
+  readonly up: number;
+}
+export type Answer = Given | Times | CrowdTimes | GreedyTimes | AttackResult | Held | { readonly done: true };
 
 /** So long after its limit a program is said not to end. */
 const PATIENCE_MS = 10_000;
@@ -77,6 +87,7 @@ const PATIENCE_MS = 10_000;
  */
 const AFTERWARDS_MS = 17_000;
 
+const up = performance.timeOrigin + performance.now();
 const { open } = (await import(`./candidates/${process.argv[2]}.ts`)) as { open(): Candidate | Promise<Candidate> };
 const candidate = await open();
 
@@ -97,14 +108,36 @@ const HOST: Readonly<Record<string, HostFunction>> = {
   },
 };
 
-const jobOf = (work: Work, tenant: string, prepared?: unknown): Job => ({
+/** What the candidate keeps for all programs of a kind, and what making that took. */
+interface Once {
+  readonly prepared?: unknown;
+  readonly kept?: unknown;
+  readonly ms?: number;
+}
+async function once({ prepared: text, input }: Work): Promise<Once> {
+  const bytes = isBytes(input) && input.ready && candidate.keep ? new Uint8Array(input.bytes).fill(7) : undefined;
+  const started = performance.now();
+  if (text !== undefined) return { prepared: await candidate.prepare(text), ms: performance.now() - started };
+  if (bytes !== undefined) return { kept: await candidate.keep!(bytes), ms: performance.now() - started };
+  return {};
+}
+
+const jobOf = (work: Work, tenant: string, { prepared, kept }: Once = {}): Job => ({
   tenant,
   program: work.program,
-  input: isBytes(work.input) ? new Uint8Array(work.input.bytes).fill(7) : work.input,
+  input: kept !== undefined ? undefined : isBytes(work.input) ? new Uint8Array(work.input.bytes).fill(7) : work.input,
   host: Object.fromEntries(work.host.map((name) => [name, HOST[name]!])),
   prepared,
+  kept,
   timeMs: work.timeMs,
 });
+
+/** The next run of a work: what differs from the last one, and the result that it has to give. */
+function turn({ program, expected, changes }: Work): [{ readonly program: string }, unknown] {
+  if (!changes) return [{ program }, expected];
+  const number = randomInt(2 ** 47);
+  return [{ program: program.replace("TURN", String(number)) }, [number, expected]];
+}
 
 /** Milliseconds up to the result. It is checked, and what the run left is put away, once the clock has stopped. */
 async function time(job: Job, expected: unknown, started = performance.now()): Promise<number> {
@@ -153,17 +186,20 @@ async function timeAmongOthers(job: Job, expected: unknown): Promise<number> {
 let tenants = 0;
 
 /** An engine and a service get faster while they run. In every line they have run for a while. */
-async function warm(job: Job, expected: unknown, ms: number): Promise<void> {
-  for (const begun = performance.now(); performance.now() - begun < ms; await sleep(1)) await time(job, expected);
+async function warm(run: () => Promise<unknown>, ms: number): Promise<void> {
+  for (const begun = performance.now(); performance.now() - begun < ms; await sleep(1)) await run();
 }
 
 async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer> {
   const { speed: work, newTenant, pauseMs, warmUp, warmUpMs, samples } = command;
-  if (work.prepared !== undefined && candidate.prepare === undefined) return { cannot: "has no prepared environment" };
-  const prepared = work.prepared === undefined ? undefined : await candidate.prepare!(work.prepared);
-  const job = jobOf(work, "tenant", prepared);
-  const next = () => time(newTenant ? { ...job, tenant: `tenant-${++tenants}` } : job, work.expected);
-  await warm(job, work.expected, warmUpMs);
+  const made = await once(work);
+  const job = jobOf(work, "tenant", made);
+  const run = (tenant: string) => {
+    const [mine, expected] = turn(work);
+    return time({ ...job, ...mine, tenant }, expected);
+  };
+  const next = () => run(newTenant ? `tenant-${++tenants}` : job.tenant);
+  await warm(() => run(job.tenant), warmUpMs);
   for (let i = 0; i < warmUp; i++) {
     await next();
     await sleep(pauseMs);
@@ -184,7 +220,7 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
       await (pauseMs > 1 ? sleep(pauseMs) : nextEvent());
     }
   });
-  return { each, busy, stop };
+  return { each, busy, stop, ...(made.ms !== undefined && { once: made.ms }) };
 }
 
 /** `atOnce` callers, each of which starts the next program as soon as it has a result. */
@@ -199,7 +235,7 @@ async function crowd({ tenants, atOnce, rounds }: (typeof CROWDS)[number], warmU
     await Promise.all(Array.from({ length: atOnce }, caller));
     return each;
   };
-  await warm(jobs[0]!, SMALL.expected, warmUpMs);
+  await warm(() => time(jobs[0]!, SMALL.expected), warmUpMs);
   await round(tenants);
   const before = performance.eventLoopUtilization();
   const started = performance.now();
@@ -234,7 +270,7 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY, warmUpMs: nu
       }
     }
   };
-  await warm(job, SMALL.expected, warmUpMs);
+  await warm(() => time(job, SMALL.expected), warmUpMs);
   for (let i = 0; i < 20; i++) await run();
   const alone: number[] = [];
   for (let i = 0; i < neighbour; i++) alone.push(await run());
@@ -274,24 +310,28 @@ async function greedy({ programs, work, neighbour }: typeof GREEDY, warmUpMs: nu
   return { alone, beside, refused, loopsRefused };
 }
 
-/** After so long without another call, no more of them are expected. */
-const NO_MORE_MS = 10_000;
+/** After so long without another call, no more of them are expected. Longer where each first runs much code. */
+const noMoreMs = (program: Work) => (program.prepared === undefined ? 10_000 : 60_000);
 
 let tenantsHeld = 0;
 
+/** For the programs that wait. Made for the first of them, and the same for all after that. */
+let heldOnce: Once | undefined;
+
 /** Each time with tenants that have not been there, or once more with the last one. */
-async function hold(count: number, settleMs: number, again = false): Promise<Answer> {
+async function hold(count: number, settleMs: number, program: Work = WAITING, again = false): Promise<Answer> {
+  heldOnce ??= await once(program);
   // The first tenant, so that what a candidate has only once is not counted as one tenant's.
-  for (let i = 0; i < 3; i++) await time(jobOf(SMALL, "tenant"), SMALL.expected);
+  for (let i = 0; i < 3; i++) await time(jobOf(SMALL, "tenant", heldOnce), SMALL.expected);
   waiting = 0;
   let last = performance.now();
   onWaiting = () => (last = performance.now());
   if (again) tenantsHeld--;
-  const mine = Array.from({ length: count }, () => time(jobOf(WAITING, `held-${tenantsHeld++}`), WAITING.expected));
+  const mine = Array.from({ length: count }, () => time(jobOf(program, `held-${tenantsHeld++}`, heldOnce), program.expected));
   held.push(...mine);
   // A candidate can let fewer calls than these be on their way at once. Then no more of them come.
   const arriving = async () => {
-    while (waiting < count && performance.now() - last < NO_MORE_MS) await sleep(20);
+    while (waiting < count && performance.now() - last < noMoreMs(program)) await sleep(20);
   };
   // One that has ended already has failed, and says why. Raced once: each race leaves something behind until they end.
   await Promise.race([Promise.all(mine), arriving()]);
@@ -355,10 +395,11 @@ async function attack(work: Work): Promise<AttackResult> {
 }
 
 function carryOut(command: Command): Promise<Answer> {
+  if ("once" in command) return candidate.run(jobOf(command.once, "once")).then(({ value, after }) => (after?.(), { value, up }));
   if ("speed" in command) return speed(command);
   if ("crowd" in command) return crowd(command.crowd, command.warmUpMs);
   if ("greedy" in command) return greedy(command.greedy, command.warmUpMs);
-  if ("hold" in command) return hold(command.hold, command.settleMs, command.again);
+  if ("hold" in command) return hold(command.hold, command.settleMs, command.program, command.again);
   if ("release" in command) return letGo(command.settleMs);
   return attack(command.attack);
 }

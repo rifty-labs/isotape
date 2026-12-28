@@ -14,7 +14,7 @@ export async function open(): Promise<Candidate> {
   const engine = newVariant(RELEASE_SYNC, { wasmModule: await WebAssembly.compile(await readFile(file)) });
   const modules = new Map<string, Promise<QuickJSWASMModule>>();
   return {
-    async run({ tenant, program, input, host, timeMs }) {
+    async run({ tenant, program, input, host, prepared, timeMs }) {
       let made = modules.get(tenant);
       if (!made) modules.set(tenant, (made = newQuickJSWASMModule(engine)));
       const runtime = (await made).newRuntime();
@@ -46,6 +46,7 @@ export async function open(): Promise<Candidate> {
             ? vm.null
             : vm.newString(JSON.stringify(value)).consume((text) => vm.unwrapResult(vm.callFunction(parse, vm.undefined, text)));
       try {
+        if (prepared !== undefined) vm.unwrapResult(vm.evalCode(prepared as string)).dispose();
         const functions = keep(vm.newObject());
         for (const [name, call] of Object.entries(host)) {
           const made = vm.newFunction(name, (value) => {
@@ -86,6 +87,8 @@ export async function open(): Promise<Candidate> {
         throw error;
       }
     },
+    // Its types have `compileOnly`, and no call that runs what that gives.
+    prepare: async (text) => text,
     close: async () => {},
   };
 }
