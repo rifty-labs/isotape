@@ -19,6 +19,8 @@ export type Whom = "one" | "later" | "all";
 const KILL = 0;
 /** Instead of the descriptor of a file. */
 const NO_FILE = 0xffff_ffff;
+/** Its pipes are closed, after it has ended. For macOS, where the starter gives only some workers pipes with more room. */
+const PIPES_CLOSED = 4;
 const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, number>;
 
 const NAME = "process that starts the workers";
@@ -136,6 +138,9 @@ interface Entry {
   /** Files that keep the place of those that have not. */
   readonly places: number[];
   readonly wantsFile: boolean;
+  /** Of those that have arrived, how many are not closed. */
+  open: number;
+  hasEnded: boolean;
 }
 
 class StarterProcess {
@@ -193,7 +198,7 @@ class StarterProcess {
     // ends the starter and all its workers. So there nothing is asked for that would not fit.
     const places = process.platform === "darwin" ? takePlaces() : [];
     const number = ++this.#last;
-    const entry: Entry = { asker, pid: undefined, pipes: 0, places, wantsFile: file !== undefined };
+    const entry: Entry = { asker, pid: undefined, pipes: 0, places, wantsFile: file !== undefined, open: 0, hasEnded: false };
     this.#askers.set(number, entry);
     this.#order(START[whom], number, file);
     return {
@@ -232,7 +237,7 @@ class StarterProcess {
     order.writeUInt32LE(what, 0);
     order.writeUInt32LE(number, 4);
     order.writeUInt32LE(file, 8);
-    this.#unanswered.set(what === KILL ? -number : number, performance.now());
+    if (what !== PIPES_CLOSED) this.#unanswered.set(what === KILL ? -number : number, performance.now());
     this.#process.stdin!.write(order);
   }
 
@@ -241,10 +246,20 @@ class StarterProcess {
       const entry = this.#askers.get(message.of)!;
       entry.pipes++;
       closeAll(entry.places.splice(0, 1));
+      if (process.platform === "darwin") {
+        entry.open++;
+        socket!.once("close", () => {
+          entry.open--;
+          this.#closed(message.of, entry);
+        });
+      }
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
       const { ended, code, signal, unasked } = message;
-      const { asker, pipes } = this.#take(ended);
+      const entry = this.#take(ended);
+      const { asker, pipes } = entry;
+      entry.hasEnded = true;
+      this.#closed(ended, entry);
       if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message, this.#groups), unasked);
       asker.failed(NO_ROOM, undefined);
     } else if ("total" in message) {
@@ -273,6 +288,12 @@ class StarterProcess {
       const reason = `spawn ${this.#program} ${error}`;
       this.#take(message.refused).asker.failed(error === "EAGAIN" ? `${reason}. ${NO_TASKS}` : reason, undefined);
     }
+  }
+
+  /** What a worker wrote can lie in its pipe after its end, until the pipe is closed here. */
+  #closed(number: number, { open, hasEnded }: Entry): void {
+    if (process.platform !== "darwin" || open > 0 || !hasEnded) return;
+    if (this.takesOrders && this.#process.stdin?.writableEnded === false) this.#order(PIPES_CLOSED, number);
   }
 
   /** Nothing more is heard of it. */

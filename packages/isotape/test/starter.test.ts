@@ -975,3 +975,33 @@ test("the memory groups example reports the warning even when the run succeeds a
   assert.equal(stdout, "42\n");
   assert.match(stderr, /Not ready.*ISOTAPE_NO_MEMORY_GROUPS.* Why: /);
 });
+
+test("a worker that has ended leaves its place for large pipes to another one", { ...time, skip: process.platform !== "darwin" && "only macOS has such places" }, async () => {
+  // Reads nothing, so what its input takes is what the pipe has room for.
+  const starter = new Starter(workerBinary(), script("reads-nothing", "exec sleep 1000"));
+  const clusters = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.ipc.nmbclusters"], { encoding: "utf8" }));
+  // Each takes 512 blocks at the most, and of two thirds of all they get an eighth.
+  const places = Math.floor(clusters / 12 / 512);
+  assert.ok(places > 0);
+  for (let round = 0; round < places + 2; round++) {
+    const pipes: Socket[] = [];
+    const [piped, ended] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const worker = starter.start("one", {
+      started() {},
+      piped: (_name, pipe) => void (pipes.push(pipe.on("error", () => {})) === 3 && piped.resolve()),
+      ended: () => ended.resolve(),
+      failed: (reason) => (piped.reject(new Error(reason)), ended.resolve()),
+    });
+    await piped.promise;
+    const [input] = pipes as [Socket];
+    input.write(new Uint8Array(100_000));
+    const { writeQueueSize } = (input as unknown as { _handle: { writeQueueSize: number } })._handle;
+    assert.equal(writeQueueSize, 0, `round ${round}: the pipe did not take it at once`);
+    worker.kill();
+    await ended.promise;
+    const closed = pipes.map((pipe) => new Promise((done) => pipe.once("close", done)));
+    for (const pipe of pipes) pipe.destroy();
+    await Promise.all(closed);
+  }
+  await starter.close();
+});

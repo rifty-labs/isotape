@@ -20,7 +20,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
 use isotape_protocol::{Kind, write_hello};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
@@ -1857,4 +1856,154 @@ fn many_orders_in_one_write_are_all_followed() {
     for number in 1..=COUNT {
         assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
     }
+}
+
+/// The most bytes that lie unread in a pipe of a worker, if it has room for more than the system gives by itself.
+#[cfg(target_os = "macos")]
+const ROOM: usize = 128 * 1024;
+/// What the system gives by itself.
+#[cfg(target_os = "macos")]
+const LITTLE: usize = 8 * 1024;
+#[cfg(target_os = "macos")]
+const PIPES_CLOSED: u32 = 4;
+
+/// So many workers get pipes with more room: all that these can hold in pieces of 513 bytes, each in a block of 2 KiB, is an eighth
+/// of the blocks. The system keeps two thirds of its memory for sockets in such blocks.
+#[cfg(target_os = "macos")]
+fn most_with_large_pipes() -> u32 {
+    let all = ask("/usr/sbin/sysctl", &["-n", "kern.ipc.nmbclusters"]);
+    let blocks = all.trim().parse::<usize>().unwrap() / 3 * 2;
+    (blocks / 8 / (2 * ROOM.div_ceil(513))) as u32
+}
+
+#[cfg(target_os = "macos")]
+impl Worker {
+    /// How many bytes its input takes while it reads none. The rules of its sandbox, less than 1 KiB, lie there already.
+    fn room(&self) -> usize {
+        let mut input = &self.pipes["stdin"];
+        let mut taken = 0;
+        loop {
+            match input.write(&[7; 1000]) {
+                Ok(some) => taken += some,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return taken,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn assert_room(&self, room: usize) {
+        let taken = self.room();
+        assert!((room - 2048..=room).contains(&taken), "{taken} of {room}");
+    }
+
+    /// Waits until its output holds so many bytes. It never holds more.
+    fn wait_for_output(&self, bytes: usize) {
+        loop {
+            let mut unread: libc::c_int = 0;
+            // SAFETY: the socket is open, and the kernel writes one number, for which there is room.
+            let done = unsafe {
+                libc::ioctl(
+                    self.pipes["stdout"].as_raw_fd(),
+                    libc::FIONREAD,
+                    &raw mut unread,
+                )
+            };
+            assert_eq!(done, 0, "{}", io::Error::last_os_error());
+            assert!(unread as usize <= bytes, "{unread} of {bytes}");
+            if unread as usize == bytes {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// What a hostile worker can hold of the memory that all sockets of the machine share is bounded by this.
+#[cfg(target_os = "macos")]
+#[test]
+fn only_so_many_workers_get_pipes_with_more_room_and_a_place_is_free_when_the_pipes_are_closed() {
+    let most = most_with_large_pipes();
+    assert!(most > 0);
+    // Writes until its output is full, and reads nothing.
+    let mut starter = Starter::new(YES);
+    let mut workers: Vec<_> = (1..=most).map(|number| starter.start(number)).collect();
+    for worker in &workers {
+        worker.assert_room(ROOM);
+        worker.wait_for_output(ROOM);
+    }
+    let little = starter.start(most + 1);
+    little.assert_room(LITTLE);
+    little.wait_for_output(LITTLE);
+
+    // The process is gone, but not what it wrote.
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+    starter.start(most + 2).assert_room(LITTLE);
+
+    drop(workers.remove(0));
+    starter.order(PIPES_CLOSED, 1);
+    starter.start(most + 3).assert_room(ROOM);
+    starter.start(most + 4).assert_room(LITTLE);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_worker_that_lives_does_not_give_its_place_back() {
+    let mut starter = Starter::new(YES);
+    let _worker = starter.start(1);
+    starter.order(PIPES_CLOSED, 1);
+    starter.assert_refuses("worker 1 has not ended");
+}
+
+/// With the room that the system gives by itself each write takes 8 KiB at most, so there are 4096 or more, and the event loop
+/// of the service has to come round for nearly each.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_long_input_goes_to_a_worker_in_few_writes() {
+    const SHARED_BYTES: u16 = 7;
+    let mut starter = Starter::new(WORKER);
+    let mut worker = starter.start(1);
+    worker.greets();
+    let body = vec![7; 32 << 20];
+    let mut writes = 0;
+    let mut send = |mut rest: &[u8]| {
+        let input = &worker.pipes["stdin"];
+        while !rest.is_empty() {
+            match (&*input).write(rest) {
+                Ok(some) => {
+                    writes += 1;
+                    rest = &rest[some..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pipe = libc::pollfd {
+                        fd: input.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: `pipe` is one valid entry. The next write finds out whatever ended the wait.
+                    unsafe { libc::poll(&raw mut pipe, 1, -1) };
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    // Each frame in one piece, as Node writes it.
+    let hello = Kind::Hello
+        .frames(0, &write_hello())
+        .map(whole)
+        .collect::<Vec<_>>();
+    let long = isotape_protocol::frames(SHARED_BYTES, 1, &body).map(whole);
+    hello.into_iter().chain(long).for_each(|frame| send(&frame));
+    // The worker reads a frame in two reads, and each can make room for one write more.
+    assert!((513..2500).contains(&writes), "{writes} writes");
+    // It has read all of it, and found nothing wrong.
+    drop(worker.pipes.remove("stdin"));
+    assert_eq!(starter.line(), r#"{"ended":1,"code":0,"signal":null}"#);
+}
+
+#[cfg(target_os = "macos")]
+fn whole(frame: isotape_protocol::Frame<'_>) -> Vec<u8> {
+    [&frame.header, frame.payload].concat()
 }

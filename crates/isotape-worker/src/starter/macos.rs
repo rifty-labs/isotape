@@ -31,6 +31,11 @@ pub fn most_memory() -> io::Result<u64> {
     Ok(bytes / 2)
 }
 
+/// What the machine has for what lies in all its sockets, in units of 2 KiB.
+pub fn socket_memory() -> io::Result<c_int> {
+    number(c"kern.ipc.nmbclusters")
+}
+
 /// Groups with limits of their own, for workers: there are none here. docs/memory.md says so.
 pub enum WorkerGroups {}
 
