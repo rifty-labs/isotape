@@ -150,7 +150,8 @@ export const speedMeasure = (speed: Speed): Measure => ({
       ...(busy && { busy: median(busy) }),
       ...(stop !== undefined && { stop }),
       ...(speed.atLeast !== undefined && { count: each.length }),
-      ...(once !== undefined && { once, cold }),
+      ...(once !== undefined && { once }),
+      ...(cold !== undefined && { cold }),
     };
   },
 });
@@ -451,9 +452,10 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped, n
 
   const peak = new Peak(service.pid, TOO_MUCH_MIB);
   // No hostile program ends its process like this. A machine without memory does it, and that is no outcome. isotape says
-  // "ended with signal", secure-exec "exited with signal", the harness "ended:".
+  // "ended with signal", secure-exec "exited with signal", the harness "ended:",
+  // and `run` gives the code of a shell: 128 and the number of the signal.
   const refuseOutside = (how: string) => {
-    if (/\b(ended|exited)(:| with signal) SIG(KILL|TERM)\b/.test(how) && !peak.tooMuch) {
+    if (/\b(ended|exited)(:| with signal) SIG(KILL|TERM)\b|\bworker exited before completion with code (137|143)\b/.test(how) && !peak.tooMuch) {
       throw new Error(`Something outside ended a process, most likely for want of memory. Free some and start again. ${how}`);
     }
   };

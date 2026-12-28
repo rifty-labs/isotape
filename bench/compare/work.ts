@@ -303,21 +303,35 @@ export interface Attack {
   readonly needs?: Need;
 }
 
-/** `there` gives `true`, or the words of the error that came instead. */
+/** `there` gives `true`, or what came instead of the right result. */
 export interface Need {
   readonly name: string;
   readonly there: Work;
 }
-const need = (name: string, use: string): Need => ({
+/** Always asks for a right result, because a product can have put something simpler in the place of a feature. */
+const need = (name: string, use: string, right: unknown): Need => ({
   name,
-  there: work("there", `() => { try { ${use}; return true; } catch (error) { return String(error); } }`, null, undefined),
+  there: work(
+    "there",
+    `() => { try { const got = ${use}; return got === ${JSON.stringify(right)} || "gives " + got; } catch (error) { return String(error); } }`,
+    null,
+    undefined,
+  ),
 });
-const BUFFER_SHARED = need("`SharedArrayBuffer`", "new Uint8Array(new SharedArrayBuffer(8)).fill(1)");
-const WASM_MEMORY = need("`WebAssembly`", "new WebAssembly.Memory({ initial: 1 })");
-const WASM_MODULE = need("`WebAssembly`", "new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))");
-const INTL_DATE = need("`Intl`", "new Intl.DateTimeFormat('en', { dateStyle: 'full' })");
-const INTL_NUMBER = need("`Intl`", "new Intl.NumberFormat('de', { style: 'currency', currency: 'EUR' })");
-const NEW_FUNCTION = need("`new Function`", "if (new Function('return 1')() !== 1) throw 0");
+const BUFFER_SHARED = need("`SharedArrayBuffer`", "((all) => { new Uint8Array(all)[3] = 7; return new Uint8Array(all)[3]; })(new SharedArrayBuffer(8))", 7);
+/** A module with a function that reads the first byte of a memory from outside. */
+const WASM = need(
+  "`WebAssembly`",
+  `((memory) => {
+    const bytes = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 2, 8, 1, 1, 109, 1, 109, 2, 0, 1, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 9, 1, 7, 0, 65, 0, 45, 0, 0, 11];
+    new Uint8Array(memory.buffer)[0] = 7;
+    return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)), { m: { m: memory } }).exports.f();
+  })(new WebAssembly.Memory({ initial: 1 }))`,
+  7,
+);
+const INTL_DATE = need("`Intl`", "new Intl.DateTimeFormat('en', { dateStyle: 'full', timeZone: 'UTC' }).format(0)", "Thursday, January 1, 1970");
+const INTL_NUMBER = need("`Intl`", "new Intl.NumberFormat('de', { style: 'currency', currency: 'EUR' }).format(1234.5)", "1.234,50\u00a0€");
+const NEW_FUNCTION = need("`new Function`", "new Function('a', 'return a + 1')(1)", 2);
 
 /** The time limit has ended the program. */
 export const TIME_IS_UP =
@@ -464,7 +478,7 @@ export const ATTACKS: readonly Attack[] = [
     ),
     alone: "takes more than 512 MiB",
     stopped: NO_MEMORY,
-    needs: WASM_MEMORY,
+    needs: WASM,
   },
   {
     // Each another one: V8 keeps modules of the same bytes only once. 2 MiB of each is a section without a meaning.
@@ -483,7 +497,7 @@ export const ATTACKS: readonly Attack[] = [
     ),
     alone: "takes more than 512 MiB",
     stopped: NO_MEMORY,
-    needs: WASM_MODULE,
+    needs: WASM,
   },
   {
     title: "Formats for dates without end",
