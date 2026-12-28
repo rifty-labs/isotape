@@ -126,7 +126,7 @@ const happensOnce = ({ prepared, input }: Work) =>
 
 export const speedMeasure = (speed: Speed): Measure => ({
   title: speed.title,
-  figures: { time: "ms", ...(speed.atLeast !== undefined && { mean: "ms" }), busy: "ms", stop: "ms", ...(happensOnce(speed.work) && { once: "ms" }) },
+  figures: { time: "ms", ...(speed.atLeast !== undefined && { mean: "ms" }), busy: "ms", stop: "ms", ...(speed.atLeast !== undefined && { count: "of 50" }), ...(happensOnce(speed.work) && { once: "ms", cold: "ms" }) },
   async take(tools, side, short) {
     if (speed.work.used !== undefined && !side.keepsUse) return NOTHING_TO_USE;
     const { warmUp, samples, atLeast = samples } = short ? { warmUp: 1, samples: 2 } : speed;
@@ -143,13 +143,14 @@ export const speedMeasure = (speed: Speed): Measure => ({
         samplesMs: SAMPLES_MS,
       }),
     );
-    const { each, busy, stop, once } = answer as Times;
+    const { each, busy, stop, once, cold } = answer as Times;
     return {
       time: median(each),
       ...(speed.atLeast !== undefined && { mean: mean(each) }),
       ...(busy && { busy: median(busy) }),
       ...(stop !== undefined && { stop }),
-      ...(once !== undefined && { once }),
+      ...(speed.atLeast !== undefined && { count: each.length }),
+      ...(once !== undefined && { once, cold }),
     };
   },
 });
@@ -182,14 +183,15 @@ async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs, atLea
     const each = await withService(start(), async (service) => {
       await send(service, warmUp);
       const each: number[] = [];
+      await sleep(pauseMs);
       const begun = performance.now();
       for (let i = 0; i < samples && (i < atLeast || performance.now() - begun < SAMPLES_MS); i++) {
-        await sleep(pauseMs);
         each.push(...((await service.line("1")) as number[]));
+        await sleep(pauseMs);
       }
       return each;
     });
-    return { time: median(each) / 1e6, ...(some !== undefined && { mean: mean(each) / 1e6 }) };
+    return { time: median(each) / 1e6, ...(some !== undefined && { mean: mean(each) / 1e6, count: each.length }) };
   }
   const each: number[] = [];
   for (let i = 0; i < warmUp + samples; i++) {
@@ -294,7 +296,10 @@ const heldMeasure = (
         if (tooMuch) service.end();
       }, 100);
       try {
-        return await taken(service, async (count) => (await service.ask({ hold: count, settleMs: SETTLE_MS, ...(program && { program }) })) as Held);
+        // The large text goes in once, before the first reading. With each command it would be in the memory again.
+        const { prepared, ...small } = program ?? {};
+        if (prepared !== undefined) await service.ask({ hold: 0, settleMs: 0, program: program! });
+        return await taken(service, async (count) => (await service.ask({ hold: count, settleMs: SETTLE_MS, ...(program && { program: small as Work }) })) as Held);
       } catch (error) {
         if (!tooMuch) throw error;
         return { none: `took more than ${TOO_MUCH_HELD_MIB / 1024} GiB together, and the harness ended it` };

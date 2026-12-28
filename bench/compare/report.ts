@@ -16,6 +16,8 @@ const FIGURES: Readonly<Record<string, string>> = {
   time: "time",
   busy: "event loop at work, for each program",
   mean: "the same on average",
+  count: "programs that count",
+  cold: "the first program after that, in a service that has run none",
   stop: "longest stop of the event loop",
   rate: "rate",
   p99: "99 of 100 are done within",

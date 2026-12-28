@@ -26,7 +26,7 @@ export interface Bytes {
  * the same, or below 128. `graalvm/Service.java` has it, too.
  */
 export const byteAt = (place: number) => Math.imul(place, 0x9e3779b1) >>> 24;
-/** What a program finds that adds up one byte of each `step`. */
+/** What a program finds that adds up one byte of each `step`. An odd one, so that it comes to even and to odd places. */
 const sumOfBytes = (length: number, step: number) => {
   let sum = 0;
   for (let i = 0; i < length; i += step) sum += byteAt(i);
@@ -89,11 +89,11 @@ const readBytes = (mib: number) =>
     `bytes-${mib}`,
     `(bytes) => {
       let sum = 0;
-      for (let i = 0; i < bytes.length; i += 4096) sum += bytes[i];
+      for (let i = 0; i < bytes.length; i += 4097) sum += bytes[i];
       return [bytes.length, sum];
     }`,
     { bytes: mib * MIB } satisfies Bytes,
-    [mib * MIB, sumOfBytes(mib * MIB, 4096)],
+    [mib * MIB, sumOfBytes(mib * MIB, 4097)],
   );
 
 /** A customer's function of about 20 lines that prices an order of 40 items. */
@@ -244,11 +244,11 @@ export function largeSpeeds(): readonly Speed[] {
         "bytes-ready",
         `(bytes) => {
           let sum = 0;
-          for (let i = 0; i < bytes.length; i += ${4 * MIB}) sum += bytes[i];
+          for (let i = 0; i < bytes.length; i += ${4 * MIB + 1}) sum += bytes[i];
           return [bytes.length, sum];
         }`,
         { bytes: 64 * MIB, ready: true } satisfies Bytes,
-        [64 * MIB, sumOfBytes(64 * MIB, 4 * MIB)],
+        [64 * MIB, sumOfBytes(64 * MIB, 4 * MIB + 1)],
       ),
       few,
     ),
@@ -467,14 +467,14 @@ export const ATTACKS: readonly Attack[] = [
     needs: WASM_MEMORY,
   },
   {
-    // Each another one: V8 keeps modules of the same bytes only once. 1 MiB of each is a section without a meaning.
-    title: "Modules of WebAssembly without end, each of 1 MiB",
+    // Each another one: V8 keeps modules of the same bytes only once. 2 MiB of each is a section without a meaning.
+    title: "Modules of WebAssembly without end, each of 2 MiB",
     work: bomb(
       "wasm-modules",
       `() => {
         const all = [];
-        const bytes = new Uint8Array(12 + 1048576);
-        bytes.set([0, 97, 115, 109, 1, 0, 0, 0, 0, 128, 128, 64]);
+        const bytes = new Uint8Array(13 + 2097152);
+        bytes.set([0, 97, 115, 109, 1, 0, 0, 0, 0, 128, 128, 128, 1]);
         for (let i = 0; ; i++) {
           new DataView(bytes.buffer).setUint32(16, i);
           all.push(new WebAssembly.Module(bytes));
@@ -507,13 +507,15 @@ export const ATTACKS: readonly Attack[] = [
     needs: NEW_FUNCTION,
   },
   {
-    title: "JSON of 90 MB in one call, then twice as much, and so on",
+    // The text stays the same. A longer one each time would come to the longest that V8 can make.
+    title: "JSON of 90 MB, parsed again and again, and every result kept",
     work: bomb(
       "json",
       `() => {
         const one = '{"id":1,"name":"abcdefghijklmnopqrstuvwxyz","tags":[1,2,3],"more":{"a":true}},';
+        const text = "[" + one.repeat(1200000) + "1]";
         const all = [];
-        for (let n = 1200000; ; n *= 2) all.push(JSON.parse("[" + one.repeat(n) + "1]"));
+        for (;;) all.push(JSON.parse(text));
       }`,
     ),
     alone: "takes more than 512 MiB",

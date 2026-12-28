@@ -48,6 +48,8 @@ export interface Times {
   readonly stop?: number;
   /** What took place once before all programs: `prepare` or `keep`. */
   readonly once?: number;
+  /** After that, the first program that this service ran at all. */
+  readonly cold?: number;
 }
 export interface CrowdTimes {
   readonly each: readonly number[];
@@ -207,6 +209,7 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
     return time({ ...job, ...mine, tenant }, expected);
   };
   const next = () => run(newTenant ? `tenant-${++tenants}` : job.tenant);
+  const cold = made.ms === undefined ? undefined : await run(job.tenant);
   await warm(() => run(job.tenant), warmUpMs);
   for (let i = 0; i < warmUp; i++) {
     await next();
@@ -229,7 +232,7 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
       await (pauseMs > 1 ? sleep(pauseMs) : nextEvent());
     }
   });
-  return { each, busy, stop, ...(made.ms !== undefined && { once: made.ms }) };
+  return { each, busy, stop, ...(made.ms !== undefined && { once: made.ms, cold: cold! }) };
 }
 
 /** `atOnce` callers, each of which starts the next program as soon as it has a result. */
@@ -348,10 +351,9 @@ async function hold(count: number, settleMs: number, program: Work = WAITING, ag
   };
   // One that has ended already has failed, and says why. Raced once: each race leaves something behind until they end.
   await Promise.race([Promise.all(mine), arriving()]);
-  const arrived = waiting;
   await sleep(settleMs);
   globalThis.gc?.();
-  return { waiting: arrived };
+  return { waiting };
 }
 let held: Promise<unknown>[] = [];
 

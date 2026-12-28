@@ -127,7 +127,7 @@ export const sides = (commit: string): readonly Side[] => {
       call: `\`run({ limits: { memoryLimitBytes: ${BYTES}, timeoutMs, cpuTimeoutMs } })\``,
       docs: readme("run"),
       environment: "the code is compiled and runs for each program, as a module (`moduleLoader`)",
-      readyBytes: "copied for each program, in parts of 2 MiB from a host function",
+      readyBytes: "copied for each program from a host function, in parts of 2 MiB that are cut once",
     },
     {
       name: "secure-exec",
@@ -149,7 +149,7 @@ export const sides = (commit: string): readonly Side[] => {
       process: "the service's process",
       call: `\`sandbox.MaxHeapMemory=${HEAP_MIB}MB\`, \`sandbox.MaxCPUTime\`, for a tenant \`engine.MaxIsolateMemory=1024MB\``,
       docs: "[guide to sandboxing](https://github.com/oracle/graal/blob/vm-25.6.5.1/docs/security/polyglot-sandbox.md)",
-      environment: "the code runs for each program, compiled once for each tenant (`Source` and engine kept)",
+      environment: "the code runs for each program; what is compiled of it is kept for each tenant (`Source` and engine kept)",
       readyBytes: "copied for each program, as texts of 4 MiB",
       warmUpMs: 20_000,
     },

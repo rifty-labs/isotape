@@ -257,13 +257,16 @@ public final class Service {
     JsonObject work = command.getAsJsonObject("speed");
     var answer = new JsonObject();
     Once once = Once.of(work);
-    if (once != null) answer.addProperty("once", once.ms);
     boolean newTenant = command.get("newTenant").getAsBoolean();
     long pauseMs = command.get("pauseMs").getAsLong();
     int warmUp = command.get("warmUp").getAsInt();
     int samples = command.get("samples").getAsInt();
     int atLeast = command.get("atLeast").getAsInt();
     long samplesNs = command.get("samplesMs").getAsLong() * 1_000_000;
+    if (once != null) {
+      answer.addProperty("once", once.ms);
+      answer.addProperty("cold", turn(work, "tenant", once));
+    }
     warm(() -> turn(work, "tenant", once), command);
     var each = new ArrayList<Double>();
     long begun = 0;
