@@ -6,7 +6,7 @@ const environment = await isotape.prepare({
   trustedCode: `
     const escape = (text) => text.replace(/[&<]/g, (c) => (c === '&' ? '&amp;' : '&lt;'));
     globalThis.render = (template, values) =>
-      template.replace(/[$]([a-z]+)/g, (_, name) => escape(String(values[name])));
+      template.replace(/[$][a-z]+/g, (found) => escape(String(values[found.slice(1)])));
 
     // Once, with invented values: now both functions are compiled in what every run starts from.
     render('Hello $name', { name: 'A & B' });
