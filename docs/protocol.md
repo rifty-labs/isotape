@@ -584,7 +584,8 @@ gives two sockets of a new worker room for 128 KiB before anything else has them
 - *The bound.* So not every worker gets it, only as many at a time as can hold an eighth of that memory together in the worst case, going by
   its blocks of 2 KiB and `kern.ipc.nmbclusters`: 10 on a Mac with 8 GB, 21 with 16, 42 with 32 or more. The others keep 8 KiB, and are only
   slower. With the default options and all workers hostile that makes at most a quarter of these blocks for one `Isotape`, also while
-  setups run, and less than half for two. With 8 KiB for all it was up to 12 and 24 %. Each `Isotape` has a starter and an eighth of its own. If the system does not say how much there is, nobody gets it.
+  setups run, and less than half for two. With 8 KiB for all it was up to 12 and 24 %. The eighth is for each
+  `Isotape`, because each has a starter of its own: several on one small Mac add up. If the system does not say how much there is, nobody gets it.
 - *Who gets it.* The first ones, and no place moves to another worker. A place is free again when the process has ended and the service
   has closed its ends of the pipes, which it says with order 5: until then what the worker wrote can still lie there. An order 5 for a worker
   that has not ended ends the starter.
