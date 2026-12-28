@@ -4,7 +4,7 @@ description: "Manager mode: threads do the work, this chat leads each PR through
 disable-model-invocation: true
 ---
 
-Version 1 ([`VERSIONS.md`](VERSIONS.md): where it comes from, when to bump).
+Version 2 ([`VERSIONS.md`](VERSIONS.md): where it comes from, when to bump).
 
 You manage. Threads do the work, subagents the research. The measure is the value the user
 gets: judge the product, not the records. Look often, keep your context small.
@@ -27,8 +27,8 @@ gets: judge the product, not the records. Look often, keep your context small.
 
 ## Rounds
 
-- Before launch, log your forecast: rounds, findings. Over 3 rounds: cut the PR smaller.
-- After every round the review thread sends a few lines and goes on: confirmed findings, how
+- Before launch, log your forecast: rounds, findings. A forecast over 3 rounds: cut the PR smaller.
+- After every round the review thread sends a few lines and goes on, unless a design decision is pending: confirmed findings, how
   many in its own fixes, a class that came back, CI, rounds left.
 - A converging review halves its findings each round.
 
@@ -37,7 +37,7 @@ gets: judge the product, not the records. Look often, keep your context small.
 | Signal | What you do |
 |---|---|
 | Findings did not halve, or the forecast is passed | Read the diff and the findings yourself. Name the cause before another round; change the design, the scope or the proof if it lies there |
-| A class came back | One chokepoint that removes the class, not another patch |
+| A class came back, a blocker in a fix from an earlier round, an honest program worse off than on `main`, or three rounds each with a new confirmed blocker | The review stands still until you have decided on the design: one chokepoint that removes the class, a smaller promise in the docs, or "right, go on". Another design gets a size at which you ask again |
 | `main` red, the same PR red again, a thread far over its time | Read the logs and messages yourself. Fix the cause where it arises: brief, skill, CI |
 | A red no diff explains | An issue with the run link and the cause as far as read; never a re-run into green |
 | A claim you merge on or bring to the user | Check it at the source |
