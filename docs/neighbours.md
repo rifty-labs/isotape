@@ -563,9 +563,26 @@ it forgotten while its pieces are open.
 - **V8 has far more open than programs need:** the tenant that has wasted more than all others together. A large module that fills its pieces does not count.
 
 A program can take long to make an instance, and others go on meanwhile. What the modules of other tenants need in that time is not
-counted as its waste, if their programs are still there when the call returns. But V8 does not say who has opened a piece. So what a program has
-filled that came and went in that time is counted for the call too, and so is what others waste in that time and what other programs of the same
-tenant need. And if another tenant makes a large module just then, some of its own waste may not be counted.
+counted as its waste, as long as none of their programs ends meanwhile. But V8 does not say who has opened a piece. So what others waste
+in that time is counted for the call too, and so is what other programs of the same tenant need. And if another tenant makes a large module just
+then, some of its own waste may not be counted.
+
+**In three cases isotape counts too much.** By chance they are rare, but a hostile tenant can try again and again:
+
+- **Programs of other tenants end while a call goes on.** isotape compares only what the others need before the call and after it. So what they have
+  opened meanwhile can be counted as waste of the call, but never more than the call could have opened itself.
+- **One piece too many.** Both numbers are rounded up to whole pieces. So a call can be charged with one piece that another tenant needed.
+- **A program ends just when isotape looks whether the process is worn out.** What it needed is in the sum no more, but its pieces stay open until the
+  next full collection. If these are more than the 64 to spare, the process counts as worn out though nothing is wrong with it, and names the
+  tenant that has wasted more than all others together, even if that is a single piece.
+
+**The worst for a tenant that has done nothing:** in `'shared-process'` it is named, and until the old process is gone each new run of it gets a process
+of its own. isotape ends no run for it and refuses no module. But each of these runs compiles its program anew, so one that only just fits can reach its limit:
+see "What an honest tenant can lose by it" below. In the default placement only the first run in the new process does.
+
+**Why it stays so.** Whatever isotape forgave a call as another tenant's, a hostile one could use to hide its waste. We tried it for the one piece: 70 calls
+that wasted one each, beside tiny programs under a second name, were charged with none. And pieces that a program has just left look like wasted ones. So
+where it can, isotape counts too much rather than too little.
 
 A module that failed needs no place, so what V8 has opened for it is wasted. **If no tenant has more than all others together, the process names
 nobody,** and is only replaced.
