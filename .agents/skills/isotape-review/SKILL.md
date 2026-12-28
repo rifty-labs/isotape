@@ -85,8 +85,12 @@ Recurrence across rounds decides how big the fix is:
 
 - A class seen for the first time: the smallest fix. Delete or narrow before adding a flag,
   guard, lock or helper.
-- A class an earlier round fixed comes back: the design is likely wrong one level up. Weigh a
-  change that removes the class (a contract, a seam, a structure) and tell the manager.
+- **Stop and look at the design** before the next fix when a class an earlier round fixed comes
+  back, a blocker sits in your own fix, or an honest program is worse off than on `main`. The
+  design is likely wrong one level up, often a rule that guesses what V8 or the kernel does not
+  say. Send the manager one page: what `main` promises today; what the simplest limit, or an
+  honest sentence in the docs, would cost; what the rule has to guess. The next round waits for
+  the answer: another design, or "the design is right, go on".
 
 Before the next round, cut what review added and no longer needs.
 
