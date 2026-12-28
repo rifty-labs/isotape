@@ -36,7 +36,7 @@ for (const [name, value] of [["prepared-environment", "12.50 EUR"], ["called-onc
 // "Call once what programs will use" in docs/api.md stands on this.
 test("what the setup has called is in the state with its code", time, async (t) => {
   const { isotape } = open(t);
-  // The text of the function is in the state either way, and is shorter than its code.
+  // The text of the function is in the state either way.
   const body = Array.from({ length: 10_000 }, (_, n) => `x=x*${n}+1;`).join("");
   const bytesAfter = async (call: string) =>
     stateOf(await isotape.prepare({ trustedCode: `globalThis.long = (x) => { if (x) return x; ${body} };\n${call}` }))!.bytes.length;
