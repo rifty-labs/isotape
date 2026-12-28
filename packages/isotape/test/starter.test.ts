@@ -976,7 +976,7 @@ test("the memory groups example reports the warning even when the run succeeds a
   assert.match(stderr, /Not ready.*ISOTAPE_NO_MEMORY_GROUPS.* Why: /);
 });
 
-test("a worker that has ended leaves its place for large pipes to another one", { ...time, skip: process.platform !== "darwin" && "only macOS has such places" }, async () => {
+test("a worker that has ended leaves its place for large pipes to another one", { ...time, skip: process.platform !== "darwin" && "only macOS has such places" }, async (t) => {
   // Reads nothing, so what its input takes is what the pipe has room for.
   const starter = new Starter(workerBinary(), script("reads-nothing", "exec sleep 1000"));
   const clusters = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.ipc.nmbclusters"], { encoding: "utf8" }));
@@ -985,13 +985,20 @@ test("a worker that has ended leaves its place for large pipes to another one", 
   assert.ok(places > 0);
   for (let round = 0; round < places + 2; round++) {
     const pipes: Socket[] = [];
+    // From the start: a pipe closes by itself when the worker ends.
+    const closed: Promise<void>[] = [];
     const [piped, ended] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const worker = starter.start("one", {
       started() {},
-      piped: (_name, pipe) => void (pipes.push(pipe.on("error", () => {})) === 3 && piped.resolve()),
+      piped(_name, pipe) {
+        closed.push(new Promise((done) => pipe.once("close", () => done())));
+        if (pipes.push(pipe.on("error", () => {})) === 3) piped.resolve();
+      },
       ended: () => ended.resolve(),
       failed: (reason) => (piped.reject(new Error(reason)), ended.resolve()),
     });
+    t.after(() => worker.kill());
+    worker.keepsService(true);
     await piped.promise;
     const [input] = pipes as [Socket];
     input.write(new Uint8Array(100_000));
@@ -999,7 +1006,6 @@ test("a worker that has ended leaves its place for large pipes to another one", 
     assert.equal(writeQueueSize, 0, `round ${round}: the pipe did not take it at once`);
     worker.kill();
     await ended.promise;
-    const closed = pipes.map((pipe) => new Promise((done) => pipe.once("close", done)));
     for (const pipe of pipes) pipe.destroy();
     await Promise.all(closed);
   }
