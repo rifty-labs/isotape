@@ -360,7 +360,8 @@ time is over, about twice in eleven minutes at the most, and under new names aga
   its `cpuMs` and `wallMs`. Its texts, prepared states and shared bytes are sent anew. It never waits for a process
   because of this, and no run is lost for it.
 - *It can happen to a tenant that means no harm.* A program with a large full heap can need more than the second it has
-  to stop, and so can any program on a machine with too few processors. It can also be the doing of others: a program
+  to stop, and so can any program on a machine with too few processors, or one that stands still for a second just then,
+  such as a paused container: the second is real time. It can also be the doing of others: a program
   that has to stop can [get its turn too late](memory.md#why-did-a-run-end-with-lost) beside others that collect
   garbage. **A hostile tenant can bring that about.** With enough programs at work it takes the processors that a
   program of its neighbour needs to stop in time. Then the neighbour is separated, and the hostile tenant is not, so it
