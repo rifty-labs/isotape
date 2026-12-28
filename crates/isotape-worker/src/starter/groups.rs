@@ -74,6 +74,9 @@ const READINGS: u32 = 4;
 
 /// What the kernel keeps at least of the name of a file that is open: a socket takes 1100 bytes, a file on a disk 1300.
 const BYTES_OF_OPEN: u64 = 1280;
+/// Even if every Linux process number were in the group, each with seven digits and a newline, the list would be shorter.
+/// A group that keeps changing may give the same number more than once.
+const PROCESS_LIST_BOUND: usize = (4 * 1024 * 1024) * 8;
 /// So old may be what is known of the files that the service has open, or so many times as old as it took to ask all its processes.
 const OPEN_FOR: Duration = Duration::from_millis(100);
 const OPEN_FOR_TIMES: u32 = 20;
@@ -557,6 +560,34 @@ impl Again {
             self.room.resize(self.room.len() * 2, 0);
         }
     }
+
+    /// The kernel may give only a page of a list, even with room for more. Read until it gives nothing.
+    /// Never take a piece of the last process number for another one.
+    fn read_all(&mut self, bound: usize) -> io::Result<&str> {
+        let mut length = 0;
+        while length < bound {
+            if length == self.room.len() {
+                let more = length.min(bound - length);
+                self.room
+                    .try_reserve_exact(more)
+                    .map_err(io::Error::other)?;
+                self.room.resize(length + more, 0);
+            }
+            let end = self.room.len().min(bound);
+            let more = self
+                .file
+                .read_at(&mut self.room[length..end], length as u64)?;
+            if more == 0 {
+                let all = &self.room[..length];
+                if !all.is_empty() && !all.ends_with(b"\n") {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                return str::from_utf8(all).map_err(io::Error::other);
+            }
+            length += more;
+        }
+        Err(io::ErrorKind::FileTooLarge.into())
+    }
 }
 
 impl Layout {
@@ -784,7 +815,7 @@ impl Layout {
             let about = status_in(&Path::new("/proc").join(process)).ok()?;
             line(&about, "FDSize")?.parse::<u64>().ok()
         };
-        let bytes = match self.beside.read() {
+        let bytes = match self.beside.read_all(PROCESS_LIST_BOUND) {
             // One that has just ended has none.
             Ok(all) => all.lines().filter_map(files).sum::<u64>() * BYTES_OF_OPEN,
             // Then all names count as those of open files.
@@ -1549,6 +1580,49 @@ fn remove(folder: BorrowedFd<'_>, name: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Like cgroup.procs, smaps gives whole records a page at a time. Each mapping has many lines,
+    /// so the list goes on after a short read even in a group with only this process.
+    #[test]
+    fn a_long_list_is_read_to_its_end() {
+        let mut list = Again::open(Path::new("/proc/self/smaps")).unwrap();
+        list.room.resize(128 * 1024, 0);
+        // Ordinary readings still stop at the first short read.
+        let first = list.read().unwrap().len();
+        assert!(first < list.room.len());
+        assert_eq!(list.file.read_at(&mut [0], first as u64).unwrap(), 1);
+        for _ in 0..2 {
+            let all = list.read_all(PROCESS_LIST_BOUND).unwrap();
+            assert!(all.len() > first);
+            assert!(all.contains("[stack]"));
+        }
+    }
+
+    #[test]
+    fn only_a_complete_list_counts() {
+        let path = std::env::temp_dir().join(format!("isotape-procs-{}", std::process::id()));
+        let file = File::create_new(&path).unwrap();
+        let mut list = Again::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let replace = |text: &[u8]| {
+            file.set_len(0).unwrap();
+            file.write_all_at(text, 0).unwrap();
+        };
+        list.room.truncate(4);
+        replace(b"12\n345\n6\n");
+        assert!(list.read_all(8).is_err());
+        assert_eq!(list.read_all(16).unwrap(), "12\n345\n6\n");
+        replace(b"12\n34");
+        assert!(list.read_all(16).is_err());
+        replace(b"12\n\xff\n");
+        assert!(list.read_all(16).is_err());
+        replace(b"7\n");
+        assert_eq!(list.read_all(16).unwrap(), "7\n");
+        replace(b"");
+        assert_eq!(list.read_all(16).unwrap(), "");
+        let mut directory = Again::open(Path::new("/proc")).unwrap();
+        assert!(directory.read_all(PROCESS_LIST_BOUND).is_err());
+    }
 
     #[test]
     fn a_process_is_known_by_more_than_its_number() {

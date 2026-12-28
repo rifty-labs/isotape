@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/rifty-labs/isotape/main/docs/isotape.png" width="112" height="112" alt="V8 with a V made of blue electrical tape and a chrome 8">
+</p>
+
 # isotape
 
 > **This API is being built.** There is no package to install. The examples below run from this
@@ -181,6 +185,7 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
 - A turn starts from the prepared state without running the setup again, so a fresh start costs little.
 - When your service starts again it runs the setup again, unless you give `new Isotape` a
   [`cacheDirectory`](docs/api.md#keep-it-for-the-next-start).
+- For a growing binary history, [have each turn return only the new bytes](packages/isotape/examples/agent-history.ts).
 
 ## Bring a runtime of your own
 
@@ -260,10 +265,12 @@ the system then ends a worker process first, and your service usually goes on, i
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
-- **Think about [`memoryGroups: true`](docs/memory.md#a-memory-group-for-each-worker-process).** It gives each worker process a memory group below that limit. Then
-  a full one costs worker processes and, unless it takes very much at once itself, not your service. [In some cases](docs/memory.md#when-can-a-group-end-a-process-that-would-go-on-without) it
+- **Think about [`memoryGroups: true`](docs/memory.md#a-memory-group-for-each-worker-process).** It asks Linux to limit each worker and all workers
+  together. This reduces the risk of losing your service, though it can still end if it grows quickly. [In some cases](docs/memory.md#when-can-a-group-end-a-process-that-would-go-on-without) it
   ends a process that would go on without, so it is off by default. It needs `Delegate=yes` in the systemd unit, beside `MemoryMax=` and `MemorySwapMax=0`, or
-  `--security-opt writable-cgroups=true` for Docker from version 28 on, with the same number for `--memory` and `--memory-swap`. If something is missing the warning `ISOTAPE_NO_MEMORY_GROUPS` says what.
+  `--security-opt writable-cgroups=true` for Docker from version 28 on, with the same number for `--memory` and `--memory-swap`. [Listen for
+  `ISOTAPE_NO_MEMORY_GROUPS`](docs/api.md#a-limit-around-your-service) before the first run or setup and
+  [check the limits](docs/memory.md#how-do-you-know-and-what-can-you-change) while workers run.
 - **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
 - **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In
@@ -275,6 +282,9 @@ the system then ends a worker process first, and your service usually goes on, i
   Kubernetes 1.32 on.
 - **Look for the warning `ISOTAPE_MEMORY_NOT_WATCHED`** on the error output of your service. It says that a safeguard cannot
   work on your system, or not fully, and why.
+- **With `'shared-process'`, set `vm.max_map_count` to 1048576 or more.** With less, hostile programs of one tenant can end the process with
+  the runs of all others in it, and the warning `ISOTAPE_FEW_MAPPINGS` says so. [How, and why that
+  many](docs/memory.md#how-many-mappings-can-a-process-have).
 
 On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
 [When memory runs out](docs/api.md#when-memory-runs-out).
