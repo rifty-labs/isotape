@@ -994,10 +994,11 @@ times as slowly as they went. So with breaks it can be more, and whoever stays w
 time can be past it for the rest, for as long as it likes.
 
 **All this is for one process, and a tenant can have several, one after the other or at the same time.** A process that
-takes no more runs goes on with those it has, and the tenant's next run gets a new one, with 12 seconds of its own. So a
-tenant can have one process after the other above its bound. isotape does not add up what the processes of a tenant
-take. What holds them together is [a limit around your service](api.md#a-limit-around-your-service). It counts your
-service and the processes of all tenants as one, and does not know whose they are.
+takes no more runs goes on with those it has, and the tenant's next run goes elsewhere. Each new process starts with 12
+seconds of its own. So a tenant can have one process after the other above its bound. isotape does not add up what the
+processes of a tenant take. What holds them together is [a limit around your
+service](api.md#a-limit-around-your-service). It counts your service and the processes of all tenants as one, and does
+not know whose they are.
 
 **One case has no such bound: a process that has no program at all again and again.** isotape does not look at the
 memory of a process while no program runs there. If that time is short, it counts as what the next look finds. After

@@ -218,12 +218,14 @@ keep them in a file: they differ between versions of macOS, and whoever could wr
 
 ## 2026-12-28 The time past the bound of a process comes back
 
-Manager, on a probe by the author. A process may be past its bound for 12 seconds while programs in it are ending, and used-up time comes back
-four times as slowly as it went. So a tenant that stays within the bound for four fifths of the time can be past it for the rest,
-again and again. The simpler rule was tried: the time counts for the life of the process, and when it is used up the
-process takes no more runs. That closes the gap in one process, and ends an honest program: a cache with gaps
-between its blocks that fits while another run is there, because each run raises the bound. On a real worker with a low bound it went on through
-all 52 rounds with today's rule. With the other one the process took no more runs after 50, so the bound stayed low, and the cache ended with `process-memory`. Giving those
-that stay the 12 seconds once more changes nothing, for nobody is about to give back memory. The gap and this
-cache are the same rhythm, so no rule that only counts time can tell them apart. The price: the gap stays, and docs/memory.md names it. A new
-process would open it again anyway, so what bounds a tenant over several is the limit around the service. A test in `process.rs` has the cache.
+Manager, on a probe by the author. A process may be past its bound for 12 seconds while programs in it are ending, and
+used-up time comes back four times as slowly as it went. So a tenant that stays within the bound for four fifths of the
+time can be past it for the rest, again and again. The simpler rule was tried: the time counts for the life of the
+process, and when it is used up the process takes no more runs. That closes the gap in one process, and ends an honest
+program: a cache with gaps between its blocks that fits while another run is there, because each run raises the bound.
+On a real worker with a low bound it went on through all 52 rounds with today's rule. With the other one the process
+took no more runs after 50 rounds, so the bound stayed low, and the cache ended with `process-memory`. Giving those that
+stay the 12 seconds once more changes nothing, for nobody is about to give back memory. The gap and this cache are the
+same rhythm, so no rule that only counts time can tell them apart. The price: the gap stays, and docs/memory.md names
+it. A new process would open it again anyway, so what bounds a tenant over several is the limit around the service. A
+test in `process.rs` has the cache.

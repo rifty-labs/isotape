@@ -1101,30 +1101,25 @@ mod tests {
         const ALONE: isize = 416 * MIB.cast_signed();
         const WITH_ANOTHER: isize = 672 * MIB.cast_signed();
         let (mut bound, start) = (bound(), Instant::now());
-        let (mut now, mut past) = (start, Duration::ZERO);
-        // If the process takes no more, the others go elsewhere: the bound stays low, and nobody is there to wait for.
-        let mut takes_runs = true;
+        let (mut last, mut now, mut past) = (start, start, Duration::ZERO);
         while now < start + 100 * PATIENCE {
             let is_pause = (now - start).as_millis() % 1640 >= 1400;
-            let (may_have, leaves) = match (takes_runs, is_pause) {
-                (true, false) => (WITH_ANOTHER, Nobody),
-                (true, true) => (ALONE, Ended),
-                (false, _) => (ALONE, Nobody),
+            let (may_have, leaves) = if is_pause {
+                (ALONE, Ended)
+            } else {
+                (WITH_ANOTHER, Nobody)
             };
             let found = Found {
                 excess: HELD - may_have,
                 held: HELD,
             };
-            let (step, next) = bound.step(found, leaves, false, now);
-            assert!(
-                matches!(step, Step::Nothing | Step::NoMore),
-                "{step:?} after {past:?} past the bound"
-            );
-            takes_runs &= step != Step::NoMore;
+            // As `step` does: each look counts for the time since the last one.
             if found.excess > 0 {
-                past += next - now;
+                past += now - last;
             }
-            now = next;
+            let (step, next) = bound.step(found, leaves, false, now);
+            assert_eq!(step, Step::Nothing, "after {past:?} past the bound");
+            (last, now) = (now, next);
         }
         assert!(past > 5 * PATIENCE, "{past:?}");
     }
