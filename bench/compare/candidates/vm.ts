@@ -7,7 +7,7 @@ import type { Candidate } from "../candidate.ts";
  * `DONT_CONTEXTIFY`: a context whose global object is an ordinary one, without what Node puts between it and the service.
  */
 export function open(): Candidate {
-  /** `null`: seen once. A text that never comes again is not kept. */
+  /** `null`: seen once. Of a text that never comes again only the text is kept. */
   const scripts = new Map<string, Script | null>();
   return {
     async run({ program, input, host, prepared, timeMs }) {

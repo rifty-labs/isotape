@@ -39,7 +39,8 @@ export function memory(pid: number): number {
 }
 
 /**
- * MiB of program files in memory, each page once: Linux divides a page among those that have it (`Pss_File`). A process
+ * MiB of program files in memory, each page about once: Linux divides a page among all that have it (`Pss_File`), also
+ * outside the service. A process
  * that protects itself, as isotape's worker does, does not let that be read. Of those the largest of each program counts,
  * which is only about right: its processes need not have the same pages in memory.
  */

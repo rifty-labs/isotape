@@ -33,7 +33,7 @@ export interface Report {
   readonly node: string;
   readonly starts: number;
   readonly sides: readonly { readonly name: string; readonly version: string; readonly call: string; readonly docs: string; readonly environment?: string; readonly readyBytes?: string; readonly warning?: string | undefined }[];
-  /** Empty if only the other part was taken. */
+  /** Empty if only other parts were taken. */
   readonly speed: readonly {
     readonly title: string;
     readonly figures: Readonly<Record<string, string>>;
@@ -41,7 +41,7 @@ export interface Report {
     readonly cells: readonly (readonly Cell[])[];
   }[];
   readonly places: readonly Place[];
-  /** Empty if only the other part was taken. */
+  /** Empty if only other parts were taken. */
   readonly attacks: readonly {
     readonly title: string;
     /** Without any protection, one for each time. */

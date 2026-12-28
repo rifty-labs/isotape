@@ -12,11 +12,23 @@ import { HEAP_MIB } from "../work.ts";
  */
 interface Environment {
   readonly text: string;
-  readonly cachedData: ivm.ExternalCopy<ArrayBuffer> | undefined;
+  readonly cachedData: ivm.ExternalCopy<ArrayBuffer>;
+}
+
+/** Its types leave these two out, and its README has them. */
+type Script = ivm.Script & { readonly cachedData?: ivm.ExternalCopy<ArrayBuffer>; readonly cachedDataRejected?: boolean };
+
+function produced({ cachedData }: Script): ivm.ExternalCopy<ArrayBuffer> {
+  if (cachedData === undefined) throw new Error("isolated-vm gave no cached data");
+  return cachedData;
+}
+/** Else V8 would compile the text again, and nobody would see it. */
+function taken(script: Script): void {
+  if (script.cachedDataRejected) throw new Error("V8 did not take what it had compiled before");
 }
 
 export function open(): Candidate {
-  /** `null`: seen once. Making the data takes time, too, and a text that never comes again has nothing of it. */
+  /** `null`: seen once. Making the data takes time, too, and a text that never comes again has nothing of it. Its text stays here. */
   const cache = new Map<string, ivm.ExternalCopy<ArrayBuffer> | null>();
   return {
     async run({ program, input, host, prepared, kept, timeMs }) {
@@ -36,7 +48,8 @@ export function open(): Candidate {
         if (prepared !== undefined) {
           // In a thread: so much text would stop the event loop for longer than the example's one line.
           const { text, cachedData } = prepared as Environment;
-          const script = await isolate.compileScript(text, cachedData && { cachedData });
+          const script: Script = await isolate.compileScript(text, { cachedData });
+          taken(script);
           await script.run(context, { release: true });
         }
         if (kept !== undefined) context.global.setSync("input", (kept as ivm.ExternalCopy<Uint8Array>).copyInto());
@@ -59,13 +72,13 @@ export function open(): Candidate {
 
         const text = `(${program})(input, ${names.length > 0 ? "host" : "{}"})`;
         const cachedData = cache.get(text);
-        // Its types leave `cachedData` out.
-        const script: ivm.Script & { cachedData?: ivm.ExternalCopy<ArrayBuffer> } = isolate.compileScriptSync(
+        const script: Script = isolate.compileScriptSync(
           text,
           cachedData === null ? { produceCachedData: true } : cachedData && { cachedData },
         );
         if (cachedData === undefined) cache.set(text, null);
-        else if (cachedData === null && script.cachedData !== undefined) cache.set(text, script.cachedData);
+        else if (cachedData === null) cache.set(text, produced(script));
+        else taken(script);
         const value: unknown = await script.run(context, { timeout: timeMs, promise: true, copy: true });
         return { value, after };
       } catch (error) {
@@ -75,10 +88,10 @@ export function open(): Candidate {
     },
     async prepare(text): Promise<Environment> {
       const isolate = new ivm.Isolate({ memoryLimit: HEAP_MIB });
-      // Its types leave `cachedData` out, here too.
-      const script: ivm.Script & { cachedData?: ivm.ExternalCopy<ArrayBuffer> } = await isolate.compileScript(text, { produceCachedData: true });
+      const script: Script = await isolate.compileScript(text, { produceCachedData: true });
+      const cachedData = produced(script);
       isolate.dispose();
-      return { text, cachedData: script.cachedData };
+      return { text, cachedData };
     },
     // The README: "SharedArrayBuffers will simply copy a reference to the existing memory". So nothing is copied for a
     // program, and each sees what the others write there.

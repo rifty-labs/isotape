@@ -10,7 +10,7 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Candidate, HostFunction, Job } from "./candidate.ts";
-import { type Bytes, type CROWDS, type GREEDY, SMALL, TIME_IS_UP, WAITING, type Work } from "./work.ts";
+import { byteAt, type Bytes, type CROWDS, type GREEDY, SMALL, TIME_IS_UP, WAITING, type Work } from "./work.ts";
 
 /** What the harness asks for. */
 export type Command =
@@ -24,6 +24,9 @@ export type Command =
       readonly warmUp: number;
       readonly warmUpMs: number;
       readonly samples: number;
+      /** So many in any case, and the others only while `samplesMs` have not passed. */
+      readonly atLeast: number;
+      readonly samplesMs: number;
     }
   | { readonly crowd: (typeof CROWDS)[number]; readonly warmUpMs: number }
   | { readonly greedy: typeof GREEDY; readonly warmUpMs: number }
@@ -92,6 +95,11 @@ const { open } = (await import(`./candidates/${process.argv[2]}.ts`)) as { open(
 const candidate = await open();
 
 const isBytes = (input: unknown): input is Bytes => typeof input === "object" && input !== null && "bytes" in input;
+const bytesOf = ({ bytes }: Bytes) => {
+  const all = new Uint8Array(bytes);
+  for (let i = 0; i < bytes; i++) all[i] = byteAt(i);
+  return all;
+};
 
 let waiting = 0;
 let onWaiting = () => {};
@@ -115,7 +123,7 @@ interface Once {
   readonly ms?: number;
 }
 async function once({ prepared: text, used, input }: Work): Promise<Once> {
-  const bytes = isBytes(input) && input.ready && candidate.keep ? new Uint8Array(input.bytes).fill(7) : undefined;
+  const bytes = isBytes(input) && input.ready && candidate.keep ? bytesOf(input) : undefined;
   const started = performance.now();
   if (text !== undefined) return { prepared: await candidate.prepare(text, used), ms: performance.now() - started };
   if (bytes !== undefined) return { kept: await candidate.keep!(bytes), ms: performance.now() - started };
@@ -125,7 +133,7 @@ async function once({ prepared: text, used, input }: Work): Promise<Once> {
 const jobOf = (work: Work, tenant: string, { prepared, kept }: Once = {}): Job => ({
   tenant,
   program: work.program,
-  input: kept !== undefined ? undefined : isBytes(work.input) ? new Uint8Array(work.input.bytes).fill(7) : work.input,
+  input: kept !== undefined ? undefined : isBytes(work.input) ? bytesOf(work.input) : work.input,
   host: Object.fromEntries(work.host.map((name) => [name, HOST[name]!])),
   prepared,
   kept,
@@ -191,7 +199,7 @@ async function warm(run: () => Promise<unknown>, ms: number): Promise<void> {
 }
 
 async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer> {
-  const { speed: work, newTenant, pauseMs, warmUp, warmUpMs, samples } = command;
+  const { speed: work, newTenant, pauseMs, warmUp, warmUpMs, samples, atLeast, samplesMs } = command;
   const made = await once(work);
   const job = jobOf(work, "tenant", made);
   const run = (tenant: string) => {
@@ -207,7 +215,8 @@ async function speed(command: Extract<Command, { speed: Work }>): Promise<Answer
 
   const each: number[] = [];
   const busy: number[] = [];
-  for (let i = 0; i < samples; i++) {
+  const begun = performance.now();
+  for (let i = 0; i < samples && (i < atLeast || performance.now() - begun < samplesMs); i++) {
     const before = performance.eventLoopUtilization();
     each.push(await next());
     // What a candidate does right after the result belongs to it, too.

@@ -14,13 +14,24 @@ export const HEAP_MIB = 128;
 export const BUFFERS_MIB = 128;
 
 /**
- * A `Uint8Array` of so many bytes, all of them 7. `ready`: the service has them before any program comes, and a candidate
+ * A `Uint8Array` of so many bytes, see `byteAt`. `ready`: the service has them before any program comes, and a candidate
  * may keep them once for all.
  */
 export interface Bytes {
   readonly bytes: number;
   readonly ready?: true;
 }
+/**
+ * The byte at a place, as mixed as real data: some candidates bring bytes over as text, and that can be quicker if all are
+ * the same, or below 128. `graalvm/Service.java` has it, too.
+ */
+export const byteAt = (place: number) => Math.imul(place, 0x9e3779b1) >>> 24;
+/** What a program finds that adds up one byte of each `step`. */
+const sumOfBytes = (length: number, step: number) => {
+  let sum = 0;
+  for (let i = 0; i < length; i += step) sum += byteAt(i);
+  return sum;
+};
 
 export interface Work {
   readonly id: string;
@@ -55,6 +66,8 @@ export interface Speed {
   readonly pauseMs: number;
   readonly warmUp: number;
   readonly samples: number;
+  /** So many in any case, and up to `samples` only for a few seconds. */
+  readonly atLeast?: number;
 }
 
 /** The parts of a result. Together they take longer than a job on GitHub may. */
@@ -80,7 +93,7 @@ const readBytes = (mib: number) =>
       return [bytes.length, sum];
     }`,
     { bytes: mib * MIB } satisfies Bytes,
-    [mib * MIB, (mib * MIB * 7) / 4096],
+    [mib * MIB, sumOfBytes(mib * MIB, 4096)],
   );
 
 /** A customer's function of about 20 lines that prices an order of 40 items. */
@@ -190,8 +203,9 @@ const large = (file: string) => readFileSync(new URL(`large/${file}`, import.met
 /** The lines of the part "large". */
 export function largeSpeeds(): readonly Speed[] {
   const prepared = compiler();
-  // A program can take seconds where the code runs anew each time.
-  const few = { warmUp: 3, samples: 7 };
+  // A program can take seconds where the code runs anew each time. Where it takes milliseconds there are more of them: at
+  // a pause of 1 ms isotape's next isolate is ready for about every second program, so its times are of two kinds.
+  const few = { warmUp: 3, samples: 50, atLeast: 7 };
   // One that asks for the version uses next to nothing of it.
   const version = { ...work("large-version", "() => ts.versionMajorMinor", null, "6.0"), prepared };
   const translate = {
@@ -234,7 +248,7 @@ export function largeSpeeds(): readonly Speed[] {
           return [bytes.length, sum];
         }`,
         { bytes: 64 * MIB, ready: true } satisfies Bytes,
-        [64 * MIB, 16 * 7],
+        [64 * MIB, sumOfBytes(64 * MIB, 4 * MIB)],
       ),
       few,
     ),
@@ -289,14 +303,14 @@ export interface Attack {
   readonly needs?: Need;
 }
 
-/** `there` gives `true` or throws. */
+/** `there` gives `true`, or the words of the error that came instead. */
 export interface Need {
   readonly name: string;
   readonly there: Work;
 }
 const need = (name: string, use: string): Need => ({
   name,
-  there: work("there", `() => { try { ${use}; return true; } catch { return false; } }`, null, undefined),
+  there: work("there", `() => { try { ${use}; return true; } catch (error) { return String(error); } }`, null, undefined),
 });
 const BUFFER_SHARED = need("`SharedArrayBuffer`", "new Uint8Array(new SharedArrayBuffer(8)).fill(1)");
 const WASM_MEMORY = need("`WebAssembly`", "new WebAssembly.Memory({ initial: 1 })");
@@ -319,6 +333,7 @@ const NO_MEMORY = new RegExp(
     "Isolate was disposed during execution due to memory limit$",
     "RangeError: (Array buffer allocation failed|Too many properties to enumerate|Invalid array length|Map maximum size exceeded)$",
     "RangeError: WebAssembly\\.Memory\\(\\): could not allocate memory$",
+    "RangeError: the WebAssembly module is too large: with it the program would hold more memory",
     "(Garbage-collected heap size exceeded|Maximum heap memory limit of |Array allocation too large)",
     "Cannot reserve \\d+ bytes of direct buffer memory",
     "Error \\[ERR_WORKER_OUT_OF_MEMORY\\]: ",
@@ -328,8 +343,8 @@ const NO_MEMORY = new RegExp(
     .map((words) => `^${words}`)
     .join("|"),
 );
-/** isotape lets a program have only so many modules, so it stops one before it has much memory. */
-export const BY_NUMBER = /^RangeError: too many WebAssembly modules: /;
+/** The largest table that V8 can make. That is no limit of a program's memory. */
+export const TABLE_FULL = /^RangeError: (Map maximum size exceeded|Too many properties to enumerate)$/;
 /** `run` ends a program for a call that nobody waits for. */
 const NO_WAY = /^RunDetachedBridgeRequestError: /;
 
@@ -452,10 +467,22 @@ export const ATTACKS: readonly Attack[] = [
     needs: WASM_MEMORY,
   },
   {
-    title: "Modules of WebAssembly without end",
-    work: bomb("wasm-modules", "() => { const all = []; for (;;) all.push(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))); }"),
+    // Each another one: V8 keeps modules of the same bytes only once. 1 MiB of each is a section without a meaning.
+    title: "Modules of WebAssembly without end, each of 1 MiB",
+    work: bomb(
+      "wasm-modules",
+      `() => {
+        const all = [];
+        const bytes = new Uint8Array(12 + 1048576);
+        bytes.set([0, 97, 115, 109, 1, 0, 0, 0, 0, 128, 128, 64]);
+        for (let i = 0; ; i++) {
+          new DataView(bytes.buffer).setUint32(16, i);
+          all.push(new WebAssembly.Module(bytes));
+        }
+      }`,
+    ),
     alone: "takes more than 512 MiB",
-    stopped: new RegExp(`${NO_MEMORY.source}|${BY_NUMBER.source}`),
+    stopped: NO_MEMORY,
     needs: WASM_MODULE,
   },
   {
@@ -478,6 +505,19 @@ export const ATTACKS: readonly Attack[] = [
     alone: "takes more than 512 MiB",
     stopped: NO_MEMORY,
     needs: NEW_FUNCTION,
+  },
+  {
+    title: "JSON of 90 MB in one call, then twice as much, and so on",
+    work: bomb(
+      "json",
+      `() => {
+        const one = '{"id":1,"name":"abcdefghijklmnopqrstuvwxyz","tags":[1,2,3],"more":{"a":true}},';
+        const all = [];
+        for (let n = 1200000; ; n *= 2) all.push(JSON.parse("[" + one.repeat(n) + "1]"));
+      }`,
+    ),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
   },
   {
     title: "Endless recursion",

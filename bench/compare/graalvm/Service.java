@@ -9,9 +9,9 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +42,9 @@ import org.graalvm.polyglot.proxy.ProxyExecutable;
  * of things. A Java service has no event loop. The caller of a program is a thread, and the program runs in it.
  */
 public final class Service {
+  /** When this service had its own code, and nothing of GraalVM yet: before `GLUE`. Milliseconds since 1970. */
+  static final long up = System.currentTimeMillis();
+
   // ---- The candidate -------------------------------------------------------------------------------------------------
 
   /** Of a tenant. "Guest code of different trust domains has to be separated at the Polyglot engine level." */
@@ -60,7 +63,7 @@ public final class Service {
 
   /**
    * `UNTRUSTED` lets no lists, maps or buffers of the host through, so but for numbers values cross as JSON text,
-   * and bytes as texts with a character for each byte. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
+   * and bytes as texts with a character for every two: with one for each it is slower if they are not all below 128. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
    */
   static final Source GLUE = Source.create("js", """
       (program, text, size, part, names, call, done, failed) => {
@@ -74,12 +77,13 @@ public final class Service {
         try {
           let input;
           if (size > 0) {
-            input = new Uint8Array(size);
-            for (let at = 0; at < size; ) {
-              const text = part(at);
-              for (let i = 0; i < text.length; i++) input[at + i] = text.charCodeAt(i);
+            const pairs = new Uint16Array(size / 2);
+            for (let at = 0; at < pairs.length; ) {
+              const text = part(2 * at);
+              for (let i = 0; i < text.length; i++) pairs[at + i] = text.charCodeAt(i);
               at += text.length;
             }
+            input = new Uint8Array(pairs.buffer);
           } else input = JSON.parse(text);
           Promise.resolve(program(input, host)).then((value) => done(JSON.stringify(value) ?? "null"), fail);
         } catch (error) {
@@ -92,7 +96,7 @@ public final class Service {
    * executing contexts, the application must ensure that the Source object is continually referenced."
    */
   static final Map<String, Source> PROGRAMS = new ConcurrentHashMap<>();
-  /** Seen once. A text that never comes again is not kept, nor what GraalVM compiles of it. */
+  /** Seen once. Of a text that never comes again only the text is kept, not what GraalVM compiles of it. */
   static final Set<String> SEEN = ConcurrentHashMap.newKeySet();
 
   static Source sourceOf(String program) {
@@ -128,9 +132,12 @@ public final class Service {
   static final int PART = 4 * 1024 * 1024;
 
   static List<String> parts(byte[] bytes) {
+    if (bytes.length % 2 != 0) throw new IllegalArgumentException("an odd number of bytes");
     var parts = new ArrayList<String>();
     for (int at = 0; at < bytes.length; at += PART) {
-      parts.add(new String(bytes, at, Math.min(PART, bytes.length - at), StandardCharsets.ISO_8859_1));
+      var pairs = new char[Math.min(PART, bytes.length - at) / 2];
+      ByteBuffer.wrap(bytes, at, 2 * pairs.length).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer().get(pairs);
+      parts.add(new String(pairs));
     }
     return parts;
   }
@@ -255,9 +262,13 @@ public final class Service {
     long pauseMs = command.get("pauseMs").getAsLong();
     int warmUp = command.get("warmUp").getAsInt();
     int samples = command.get("samples").getAsInt();
+    int atLeast = command.get("atLeast").getAsInt();
+    long samplesNs = command.get("samplesMs").getAsLong() * 1_000_000;
     warm(() -> turn(work, "tenant", once), command);
     var each = new ArrayList<Double>();
-    for (int i = 0; each.size() < samples; i++) {
+    long begun = 0;
+    for (int i = 0; each.size() < samples && (each.size() < atLeast || System.nanoTime() - begun < samplesNs); i++) {
+      if (i == warmUp) begun = System.nanoTime();
       double elapsed = turn(work, newTenant ? "tenant-" + i : "tenant", once);
       if (i >= warmUp) each.add(elapsed);
       Thread.sleep(pauseMs);
@@ -462,9 +473,6 @@ public final class Service {
     return answer;
   }
 
-  /** When this service had its own code, and nothing of GraalVM yet. Milliseconds since 1970. */
-  static long up;
-
   static JsonObject carryOut(JsonObject command) throws Exception {
     if (command.has("once")) return once(command.getAsJsonObject("once"));
     if (command.has("speed")) return speed(command);
@@ -476,7 +484,6 @@ public final class Service {
   }
 
   public static void main(String[] arguments) throws Exception {
-    up = System.currentTimeMillis();
     var lines = new BufferedReader(new InputStreamReader(System.in));
     // First what `work.ts` has, so that nothing of it is written down twice.
     Work.take(JsonParser.parseString(lines.readLine()).getAsJsonObject());
@@ -538,7 +545,8 @@ public final class Service {
     static byte[] bytes(JsonElement input) {
       return BYTES.computeIfAbsent(input.getAsJsonObject().get("bytes").getAsInt(), length -> {
         var bytes = new byte[length];
-        Arrays.fill(bytes, (byte) 7);
+        // As `byteAt` in `work.ts`.
+        for (int i = 0; i < length; i++) bytes[i] = (byte) ((i * 0x9e3779b1) >>> 24);
         return bytes;
       });
     }

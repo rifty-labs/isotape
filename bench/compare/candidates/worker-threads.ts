@@ -62,7 +62,7 @@ export const open = (): Candidate => ({
       });
       worker.on("error", reject);
     }),
-  // Node's docs: workers can share memory "by sharing `SharedArrayBuffer` instances". Each sees what the others write there.
+  // Node's docs: workers can share memory by "sharing `SharedArrayBuffer` instances". Each sees what the others write there.
   keep: async (bytes) => shared(bytes),
   close: async () => {},
 });

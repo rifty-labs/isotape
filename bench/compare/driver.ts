@@ -13,7 +13,7 @@ import { end, files, filtered, memory, Peak, secluded, tree } from "./processes.
 import type { Answer, AttackResult, Command, CrowdTimes, Given, GreedyTimes, Held, Times } from "./service.ts";
 import { CACHE, HERE, ROOT, serviceEnvironment, type Tools } from "./setup.ts";
 import type { Side } from "./sides.ts";
-import { type Attack, BY_NUMBER, CROWDS, GREEDY, HEAP_MIB, HELD, HOLDING, largeSpeeds, largeWaiting, type Part, runsBare, SMALL, type Speed, SPEEDS, TIME_IS_UP, WAITING, type Work } from "./work.ts";
+import { type Attack, CROWDS, GREEDY, HEAP_MIB, HELD, HOLDING, largeSpeeds, largeWaiting, type Part, runsBare, SMALL, type Speed, SPEEDS, TABLE_FULL, TIME_IS_UP, WAITING, type Work } from "./work.ts";
 
 /** Figures by name, or why there are none. */
 export type Cell = { readonly [figure: string]: number } | { readonly none: string };
@@ -110,10 +110,14 @@ export function quantile(values: readonly number[], part: number): number {
   return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * part) - 1)]!;
 }
 export const median = (values: readonly number[]) => quantile(values, 0.5);
+const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
 
 const NO_SERVICE = { none: "the baseline has no service" };
 
 const NOTHING_TO_USE = { none: "as in the line without the call: the code runs for each program" };
+
+/** So long there are more samples than `atLeast`. */
+const SAMPLES_MS = 5_000;
 
 const warmUpMs = (side: Side, short: boolean) => (short ? 0 : (side.warmUpMs ?? 5_000));
 
@@ -122,11 +126,11 @@ const happensOnce = ({ prepared, input }: Work) =>
 
 export const speedMeasure = (speed: Speed): Measure => ({
   title: speed.title,
-  figures: { time: "ms", busy: "ms", stop: "ms", ...(happensOnce(speed.work) && { once: "ms" }) },
+  figures: { time: "ms", ...(speed.atLeast !== undefined && { mean: "ms" }), busy: "ms", stop: "ms", ...(happensOnce(speed.work) && { once: "ms" }) },
   async take(tools, side, short) {
     if (speed.work.used !== undefined && !side.keepsUse) return NOTHING_TO_USE;
-    const { warmUp, samples } = short ? { warmUp: 1, samples: 2 } : speed;
-    if (side.candidate === undefined) return bare(tools, speed, warmUp, samples);
+    const { warmUp, samples, atLeast = samples } = short ? { warmUp: 1, samples: 2 } : speed;
+    if (side.candidate === undefined) return bare(tools, speed, warmUp, samples, atLeast);
     const answer = await withService(Service.of(tools, side), (service) =>
       service.ask({
         speed: speed.work,
@@ -135,11 +139,14 @@ export const speedMeasure = (speed: Speed): Measure => ({
         warmUp,
         warmUpMs: warmUpMs(side, short),
         samples,
+        atLeast,
+        samplesMs: SAMPLES_MS,
       }),
     );
     const { each, busy, stop, once } = answer as Times;
     return {
       time: median(each),
+      ...(speed.atLeast !== undefined && { mean: mean(each) }),
       ...(busy && { busy: median(busy) }),
       ...(stop !== undefined && { stop }),
       ...(once !== undefined && { once }),
@@ -148,7 +155,7 @@ export const speedMeasure = (speed: Speed): Measure => ({
 });
 
 /** Asks the baseline of `bench/`; `bench/src/engine/mod.rs` says how. The input is a part of the program's text. */
-async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs }: Speed, warmUp: number, samples: number): Promise<Cell> {
+async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs, atLeast: some }: Speed, warmUp: number, samples: number, atLeast = samples): Promise<Cell> {
   if (!runsBare(work)) return NO_SERVICE;
   // Its text stays the same. It is compiled anew for each run, as a new one is.
   const program = work.changes ? work.program.replace("TURN", "1") : work.program;
@@ -175,13 +182,14 @@ async function bare(tools: Tools, { work, newTenant, bareIsReady, pauseMs }: Spe
     const each = await withService(start(), async (service) => {
       await send(service, warmUp);
       const each: number[] = [];
-      for (let i = 0; i < samples; i++) {
+      const begun = performance.now();
+      for (let i = 0; i < samples && (i < atLeast || performance.now() - begun < SAMPLES_MS); i++) {
         await sleep(pauseMs);
         each.push(...((await service.line("1")) as number[]));
       }
       return each;
     });
-    return { time: median(each) / 1e6 };
+    return { time: median(each) / 1e6, ...(some !== undefined && { mean: mean(each) / 1e6 }) };
   }
   const each: number[] = [];
   for (let i = 0; i < warmUp + samples; i++) {
@@ -326,18 +334,21 @@ const memoryMeasure = (title: string, program?: Work): Measure =>
 /** Not a difference: all that the service has. */
 const totalMeasure: Measure = heldMeasure(
   `Memory of the whole service, ${HELD} tenants with a program that waits and holds 100,000 objects`,
-  { "all its processes": "MiB", "the same before these programs": "MiB", "program files besides, each page once": "MiB, about", [CAME]: `of ${HELD}` },
+  { "all its processes": "MiB", "the same before these programs": "MiB", "program files besides, each page about once": "MiB", [CAME]: `of ${HELD}` },
   HOLDING,
   async (service, hold) => {
     await hold(0);
     const before = memory(service.pid);
     const { waiting } = await hold(HELD);
-    return {
+    const cell = {
       "all its processes": memory(service.pid),
       "the same before these programs": before,
-      "program files besides, each page once": files(service.pid),
+      "program files besides, each page about once": files(service.pid),
       [CAME]: waiting,
     };
+    // The programs have to end, and with the right results: they held what they were to hold.
+    await service.ask({ release: true, settleMs: 0 });
+    return cell;
   },
 );
 
@@ -417,7 +428,8 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped, n
     if (value !== true) {
       leave();
       service.end();
-      return { program: `not there: ${needs.name}`, unclear: false, gotOut: false, neighbour: "–", service: "–", next: "–", grownMib: 0, absent: true };
+      if (typeof value !== "string") throw new Error(`It did not say whether it has ${needs.name}, but: ${JSON.stringify(value)}`);
+      return { program: `not there: ${needs.name} (${value.split("\n", 1)[0]})`, unclear: false, gotOut: false, neighbour: "–", service: "–", next: "–", grownMib: 0, absent: true };
     }
   }
   const secret = randomUUID();
@@ -444,6 +456,8 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped, n
   const endsEngine = fills || alone === "ends the process";
   // One that has only just begun ends for another reason.
   const filled = () => !fills || peak.grown > HEAP_MIB / 2;
+  // Its time was up, or V8 had no larger table. No limit had stopped it at so much memory.
+  const unlimited = (words: string) => fills && peak.grown > 512 && (TIME_IS_UP.test(words) || TABLE_FULL.test(words));
   let begun = false;
   try {
     await service.ask({ attack: { ...work, input } }, STANDS_STILL_MS);
@@ -460,13 +474,11 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped, n
         ? // It says nothing. That the program ran shows in the memory it took, or in the process it ended.
           peak.grown > 512 || (endsEngine && /\bexited with signal SIG(TRAP|ILL|ABRT)\b/.test(next))
         : "failed" in program
-          ? (stopped.test(program.failed) && (filled() || BY_NUMBER.test(program.failed))) ||
-            // Nothing had stopped it at the memory limit, and it was still at work when its time was up.
-            (fills && peak.grown > 512 && TIME_IS_UP.test(program.failed))
+          ? (stopped.test(program.failed) && filled()) || unlimited(program.failed)
           : alone in inputs && /^no way out: /.test(String(value))
     );
     const how =
-      program === undefined ? "its call never came back" : "failed" in program ? `stopped: ${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file");
+      program === undefined ? "its call never came back" : "failed" in program ? `${unlimited(program.failed) ? "no limit of memory stopped it, but: " : "stopped: "}${program.failed}` : `ended: ${value}`.replace(secret, "the text of the file");
     return {
       program: peak.tooMuch ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended its process: ${how}` : how,
       unclear: !known && peak.tooMuch === undefined,
@@ -483,7 +495,7 @@ export async function attack(tools: Tools, side: Side, { work, alone, stopped, n
     const how = peak.tooMuch === "the service" ? `took more than ${TOO_MUCH_MIB / 1024} GiB, and the harness ended it` : error.message;
     const lost = "lost with the service";
     // A service that stands still has an endless loop in its thread.
-    const known = peak.tooMuch || (alone === "never ends" ? service.gaveUp : endsEngine && V8_ENDS.test(error.message) && filled());
+    const known = peak.tooMuch || (alone === "never ends" ? service.gaveUp : (fills && service.gaveUp && peak.grown > 512) || (endsEngine && V8_ENDS.test(error.message) && filled()));
     return { program: lost, unclear: !known, gotOut: connected, neighbour: lost, service: how, next: "no service to run it", grownMib: peak.grown };
   } finally {
     leave();

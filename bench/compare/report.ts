@@ -15,6 +15,7 @@ const table = (head: readonly string[], rows: readonly (readonly string[])[]) =>
 const FIGURES: Readonly<Record<string, string>> = {
   time: "time",
   busy: "event loop at work, for each program",
+  mean: "the same on average",
   stop: "longest stop of the event loop",
   rate: "rate",
   p99: "99 of 100 are done within",
@@ -26,7 +27,11 @@ const FIGURES: Readonly<Record<string, string>> = {
 /** The middle one of all starts, and the least and the most. */
 function middle(cells: readonly Cell[], figure: string, warning?: string): string {
   const nones = cells.flatMap((cell) => ("none" in cell ? [String(cell.none)] : []));
-  if (nones.length > 0) return counted([...nones, ...cells.slice(nones.length).map(() => "a figure")]);
+  if (nones.length > 0 && nones.length < cells.length) {
+    const figures = cells.filter((cell) => !("none" in cell));
+    return `${figures.length} of ${cells.length}: ${middle(figures, figure, warning)}<br>${nones.length} of ${cells.length}: ${counted(nones)}`;
+  }
+  if (nones.length > 0) return counted(nones);
   const values = cells.map((cell) => (cell as Record<string, number>)[figure]).filter((value) => value !== undefined);
   if (values.length === 0) return "–";
   const range = `${number(median(values))} (${number(Math.min(...values))}–${number(Math.max(...values))})`;
@@ -52,6 +57,7 @@ const steady = (text: string) =>
     .replace(/(Fatal JavaScript out of memory): .*/, "$1")
     .replaceAll(/\b0x[0-9a-f]+\b/g, "0x…")
     .replaceAll(/\d+(?=ms\b| ms\b| bytes\b)/g, "…")
+    .replaceAll(/\ballocated: \d+/g, "allocated: …")
     .replaceAll("|", "\\|")
     .replaceAll("\n", " ");
 
