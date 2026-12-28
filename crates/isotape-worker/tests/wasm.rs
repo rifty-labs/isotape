@@ -3,6 +3,8 @@
 
 mod service;
 
+use std::io::Write as _;
+
 use service::hostile::{
     DID_NOT_STOP, FULL_OR_LATE, NEXT, NEXT_RESULT, STACK_FULL, assert_lost, hostile, hostile_job,
     lost_job,
@@ -676,8 +678,9 @@ fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
 ///
 /// But for one thing, which is the promise of docs/api.md under "Programs that do not stop": among strangers a program has a second to
 /// stop in, and that is real time. If its thread did not get a processor for so long, the process is given up for that and for nothing
-/// else. The neighbour ends as always, and the next run is handed back. That is let pass once: a machine that stands still does so once,
-/// and a V8 that does not stop does it every time.
+/// else. The neighbour ends as always, and the next run is handed back. That is let pass once in the whole test, and the same program
+/// then has to stop in a new process. So a machine that stood still once passes, and a program that never stops does not, even if
+/// it is the only one here that does so.
 #[test]
 fn tables_that_grow_without_end_end_only_their_program() {
     let grows = |element: &str, first: &str| {
@@ -707,50 +710,60 @@ fn tables_that_grow_without_end_end_only_their_program() {
                         "{element}, {heap_mib} MiB, {first} at first, beside another: {has_neighbour}"
                     );
                     eprintln!("{what}");
-                    let beside = has_neighbour.then(|| {
-                        let beside = service.start(&Job {
-                            tenant: 1,
-                            ..waits(
-                                "const all = new WebAssembly.Table({ element: 'anyfunc', initial: 100_000 })",
-                                "all.grow(100_000) + all.length",
-                            )
+                    loop {
+                        let beside = has_neighbour.then(|| {
+                            let beside = service.start(&Job {
+                                tenant: 1,
+                                ..waits(
+                                    "const all = new WebAssembly.Table({ element: 'anyfunc', initial: 100_000 })",
+                                    "all.grow(100_000) + all.length",
+                                )
+                            });
+                            (beside, service.call_of(beside))
                         });
-                        (beside, service.call_of(beside))
-                    });
-                    let ended = service.run(&Job {
-                        tenant: 2,
-                        heap_mib,
-                        ..Job::script(&grows(element, first))
-                    });
-                    if ended.outcome != Outcome::Limit("memory") {
-                        panic!("{what}: {ended:?}, {:?}", service.last_words());
-                    }
-                    if ended.stays {
-                        service.leaving();
-                    }
-                    if let Some((beside, call)) = beside {
-                        service.answer(&call, &Model::Undefined);
-                        service.end_of(beside).assert_value("300000");
-                    }
-                    if ended.stays {
-                        assert_lost(&service.close(), 0, DID_NOT_STOP);
-                        // With a processor for all that time it would be V8 that did not stop.
-                        assert!(ended.cpu_ms < 900.0, "{what}: {ended:?}");
-                        assert!(
-                            given_up.is_none(),
-                            "{what}: {ended:?}, and before it {given_up:?}"
-                        );
-                        given_up = Some((what, ended));
-                        service = start();
-                        continue;
-                    }
-                    // Before the next program, or that one would be blamed for this one.
-                    let next = service.run(&Job::script(NEXT));
-                    if !matches!(&next.outcome, Outcome::Ok(value) if show(value) == NEXT_RESULT) {
-                        panic!(
-                            "after {what}: {ended:?}, {next:?}, {:?}",
-                            service.last_words()
-                        );
+                        let ended = service.run(&Job {
+                            tenant: 2,
+                            heap_mib,
+                            ..Job::script(&grows(element, first))
+                        });
+                        if ended.outcome != Outcome::Limit("memory") {
+                            panic!("{what}: {ended:?}, {:?}", service.last_words());
+                        }
+                        if ended.stays {
+                            service.leaving();
+                        }
+                        if let Some((beside, call)) = beside {
+                            service.answer(&call, &Model::Undefined);
+                            service.end_of(beside).assert_value("300000");
+                        }
+                        if ended.stays {
+                            assert_lost(&service.close(), 0, DID_NOT_STOP);
+                            // With a processor for all that time it is most likely V8 that did not stop.
+                            assert!(ended.cpu_ms < 900.0, "{what}: {ended:?}");
+                            assert!(
+                                given_up.is_none(),
+                                "{what}: {ended:?}, and before it {given_up:?}"
+                            );
+                            // Not `eprintln!`: of a test that passes, `cargo test` would not show it.
+                            writeln!(
+                                std::io::stderr(),
+                                "given up once, now again: {what}: {ended:?}"
+                            )
+                            .unwrap();
+                            given_up = Some((what.clone(), ended));
+                            service = start();
+                            continue;
+                        }
+                        // Before the next program, or that one would be blamed for this one.
+                        let next = service.run(&Job::script(NEXT));
+                        if !matches!(&next.outcome, Outcome::Ok(value) if show(value) == NEXT_RESULT)
+                        {
+                            panic!(
+                                "after {what}: {ended:?}, {next:?}, {:?}",
+                                service.last_words()
+                            );
+                        }
+                        break;
                     }
                 }
             }
