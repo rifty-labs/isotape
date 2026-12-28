@@ -1943,12 +1943,16 @@ fn only_so_many_workers_get_pipes_with_more_room_and_a_place_is_free_when_the_pi
     starter.order(KILL, 1);
     assert_eq!(starter.line(), r#"{"killed":1}"#);
     assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
-    starter.start(most + 2).assert_room(LITTLE);
+    // All are kept until the end. One whose pipes are closed ends, and the starter says so between the lines about the next.
+    let next = starter.start(most + 2);
+    next.assert_room(LITTLE);
 
     drop(workers.remove(0));
     starter.order(PIPES_CLOSED, 1);
-    starter.start(most + 3).assert_room(ROOM);
-    starter.start(most + 4).assert_room(LITTLE);
+    let in_its_place = starter.start(most + 3);
+    in_its_place.assert_room(ROOM);
+    let last = starter.start(most + 4);
+    last.assert_room(LITTLE);
 }
 
 #[cfg(target_os = "macos")]
