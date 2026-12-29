@@ -1914,7 +1914,7 @@ With these options there are never more than `maxRuns` + 1 worker processes, eac
 ```ts
 import { Isotape } from 'isotape';
 
-// In a container of about 8 GiB.
+// In a container of 8 GiB and what your service needs.
 await using isotape = new Isotape({
   maxRuns: 2,
   maxProcesses: 2,
@@ -1933,12 +1933,17 @@ Take the default placement, and give the container at least
 
 > what your service needs + 256 MiB + (`maxRuns` + 1) × (`heapMiB` + `buffersMiB` + 2.3 GiB)
 
-That is about 8 GiB for two programs at once with the default limits. The 2.3 GiB are the 1.8 of the [sum for a
-process](#memory-to-plan-for) and the 512 MiB by which a tenant can keep it [above that](memory.md#how-far-can-a-process-be-above-it)
-for a while. If you raise `outputBytes` or `valueBytes`, add twice as much. Add what you [share](#shared-bytes) and the
-[prepared environment](#prepared-environment) once for each of these processes too, and call `prepare` before your
-service takes programs. The sum does not hold in [one case](memory.md#how-far-can-a-process-be-above-it), for which we
-know no bound, and for code that [has broken out of V8](../README.md#when-v8-has-a-hole).
+With the default limits and two programs at once that is about 8 GiB, and what your service needs on top. The 2.3 GiB
+are the 1.8 of the [sum for a process](#memory-to-plan-for) and the 512 MiB by which a tenant can keep it [above
+that](memory.md#how-far-can-a-process-be-above-it) for a while. If you raise `outputBytes` or `valueBytes`, add twice as
+much. Add what you give a process once for each of them too: source texts with their compiled forms, [shared
+bytes](#shared-bytes) and the [prepared environment](#prepared-environment). Call `prepare` before your service takes
+programs.
+
+The sum does not hold for what a program takes in [less than half a second](memory.md#how-far-can-a-process-be-above-it):
+in our test on Linux one process came to 2.8 GiB like that, where the sum has 2.55 for it. So leave some room above it. Nor does it hold in
+[one case](memory.md#how-far-can-a-process-be-above-it), for which we know no bound, and for code that [has broken out of
+V8](../README.md#when-v8-has-a-hole).
 
 **What we saw is less, and that is a test and no promise.** With the options above, but 4 for `maxRuns` and
 `maxProcesses`, a container of 4 GiB went on under three kinds of hostile programs that fill memory, 8 tenants with 4
