@@ -69,7 +69,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "priority"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "reserve" | "floor" | "priority"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -82,19 +82,19 @@ export class Starter {
   readonly #binary: string;
   readonly #program: string;
   readonly #runs: number;
-  readonly #groups: boolean;
+  readonly #keepForServiceMiB: number | undefined;
   #process: StarterProcess | undefined;
 
   /**
    * `binary` is the program of isotape, and `program` what it starts: the same but in tests. `runs` is how many one worker
    * may have at a time. The starter ends one that has more threads than these can need. With
-   * `groups` it gives each worker a memory group, or says why it cannot.
+   * `keepForServiceMiB` it gives each worker a memory group, or says why it cannot.
    */
-  constructor(binary: string, program = binary, runs = 32, groups = false) {
+  constructor(binary: string, program = binary, runs = 32, keepForServiceMiB?: number) {
     this.#binary = binary;
     this.#program = program;
     this.#runs = runs;
-    this.#groups = groups;
+    this.#keepForServiceMiB = keepForServiceMiB;
   }
 
   /**
@@ -104,7 +104,7 @@ export class Starter {
    */
   start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
-    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#groups));
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#keepForServiceMiB));
     return this.#process.start(whom, asker, file);
   }
 
@@ -169,10 +169,12 @@ class StarterProcess {
   isGone = false;
   givesFiles = false;
 
-  constructor(binary: string, program: string, runs: number, groups: boolean) {
+  constructor(binary: string, program: string, runs: number, keepForServiceMiB: number | undefined) {
     this.#program = program;
-    this.#groups = groups;
-    const child = (this.#process = launch(binary, ["start", program, String(runs), ...(groups ? ["--groups"] : [])], ["pipe", "ignore", "pipe", "ipc"]));
+    this.#groups = keepForServiceMiB !== undefined;
+    const args = ["start", program, String(runs)];
+    if (keepForServiceMiB !== undefined) args.push("--groups", String(keepForServiceMiB));
+    const child = (this.#process = launch(binary, args, ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -384,6 +386,8 @@ const gaps = {
 };
 /** Only for who has asked for groups. Apart from the others, and with a code of its own: an ordinary container lacks what they need. */
 const noGroups = {
+  reserve: "isotape is using the service reserve already in effect for these memory groups",
+  floor: "isotape cannot leave the requested memory for your service",
   groups:
     "isotape makes no memory groups for its worker processes here, so if memory runs out, the system may end your service or the runs of other tenants, " +
     "and not only the process that took too much",

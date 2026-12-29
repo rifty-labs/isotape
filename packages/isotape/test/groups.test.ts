@@ -89,7 +89,7 @@ const anyOfAll = "The worker process ended with signal SIGKILL\\. Often the syst
 function besideOneThatFills(name: string, work: string): { readonly hostile: string[]; readonly neighbour: string } {
   const { stdout, stderr } = serve(name, 700, `
     const { Isotape } = await import(${index});
-    const isotape = new Isotape({ memoryGroups: true });
+    const isotape = new Isotape({ memoryGroups: { keepForServiceMiB: 256 } });
     const begun = Promise.withResolvers();
     const answer = Promise.withResolvers();
     const host = { wait: () => (begun.resolve(), answer.promise) };
@@ -107,6 +107,8 @@ function besideOneThatFills(name: string, work: string): { readonly hostile: str
     answer.resolve();
     const { status, reason } = await beside;
     console.log(status, reason ?? "");
+    const next = await isotape.run({ tenant: "hostile", code: "export default x => x + 1", input: 41 });
+    if (next.status !== "ok" || next.value !== 42) throw new Error(JSON.stringify(next));
     await isotape.close();
     console.log(process.constrainedMemory());
   `);
@@ -123,10 +125,53 @@ test("a tenant that fills its process costs no other its run, and the service go
   assert.equal(neighbour, "ok");
 });
 
-// Until V8 collects them these are more than 100 MiB between two looks, and 22 are kept for the service here. So all together may have too
-// much, and then Linux chooses among them: docs/memory.md, "A memory group for each worker process".
+// Garbage also needs room within the configured 256 MiB until V8 collects it.
 test("a service that leaves much garbage goes on, and workers can also be lost to SIGKILL", time, () => {
   const { hostile, neighbour } = besideOneThatFills("garbage", "Buffer.alloc(8 * 2 ** 20, 1)");
   for (const line of hostile) assert.match(line, new RegExp(`^lost (${itself}|${anyOfAll})`));
   assert.match(neighbour, new RegExp(`^(ok|lost (${itself}|${anyOfAll}).*)$`));
+});
+
+test("starters share one reserve until the last closes and report a different request", time, () => {
+  for (const requested of [128, 320]) {
+    const { stdout, stderr } = serve("agreement", 700, `
+      import { readFileSync } from "node:fs";
+      import { dirname, join } from "node:path";
+      import { memoryGroupPath } from ${JSON.stringify(new URL("./processes.ts", import.meta.url).href)};
+      const { Isotape } = await import(${index});
+      const start = async keepForServiceMiB => {
+        const iso = new Isotape({ memoryGroups: { keepForServiceMiB }, keepReady: "nothing" });
+        const result = await iso.run({ tenant: "a", code: "export default 42" });
+        if (result.status !== "ok") throw new Error(JSON.stringify(result));
+        const path = memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8"));
+        console.log(Number(readFileSync(join("/sys/fs/cgroup", dirname(path), "isotape-workers/memory.max"))) / 2 ** 20);
+        return iso;
+      };
+      const first = await start(256);
+      const second = await start(256);
+      await first.close();
+      const joining = await start(${requested});
+      await second.close();
+      await joining.close();
+      await (await start(${requested})).close();
+    `);
+    assert.deepEqual(stdout.trim().split("\n").map(Number), [444, 444, 444, 700 - requested]);
+    assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
+    assert.match(stderr, new RegExp("keepForServiceMiB.*" + requested + ".*256.*same"));
+  }
+});
+
+test("a reserve that leaves too little room warns even if a worker cannot start", time, () => {
+  const { stderr } = serve("floor", 700, `
+    const { Isotape } = await import(${index});
+    const iso = new Isotape({ memoryGroups: { keepForServiceMiB: 700 }, keepReady: "nothing" });
+    try {
+      await iso.run({ tenant: "a", code: "export default 42" });
+    } catch (error) {
+      if (error.code !== "ISOTAPE_WORKER_START_FAILED") throw error;
+    } finally {
+      await iso.close();
+    }
+  `);
+  assert.match(stderr, /ISOTAPE_NO_MEMORY_GROUPS.*keepForServiceMiB.*8 MiB.*Raise the outer memory limit/);
 });

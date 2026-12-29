@@ -87,11 +87,11 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `runs`: how many one of them may have at a time. `in_groups`: whether each gets a
-/// memory group of its own, if that can be done. `for_tests` stands in for what the system says: the MiB a worker may have while
+/// Ends all workers then. `runs`: how many one of them may have at a time. `reserve`: MiB kept for the service
+/// if it asks for memory groups. `for_tests` stands in for what the system says: the MiB a worker may have while
 /// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
-pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str]) -> ! {
-    if in_groups {
+pub fn start(program: OsString, runs: &str, reserve: Option<u32>, for_tests: &[&str]) -> ! {
+    if reserve.is_some() {
         // Also in the copies that this process makes of itself for them.
         end_where_it_panics();
     }
@@ -134,8 +134,9 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
     let closed = unsafe { close_inherited(&keep) };
     let first_to_end = system::FirstToEnd::new();
     // Also before the lock, which refuses to make one. Not if this process is not alone: it makes a copy of itself for them.
-    let groups =
-        (in_groups && closed.is_ok()).then(|| system::WorkerGroups::new(parent_id(), most_threads));
+    let groups = reserve
+        .filter(|_| closed.is_ok())
+        .map(|mib| system::WorkerGroups::new(parent_id(), most_threads, mib));
     // After that: the group of the service may still have the limit that held for the last starter.
     let most_memory = most_for_tests.map_or_else(system::most_memory, Ok);
     // SAFETY: this process has one thread, and uses no environment.
@@ -394,8 +395,11 @@ impl Starter {
         }
         match groups {
             Some(Ok(groups)) => {
+                if let Some(why) = groups.different_reserve() {
+                    self.tell_gap("reserve", &io::Error::other(why))?;
+                }
                 self.groups = Some(groups);
-                self.tell_if_unlimited()?;
+                self.tell_of_limits()?;
             }
             Some(Err(why)) => self.tell_gap("groups", &io::Error::other(why))?,
             None => {}
@@ -408,14 +412,17 @@ impl Starter {
         if let Err(error) = self.bound_groups() {
             self.cannot_look(&error)?;
         }
-        self.tell_if_unlimited()
+        self.tell_of_limits()
     }
 
-    fn tell_if_unlimited(&mut self) -> Result<(), String> {
+    fn tell_of_limits(&mut self) -> Result<(), String> {
         match &self.groups {
             Some(groups) if groups.has_no_limit() => {
                 self.tell_gap("unlimited", &io::Error::other(UNLIMITED))
             }
+            Some(groups) if groups.at_floor() => self.tell_gap("floor", &io::Error::other(
+                "keepForServiceMiB would leave less than 8 MiB for all workers, so their limit is 8 MiB. Even one worker may need more. Raise the outer memory limit or lower keepForServiceMiB",
+            )),
             _ => Ok(()),
         }
     }
@@ -522,7 +529,7 @@ impl Starter {
         if let Err(error) = self.end_those_with_too_much() {
             self.cannot_look(&error)?;
         }
-        self.tell_if_unlimited()
+        self.tell_of_limits()
     }
 
     fn end_those_with_too_much(&mut self) -> io::Result<()> {

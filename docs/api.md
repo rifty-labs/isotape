@@ -84,17 +84,17 @@ export interface IsotapeOptions {
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
   /**
-   * Ask Linux to limit each worker process and all workers together. This can save your service when memory runs
-   * out, but it can still end, and a worker can end sooner. Listen for ISOTAPE_NO_MEMORY_GROUPS before the first
-   * run or prepare. Programs can still run without the requested limits. Default false.
+   * Ask Linux to limit each worker and leave this many MiB for the service outside the workers' combined limit.
+   * Give the same whole number from 1 to 4294967295 to every instance. Listen for ISOTAPE_NO_MEMORY_GROUPS
+   * before the first run or prepare. Programs can still run without the requested limits. Default false.
    */
-  readonly memoryGroups?: boolean;
+  readonly memoryGroups?: false | { readonly keepForServiceMiB: number };
 }
 ```
 
 - The constructor starts nothing, and neither does `shareBytes`. The first `run` or `prepare` starts a process, unless
   `prepare` finds in `cacheDirectory` what it needs.
-- The numbers are whole numbers, up to 2³¹−1.
+- The numbers are whole numbers, up to 2³¹−1 except for `keepForServiceMiB`, which accepts 1 to 2³²−1.
 - The constructor throws `ISOTAPE_BAD_OPTION` for a wrong option, `ISOTAPE_UNSUPPORTED_NODE` if Node is too old, and
   `ISOTAPE_UNSUPPORTED_PLATFORM` where no worker binary exists. There is one for Linux on x64 with glibc and for macOS
   on Apple silicon. It throws `ISOTAPE_BROKEN_INSTALL` where there is one and the package with it was not installed.
@@ -990,9 +990,19 @@ has to cover swap too, or they can fill that.
 - **systemd:** `MemoryMax=6G` and `MemorySwapMax=0`.
 - **macOS:** run both in a virtual machine.
 
-**On Linux isotape can divide that limit** between your service and its worker processes. It asks for a memory group
-for each worker and one for all workers together. Linux can still end your service or another tenant's worker,
-especially if your service [grows quickly](memory.md#what-else-is-there-to-know). The option is off by default.
+**On Linux isotape can divide that limit** between your service and its worker processes. Omit `memoryGroups` or
+pass `false` to leave groups off. To enable them, pass `memoryGroups: { keepForServiceMiB: 512 }` with the number of
+MiB your service needs at its peak. Use a whole number from 1 to 4294967295. The constructor rejects `true`,
+a missing amount and unknown options with `ISOTAPE_BAD_OPTION`.
+
+In a 6 GiB container, 512 MiB for the service leaves 5632 MiB for all workers together, including idle workers.
+isotape subtracts the reserve once from the smallest of physical memory and the visible enclosing limits.
+Swap adds nothing. Changes in those limits change the budget. Changes in service usage leave it alone.
+If less than 8 MiB would remain, isotape warns and sets the workers' limit to 8 MiB. Even one worker may need more.
+
+Include the service's helpers, other processes, and garbage awaiting collection. The service can use more than
+you set aside. If it does, or other programs fill the machine, Linux can still end it or another tenant's worker.
+[How to choose the amount](memory.md#a-memory-group-for-each-worker-process).
 
 Run [this check](../packages/isotape/examples/memory-groups.ts) in the same unit or container configuration as your
 service, with its user and memory limits. It starts a worker with a program you control.
@@ -1007,7 +1017,7 @@ process.on('warning', (warning: NodeJS.ErrnoException) => {
   process.exitCode = 1; // Fail this deployment check even if the program succeeds.
 });
 
-await using isotape = new Isotape({ memoryGroups: true });
+await using isotape = new Isotape({ memoryGroups: { keepForServiceMiB: 512 } });
 const result = await isotape.run({
   tenant: 'deployment-check',
   code: 'export default (x) => x * 2',
@@ -1027,7 +1037,9 @@ before sending traffic.
 - If groups cannot be set up, including on macOS, programs can still run. The same warning code can come later for
   a worker that has to share a group or when the groups lose their limits.
 - It can end a worker process that would go on without. Read [when](memory.md#when-can-a-group-end-a-process-that-would-go-on-without) before you switch it on.
-- Switch it on for each `Isotape` of a service or for none: the worker processes of one without count as part of your service for the others.
+- Use the same amount for every `Isotape` sharing the service's group. The first starter sets it. A later one that
+  asks for a different amount warns with both values and uses the first, even if it is smaller. Close all instances
+  before changing it. Workers of an instance with grouping off use the service's share.
 
 An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more than a warning. So look before
 you rely on it: in the container, `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944
@@ -1765,8 +1777,8 @@ resort below can come first. Two things outside the worker process are a last re
 - **Linux usually ends a worker process first** if your service has an `oom_score_adj` of 0 or less, as is usual.
   The runs in the process resolve `'lost'`.
 - **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
-  [memory groups](memory.md#a-memory-group-for-each-worker-process) also the one that has most, if your service needs the
-  last 16 to 256 MiB. The reason says "short of memory".
+  [memory groups](memory.md#a-memory-group-for-each-worker-process) it can also end the largest worker if a lower
+  outer limit leaves too little room for the workers together. The reason says "short of memory".
 
 What you have to know:
 
@@ -1778,7 +1790,7 @@ What you have to know:
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
   weaker, and why. [`ISOTAPE_NO_MEMORY_GROUPS`](#a-limit-around-your-service) reports missing, shared or unbounded
-  worker groups. Both come by `process.on('warning')` and by default on your service's error output. Programs can still run.
+  worker groups and a reserve that conflicts or does not fit. Both come by `process.on('warning')` and by default on your service's error output. Programs can still run.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).
 

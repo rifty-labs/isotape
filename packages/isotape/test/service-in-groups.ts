@@ -24,7 +24,7 @@ process.on("warning", (warning) => {
 
 // The second `Isotape` finds what the first has made, or does not warn again.
 // Keep a spare worker from starting in the middle of the check.
-const all = Array.from({ length: 2 }, () => new Isotape({ memoryGroups: true, keepReady: "nothing" }));
+const all = Array.from({ length: 2 }, () => new Isotape({ memoryGroups: { keepForServiceMiB: 256 }, keepReady: "nothing" }));
 let groups: string[] = [];
 const host = { look: () => (groups = groupsOfWorkers()) };
 for (const isotape of all) {
