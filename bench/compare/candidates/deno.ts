@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -9,16 +11,26 @@ const DENO = fileURLToPath(import.meta.resolve("@deno/linux-x64-glibc/deno"));
 const INSIDE = fileURLToPath(new URL("../inside/deno.js", import.meta.url));
 const FLAGS = ["run", "--no-prompt", "--no-remote", "--no-npm", "--no-config", "--no-lock", `--v8-flags=--max-old-space-size=${HEAP_MIB}`];
 
+/** A file of its own for what every program gets. */
+function file(name: string, content: string | Uint8Array): string {
+  const path = join(mkdtempSync(join(tmpdir(), "deno-")), name);
+  writeFileSync(path, content);
+  return path;
+}
+
 /**
  * A process for each program, without any permission. Deno has no limit of time: a timer ends the process, and counts
  * from when the program starts, not from when Deno does. It has no way to call the service either: the harness brings
- * calls and values over the process's pipes.
+ * calls and values over the process's pipes. Trusted code goes in by `--preload`, "a list of files that will be executed
+ * before the main module": Deno keeps what V8 compiled of a file. Ready bytes are a file, too, and the one permission a
+ * program gets is to read it.
  */
 export const open = (): Candidate => ({
-  run: ({ program, input, host, timeMs }) =>
+  run: ({ program, input, host, prepared, kept, timeMs }) =>
     new Promise((resolve, reject) => {
+      const more = [...(prepared !== undefined ? [`--preload=${prepared}`] : []), ...(kept !== undefined ? [`--allow-read=${kept}`] : [])];
       // Linux ends it with the service, or nobody would end an endless loop whose timer has gone.
-      const child = spawn("setpriv", ["--pdeathsig", "KILL", DENO, ...FLAGS, INSIDE], {
+      const child = spawn("setpriv", ["--pdeathsig", "KILL", DENO, ...FLAGS, ...more, INSIDE], {
         env: { PATH: process.env.PATH, DENO_DIR: join(process.env.XDG_CACHE_HOME!, "deno"), DENO_NO_UPDATE_CHECK: "1", NO_COLOR: "1" },
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -28,7 +40,7 @@ export const open = (): Candidate => ({
       child.stderr.on("data", (chunk) => (notes = (notes + chunk).slice(0, 4000)));
       child.stdin.on("error", () => {});
       const bytes = input instanceof Uint8Array;
-      child.stdin.write(`${JSON.stringify({ program, host: Object.keys(host), ...(bytes ? { bytes: input.length } : { input }) })}\n`);
+      child.stdin.write(`${JSON.stringify({ program, host: Object.keys(host), ...(bytes ? { bytes: input.length } : { input }), file: kept })}\n`);
       if (bytes) child.stdin.write(input);
       createInterface({ input: child.stdout }).on("line", async (line) => {
         const message = JSON.parse(line) as { started: true } | { value: unknown } | { failed: string } | { call: number; name: string; with: unknown };
@@ -48,5 +60,7 @@ export const open = (): Candidate => ({
         reject(new Error(`its process ended: ${signal ?? code}${why ? `, ${why}` : ""}`));
       });
     }),
+  prepare: async (text) => file("environment.js", text),
+  keep: async (bytes) => file("bytes", bytes),
   close: async () => {},
 });

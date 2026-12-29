@@ -5,5 +5,6 @@ export const open = (): Candidate => ({
   async run({ program, input, host }) {
     return { value: await (0, eval)(`(${program})`)(input, host) };
   },
+  prepare: () => Promise.reject(new Error("no hostile program has a prepared environment")),
   close: async () => {},
 });

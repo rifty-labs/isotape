@@ -1,7 +1,13 @@
 // The harness's part inside a worker of Node.
 const { parentPort, workerData } = require("node:worker_threads");
 
-const { program, input, host } = workerData;
+const { program, input, host, environment } = workerData;
+if (environment) {
+  const { Script } = require("node:vm");
+  const script = new Script(environment.text, { cachedData: environment.cachedData });
+  if (script.cachedDataRejected) throw new Error("V8 did not take what it had compiled before");
+  script.runInThisContext();
+}
 const answers = [];
 parentPort.on("message", ({ answer, value }) => answers[answer](value));
 const call = (name) => (value) =>

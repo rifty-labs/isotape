@@ -38,6 +38,30 @@ export function memory(pid: number): number {
   return sum;
 }
 
+/**
+ * MiB of program files in memory, each page about once: Linux divides a page among all that have it (`Pss_File`), also
+ * outside the service. A process
+ * that protects itself, as isotape's worker does, does not let that be read. Of those the largest of each program counts,
+ * which is only about right: its processes need not have the same pages in memory.
+ */
+export function files(pid: number): number {
+  let sum = 0;
+  const closed = new Map<string, number>();
+  for (const each of tree(pid)) {
+    const once = kib(read(`/proc/${each}/smaps_rollup`), "Pss_File");
+    if (!Number.isNaN(once)) {
+      sum += once;
+      continue;
+    }
+    const status = read(`/proc/${each}/status`);
+    const name = /^Name:\s+(.*)$/m.exec(status)?.[1] ?? "";
+    closed.set(name, Math.max(closed.get(name) ?? 0, kib(status, "RssFile")));
+  }
+  for (const each of closed.values()) sum += each;
+  if (Number.isNaN(sum)) throw new Error("a process ended while its memory was read");
+  return sum / 1024;
+}
+
 function filters(pid: number | "self"): number {
   const count = /^Seccomp_filters:\s+(\d+)$/m.exec(read(`/proc/${pid}/status`))?.[1];
   if (count === undefined) throw new Error(`Linux does not say how many filters on system calls process ${pid} has, or it has ended`);

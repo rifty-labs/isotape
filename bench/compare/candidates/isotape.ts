@@ -10,11 +10,11 @@ export function open(options: IsotapeOptions = {}): Candidate {
   }
   const isotape = new Isotape(options);
   return {
-    async run({ tenant, program, input, host, prepared, timeMs }) {
+    async run({ tenant, program, input, host, prepared, kept, timeMs }) {
       const result = await isotape.run({
         tenant,
         code: `export default ${program}`,
-        input,
+        input: kept ?? input,
         host,
         ...(prepared !== undefined && { environment: prepared as PreparedEnvironment }),
         limits: { heapMiB: HEAP_MIB, buffersMiB: BUFFERS_MIB, cpuMs: timeMs, wallMs: timeMs },
@@ -32,7 +32,8 @@ export function open(options: IsotapeOptions = {}): Candidate {
           throw new Error(result.status);
       }
     },
-    prepare: (text) => isotape.prepare({ trustedCode: text }),
+    prepare: (text, used = "") => isotape.prepare({ trustedCode: text + used }),
+    keep: (bytes) => isotape.shareBytes(bytes),
     close: () => isotape.close({ cancelRuns: true }),
   };
 }

@@ -10,7 +10,8 @@ import { HEAP_MIB } from "../work.ts";
  */
 export async function open(): Promise<Candidate> {
   const wasm = await WebAssembly.compile(await readFile(fileURLToPath(import.meta.resolve("quickjs-wasi/quickjs.wasm"))));
-  const compiled = new Map<string, Uint8Array>();
+  /** `null`: seen once. Making the bytecode takes time, too, and a text that never comes again has nothing of it. */
+  const compiled = new Map<string, Uint8Array | null>();
   return {
     async run({ program, input, host, prepared, timeMs }) {
       // The program's time starts with the program, as everywhere here, and not while it waits for its instance.
@@ -32,9 +33,11 @@ export async function open(): Promise<Candidate> {
           ? vm.callFunction(vm.global.getProp("JSON").getProp("parse"), vm.undefined, vm.newString(JSON.stringify(input)))
           : vm.hostToHandle(input);
         deadline = Date.now() + timeMs;
-        const code = compiled.get(program) ?? vm.compile(`(${program})`);
-        compiled.set(program, code);
-        const returned = vm.callFunction(vm.evalBytecode(code), vm.undefined, given, functions);
+        const text = `(${program})`;
+        const known = compiled.get(program);
+        const code = known === null ? vm.compile(text) : known;
+        compiled.set(program, code ?? null);
+        const returned = vm.callFunction(code ? vm.evalBytecode(code) : vm.evalCode(text), vm.undefined, given, functions);
         vm.executePendingJobs();
         const settled = await vm.resolvePromise(returned);
         if ("error" in settled) throw vm.dump(settled.error);
@@ -44,9 +47,9 @@ export async function open(): Promise<Candidate> {
         throw error;
       }
     },
-    async prepare(text) {
+    async prepare(text, used = "") {
       using vm = await QuickJS.create({ wasm });
-      vm.evalCode(text).dispose();
+      vm.evalCode(text + used).dispose();
       return vm.snapshot();
     },
     close: async () => {},

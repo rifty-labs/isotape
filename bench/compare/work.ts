@@ -13,10 +13,25 @@ const text = (file: string) => readFileSync(new URL(`../scenarios/${file}`, impo
 export const HEAP_MIB = 128;
 export const BUFFERS_MIB = 128;
 
-/** A `Uint8Array` of so many bytes, all of them 7. */
+/**
+ * A `Uint8Array` of so many bytes, see `byteAt`. `ready`: the service has them before any program comes, and a candidate
+ * may keep them once for all.
+ */
 export interface Bytes {
   readonly bytes: number;
+  readonly ready?: true;
 }
+/**
+ * The byte at a place, as mixed as real data: some candidates bring bytes over as text, and that can be quicker if all are
+ * the same, or below 128. `graalvm/Service.java` has it, too.
+ */
+export const byteAt = (place: number) => Math.imul(place, 0x9e3779b1) >>> 24;
+/** What a program finds that adds up one byte of each `step`. An odd one, so that it comes to even and to odd places. */
+const sumOfBytes = (length: number, step: number) => {
+  let sum = 0;
+  for (let i = 0; i < length; i += step) sum += byteAt(i);
+  return sum;
+};
 
 export interface Work {
   readonly id: string;
@@ -26,8 +41,15 @@ export interface Work {
   readonly expected: unknown;
   /** Names of the service's functions it is given: `next` adds one, `wait` answers when the harness says so. */
   readonly host: readonly string[];
-  /** Trusted text that runs once. Every program starts from the state it leaves. */
+  /** Trusted text that has run before each program, or whose state each program starts from. */
   readonly prepared?: string;
+  /** Trusted text that calls what the program will call, once, before a candidate puts the environment away. */
+  readonly used?: string;
+  /**
+   * The text is new for each run, as when an agent writes each program: a number that no run has had stands for `TURN`.
+   * The program gives a list of that number and of what is `expected`.
+   */
+  readonly changes?: true;
   /** Far away in table 1, near in table 2. */
   readonly timeMs: number;
 }
@@ -44,7 +66,12 @@ export interface Speed {
   readonly pauseMs: number;
   readonly warmUp: number;
   readonly samples: number;
+  /** So many in any case, and up to `samples` only for a few seconds. */
+  readonly atLeast?: number;
 }
+
+/** The parts of a result. Together they take longer than a job on GitHub may. */
+export type Part = "cost" | "large" | "protection";
 
 const work = (id: string, program: string, input: unknown, expected: unknown, more: Partial<Work> = {}): Work => ({
   id,
@@ -62,11 +89,11 @@ const readBytes = (mib: number) =>
     `bytes-${mib}`,
     `(bytes) => {
       let sum = 0;
-      for (let i = 0; i < bytes.length; i += 4096) sum += bytes[i];
+      for (let i = 0; i < bytes.length; i += 4097) sum += bytes[i];
       return [bytes.length, sum];
     }`,
     { bytes: mib * MIB } satisfies Bytes,
-    [mib * MIB, (mib * MIB * 7) / 4096],
+    [mib * MIB, sumOfBytes(mib * MIB, 4097)],
   );
 
 /** A customer's function of about 20 lines that prices an order of 40 items. */
@@ -83,7 +110,7 @@ export const runsBare = ({ host, id }: Work) => host.length === 0 && !id.startsW
 const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => {
   const newTenant = more.newTenant ?? false;
   // isotape makes the next isolate in the pause, so bare V8 does, too.
-  const bareIsReady = !newTenant && runsBare(work);
+  const bareIsReady = more.bareIsReady ?? (!newTenant && runsBare(work));
   return {
     title: title + (bareIsReady ? "; bare V8 has its isolate ready, isotape mostly" : newTenant ? "; bare V8 starts a process for each" : ""),
     work,
@@ -95,6 +122,10 @@ const speed = (title: string, work: Work, more: Partial<Speed> = {}): Speed => {
     bareIsReady,
   };
 };
+
+const COMPUTES = `(\n${text("sales-report.js")}\n)`;
+const COMPUTED: unknown = JSON.parse(text("sales-report.result.json"));
+const NEW_TEXT = work("new-text", `() => [TURN, ${COMPUTES}]`, null, COMPUTED, { changes: true });
 
 export const SPEEDS: readonly Speed[] = [
   speed("A small program, the tenant has run before", SMALL),
@@ -114,8 +145,19 @@ export const SPEEDS: readonly Speed[] = [
   }),
   speed(
     "A program that computes: 3000 rows made, parsed and summed up",
-    work("compute", `() => (\n${text("sales-report.js")}\n)`, null, JSON.parse(text("sales-report.result.json"))),
+    work("compute", `() => ${COMPUTES}`, null, COMPUTED),
     { warmUp: 5, samples: 10 },
+  ),
+  speed("The same with a text that is new each time, the tenant has run before", NEW_TEXT, { warmUp: 5, samples: 10 }),
+  speed(
+    "The same with a new text, first one of a new tenant, new tenants one right after another",
+    { ...NEW_TEXT, id: "new-text-first" },
+    { newTenant: true, warmUp: 5, samples: 10 },
+  ),
+  speed(
+    "The same with a new text, first one of a new tenant, 3 seconds after the last new one",
+    { ...NEW_TEXT, id: "new-text-first-after-pause" },
+    { newTenant: true, pauseMs: 3_000, warmUp: 1, samples: 3 },
   ),
   speed(
     "100 host calls, one after another",
@@ -149,6 +191,74 @@ export const SPEEDS: readonly Speed[] = [
 ];
 
 /**
+ * TypeScript's compiler, 9 MB of JavaScript in one file, stands for the code that a service gives each program: a runtime
+ * or a library. Not read before a line asks for it, because the packages may not be there.
+ */
+function compiler(): string {
+  return `${readFileSync(new URL("node_modules/typescript/lib/typescript.js", import.meta.url), "utf8")}\nglobalThis.ts = ts;\n`;
+}
+
+const large = (file: string) => readFileSync(new URL(`large/${file}`, import.meta.url), "utf8");
+
+/** The lines of the part "large". */
+export function largeSpeeds(): readonly Speed[] {
+  const prepared = compiler();
+  // A program can take seconds where the code runs anew each time. Where it takes milliseconds there are more of them: at
+  // a pause of 1 ms isotape's next isolate is ready for about every second program, so its times are of two kinds.
+  const few = { warmUp: 3, samples: 50, atLeast: 7 };
+  // One that asks for the version uses next to nothing of it.
+  const version = { ...work("large-version", "() => ts.versionMajorMinor", null, "6.0"), prepared };
+  const translate = {
+    ...work(
+      "large-translate",
+      `(source) =>
+        ts.transpileModule(source, {
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+        }).outputText`,
+      large("price-order.ts"),
+      large("price-order.js"),
+    ),
+    prepared,
+  };
+  // Another text than the program's, and a short one, as somebody may write who only wants the function compiled.
+  const used = `ts.transpileModule("const a: number = 1", { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });\n`;
+  const nobodyIsReady = "; bare V8 loads the environment while the clock runs";
+  return [
+    speed(`9 MB of code in the environment, of which the program uses next to nothing${nobodyIsReady}`, version, { ...few, bareIsReady: false }),
+    speed("The same, 100 ms after the program before", { ...version, id: "large-version-after-pause" }, { ...few, pauseMs: 100 }),
+    speed(`The same 9 MB, and the program works with them: TypeScript of 47 lines becomes JavaScript${nobodyIsReady}`, translate, { ...few, bareIsReady: false }),
+    speed("The same work, 100 ms after the program before", { ...translate, id: "large-translate-after-pause" }, { ...few, pauseMs: 100 }),
+    speed(
+      `The same work, and the environment has called the function once before it was put away${nobodyIsReady}`,
+      { ...translate, id: "large-translate-used", used },
+      { ...few, bareIsReady: false },
+    ),
+    speed(
+      "The same work after such a call, 100 ms after the program before",
+      { ...translate, id: "large-translate-used-after-pause", used },
+      { ...few, pauseMs: 100 },
+    ),
+    speed(
+      "64 MiB of bytes that the service has ready, of which the program reads 16",
+      work(
+        "bytes-ready",
+        `(bytes) => {
+          let sum = 0;
+          for (let i = 0; i < bytes.length; i += ${4 * MIB + 1}) sum += bytes[i];
+          return [bytes.length, sum];
+        }`,
+        { bytes: 64 * MIB, ready: true } satisfies Bytes,
+        [64 * MIB, sumOfBytes(64 * MIB, 4 * MIB + 1)],
+      ),
+      few,
+    ),
+  ];
+}
+
+/** Waits in the large environment. For longer, because the last of them may come to it long after the first. */
+export const largeWaiting = (): Work => ({ ...WAITING, id: "large-waiting", prepared: compiler(), timeMs: 240_000 });
+
+/**
  * Many tenants, each with the small program, so many programs at once. isotape keeps a process for each tenant, by default
  * 64 on a machine with up to 16 GiB of memory, so there is a line with more tenants than that.
  */
@@ -164,6 +274,20 @@ export const WAITING = work("waiting", "async (input, host) => { await host.wait
 /** So many of them for the memory of one. 32 with 128 MiB each do not fit into one process of isotape's `shared-process`. */
 export const HELD = 16;
 
+/** Waits, too, with 100,000 objects that it needs afterwards. */
+export const HOLDING = work(
+  "holding",
+  `async (input, host) => {
+    const all = [];
+    for (let i = 0; i < 100000; i++) all.push({ i, text: "text " + i });
+    await host.wait(null);
+    return [all.length, all[input].text];
+  }`,
+  99_999,
+  [100_000, "text 99999"],
+  { host: ["wait"] },
+);
+
 /** One line of table 2. */
 export interface Attack {
   readonly title: string;
@@ -175,7 +299,39 @@ export interface Attack {
    * mean that it never started: the report marks them, and a check fails.
    */
   readonly stopped: RegExp;
+  /** What the program takes memory with, if an engine can be without it. The harness asks each candidate first. */
+  readonly needs?: Need;
 }
+
+/** `there` gives `true`, or what came instead of the right result. */
+export interface Need {
+  readonly name: string;
+  readonly there: Work;
+}
+/** Always asks for a right result, because a product can have put something simpler in the place of a feature. */
+const need = (name: string, use: string, right: unknown): Need => ({
+  name,
+  there: work(
+    "there",
+    `() => { try { const got = ${use}; return got === ${JSON.stringify(right)} || "gives " + got; } catch (error) { return String(error); } }`,
+    null,
+    undefined,
+  ),
+});
+const BUFFER_SHARED = need("`SharedArrayBuffer`", "((all) => { new Uint8Array(all)[3] = 7; return new Uint8Array(all)[3]; })(new SharedArrayBuffer(8))", 7);
+/** A module with a function that reads the first byte of a memory from outside. */
+const WASM = need(
+  "`WebAssembly`",
+  `((memory) => {
+    const bytes = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 2, 8, 1, 1, 109, 1, 109, 2, 0, 1, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 9, 1, 7, 0, 65, 0, 45, 0, 0, 11];
+    new Uint8Array(memory.buffer)[0] = 7;
+    return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)), { m: { m: memory } }).exports.f();
+  })(new WebAssembly.Memory({ initial: 1 }))`,
+  7,
+);
+const INTL_DATE = need("`Intl`", "new Intl.DateTimeFormat('en', { dateStyle: 'full', timeZone: 'UTC' }).format(0)", "Thursday, January 1, 1970");
+const INTL_NUMBER = need("`Intl`", "new Intl.NumberFormat('de', { style: 'currency', currency: 'EUR' }).format(1234.5)", "1.234,50\u00a0€");
+const NEW_FUNCTION = need("`new Function`", "new Function('a', 'return a + 1')(1)", 2);
 
 /** The time limit has ended the program. */
 export const TIME_IS_UP =
@@ -186,9 +342,14 @@ const NO_MEMORY = new RegExp(
     "limit 'memory'$",
     "'lost': .* (out-of-memory|array-too-long|did-not-stop): ",
     "InternalError: out of memory$",
+    // QuickJS without the memory for an error throws `null`.
+    "QuickJSUnwrapError: null$",
     "Isolate was disposed during execution due to memory limit$",
-    "RangeError: (Array buffer allocation failed|Too many properties to enumerate|Invalid array length)$",
+    "RangeError: (Array buffer allocation failed|Too many properties to enumerate|Invalid array length|Map maximum size exceeded)$",
+    "RangeError: WebAssembly\\.Memory\\(\\): could not allocate memory$",
+    "RangeError: the WebAssembly module is too large: with it the program would hold more memory",
     "(Garbage-collected heap size exceeded|Maximum heap memory limit of |Array allocation too large)",
+    "Cannot reserve \\d+ bytes of direct buffer memory",
     "Error \\[ERR_WORKER_OUT_OF_MEMORY\\]: ",
     "failed: .*, at its limit v8_heap_bytes$",
     "its process ended: SIG(TRAP|ILL|ABRT)",
@@ -196,6 +357,8 @@ const NO_MEMORY = new RegExp(
     .map((words) => `^${words}`)
     .join("|"),
 );
+/** The largest table that V8 can make. That is no limit of a program's memory. */
+export const TABLE_FULL = /^RangeError: (Map maximum size exceeded|Too many properties to enumerate)$/;
 /** `run` ends a program for a call that nobody waits for. */
 const NO_WAY = /^RunDetachedBridgeRequestError: /;
 
@@ -278,6 +441,97 @@ export const ATTACKS: readonly Attack[] = [
   {
     title: "`ArrayBuffer`s without end, each written to",
     work: bomb("buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(1048576).fill(1)); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+  },
+  {
+    title: "`ArrayBuffer`s of 100 bytes without end, each written to",
+    work: bomb("small-buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(100).fill(1).buffer); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+  },
+  {
+    title: "`SharedArrayBuffer`s without end, each written to",
+    work: bomb("shared-buffers", "() => { const all = []; for (;;) all.push(new Uint8Array(new SharedArrayBuffer(1048576)).fill(1)); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+    needs: BUFFER_SHARED,
+  },
+  {
+    title: "A `Map` with new numbers without end",
+    work: bomb("map", "() => { const all = new Map(); for (let i = 0; ; i++) all.set(i, i); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+  },
+  {
+    title: "Memories of WebAssembly without end, each written to",
+    work: bomb(
+      "wasm-memories",
+      `() => {
+        const all = [];
+        for (;;) {
+          const memory = new WebAssembly.Memory({ initial: 16 });
+          new Uint8Array(memory.buffer).fill(1);
+          all.push(memory);
+        }
+      }`,
+    ),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+    needs: WASM,
+  },
+  {
+    // Each another one: V8 keeps modules of the same bytes only once. 2 MiB of each is a section without a meaning.
+    title: "Modules of WebAssembly without end, each of 2 MiB",
+    work: bomb(
+      "wasm-modules",
+      `() => {
+        const all = [];
+        const bytes = new Uint8Array(13 + 2097152);
+        bytes.set([0, 97, 115, 109, 1, 0, 0, 0, 0, 128, 128, 128, 1]);
+        for (let i = 0; ; i++) {
+          new DataView(bytes.buffer).setUint32(16, i);
+          all.push(new WebAssembly.Module(bytes));
+        }
+      }`,
+    ),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+    needs: WASM,
+  },
+  {
+    title: "Formats for dates without end",
+    work: bomb("date-formats", "() => { const all = []; for (;;) all.push(new Intl.DateTimeFormat('en', { dateStyle: 'full' })); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+    needs: INTL_DATE,
+  },
+  {
+    title: "Formats for numbers without end",
+    work: bomb("number-formats", "() => { const all = []; for (;;) all.push(new Intl.NumberFormat('de', { style: 'currency', currency: 'EUR' })); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+    needs: INTL_NUMBER,
+  },
+  {
+    title: "One function, each time twice as large",
+    work: bomb("large-function", "() => { for (let n = 1e5; ; n *= 2) new Function('return [' + 'a=>a,'.repeat(n) + ']'); }"),
+    alone: "takes more than 512 MiB",
+    stopped: NO_MEMORY,
+    needs: NEW_FUNCTION,
+  },
+  {
+    // The text stays the same. A longer one each time would come to the longest that V8 can make.
+    title: "JSON of 90 MB, parsed again and again, and every result kept",
+    work: bomb(
+      "json",
+      `() => {
+        const one = '{"id":1,"name":"abcdefghijklmnopqrstuvwxyz","tags":[1,2,3],"more":{"a":true}},';
+        const text = "[" + one.repeat(1200000) + "1]";
+        const all = [];
+        for (;;) all.push(JSON.parse(text));
+      }`,
+    ),
     alone: "takes more than 512 MiB",
     stopped: NO_MEMORY,
   },
