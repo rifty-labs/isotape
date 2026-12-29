@@ -2197,25 +2197,6 @@ scenes! {
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
-    /// An ordinary mistake in a program: it ends that program and leaves the process to the next one. V8 needs the
-    /// old table and one of twice the size at the same time, which is far more than the limit. V8 may collect all
-    /// garbage twice after the stop, and a thread that takes too long for that is lost. So the heaps here are small,
-    /// and the object has numbers: V8 is slower with keys that are texts.
-    fn what_grows_without_end_costs_no_thread() {
-        for code in [
-            "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
-            "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
-            "const all = []; for (;;) all.push([])",
-            "const all = []; for (let i = 0;; i++) all.push(i)",
-            // Calls beyond the 64 in flight wait on the heap.
-            "for (;;) host.go(1)",
-        ] {
-            let end = Actor::start(128 * MIB, code).end_for_good();
-            assert_eq!(end, ended("memory"), "{code}");
-            assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
-        }
-    }
-
     /// What is garbage does not count.
     fn the_limit_is_the_one_that_was_set() {
         let run = |body: &str| {

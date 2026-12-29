@@ -836,7 +836,8 @@ Whole numbers:
 
 - **`cpuMs` and `wallMs`:** what your programs need, with room for a first run. The first two runs of a program in a
   process compile it, and sometimes a later one, and that counts. Set `wallMs` above the time your own functions may
-  take: whatever the program waits for itself is included.
+  take: whatever the program waits for itself is included. In `'shared-process'` [leave `cpuMs`
+  low](neighbours.md#by-a-program-that-does-not-stop).
 - **`heapMiB` and `buffersMiB`:** no higher than you need. V8 often frees what a program has dropped only when one of
   them is nearly full. And [the memory to plan for](#memory-to-plan-for) grows with both.
 - **`hostCalls`:** lower, if your functions return [large values](#host-functions).
