@@ -585,9 +585,14 @@ gives two sockets of a new worker room for 128 KiB before anything else has them
 - *The bound.* So not every worker gets it, only as many at a time as can hold an eighth of that memory together in their large pipes in the worst case, going by
   its blocks of 2 KiB and `kern.ipc.nmbclusters`: 10 on a Mac with 8 GB, 21 with 16, 42 with 32 or more. The others keep 8 KiB, and are only
   slower. With the default options and all workers hostile, all pipes of one `Isotape` together hold at most 31 % of these blocks on a Mac with
-  8 GB or more, also while setups run, and 37 % on a machine with 7 GB. With 8 KiB for all it was up to 19 and 26 %. The eighth is for each
-  `Isotape`, because each has a starter of its own. So several on one Mac add up, and two can hold twice as much: up to 61 % with
-  8 GB or more. A worker that a program has taken over can [outlive a starter that was killed](api.md#life-cycle), and what it holds then comes on top. If the system does not say how much there is, nobody gets it.
+  8 GB or more, also while setups run, and 37 % on a machine with 7 GB. With 8 KiB for all it was up to 19 and 26 %.
+- *Several add up.* The eighth is for each `Isotape`, because each has a starter of its own. With 8 GB or more two can hold up to 61 %
+  of the blocks, three up to 91 %, and four all of them. With 7 GB two can hold 74 %, and three all. If all are used up, other connections of the
+  machine find no room either. So have few `Isotape` on a small Mac, best one for all tenants.
+- *Calculated and measured.* These shares are calculated. Measured is one `Isotape` on a machine with 7 GB and 129 workers, all pipes full: 36 %, and new
+  connections still worked.
+- *What is not counted.* A worker that a program has taken over can [outlive a starter that was killed](api.md#life-cycle), and what it holds then comes on top.
+- *If the system does not say* how much there is, nobody gets large pipes.
 - *Who gets it.* The first ones, and no place moves to another worker. A place is free again when the process has ended and the service
   has closed its ends of the pipes, which it says with order 5: until then what the worker wrote can still lie there. An order 5 for a worker
   that has not ended ends the starter.

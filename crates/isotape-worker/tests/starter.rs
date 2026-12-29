@@ -1901,6 +1901,7 @@ impl Worker {
     /// wake whoever writes for so little.
     #[track_caller]
     fn wait_for_output(&self, room: usize) {
+        let mut waits = 0;
         loop {
             let mut unread: libc::c_int = 0;
             // SAFETY: the socket is open, and the kernel writes one number, for which there is room.
@@ -1917,6 +1918,9 @@ impl Worker {
                 assert!(unread as usize <= room, "{unread} of {room}");
                 return;
             }
+            // Only for a pipe without that room: it never holds so many.
+            waits += 1;
+            assert!(waits < 6000, "its output holds {unread} of {room}");
             thread::sleep(Duration::from_millis(5));
         }
     }
