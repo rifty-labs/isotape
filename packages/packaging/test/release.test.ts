@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WORKER_PACKAGES } from "../../isotape/src/binary.ts";
+import { DOCUMENTS as PACKED, withLinksOutside } from "../src/links.ts";
 import { faultsOfPackage } from "../src/release-files.ts";
 import { versionOfV8 } from "../src/sbom.ts";
 import { faultsOfVersions, REPOSITORY } from "../src/version.ts";
@@ -26,6 +28,29 @@ function faults(name: string, manifest: object, files: Readonly<Record<string, s
 test("a package that fits has no faults", () => {
   assert.equal(faults("isotape", main, DOCUMENTS), "");
   assert.equal(faults(WORKER, worker, NOTICES), "");
+});
+
+const RAW = "https://raw.githubusercontent.com/rifty-labs/isotape";
+
+test("the documents we pack pass the release check and the README shows the logo of this commit", () => {
+  const files = Object.fromEntries(PACKED.map((file) => {
+    const text = readFileSync(join(REPOSITORY, file), "utf8");
+    return [file, withLinksOutside(text, file, PACKED, COMMIT)];
+  }));
+  assert.equal(faults("isotape", main, files), "");
+  assert.ok(existsSync(join(REPOSITORY, "docs/isotape.png")));
+  assert.ok(files["README.md"].includes(`<img src="${RAW}/${COMMIT}/docs/isotape.png"`));
+});
+
+test("only the exact raw logo at the build commit passes the release check", () => {
+  for (const path of [
+    "main/docs/isotape.png", "9b7c1e49/docs/isotape.png", `${COMMIT}0/docs/isotape.png`,
+    `${COMMIT}/docs/isotape.png.old`, `${COMMIT}/GOAL.md`, "issues/docs/isotape.png", "releases/latest/GOAL.md",
+  ]) {
+    const url = `${RAW}/${path}`;
+    const files = { ...DOCUMENTS, "README.md": `<img src="${url}">` };
+    assert.ok(faults("isotape", main, files).includes(url), url);
+  }
 });
 
 test("no package of a release has scripts or a dependency that nobody named, and each is of its version", () => {
@@ -63,12 +88,17 @@ test("no document of a release links to this repository as it is on main, or in 
   const github = "https://github.com/rifty-labs/isotape";
   const withLink = (link: string) => faults("isotape", main, { ...DOCUMENTS, "docs/memory.md": `[a](${link})` });
   const wrong = (link: string) => `docs/memory.md of isotape links to ${link}, and the package is made from ${COMMIT}`;
-  for (const place of ["blob/main/GOAL.md", "tree/main/bench", "blame/main/GOAL.md", "blob/main/SECURITY.md5", "blob/9b7c1e49/GOAL.md", `blob/${COMMIT}0/GOAL.md`]) {
+  for (const place of [
+    "blob/main/GOAL.md", "tree/main/bench", "blame/main/GOAL.md", "blob/main/SECURITY.md5",
+    "blob/9b7c1e49/GOAL.md", `blob/${COMMIT}0/GOAL.md`, "issues-old/GOAL.md",
+  ]) {
     assert.equal(withLink(`${github}/${place}`), wrong(`${github}/${place}`));
   }
   const raw = "https://raw.githubusercontent.com/rifty-labs/isotape/main/GOAL.md";
   assert.equal(withLink(raw), wrong(raw));
-  for (const right of [`blob/${COMMIT}/GOAL.md#v8`, "blob/main/SECURITY.md#report-a-hole", "issues/101", ""]) assert.equal(withLink(`${github}/${right}`), "");
+  for (const right of [
+    `blob/${COMMIT}/GOAL.md#v8`, "blob/main/SECURITY.md#report-a-hole", "issues/101", "issues?q=v8", "pull/1", "releases", "security", "",
+  ]) assert.equal(withLink(`${github}/${right}`), "");
 });
 
 test("the list of what is in a worker names V8 by its own version, which programs that know its holes look for", () => {

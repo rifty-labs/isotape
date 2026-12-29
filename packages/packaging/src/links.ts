@@ -7,6 +7,7 @@ import { REPOSITORY } from "./version.ts";
 export const DOCUMENTS = ["README.md", "LICENSE", "docs/api.md", "docs/memory.md", "docs/neighbours.md"];
 
 const GITHUB = "https://github.com/rifty-labs/isotape/blob";
+const logo = (ref: string) => `https://raw.githubusercontent.com/rifty-labs/isotape/${ref}/docs/isotape.png`;
 /** Whoever has an old version still has to read how to report a hole today. */
 const ALWAYS_NEWEST = ["SECURITY.md"];
 
@@ -16,6 +17,8 @@ const ALWAYS_NEWEST = ["SECURITY.md"];
  * it, and makes of a link to a file beside it one to the newest on GitHub.
  */
 export function withLinksOutside(text: string, document: string, packed: readonly string[], commit: string): string {
+  // The README uses HTML to size the image. GitHub's blob page would not render as an image.
+  if (document === "README.md") text = text.replace(`<img src="${logo("main")}"`, `<img src="${logo(commit)}"`);
   // `[a](path#place "title")`, and `[b]: path#place "title"`, which `[a][b]` stands for.
   const links = /(\]\(|^ {0,3}\[[^\]\n]+\]:[ \t]+)(?![a-z]+:|#)([^)#\s]+)(#[^)\s]*)?(?=[ \t]*(?:\)|["'(]|$))/gm;
   return text.replace(links, (link, start: string, path: string, place = "") => {
@@ -30,8 +33,11 @@ export function withLinksOutside(text: string, document: string, packed: readonl
 
 /** The links of a packed document to files of this repository at another place than `commit`, such as `main`. */
 export function linksToOtherCommits(text: string, commit: string): string[] {
-  // Whatever the server is called, and `blame` and `commits` too. What is no file has no commit.
-  const links = text.match(/https?:\/\/[^/\s]+\/rifty-labs\/isotape\/(?!(?:issues|pull|releases|security)\b)[^)\s"'>]+/g) ?? [];
+  const links = text.match(/https?:\/\/[^/\s]+\/rifty-labs\/isotape\/[^)\s"'>]+/g) ?? [];
+  // Only on github.com are these pages rather than names of refs.
+  const page = /^https:\/\/github\.com\/rifty-labs\/isotape\/(?:issues|pull|releases|security)(?:[/?#]|$)/;
   const newest = ALWAYS_NEWEST.map((file) => `${GITHUB}/main/${file}`);
-  return links.filter((link) => !link.startsWith(`${GITHUB}/${commit}/`) && !newest.includes(link.replace(/#.*/, "")));
+  return links.filter((link) =>
+    !page.test(link) && link !== logo(commit) && !link.startsWith(`${GITHUB}/${commit}/`) && !newest.includes(link.replace(/#.*/, ""))
+  );
 }

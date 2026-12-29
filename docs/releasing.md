@@ -4,7 +4,7 @@ For people who build them. What a user has to know is in the [README](../README.
 
 | Package | What is in it | Packed | Installed |
 |---|---|---|---|
-| `isotape` | the client, JavaScript and types; no dependencies but the two below | 0.2 MB | 0.7 MB |
+| `isotape` | the client, JavaScript and types; no dependencies but the two below | 0.2 MB | 0.8 MB |
 | `@isotape/linux-x64-gnu` | the worker for Linux | 19 MB | 55 MB |
 | `@isotape/darwin-arm64` | the worker for macOS | 17 MB | 48 MB |
 
@@ -15,7 +15,8 @@ package that is missing, of another version, or may not be executed (`ISOTAPE_BR
 
 The first has the README and `docs/` that a user needs. A link from them to a file that is not in the package leads
 to that file in the commit the package is made from, so that it fits the version one has. In the README all links to files
-do, because npmjs.com shows it and would lead to the newest file. Only `SECURITY.md` is always the newest.
+do, because npmjs.com shows it and would lead to the newest file. The logo comes from that same commit.
+Only `SECURITY.md` is always the newest.
 `release-files.ts` fails on a link to any other place in the files of this repository.
 
 `packages/packaging` makes them, and publishes nothing.
@@ -23,9 +24,10 @@ do, because npmjs.com shows it and would lead to the newest file. Only `SECURITY
 ```sh
 export RUSTY_V8_ARCHIVE_SHA256=…  # `v8` in .github/workflows/packaging.yml, for your system
 pnpm install --frozen-lockfile
-packages/packaging/linux/build.sh # or macos/build.sh, on a Mac
+packages/packaging/linux/build.sh # on Linux, and packages/packaging/macos/build.sh on a Mac
+# Copy the Mac worker to the same path on Linux, then pack both there.
 node packages/packaging/src/pack.ts --worker linux-x64=target/package/linux-x64/isotape-worker \
-  --worker darwin-arm64=…         # on Linux any file will do, to try the rest
+  --worker darwin-arm64=target/package/darwin-arm64/isotape-worker
 packages/packaging/clean/run.sh
 ```
 
