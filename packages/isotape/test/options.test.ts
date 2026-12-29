@@ -35,6 +35,18 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
   new Isotape({ maxRuns: undefined, placement: undefined } as unknown as IsotapeOptions);
 });
 
+test("memory groups reject every unknown own key before reading the reserve", () => {
+  for (const key of ["extra", Symbol("extra")]) {
+    const memoryGroups = Object.defineProperty({
+      get keepForServiceMiB(): number {
+        return assert.fail("the reserve was read before the names were checked");
+      },
+    }, key, { value: 1, enumerable: typeof key === "symbol" });
+    assert.throws(() => new Isotape({ memoryGroups }), bad(`\`memoryGroups.${String(key)}\` is not an option. Allowed: keepForServiceMiB.`));
+  }
+  assert.deepEqual(workers(), []);
+});
+
 test("memory groups need an explicit whole number of MiB that the starter can read", async () => {
   for (const keepForServiceMiB of [undefined, 0, -1, 1.5, 2 ** 32, NaN, Infinity, "512", null, true]) {
     assert.throws(() => new Isotape({ memoryGroups: { keepForServiceMiB: anything(keepForServiceMiB) } }), {

@@ -103,7 +103,11 @@ export function readPoolOptions(options: IsotapeOptions): PoolOptions {
     if (typeof memoryGroups !== "object" || memoryGroups === null || !isPlain(Object.getPrototypeOf(memoryGroups))) {
       throw wrong("memoryGroups", memoryGroups, "false or `{ keepForServiceMiB: 512 }`");
     }
-    checkNames(memoryGroups, "`memoryGroups`", "memoryGroups.", ["keepForServiceMiB"]);
+    for (const key of Reflect.ownKeys(memoryGroups)) {
+      if (key !== "keepForServiceMiB") {
+        throw badOption(`\`memoryGroups.${cut(String(key))}\` is not an option. Allowed: keepForServiceMiB.`);
+      }
+    }
     keepForServiceMiB = Object.hasOwn(memoryGroups, "keepForServiceMiB") ? memoryGroups.keepForServiceMiB : undefined;
     if (keepForServiceMiB === undefined || !Number.isInteger(keepForServiceMiB) || keepForServiceMiB < 1 || keepForServiceMiB > 2 ** 32 - 1) {
       throw wrong("memoryGroups.keepForServiceMiB", keepForServiceMiB, "a whole number from 1 to 4294967295");

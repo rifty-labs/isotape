@@ -388,20 +388,16 @@ fn each_worker_has_a_group_and_the_service_another() {
         // Half, or what is free but for an eighth. The service and two workers have less than 150 MiB of it.
         assert!((200 * MIB..=350 * MIB).contains(&most), "{most}");
     }
-    let all: u64 = read(group.join(WORKERS).join("memory.max"))
-        .parse()
-        .unwrap();
-    assert_eq!(all, (400 - 48) * MIB);
+    assert_eq!(budget(&group), (400 - 48) * MIB);
     // A program that looks at its own group only, as Node does, sees what it saw before.
     assert_eq!(read(service.join("memory.max")), (400 * MIB).to_string());
-    // And one that is told its limit anew.
-    fs::write(group.join("memory.max"), (390 * MIB).to_string()).unwrap();
-    until(|| read(service.join("memory.max")) == (390 * MIB).to_string());
-    let limit = || read(group.join(WORKERS).join("memory.max"));
-    assert_eq!(limit(), ((390 - 48) * MIB).to_string());
-    fs::write(group.join("memory.max"), (520 * MIB).to_string()).unwrap();
-    until(|| read(service.join("memory.max")) == (520 * MIB).to_string());
-    assert_eq!(limit(), ((520 - 48) * MIB).to_string());
+    for outer in [390, 520] {
+        resize(&group, outer);
+        // A look already in progress can copy the new limit after reading the old one for workers.
+        looks(&group, 2);
+        assert_eq!(read(service.join("memory.max")), (outer * MIB).to_string());
+        assert_eq!(budget(&group), (outer - 48) * MIB);
+    }
 }
 
 /// What a worker could do about its group, before its own lock is on.
