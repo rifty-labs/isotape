@@ -3161,6 +3161,11 @@ pub(crate) mod tests {
             work: HOURS,
             wall: HOURS,
         };
+        let limits = Limits {
+            wall_time: HOURS,
+            cpu_time: HOURS,
+            ..Limits::default()
+        };
         for code in [
             "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
             "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
@@ -3174,9 +3179,7 @@ pub(crate) mod tests {
             let program = Program::new(format!("export default (_, host) => {{ {code} }}"));
             let program = program.host_function("go").limits(Limits {
                 heap_bytes: HEAP,
-                wall_time: HOURS,
-                cpu_time: HOURS,
-                ..Limits::default()
+                ..limits
             });
             let run = start_with(program, Opens(says), grace).unwrap();
             let (outcome, open) = hears.recv().unwrap();
@@ -3194,7 +3197,8 @@ pub(crate) mod tests {
             drop(run);
             assert!(hears.recv().is_err());
             let process = Process::new();
-            process.start_small("next");
+            let next = Program::new("export default 1").limits(limits.clone());
+            process.start("next", next, grace, || {});
             process.says(Said::Ended("next", OK));
         }
     }
