@@ -25,6 +25,11 @@ pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<OwnMemory, Unavailable
     Err(Unavailable::Platform)
 }
 
+/// See [`crate::in_gvisor`].
+pub(crate) fn in_gvisor() -> bool {
+    false
+}
+
 /// See [`crate::lock_starter`].
 pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
     Err(Unavailable::Platform)

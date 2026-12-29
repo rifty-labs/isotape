@@ -2,6 +2,9 @@
 //! tables of its whole memory for each start. This process is small, so it is quick. It runs no program of a
 //! guest, does not start V8, and is given nothing to read but the orders below. docs/protocol.md, "The starter".
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "starter/large_pipes.rs"]
+mod large_pipes;
 #[cfg(target_os = "linux")]
 #[path = "starter/seat.rs"]
 mod seat;
@@ -36,6 +39,10 @@ const NO_FILE: u32 = u32::MAX;
 const KILL: u32 = 0;
 /// The other orders start a worker, with these options.
 const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
+
+/// Not in [`OPTIONS`]: both ends of all pipes of a worker that has ended are closed.
+#[cfg(target_os = "macos")]
+const PIPES_CLOSED: u32 = 5;
 
 /// The threads of a worker beside those of its runs. We count 87 at most: 16 of V8, the first one, those by the names
 /// `isotape-lost`, `-leave`, `-write`, `-late`, `-watch` and `-pages`, and 64 on which the isolate of a run that is over
@@ -80,11 +87,11 @@ const HAS_IT: &str = r#"{"cmd":"NODE_HANDLE_ACK"}"#;
 const NO_ROOM: &str = r#"{"cmd":"NODE_HANDLE_NACK"}"#;
 
 /// Takes orders on descriptor 0 and tells what became of them on descriptor 3, until the service closes the first.
-/// Ends all workers then. `runs`: how many one of them may have at a time. `in_groups`: whether each gets a
-/// memory group of its own, if that can be done. `for_tests` stands in for what the system says: the MiB a worker may have while
+/// Ends all workers then. `runs`: how many one of them may have at a time. `reserve`: MiB kept for the service
+/// if it asks for memory groups. `for_tests` stands in for what the system says: the MiB a worker may have while
 /// the machine is short of memory, a file with the system's level, and a program that says whether the sandbox works.
-pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str]) -> ! {
-    if in_groups {
+pub fn start(program: OsString, runs: &str, reserve: Option<u32>, for_tests: &[&str]) -> ! {
+    if reserve.is_some() {
         // Also in the copies that this process makes of itself for them.
         end_where_it_panics();
     }
@@ -96,6 +103,8 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
         Ok(mib) => u64::from(mib) << 20,
         Err(_) => end(&format!("{} is no number of MiB", plain(text))),
     });
+    // The answer is kept: after the lock nobody can ask.
+    system::in_gvisor();
     let sees_limits = match for_tests.first() {
         None => system::sees_limits(),
         Some(_) => Ok(()),
@@ -127,8 +136,9 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
     let closed = unsafe { close_inherited(&keep) };
     let first_to_end = system::FirstToEnd::new();
     // Also before the lock, which refuses to make one. Not if this process is not alone: it makes a copy of itself for them.
-    let groups =
-        (in_groups && closed.is_ok()).then(|| system::WorkerGroups::new(parent_id(), most_threads));
+    let groups = reserve
+        .filter(|_| closed.is_ok())
+        .map(|mib| system::WorkerGroups::new(parent_id(), most_threads, mib));
     // After that: the group of the service may still have the limit that held for the last starter.
     let most_memory = most_for_tests.map_or_else(system::most_memory, Ok);
     // SAFETY: this process has one thread, and uses no environment.
@@ -147,7 +157,8 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
-        .bound(first_to_end, most_memory, sees_limits, groups)
+        .tell_of_gvisor()
+        .and_then(|()| starter.bound(first_to_end, most_memory, sees_limits, groups))
         // In the lock, which workers inherit. If there is no room to try it, the first start does.
         .and_then(|()| starter.look_who_has_the_turn().map(drop))
         .and_then(|()| starter.work(orders, ended));
@@ -219,6 +230,9 @@ struct Starter {
     same_turn: Option<bool>,
     /// What every worker locks itself by, and the checker tries out. Made once, when the first of them are under way.
     rules: Option<system::Rules>,
+    /// Which workers have pipes with more room.
+    #[cfg(target_os = "macos")]
+    large_pipes: large_pipes::LargePipes,
 }
 
 /// Why no worker may be used.
@@ -329,6 +343,8 @@ impl Starter {
             checker,
             same_turn: None,
             rules: None,
+            #[cfg(target_os = "macos")]
+            large_pipes: large_pipes::LargePipes::new(system::socket_memory()),
         }
     }
 
@@ -347,6 +363,16 @@ impl Starter {
                 Err(why)
             }
         }
+    }
+
+    /// What isotape asks of the kernel for the order at the end of memory and for the turn on a processor succeeds there and does
+    /// nothing. So nothing below notices.
+    fn tell_of_gvisor(&mut self) -> Result<(), String> {
+        if !system::in_gvisor() {
+            return Ok(());
+        }
+        let why = io::Error::other("the name of the system ends with -gvisor");
+        self.tell_gap("gvisor", &why)
     }
 
     /// What keeps workers from taking all memory.
@@ -382,8 +408,11 @@ impl Starter {
         }
         match groups {
             Some(Ok(groups)) => {
+                if let Some(why) = groups.different_reserve() {
+                    self.tell_gap("reserve", &io::Error::other(why))?;
+                }
                 self.groups = Some(groups);
-                self.tell_if_unlimited()?;
+                self.tell_of_limits()?;
             }
             Some(Err(why)) => self.tell_gap("groups", &io::Error::other(why))?,
             None => {}
@@ -396,14 +425,17 @@ impl Starter {
         if let Err(error) = self.bound_groups() {
             self.cannot_look(&error)?;
         }
-        self.tell_if_unlimited()
+        self.tell_of_limits()
     }
 
-    fn tell_if_unlimited(&mut self) -> Result<(), String> {
+    fn tell_of_limits(&mut self) -> Result<(), String> {
         match &self.groups {
             Some(groups) if groups.has_no_limit() => {
                 self.tell_gap("unlimited", &io::Error::other(UNLIMITED))
             }
+            Some(groups) if groups.at_floor() => self.tell_gap("floor", &io::Error::other(
+                "keepForServiceMiB would leave less than 8 MiB for all workers, so their limit is 8 MiB. Even one worker may need more. Raise the outer memory limit or lower keepForServiceMiB",
+            )),
             _ => Ok(()),
         }
     }
@@ -510,7 +542,7 @@ impl Starter {
         if let Err(error) = self.end_those_with_too_much() {
             self.cannot_look(&error)?;
         }
-        self.tell_if_unlimited()
+        self.tell_of_limits()
     }
 
     fn end_those_with_too_much(&mut self) -> io::Result<()> {
@@ -668,6 +700,14 @@ impl Starter {
             self.killed.push(number);
             return self.tell_killed();
         }
+        #[cfg(target_os = "macos")]
+        if what == PIPES_CLOSED {
+            if self.workers.contains_key(&number) {
+                return Err(format!("worker {number} has not ended"));
+            }
+            self.large_pipes.closed(number);
+            return Ok(());
+        }
         let sort = what - 1;
         if OPTIONS.get(sort as usize).is_none() {
             return Err(format!("there is no order {what}"));
@@ -749,7 +789,7 @@ impl Starter {
         } else {
             system::Checker::start(self.checker.as_deref())
         };
-        let (mut spawned, place, no_group) = self.start(sort, file.as_ref())?;
+        let (mut spawned, place, no_group) = self.start(number, sort, file.as_ref())?;
         if let Some(error) = no_group {
             self.tell_gap("group", &error)?;
         }
@@ -779,6 +819,11 @@ impl Starter {
             && let Some(groups) = &mut self.groups
         {
             groups.ended(number);
+        }
+        // The service never gets these pipes, and they are closed before the next ones are made.
+        #[cfg(target_os = "macos")]
+        if spawned.is_err() || !matches!(is_shown, Ok(true)) {
+            self.large_pipes.closed(number);
         }
         match spawned {
             Ok((mut worker, _)) if !matches!(is_shown, Ok(true)) => {
@@ -851,12 +896,21 @@ impl Starter {
     }
 
     /// Starts a worker, in a group of its own if there can be one, and says why if not. The service gets its ends of the pipes.
-    fn start(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
+    #[cfg_attr(target_os = "linux", expect(unused_variables))]
+    fn start(&mut self, number: u32, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
         if let Err(no_room) = self.look_who_has_the_turn()? {
             return Ok((Err(no_room), None, None));
         }
         match pipes() {
             Ok((ours, theirs)) => {
+                // Those that are written to: the service's end of the input, and the worker's end of the output.
+                #[cfg(target_os = "macos")]
+                if self.large_pipes.take(number) {
+                    let [input, _, _] = &ours;
+                    let [_, output, _] = &theirs;
+                    large_pipes::make_room(input.as_fd());
+                    large_pipes::make_room(output.as_fd());
+                }
                 let (worker, place, no_group) = self.start_in_group(sort, theirs, file)?;
                 Ok((worker.map(|worker| (worker, ours)), place, no_group))
             }

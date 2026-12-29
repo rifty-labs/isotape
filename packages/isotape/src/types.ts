@@ -30,11 +30,11 @@ export interface IsotapeOptions {
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
   /**
-   * Ask Linux to limit each worker process and all workers together. This can save your service when memory runs
-   * out, but it can still end, and a worker can end sooner. Listen for ISOTAPE_NO_MEMORY_GROUPS before the first
-   * run or prepare. Programs can still run without the requested limits. Default false.
+   * Ask Linux to limit each worker and leave this many MiB for the service outside the workers' combined limit.
+   * Give the same whole number from 1 to 4294967295 to every instance. Listen for ISOTAPE_NO_MEMORY_GROUPS
+   * before the first run or prepare. Programs can still run without the requested limits. Default false.
    */
-  readonly memoryGroups?: boolean;
+  readonly memoryGroups?: false | { readonly keepForServiceMiB: number };
 }
 
 export interface RunOptions {

@@ -19,6 +19,8 @@ export type Whom = "one" | "later" | "all";
 const KILL = 0;
 /** Instead of the descriptor of a file. */
 const NO_FILE = 0xffff_ffff;
+/** Its pipes are closed, after it has ended. For macOS, where the starter gives only some workers pipes with more room. */
+const PIPES_CLOSED = 5;
 const START = { one: 1, later: 2, all: 3 } as const satisfies Record<Whom, number>;
 
 const NAME = "process that starts the workers";
@@ -67,7 +69,7 @@ type Message =
   | { readonly refused: number; readonly error: number }
   | { readonly killed: number }
   | { readonly total: number }
-  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "priority"; readonly why: string }
+  | { readonly gap: "service" | "end-first" | "look" | "limit" | "groups" | "group" | "unlimited" | "reserve" | "floor" | "priority" | "gvisor"; readonly why: string }
   | { readonly ended: number; readonly code: number | null; readonly signal: number | null; readonly memory?: number; readonly threads?: number; readonly headless?: number; readonly unasked?: true; readonly filled?: number }
   | { readonly unavailable: string };
 
@@ -80,19 +82,19 @@ export class Starter {
   readonly #binary: string;
   readonly #program: string;
   readonly #runs: number;
-  readonly #groups: boolean;
+  readonly #keepForServiceMiB: number | undefined;
   #process: StarterProcess | undefined;
 
   /**
    * `binary` is the program of isotape, and `program` what it starts: the same but in tests. `runs` is how many one worker
    * may have at a time. The starter ends one that has more threads than these can need. With
-   * `groups` it gives each worker a memory group, or says why it cannot.
+   * `keepForServiceMiB` it gives each worker a memory group, or says why it cannot.
    */
-  constructor(binary: string, program = binary, runs = 32, groups = false) {
+  constructor(binary: string, program = binary, runs = 32, keepForServiceMiB?: number) {
     this.#binary = binary;
     this.#program = program;
     this.#runs = runs;
-    this.#groups = groups;
+    this.#keepForServiceMiB = keepForServiceMiB;
   }
 
   /**
@@ -102,7 +104,7 @@ export class Starter {
    */
   start(whom: Whom, asker: Asker, file?: number): Asked {
     // All of it: it outlives this call, and Node may keep the context of the caller with whatever is made in it.
-    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#groups));
+    if (this.#process?.takesOrders !== true) this.#process = inNoContext(() => new StarterProcess(this.#binary, this.#program, this.#runs, this.#keepForServiceMiB));
     return this.#process.start(whom, asker, file);
   }
 
@@ -136,6 +138,15 @@ interface Entry {
   /** Files that keep the place of those that have not. */
   readonly places: number[];
   readonly wantsFile: boolean;
+  readonly rest: Rest;
+}
+
+/** What is left of a worker until its pipes are closed. They hold this, so it is apart from the asker and what that one holds. */
+interface Rest {
+  readonly number: number;
+  /** Of the pipes that have arrived, how many are not closed. */
+  open: number;
+  hasEnded: boolean;
 }
 
 class StarterProcess {
@@ -158,10 +169,12 @@ class StarterProcess {
   isGone = false;
   givesFiles = false;
 
-  constructor(binary: string, program: string, runs: number, groups: boolean) {
+  constructor(binary: string, program: string, runs: number, keepForServiceMiB: number | undefined) {
     this.#program = program;
-    this.#groups = groups;
-    const child = (this.#process = launch(binary, ["start", program, String(runs), ...(groups ? ["--groups"] : [])], ["pipe", "ignore", "pipe", "ipc"]));
+    this.#groups = keepForServiceMiB !== undefined;
+    const args = ["start", program, String(runs)];
+    if (keepForServiceMiB !== undefined) args.push("--groups", String(keepForServiceMiB));
+    const child = (this.#process = launch(binary, args, ["pipe", "ignore", "pipe", "ipc"]));
     child.on("error", (error) => {
       if (child.pid === undefined) this.#end(error.message);
     });
@@ -193,7 +206,8 @@ class StarterProcess {
     // ends the starter and all its workers. So there nothing is asked for that would not fit.
     const places = process.platform === "darwin" ? takePlaces() : [];
     const number = ++this.#last;
-    const entry: Entry = { asker, pid: undefined, pipes: 0, places, wantsFile: file !== undefined };
+    const rest = { number, open: 0, hasEnded: false };
+    const entry: Entry = { asker, pid: undefined, pipes: 0, places, wantsFile: file !== undefined, rest };
     this.#askers.set(number, entry);
     this.#order(START[whom], number, file);
     return {
@@ -232,7 +246,7 @@ class StarterProcess {
     order.writeUInt32LE(what, 0);
     order.writeUInt32LE(number, 4);
     order.writeUInt32LE(file, 8);
-    this.#unanswered.set(what === KILL ? -number : number, performance.now());
+    if (what !== PIPES_CLOSED) this.#unanswered.set(what === KILL ? -number : number, performance.now());
     this.#process.stdin!.write(order);
   }
 
@@ -241,10 +255,13 @@ class StarterProcess {
       const entry = this.#askers.get(message.of)!;
       entry.pipes++;
       closeAll(entry.places.splice(0, 1));
+      if (process.platform === "darwin") this.#tellWhenClosed(socket!, entry.rest);
       entry.asker.piped(message.pipe, socket!);
     } else if ("ended" in message) {
       const { ended, code, signal, unasked } = message;
-      const { asker, pipes } = this.#take(ended);
+      const { asker, pipes, rest } = this.#take(ended);
+      rest.hasEnded = true;
+      this.#closed(rest);
       if (pipes === PIPES) return asker.ended(code, nameOf(signal), whyEnded(message, this.#groups), unasked);
       asker.failed(NO_ROOM, undefined);
     } else if ("total" in message) {
@@ -273,6 +290,20 @@ class StarterProcess {
       const reason = `spawn ${this.#program} ${error}`;
       this.#take(message.refused).asker.failed(error === "EAGAIN" ? `${reason}. ${NO_TASKS}` : reason, undefined);
     }
+  }
+
+  #tellWhenClosed(pipe: Socket, rest: Rest): void {
+    rest.open++;
+    pipe.once("close", () => {
+      rest.open--;
+      this.#closed(rest);
+    });
+  }
+
+  /** What a worker wrote can lie in its pipe after its end, until the pipe is closed here. */
+  #closed({ number, open, hasEnded }: Rest): void {
+    if (process.platform !== "darwin" || open > 0 || !hasEnded) return;
+    if (this.takesOrders && this.#process.stdin?.writableEnded === false) this.#order(PIPES_CLOSED, number);
   }
 
   /** Nothing more is heard of it. */
@@ -355,6 +386,8 @@ const gaps = {
 };
 /** Only for who has asked for groups. Apart from the others, and with a code of its own: an ordinary container lacks what they need. */
 const noGroups = {
+  reserve: "isotape is using the service reserve already in effect for these memory groups",
+  floor: "isotape cannot leave the requested memory for your service",
   groups:
     "isotape makes no memory groups for its worker processes here, so if memory runs out, the system may end your service or the runs of other tenants, " +
     "and not only the process that took too much",
@@ -367,13 +400,25 @@ const noGroups = {
 const noPriority =
   "The programs of isotape have the same right to the processor as your service here, so while they compute your service may have to wait longer for its turn, about three times as long with many of them. " +
   "Let the service and its processes make the system call `setpriority`: in a systemd unit it is part of `@resources` for `SystemCallFilter=`. In a process namespace of its own let the service have a `/proc` of its own too";
+/** All in one: none of it is to be changed from inside, and gVisor does not say no to what isotape asks of it. */
+const inGvisor =
+  "isotape runs in gVisor here, which accepts some of what isotape asks of Linux and does not do it. " +
+  "When memory runs out, gVisor ends the whole container, your service too, and not only the worker process that took too much. A hostile program can bring that about, unless the options leave room for the worst. " +
+  "Programs have the same right to the processor as your service, so it may have to wait longer for its turn. " +
+  "A hostile program can compute for several times its `cpuMs`; `wallMs` holds. " +
+  "A process may have fewer memory mappings than gVisor says, so in `'shared-process'` a hostile program may end it with the runs of all tenants. " +
+  "Let something start the container again when it ends, and give tenants who must not harm each other a container each";
 const isOfGroups = (gap: string): gap is keyof typeof noGroups => gap in noGroups;
 const warned = new Set<string>();
 
 /** Once for the service, however many starters say it, or once for each thread of Node that uses isotape: nothing is wrong with a run, and an operator has to know. */
-function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority", why: string): void {
+function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority" | "gvisor", why: string): void {
   if (warned.has(gap)) return;
   warned.add(gap);
+  if (gap === "gvisor") {
+    process.emitWarning(`${inGvisor}. The options that leave enough room: docs/api.md, "A safe setting in gVisor". More: "Inside gVisor" there.`, { code: "ISOTAPE_IN_GVISOR" });
+    return;
+  }
   if (gap === "priority") {
     process.emitWarning(`${noPriority}. The system says: ${why}. More: docs/api.md, "Who has the processor first?".`, { code: "ISOTAPE_NO_PRIORITY" });
     return;
@@ -388,12 +433,20 @@ function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority", why: 
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
 
-/** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
+/** The starter reports the same field for memory pressure and for exceeding the combined worker budget. */
 function shortOfMemory(bytes: number, inGroups: boolean): string {
   const isMac = process.platform === "darwin";
+  if (inGroups && !isMac) {
+    return (
+      "Either the machine or its container was short of memory, or the workers exceeded their combined limit. " +
+      `The starter reported ${Math.round(bytes / 2 ** 20)} MiB for this worker. ` +
+      "Check the outer limit, compare the active `keepForServiceMiB` with your service's peak usage and leave enough room for all workers. " +
+      'See docs/memory.md, "A memory group for each worker process".'
+    );
+  }
   return (
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
-    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${inGroups ? ", or the most of all worker processes" : ""}. ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );

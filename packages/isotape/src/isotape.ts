@@ -17,11 +17,11 @@ export class Isotape {
   constructor(options: IsotapeOptions = {}) {
     checkNode();
     const poolOptions = readPoolOptions(options);
-    const { cacheDirectory, maxRuns, maxRunsPerTenant, memoryGroups, shared } = poolOptions;
+    const { cacheDirectory, maxRuns, maxRunsPerTenant, keepForServiceMiB, shared } = poolOptions;
     const worker = workerBinary();
     const keeper = cacheDirectory === undefined ? undefined : new Keeper(cacheDirectory, worker);
     const runsOfAWorker = Math.min(maxRuns, shared ? maxRuns : maxRunsPerTenant, MOST_RUNS_OF_A_PROCESS);
-    this.#pool = new Pool(poolOptions, new Starter(worker, worker, runsOfAWorker, memoryGroups), keeper);
+    this.#pool = new Pool(poolOptions, new Starter(worker, worker, runsOfAWorker, keepForServiceMiB), keeper);
     if (shared) warnOfFewMappings();
   }
 

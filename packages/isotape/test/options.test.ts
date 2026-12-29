@@ -23,12 +23,41 @@ test("the constructor names a wrong option, what it got and what is allowed", ()
     [{ cacheDirectory: "" }, '`cacheDirectory` is "". Allowed: a string, the path of a directory.'],
     [{ cacheDirectory: "/x\0" }, '`cacheDirectory` is "/x\\u0000". Allowed: a string, the path of a directory.'],
     [{ cacheDirectory: new URL("file:///x") }, "`cacheDirectory` is an object. Allowed: a string, the path of a directory."],
-    [{ memoryGroups: 1 }, "`memoryGroups` is 1. Allowed: true or false."],
-    [{ memoryGroups: null }, "`memoryGroups` is null. Allowed: true or false."],
+    [{ memoryGroups: 1 }, "`memoryGroups` is 1. Allowed: false or `{ keepForServiceMiB: 512 }`."],
+    [{ memoryGroups: null }, "`memoryGroups` is null. Allowed: false or `{ keepForServiceMiB: 512 }`."],
+    [{ memoryGroups: true }, "`memoryGroups` is true. Allowed: false or `{ keepForServiceMiB: 512 }`."],
+    [{ memoryGroups: [] }, "`memoryGroups` is an array. Allowed: false or `{ keepForServiceMiB: 512 }`."],
+    [{ memoryGroups: {} }, "`memoryGroups.keepForServiceMiB` is missing. Allowed: a whole number from 1 to 4294967295."],
+    [{ memoryGroups: { keepForServiceMiB: 12, extra: 1 } }, "`memoryGroups.extra` is not an option. Allowed: keepForServiceMiB."],
     [null, "The options of `new Isotape` must be an object, not null."],
   ];
   for (const [options, message] of cases) assert.throws(() => new Isotape(options as IsotapeOptions), bad(message));
   new Isotape({ maxRuns: undefined, placement: undefined } as unknown as IsotapeOptions);
+});
+
+test("memory groups reject every unknown own key before reading the reserve", () => {
+  for (const key of ["extra", Symbol("extra")]) {
+    const memoryGroups = Object.defineProperty({
+      get keepForServiceMiB(): number {
+        return assert.fail("the reserve was read before the names were checked");
+      },
+    }, key, { value: 1, enumerable: typeof key === "symbol" });
+    assert.throws(() => new Isotape({ memoryGroups }), bad(`\`memoryGroups.${String(key)}\` is not an option. Allowed: keepForServiceMiB.`));
+  }
+  assert.deepEqual(workers(), []);
+});
+
+test("memory groups need an explicit whole number of MiB that the starter can read", async () => {
+  for (const keepForServiceMiB of [undefined, 0, -1, 1.5, 2 ** 32, NaN, Infinity, "512", null, true]) {
+    assert.throws(() => new Isotape({ memoryGroups: { keepForServiceMiB: anything(keepForServiceMiB) } }), {
+      code: "ISOTAPE_BAD_OPTION",
+      message: /`memoryGroups.keepForServiceMiB` .*a whole number from 1 to 4294967295/,
+    });
+  }
+  for (const keepForServiceMiB of [1, 2 ** 32 - 1]) {
+    await new Isotape({ memoryGroups: { keepForServiceMiB } }).close();
+  }
+  assert.deepEqual(workers(), []);
 });
 
 test("`run` rejects a wrong option, and starts no process for it", async () => {

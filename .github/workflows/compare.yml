@@ -35,14 +35,14 @@ jobs:
         working-directory: bench/compare
         run: node node_modules/typescript/bin/tsc
 
-  # Together the two parts can take longer than a job may.
+  # Together the parts take longer than a job may.
   hints:
     if: inputs.figures
     needs: check
     strategy:
       fail-fast: false
       matrix:
-        part: [cost, protection]
+        part: [cost, large, protection]
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:

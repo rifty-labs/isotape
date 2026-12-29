@@ -371,7 +371,7 @@ const takesMuch = `
 /** The same for a service that asks for memory groups where there can be none. */
 const withoutItsGroups = (level: string) => {
   const none = `echo '{"gap":"groups","why":"a test says so"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`;
-  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, true);
+  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, 256);
 };
 
 for (const [groups, starterOf] of [["", withLevel], [", also where memory groups cannot be", withoutItsGroups]] as const) {
@@ -552,7 +552,7 @@ test("a service hears that its memory groups have no limit any more, with all of
   const note = (warning: Error) => void warnings.push(warning);
   process.on("warning", note);
   t.after(() => process.off("warning", note));
-  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, true));
+  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, 256));
   t.after(() => pool.close(true));
   assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_MEMORY_GROUPS", "ISOTAPE_MEMORY_NOT_WATCHED"]);
@@ -573,6 +573,23 @@ test("a service hears once that its programs have the same turn as itself, with 
   }
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_PRIORITY"]);
   assert.match(warnings[0]!.message, /same right to the processor .* `setpriority`.* The system says: Operation not permitted \(os error 1\)\. More: docs\/api\.md, "Who has the processor first\?"\.$/);
+});
+
+test("a service in gVisor hears once, in one warning, of all that is missing there, and programs run", time, async (t) => {
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const binary = script("says-gvisor", `echo '{"gap":"gvisor","why":"a test says so"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3"`);
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_IN_GVISOR"]);
+  const said = warnings[0]!.message;
+  for (const gap of [/ends the whole container, your service too/, /same right to the processor/, /several times its `cpuMs`; `wallMs` holds/, /fewer memory mappings .* `'shared-process'`/]) assert.match(said, gap);
+  assert.match(said, /docs\/api\.md, "A safe setting in gVisor"\. More: "Inside gVisor" there\.$/);
 });
 
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
@@ -956,12 +973,12 @@ test("who asks for memory groups where there can be none hears once why and wher
     assert.equal(stdout, "ok\nok\n", stderr);
     return stderr;
   };
-  const stderr = said({ memoryGroups: true });
+  const stderr = said({ memoryGroups: { keepForServiceMiB: 256 } });
   assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
   assert.match(stderr, /the system may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
   // The reason is there to its end, which says what to do. With several of them it is long.
   assert.match(stderr, isMac ? / Why: macOS has none\. / : / (Podman|for nothing else|hand that down)\. What to change: /);
-  assert.equal(said({ memoryGroups: true }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
+  assert.equal(said({ memoryGroups: { keepForServiceMiB: 256 } }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
   assert.equal(said({ memoryGroups: false }), "");
   assert.equal(said({}), "");
 });
@@ -974,4 +991,40 @@ test("the memory groups example reports the warning even when the run succeeds a
   assert.equal(status, 1, stderr);
   assert.equal(stdout, "42\n");
   assert.match(stderr, /Not ready.*ISOTAPE_NO_MEMORY_GROUPS.* Why: /);
+});
+
+test("a worker that has ended leaves its place for large pipes to another one", { ...time, skip: process.platform !== "darwin" && "only macOS has such places" }, async (t) => {
+  // Reads nothing, so what its input takes is what the pipe has room for.
+  const starter = new Starter(workerBinary(), script("reads-nothing", "exec sleep 1000"));
+  const clusters = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.ipc.nmbclusters"], { encoding: "utf8" }));
+  // Each takes 512 blocks at the most, and of two thirds of all they get an eighth.
+  const places = Math.floor(clusters / 12 / 512);
+  assert.ok(places > 0);
+  for (let round = 0; round < places + 2; round++) {
+    const pipes: Socket[] = [];
+    // From the start: a pipe closes by itself when the worker ends.
+    const closed: Promise<void>[] = [];
+    const [piped, ended] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const worker = starter.start("one", {
+      started() {},
+      piped(_name, pipe) {
+        closed.push(new Promise((done) => pipe.once("close", () => done())));
+        if (pipes.push(pipe.on("error", () => {})) === 3) piped.resolve();
+      },
+      ended: () => ended.resolve(),
+      failed: (reason) => (piped.reject(new Error(reason)), ended.resolve()),
+    });
+    t.after(() => worker.kill());
+    worker.keepsService(true);
+    await piped.promise;
+    const [input] = pipes as [Socket];
+    input.write(new Uint8Array(100_000));
+    const { writeQueueSize } = (input as unknown as { _handle: { writeQueueSize: number } })._handle;
+    assert.equal(writeQueueSize, 0, `round ${round}: the pipe did not take it at once`);
+    worker.kill();
+    await ended.promise;
+    for (const pipe of pipes) pipe.destroy();
+    await Promise.all(closed);
+  }
+  await starter.close();
 });

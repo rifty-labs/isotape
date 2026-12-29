@@ -31,6 +31,11 @@ pub fn most_memory() -> io::Result<u64> {
     Ok(bytes / 2)
 }
 
+/// What the machine has for what lies in all its sockets, in units of 2 KiB.
+pub fn socket_memory() -> io::Result<c_int> {
+    number(c"kern.ipc.nmbclusters")
+}
+
 /// Groups with limits of their own, for workers: there are none here. docs/memory.md says so.
 pub enum WorkerGroups {}
 
@@ -44,7 +49,7 @@ pub enum Fullest {
 }
 
 impl WorkerGroups {
-    pub fn new(_: u32, _: u64) -> Result<Self, String> {
+    pub fn new(_: u32, _: u64, _: u32) -> Result<Self, String> {
         Err("macOS has none".into())
     }
 
@@ -57,6 +62,14 @@ impl WorkerGroups {
     }
 
     pub fn bound(&mut self) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub fn different_reserve(&self) -> Option<String> {
+        match *self {}
+    }
+
+    pub fn at_floor(&self) -> bool {
         match *self {}
     }
 
@@ -89,6 +102,11 @@ pub fn may_give_way() -> io::Result<()> {
 /// The machine is all there is here.
 pub fn sees_limits() -> io::Result<()> {
     Ok(())
+}
+
+/// It stands in for Linux only.
+pub fn in_gvisor() -> bool {
+    false
 }
 
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.

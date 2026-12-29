@@ -261,8 +261,9 @@ the system then ends a worker process first, and your service usually goes on, i
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
-- **Think about [`memoryGroups: true`](docs/memory.md#a-memory-group-for-each-worker-process).** It asks Linux to limit each worker and all workers
-  together. This reduces the risk of losing your service, though it can still end if it grows quickly. [In some cases](docs/memory.md#when-can-a-group-end-a-process-that-would-go-on-without) it
+- **Consider [`memoryGroups: { keepForServiceMiB: 512 }`](docs/memory.md#a-memory-group-for-each-worker-process).** It asks Linux to limit each worker
+  and leave 512 MiB outside the workers' combined limit. Choose enough for your service at its peak and use the same number for every instance.
+  If the service grows past it or other programs fill the machine, Linux can still end your service. [In some cases](docs/memory.md#when-can-a-group-end-a-process-that-would-go-on-without) it
   ends a process that would go on without, so it is off by default. It needs `Delegate=yes` in the systemd unit, beside `MemoryMax=` and `MemorySwapMax=0`, or
   `--security-opt writable-cgroups=true` for Docker from version 28 on, with the same number for `--memory` and `--memory-swap`. [Listen for
   `ISOTAPE_NO_MEMORY_GROUPS`](docs/api.md#a-limit-around-your-service) before the first run or setup and
@@ -281,6 +282,8 @@ the system then ends a worker process first, and your service usually goes on, i
 - **With `'shared-process'`, set `vm.max_map_count` to 1048576 or more.** With less, hostile programs of one tenant can end the process with
   the runs of all others in it, and the warning `ISOTAPE_FEW_MAPPINGS` says so. [How, and why that
   many](docs/memory.md#how-many-mappings-can-a-process-have).
+- **In gVisor, choose [a setting that leaves room for the worst](docs/api.md#a-safe-setting-in-gvisor).** A hostile program can end the whole
+  container there, your service too, and the warning `ISOTAPE_IN_GVISOR` says so. [What else is different](docs/api.md#inside-gvisor).
 
 On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
 [When memory runs out](docs/api.md#when-memory-runs-out).

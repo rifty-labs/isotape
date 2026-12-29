@@ -7,13 +7,14 @@ import { attack, type Cell, type Damage, type Measure, measures, place, type Pla
 import { show } from "./report.ts";
 import { buildIsotape, emptyTemporary, HERE, ROOT, setUp } from "./setup.ts";
 import { NOTHING, type Side, sides as sidesOf } from "./sides.ts";
-import { ATTACKS, SPEEDS } from "./work.ts";
+import { ATTACKS, type Part, SPEEDS } from "./work.ts";
 
 const USAGE = `What isotape and others cost, and what each protects from. See bench/compare/README.md.
 
 usage: node bench/compare/compare.ts             measure everything and write a result
        node bench/compare/compare.ts cost        only what each costs: the first part of a result
-       node bench/compare/compare.ts protection  only what each protects from: the second part
+       node bench/compare/compare.ts large       only what a large environment and large bytes cost: the second part
+       node bench/compare/compare.ts protection  only what each protects from: the third part
        node bench/compare/compare.ts check       run everything once and check the results, no figures
        node bench/compare/compare.ts check NAME… the same for these alone; the names are the files in candidates/
        node bench/compare/compare.ts own         run only isotape and bare V8, without the others and hostile programs
@@ -26,11 +27,13 @@ export interface Report {
   readonly hint: true;
   readonly at: string;
   readonly commit: string;
+  /** Missing: all parts were taken. In results from before there was a part "large" it can be missing for one part, too. */
+  readonly part?: Part | undefined;
   readonly machine: string;
   readonly node: string;
   readonly starts: number;
-  readonly sides: readonly { readonly name: string; readonly version: string; readonly call: string; readonly docs: string; readonly warning?: string | undefined }[];
-  /** Empty if only the other part was taken. */
+  readonly sides: readonly { readonly name: string; readonly version: string; readonly call: string; readonly docs: string; readonly environment?: string; readonly readyBytes?: string; readonly warning?: string | undefined }[];
+  /** Empty if only other parts were taken. */
   readonly speed: readonly {
     readonly title: string;
     readonly figures: Readonly<Record<string, string>>;
@@ -38,7 +41,7 @@ export interface Report {
     readonly cells: readonly (readonly Cell[])[];
   }[];
   readonly places: readonly Place[];
-  /** Empty if only the other part was taken. */
+  /** Empty if only other parts were taken. */
   readonly attacks: readonly {
     readonly title: string;
     /** Without any protection, one for each time. */
@@ -78,9 +81,6 @@ function cleanCommit(): string {
   }
   return git("rev-parse", "HEAD");
 }
-
-/** The two parts of a result. Together they can take longer than a job on GitHub may. */
-type Part = "cost" | "protection";
 
 async function measure(part?: Part): Promise<void> {
   const commit = cleanCommit();
@@ -172,8 +172,8 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
   const unknown = only.find((name) => !every.some(({ candidate }) => candidate === name));
   if (unknown !== undefined) throw new Error(`There is no candidates/${unknown}.ts.`);
   const sides = only.length === 0 ? every : every.filter(({ candidate }) => candidate !== undefined && only.includes(candidate));
-  const all = part === "protection" ? [] : measures(SPEEDS);
-  const hostiles = part === "cost" ? [] : ATTACKS;
+  const all = measures(part);
+  const hostiles = part === undefined || part === "protection" ? ATTACKS : [];
   const atOnce = short ? CHECKED_AT_ONCE : 1;
 
   // First, because a Linux that cannot tell it stops the run.
@@ -227,10 +227,18 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
     hint: true,
     at: new Date().toISOString(),
     commit,
+    part,
     machine: `${cpus()[0]?.model}, ${cpus().length} processors, Linux ${release()}`,
     node: execFileSync(tools.node, ["-p", "`Node ${process.version} with V8 ${process.versions.v8}`"], { encoding: "utf8" }).trim(),
     starts,
-    sides: sides.map(({ name, version, call, docs, warning }) => ({ name, version, call, docs, warning })),
+    sides: sides.map(({ name, version, call, docs, environment, readyBytes, warning }) => ({
+      name,
+      version,
+      call,
+      docs,
+      ...(part !== "protection" && { environment, readyBytes }),
+      warning,
+    })),
     speed: all.map(({ title, figures }, m) => ({ title, figures, cells: cells[m]! })),
     places,
     attacks,
@@ -239,7 +247,7 @@ async function run(starts: number, say: (line: string) => void, only: readonly s
 
 const [command, file, ...rest] = process.argv.slice(2);
 if (command === undefined) await measure();
-else if ((command === "cost" || command === "protection") && file === undefined) await measure(command);
+else if ((command === "cost" || command === "large" || command === "protection") && file === undefined) await measure(command);
 else if (command === "check") await check(process.argv.slice(3));
 else if (command === "own" && file === undefined) await own();
 else if (command === "show" && file !== undefined && rest.length === 0) {

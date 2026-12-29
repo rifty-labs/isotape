@@ -40,13 +40,24 @@ pub fn main_with(
         inside(rest);
         return ExitCode::SUCCESS;
     }
-    // Like the usual test runner: words choose tests. It has no options, and to ignore one could
-    // mean to run nothing: in `--test-threads 1` the 1 would be a word.
+    // Like the usual test runner: words choose tests, and `--skip word` leaves some out. It has no other options, and to
+    // ignore one could mean to run nothing: in `--test-threads 1` the 1 would be a word.
+    let mut skipped = Vec::new();
+    let mut rest = args.into_iter();
+    let mut args = Vec::new();
+    while let Some(arg) = rest.next() {
+        if arg == "--skip" {
+            skipped.push(rest.next().expect("a part of a name after --skip"));
+        } else {
+            args.push(arg);
+        }
+    }
     if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
-        eprintln!("these tests take parts of test names and no options, but got {option}");
+        eprintln!("these tests take parts of test names and --skip, but got {option}");
         return ExitCode::FAILURE;
     }
-    let chosen = |name: &str| args.is_empty() || args.iter().any(|word| name.contains(word));
+    let has = |name: &str, words: &[String]| words.iter().any(|word| name.contains(word));
+    let chosen = |name: &str| (args.is_empty() || has(name, &args)) && !has(name, &skipped);
     let mut failed = 0;
     let mut passed = 0;
     let mut count = |name: &str, ok| {

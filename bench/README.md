@@ -307,6 +307,8 @@ These are summaries, written by hand, and without those two files:
   anything slower or larger. Not valid in the same sense.
 - [Three changes before and after](results/2026-12-27-queue-bigint-console.md): #463, #459 and #464, in six pairs each.
   Not valid in the same sense.
+- [Long bytes on macOS](results/2026-12-29-macos-long-bytes.md): #516, with two sizes of the pipes' room. Not valid in
+  the same sense.
 
 Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
 place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the

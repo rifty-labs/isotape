@@ -155,6 +155,11 @@ pub(crate) unsafe fn lock_down_by(kept: &[RawFd], rules: &Rules) -> Result<OwnMe
     OwnMemory::open().map_err(failed("to say how much memory the worker has"))
 }
 
+/// See [`crate::in_gvisor`].
+pub(crate) fn in_gvisor() -> bool {
+    false
+}
+
 /// See [`crate::lock_starter`]. No rules: what this process starts would inherit them, and could not lock itself.
 pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
     let environment = environment()?;

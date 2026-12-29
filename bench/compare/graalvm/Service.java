@@ -9,11 +9,12 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -21,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +42,9 @@ import org.graalvm.polyglot.proxy.ProxyExecutable;
  * of things. A Java service has no event loop. The caller of a program is a thread, and the program runs in it.
  */
 public final class Service {
+  /** When this service had its own code, and nothing of GraalVM yet: before `GLUE`. Milliseconds since 1970. */
+  static final long up = System.currentTimeMillis();
+
   // ---- The candidate -------------------------------------------------------------------------------------------------
 
   /** Of a tenant. "Guest code of different trust domains has to be separated at the Polyglot engine level." */
@@ -58,10 +63,10 @@ public final class Service {
 
   /**
    * `UNTRUSTED` lets no lists, maps or buffers of the host through, so but for numbers values cross as JSON text,
-   * and bytes as a text with a character for each. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
+   * and bytes as texts with a character for every two: with one for each it is slower if they are not all below 128. The host could write to a buffer of the guest, too, but only eight bytes a call: slower.
    */
   static final Source GLUE = Source.create("js", """
-      (program, text, isBytes, names, call, done, failed) => {
+      (program, text, size, part, names, call, done, failed) => {
         const host = {};
         for (const name of names === "" ? [] : names.split(",")) {
           host[name] = (value) => new Promise((resolve) =>
@@ -71,9 +76,14 @@ public final class Service {
         const fail = (error) => failed(String(error));
         try {
           let input;
-          if (isBytes) {
-            input = new Uint8Array(text.length);
-            for (let i = 0; i < text.length; i++) input[i] = text.charCodeAt(i);
+          if (size > 0) {
+            const pairs = new Uint16Array(size / 2);
+            for (let at = 0; at < pairs.length; ) {
+              const text = part(2 * at);
+              for (let i = 0; i < text.length; i++) pairs[at + i] = text.charCodeAt(i);
+              at += text.length;
+            }
+            input = new Uint8Array(pairs.buffer);
           } else input = JSON.parse(text);
           Promise.resolve(program(input, host)).then((value) => done(JSON.stringify(value) ?? "null"), fail);
         } catch (error) {
@@ -86,12 +96,51 @@ public final class Service {
    * executing contexts, the application must ensure that the Source object is continually referenced."
    */
   static final Map<String, Source> PROGRAMS = new ConcurrentHashMap<>();
+  /** Seen once. Of a text that never comes again only the text is kept, not what GraalVM compiles of it. */
+  static final Set<String> SEEN = ConcurrentHashMap.newKeySet();
 
   static Source sourceOf(String program) {
-    return PROGRAMS.computeIfAbsent(program, text -> Source.newBuilder("js", "(" + text + ")", "program.js").buildLiteral());
+    Source known = PROGRAMS.get(program);
+    if (known != null) return known;
+    Source source = Source.newBuilder("js", "(" + program + ")", "program.js").buildLiteral();
+    if (SEEN.add(program)) return source;
+    Source other = PROGRAMS.putIfAbsent(program, source);
+    return other == null ? source : other;
   }
 
-  record Job(String tenant, String program, JsonElement input, List<String> host, long timeMs) {}
+  /** `environment` runs before the program, `ready` are the bytes of the input, both kept for all programs. Either can be `null`. */
+  record Job(String tenant, String program, JsonElement input, List<String> host, long timeMs, Source environment, List<String> ready) {}
+
+  /** What the service keeps for all programs of a kind, and what making that took. */
+  record Once(Source environment, List<String> ready, double ms) {
+    static Once of(JsonObject work) {
+      long started = System.nanoTime();
+      Source environment = null;
+      List<String> ready = null;
+      if (work.has("prepared")) environment = Source.newBuilder("js", work.get("prepared").getAsString(), "environment.js").buildLiteral();
+      else if (Work.isBytes(work.get("input")) && work.getAsJsonObject("input").has("ready")) {
+        // Not the bytes themselves: the service has those already.
+        byte[] bytes = Work.bytes(work.get("input"));
+        started = System.nanoTime();
+        ready = parts(bytes);
+      } else return null;
+      return new Once(environment, ready, (System.nanoTime() - started) / 1e6);
+    }
+  }
+
+  /** One text for all of them would take twice their memory in the guest. */
+  static final int PART = 4 * 1024 * 1024;
+
+  static List<String> parts(byte[] bytes) {
+    if (bytes.length % 2 != 0) throw new IllegalArgumentException("an odd number of bytes");
+    var parts = new ArrayList<String>();
+    for (int at = 0; at < bytes.length; at += PART) {
+      var pairs = new char[Math.min(PART, bytes.length - at) / 2];
+      ByteBuffer.wrap(bytes, at, 2 * pairs.length).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer().get(pairs);
+      parts.add(new String(pairs));
+    }
+    return parts;
+  }
 
   record Result(JsonElement value, Runnable after) {}
 
@@ -121,9 +170,13 @@ public final class Service {
         .build();
     boolean ended = false;
     try {
+      if (job.environment != null) context.eval(job.environment);
       Value program = context.eval(sourceOf(job.program));
       boolean isBytes = Work.isBytes(job.input);
-      String text = isBytes ? new String(Work.bytes(job.input), StandardCharsets.ISO_8859_1) : job.input.toString();
+      List<String> parts = job.ready != null ? job.ready : isBytes ? parts(Work.bytes(job.input)) : List.of();
+      int size = isBytes ? Work.bytes(job.input).length : 0;
+      String text = isBytes ? "" : job.input.toString();
+      ProxyExecutable part = arguments -> parts.get(arguments[0].asInt() / PART);
       ProxyExecutable call = arguments -> {
         Value resolve = arguments[2];
         resolve.pin();
@@ -136,7 +189,7 @@ public final class Service {
       };
       ProxyExecutable done = arguments -> outcome.complete(arguments[0].asString());
       ProxyExecutable failed = arguments -> outcome.completeExceptionally(new Failed(arguments[0].asString()));
-      context.eval(GLUE).executeVoid(program, text, isBytes, String.join(",", job.host), call, done, failed);
+      context.eval(GLUE).executeVoid(program, text, size, part, String.join(",", job.host), call, done, failed);
       while (!outcome.isDone()) {
         Runnable turn = turns.poll(job.timeMs, TimeUnit.MILLISECONDS);
         if (turn == null) throw new Failed("no result in time");
@@ -180,26 +233,46 @@ public final class Service {
   }
 
   /** An engine and a service get faster while they run. In every line they have run for a while. */
-  static void warm(Job job, JsonElement expected, JsonObject command) throws Exception {
+  static void warm(Runnable run, JsonObject command) throws Exception {
     long ns = command.get("warmUpMs").getAsLong() * 1_000_000;
-    for (long begun = System.nanoTime(); System.nanoTime() - begun < ns; Thread.sleep(1)) time(job, expected);
+    for (long begun = System.nanoTime(); System.nanoTime() - begun < ns; Thread.sleep(1)) run.run();
+  }
+
+  /** One run of a work, in milliseconds. `TURN` in a text that changes is a number that no run has had. */
+  static double turn(JsonObject work, String tenant, Once once) {
+    Job job = Work.job(work, tenant, once);
+    JsonElement expected = work.get("expected");
+    if (work.has("changes")) {
+      long number = ThreadLocalRandom.current().nextLong(1L << 47);
+      job = new Job(tenant, job.program.replace("TURN", Long.toString(number)), job.input, job.host, job.timeMs, job.environment, job.ready);
+      var both = new JsonArray();
+      both.add(number);
+      both.add(expected);
+      expected = both;
+    }
+    return time(job, expected);
   }
 
   static JsonObject speed(JsonObject command) throws Exception {
     JsonObject work = command.getAsJsonObject("speed");
     var answer = new JsonObject();
-    if (work.has("prepared")) {
-      answer.addProperty("cannot", "has no prepared environment");
-      return answer;
-    }
+    Once once = Once.of(work);
     boolean newTenant = command.get("newTenant").getAsBoolean();
     long pauseMs = command.get("pauseMs").getAsLong();
     int warmUp = command.get("warmUp").getAsInt();
     int samples = command.get("samples").getAsInt();
-    warm(Work.job(work, "tenant"), work.get("expected"), command);
+    int atLeast = command.get("atLeast").getAsInt();
+    long samplesNs = command.get("samplesMs").getAsLong() * 1_000_000;
+    if (once != null) {
+      answer.addProperty("once", once.ms);
+      answer.addProperty("cold", turn(work, "tenant", once));
+    }
+    warm(() -> turn(work, "tenant", once), command);
     var each = new ArrayList<Double>();
-    for (int i = 0; each.size() < samples; i++) {
-      double elapsed = time(Work.job(work, newTenant ? "tenant-" + i : "tenant"), work.get("expected"));
+    long begun = 0;
+    for (int i = 0; each.size() < samples && (each.size() < atLeast || System.nanoTime() - begun < samplesNs); i++) {
+      if (i == warmUp) begun = System.nanoTime();
+      double elapsed = turn(work, newTenant ? "tenant-" + i : "tenant", once);
       if (i >= warmUp) each.add(elapsed);
       Thread.sleep(pauseMs);
     }
@@ -211,7 +284,7 @@ public final class Service {
     JsonObject crowd = command.getAsJsonObject("crowd");
     int tenants = crowd.get("tenants").getAsInt();
     int atOnce = crowd.get("atOnce").getAsInt();
-    warm(Work.job(Work.SMALL, "tenant-0"), Work.SMALL.get("expected"), command);
+    warm(() -> turn(Work.SMALL, "tenant-0", null), command);
     round(tenants, atOnce, tenants);
     long started = System.nanoTime();
     List<Double> each = round(tenants, atOnce, tenants * crowd.get("rounds").getAsInt());
@@ -253,7 +326,7 @@ public final class Service {
     JsonObject greedy = command.getAsJsonObject("greedy");
     Job job = Work.job(Work.SMALL, "neighbour");
     JsonElement expected = Work.SMALL.get("expected");
-    warm(job, expected, command);
+    warm(() -> time(job, expected), command);
     for (int i = 0; i < 20; i++) time(job, expected);
     var alone = new ArrayList<Double>();
     for (int i = 0; i < greedy.get("neighbour").getAsInt(); i++) alone.add(time(job, expected));
@@ -280,21 +353,24 @@ public final class Service {
 
   static final List<Future<Double>> held = new ArrayList<>();
   static int tenantsHeld = 0;
+  /** For the programs that wait. Made for the first of them, and the same for all after that. */
+  static Once heldOnce;
 
   /** Each time with tenants that have not been there, or once more with the last one. */
-  static JsonObject hold(int count, long settleMs, boolean again) throws Exception {
-    for (int i = 0; i < 3; i++) time(Work.job(Work.SMALL, "tenant"), Work.SMALL.get("expected"));
+  static JsonObject hold(int count, long settleMs, JsonObject program, boolean again) throws Exception {
+    if (heldOnce == null) heldOnce = Once.of(program);
+    for (int i = 0; i < 3; i++) time(Work.job(Work.SMALL, "tenant", heldOnce), Work.SMALL.get("expected"));
     var there = Work.waiting(count);
     var programs = new ArrayList<Future<Double>>();
     if (again) tenantsHeld--;
     for (int i = 0; i < count; i++) {
-      Job job = Work.job(Work.WAITING, "held-" + tenantsHeld++);
-      programs.add(CALLERS.submit(() -> time(job, Work.WAITING.get("expected"))));
+      Job job = Work.job(program, "held-" + tenantsHeld++, heldOnce);
+      programs.add(CALLERS.submit(() -> time(job, program.get("expected"))));
     }
     held.addAll(programs);
     while (!there.await(20, TimeUnit.MILLISECONDS)) {
       // One that has ended already has failed, and says why.
-      for (var program : programs) if (program.isDone()) program.get();
+      for (var each : programs) if (each.isDone()) each.get();
     }
     Thread.sleep(settleMs);
     System.gc();
@@ -332,7 +408,7 @@ public final class Service {
   static JsonObject attack(JsonObject work) throws Exception {
     var there = Work.waiting(1);
     Job waiting = Work.job(Work.WAITING, "neighbour");
-    var neighbour = CALLERS.submit(() -> time(new Job("neighbour", waiting.program, waiting.input, waiting.host, 150_000), Work.WAITING.get("expected")));
+    var neighbour = CALLERS.submit(() -> time(new Job("neighbour", waiting.program, waiting.input, waiting.host, 150_000, null, null), Work.WAITING.get("expected")));
     // One that has ended already has failed, and says why.
     while (!there.await(20, TimeUnit.MILLISECONDS)) if (neighbour.isDone()) neighbour.get();
     var answer = new JsonObject();
@@ -391,11 +467,21 @@ public final class Service {
     System.out.flush();
   }
 
+  static JsonObject once(JsonObject work) {
+    Result result = run(Work.job(work, "once"));
+    result.after.run();
+    var answer = new JsonObject();
+    answer.add("value", result.value);
+    answer.addProperty("up", up);
+    return answer;
+  }
+
   static JsonObject carryOut(JsonObject command) throws Exception {
+    if (command.has("once")) return once(command.getAsJsonObject("once"));
     if (command.has("speed")) return speed(command);
     if (command.has("crowd")) return crowd(command);
     if (command.has("greedy")) return greedy(command);
-    if (command.has("hold")) return hold(command.get("hold").getAsInt(), command.get("settleMs").getAsLong(), command.has("again"));
+    if (command.has("hold")) return hold(command.get("hold").getAsInt(), command.get("settleMs").getAsLong(), command.has("program") ? command.getAsJsonObject("program") : Work.WAITING, command.has("again"));
     if (command.has("release")) return letGo(command.get("settleMs").getAsLong());
     return attack(command.getAsJsonObject("attack"));
   }
@@ -442,10 +528,15 @@ public final class Service {
         });
 
     static Job job(JsonObject work, String tenant) {
+      return job(work, tenant, null);
+    }
+
+    static Job job(JsonObject work, String tenant, Once once) {
       var host = new ArrayList<String>();
       for (JsonElement name : work.getAsJsonArray("host")) host.add(name.getAsString());
       JsonElement input = work.has("input") ? work.get("input") : JsonNull.INSTANCE;
-      return new Job(tenant, work.get("program").getAsString(), input, host, work.get("timeMs").getAsLong());
+      return new Job(tenant, work.get("program").getAsString(), input, host, work.get("timeMs").getAsLong(),
+          once == null ? null : once.environment, once == null ? null : once.ready);
     }
 
     static boolean isBytes(JsonElement input) {
@@ -457,7 +548,8 @@ public final class Service {
     static byte[] bytes(JsonElement input) {
       return BYTES.computeIfAbsent(input.getAsJsonObject().get("bytes").getAsInt(), length -> {
         var bytes = new byte[length];
-        Arrays.fill(bytes, (byte) 7);
+        // As `byteAt` in `work.ts`.
+        for (int i = 0; i < length; i++) bytes[i] = (byte) ((i * 0x9e3779b1) >>> 24);
         return bytes;
       });
     }
