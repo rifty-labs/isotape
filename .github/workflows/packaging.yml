@@ -32,7 +32,7 @@ permissions:
 
 # A new push to a PR cancels its older run. Runs of main each have their own group.
 concurrency:
-  group: packaging-${{ github.event.pull_request.number || github.run_id }}
+  group: packaging-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 defaults:
@@ -104,12 +104,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-      # Compare the proposed merge with its first parent. On any doubt, run the release checks too.
+          # Only a pull request needs the history back to where the branches parted.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      # Like the pull_request paths filter, compare the head with its merge base. The proposed merge
+      # can hide a change both branches made. If Git cannot tell, run the release checks too.
       - id: changes
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --quiet --no-renames HEAD^1 HEAD -- .github/workflows/{packaging,release}.yml \
+          if git diff --quiet --no-renames --merge-base HEAD^1 HEAD^2 -- .github/workflows/{packaging,release}.yml \
             packages/packaging/{src,notices}; then
             echo "skip=yes" >> "$GITHUB_OUTPUT"
           fi
