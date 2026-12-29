@@ -559,11 +559,14 @@ the group of the service, such as a systemd unit or a container
 - *Changing limits.* Limits fall for individual workers first and rise for all first. If the workers already
   have more than a reduced budget, the starter ends the worker whose group has most and reports `memory`.
   In `common` it compares processes. Linux can drop a process from `cgroup.procs` before returning its
-  memory. If `pids.current` counts more threads than the starter can account for, it waits from one
-  inspection of workers to the next scheduled inspection. A start or exit alone does not count.
-  An immediate inspection when a start finds no room can begin the wait but cannot end it.
-  At the scheduled inspection the starter can act even if the counts still differ, because a
-  process waiting to be reaped can count long after it gave back its memory.
+  memory. If `pids.current` counts more threads than the starter can account for, the first worker
+  inspection that sees the difference sets aside one inspection interval for memory to return.
+  The interval stays fixed even if a start finds no room and the starter looks again immediately.
+  The first worker inspection at or after the end of that interval can act on a continuing excess,
+  whether scheduled or prompted by a start without room. Recalculating limits on a start or exit
+  alone can neither begin nor end the wait while the difference persists. A process waiting to be
+  reaped can count long after it gave back its memory. If memory takes longer than the interval
+  to return, the starter can still end another worker.
   The starter waits for memory to return before lowering the combined limit, so
   Linux need not end another worker for that same excess. Each starter acts only on its own workers, checks
   the excess again before ending one, and limits new workers while waiting. A sudden reduction can fill the

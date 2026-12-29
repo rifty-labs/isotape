@@ -198,8 +198,8 @@ struct Starter {
     first_to_end: Option<system::FirstToEnd>,
     /// A group for each worker, by which the kernel bounds it. None where the system lets this process make none.
     groups: Option<system::WorkerGroups>,
-    /// A process missing from the common group may still be giving back memory.
-    waiting_for_memory: bool,
+    /// The first inspection at or after this point can act on a persistent excess in common.
+    memory_due: Option<Instant>,
     /// The next worker, which is in its group already.
     #[cfg(target_os = "linux")]
     seat: Option<seat::Seat>,
@@ -333,7 +333,7 @@ impl Starter {
             most_threads,
             first_to_end: None,
             groups: None,
-            waiting_for_memory: false,
+            memory_due: None,
             #[cfg(target_os = "linux")]
             seat: None,
             #[cfg(target_os = "linux")]
@@ -632,7 +632,7 @@ impl Starter {
         let ended = if groups.is_too_much() {
             self.end_fullest(check)
         } else {
-            self.waiting_for_memory = false;
+            self.memory_due = None;
             Ok(())
         };
         bounded
@@ -640,18 +640,32 @@ impl Starter {
             .map_err(|error| io::Error::other(format!("how much the workers may have: {error}")))
     }
 
+    /// Linux can remove a process from cgroup.procs before its memory is back.
+    /// Its threads still count in pids.current, as can a zombie awaiting acknowledgement.
     fn wait_for_memory(&mut self, check: Check, missing: bool) -> bool {
-        let waiting = std::mem::take(&mut self.waiting_for_memory);
-        if missing && !(waiting && matches!(check, Check::Scheduled)) {
-            self.waiting_for_memory = waiting || !matches!(check, Check::Renewal);
+        if !missing {
+            self.memory_due = None;
+            return false;
+        }
+        if matches!(check, Check::Renewal) {
             return true;
         }
+        // A start without room resets the schedule for retries. It must not move
+        // the point set by the first inspection that found a discrepancy.
+        let due = *self
+            .memory_due
+            .get_or_insert_with(|| self.looked + self.pause);
+        if self.looked < due {
+            return true;
+        }
+        self.memory_due = None;
         false
     }
 
     /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
     fn end_fullest(&mut self, check: Check) -> io::Result<()> {
-        let waiting = std::mem::take(&mut self.waiting_for_memory);
+        // Only carry the wait over if the same starter still has to decide in common.
+        let due = self.memory_due.take();
         let Some(groups) = &self.groups else {
             return Ok(());
         };
@@ -688,12 +702,7 @@ impl Starter {
                 let most = all.max_by_key(|(_, bytes)| *bytes);
                 most.and_then(|(id, bytes)| {
                     let number = *self.workers.iter().find(|(_, one)| one.id == id)?.0;
-                    // Linux can remove the largest worker from cgroup.procs before its memory
-                    // is back. Its threads still count in pids.current. A start or end can
-                    // happen just before a scheduled look. Only a look at workers starts
-                    // the pause, and only a scheduled look means that pause has passed.
-                    // A zombie awaiting acknowledgement can count indefinitely.
-                    self.waiting_for_memory = waiting;
+                    self.memory_due = due;
                     (!self.wait_for_memory(check, missing > 0)).then_some((number, bytes))
                 })
             }

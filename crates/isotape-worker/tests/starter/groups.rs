@@ -1561,9 +1561,11 @@ fn resize_with_two_starters(group: PathBuf, when: Resize) {
         // SAFETY: the starter is our unreaped child.
         assert_eq!(unsafe { libc::kill(small, libc::SIGSTOP) }, 0);
         looks(&group, 3);
-        if let Some(mut finishing) = finishing {
-            // The starter collects this worker before its already due look at workers.
-            finishing.pipes.remove("stdin");
+        if let Some(finishing) = finishing {
+            // The stopped starter may still have a copy until it reads our acknowledgement.
+            finishing.pipes["stdin"]
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
             until(|| finishing.state() == Some('Z'));
         }
         resize(&group, 320);
