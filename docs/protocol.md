@@ -564,9 +564,12 @@ the group of the service, such as a systemd unit or a container
   The interval stays fixed even if a start finds no room and the starter looks again immediately.
   The first worker inspection at or after the end of that interval can act on a continuing excess,
   whether scheduled or prompted by a start without room. Recalculating limits on a start or exit
-  alone can neither begin nor end the wait while the difference persists. A process waiting to be
-  reaped can count long after it gave back its memory. If memory takes longer than the interval
-  to return, the starter can still end another worker.
+  alone can neither begin nor end the wait while the difference persists.
+  If the worker that was largest at the first inspection disappears from the comparison while
+  the counts still differ, the starter allows one more interval for its memory to return.
+  A change of rank alone does not extend the wait. Each decision uses the current largest worker.
+  A process waiting to be reaped can count long after it gave back its memory, so there is no
+  further extension. Slow or overlapping exits can still cost another worker its run.
   The starter waits for memory to return before lowering the combined limit, so
   Linux need not end another worker for that same excess. Each starter acts only on its own workers, checks
   the excess again before ending one, and limits new workers while waiting. A sudden reduction can fill the
@@ -582,6 +585,8 @@ the group of the service, such as a systemd unit or a container
   `memory.max` and `memory.high` into `isotape-service` when they change, for programs that look only there.
   These files stay open. Only when choosing a worker in `common` over budget does the starter also
   read `pids.current` once. It already reads each process's thread count from `/proc/<pid>/status`.
+  While waiting it looks up one saved worker number in its table and checks for that process
+  as it compares the workers. It makes no extra pass and sets no separate timer.
   With no worker it checks every two seconds. The keeper still makes a group ahead
   and removes it after the worker ends. The waiting process costs one more group and some 100 KiB of its own.
 

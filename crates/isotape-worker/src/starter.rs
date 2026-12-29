@@ -183,6 +183,12 @@ enum Check {
     Scheduled,
 }
 
+struct MemoryWait {
+    due: Instant,
+    /// The worker that was largest at the first inspection. None after the one extension.
+    worker: Option<u32>,
+}
+
 struct Starter {
     program: OsString,
     service: UnixStream,
@@ -198,8 +204,8 @@ struct Starter {
     first_to_end: Option<system::FirstToEnd>,
     /// A group for each worker, by which the kernel bounds it. None where the system lets this process make none.
     groups: Option<system::WorkerGroups>,
-    /// The first inspection at or after this point can act on a persistent excess in common.
-    memory_due: Option<Instant>,
+    /// A process missing from common may still be giving back memory.
+    memory_wait: Option<MemoryWait>,
     /// The next worker, which is in its group already.
     #[cfg(target_os = "linux")]
     seat: Option<seat::Seat>,
@@ -333,7 +339,7 @@ impl Starter {
             most_threads,
             first_to_end: None,
             groups: None,
-            memory_due: None,
+            memory_wait: None,
             #[cfg(target_os = "linux")]
             seat: None,
             #[cfg(target_os = "linux")]
@@ -632,7 +638,7 @@ impl Starter {
         let ended = if groups.is_too_much() {
             self.end_fullest(check)
         } else {
-            self.memory_due = None;
+            self.memory_wait = None;
             Ok(())
         };
         bounded
@@ -646,11 +652,11 @@ impl Starter {
         &mut self,
         check: Check,
         missing: bool,
-        _largest: Option<u32>,
-        _still_present: bool,
+        largest: Option<u32>,
+        still_present: bool,
     ) -> bool {
         if !missing {
-            self.memory_due = None;
+            self.memory_wait = None;
             return false;
         }
         if matches!(check, Check::Renewal) {
@@ -658,20 +664,29 @@ impl Starter {
         }
         // A start without room resets the schedule for retries. It must not move
         // the point set by the first inspection that found a discrepancy.
-        let due = *self
-            .memory_due
-            .get_or_insert_with(|| self.looked + self.pause);
-        if self.looked < due {
+        let Some(wait) = &mut self.memory_wait else {
+            self.memory_wait = largest.map(|number| MemoryWait {
+                due: self.looked + self.pause,
+                worker: Some(number),
+            });
+            return true;
+        };
+        // A new largest worker alone is no reason to wait longer. If the old one
+        // has left, give its memory one interval to return, even if others follow.
+        if wait.worker.is_some() && !still_present {
+            wait.worker = None;
+            wait.due = wait.due.max(self.looked + self.pause);
             return true;
         }
-        self.memory_due = None;
+        if self.looked < wait.due || largest.is_none() {
+            return true;
+        }
+        self.memory_wait = None;
         false
     }
 
     /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
     fn end_fullest(&mut self, check: Check) -> io::Result<()> {
-        // Only carry the wait over if the same starter still has to decide in common.
-        let due = self.memory_due.take();
         let Some(groups) = &self.groups else {
             return Ok(());
         };
@@ -693,27 +708,48 @@ impl Starter {
             return Ok(());
         }
         let fullest = match groups.fullest()? {
-            system::Fullest::Worker(number, bytes) => Some((number, bytes)),
+            system::Fullest::Worker(number, bytes) => {
+                self.memory_wait = None;
+                Some((number, bytes))
+            }
             system::Fullest::Common(processes, mut missing) => {
                 // Also those of other starters.
                 if processes.iter().any(|id| is_ending(None, *id)) {
                     return Ok(());
                 }
+                let previous = self
+                    .memory_wait
+                    .as_ref()
+                    .and_then(|wait| wait.worker)
+                    .and_then(|number| self.workers.get(&number))
+                    .map(|worker| worker.id);
+                let mut still_present = false;
                 let all = processes.into_iter().filter_map(|id| {
                     let held = system::held_by(id).ok()?;
                     let bytes = held.bytes?;
+                    still_present |= previous == Some(id);
                     missing = missing.saturating_sub(held.threads);
                     Some((id, bytes))
                 });
                 let most = all.max_by_key(|(_, bytes)| *bytes);
-                most.and_then(|(id, bytes)| {
+                let ours = most.and_then(|(id, bytes)| {
                     let number = *self.workers.iter().find(|(_, one)| one.id == id)?.0;
-                    self.memory_due = due;
-                    (!self.wait_for_memory(check, missing > 0, Some(number), true))
-                        .then_some((number, bytes))
-                })
+                    Some((number, bytes))
+                });
+                if self.wait_for_memory(
+                    check,
+                    missing > 0,
+                    ours.map(|(number, _)| number),
+                    still_present,
+                ) {
+                    return Ok(());
+                }
+                ours
             }
-            system::Fullest::Other => None,
+            system::Fullest::Other => {
+                self.memory_wait = None;
+                None
+            }
         };
         // One that has ended is no reason to end it, nor any other. And one of another starter may have ended since this one looked, so that
         // it is not among them any more. No test hits that window for sure either: two starters have to look within some milliseconds. With
