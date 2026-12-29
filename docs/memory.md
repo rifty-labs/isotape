@@ -48,8 +48,9 @@ cases others in its process had a part in it, and a repeat may succeed.
   The largest that V8 makes has ten million places, so it takes 160 MB, which is 153 MiB. A table of other values
   (`externref`) has only the piece with 4 bytes for each.
 - A program that goes on adding to an object, an array or a `Map` ends with `'memory'` too, if not one of its time
-  limits comes first, and its process keeps running. Only if the other programs of the process need the room that the
-  larger place takes, the process ends, and the others in it have 10 seconds to finish.
+  limits comes first, and mostly its process keeps running. The process ends if its other programs need the room that
+  the larger place takes, or if the program takes too long to stop, see the next point. Then the others in it have 10
+  seconds to finish.
 - The end needs time: V8 may collect all garbage of the full heap twice before the program sees that it is stopped, and
   if that takes more than 5 seconds, the process ends. In `'shared-process'` it is one second, see
   [there](neighbours.md#by-a-program-that-does-not-stop). In our tests, all with 5 seconds, no process was lost with a
