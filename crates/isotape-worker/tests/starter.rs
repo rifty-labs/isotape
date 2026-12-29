@@ -56,6 +56,8 @@ struct Starter {
     in_gvisor: bool,
     /// Arrived, and the line about them not yet read.
     descriptors: Vec<OwnedFd>,
+    /// See [`Self::start_and_keep`].
+    kept: Vec<Worker>,
 }
 
 struct Worker {
@@ -133,6 +135,7 @@ impl Starter {
             no_groups: None,
             in_gvisor: false,
             descriptors: Vec::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -342,6 +345,13 @@ impl Starter {
     fn start(&mut self, number: u32) -> Worker {
         self.order(START, number);
         self.started(number)
+    }
+
+    /// For a test that starts more than one. A worker whose pipes are closed ends, and the starter says so between the lines about the next.
+    fn start_and_keep(&mut self, number: u32) -> &Worker {
+        let worker = self.start(number);
+        self.kept.push(worker);
+        self.kept.last().unwrap()
     }
 
     /// Its exit code, and what it said on descriptor 2.
@@ -1181,18 +1191,15 @@ fn a_start_that_the_system_never_has_room_for_is_refused_and_no_worker_ends_for_
 #[test]
 fn a_worker_may_have_few_files_open_and_never_more_than_the_service() {
     let mut starter = Starter::new(YES);
-    // They keep their pipes: one without ends, and the next line could be about that.
-    let mut stay = Vec::new();
     for (service, most) in [(20_000, 16_384), (100, 100)] {
         starter.allow_descriptors(service);
-        let worker = starter.start(most);
+        let worker = starter.start_and_keep(most);
         let limits = fs::read_to_string(format!("/proc/{}/limits", worker.id)).unwrap();
         let line = limits
             .lines()
             .find(|line| line.starts_with("Max open files"));
         let numbers: Vec<_> = line.unwrap().split_whitespace().skip(3).take(2).collect();
         assert_eq!(numbers, [most.to_string(), most.to_string()]);
-        stay.push(worker);
     }
 }
 
@@ -1348,13 +1355,10 @@ fn the_kernel_ends_workers_first_and_neither_the_starter_nor_the_service() {
     assert_ne!(own, "1000", "this test cannot tell them apart");
     for program in [WORKER, YES] {
         let mut starter = Starter::new(program);
-        // They keep their pipes: one without ends, and the next line could be about that.
-        let mut stay = Vec::new();
         for number in 1..=2 {
-            let worker = starter.start(number);
+            let worker = starter.start_and_keep(number);
             assert_eq!(end_first(worker.id), "1000");
             assert_eq!(end_first(starter.process.id()), own);
-            stay.push(worker);
         }
         // Also after a start that failed.
         let mut starter = Starter::new("/nowhere/isotape-worker");
@@ -1561,12 +1565,9 @@ fn workers_go_on_if_the_kernel_cannot_be_told_and_the_service_hears_of_it() {
         starter.line(),
         r#"{"gap":"end-first","why":"Permission denied (os error 13)"}"#
     );
-    // They keep their pipes: one without ends, and the next line could be about that.
-    let mut stay = Vec::new();
     for number in 1..=2 {
-        let worker = starter.start(number);
+        let worker = starter.start_and_keep(number);
         assert_eq!(end_first(worker.id), end_first(starter.process.id()));
-        stay.push(worker);
     }
 }
 
@@ -1965,12 +1966,14 @@ fn only_so_many_workers_get_pipes_with_more_room_and_a_place_is_free_when_the_pi
     assert!(most > 0);
     // Writes until its output is full, and reads nothing.
     let mut starter = Starter::new(YES);
-    let mut workers: Vec<_> = (1..=most).map(|number| starter.start(number)).collect();
-    for worker in &workers {
+    for number in 1..=most {
+        starter.start_and_keep(number);
+    }
+    for worker in &starter.kept {
         worker.assert_room(ROOM);
         worker.wait_for_output(ROOM);
     }
-    let little = starter.start(most + 1);
+    let little = starter.start_and_keep(most + 1);
     little.assert_room(LITTLE);
     little.wait_for_output(LITTLE);
 
@@ -1978,16 +1981,13 @@ fn only_so_many_workers_get_pipes_with_more_room_and_a_place_is_free_when_the_pi
     starter.order(KILL, 1);
     assert_eq!(starter.line(), r#"{"killed":1}"#);
     assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
-    // All are kept until the end. One whose pipes are closed ends, and the starter says so between the lines about the next.
-    let next = starter.start(most + 2);
-    next.assert_room(LITTLE);
+    starter.start_and_keep(most + 2).assert_room(LITTLE);
 
-    drop(workers.remove(0));
+    drop(starter.kept.remove(0));
     starter.order(PIPES_CLOSED, 1);
-    let in_its_place = starter.start(most + 3);
+    let in_its_place = starter.start_and_keep(most + 3);
     in_its_place.assert_room(ROOM);
-    let last = starter.start(most + 4);
-    last.assert_room(LITTLE);
+    starter.start_and_keep(most + 4).assert_room(LITTLE);
 }
 
 #[cfg(target_os = "macos")]
