@@ -40,6 +40,10 @@ fn asks_the_system() -> u64 {
             .unwrap();
         line.trim().trim_end_matches(" kB").parse::<u64>().unwrap()
     };
+    // Nor does the worker find it in gVisor.
+    if !status.contains("RssAnon:") {
+        return (kib("VmRSS:") + kib("VmSwap:")) * 1024;
+    }
     (kib("RssAnon:") + kib("VmSwap:") + kib("VmPTE:")) * 1024
 }
 

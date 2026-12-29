@@ -40,6 +40,7 @@ pub fn main() -> ExitCode {
             aborts,
             every_call,
             arguments,
+            arguments_of_clocks,
             other_tables,
             kept_socket,
             shared_memory,
@@ -82,6 +83,7 @@ pub fn main() -> ExitCode {
             threads_from_before_and_after_are_locked,
             no_call_is_open_that_is_not_listed_here,
             arguments_are_checked,
+            arguments_of_clocks_are_checked,
             the_tables_of_other_processors_are_closed,
             a_kept_socket_works_and_can_bring_memory,
             shared_memory_can_be_made,
@@ -1149,7 +1151,7 @@ const OPEN: &[c_long] = &[
 ];
 
 /// Arguments that no rule allows. For the calls that are open for some arguments only; which
-/// ones, [`arguments`] looks at.
+/// ones, [`arguments`] and [`arguments_of_clocks`] look at.
 const NO_RULE_FITS: [u64; 6] = [!0x24; 6];
 
 static REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -1239,7 +1241,6 @@ fn arguments(_: &[String]) {
     let _open = lock(&[]);
     go_on_after_refusals();
     const HIGH: u64 = 1 << 32;
-    let signed = |value: i64| value as u64;
     // Bad addresses and descriptors make sure that what goes through does nothing.
     let none = u64::MAX;
     let refused = [
@@ -1263,23 +1264,6 @@ fn arguments(_: &[String]) {
         (libc::SYS_prctl, [0x5961_6d61, none, 0, 0, 0, 0]),
         (libc::SYS_prctl, [22, 2, 0, 0, 0, 0]),
         (libc::SYS_prctl, [0x5356_4d41, 1, 0, 0, 0, 0]),
-        // The processor time of a process, here the parent's, and a descriptor as a clock.
-        (
-            libc::SYS_clock_gettime,
-            [signed((!(parent as i64) << 3) | 2), 0, 0, 0, 0, 0],
-        ),
-        (
-            libc::SYS_clock_getres,
-            [signed((!(parent as i64) << 3) | 2), 0, 0, 0, 0, 0],
-        ),
-        (
-            libc::SYS_clock_nanosleep,
-            [signed((!(parent as i64) << 3) | 2), 0, 0, 0, 0, 0],
-        ),
-        (
-            libc::SYS_clock_gettime,
-            [signed((!0 << 3) | 3), 0, 0, 0, 0, 0],
-        ),
         // Signals to the parent, to everyone.
         (libc::SYS_tgkill, [parent, parent, 0, 0, 0, 0]),
         (libc::SYS_tgkill, [none, 1, 0, 0, 0, 0]),
@@ -1293,7 +1277,6 @@ fn arguments(_: &[String]) {
     for (number, args) in refused {
         assert!(is_refused(number, args), "{number} {args:x?} went through");
     }
-    let thread_clock = signed((!(own as i64) << 3) | 6);
     let allowed = [
         (libc::SYS_setpriority, [0, 0, 1, 0, 0, 0]),
         (libc::SYS_prctl, [15, none, 0, 0, 0, 0]),
@@ -1302,8 +1285,6 @@ fn arguments(_: &[String]) {
         (libc::SYS_prctl, [HIGH | 15, none, 0, 0, 0, 0]),
         (libc::SYS_futex, [0, 1 | 128, 0, 0, 0, 0]),
         (libc::SYS_futex, [0, 9 | 128 | 256, 0, 0, 0, 0]),
-        (libc::SYS_clock_gettime, [1, none, 0, 0, 0, 0]),
-        (libc::SYS_clock_gettime, [thread_clock, none, 0, 0, 0, 0]),
         (libc::SYS_prlimit64, [0, 7, 0, 0, 0, 0]),
         (libc::SYS_memfd_create, [none, 11, 0, 0, 0, 0]),
     ];
@@ -1355,15 +1336,6 @@ fn arguments(_: &[String]) {
     exactly(&[6], 0..65, |signal| {
         (libc::SYS_tgkill, [own, 0, signal, 0, 0, 0])
     });
-    // The clocks of the system.
-    let clocks: Vec<u64> = (0..16).collect();
-    for call in [
-        libc::SYS_clock_gettime,
-        libc::SYS_clock_getres,
-        libc::SYS_clock_nanosleep,
-    ] {
-        exactly(&clocks, 0..64, |clock| (call, [clock, 0, 0, none, 0, 0]));
-    }
     // PR_SET_NAME.
     exactly(&[15], 0..256, |option| {
         (libc::SYS_prctl, [option, none, 0, 0, 0, 0])
@@ -1414,8 +1386,59 @@ fn arguments(_: &[String]) {
     assert_eq!(&text, b"Name:\t");
     exactly(&[0], 0..256, |at| read(status, at));
     exactly(&[], (8..64).map(|bit| 1 << bit), |at| read(status, at));
+    say("as listed");
+}
+
+/// The same as [`arguments`], for the calls on clocks.
+fn arguments_of_clocks(_: &[String]) {
+    // SAFETY: neither has a requirement.
+    let (own, parent) = unsafe { (libc::getpid() as i64, libc::getppid() as i64) };
+    let _open = lock(&[]);
+    go_on_after_refusals();
+    let signed = |value: i64| value as u64;
+    // A bad address makes sure that what goes through does nothing.
+    let none = u64::MAX;
+    let refused = [
+        // The processor time of a process, here the parent's, and a descriptor as a clock.
+        (
+            libc::SYS_clock_gettime,
+            [signed((!parent << 3) | 2), 0, 0, 0, 0, 0],
+        ),
+        (
+            libc::SYS_clock_getres,
+            [signed((!parent << 3) | 2), 0, 0, 0, 0, 0],
+        ),
+        (
+            libc::SYS_clock_nanosleep,
+            [signed((!parent << 3) | 2), 0, 0, 0, 0, 0],
+        ),
+        (
+            libc::SYS_clock_gettime,
+            [signed((!0 << 3) | 3), 0, 0, 0, 0, 0],
+        ),
+    ];
+    for (number, args) in refused {
+        assert!(is_refused(number, args), "{number} {args:x?} went through");
+    }
+    let thread_clock = signed((!own << 3) | 6);
+    for clock in [1, thread_clock] {
+        let args = [clock, none, 0, 0, 0, 0];
+        assert!(
+            !is_refused(libc::SYS_clock_gettime, args),
+            "{args:x?} was refused"
+        );
+    }
+    // The clocks of the system.
+    let clocks: Vec<u64> = (0..16).collect();
+    for call in [
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_getres,
+        libc::SYS_clock_nanosleep,
+    ] {
+        exactly(&clocks, 0..64, |clock| (call, [clock, 0, 0, none, 0, 0]));
+    }
     // The rule leaves it to the kernel that a thread clock is one of this process.
-    let foreign = signed((!(parent as i64) << 3) | 6);
+    let foreign = signed((!parent << 3) | 6);
     let error = call(libc::SYS_clock_gettime, [foreign, 0, 0, 0, 0, 0]).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     say("as listed");
@@ -1440,6 +1463,10 @@ fn it_can_ask_how_much_memory_it_has() {
 
 fn arguments_are_checked() {
     run("arguments", &[]).assert_ok("as listed\n");
+}
+
+fn arguments_of_clocks_are_checked() {
+    run("arguments_of_clocks", &[]).assert_ok("as listed\n");
 }
 
 /// Makes the call of this number the way 32-bit programs do. There 20 is `getpid`, and 202 is `getegid32`. Here they

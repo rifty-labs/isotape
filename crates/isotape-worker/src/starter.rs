@@ -103,6 +103,8 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
         Ok(mib) => u64::from(mib) << 20,
         Err(_) => end(&format!("{} is no number of MiB", plain(text))),
     });
+    // The answer is kept: after the lock nobody can ask.
+    system::in_gvisor();
     let sees_limits = match for_tests.first() {
         None => system::sees_limits(),
         Some(_) => Ok(()),
@@ -154,7 +156,8 @@ pub fn start(program: OsString, runs: &str, in_groups: bool, for_tests: &[&str])
     let checker = for_tests.get(2).copied().map(String::from);
     let mut starter = Starter::new(program, service, most_threads, level, checker);
     let worked = starter
-        .bound(first_to_end, most_memory, sees_limits, groups)
+        .tell_of_gvisor()
+        .and_then(|()| starter.bound(first_to_end, most_memory, sees_limits, groups))
         // In the lock, which workers inherit. If there is no room to try it, the first start does.
         .and_then(|()| starter.look_who_has_the_turn().map(drop))
         .and_then(|()| starter.work(orders, ended));
@@ -359,6 +362,16 @@ impl Starter {
                 Err(why)
             }
         }
+    }
+
+    /// What isotape asks of the kernel for the order at the end of memory and for the turn on a processor succeeds there and does
+    /// nothing. So nothing below notices.
+    fn tell_of_gvisor(&mut self) -> Result<(), String> {
+        if !system::in_gvisor() {
+            return Ok(());
+        }
+        let why = io::Error::other("the name of the system ends with -gvisor");
+        self.tell_gap("gvisor", &why)
     }
 
     /// What keeps workers from taking all memory.

@@ -1,6 +1,7 @@
 #[path = "x86_64.rs"]
 mod arch;
 mod filter;
+mod gvisor;
 mod landlock;
 mod memory;
 mod names;
@@ -12,6 +13,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
+pub(crate) use gvisor::in_gvisor;
 pub(crate) use memory::OwnMemory;
 
 use crate::Unavailable;
@@ -156,17 +158,21 @@ fn environment() -> io::Result<Range<usize>> {
     // The kernel gives the line in one piece.
     let mut stat = [0; 2048];
     let len = File::open("/proc/self/stat")?.read(&mut stat)?;
-    let stat = &stat[..len];
+    environment_by(&stat[..len], gvisor::environment_at_first())
+}
+
+/// What the kernel says goes first. `at_first` is for a system that has the two fields and says 0 there, as gVisor does.
+fn environment_by(stat: &[u8], at_first: Option<Range<usize>>) -> io::Result<Range<usize>> {
     // "number (name) state ...": the name may hold anything, also brackets. The places of the
     // environment are fields 50 and 51, counted from 1; the state is field 3.
     let place = |field: usize| -> Option<usize> {
         let after_name = stat.iter().rposition(|byte| *byte == b')')? + 2;
         let rest = str::from_utf8(stat.get(after_name..)?).ok()?;
-        let place = rest.split_whitespace().nth(field - 3)?.parse().ok()?;
-        (place != 0).then_some(place)
+        rest.split_whitespace().nth(field - 3)?.parse().ok()
     };
-    match (place(50), place(51)) {
-        (Some(start), Some(end)) if start <= end => Ok(start..end),
+    match (place(50), place(51), at_first) {
+        (Some(0), Some(0), Some(at_first)) => Ok(at_first),
+        (Some(start), Some(end), _) if start != 0 && start <= end => Ok(start..end),
         _ => Err(invalid(
             "/proc/self/stat does not say where the environment is",
         )),
@@ -188,8 +194,8 @@ unsafe fn erase(place: Range<usize>) {
     unsafe impl Sync for Empty {}
     static EMPTY: Empty = Empty([std::ptr::null()]);
 
-    // SAFETY: the kernel says that the environment it wrote for this program lies there, on
-    // the stack of the main thread, and by the contract of this function nobody uses it.
+    // SAFETY: the environment that the kernel wrote for this program lies there, on the stack of the main thread: the kernel says so, or
+    // the list that it made did, but for what `place_of` says of libraries. By the contract of this function nobody uses it.
     unsafe {
         environ = EMPTY.0.as_ptr();
         std::slice::from_raw_parts_mut(place.start as *mut u8, place.len()).fill(0);
@@ -220,5 +226,45 @@ fn install_filter(program: &[libc::sock_filter]) -> Result<(), Unavailable> {
         // The thread that could not take over the filter.
         thread @ 1.. => Err(Unavailable::Thread(thread as u32)),
         _ => Err(Unavailable::Filter(io::Error::last_os_error())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line as the kernel writes it, with these two places.
+    fn stat(start: usize, end: usize) -> String {
+        let before = vec!["7"; 46].join(" ");
+        format!("1 (a) b) S {before} {start} {end} 0\n")
+    }
+
+    #[test]
+    fn what_the_kernel_says_of_the_environment_goes_first() {
+        let by = |stat: &str, at_first| environment_by(stat.as_bytes(), at_first).ok();
+        let at_first = Some(10..20);
+        assert_eq!(by(&stat(4096, 8192), at_first.clone()), Some(4096..8192));
+        assert_eq!(by(&stat(4096, 8192), None), Some(4096..8192));
+        assert_eq!(by(&stat(0, 0), at_first.clone()), at_first);
+        assert_eq!(by(&stat(0, 0), None), None);
+        // Neither is what gVisor says.
+        for odd in [&stat(0, 8192), &stat(8192, 4096), "1 (a) S 7 7", ""] {
+            assert_eq!(by(odd, at_first.clone()), None, "{odd}");
+        }
+    }
+
+    /// So both ways erase the same. On Linux it is the kernel's word that counts.
+    #[test]
+    fn before_main_it_lies_where_the_kernel_says() {
+        let at_first = gvisor::environment_at_first();
+        let stat = fs::read("/proc/self/stat").unwrap();
+        let by_kernel = environment_by(&stat, None).ok();
+        if in_gvisor() {
+            assert!(at_first.is_some_and(|place| !place.is_empty()));
+            assert_eq!(by_kernel, None, "then this file needs no other way");
+        } else {
+            assert!(by_kernel.is_some());
+            assert_eq!(at_first, by_kernel);
+        }
     }
 }

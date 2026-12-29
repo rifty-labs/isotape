@@ -208,3 +208,45 @@ jobs:
           docker run --rm $own $writable "$IMAGE" node "$SERVICE" no --memory-swap
           podman run --rm $own $no_swap --security-opt unmask=/sys/fs/cgroup "$IMAGE" node "$SERVICE" yes
           podman run --rm $own "$IMAGE" node "$SERVICE" no unmask=/sys/fs/cgroup --memory-swap
+
+  # Services that run the code of others are often in a container with gVisor, which stands in for the kernel (docs/api.md, "Inside gVisor").
+  # A small part of the tests, on the platform that gVisor takes by default (systrap). The two lists in .github/gvisor name those that are left out, and why.
+  gvisor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # node:24.14.1-trixie
+      IMAGE: docker.io/library/node@sha256:e4ceb04a1f1dd4823a1ab6ef8d2182c09d6299b507c70f20bd0eb9921a78354d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1 # the oldest that packages/isotape/package.json allows
+      - name: gVisor
+        run: .github/gvisor/install.sh
+      - name: The image
+        run: packages/packaging/fetch-images.sh "$IMAGE"
+      - run: rustup toolchain install
+      - run: cargo build --locked -p isotape-worker
+      - run: pnpm install --frozen-lockfile
+      - name: The test programs
+        shell: bash # with pipefail: a build that fails must not leave its tests out in silence
+        run: |
+          build() {
+            cargo test --locked "$@" --no-run --message-format=json |
+              jq -er 'select(.reason == "compiler-artifact" and .profile.test and .executable) | (.manifest_path | rtrimstr("/Cargo.toml")) + " " + .executable' >> target/programs
+          }
+          build -p isotape-sandbox
+          build -p isotape-worker
+          build -p isotape-core --test process_memory
+          cat target/programs .github/gvisor/left-out*.txt
+          # Docker gives /dev/shm 64 MiB, and the tests of large bytes need more.
+          echo "GVISOR=docker run --rm --init --runtime=runsc --shm-size=1g -u $(id -u):$(id -g) -e HOME=/tmp -v $PWD:$PWD -w $PWD $IMAGE" >> "$GITHUB_ENV"
+      - name: The tests of the sandbox, of the worker, and of the bound of a process
+        run: $GVISOR .github/gvisor/tests.sh target/programs
+      - name: Some of the npm package
+        if: ${{ !cancelled() }}
+        run: $GVISOR .github/gvisor/npm.sh gvisor index hostile environment shared-bytes
