@@ -1,6 +1,6 @@
 /** What a run costs, as docs/memory.md counts it: messages, and what a process is sent once. Real worker, real pipe. */
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { hash } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import fs from "node:fs";
@@ -9,6 +9,7 @@ import { Socket } from "node:net";
 import { after, test, type TestContext } from "node:test";
 import type { RunOptions } from "isotape";
 import { setTimeout as sleep } from "node:timers/promises";
+import { Child } from "../src/child.ts";
 import { FrameReader } from "../src/protocol/frame.ts";
 import { type FromWorker, Session } from "../src/protocol/index.ts";
 import { Kind } from "../src/protocol/messages.ts";
@@ -164,25 +165,43 @@ test("a worker costs the service one order, and only the first one a process tha
   assert.equal(spawned.length, before + 1);
 });
 
-test("a run in a process that is there changes only of its output whether it keeps the service", time, async (t) => {
+test("a run in a warm worker calls ref and unref once each on its output and nowhere else", time, async (t) => {
   const { run } = open(t, { maxProcesses: 1, keepReady: "nothing" });
-  await run("a");
+  const before = spawned.length;
+  const piped = t.mock.method(Child.prototype, "piped");
+  assert.equal((await run("a")).status, "ok");
+  const child = piped.mock.calls[0]!.this;
+  assert.ok(child instanceof Child);
+  // A result can come by stdout before stderr arrives. Attaching that last pipe also calls ref or unref on stdout.
+  await until(() => piped.mock.callCount() >= 3 && child.session.state.staying.length === 0);
+  assert.ok(piped.mock.calls.every((call) => call.this === child));
+  const pipes = Object.fromEntries(piped.mock.calls.map((call) => call.arguments));
+  assert.deepEqual(Object.keys(pipes).sort(), ["stderr", "stdin", "stdout"]);
+  piped.mock.restore();
+  assert.equal(spawned.length, before + 1);
+  const starter = spawned[before]!;
+  const { channel, stdin: orders, stderr: errors } = starter;
+  assert.ok(channel && orders instanceof Socket && errors instanceof Socket);
+
+  const other = open(t, { maxProcesses: 1, keepReady: "nothing" });
   const seen: string[] = [];
-  const { channel } = spawned.at(-1)!;
-  for (const [of, object] of Object.entries({ socket: Socket.prototype, process: ChildProcess.prototype, channel })) {
+  for (const [label, object] of Object.entries({ ...pipes, starter, channel, orders, errors })) {
     for (const name of ["ref", "unref"] as const) {
-      if (object === undefined || object === null) continue;
-      const before = object[name] as () => never;
-      t.mock.method(object as Socket, name, function (this: Socket) {
-        seen.push(`${of} ${name}`);
-        return before.call(this);
+      const original = object[name];
+      t.mock.method(object, name, () => {
+        seen.push(`${label} ${name}`);
+        return original.call(object);
       });
     }
   }
-  await run("a");
-  // Its compiled form is made after this run, and until then a run of the tenant may wait for the process.
-  await until(() => seen.length >= 2);
-  assert.deepEqual(seen, ["socket ref", "socket unref"]);
+  // Another service starts a worker while we count this one's calls.
+  const [warm, cold] = await Promise.all([run("a"), other.run("b")]);
+  assert.equal(warm.status, "ok");
+  assert.equal(cold.status, "ok");
+  // If the worker makes the compiled form, wait for its "back" message too.
+  await until(() => child.session.state.staying.length === 0);
+  t.mock.restoreAll();
+  assert.deepEqual(seen, ["stdout ref", "stdout unref"]);
 });
 
 test("a run is one message there and one back, in one write", time, async (t) => {

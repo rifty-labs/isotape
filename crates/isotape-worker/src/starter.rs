@@ -177,6 +177,18 @@ pub fn start(program: OsString, runs: &str, reserve: Option<u32>, for_tests: &[&
 /// With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes the socket.
 const CLOSED: &str = "the service closed its socket. It may have too many files open (`ulimit -n`)";
 
+enum Check {
+    Renewal,
+    ForRoom,
+    Scheduled,
+}
+
+struct MemoryWait {
+    due: Instant,
+    /// The worker that was largest at the first inspection. None after the one extension.
+    worker: Option<u32>,
+}
+
 struct Starter {
     program: OsString,
     service: UnixStream,
@@ -192,6 +204,8 @@ struct Starter {
     first_to_end: Option<system::FirstToEnd>,
     /// A group for each worker, by which the kernel bounds it. None where the system lets this process make none.
     groups: Option<system::WorkerGroups>,
+    /// A process missing from common may still be giving back memory.
+    memory_wait: Option<MemoryWait>,
     /// The next worker, which is in its group already.
     #[cfg(target_os = "linux")]
     seat: Option<seat::Seat>,
@@ -325,6 +339,7 @@ impl Starter {
             most_threads,
             first_to_end: None,
             groups: None,
+            memory_wait: None,
             #[cfg(target_os = "linux")]
             seat: None,
             #[cfg(target_os = "linux")]
@@ -422,7 +437,7 @@ impl Starter {
 
     /// Beside the looks: with short runs there may never be one.
     fn renew_limits(&mut self) -> Result<(), String> {
-        if let Err(error) = self.bound_groups() {
+        if let Err(error) = self.bound_groups(Check::Renewal) {
             self.cannot_look(&error)?;
         }
         self.tell_of_limits()
@@ -509,7 +524,7 @@ impl Starter {
                 self.look()?;
             }
             if self.looks_again_in() == Some(Duration::ZERO) {
-                self.look_at_workers()?;
+                self.look_at_workers(Check::Scheduled)?;
                 self.start_waiting()?;
             }
         }
@@ -532,14 +547,16 @@ impl Starter {
     ///
     /// Of threads an honest one never has so many. Much memory is a reason only while the machine is short of it: honest
     /// programs may need that much together, and macOS counts shared bytes again for each run that reads them.
-    fn look_at_workers(&mut self) -> Result<(), String> {
+    fn look_at_workers(&mut self, check: Check) -> Result<(), String> {
         self.looked = Instant::now();
         self.pause = pause();
         #[cfg(target_os = "linux")]
         {
             self.no_seat = false;
         }
-        if let Err(error) = self.end_those_with_too_much() {
+        let workers = self.end_those_with_too_much();
+        let groups = self.bound_groups(check);
+        if let Err(error) = workers.and(groups) {
             self.cannot_look(&error)?;
         }
         self.tell_of_limits()
@@ -609,21 +626,19 @@ impl Starter {
                 }
             }
         }
-        if let Err(error) = self.bound_groups() {
-            failed.get_or_insert(error);
-        }
         failed.map_or(Ok(()), Err)
     }
 
     /// Sets what the workers may have by what is left now, and ends one if they have some of what is kept for the service.
-    fn bound_groups(&mut self) -> io::Result<()> {
+    fn bound_groups(&mut self, check: Check) -> io::Result<()> {
         let Some(groups) = &mut self.groups else {
             return Ok(());
         };
         let bounded = groups.bound();
         let ended = if groups.is_too_much() {
-            self.end_fullest()
+            self.end_fullest(check)
         } else {
+            self.memory_wait = None;
             Ok(())
         };
         bounded
@@ -631,8 +646,47 @@ impl Starter {
             .map_err(|error| io::Error::other(format!("how much the workers may have: {error}")))
     }
 
+    /// Linux can remove a process from cgroup.procs before its memory is back.
+    /// Its threads still count in pids.current, as can a zombie awaiting acknowledgement.
+    fn wait_for_memory(
+        &mut self,
+        check: Check,
+        missing: bool,
+        largest: Option<u32>,
+        still_present: bool,
+    ) -> bool {
+        if !missing {
+            self.memory_wait = None;
+            return false;
+        }
+        if matches!(check, Check::Renewal) {
+            return true;
+        }
+        // A start without room resets the schedule for retries. It must not move
+        // the point set by the first inspection that found a discrepancy.
+        let Some(wait) = &mut self.memory_wait else {
+            self.memory_wait = largest.map(|number| MemoryWait {
+                due: self.looked + self.pause,
+                worker: Some(number),
+            });
+            return true;
+        };
+        // A new largest worker alone is no reason to wait longer. If the old one
+        // has left, give its memory one interval to return, even if others follow.
+        if wait.worker.is_some() && !still_present {
+            wait.worker = None;
+            wait.due = wait.due.max(self.looked + self.pause);
+            return true;
+        }
+        if self.looked < wait.due || largest.is_none() {
+            return true;
+        }
+        self.memory_wait = None;
+        false
+    }
+
     /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
-    fn end_fullest(&mut self) -> io::Result<()> {
+    fn end_fullest(&mut self, check: Check) -> io::Result<()> {
         let Some(groups) = &self.groups else {
             return Ok(());
         };
@@ -654,23 +708,48 @@ impl Starter {
             return Ok(());
         }
         let fullest = match groups.fullest()? {
-            system::Fullest::Worker(number, bytes) => Some((number, bytes)),
-            system::Fullest::Common(processes) => {
+            system::Fullest::Worker(number, bytes) => {
+                self.memory_wait = None;
+                Some((number, bytes))
+            }
+            system::Fullest::Common(processes, mut missing) => {
                 // Also those of other starters.
                 if processes.iter().any(|id| is_ending(None, *id)) {
                     return Ok(());
                 }
-                let bytes = |id: u32| system::held_by(id).ok()?.bytes;
-                let all = processes
-                    .into_iter()
-                    .filter_map(|id| Some((id, bytes(id)?)));
+                let previous = self
+                    .memory_wait
+                    .as_ref()
+                    .and_then(|wait| wait.worker)
+                    .and_then(|number| self.workers.get(&number))
+                    .map(|worker| worker.id);
+                let mut still_present = false;
+                let all = processes.into_iter().filter_map(|id| {
+                    let held = system::held_by(id).ok()?;
+                    let bytes = held.bytes?;
+                    still_present |= previous == Some(id);
+                    missing = missing.saturating_sub(held.threads);
+                    Some((id, bytes))
+                });
                 let most = all.max_by_key(|(_, bytes)| *bytes);
-                most.and_then(|(id, bytes)| {
-                    let number = self.workers.iter().find(|(_, one)| one.id == id)?.0;
-                    Some((*number, bytes))
-                })
+                let ours = most.and_then(|(id, bytes)| {
+                    let number = *self.workers.iter().find(|(_, one)| one.id == id)?.0;
+                    Some((number, bytes))
+                });
+                if self.wait_for_memory(
+                    check,
+                    missing > 0,
+                    ours.map(|(number, _)| number),
+                    still_present,
+                ) {
+                    return Ok(());
+                }
+                ours
             }
-            system::Fullest::Other => None,
+            system::Fullest::Other => {
+                self.memory_wait = None;
+                None
+            }
         };
         // One that has ended is no reason to end it, nor any other. And one of another starter may have ended since this one looked, so that
         // it is not among them any more. No test hits that window for sure either: two starters have to look within some milliseconds. With
@@ -745,7 +824,7 @@ impl Starter {
     /// Looks at once: whoever has taken all the room has it now, and could give it back before the next look.
     fn wait_for_room(&mut self, order: Order) -> Result<(), String> {
         self.waiting.push_back(order);
-        self.look_at_workers()
+        self.look_at_workers(Check::ForRoom)
     }
 
     /// Tries again to start those that the system had no room for. After a look, which has killed whoever took all of it.
@@ -1514,7 +1593,7 @@ mod tests {
         let (worker, _input) = cat();
         starter.workers.insert(1, worker);
         assert!(starter.looks_again_in().is_some());
-        starter.look_at_workers().unwrap();
+        starter.look_at_workers(Check::Scheduled).unwrap();
         assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
         starter.kill_all();
         starter.workers.remove(&1).unwrap().wait().unwrap();
@@ -1537,7 +1616,66 @@ mod tests {
         starter.wait_for_room(order).unwrap();
         assert_eq!(starter.out_of_control.get(&1), Some(&("threads", 1)));
         assert_eq!(starter.waiting.len(), 1);
+        assert_eq!(starter.waiting[0].looks, 0);
+        starter.obey(KILL, 2, NO_FILE).unwrap();
+        assert!(starter.waiting.is_empty());
+        starter
+            .wait_for_room(Order {
+                number: 3,
+                sort: 0,
+                file: None,
+                looks: 0,
+            })
+            .unwrap();
+        assert_eq!(starter.waiting[0].looks, 0);
         starter.workers.remove(&1).unwrap().wait().unwrap();
+    }
+
+    #[test]
+    fn another_start_without_room_does_not_postpone_a_memory_decision() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
+        let first = starter.looked;
+        let pause = starter.pause;
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(1), true));
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+
+        // Each cancelled start leaves the queue free for another immediate look.
+        starter.looked = first + pause / 2;
+        assert!(starter.wait_for_memory(Check::ForRoom, true, Some(1), true));
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(1), true));
+        starter.looked = first + pause;
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(1), true));
+        assert!(!starter.wait_for_memory(Check::ForRoom, true, Some(1), true));
+
+        // A new mismatch gets its own wait. Recovery ends it even on a renewal.
+        assert!(starter.wait_for_memory(Check::ForRoom, true, Some(1), true));
+        assert!(!starter.wait_for_memory(Check::Renewal, false, Some(1), true));
+        starter.looked += pause;
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+        starter.looked += pause;
+        assert!(!starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+    }
+
+    #[test]
+    fn only_the_first_departure_can_extend_a_common_memory_wait() {
+        let (service, _hears) = UnixStream::pair().unwrap();
+        let mut starter = Starter::new("/bin/cat".into(), service, 100, None, None);
+        let pause = starter.pause;
+        // A change of rank, even to a worker of another starter, buys no extra wait.
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+        starter.looked += pause;
+        assert!(starter.wait_for_memory(Check::ForRoom, true, None, true));
+        assert!(!starter.wait_for_memory(Check::Scheduled, true, Some(2), true));
+
+        // This time the worker that was largest actually left. A renewal does not
+        // spend its interval, and the next departure does not buy a third one.
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(1), true));
+        starter.looked += pause;
+        assert!(starter.wait_for_memory(Check::Renewal, true, Some(2), false));
+        assert!(starter.wait_for_memory(Check::Scheduled, true, Some(2), false));
+        starter.looked += pause;
+        assert!(!starter.wait_for_memory(Check::ForRoom, true, Some(3), false));
     }
 
     #[test]

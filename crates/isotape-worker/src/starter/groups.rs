@@ -94,8 +94,8 @@ pub struct WorkerGroups {
 pub enum Fullest {
     /// With the bytes.
     Worker(u32, u64),
-    /// The processes that share one, of all starters.
-    Common(Vec<u32>),
+    /// The processes that share one, of all starters, and the group's count of threads.
+    Common(Vec<u32>, u64),
     /// A worker of another starter, which sees the same. Or there is none.
     Other,
 }
@@ -373,7 +373,12 @@ impl WorkerGroups {
         }
         let (bytes, folder) = most;
         if folder.ends_with(COMMON) {
-            return processes(&folder).map(Fullest::Common);
+            let listed = processes(&folder)?;
+            let threads = fs::read_to_string(folder.join("pids.current"))?
+                .trim()
+                .parse()
+                .map_err(io::Error::other)?;
+            return Ok(Fullest::Common(listed, threads));
         }
         let worker = self.of.iter().find(|(_, group)| group.folder == folder);
         Ok(worker.map_or(Fullest::Other, |(number, _)| {
