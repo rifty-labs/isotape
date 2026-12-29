@@ -2,6 +2,7 @@ mod check;
 mod checker;
 mod memory;
 mod ports;
+mod rules;
 mod trial;
 
 use std::ffi::{CStr, c_char, c_int};
@@ -13,10 +14,10 @@ pub(crate) use memory::OwnMemory;
 use crate::Unavailable;
 
 pub use checker::{NotShown, check};
+pub use rules::Rules;
 pub use trial::{Act, do_and_tell, end_within, try_out};
 
 unsafe extern "C" {
-    fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
     fn tzset();
     fn _simple_asl_get_fd() -> c_int;
     static mut bootstrap_port: libc::mach_port_t;
@@ -123,6 +124,12 @@ fn unblock_faults() -> io::Result<()> {
 
 /// See [`crate::lock_down`].
 pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<OwnMemory, Unavailable> {
+    // SAFETY: the contract is the same.
+    unsafe { lock_down_by(kept, &Rules::MADE_BY_EACH) }
+}
+
+/// See [`crate::lock_down_by`].
+pub(crate) unsafe fn lock_down_by(kept: &[RawFd], rules: &Rules) -> Result<OwnMemory, Unavailable> {
     // SAFETY: has no requirement.
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err(Unavailable::NotMainThread);
@@ -139,7 +146,7 @@ pub(crate) unsafe fn lock_down(kept: &[RawFd]) -> Result<OwnMemory, Unavailable>
         close_other_sockets(kept)
     }
     .map_err(failed("to list the open descriptors"))?;
-    install_profile()?;
+    rules.put_on()?;
 
     // SAFETY: the caller promises that nobody else uses the environment.
     unsafe { erase(environment) };
@@ -199,25 +206,6 @@ fn is_too_old(version: &str) -> bool {
     let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
     let mut next = || parts.next().unwrap_or(0);
     (next(), next()) < OLDEST
-}
-
-fn install_profile() -> Result<(), Unavailable> {
-    const PROFILE: &str = concat!(include_str!("profile.sb"), "\0");
-    let mut error = std::ptr::null_mut();
-    // SAFETY: the profile ends in zero, and `error` is alive.
-    if unsafe { sandbox_init(PROFILE.as_ptr().cast(), 0, &mut error) } == 0 {
-        return Ok(());
-    }
-    let why = if error.is_null() {
-        io::Error::last_os_error().to_string()
-    } else {
-        // SAFETY: the system gives a text that ends in zero. The process ends soon, so nobody gives it
-        // back.
-        unsafe { CStr::from_ptr(error) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    Err(Unavailable::Profile(why))
 }
 
 /// # Safety

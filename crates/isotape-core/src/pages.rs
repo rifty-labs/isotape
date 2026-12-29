@@ -340,10 +340,15 @@ static CODE_LEFT: AtomicUsize = AtomicUsize::new(0);
 /// JavaScript from WebAssembly often leaves less than 1 KiB.
 pub(crate) const MOST_CODE_LEFT: usize = 64 << 20;
 
-/// Whether the process has to be replaced for it. Says so once.
+/// Whether the process has to be replaced for it.
+pub(crate) fn is_too_much_code_left() -> bool {
+    CODE_LEFT.load(Ordering::Relaxed) > MOST_CODE_LEFT
+}
+
+/// The same, but says so once.
 pub(crate) fn too_much_code_left() -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);
-    CODE_LEFT.load(Ordering::Relaxed) > MOST_CODE_LEFT && !SAID.swap(true, Ordering::Relaxed)
+    is_too_much_code_left() && !SAID.swap(true, Ordering::Relaxed)
 }
 
 /// The tenant whose programs have left the most of it. `None` if nothing is left, and `Some(None)` if the most is from a time

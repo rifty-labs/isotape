@@ -1,17 +1,19 @@
 //! Calls of host functions on their way to the service: those made together go out together.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use isotape_core::{Answered, Part};
 use isotape_protocol::{HEADER_BYTES, Kind, MAX_PAYLOAD, Session, TAKEN_STEP, write_taken};
 
 use crate::serve::{Open, Worker};
 
 /// The calls of one run on their way. The first that a program makes goes out at once. Those it makes
 /// before it waits again are held, and go out in one write when it does. If it goes on computing
-/// instead, [`Late`] sends them. The end of the run takes along what is held.
+/// instead, [`Late`] sends them. The end of the run goes along with what is held if it is small.
 pub struct Calls {
     pub worker: &'static Worker,
     run: u32,
@@ -33,6 +35,8 @@ struct Held {
     has_ended: bool,
     /// The thread of the run is back, and its end was not sent yet.
     is_back: bool,
+    /// Came with that. Goes out with the message that says it.
+    part: Option<Part>,
     calls: Vec<u32>,
     /// Their messages, each a frame.
     frames: Vec<u8>,
@@ -80,7 +84,8 @@ impl Calls {
     fn send_held(&self, held: &mut Held, open: &mut Open) {
         self.tell(held, &mut open.session);
         if !held.frames.is_empty() {
-            self.worker.outbox.send_frames(self.run, &mut held.frames);
+            let outbox = &self.worker.outbox;
+            outbox.send_frames(self.run, &mut held.frames, &mut None);
             held.frames.clear();
         }
     }
@@ -133,6 +138,17 @@ impl Calls {
         }
     }
 
+    /// The program has the [turn](crate::turns), and waits for its answers.
+    pub fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
+        let turns = &self.worker.turns;
+        if turns.wait_for_news(until) {
+            let is_for_others = turns.reading().answers_for(self.worker, self.run, answers);
+            turns.let_go(is_for_others);
+        } else {
+            turns.let_go_without_news();
+        }
+    }
+
     /// The program was given an answer. The service holds back what comes after so many bytes, so it has to hear of it,
     /// but not each time: most programs never take that much.
     pub fn taken(&self, bytes: u32) {
@@ -151,47 +167,57 @@ impl Calls {
         }
     }
 
-    /// Sends the end of the run, and before it what is held. Nothing is held after that.
-    pub fn ended(&self, mut body: Vec<u8>) {
+    /// Sends the end of the run, and before it what is held. Nothing is held after that. `part`: if this is its last message.
+    pub fn ended(&self, mut body: Vec<u8>, mut part: Option<Part>) {
         let mut held = self.held();
         held.has_ended = true;
         let mut open = self.worker.lock();
         let run = open.runs.remove(&self.run);
-        let goes_along = !held.calls.is_empty() && body.len() <= MOST_HELD && held.has_room(&body);
+        // One with much memory goes alone, and takes that along: here it would still be there when the part of the run is over.
+        let is_small = body.len() <= MOST_HELD && body.capacity() <= MAX_PAYLOAD;
+        let goes_along = !held.calls.is_empty() && is_small && held.has_room(&body);
         if goes_along {
             self.tell(&mut held, &mut open.session);
         } else {
             self.send_held(&mut held, &mut open);
         }
+        let outbox = &self.worker.outbox;
         if open.session.ended(self.run) {
             if goes_along {
                 held.push(Kind::Ended, self.run, &body);
-                self.worker.outbox.send_frames(self.run, &mut held.frames);
+                outbox.send_frames(self.run, &mut held.frames, &mut part);
             } else {
-                self.worker.outbox.send(Kind::Ended, self.run, &mut body);
+                outbox.send_last(Kind::Ended, self.run, &mut body, &mut part);
             }
         }
-        if held.is_back {
-            self.send_back();
-        }
         drop(open);
+        self.worker.turns.is_over();
         drop(run);
+        // What is out has left its memory here. That can be much, also for a short message, so it goes without the lock that all
+        // runs share. And it goes before the part, which `back` may take along: that waits for the lock of this run.
+        held.frames = Vec::new();
+        drop(body);
+        if held.is_back {
+            part = held.part.take();
+            self.send_back(&mut part);
+        }
     }
 
     /// The thread is back. Its end is said by another thread, which may be slower.
-    pub fn back(&self) {
+    pub fn back(&self, mut part: Option<Part>) {
         let mut held = self.held();
         held.is_back = true;
         if held.has_ended {
-            self.send_back();
+            self.send_back(&mut part);
+        } else {
+            held.part = part;
         }
     }
 
     /// After the end. The service gives the id to no other run before this.
-    fn send_back(&self) {
-        self.worker
-            .outbox
-            .send(Kind::Back, self.run, &mut Vec::new());
+    fn send_back(&self, part: &mut Option<Part>) {
+        let outbox = &self.worker.outbox;
+        outbox.send_last(Kind::Back, self.run, &mut Vec::new(), part);
     }
 }
 
@@ -255,10 +281,11 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::Read;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::sync::mpsc;
 
-    use isotape_core::{Lost, Outlet};
-    use isotape_protocol::{FrameReader, write_hello};
+    use isotape_core::{Lost, Outlet, Program};
+    use isotape_protocol::{FrameReader, Violation, write_hello};
 
     use super::*;
     use crate::outbox::Outbox;
@@ -276,7 +303,7 @@ mod tests {
         assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), flags) }, 0);
         // SAFETY: the system has just made them, and nobody else has them.
         let [reader, writer] = ends.map(|end| unsafe { File::from_raw_fd(end) });
-        let worker = Worker::new(thread::current(), Outbox::new(writer));
+        let worker = Worker::for_tests(Outbox::new(writer));
         receive(&worker, Kind::Hello, 0, &write_hello());
         begin(&worker, RUN);
         begin(&worker, OTHER);
@@ -348,6 +375,32 @@ mod tests {
         assert!(writes(&mut pipe).is_empty(), "nothing comes after the end");
     }
 
+    /// Its part of the bound goes with the message, so all its memory has to go with it too.
+    #[test]
+    fn a_short_end_with_much_memory_goes_alone() {
+        const CALL: u16 = Kind::Call as u16;
+        const ENDED: u16 = Kind::Ended as u16;
+        for (capacity, expected) in [
+            (1, vec![vec![(CALL, 1)], vec![(CALL, 2), (ENDED, 9)]]),
+            (
+                1 << 20,
+                vec![vec![(CALL, 1)], vec![(CALL, 2)], vec![(ENDED, 9)]],
+            ),
+        ] {
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            // Read in between: a pipe can be as small as two writes.
+            line.call(1, &mut vec![1]);
+            let mut written = writes(&mut pipe);
+            line.call(2, &mut vec![2]);
+            let mut end = Vec::with_capacity(capacity);
+            end.push(9);
+            line.ended(end);
+            written.extend(writes(&mut pipe));
+            assert_eq!(written, expected);
+        }
+    }
+
     /// The look that calls before a wait asked for can come in the middle of those after it.
     #[test]
     fn a_look_that_finds_nothing_splits_nothing() {
@@ -355,9 +408,11 @@ mod tests {
         let line = Line(Arc::new(Calls::new(worker, RUN)));
         let call = |number: u8| line.call(number.into(), &mut vec![number]);
         (1..=2).for_each(call);
+        // Read in between: a pipe can be as small as two writes.
+        assert_eq!(writes(&mut pipe).len(), 1);
         line.waits();
         call(3);
-        assert_eq!(writes(&mut pipe).len(), 3, "each of them at once");
+        assert_eq!(writes(&mut pipe).len(), 2, "each of them at once");
         line.0.late();
         (4..=5).for_each(call);
         line.0.late();
@@ -411,6 +466,117 @@ mod tests {
             let ended = is_first.then_some(vec![(Kind::Ended as u16, 9)]);
             let expected: Vec<_> = ended.into_iter().chain([vec![(BACK, 0)]]).collect();
             assert_eq!(writes(&mut pipe), expected);
+        }
+    }
+
+    /// Until then the memory of its messages is here, and it can be much for a short message too. A service that does not read
+    /// must not get room for others in its place.
+    #[test]
+    fn a_run_has_its_part_until_its_last_message_is_written() {
+        struct Gives(mpsc::Sender<Part>);
+        impl Outlet for Gives {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, _: Lost) {}
+            fn worn_out(&self, _: u32) {}
+            fn ended(&self, _: Vec<u8>) {}
+            fn ended_with(&self, _: Vec<u8>, part: Part) {
+                self.0.send(part).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        // The parts are those of the whole process.
+        const ALONE: &str = "ISOTAPE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "calls::tests::a_run_has_its_part_until_its_last_message_is_written";
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            assert!(ended.status.success(), "{ended:?}");
+            let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Last {
+            Ended,
+            /// In one piece with a call that was held.
+            EndedAlong,
+            Back,
+            /// And that is said before the end.
+            BackFirst,
+        }
+        let parts = || isotape_core::places().0;
+        // The last message, the length of the end, and whether the pipe is full.
+        for (last, length, is_full) in [
+            (Last::Ended, 1, false),
+            (Last::Ended, 1, true),
+            (Last::Ended, 3 * MAX_PAYLOAD, true),
+            (Last::EndedAlong, 1, true),
+            (Last::Back, 1, false),
+            (Last::Back, 1, true),
+            (Last::BackFirst, 1, false),
+            (Last::BackFirst, 1, true),
+        ] {
+            let (gives, given) = mpsc::channel();
+            let program = Program::new("export default 1");
+            drop(isotape_core::start(program, Gives(gives)).unwrap());
+            let part = given.recv().unwrap();
+            let (worker, mut pipe) = worker();
+            let line = Line(Arc::new(Calls::new(worker, RUN)));
+            let end = vec![9; length];
+            let mut all = 0;
+            let mut sends = |kind: Kind, body: &[u8]| {
+                let frames = kind.frames(RUN, body);
+                all += frames
+                    .map(|f| HEADER_BYTES + f.payload.len())
+                    .sum::<usize>();
+            };
+            if is_full {
+                // Of one page, which one message takes.
+                // SAFETY: the descriptor is open, and this changes nothing but the size of its pipe.
+                let size = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1) };
+                assert!(size > 0);
+                sends(Kind::Call, &[1]);
+                line.call(1, &mut vec![1]);
+                assert!(worker.outbox.is_empty(), "so the next one is tried");
+            }
+            if last == Last::EndedAlong {
+                sends(Kind::Call, &[2]);
+                line.call(2, &mut vec![2]);
+            }
+            sends(Kind::Ended, &end);
+            match last {
+                Last::Ended | Last::EndedAlong => line.ended_with(end, part),
+                Last::Back => {
+                    line.ended(end);
+                    line.back_with(part);
+                }
+                Last::BackFirst => {
+                    line.back_with(part);
+                    assert_eq!(parts(), 1, "the end is still to come");
+                    line.ended(end);
+                }
+            }
+            if matches!(last, Last::Back | Last::BackFirst) {
+                sends(Kind::Back, &[]);
+            }
+            assert_eq!(parts(), usize::from(is_full), "{last:?}, {length} bytes");
+            if is_full {
+                std::thread::spawn(|| worker.outbox.write_out());
+            }
+            let (mut read, mut room) = (0, [0; 1 << 16]);
+            // Waits for ever if the part stays.
+            while parts() > 0 {
+                read += pipe.read(&mut room).unwrap_or(0);
+            }
+            while let Ok(more) = pipe.read(&mut room) {
+                read += more;
+            }
+            assert_eq!(read, all, "{last:?}, {length} bytes: it was not out yet");
         }
     }
 

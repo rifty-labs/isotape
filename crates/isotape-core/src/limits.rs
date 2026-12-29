@@ -50,29 +50,32 @@ pub struct Limits {
     /// All heaps of a process share 4 GiB of addresses, in steps of 256 KiB, and a string or array of more than
     /// 128 KiB has steps to itself. So a program can take twice its limit of them, and many times that with arrays
     /// that it makes shorter: the last step of each stays. It is stopped for that if
-    /// the other programs need the rest, and until it ends, new ones may find [no room](crate::start). Each has its
+    /// the other programs need the rest, or if there is no place of about 290 MiB left in one piece, and until it ends, new ones may find [no room](crate::start). Each has its
     /// limit and [`HEAP_CUSHION`] for itself, whatever the others need. To stop in it gets a tenth of that on top, once
-    /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare. A program that needs more then, for one large object or for many, is lost if the
-    /// others need the rest: see [`Outlet::leaving`](crate::Outlet::leaving). An array or a `Map` that grows can be such a one.
-    /// Many that are stopped at once can be lost too, even if each got its tenth.
+    /// and 16 MiB at most, but only if collecting all its garbage was not enough, and if that much is free with 128 MiB to spare.
+    /// An array or a `Map` that grows can need far more. One program at a time gets that, up to 256 MiB. The others wait for their turn, for 3 seconds at
+    /// most, which count for [`wall_time`](Self::wall_time), and no longer once they are told to stop.
+    /// A program that needs more, or whose turn comes too late, is lost if the others need the rest, and one in which many
+    /// arrays grow in turn can be in any case: see [`Outlet::leaving`](crate::Outlet::leaving).
     ///
     /// What V8 keeps for the program outside the heap has bounds of its own, which cannot be set:
     /// the parser's and compiler's working memory (30 times the source and more), WebAssembly modules
-    /// and their machine code (also of modules that are gone), `Intl` and `Temporal` objects, what
+    /// and their machine code (also of modules that are gone), `Intl` and `Temporal` objects with their C++ halves, what
     /// `String.prototype.normalize` and `JSON.stringify` work with, what is kept for each promise that was
     /// rejected and not handled, and about 150 bytes for each `ArrayBuffer`, empty ones included. A program that holds more than
-    /// 256 MiB of it is stopped, as if it had reached this limit. If V8 does not stop it before it
+    /// 256 MiB of it is stopped, as if it had reached this limit. The C++ halves may be garbage, so it is
+    /// asked to collect first, and stopped if it still holds more after that. If V8 does not stop it before it
     /// asks for more than 512 MiB, 576 in blocks of less than 8 KiB, or 896 while it makes an instance of WebAssembly, the program is lost: see
     /// [`Outlet::leaving`](crate::Outlet::leaving). When all programs of the process hold more than
-    /// 2 GiB together, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
+    /// 2 GiB together, without the C++ halves, those of the [tenant](crate::Program::tenant) who holds the most are stopped,
     /// the largest first, until the others fit. What a stopped program still holds does not count for that.
-    /// It does count toward 3 GiB in all: past that, any program that was told to stop, also for its time
+    /// It does count toward 3 GiB in all, again without the C++ halves: past that, any program that was told to stop, also for its time
     /// or by a cancel, is lost when it asks for more. If it asks for blocks of less than 8 KiB, that is past
     /// 3 GiB and 64 MiB.
     ///
     /// Loading a [snapshot](crate::Snapshot) is not counted: the setup decides what that takes, and not the
     /// program. It goes by the number of objects. The most we measured was 5.3 times the size of the state
-    /// while it loads, and 2.8 times, for another one, that stayed. Nor is storing one counted, after the code of the
+    /// while it loads. Nor is storing one counted, after the code of the
     /// [setup](crate::Setup) has run; that code itself has the same bounds as a program.
     ///
     /// Some of what is counted outlives the program, and is counted for nobody then. V8 keeps what
@@ -86,6 +89,10 @@ pub struct Limits {
     /// buffer of more than 2032 MiB, whatever the limit, unless it is resizable or a memory.
     /// Default: 128 MiB.
     ///
+    /// With the feature `ptrcomp` the same `RangeError` comes for one large buffer more, from about 960 KiB on, when the program has 1024
+    /// of them, or beside others its equal part, but at least 64; and for a smaller one when 8 GiB of addresses for those are taken in the process and the
+    /// program has used up its part of the next 4 GiB.
+    ///
     /// A resizable buffer counts in whole pages of memory, 4 KiB on most machines, however few bytes it has.
     /// One that shrinks counts for the most it has held, until the program lets go of it. A program can
     /// have 128 memories and resizable buffers at a time, and they can take 1 TiB of addresses together:
@@ -96,8 +103,8 @@ pub struct Limits {
     /// to 1.4 GB. [`bound_process`](crate::bound_process) bounds that.
     pub array_buffer_bytes: usize,
     /// From the start of the program, compiling it included, until its result is ready. Making
-    /// its isolate comes before and does not count. Nor do up to 5 s in which it stands still because an isolate
-    /// that no run waited for has to go first, see [`keep_a_spare`](crate::keep_a_spare). A program that is not done is stopped and
+    /// its isolate comes before and does not count. Nor do up to 5 s in which it stands still for something that is not its own, such as an isolate
+    /// that no run waited for and that has to go first, see [`keep_a_spare`](crate::keep_a_spare). A program that is not done is stopped and
     /// cannot catch that. Default: 10 s.
     pub wall_time: Duration,
     /// Processor time of the thread the program runs on, from the same start. Compiling happens on

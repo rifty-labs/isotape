@@ -28,6 +28,11 @@ const PIECE = 1024 * 1024;
 /** As many as Linux follows. */
 const MOST_LINKS = 40;
 
+/** Whoever writes a file does so at least this often. One that is not whole and older was left by a service that was killed. */
+const WRITES_MS = 60_000;
+/** How the name of a file ends that is not whole yet. */
+const UNFINISHED = ".new";
+
 const NAME = /^[0-9a-f]{64}\.state(\.[0-9a-f-]{36}\.new)?$/;
 
 interface Head {
@@ -38,6 +43,11 @@ interface Head {
   /** What the system said of that program file. While it says the same, nobody has to read all of it. */
   readonly worker: string;
   readonly output: Output;
+}
+
+interface Found {
+  readonly head: Head;
+  readonly state: Uint8Array;
 }
 
 /**
@@ -51,6 +61,10 @@ export class Keeper {
   #hashed: { readonly worker: string; readonly build: Promise<string | undefined> } | undefined;
   /** When the last one is over that was asked for, whether it was written or not. */
   #lastWrite: Promise<void> = inNoContext(() => Promise.resolve());
+  /** By key, the setups that go on now. Each settles when its file is there, or there will be none, and never rejects. */
+  readonly #making = new Map<string, Promise<void>>();
+  /** By file, the reads that go on now: who wants the same file meanwhile gets what that read gives, also if it fails. */
+  readonly #reading = new Map<string, Promise<Found | undefined>>();
   #hasWarned = false;
   #isCancelled = false;
 
@@ -66,7 +80,10 @@ export class Keeper {
     this.#isCancelled = true;
   }
 
-  /** What is kept of this setup. Or else what `setUp` gives, which is kept from then on. */
+  /**
+   * What is kept of this setup. Or else what `setUp` gives, which is kept from then on. If an equal one goes on, this waits for its
+   * file, and sets up by itself if there is none.
+   */
   async get(request: Prepare, setUp: () => Promise<Prepared>): Promise<Prepared> {
     const directory = await safeDirectory(this.#directory).catch((error) => {
       // It is not there and cannot be made now. Then nothing can be wrong with what is in it either.
@@ -79,8 +96,31 @@ export class Keeper {
     if (worker === undefined) return setUp();
     const key = createHash("sha256").update(JSON.stringify([request.trustedCode, request.modules, request.limits])).digest("hex");
     const file = join(directory, `${key}.state`);
-    const found = await this.#find(file, key, worker);
+    let found = await this.#find(file, key, worker);
     if (found !== undefined) return found;
+    const equal = this.#making.get(key);
+    if (equal !== undefined) {
+      // Only once: a setup that takes long to fail would else keep all that are equal to it one after the other.
+      await equal;
+      found = await this.#find(file, key, worker);
+      if (found !== undefined) return found;
+    }
+    const made = this.#make(directory, file, key, worker, setUp);
+    const over = made.then(
+      () => {},
+      () => {},
+    );
+    this.#making.set(key, over);
+    try {
+      return await made;
+    } finally {
+      // Not that of another one that waited for the same.
+      if (this.#making.get(key) === over) this.#making.delete(key);
+    }
+  }
+
+  /** Sets up, and writes the file. */
+  async #make(directory: string, file: string, key: string, worker: string, setUp: () => Promise<Prepared>): Promise<Prepared> {
     const settingUp = setUp();
     // Meanwhile, since the setup has a process of its own. Not before: `setUp` throws if there is to be none.
     const hashing = this.#build(worker);
@@ -100,15 +140,28 @@ export class Keeper {
   async #find(file: string, key: string, worker: string): Promise<Prepared | undefined> {
     if (this.#isCancelled) return undefined;
     try {
-      const found = await read(file);
+      const found = await this.#read(file);
       if (found === undefined || found.head.key !== key) return undefined;
       if (found.head.worker !== worker && found.head.build !== (await this.#build(worker))) return undefined;
-      return { bytes: found.state, output: found.head.output };
+      // The bytes may be those of others too, and nobody changes them. The output goes to the service, which may.
+      return { bytes: found.state, output: { ...found.head.output } };
     } catch (error) {
       // There is none, or it cannot be read. If that stays so, writing the next one fails and says why.
       if (isOfSystem(error)) return undefined;
       throw error;
     }
+  }
+
+  /** Nothing of a read is left here once it has ended: who comes later reads and checks the file anew. */
+  #read(file: string): Promise<Found | undefined> {
+    const known = this.#reading.get(file);
+    if (known !== undefined) return known;
+    const reading = read(file).finally(() => {
+      // Not that of another one, begun after the file was written.
+      if (this.#reading.get(file) === reading) this.#reading.delete(file);
+    });
+    this.#reading.set(file, reading);
+    return reading;
   }
 
   /** Changes whenever somebody writes to the file or puts another in its place: nobody can set the time of the last change. */
@@ -145,24 +198,32 @@ export class Keeper {
         await this.#makeRoom(directory, HEAD + text.length + state.length);
         if (this.#isCancelled) return;
         await write(file, text, state);
+        // One that goes on may be of the file before, and those that waited for this one are not to get that.
+        this.#reading.delete(file);
       });
       this.#lastWrite = written.catch(() => {});
       return written;
     });
   }
 
-  /** Takes away those that were not used for the longest time, until `coming` bytes fit. */
+  /** Takes away those that were not used for the longest time, until `coming` bytes fit. Never one that a service still writes. */
   async #makeRoom(directory: string, coming: number): Promise<void> {
     const files: { readonly path: string; readonly size: number; readonly used: number }[] = [];
+    let bytes = coming;
     for (const name of await readdir(directory)) {
       if (!NAME.test(name)) continue;
       const path = join(directory, name);
       // Another service may use the same directory, and have taken it away.
       const info = await lstat(path).catch(unlessGone);
-      if (info?.isFile()) files.push({ path, size: info.size, used: info.mtimeMs });
+      if (!info?.isFile()) continue;
+      const { size, mtimeMs: used } = info;
+      if (!name.endsWith(UNFINISHED)) files.push({ path, size, used });
+      // In both directions: the clock may have been set back.
+      else if (Math.abs(Date.now() - used) < WRITES_MS) bytes += size;
+      // It goes before all that are whole. Only for want of room: by the clock of a network file system it may look older than it is.
+      else files.push({ path, size, used: -Infinity });
     }
     files.sort((one, other) => other.used - one.used);
-    let bytes = coming;
     for (const { path, size } of files) {
       bytes += size;
       if (bytes > this.#mostBytes) await unlink(path).catch(unlessGone);
@@ -181,7 +242,7 @@ export class Keeper {
 }
 
 /** Undefined for one that is not whole, or that somebody else could have written or changed. */
-async function read(path: string): Promise<{ readonly head: Head; readonly state: Uint8Array } | undefined> {
+async function read(path: string): Promise<Found | undefined> {
   // Something else may be there. No link is followed, and a pipe does not wait for a writer.
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -216,7 +277,7 @@ async function write(path: string, text: Buffer, state: Uint8Array): Promise<voi
   MARK.copy(start);
   start.writeUInt32LE(text.length, HASHED);
   const hash = createHash("sha256").update(start.subarray(HASHED)).update(text);
-  const unfinished = `${path}.${randomUUID()}.new`;
+  const unfinished = `${path}.${randomUUID()}${UNFINISHED}`;
   const file = await open(unfinished, "wx", 0o600);
   try {
     try {

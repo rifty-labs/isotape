@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/rifty-labs/isotape/main/docs/isotape.png" width="112" height="112" alt="V8 with a V made of blue electrical tape and a chrome 8">
+</p>
+
 # isotape
 
 isotape runs JavaScript you did not write and do not trust, from inside your Node service. You give it
@@ -177,6 +181,7 @@ export async function runTurns(agentId: string, turns: string[], signal: AbortSi
 - A turn starts from the prepared state without running the setup again, so a fresh start costs little.
 - When your service starts again it runs the setup again, unless you give `new Isotape` a
   [`cacheDirectory`](docs/api.md#keep-it-for-the-next-start).
+- For a growing binary history, [have each turn return only the new bytes](packages/isotape/examples/agent-history.ts).
 
 ## Bring a runtime of your own
 
@@ -244,18 +249,24 @@ Nothing else in your code changes between the two.
 
 ## Before you go live
 
-isotape bounds what a whole worker process takes, whatever a program does inside V8. It can be above that for some seconds, and in [one case](docs/memory.md#how-far-can-a-process-be-above-it) for as long as a hostile tenant likes. [Plan with about 6.7 GiB with the
+isotape bounds what a whole worker process takes, whatever a program does inside V8. It can be above that for some seconds, and in [one case](docs/memory.md#how-far-can-a-process-be-above-it) for as long as a hostile tenant likes. [Plan with about 6.9 GiB with the
 defaults](docs/api.md#memory-to-plan-for), and what you share with it. The same section says how to set isotape up on a machine with less. Many processes together can still take more than there
 is, and code that has broken out of V8 is bound by no limit in its process. On Linux
 the system then ends a worker process first, and your service usually goes on, if you have done all of this:
 
 - **Let something start your service again when it ends,** such as `Restart=always` in the systemd unit, or the restart policy of your
   container. systemd gives up after 5 starts within 10 seconds, and a hostile program can cause them: `StartLimitIntervalSec=0` in the
-  `[Unit]` part turns that off. Whatever else you do, Linux can end your service right after the worker process, before it has the memory of that one
+  `[Unit]` part turns that off. Without the groups below Linux can end your service right after the worker process, before it has the memory of that one
   back. [We have seen it](docs/api.md#when-memory-runs-out), on Linux 7.0.
 - **Put your service and its worker processes together under one limit for memory and swap**, such as that of a container, or
   `MemoryMax=` and `MemorySwapMax=0` in the systemd unit, and leave enough for the rest of the machine. Else the memory of the whole
   machine runs out, for its other programs too. [How, and how to see that it holds](docs/api.md#a-limit-around-your-service).
+- **Think about [`memoryGroups: true`](docs/memory.md#a-memory-group-for-each-worker-process).** It asks Linux to limit each worker and all workers
+  together. This reduces the risk of losing your service, though it can still end if it grows quickly. [In some cases](docs/memory.md#when-can-a-group-end-a-process-that-would-go-on-without) it
+  ends a process that would go on without, so it is off by default. It needs `Delegate=yes` in the systemd unit, beside `MemoryMax=` and `MemorySwapMax=0`, or
+  `--security-opt writable-cgroups=true` for Docker from version 28 on, with the same number for `--memory` and `--memory-swap`. [Listen for
+  `ISOTAPE_NO_MEMORY_GROUPS`](docs/api.md#a-limit-around-your-service) before the first run or setup and
+  [check the limits](docs/memory.md#how-do-you-know-and-what-can-you-change) while workers run.
 - **With systemd, write `OOMPolicy=continue` into the `[Service]` part of the unit.** The default is usually `stop`: when the system ends one
   worker process, systemd stops your whole service, and one hostile program ends the runs of all customers.
 - **In Kubernetes, make the pod `Guaranteed`:** the same request and limit for memory, and for the processor, in each container. In
@@ -267,6 +278,9 @@ the system then ends a worker process first, and your service usually goes on, i
   Kubernetes 1.32 on.
 - **Look for the warning `ISOTAPE_MEMORY_NOT_WATCHED`** on the error output of your service. It says that a safeguard cannot
   work on your system, or not fully, and why.
+- **With `'shared-process'`, set `vm.max_map_count` to 1048576 or more.** With less, hostile programs of one tenant can end the process with
+  the runs of all others in it, and the warning `ISOTAPE_FEW_MAPPINGS` says so. [How, and why that
+  many](docs/memory.md#how-many-mappings-can-a-process-have).
 
 On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
 [When memory runs out](docs/api.md#when-memory-runs-out).
@@ -280,7 +294,7 @@ In both placements a program cannot:
   machine, or of a limit around them and your service, see [Before you go live](#before-you-go-live); or if what programs
   send and what your own functions answer fill [the memory of your service](docs/memory.md#what-does-your-service-hold);
 - run forever, or take memory without end. Its limits end that, and its whole worker process is held to
-  [a sum that you can plan for](docs/api.md#memory-to-plan-for): with the defaults 2.0 GiB for a program that is alone there, 6.7 GiB
+  [a sum that you can plan for](docs/api.md#memory-to-plan-for): with the defaults 2.0 GiB for a program that is alone there, 6.9 GiB
   for eight of one tenant, and on top what you give the process. It can be [above that](docs/memory.md#how-far-can-a-process-be-above-it) for some seconds, and in one case that is told there for as long as a hostile tenant likes;
 - open files or network connections, or start other programs: the worker process is in an operating system
   sandbox, a [weaker one on macOS](docs/api.md#macos);

@@ -17,6 +17,7 @@ import { Pool } from "../src/pool.ts";
 import { WorkerProcess } from "../src/process.ts";
 import type { Run } from "../src/run.ts";
 import { type Asker, Starter } from "../src/starter.ts";
+import type { IsotapeOptions } from "../src/types.ts";
 import { left } from "./garbage.ts";
 import { open as openIsotape } from "./open.ts";
 import { starters, until, workers } from "./processes.ts";
@@ -97,6 +98,16 @@ test("a start that failed keeps nothing of the run", time, async (t) => {
     return new WeakRef(host.wait);
   };
   assert.equal(await left([await refused()]), 0);
+});
+
+test("a start that is refused without a number for the error ends nothing but that start", time, async (t) => {
+  const order = "dd bs=12 count=1 of=/dev/null 2>/dev/null";
+  const refuses = (number: number, error: number) => `${order}; echo '{"refused":${number},"error":${error}}' >&3`;
+  const says = script("no-number", `${refuses(1, 0)}; ${refuses(2, 2)}; cat > /dev/null`);
+  const { run } = open(t, says, "worker");
+  for (const why of ["failed, and the system gave no number for the error", "ENOENT"]) {
+    await assert.rejects(run(), { code: "ISOTAPE_WORKER_START_FAILED", message: `A worker process could not start. spawn worker ${why}` });
+  }
 });
 
 test("where the system refuses its lock, the error is that of the sandbox", time, async (t) => {
@@ -357,28 +368,38 @@ const takesMuch = `
   };
 `;
 
-test("a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them", time, async (t) => {
-  const level = join(folder, "short");
-  writeFileSync(level, "2");
-  const starter = withLevel(level);
-  const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
-  t.after(() => pool.close(true));
-  const begun = Promise.withResolvers<void>();
-  const wait = () => (begun.resolve(), new Promise<never>(() => {}));
-  const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
-  await begun.promise;
-  const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
-  for (const result of await Promise.all([takes, beside])) {
-    assert.ok(result.status === "lost", JSON.stringify(result));
-    assert.match(
-      result.reason,
-      isMac
-        ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
-        : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
-    );
-  }
-  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
-});
+/** The same for a service that asks for memory groups where there can be none. */
+const withoutItsGroups = (level: string) => {
+  const none = `echo '{"gap":"groups","why":"a test says so"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3" 400 '${level}'`;
+  return new Starter(script("little-memory-no-groups", none), workerBinary(), undefined, true);
+};
+
+for (const [groups, starterOf] of [["", withLevel], [", also where memory groups cannot be", withoutItsGroups]] as const) {
+  test(`a worker with too much for a machine short of memory is ended with the runs of all its tenants, and the reason blames none of them${groups}`, time, async (t) => {
+    const level = join(folder, "short");
+    writeFileSync(level, "2");
+    const starter = starterOf(level);
+    const pool = new Pool(readPoolOptions({ placement: "shared-process" }), starter);
+    t.after(() => pool.close(true));
+    const begun = Promise.withResolvers<void>();
+    const wait = () => (begun.resolve(), new Promise<never>(() => {}));
+    const beside = pool.run(readRunOptions({ tenant: "b", code: "export default (_, host) => host.wait()", host: { wait } }));
+    await begun.promise;
+    const takes = pool.run(readRunOptions({ tenant: "a", code: takesMuch, host: { wait }, limits: { buffersMiB: 1000 } }));
+    for (const result of await Promise.all([takes, beside])) {
+      assert.ok(result.status === "lost", JSON.stringify(result));
+      assert.match(
+        result.reason,
+        isMac
+          ? /^isotape ended the worker process\. The machine is short of memory, and macOS counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /
+          : /^isotape ended the worker process\. The machine or its container is short of memory, and Linux counts \d+ MiB for this process, .* need not be the fault of its programs: .* A repeat may succeed\. /,
+      );
+      // Only with memory groups another one can be meant.
+      assert.match(result.reason, / MiB for this process, more than one may have then\. That need not /);
+    }
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  });
+}
 
 test("the file of a worker that is ended for its memory gives its room back, and the next long input has it", { ...time, skip: isMac && "macOS has no such files" }, async (t) => {
   const level = join(folder, "short-with-a-file");
@@ -440,21 +461,50 @@ async function manyAtOnce(pool: Pool, runs: number) {
   return { results, end: over.resolve };
 }
 
-test("a worker with more threads than its runs can need is ended, and the reason says so", time, async (t) => {
-  // 128, and 4 for each of the 8 runs that a tenant may have, are allowed.
-  const makesThreads = `exec /usr/bin/python3 -I -c '
+/** For a script: has so many threads beside its first one, until its input closes. */
+const makesThreads = (threads: number) => `exec /usr/bin/python3 -I -c '
 import sys, threading
 threading.stack_size(1 << 16)
-for _ in range(160):
+for _ in range(${threads}):
     threading.Thread(target=threading.Event().wait, daemon=True).start()
 sys.stdin.read()
 '`;
-  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-threads", makesThreads), 8));
+
+test("a worker with more threads than its runs can need is ended, and the reason says so", time, async (t) => {
+  // 128, and 4 for each of the 8 runs that a tenant may have, are allowed.
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-threads", makesThreads(160)), 8));
   t.after(() => pool.close(true));
   await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "export default 1" })), {
     code: "ISOTAPE_WORKER_START_FAILED",
     message: /isotape ended the worker process\. It had 161 threads, more than isotape ever starts there\. /,
   });
+});
+
+test("no worker may have more threads than 64 runs need, however many the service allows", time, async (t) => {
+  // More than 64 have no room in the heap of a process, so 384 are allowed.
+  const pool = new Pool(readPoolOptions({}), new Starter(workerBinary(), script("makes-more-threads", makesThreads(384)), 1000));
+  t.after(() => pool.close(true));
+  await assert.rejects(pool.run(readRunOptions({ tenant: "a", code: "export default 1" })), {
+    code: "ISOTAPE_WORKER_START_FAILED",
+    message: /isotape ended the worker process\. It had 385 threads, more than isotape ever starts there\. /,
+  });
+});
+
+test("the starter is told how many runs one worker can have at a time", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {
+  const cases = [
+    [{}, 8],
+    [{ maxRuns: 5 }, 5],
+    [{ maxRunsPerTenant: 1000, maxRuns: 1000 }, 64],
+    [{ placement: "shared-process" }, 32],
+    [{ placement: "shared-process", maxRuns: 1000 }, 64],
+  ] as const;
+  for (const [options, runs] of cases) {
+    const before = starters();
+    const { run } = openIsotape(t, options);
+    assert.equal((await run("a", { code: "export default 1" })).status, "ok");
+    const [starter] = starters().filter((id) => !before.includes(id));
+    assert.equal(fs.readFileSync(`/proc/${starter}/cmdline`, "utf8").split("\0")[3], `${runs}`, JSON.stringify(options));
+  }
 });
 
 test("a worker with all the runs there may be has no more threads than we count", { ...time, skip: isMac && "only Linux says it without a tool" }, async (t) => {
@@ -493,6 +543,36 @@ test("workers run on if the kernel cannot be told to end them first, and a warni
   }
   assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_MEMORY_NOT_WATCHED"]);
   assert.match(warnings[0]!.message, /^isotape could not tell Linux to end worker processes first .* Let the service write to its own files in \/proc.* The system says: Permission denied /);
+});
+
+test("a service hears that its memory groups have no limit any more, with all of what to do, and a long error of the system is cut", time, async (t) => {
+  const long = "a".repeat(400);
+  const says = ["unlimited", "look", "unlimited"].map((gap) => `echo '{"gap":"${gap}","why":"${long}"}' >&3; `).join("");
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const pool = new Pool(readPoolOptions({}), new Starter(script("says-gaps", `${says}exec '${workerBinary()}' "$1" "$2" "$3"`), workerBinary(), undefined, true));
+  t.after(() => pool.close(true));
+  assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_MEMORY_GROUPS", "ISOTAPE_MEMORY_NOT_WATCHED"]);
+  assert.match(warnings[0]!.message, /^The memory groups of isotape's worker processes have no limit any more, .* Why: a{400}\. What to change: docs\/memory\.md, /);
+  assert.match(warnings[1]!.message, /[^a]a{290,300}[^a]/);
+});
+
+test("a service hears once that its programs have the same turn as itself, with what to do, and they run", time, async (t) => {
+  const warnings: (Error & { code?: string })[] = [];
+  const note = (warning: Error) => void warnings.push(warning);
+  process.on("warning", note);
+  t.after(() => process.off("warning", note));
+  const binary = script("says-priority", `echo '{"gap":"priority","why":"Operation not permitted (os error 1)"}' >&3; exec '${workerBinary()}' "$1" "$2" "$3"`);
+  for (let i = 0; i < 2; i++) {
+    const pool = new Pool(readPoolOptions({}), new Starter(binary, workerBinary()));
+    assert.equal((await pool.run(readRunOptions({ tenant: "a", code: "export default 1" }))).status, "ok");
+    await pool.close(true);
+  }
+  assert.deepEqual(warnings.map(({ code }) => code), ["ISOTAPE_NO_PRIORITY"]);
+  assert.match(warnings[0]!.message, /same right to the processor .* `setpriority`.* The system says: Operation not permitted \(os error 1\)\. More: docs\/api\.md, "Who has the processor first\?"\.$/);
 });
 
 test("a service that Linux may end before its workers hears once what to do", { ...time, skip: isMac && "macOS has no such order" }, () => {
@@ -858,4 +938,40 @@ test("one who throws when the starter has died does not keep the others from hea
     encoding: "utf8",
   });
   assert.deepEqual([stdout, status], ["first\nsecond\n", 0]);
+});
+
+test("who asks for memory groups where there can be none hears once why and where to read on, and who does not ask hears nothing", time, () => {
+  // Below a group of its own that this service has not made, nobody lets it make more. On a Mac there are none at all.
+  const script = `
+    const { Isotape } = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
+    for (let i = 0; i < 2; i++) {
+      const isotape = new Isotape(JSON.parse(process.env.OPTIONS));
+      console.log((await isotape.run({ tenant: "a", code: "export default 1" })).status);
+      await isotape.close();
+    }
+  `;
+  const said = (options: IsotapeOptions, ...flags: string[]) => {
+    const env = { ...process.env, OPTIONS: JSON.stringify(options) };
+    const { stdout, stderr } = spawnSync(process.execPath, [...flags, "--input-type=module", "-e", script], { encoding: "utf8", env });
+    assert.equal(stdout, "ok\nok\n", stderr);
+    return stderr;
+  };
+  const stderr = said({ memoryGroups: true });
+  assert.equal(stderr.split("ISOTAPE_NO_MEMORY_GROUPS").length, 2, stderr);
+  assert.match(stderr, /the system may end your service or the runs of other tenants, .* Why: .+\. What to change: docs\/memory\.md, "A memory group for each worker process"\./);
+  // The reason is there to its end, which says what to do. With several of them it is long.
+  assert.match(stderr, isMac ? / Why: macOS has none\. / : / (Podman|for nothing else|hand that down)\. What to change: /);
+  assert.equal(said({ memoryGroups: true }, "--disable-warning=ISOTAPE_NO_MEMORY_GROUPS"), "");
+  assert.equal(said({ memoryGroups: false }), "");
+  assert.equal(said({}), "");
+});
+
+test("the memory groups example reports the warning even when the run succeeds and Node prints no warnings", time, () => {
+  const file = "../examples/memory-groups.ts";
+  const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
+  assert.ok(read("../../../docs/api.md").includes(`\`\`\`ts\n${read(file)}\`\`\`\n`));
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-warnings", file], { cwd: import.meta.dirname, encoding: "utf8" });
+  assert.equal(status, 1, stderr);
+  assert.equal(stdout, "42\n");
+  assert.match(stderr, /Not ready.*ISOTAPE_NO_MEMORY_GROUPS.* Why: /);
 });

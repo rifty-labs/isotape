@@ -532,6 +532,84 @@ pub(super) fn program_of_starter() -> Vec<sock_filter> {
     )
 }
 
+/// For the process that makes and removes the memory groups of workers, see [`crate::lock_group_keeper`]: what it needs, and
+/// anything else ends it at once. The filter sees the descriptor a path begins at, and not the path. That is up to Landlock.
+pub(super) fn program_of_group_keeper(folder: c_int, socket: c_int) -> Vec<sock_filter> {
+    use Rule::{Allow, AllowIf};
+
+    // Without flags: some of them reach code of the kernel that nobody else uses.
+    let on_socket = |flags| AllowIf(vec![vec![is(0, INT, socket), is(flags, INT, 0)]]);
+    let to_write = Condition {
+        argument: 2,
+        mask: INT & !((libc::O_NONBLOCK | O_LARGEFILE) as u64),
+        value: (libc::O_WRONLY | libc::O_CLOEXEC) as u64,
+    };
+    let rules = [
+        (libc::SYS_poll, Allow),
+        (libc::SYS_recvfrom, on_socket(3)),
+        (libc::SYS_sendmsg, on_socket(2)),
+        (libc::SYS_mkdirat, AllowIf(vec![vec![is(0, INT, folder)]])),
+        (
+            libc::SYS_unlinkat,
+            AllowIf(vec![vec![
+                is(0, INT, folder),
+                is(2, INT, libc::AT_REMOVEDIR),
+            ]]),
+        ),
+        (
+            libc::SYS_openat,
+            AllowIf(vec![vec![is(0, INT, folder), to_write]]),
+        ),
+        // It has nothing open for writing but files of its groups, and the socket.
+        (libc::SYS_write, Allow),
+        (libc::SYS_close, Allow),
+        // A debug build asks whether a descriptor is open before it closes it.
+        (libc::SYS_fcntl, one_of(1, &[libc::F_GETFD])),
+        // Memory, never to be executed: what `malloc` asks for as it grows and gives back.
+        (libc::SYS_brk, Allow),
+        (libc::SYS_munmap, Allow),
+        (libc::SYS_mremap, Allow),
+        (
+            libc::SYS_mmap,
+            AllowIf(vec![vec![
+                only(2, LONG, libc::PROT_READ | libc::PROT_WRITE),
+                only(
+                    3,
+                    INT,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                ),
+                is(4, INT, -1),
+            ]]),
+        ),
+        (
+            libc::SYS_mprotect,
+            AllowIf(vec![vec![only(
+                2,
+                LONG,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )]]),
+        ),
+        (
+            libc::SYS_madvise,
+            one_of(2, &[libc::MADV_DONTNEED, libc::MADV_FREE]),
+        ),
+        // How long it waits. The C library asks the kernel only where the machine has no clock that it can read by itself.
+        (libc::SYS_clock_gettime, one_of(0, &[libc::CLOCK_MONOTONIC])),
+        // The name of a piece of memory.
+        (
+            libc::SYS_prctl,
+            AllowIf(vec![vec![
+                is(0, INT, libc::PR_SET_VMA),
+                is(1, LONG, libc::PR_SET_VMA_ANON_NAME as c_int),
+            ]]),
+        ),
+        (libc::SYS_restart_syscall, Allow),
+        (libc::SYS_exit_group, Allow),
+    ];
+    let end_all = end(libc::SECCOMP_RET_KILL_PROCESS);
+    translate(&rules, end_all, end_all)
+}
+
 /// `broken` is for a call that a rule does not allow, and `other` for one without a rule.
 fn translate(
     rules: &[(c_long, Rule)],

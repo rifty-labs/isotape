@@ -2,6 +2,7 @@
 # Installs the packed packages on machines like those of users: in containers, without a network.
 #
 #   node packages/packaging/src/pack.ts --worker linux-x64=<file> --worker darwin-arm64=<file>
+#   packages/packaging/clean/run.sh fetch # Not needed, but asks the registry again if an image does not come.
 #   packages/packaging/clean/run.sh [row]...
 #
 # Yarn wants to see the packages of all systems. Without a Mac, any file will do for the second one.
@@ -21,6 +22,10 @@ OLD_NODES=(
 # The oldest glibc, 2.28, and a new one.
 OLD=almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
 NEW=fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+
+if [ "${1:-}" = fetch ]; then
+  exec ../fetch-images.sh "$DEBIAN" "$ALPINE" "${OLD_NODES[@]}" "$OLD" "$NEW" "$(sed -n 's/^FROM //p' old-kernel/Dockerfile)"
+fi
 
 packages=$(mktemp -d)
 trap 'rm -rf "$packages"' EXIT

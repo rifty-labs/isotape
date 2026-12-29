@@ -16,6 +16,7 @@ use crate::isolate;
 use crate::malloc::{self, Account};
 use crate::outcome::{GuestError, Limit};
 use crate::program::{Answered, Program};
+use crate::run::Outlet;
 use crate::sys::ThreadClock;
 use crate::watchdog;
 
@@ -40,7 +41,8 @@ pub(crate) struct Grace {
     /// It has worked so long, by [`Control::worked`], that it will not come back. Only time it had a
     /// processor counts, since on a busy machine it may have to wait for one. And not the time of full
     /// collections: when the heap is full V8 makes up to seven before it looks whether it should
-    /// stop, and with a large heap that takes seconds.
+    /// stop, and with a large heap that takes seconds. A `Map` that has filled 128 MiB worked for 0.3 s after the stop on
+    /// GitHub's Macs, and for 0.54 s in the slowest of 363 runs.
     pub(crate) work: Duration,
     /// It will not come back, whatever it does.
     pub(crate) wall: Duration,
@@ -119,6 +121,8 @@ struct State {
     isolate: Option<v8::IsolateHandle>,
     started: Option<Started>,
     answers: VecDeque<Answered>,
+    /// The program is in [`Outlet::reads`], and does not hear of `news` there.
+    reads: Option<Arc<dyn Outlet>>,
     /// When the program was asked to collect its garbage, until it has.
     asked: Option<Instant>,
     still: Still,
@@ -221,6 +225,8 @@ pub(crate) struct Finish {
     pub(crate) usage: Usage,
     /// Host calls that still waited for room. Only the thread of the program can count them, and does it last.
     pub(crate) calls_not_sent: u32,
+    /// The program holds so much that its run keeps its place until the isolate is gone. The same goes for that.
+    pub(crate) clears_up: bool,
 }
 
 impl Finish {
@@ -355,8 +361,16 @@ impl Control {
         if let Some(isolate) = &state.isolate {
             isolate.terminate_execution();
         }
-        self.news.notify_all();
+        self.tell(state);
         true
+    }
+
+    /// There is news for the program, if it waits. With the lock.
+    fn tell(&self, state: &State) {
+        match &state.reads {
+            Some(outlet) => outlet.ring(),
+            None => self.news.notify_all(),
+        }
     }
 
     /// An exception has left a job, on the run's own thread. Others are waiting, and none may run
@@ -402,7 +416,7 @@ impl Control {
                 return false;
             }
             state.asked = Some(now);
-            self.news.notify_all();
+            self.tell(&state);
             state.isolate.clone()
         };
         // Without the lock: V8 allocates for that.
@@ -643,6 +657,9 @@ impl Control {
         if matches!(state.phase, Phase::Running) {
             state.answers.extend(answers);
             counts::answers_are_handed();
+            if state.reads.is_some() {
+                return self.tell(&state);
+            }
             // Before that the program would wake to find the lock taken, and sleep once more.
             drop(state);
             self.news.notify_all();
@@ -651,7 +668,14 @@ impl Control {
 
     /// Sleeps until answers are there, until `due`, or until the run is stopped. Answers go first,
     /// so whoever waits for `due` asks again after them.
+    #[cfg(test)]
     pub(crate) fn wait(&self, due: Option<Instant>) -> News {
+        self.wait_on(due, None)
+    }
+
+    /// The same. `outlet` may read the answers meanwhile, on this thread.
+    pub(crate) fn wait_on(&self, due: Option<Instant>, outlet: Option<&Arc<dyn Outlet>>) -> News {
+        let mut has_looked = false;
         let mut state = self.lock();
         loop {
             if !matches!(state.phase, Phase::Running) {
@@ -664,7 +688,32 @@ impl Control {
                 return News::Answers(std::mem::take(&mut state.answers));
             }
             let left = due.map(|due| due.saturating_duration_since(Instant::now()));
-            if left == Some(Duration::ZERO) {
+            let is_due = left == Some(Duration::ZERO);
+            // Also if it is due: a program with a timer that always is would never hear of its answers otherwise.
+            if let Some(outlet) = outlet
+                && !(is_due && has_looked)
+                // Out of memory here, the thread would keep the lock. On macOS the first use of a lock may take some.
+                && malloc::uncounted(|| outlet.takes_over(due))
+            {
+                self.is_waiting.store(!is_due, Ordering::Relaxed);
+                // From here on whoever has news rings. What came before was seen above.
+                state.reads = Some(outlet.clone());
+                drop(state);
+                let mut answers = VecDeque::new();
+                malloc::uncounted(|| outlet.reads(due, &mut answers));
+                has_looked = true;
+                state = self.lock();
+                state.reads = None;
+                self.is_waiting.store(false, Ordering::Relaxed);
+                if !answers.is_empty() {
+                    counts::answers_are_handed();
+                    // Those that another thread has given since then came later.
+                    malloc::uncounted(|| answers.append(&mut state.answers));
+                    state.answers = answers;
+                }
+                continue;
+            }
+            if is_due {
                 return News::Due;
             }
             self.is_waiting.store(true, Ordering::Relaxed);
@@ -707,6 +756,7 @@ impl State {
                 cpu_ms: ms(times.cpu),
             },
             calls_not_sent: 0,
+            clears_up: false,
         }
     }
 }
@@ -714,6 +764,7 @@ impl State {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::Cell;
+    use std::sync::atomic::AtomicU32;
 
     use super::*;
     use crate::program::Answer;
@@ -825,6 +876,156 @@ pub(crate) mod tests {
         isolates.into_iter().rev().for_each(drop);
     }
 
+    /// Reads on the thread of the program, until it is rung or has what is in `brings`.
+    #[derive(Default)]
+    struct Reads {
+        brings: Mutex<Vec<u32>>,
+        rung: Mutex<bool>,
+        bell: Condvar,
+        /// How often it was in `reads`.
+        times: AtomicU32,
+        /// Is given an answer by another thread at the end of `reads`, once.
+        given: Mutex<Option<(Arc<Control>, u32)>>,
+    }
+
+    impl Outlet for Reads {
+        fn call(&self, _: u32, _: &mut Vec<u8>) {}
+        fn leaving(&self, _: crate::Lost) {}
+        fn worn_out(&self, _: u32) {}
+        fn ended(&self, _: Vec<u8>) {}
+        fn broken(&self, violation: isotape_protocol::Violation) -> ! {
+            panic!("{violation}")
+        }
+        fn takes_over(&self, _: Option<Instant>) -> bool {
+            // As the first use of a lock may on macOS.
+            std::hint::black_box(Box::new(0));
+            true
+        }
+        fn reads(&self, until: Option<Instant>, answers: &mut VecDeque<Answered>) {
+            self.times.fetch_add(1, Ordering::Relaxed);
+            answers.extend(self.brings.lock().unwrap().drain(..).map(answered));
+            if until.is_none() && answers.is_empty() {
+                let rung = self.rung.lock().unwrap();
+                *self.bell.wait_while(rung, |rung| !*rung).unwrap() = false;
+            }
+            if let Some((control, call)) = self.given.lock().unwrap().take() {
+                assert!(control.is_waiting());
+                control.answer([answered(call)]);
+            }
+        }
+        fn ring(&self) {
+            *self.rung.lock().unwrap() = true;
+            self.bell.notify_all();
+        }
+    }
+
+    fn answered(call: u32) -> Answered {
+        Answered {
+            call,
+            answer: crate::Answer::Failed,
+            bytes: 0,
+        }
+    }
+
+    fn calls(news: News) -> Vec<u32> {
+        let News::Answers(answers) = news else {
+            panic!("no answers");
+        };
+        answers.into_iter().map(|answer| answer.call).collect()
+    }
+
+    /// Whoever wants to stop the run would wait for the lock of a thread that is out of memory.
+    #[test]
+    fn a_program_that_read_its_answers_takes_no_memory_for_them_while_it_holds_its_lock() {
+        crate::engine::start(crate::engine::abort);
+        let control = Arc::new(endless());
+        let outlet: Arc<dyn Outlet> = Arc::new(Reads {
+            brings: Mutex::new(vec![1, 2, 3, 4]),
+            // There is no room for one more.
+            given: Mutex::new(Some((control.clone(), 5))),
+            ..Reads::default()
+        });
+        // On macOS the first use of a lock may take memory: nobody waits for it then.
+        drop(control.lock());
+        let news =
+            crate::malloc::without_room(&control.memory, || control.wait_on(None, Some(&outlet)));
+        assert_eq!(calls(news), [1, 2, 3, 4, 5]);
+    }
+
+    /// The thread of the program may be slow to come back. Then the other one reads what comes next, and gives it first.
+    #[test]
+    fn what_a_program_read_itself_goes_before_what_it_was_given_meanwhile() {
+        let control = Arc::new(endless());
+        let outlet: Arc<dyn Outlet> = Arc::new(Reads {
+            brings: Mutex::new(vec![1, 2]),
+            given: Mutex::new(Some((control.clone(), 3))),
+            ..Reads::default()
+        });
+        assert_eq!(calls(control.wait_on(None, Some(&outlet))), [1, 2, 3]);
+    }
+
+    /// A program with `setTimeout(f, 0)` in a loop has one that is due at each wait.
+    #[test]
+    fn a_program_with_a_timer_that_is_due_looks_once_for_answers() {
+        let reads = Arc::new(Reads::default());
+        let outlet: Arc<dyn Outlet> = reads.clone();
+        let control = endless();
+        for times in 1..=2 {
+            let news = control.wait_on(Some(Instant::now()), Some(&outlet));
+            assert!(matches!(news, News::Due));
+            assert_eq!(reads.times.load(Ordering::Relaxed), times);
+        }
+        reads.brings.lock().unwrap().push(5);
+        let news = control.wait_on(Some(Instant::now()), Some(&outlet));
+        assert_eq!(calls(news), [5]);
+    }
+
+    #[test]
+    fn a_program_that_reads_its_answers_hears_of_everything_else() {
+        type Tell = fn(&Control);
+        type Hears = fn(News) -> bool;
+        let all: [(Tell, Hears); 4] = [
+            (
+                |control| {
+                    control.stop(Stop::Cancelled);
+                },
+                |news| matches!(news, News::Stopped),
+            ),
+            (
+                |control| {
+                    control.stop(Stop::Limit(Limit::Wall));
+                },
+                |news| matches!(news, News::Stopped),
+            ),
+            (
+                |control| {
+                    control.ask_to_collect(Instant::now());
+                },
+                |news| matches!(news, News::Collect),
+            ),
+            (
+                |control| control.answer([answered(7)]),
+                |news| calls(news) == [7],
+            ),
+        ];
+        for (tell, hears) in all {
+            // Before it reads, or while it does: both have to work, whichever it is.
+            for waits_for_it in [true, false] {
+                let reads = Arc::new(Reads::default());
+                let outlet: Arc<dyn Outlet> = reads.clone();
+                let control = endless();
+                std::thread::scope(|scope| {
+                    let program = scope.spawn(|| hears(control.wait_on(None, Some(&outlet))));
+                    while waits_for_it && reads.times.load(Ordering::Relaxed) == 0 {
+                        std::thread::yield_now();
+                    }
+                    tell(&control);
+                    assert!(program.join().unwrap());
+                });
+            }
+        }
+    }
+
     /// The watchdog looks a moment later than a limit is over, and the program may have come to its end by then.
     #[test]
     fn a_program_past_its_time_has_not_ended_by_itself() {
@@ -931,6 +1132,26 @@ pub(crate) mod tests {
         assert!(!is_lost());
         work(WORK);
         assert!(is_lost());
+    }
+
+    /// The times that docs/protocol.md names, "Leaving". What a thread has worked is set here, so no clock has a part in it.
+    #[test]
+    fn a_thread_is_lost_once_it_has_worked_for_900_ms_or_its_time_is_over() {
+        let clock = ThreadClock::of_this_thread();
+        let at = Instant::now();
+        for (grace, wall) in [(Grace::USUAL, 5000), (Grace::AMONG_STRANGERS, 1000)] {
+            let control = endless().with_grace(grace);
+            let is_lost = |worked: u64, passed: u64| {
+                let before = Duration::from_millis(7);
+                let worked = before + Duration::from_millis(worked);
+                control.worked.until.store(nanos(worked), Ordering::Relaxed);
+                let now = at + Duration::from_millis(passed);
+                control.lost_by(now, at, before, clock).is_none()
+            };
+            assert!(!is_lost(899, wall - 1));
+            assert!(is_lost(900, wall - 1));
+            assert!(is_lost(0, wall));
+        }
     }
 
     const SECOND: Duration = Duration::from_secs(1);

@@ -54,6 +54,15 @@ pub fn end(why: &str) -> ! {
     exit(1)
 }
 
+/// From here on this process ends where it panics.
+pub fn end_where_it_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        end(&format!(
+            "this is a bug in isotape, please report it: {panic}"
+        ))
+    }));
+}
+
 /// Without what the C library does at an ordinary end: it would take down V8 under its threads.
 pub fn exit(status: i32) -> ! {
     // SAFETY: has no requirement.

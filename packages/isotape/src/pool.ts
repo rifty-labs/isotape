@@ -101,9 +101,15 @@ export class Pool implements Owner, HeldOwner {
     if (sharedBytes !== undefined) for (const shared of sharedBytes) shared.use();
     this.#runs.add(run);
     this.#begun++;
-    this.#ask(() => this.#turns.wait(run));
+    let changed = true;
+    this.#ask(() => {
+      const tenant = this.#turns.wait(run);
+      // Only the first waiting run below the tenant's maximum can give nextStep a new choice.
+      // Check after insertion: a hook may have put a later run in line first.
+      changed = tenant.next === run && tenant.running < this.#options.maxRunsPerTenant;
+    });
     if (aborted) this.#ask(() => this.#cancel(run));
-    this.update();
+    this.update(aborted || changed);
     // From here on the caller may change what was given. If a process has the run, it has the bytes, too.
     if (run.process === undefined && !run.settled) this.#copyInput(run);
     return run.result;
@@ -277,7 +283,19 @@ export class Pool implements Owner, HeldOwner {
     this.update();
   }
 
-  allHaveToGo(tenants: Iterable<number>): void {
+  /**
+   * Its other runs may do the same, and are in processes of all since before it was separated. Those beside them stay with them,
+   * but nobody new comes there. Nor to the process that has lost the program, also if a worker does not say so itself. Runs that
+   * were not sent yet go to processes of their own, and stay there if they have one already.
+   */
+  hasLost(tenant: string): void {
+    if (!this.#options.shared) return;
+    for (const process of this.#processes) {
+      if (!process.isForOne && !process.handsBackAllOf(tenant)) process.takesNoMore();
+    }
+  }
+
+  separate(tenants: Iterable<number>): void {
     if (this.#options.shared) this.#turns.separated.add(tenants);
   }
 
@@ -352,11 +370,11 @@ export class Pool implements Owner, HeldOwner {
    * Starts what can start. After every change. Not private, so that the tests can
    * look at `state` each time.
    */
-  update(): void {
+  update(changed = true): void {
+    // Even when the new run must wait, finish any deferred cancellation and check for a spare below.
+    this.#changed ||= changed || this.#updateSoon !== undefined;
     if (this.#updateSoon !== undefined) clearImmediate(this.#updateSoon);
     this.#updateSoon = undefined;
-    // Ending a process comes back here.
-    this.#changed = true;
     if (this.#updating) return;
     this.#updating = true;
     try {

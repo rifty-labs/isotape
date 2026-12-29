@@ -65,12 +65,21 @@ pub enum Measure {
     PerOperation { count: u32, without: Program },
     /// From starting the engine's process to holding the result of its first run.
     NewProcess,
+    /// The first run of a tenant, right after the first one of another. isotape starts a process for it. An engine that knows
+    /// no tenants does the same as in [`Run`](Self::Run).
+    NewTenant,
+    /// The same when isotape has the process for it ready, after a [`PAUSE`]. An engine that knows no tenants does the same as in
+    /// [`RunAfterPause`](Self::RunAfterPause).
+    NewTenantAfterPause,
 }
 
 impl Measure {
     /// Whether there is a [`PAUSE`] before each run that counts.
     pub fn has_pauses(&self) -> bool {
-        matches!(self, Self::RunAfterPause | Self::PerOperation { .. })
+        matches!(
+            self,
+            Self::RunAfterPause | Self::PerOperation { .. } | Self::NewTenantAfterPause
+        )
     }
 }
 
@@ -109,7 +118,7 @@ const SHARED_ARRAYS: u32 = 64;
 /// flags begins to collect garbage because of them. The time to map does not depend on it.
 const SHARED_BYTES: usize = 512 * 1024;
 
-/// Those that a result has.
+/// Those measured by default.
 pub fn all() -> Vec<Scenario> {
     every()
         .into_iter()
@@ -117,7 +126,7 @@ pub fn all() -> Vec<Scenario> {
         .collect()
 }
 
-/// Measured only by `try` with its name: a full run would take far longer with them.
+/// Measured by name with `only` or `try`. The default run would take far longer with them.
 pub fn is_on_request(scenario: &Scenario) -> bool {
     scenario.calls_host
 }
@@ -219,6 +228,22 @@ pub fn every() -> Vec<Scenario> {
             &function,
             include_str!("../scenarios/price-order.result.json"),
         )),
+        after_pause(Scenario {
+            snapshot: Some(include_str!("../scenarios/runtime.js").into()),
+            shared_bytes: Some(SharedBytes { len: SHARED_BYTES }),
+            program: Program {
+                source: include_str!("../scenarios/agent-turn.js").into(),
+                // The prepared log entry, then CRC-32 of 64 ones and 64 twos, in order.
+                result: serde_json::json!({ "log": ["AQID", 198011567, 2299359236_u32], "mark": 0 }),
+                shared: 2,
+            },
+            ..run(
+                "agent-turn-after-pause",
+                "one agent turn, new program with prepared helpers and two shared inputs",
+                "",
+                "null",
+            )
+        }),
         Scenario {
             is_known: true,
             ..run(
@@ -265,6 +290,24 @@ pub fn every() -> Vec<Scenario> {
             measure: Measure::NewProcess,
             ..run("first-run", "first run in a new process", "1 + 1", "2")
         },
+        Scenario {
+            measure: Measure::NewTenant,
+            ..run(
+                "new-tenant",
+                "first run of a new tenant, right after that of another",
+                "1 + 1",
+                "2",
+            )
+        },
+        Scenario {
+            measure: Measure::NewTenantAfterPause,
+            ..run(
+                "new-tenant-ready",
+                "first run of a new tenant, a while after that of another",
+                "1 + 1",
+                "2",
+            )
+        },
         host_calls(
             "host-call",
             "waiting for a host function that does nothing",
@@ -298,6 +341,10 @@ fn who_is_ready(scenario: &Scenario) -> String {
         ),
         // It makes none before the first run.
         Measure::NewProcess => String::new(),
+        Measure::NewTenant => "; \"from Node\" starts a process for it, all others only make an isolate".into(),
+        Measure::NewTenantAfterPause => {
+            "; \"from Node\" has a process ready for it, and \"to its result\" an isolate".into()
+        }
         Measure::Run => "; \"from Node\" finds its isolate ready in some runs, so its overhead can come out too small".into(),
     }
 }
@@ -317,6 +364,17 @@ fn program(expression: &str, result: &str) -> Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reusing compiled code or skipping the pause would give the same answer.
+    #[test]
+    fn each_agent_turn_compiles_a_new_program_after_a_pause() {
+        let turn = all()
+            .into_iter()
+            .find(|one| one.id == "agent-turn-after-pause")
+            .unwrap();
+        assert!(!turn.is_known);
+        assert!(matches!(turn.measure, Measure::RunAfterPause));
+    }
 
     #[test]
     fn a_scenario_is_read_with_all_of_its_fields_and_no_others() {

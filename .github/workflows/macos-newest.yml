@@ -62,6 +62,9 @@ jobs:
             number, and sometimes its name, behind the number of the process. A job that ran out of time may not
             have that step: then start the workflow again by hand. The head of
             \`crates/isotape-sandbox/src/macos/profile.sb\` says how to go on from there.
+          - **The test \`this_macos_lets_us_make_them_ahead_and_they_are_the_same_each_time\`**: this macOS no longer lets the
+            starter make the rules of the sandbox once for all workers. isotape is as safe as before, but each worker makes them
+            itself and starts later: \`crates/isotape-sandbox/src/macos/rules.rs\`.
           - **List of images**: GitHub has a new image of macOS, or dropped one. Bring \`macos.yml\`,
             \`macos-newest.yml\` and "macOS" in \`docs/api.md\` up to date.
           END

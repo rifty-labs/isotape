@@ -1540,6 +1540,63 @@ function looks(rules: Rules, tenants: number, runsEach: number, prepare: (turns:
 
 type Make = (tenant: string, heapMiB?: number) => Run;
 
+test("idle processes go by the last turn, then the longest idle, then the first in the pool", () => {
+  const rules = { maxRuns: 3, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
+  const choose = (behind: string) => {
+    const { step } = looks(rules, 0, 0, (turns, make) => {
+      for (const name of "x" + behind) turns.wait(make(name));
+      const all = [new Process("a", 2, 0), new Process("b", 1, 0), new Process("c", 1, 0)];
+      for (const process of all) {
+        process.isReady = true;
+        turns.opens(process);
+      }
+      return all;
+    });
+    assert.equal(step?.tenant.name, "x");
+    return step.instead?.domain;
+  };
+  assert.equal(choose(""), "b");
+  assert.equal(choose("b"), "c");
+  assert.equal(choose("bc"), "a");
+  assert.equal(choose("bca"), "a");
+  assert.equal(choose("abc"), "c");
+});
+
+test("one new tenant compares idle ages at most once per process after the first", () => {
+  const rules = { maxRuns: 8, maxRunsPerTenant: 2, maxProcesses: 64, shared: false };
+  let reads = 0;
+  const { step, processes } = looks(rules, 1, 1, (turns) => Array.from({ length: rules.maxProcesses }, (_, i) => {
+    const process = new Process(String(i), 0, 0);
+    process.isReady = true;
+    turns.opens(process);
+    // Alternate two tied groups. The second process is the first of the older group.
+    const since = (i + 1) % 2;
+    Object.defineProperty(process, "idleSince", {
+      get() {
+        reads++;
+        return since;
+      },
+    });
+    return process;
+  }));
+  assert.equal(step?.instead?.domain, "1");
+  assert.equal(processes, rules.maxProcesses);
+  assert.ok(reads <= 2 * (processes - 1), `${reads} looks at when processes became idle`);
+});
+
+test("an idle process making forms for one ahead stays while busy processes are promised in turn", () => {
+  const rules = { maxRuns: 5, maxRunsPerTenant: 2, maxProcesses: 3, shared: false };
+  const { round, all, comes } = scene(rules, [{ runs: ["a", "a"] }, { runs: ["c"], is: "starting" }, { runs: ["b"] }]);
+  const [idle, starting] = all;
+  for (const run of [...idle.runs]) round.leavePlace(run, idle, "makes forms");
+  assert.equal(comes("a"), undefined);
+  assert.equal(comes("x"), undefined);
+  assert.equal(comes("b"), undefined, "the ready process is promised first");
+  assert.equal(comes("y"), undefined);
+  assert.equal(comes("c"), starting, "its second run can still go beside its first");
+  assert.equal(idle.successor, undefined);
+});
+
 test("a step costs the same however many runs and tenants wait, and next to nothing if none does", () => {
   const rules = { maxRuns: 32, maxRunsPerTenant: 4, maxProcesses: 8, shared: false };
   /** Each of so many tenants has a process, with so many runs at work. The first ones, or others than those that wait. */

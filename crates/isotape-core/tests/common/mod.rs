@@ -49,6 +49,8 @@ pub struct Ended {
     pub stays: bool,
     /// Its thread makes compiled forms now, and will be back.
     pub makes_forms: bool,
+    /// Its thread gives back what the program held, and will be back.
+    pub clears_up: bool,
     /// `None` if its thread is not back: nobody can count them then.
     pub calls_not_sent: Option<u32>,
     pub waited_ms: f64,
@@ -104,9 +106,10 @@ impl Ended {
         let (stdout, stderr) = (output(), output());
         let flags = reader.u8();
         let stays = flags & 2 != 0;
-        assert!(flags < if stays { 4 } else { 14 }, "{flags}");
+        assert!(flags < if stays { 4 } else { 30 }, "{flags}");
         let makes_forms = flags & 8 != 0;
         assert!(!makes_forms || matches!(outcome, Outcome::Ok(_)));
+        let clears_up = flags & 16 != 0;
         let ended = Self {
             outcome,
             stdout,
@@ -114,6 +117,7 @@ impl Ended {
             truncated: flags & 1 != 0,
             stays,
             makes_forms,
+            clears_up,
             waited_ms: reader.f64(),
             wall_ms: reader.f64(),
             cpu_ms: reader.f64(),

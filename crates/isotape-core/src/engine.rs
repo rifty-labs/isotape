@@ -7,7 +7,7 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use crate::lost::Lost;
 use crate::sys;
-use crate::{counts, heap, isolate, malloc, platform};
+use crate::{counts, cpp_heap, heap, isolate, malloc, platform, priority, wasm_places};
 
 /// The flags isotape starts V8 with. They hold for the whole process. One more comes right after the start:
 /// `--single-threaded`, which means only there that V8 checks WebAssembly on the thread of the program.
@@ -25,6 +25,8 @@ pub const V8_FLAGS: &[&str] = &[
     // If that is full, such a thread can neither stop the program nor ask us for room, and V8
     // ends the process. On the thread of the run both work. Cost: the program waits for its
     // compiler. https://github.com/rifty-labs/isotape/issues/15
+    // Why it stays, and what would change that:
+    // docs/decisions.md, "2026-12-26 V8 compiles hot functions on the program's own thread".
     "--no-concurrent-recompilation",
     "--no-concurrent-sparkplug",
     // By default V8 also goes by time. From 95% of the limit on it looks whether the program got
@@ -128,6 +130,12 @@ fn configure(flags: &[&str], platform: fn() -> v8::SharedRef<v8::Platform>) {
              what others do; build isotape with the V8 that `.cargo/config.toml` in its repository names",
         );
     }
+    if !malloc::finds_pool() {
+        die(
+            "the `malloc` of this build of V8 does not say how many of its addresses are taken, so a program could take \
+             all, and that would end the process; build isotape with the V8 that `.cargo/config.toml` in its repository names",
+        );
+    }
     // By default V8 opens a file for each isolate, and takes the clock if it cannot.
     v8::V8::set_entropy_source(|bytes| sys::fill_random(bytes).is_ok());
     v8::icu::set_default_locale("en-US");
@@ -188,11 +196,29 @@ fn start_linked_with(linked: fn() -> &'static str, die: fn(&str) -> !) {
         // process with more C code than that answers for it, see above; the worker has one thread here.
         unsafe { sys::take_c_output(printed, || isolate::lose_this_thread(Lost::ArrayTooLong)) };
         heap::get_ready();
-        configure(V8_FLAGS, platform::new);
+        let start = || configure(V8_FLAGS, platform::new);
+        if let Err(error) = priority::with_threads_that_give_way(start) {
+            die(&format!(
+                "the system does not let the threads of V8 have their turn after the service: {error}"
+            ));
+        }
         if !heap::is_known() {
             die(
                 "this build of V8 keeps its heaps where isotape cannot count them; build isotape with the \
                  V8 that `.cargo/config.toml` in its repository names",
+            );
+        }
+        if !cpp_heap::is_known() {
+            die(
+                "this build of V8 keeps the C++ halves of objects where isotape cannot count them, so a program could hold more \
+                 memory than it may; build isotape with the V8 that `.cargo/config.toml` in its repository names",
+            );
+        }
+        if !wasm_places::is_known() {
+            die(
+                "this build of V8 does not say how much of its table of WebAssembly functions is taken, so programs could \
+                 take all, and that would end the process; build isotape with the V8 that `.cargo/config.toml` in its \
+                 repository names",
             );
         }
         if let Err(error) = isolate::catch_overflows() {

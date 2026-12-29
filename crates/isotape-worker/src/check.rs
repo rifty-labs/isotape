@@ -3,11 +3,12 @@
 
 use std::process::Command;
 
-use isotape_sandbox::{Act, NotShown, try_out};
+use isotape_sandbox::{Act, NotShown, Rules, try_out};
 
 use crate::starter::{NO_ROOM_TO_CHECK, WORKS};
 
-pub fn check() {
+/// `are_sent`: the starter sends the rules that it has for the workers. Else this process makes them.
+pub fn check(are_sent: bool) {
     let said = std::env::current_exe()
         .map_err(|error| {
             NotShown::Because(format!(
@@ -16,10 +17,14 @@ pub fn check() {
             ))
         })
         .and_then(|this| {
-            isotape_sandbox::check(|| {
+            let trial = || {
                 let mut trial = Command::new(&this);
                 trial.arg("check").env_clear();
                 trial
+            };
+            isotape_sandbox::check(trial, || match are_sent {
+                true => Rules::receive(std::io::stdin()),
+                false => Ok(Rules::make()),
             })
         });
     match said {

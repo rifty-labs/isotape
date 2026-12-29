@@ -61,8 +61,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
-   * form is being made. Others wait. At least 1. Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, those whose compiled form
+   * is being made, and large ones whose memory is still being given back. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
@@ -83,6 +83,12 @@ export interface IsotapeOptions {
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
+  /**
+   * Ask Linux to limit each worker process and all workers together. This can save your service when memory runs
+   * out, but it can still end, and a worker can end sooner. Listen for ISOTAPE_NO_MEMORY_GROUPS before the first
+   * run or prepare. Programs can still run without the requested limits. Default false.
+   */
+  readonly memoryGroups?: boolean;
 }
 ```
 
@@ -98,6 +104,8 @@ export interface IsotapeOptions {
   under [Waiting for a place](#waiting-for-a-place).
 - **`maxProcesses`, `keepReady` and `idleProcessMs`** weigh memory against waiting for the start of a process: see
   [Processes and `keepReady`](#processes-and-keepready).
+- **`memoryGroups`** can reduce the risk of losing your service on Linux. See [A limit around your
+  service](#a-limit-around-your-service).
 - **`cacheDirectory`** saves the work of `prepare` when your service starts again: see
   [there](#keep-it-for-the-next-start). Whoever can write to that directory can run code of their own in your worker
   processes.
@@ -112,6 +120,8 @@ export interface IsotapeOptions {
 - isotape knows tenants by the names you give; a customer with many names gets many turns.
 - The queue has no maximum length, and each run holds its input and the source texts you gave it until it ends: to give
   up on a waiting run, pass a `signal`.
+- The [bounded service example](../packages/isotape/examples/bounded-service.ts) limits requests and bytes per customer
+  and in total before reading a body. It counts host writes separately, since they can outlast a run.
 - Waiting never counts against the program's limits. It is in [`usage.waitedMs`](#results).
 - With a `maxProcesses` of at least `maxRuns`, as by default, a run never waits for programs of others to end, but for
   its turn in `maxRuns`. With fewer processes it can: see [How long can others make a run
@@ -143,6 +153,14 @@ What to choose for `keepReady`, and what it costs:
 | `'auto'`, the default | one idle process | without a prepared environment 1 to 3 MB, as we measured. With one what it takes, at most 64 MiB, and working memory of V8 on top, mostly little. That goes 15 to 30 seconds after it was made if no run comes for it | you have no reason for another |
 | `'nothing'` | none: each tenant without a process waits for a start | none: each run makes its isolate and loads its environment itself | the machine has no room for one more process |
 | `'everything'` | one idle process, with one environment loaded | the same as with `'auto'`, but the environment can take up to 360 MiB of the memory for heaps, with its `ArrayBuffer`s on top. It stays until the process ends, unless [others need its place](memory.md#how-does-an-environment-stay-loaded) | nearly every run needs the same large environment |
+
+The idle process has one isolate ready too, without an environment and for the default `heapMiB` and `buffersMiB`. It
+takes 1.4 MiB of that process, as we measured. If the first run of a new tenant is like that, it need not make its own.
+If not, the isolate goes after that run. An environment that is loaded there takes its place.
+
+**Two kinds of service pay for that isolate and cannot use it:** one that sets a `heapMiB` or `buffersMiB` of its own
+for its runs, and one whose runs all start from a prepared environment. The 1.4 MiB are taken all the same, unless
+`'everything'` puts an environment in that place. That is [to change](https://github.com/rifty-labs/isotape/issues/404).
 
 With `'shared-process'`, and with `idleProcessMs: 0`, there is no spare process, whatever `keepReady` says. When the
 spare process starts and ends, and who gets it, is [there](neighbours.md#for-the-spare-process); what `'everything'` can
@@ -190,13 +208,14 @@ For one worker process, with programs that use all they may, and the defaults:
 |---|---|---|---|---|
 | Heaps | `heapMiB` + 48 MiB for each run at once | 0.2 GiB | 1.4 GiB | 3.4 GiB |
 | Buffers | `buffersMiB` for each run at once | 0.1 GiB | 1 GiB | 2.5 GiB |
+| Output, and values on their way to your service | 2 × (`outputBytes` + `valueBytes`) for each run at once | 0.0 GiB | 0.1 GiB | 0.4 GiB |
 | [Working memory of V8](memory.md#what-is-working-memory) | 576 MiB for each run at once, and 3 GiB at most, with [one exception](memory.md#past-3-gib-of-working-memory) | 0.6 GiB | 3 GiB | 3 GiB |
 | Machine code of JavaScript | 512 MiB, on ARM 256 | 0.5 GiB | 0.5 GiB | 0.5 GiB |
 | [Small blocks that threads keep](memory.md#what-are-the-small-blocks-that-threads-keep), with the memory around them | 31 MiB for each run at once, and 109 MiB for V8's own threads, on a Mac with an Apple chip 116 | 0.1 GiB | 0.3 GiB | 0.7 GiB |
 | All else: gaps that freed buffers leave, stacks, V8's own tables | 512 MiB | 0.5 GiB | 0.5 GiB | 0.5 GiB |
-| **Together** | | **2.0 GiB** | **6.7 GiB** | **10.6 GiB** |
+| **Together** | | **2.0 GiB** | **6.9 GiB** | **11.0 GiB** |
 
-On a Mac with an Apple chip it is 1.8, 6.5 and 10.4 GiB.
+On a Mac with an Apple chip it is 1.8, 6.6 and 10.8 GiB.
 
 The line for small blocks counts the runs at work. In the default placement the threads of runs that have just ended,
 and of those that wait in the process for room, can keep such blocks too: for one tenant up to 870 MiB in all with the
@@ -216,7 +235,7 @@ grows by as much, so no run ends for these. Honest programs take far less: the l
 hostile ones. More: [What is in the sum for one process?](memory.md#what-is-in-the-sum-for-one-process)
 
 **With less memory than that**, let fewer programs into a process at once. Each one less saves `heapMiB` + `buffersMiB`
-+ 79 MiB, 335 MiB with the defaults, and below six runs up to 576 MiB more:
++ 2 × (`outputBytes` + `valueBytes`) + 79 MiB, 353 MiB with the defaults, and below six runs up to 576 MiB more:
 
 - In the default placement there are at most `maxRunsPerTenant`, and never more than `maxRuns` or than
   [fit](#placement).
@@ -229,7 +248,7 @@ hostile ones. More: [What is in the sum for one process?](memory.md#what-is-in-t
   be there beside them.
 
 An example, a server with 8 GB, which can be as little as 7.4 GiB. 6 GiB are for the service and its workers, the rest
-is for the system. With `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 335 MiB +
+is for the system. With `maxProcesses: 1`, `maxRuns: 4` and `maxRunsPerTenant: 4` the sum for a process is 4 × 353 MiB +
 4 × 576 MiB + 1.1 GiB = 4.7 GiB, which leaves 1.3 GiB for the service and all that comes on top. Here `maxRuns` and
 `maxRunsPerTenant` may be equal: in the default placement the one process belongs to one tenant at a time. The tenants
 then take turns with it, and a turn can last up to the `wallMs` of its runs, and longer if the process has to start or
@@ -256,7 +275,8 @@ again](#when-memory-runs-out).
 - In `'shared-process'`, once a process of all has come past its bound and the tenants have [processes of their
   own](neighbours.md#by-the-memory-of-the-process), all together can take
   `(maxRuns + 1) × (heapMiB + buffersMiB + 1.8 GiB)`: with the default `maxRuns` of 32 that is 66 GiB, with 4 it is 10
-  GiB. That takes a hostile program in each process. For an honest one count `heapMiB` + `buffersMiB`, the process
+  GiB. The 1.8 GiB are for the default `outputBytes` and `valueBytes`: add twice what you raise them by. It takes a
+  hostile program in each process to reach that sum. For an honest one count `heapMiB` + `buffersMiB`, the process
   itself, and the working memory it needs, as a rule far below 100 MiB. If many hostile tenants attack with programs
   that do not stop, it can be [more](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks): 113
   GiB with the defaults, for the heaps and buffers alone.
@@ -270,8 +290,10 @@ again](#when-memory-runs-out).
   costs](memory.md#how-do-i-choose-maxprocesses). Programs that do not stop come on top here too: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - **A program that [does not stop](#programs-that-do-not-stop) counts toward `maxRunsPerTenant` until it is gone,** but
-  not toward `maxRuns`, or one tenant could keep all others waiting. So a tenant never has more than `maxRunsPerTenant`
-  programs in memory, and all together can have more than `maxRuns`: [how
+  not toward `maxRuns`, or one tenant could keep all others waiting. The same goes for one that held 16 MiB or more at
+  its end, [until that is free](memory.md#when-is-the-place-of-a-run-free-again): mostly some milliseconds, about half a
+  second at the most that we have seen. So a tenant never has more than `maxRunsPerTenant` programs in memory, but for
+  small ones that are about to be gone, and all together can have more than `maxRuns`: [how
   many](memory.md#how-many-processes-and-programs-can-there-be-when-somebody-attacks).
 - If you run hostile code, lower `maxRuns`, `maxRunsPerTenant` and the limits of the runs to what your machine has, do
   not let one customer come under many names, and put [one limit around the service](#a-limit-around-your-service).
@@ -546,7 +568,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code or memory in all. By itself that says nothing against this one. */
+  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code, memory in all or addresses for it. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
   readonly alone?: boolean;
@@ -642,11 +664,11 @@ wait for the time to run out. Do not bill anybody on them.
 
 ### A run that was stopped for its process
 
-`'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share [three
-bounds](memory.md#why-did-a-run-end-with-process-memory), on their working memory, on their machine code, and on all the
-memory of the process. They had passed one of these together, and this one had to stop for no limit of its own. `reason`
-says in plain words what is known. In `'shared-process'` it can be another tenant's doing: past the bound on all memory
-every run of the process ends, and nobody can say whose doing it was. In the default placement they were all this
+`'limit'` with `'process-memory'` blames nobody, unless `alone` is `true`: the programs of a process share [four
+bounds](memory.md#why-did-a-run-end-with-process-memory), on their working memory, on their machine code, on all the
+memory of the process, and on the addresses for it. They had passed one of these together, and this one had to stop for no limit of its own. `reason`
+says in plain words what is known. In `'shared-process'` it can be another tenant's doing: past the bound on all memory, or
+on addresses, every run of the process ends, and nobody can say whose doing it was. In the default placement they were all this
 tenant's.
 
 - `alone: true`: it was this program. Another try ends the same way, unless it does less. Tell its author, as for
@@ -783,7 +805,7 @@ Whole numbers:
 | Limit | Allowed | When a program reaches it |
 |---|---|---|
 | `heapMiB` | 8 to 2048 | the run ends, `limit: 'memory'` |
-| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` that is not resizable holds at most 2032 MiB | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
+| `buffersMiB` | 0 to 65 536, but one `ArrayBuffer` that is not resizable holds at most 2032 MiB, and [how many](memory.md#how-are-buffers-counted) there can be is limited too | the allocation throws a `RangeError`, as in Node; the run goes on. Inside WebAssembly, `memory.grow` gives −1 |
 | `cpuMs` | 1 to 2³¹−1 | the run ends, `limit: 'cpu'` |
 | `wallMs` | 1 to 2³¹−1 | the run ends, `limit: 'wall'` |
 | `outputBytes` | 0 to 2²⁹−24, the longest string in Node | the rest is dropped, `output.truncated` is `true`, the run goes on |
@@ -796,7 +818,14 @@ Whole numbers:
   stopped.
 - **There is no "unlimited".** To leave processor time to the wall limit, set both to the same value.
 - `cpuMs` counts the thread the program runs on. Compiling its JavaScript and WebAssembly happens there and counts. V8's
-  own background threads, which do most of the work of collecting garbage, are not in it.
+  own background threads, which do most of the work of collecting garbage, are not in it: [how much that can
+  be](memory.md#what-can-a-tenant-use-beyond-cpums).
+- **Host calls count toward `cpuMs`,** also what the program's thread does to wait and to read the answer. It reads it
+  itself if it is the only run of its process, but never in `'shared-process'`. If it does, the copy of an answer of
+  up to 16 KiB counts too. Of a longer one only the beginning can, up to as much; another thread copies the rest.
+  Measured with small arguments, on small virtual machines: one call after another took 10 to 25 µs of `cpuMs` each on
+  Linux, and 11 to 21 µs on macOS. If your function takes longer than about 0.25 ms, it was 16 to 41 µs on Linux, and
+  39 to 96 µs on macOS. So 10,000 calls one after another take 0.1 to 1 second of `cpuMs`.
 - `input` that does not fit into the memory limits rejects `ISOTAPE_INPUT_TOO_LARGE`. A `heapMiB` or `buffersMiB` too
   small for the prepared environment rejects `ISOTAPE_BAD_OPTION` and names the least that works.
 - For `prepare`, `heapMiB` and `buffersMiB` together may be at most 2032: what it stores, no larger than the two,
@@ -807,11 +836,13 @@ Whole numbers:
 
 - **`cpuMs` and `wallMs`:** what your programs need, with room for a first run. The first two runs of a program in a
   process compile it, and sometimes a later one, and that counts. Set `wallMs` above the time your own functions may
-  take: whatever the program waits for itself is included.
+  take: whatever the program waits for itself is included. In `'shared-process'` [leave `cpuMs`
+  low](neighbours.md#by-a-program-that-does-not-stop).
 - **`heapMiB` and `buffersMiB`:** no higher than you need. V8 often frees what a program has dropped only when one of
   them is nearly full. And [the memory to plan for](#memory-to-plan-for) grows with both.
 - **`hostCalls`:** lower, if your functions return [large values](#host-functions).
 - **`valueBytes`:** higher only if results have to be larger: your service [decodes them](#values-and-your-event-loop).
+  [The memory to plan for](#memory-to-plan-for) grows by twice what you add here or to `outputBytes`, for each run.
 
 ### Memory of a program
 
@@ -826,26 +857,37 @@ Whole numbers:
   Latin-1. What grows is copied into a larger place, and needs the old one and the new one at the same time: a `Map` of
   numbers has room for 4 million entries. An object, an array or a `Map` that goes on growing ends with `'memory'` too,
   if not one of its time limits comes first.
-- **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`, `normalize`,
-  `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that holds
+- **V8 needs working memory outside the heap** to parse and compile, for regular expressions, for `Intl`, `Temporal`,
+  `normalize`, `JSON.parse` and `JSON.stringify`. isotape counts it for each program, and the bounds are fixed: a program that holds
   more than 256 MiB of it ends with `'memory'`, whatever its `heapMiB`. Real code stays far below: running the 9 MB
   TypeScript compiler takes 20 to 30 MiB. What can surprise you is a single very large function that runs often, one
-  array of more than about 8 million texts or objects in one `JSON.parse`, or more than about 125 MB of text from one
-  `JSON.stringify`: see [Why did a run end with `'memory'`?](memory.md#why-did-a-run-end-with-memory)
+  array of more than about 8 million texts or objects in one `JSON.parse`, more than about 125 MB of text from one
+  `JSON.stringify`, or more than a million [objects of `Temporal`](memory.md#what-do-objects-of-temporal-take) kept at a
+  time: see [Why did a run end with `'memory'`?](memory.md#why-did-a-run-end-with-memory)
 - **A resizable buffer counts in whole pages** toward `buffersMiB`, 4 KiB on most machines and 64 KiB in a WebAssembly
   memory, however few bytes it has. If it shrinks, it still counts for the most it has held, until the program lets go
   of it.
+- **A program can have 1,024 large buffers at a time, those from about 960 KiB on,** fewer if others run in its process.
+  The count never refuses the first 64: see [How are buffers counted?](memory.md#how-are-buffers-counted) When the
+  process has used 8 GiB of addresses for smaller ones and for what V8 has for itself, each program gets an equal part
+  of 4 GiB more for smaller ones, and then none. One more that the program makes is a `RangeError: Array buffer
+  allocation failed`, the same as for `buffersMiB`, also when `buffersMiB` has room for it, and the run goes on. If it
+  is in `input`, the run rejects `ISOTAPE_INPUT_TOO_LARGE`. What helps: one large buffer that the program cuts into
+  parts. Resizable buffers and WebAssembly memories do not count here, they have [a limit of their own](#webassembly).
 - **Memory limits are checked as memory is taken,** and some work of V8 cannot be stopped half way. So there is no fixed
   figure for how far one program can pass its own limit. What holds is the [bound of the whole
   process](#a-whole-process-has-a-bound).
-- **The programs in one process share three bounds,** and one that has kept all its own limits can end for them:
-  - 2 GiB of [working memory](memory.md#what-is-working-memory). Past it, programs of the tenant who has the most at
+- **The programs in one process share four bounds,** and one that has kept all its own limits can end for them:
+  - 2 GiB of [working memory](memory.md#what-is-working-memory), without [some pages for objects of
+    `Temporal`](memory.md#what-do-objects-of-temporal-take). Past it, programs of the tenant who has the most at
     that moment end with `'process-memory'` until the others fit.
   - The room for [machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB on x64 and 256 MiB on arm64. Each
     program has a part of it that nobody can take from it, 22 MiB with the default `heapMiB`, or 11 on arm64, though in
     rare cases one within its part [ends with `'memory'`](memory.md#others-had-a-part-in-it). When only an eighth of the
     room is free, programs with more than their part can end with `'process-memory'`. Few programs come near.
   - [All memory of the process](#a-whole-process-has-a-bound).
+  - 13 GiB of the [addresses](neighbours.md#by-the-addresses-for-buffers) that V8's own blocks and buffers of up to about 960
+    KiB lie in. Real programs do not come near.
 - **All heaps of a process share 4 GiB,** and large strings and arrays [take more of
   them](memory.md#how-are-heaps-counted) than they have bytes. In rare cases a program ends with `'memory'` [because of
   the others](memory.md#others-had-a-part-in-it).
@@ -855,9 +897,9 @@ Whole numbers:
 
 ### Programs that do not stop
 
-**Time limits end a run within one second.** The one exception is a program that stands still for an isolate made ahead
-just then: it ends when [that wait](neighbours.md#for-an-isolate-made-ahead) is over, or up to 5 seconds later than
-others.
+**Time limits end a run within one second.** The one exception is a program that stands still just then for something
+that is not its own, such as an isolate made ahead: it ends when [that
+wait](neighbours.md#for-an-isolate-made-ahead) is over, or up to 5 seconds later than others.
 
 V8 is told to stop at the limit. A few built-in operations, such as filling an enormous array, do not react, nor does a
 loop inside WebAssembly whose instructions take long: `memory.fill` of many megabytes, or `memory.grow` again and again
@@ -869,7 +911,8 @@ What happens then:
 - **In the default placement,** if the thread of the program is not back 5 seconds after the stop, or is known to be
   stuck before that, the process takes no new runs: the next ones go to a new process. The others in it have 10 seconds
   to finish; those that do not are `'lost'`. In `'shared-process'` it is one second instead of 5, and the others can be
-  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). There are
+  [those of other tenants](neighbours.md#by-a-program-that-does-not-stop). So there the tenant of the program has
+  processes of its own after that, for a while. There are
   [cases](neighbours.md#by-programs-that-work-together) in which they do not get their 10 seconds.
 - So a stopped program can keep a processor and all its memory, with the [shared bytes](#shared-bytes) it was given, for
   15 seconds at most. If it stood still for an isolate made ahead after the stop, but before its run has ended for you,
@@ -888,10 +931,11 @@ Which programs do that:
   `new ArrayBuffer`. A small function of the program in the loop does not change that: V8 copies it into the loop. An
   ordinary program hardly ever consists of such a loop. A hostile one can, and it costs what is said above: its thread,
   and in `'shared-process'` the other runs of the process if they need more than 10 seconds.
-- **One that takes too much memory in one step,** such as `JSON.parse` of a text with millions of arrays, or a
-  `WebAssembly.Table` of ten million functions, or modules that export names from one another in a chain of ten thousand
-  and more. If it passes the limit and does not come to its end soon after, its run reports `'memory'`, and its process
-  ends as above.
+- **One that takes too much memory in one step,** such as `JSON.parse` of a text whose values do not fit into the heap,
+  or making a WebAssembly instance that has three tables of functions with ten million places each, or modules that
+  export names from one another in a chain of ten thousand and more. If it passes the limit and does not come to its end soon after, its run
+  reports `'memory'`, and its process ends as above. For `JSON.parse` an ordinary text of some tens of MB can be enough:
+  [from which size, and what helps](memory.md#a-large-json-text).
 - **One that takes more than 512 MiB of working memory** (576 if it does so in small pieces or while V8 collects
   garbage, and 896 while V8 makes a WebAssembly instance, or collects garbage after the program has begun to make one)
   inside a function of V8's that does not stop when told, or that was told to stop and asks for more while all in the
@@ -910,7 +954,7 @@ too.
 ### A whole process has a bound
 
 The bound is what the table under [Memory to plan for](#memory-to-plan-for) adds up to for the runs that it has at that
-moment, and what you have given it. With the defaults that is 2.0 GiB for one run, 6.7 for 8 and 10.6 for 20. isotape
+moment, and what you have given it. With the defaults that is 2.0 GiB for one run, 6.9 for 8 and 11.0 for 20. isotape
 holds against it what the system says that the process has, whatever it is. If that is more, for two looks in a row,
 programs end with `'process-memory'`.
 
@@ -941,6 +985,45 @@ has to cover swap too, or they can fill that.
 - **Docker:** `--memory 6g --memory-swap 6g` gives a container 6 GiB and no swap.
 - **systemd:** `MemoryMax=6G` and `MemorySwapMax=0`.
 - **macOS:** run both in a virtual machine.
+
+**On Linux isotape can divide that limit** between your service and its worker processes. It asks for a memory group
+for each worker and one for all workers together. Linux can still end your service or another tenant's worker,
+especially if your service [grows quickly](memory.md#what-else-is-there-to-know). The option is off by default.
+
+Run [this check](../packages/isotape/examples/memory-groups.ts) in the same unit or container configuration as your
+service, with its user and memory limits. It starts a worker with a program you control.
+
+```ts
+import { Isotape } from 'isotape';
+
+// Listen before the first run or prepare. A service should stop taking traffic on this warning.
+process.on('warning', (warning: NodeJS.ErrnoException) => {
+  if (warning.code !== 'ISOTAPE_NO_MEMORY_GROUPS') return;
+  console.error('Not ready.', warning.code, warning.message);
+  process.exitCode = 1; // Fail this deployment check even if the program succeeds.
+});
+
+await using isotape = new Isotape({ memoryGroups: true });
+const result = await isotape.run({
+  tenant: 'deployment-check',
+  code: 'export default (x) => x * 2',
+  input: 21,
+});
+if (result.status !== 'ok' || result.value !== 42) throw new Error(JSON.stringify(result));
+console.log(result.value); // Even 42 with no warning does not prove the worker had a limit.
+```
+
+The `ISOTAPE_NO_MEMORY_GROUPS` warning fails this check even if you see `42`. **Exit code 0 does not establish readiness.**
+In a running service, keep listening, withdraw readiness on the warning and alert the operator. Setting
+`process.exitCode` alone only changes how Node exits. [Check the groups and limits](memory.md#how-do-you-know-and-what-can-you-change)
+before sending traffic.
+
+- Your system has to let your service do it: `Delegate=yes` for systemd, `--security-opt writable-cgroups=true` for Docker, and [the
+  others](memory.md#a-memory-group-for-each-worker-process). The limit has to allow no swap, as above, or the machine has none.
+- If groups cannot be set up, including on macOS, programs can still run. The same warning code can come later for
+  a worker that has to share a group or when the groups lose their limits.
+- It can end a worker process that would go on without. Read [when](memory.md#when-can-a-group-end-a-process-that-would-go-on-without) before you switch it on.
+- Switch it on for each `Isotape` of a service or for none: the worker processes of one without count as part of your service for the others.
 
 An older Linux, such as Debian 10 or RHEL 8, may leave out a part of this with no more than a warning. So look before
 you rely on it: in the container, `cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max` has to print 6442450944
@@ -975,6 +1058,60 @@ memory.
   In parts of a million they fit. Two million small `Uint8Array`s pass it too, in whatever parts: join them into one. An
   answer whose bytes do not fit `buffersMiB` makes that call reject with a `RangeError`; one that does not fit `heapMiB`
   ends the run with `'memory'`.
+
+### Who has the processor first?
+
+**On Linux your service.** When more threads want to compute than there are processors, Linux gives them turns. A thread of a
+program gets about a third of what a thread of your service gets, so that your service still answers while programs
+compute without end. There is nothing to set up. If the processors are not all busy, nothing changes.
+
+isotape does that with the *nice value* of Linux: the higher it is, the less a thread gets. Programs have 5 more than your
+service, whatever it has, and 19 at most. What holds programs to their limits and ends their processes keeps the value of
+your service.
+
+**It has a price if something else keeps all processors busy too,** in the same container or systemd unit. Programs then stand
+back behind that as well. Both sides, measured on GitHub's runners with 4 processors, as a hint:
+
+| | With the same turn for all | As it is |
+|---|---|---|
+| **What your service gains** | | |
+| A request that needs 5 ms in your service, beside 30 programs that compute without end: half of them take at most | 33 to 48 ms | 12 to 16 ms |
+| the same, 99 of 100 take at most | 40 to 70 ms | 16 to 25 ms |
+| the same beside 8 such programs, half of them take at most | 10 to 15 ms | 7 ms |
+| **What programs pay,** beside 2 to 8 other busy processes for each processor | | |
+| A program that computes for 0.1 s takes | 0.1 to 0.3 s | 0.4 to 0.8 s |
+| One that computes for 0.9 s takes | 1.1 to 1.9 s | 3.2 to 5.6 s |
+| the longest of 108 | 2.3 s | 8.0 s |
+| A new tenant's first run, which starts a process, takes | 0.02 to 0.09 s | 0.04 to 0.14 s |
+| A program is stopped after its `wallMs` at most so much later | 0.1 s | 0.13 s; with 24 programs at a time 0.3 s |
+
+So an honest program can come near the 10 seconds that `wallMs` is by default, or above them if more is going on. And what is
+said of [a small part of a processor](#programs-that-do-not-stop) is true there sooner: a stopped program with a large full heap may not
+be back in time, and then its process ends. If that is how your service lives, do one of these:
+
+- **Give your service a container or a systemd unit of its own,** without the other work. Linux then shares the processors
+  between the two first, and only inside of each by nice value, so programs do not stand back behind strangers. In a systemd unit
+  write `CPUWeight=100`: that is the usual weight, but only written down does it make sure that systemd shares this way. In Kubernetes give
+  each container a request for the processor (`requests.cpu`): one without gets next to nothing beside others.
+- **Set `wallMs` higher.** `cpuMs` bounds what a program computes, however long it waits for its turns. This does not lengthen the
+  time a stopped program has to come back.
+
+**A limit on processor time makes the gain smaller:** `limits.cpu` in Kubernetes, `--cpus` of Docker, `CPUQuota=` of systemd. When
+it is used up, all in the container stand still until the next tenth of a second, your service too. With a limit of 2 of the 4 processors and 32
+programs without end, half of the requests took at most 19 to 60 ms and not 64 to 93, but one in a hundred still 57 ms or more. On a machine with a
+free processor for each busy program there is no gain at all: nobody waits for a turn there, only for the limit. If your service has to
+answer quickly, give it a share (a request, or `CPUWeight=`) and no such limit.
+
+**Where Linux shares by session, neither side of the table holds.** Many systems do that for whatever is in no container and in no
+systemd unit with a share of its own (`/proc/sys/kernel/sched_autogroup_enabled` is 1). The worker processes are a session of their
+own, and so is your service: all programs together get as much as your service, and the request above took 5 to 6 ms, with the nice
+value and without. Programs did not stand back behind other sessions either.
+
+Some systems do not let threads change their nice value, for example a systemd unit with `SystemCallFilter=~@resources`. Then programs have the
+same turn as your service, and it hears the warning `ISOTAPE_NO_PRIORITY` once. It says what to change.
+
+On macOS all have the same turn. Of what the system offers there, the milder ways changed nothing, and the strong one had honest
+programs end by their time.
 
 ## Host functions
 
@@ -1165,6 +1302,11 @@ otherwise what V8 told, which is little.
   `buffer.view = new DataView(buffer)`, which V8 gets right only in some cases, while `{ buffer, view }` is fine. Do
   those on first use too. Nor can more than 504 MiB of objects, or 1008 MiB in `ArrayBuffer`s, and correspondingly less
   of both. `toLocaleString()` is fine, and so are promises still waiting, generators, `WeakMap` and `WeakRef`.
+- **How many `ArrayBuffer`s it can leave:** 64 of about 960 KiB or more (983,033 bytes, to be exact), and 16,384
+  smaller ones with 24 MiB together. So many [each run has room for](neighbours.md#by-the-addresses-for-buffers),
+  whatever others in its process hold. If you have more, put them into one large `ArrayBuffer` and use a part of it for
+  each: `new Float32Array(buffer, offset, length)`. That is one buffer, however many views it has. Empty ones do not
+  count.
 - For `Intl.PluralRules`, `Intl.DisplayNames` and segments of an `Intl.Segmenter` isotape looks for nine bytes in the
   state. A string or an `ArrayBuffer` can hold the same bytes by chance; `prepare` rejects then too, and the message
   names them. The trial with an empty program does not use what your setup left: test your functions in a run.
@@ -1183,6 +1325,65 @@ otherwise what V8 told, which is little.
   least that works. Loading the copy happens before the program starts: it counts toward no time limit, and is in
   `usage.waitedMs`. V8 needs [working memory](memory.md#what-does-a-prepared-environment-take) for it, on top of those
   limits and for each run that starts.
+
+### Call once what programs will use
+
+V8 usually compiles a function when it is first called. A function that the setup has called is in the stored state with
+its compiled code. One that only programs call is usually compiled anew in each run that calls it, and that counts
+toward their `cpuMs` and `wallMs`. So call in the setup, once, what most programs will use:
+
+```ts
+import { Isotape } from 'isotape';
+
+await using isotape = new Isotape();
+
+const environment = await isotape.prepare({
+  trustedCode: `
+    const escape = (text) => text.replace(/[&<]/g, (c) => (c === '&' ? '&amp;' : '&lt;'));
+    globalThis.render = (template, values) =>
+      template.replace(/[$][a-z]+/g, (found) => escape(String(values[found.slice(1)])));
+
+    // Once, with invented values: now both functions are compiled in what every run starts from.
+    render('Hello $name', { name: 'A & B' });
+  `,
+});
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  environment,
+  code: `export default (order) => render('<b>$article</b>', order)`,
+  input: { article: 'Nuts & bolts' },
+}); // result.value is '<b>Nuts &amp; bolts</b>'
+```
+
+From the call of `run` to its result, for a program that makes the same call as the setup, once, where each run loaded
+the environment itself. Medians of 40 runs, on three of GitHub's Linux machines, so take them as a hint:
+
+| Library in the setup | Setup only loads it | Setup also calls it once | The state |
+|---|---|---|---|
+| TypeScript's compiler, 9 MB of source | 42 to 43 ms | 20 to 21 ms | 12.5 MiB, then 13.2 |
+| acorn, a parser, 0.23 MB | 5.9 to 7.0 ms | 2.8 to 3.2 ms | 0.96 MiB, then 1.02 |
+| Handlebars, templates, 0.2 MB | 6.4 to 9.1 ms | 3.5 to 5.2 ms | 0.77 MiB, then 0.83 |
+
+- **What it costs:** the time of the call in `prepare`, and a state that is larger by the code, in all [places that
+  hold it](memory.md#what-does-a-prepared-environment-take). A larger state takes longer to load: a run that loads
+  TypeScript itself and uses nothing of it took about 17.5 ms and not 16. If the environment was [loaded
+  ahead](#what-a-run-costs), such a run took as long as before.
+- **Call it the way programs will.** The call adds the code of the functions it gets to. With an almost empty input we
+  saw most of the gain with TypeScript, about half with acorn and Handlebars, and a sixth with Babel.
+- **Once, not in a loop.** V8 also stores which functions were called often, and can make faster code for them early
+  in each run that calls them. After 20 calls in the setup the program with TypeScript took 26 ms and not 21. It is
+  worth it only if programs call these functions often themselves.
+- **Give it invented values.** What the call leaves behind is in every run, and every tenant can read it: what a library
+  keeps in a cache, and also the last text in which a regular expression found something, which is in
+  `` RegExp['$_'] ``.
+- **Everything the setup leaves is the same in every run, also what a function remembers from your call,** and every
+  tenant can read it. That can be, for example, a key, an id or a time, the options of the first call, or that there is
+  no `WebAssembly`, which [the setup does not have](#prepared-environment). `prepare` cannot see this. So call only
+  functions of which you know that what they remember is right for every run, and may be the same for all. If you do not
+  know, leave the call out: programs are slower then, and nothing else changes.
+- A function that makes something [that cannot be kept](#prepared-environment) at its first use, such as an
+  `Intl.NumberFormat`, and keeps it, makes `prepare` reject. Leave that call out.
 
 ### An environment that stays loaded
 
@@ -1292,10 +1493,15 @@ const result = await isotape.run({
   setup runs, and its file takes the place of the old one.
 - **The files take up to 4 GiB together.** Those not used for the longest time go first. You may delete files at any
   time. Several services of the same user can share a directory. While they write at the same time, the files can be
-  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again.
+  over the 4 GiB by one file for each `Isotape` that writes, until one of them writes again, and for a minute also by
+  what a service left that was killed while it wrote.
 - **If the file cannot be written,** `prepare` still gives the environment. You see it by a warning with the code
   `ISOTAPE_ENVIRONMENT_NOT_KEPT` (`process.on('warning')`, by default on your service's error output). A path that
   cannot be a directory rejects `ISOTAPE_BAD_OPTION`.
+- **Equal calls at the same time** on one `Isotape` run the setup once: the others wait for its file. If there is none in
+  the end, since the setup failed or the file cannot be written, each of them runs the setup itself. Without
+  `cacheDirectory` each call runs its own setup, with a clock and randomness of its own: call `prepare` once, and give
+  the environment to all who need it. Several services that start together also run it once each.
 - With a file there, `prepare` starts no process. So if worker processes cannot start on this machine, it is the first
   `run` that says so.
 
@@ -1427,6 +1633,8 @@ memory and fewer starts of processes.
 | A program that crashes the process | takes that tenant's runs with it | takes the runs of all tenants in it with it |
 | [Working memory of V8](memory.md#what-is-working-memory), 2 GiB for a process, and [the bound of the whole process](#a-whole-process-has-a-bound) | is shared by one tenant's runs | is shared by all in it: a run within its own limits can end with `'process-memory'` because of another tenant's |
 | [Machine code](memory.md#who-gets-the-room-for-machine-code), 512 MiB for a process, 256 on arm64 | is shared by one tenant's runs | is shared by all in it, and each run has a part that is its own: one with more can end with `'process-memory'` because of another tenant's |
+| V8's list of the [functions that WebAssembly imports](#webassembly) | is shared by one tenant's runs | is shared by all in it. Each run can have 65,536 imports. The one that makes the list grow is [charged for the whole longer list](memory.md#others-had-a-part-in-it), up to 128 MiB, also if others filled it |
+| V8's table of the [functions of WebAssembly modules](#webassembly) | is shared by one tenant's runs | is shared by all in it. A module or an instance can get a `RangeError` because of the others, a small one only when nearly all of the table is taken |
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
@@ -1461,14 +1669,20 @@ points an honest one can cause the same without meaning to.
 
 - read the data of all others, call your functions and forge results in their name, if it knows [a hole in
   V8](../README.md#when-v8-has-a-hole) that is still open;
-- [end the process for all](neighbours.md#by-a-program-that-does-not-stop), again and again, with a program that does
-  not stop or fills its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its
-  programs [work together](neighbours.md#by-programs-that-work-together), also some that need less;
+- [end the process for all](neighbours.md#by-a-program-that-does-not-stop) with a program that does not stop or fills
+  its memory in one step: runs that need more than 10 seconds then are `'lost'`, and if several of its programs [work
+  together](neighbours.md#by-programs-that-work-together), also some that need less. After that it has processes of its
+  own for a while. So in its own name it can do this only now and then, and under new names again and again;
+- have a neighbour get such processes too, with a start for each of its runs, by taking the processors that a program
+  of the neighbour needs to [stop in time](neighbours.md#by-a-program-that-does-not-stop);
 - [end all runs of the process](neighbours.md#by-the-memory-of-the-process) by its memory, once in its own name, and
   under new names again and again. All tenants that were there then have processes of their own for a while;
 - make a run of another that keeps its own limits end with
   [`'process-memory'`](neighbours.md#by-working-memory-machine-code-or-heaps), or in rare cases with
   [`'memory'`](memory.md#others-had-a-part-in-it);
+- end all runs of the process by using up [the memory mappings](neighbours.md#by-the-memory-mappings-of-the-process) that
+  Linux allows it. A `vm.max_map_count` of 1048576 is enough by our calculation. With less your service hears the warning
+  `ISOTAPE_FEW_MAPPINGS`;
 - [wear out processes](neighbours.md#can-a-tenant-wear-out-processes) in which others are at work, or have the process
   of all replaced, and make another tenant pay for that with starts of processes;
 - end all runs of the process again and again where [memory is short](memory.md#whose-runs-are-lost-then-on-linux), also
@@ -1478,9 +1692,11 @@ points an honest one can cause the same without meaning to.
 - [slow others down](neighbours.md#can-a-tenant-slow-others-down):
   - their programs are compiled anew;
   - their runs wait for memory, mostly some milliseconds, but up to half a second each time for [machine
-    code](memory.md#who-gets-the-room-for-machine-code);
+    code](memory.md#who-gets-the-room-for-machine-code), and up to 50 milliseconds of that also if there is enough,
+    while programs of others are about to leave it;
   - runs with more than their part of the heaps [wait for each
-    other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow;
+    other](neighbours.md#by-large-strings-and-arrays-in-shared-process) for as long as their own limits allow, and those
+    that have come to their `heapMiB` for up to 3 seconds;
   - they find no [isolate made ahead](neighbours.md#by-taking-the-isolate-made-ahead-in-shared-process);
 - keep runs of others [waiting for room](neighbours.md#for-room-in-the-heaps-with-few-processes), if `maxProcesses` is
   below `maxRuns`, and with `maxProcesses: 1` for most of the time;
@@ -1494,9 +1710,9 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 
 - **With a `maxProcesses` below `maxRuns` a run can wait for runs of others to end,** one after another, each up to its
   `wallMs` and [some time more](neighbours.md#for-a-process).
-- **A program that has broken out of V8 is bound by no limit** on memory and processor time. It can use up those of the
-  machine, start threads until [your user may have no more](neighbours.md#by-threads)
-  ([#183](https://github.com/rifty-labs/isotape/issues/183)), and call the functions you gave that process. It can also
+- **A program that has broken out of V8 is bound by no limit** on memory and processor time, but by that of [its group](memory.md#a-memory-group-for-each-worker-process)
+  on memory and threads where it has one. It can use up those of the
+  machine, start threads until [your user may have no more](neighbours.md#by-threads), and call the functions you gave that process. It can also
   reach later runs of the same tenant.
 - **All processes together can take more than the machine has.** Neither [`maxProcesses`](#memory-to-plan-for) nor the
   bound of one process prevents it: put [a limit around your service](#a-limit-around-your-service). Whose runs are lost
@@ -1537,25 +1753,27 @@ operating system, and side channels of the processor: see [the README](../README
 ### When memory runs out
 
 The [limits](#limits) hold in the worker process, and a program that has broken out of V8 can pass them. Honest runs can
-also need more together than there is, and the bound of one process, [6.7 GiB](#memory-to-plan-for) with the defaults,
-lies above half of the memory of a machine that has less than about 14 GiB (21 with `'shared-process'`): there the last
+also need more together than there is, and the bound of one process, [6.9 GiB](#memory-to-plan-for) with the defaults,
+lies above half of the memory of a machine that has less than about 14 GiB (22 with `'shared-process'`): there the last
 resort below can come first. Two things outside the worker process are a last resort then, and no limit to plan with:
 
-- **Linux ends worker processes before every other program,** the largest first, and as a rule your service stays, if
-  its own `oom_score_adj` is 0 or less, as is usual. The runs in the process resolve `'lost'`.
-- **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. The
-  reason says "short of memory".
+- **Linux usually ends a worker process first** if your service has an `oom_score_adj` of 0 or less, as is usual.
+  The runs in the process resolve `'lost'`.
+- **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
+  [memory groups](memory.md#a-memory-group-for-each-worker-process) also the one that has most, if your service needs the
+  last 16 to 256 MiB. The reason says "short of memory".
 
 What you have to know:
 
-- **Your service can still end with it.** We have seen it, on Linux 7.0. So let something start it again: [Before you go
+- **Your service can still end with it.** We have seen it, on Linux 7.0, and far less often with [memory
+  groups](memory.md#a-memory-group-for-each-worker-process). So let something start it again: [Before you go
   live](../README.md#before-you-go-live) has all that to set up.
 - **Which runs are lost may not be fair.** A tenant whose process grows fast, or many tenants together, can cost a
   neighbour with a larger process its runs. To keep one from costing another its runs, give each a service in a
   container of its own.
 - **A warning with the code `ISOTAPE_MEMORY_NOT_WATCHED`** says that one of the two cannot be on this system or is
-  weaker, and why. It comes by `process.on('warning')`, by default on your service's error output. Programs run all the
-  same.
+  weaker, and why. [`ISOTAPE_NO_MEMORY_GROUPS`](#a-limit-around-your-service) reports missing, shared or unbounded
+  worker groups. Both come by `process.on('warning')` and by default on your service's error output. Programs can still run.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).
 
@@ -1585,6 +1803,7 @@ programs, reading or signalling other processes. It is weaker in these points:
 - **Code that has broken out of V8 can hide memory from this,** with one call
   ([#101](https://github.com/rifty-labs/isotape/issues/101)). No program inside V8 can. If your service has to exclude
   that, run it on Linux with [such a limit](#a-limit-around-your-service), or on macOS in a virtual machine.
+- **Programs have the same turn on a processor as your service.** On Linux they [come after it](#who-has-the-processor-first).
 - **Too many files open** (`ulimit -n`) can end all worker processes of an `Isotape`, if other code of yours takes the
   last ones [at the wrong moment](memory.md#how-many-files-does-isotape-open). With Node's `--permission`, let your
   service read `/dev/null`: isotape tries with that file, and no worker process starts without.
@@ -1613,7 +1832,7 @@ A newer version is not refused, but tried out:
 - **Once for each `Isotape`,** beside its first worker process: three short processes lock themselves in as a worker
   does, and each does one thing that is forbidden, a system call, a call to the Mach part of the kernel and a message to
   it. macOS has to refuse it and to end the process. Only the first run of an `Isotape` waits for that. That took [about
-  12 ms](memory.md#what-does-a-run-cost-in-detail) on one machine. The files of isotape must not be replaced while your
+  9 ms](memory.md#what-does-a-run-cost-in-detail) on one machine. The files of isotape must not be replaced while your
   service runs: worker processes that start later would be of the new version, which nobody has tried out.
 - **At each start of a worker process,** in it: that sockets are refused and that threads work.
 
@@ -1654,8 +1873,9 @@ export interface CloseOptions {
 - **Start.** Processes start when needed, and by default one [ahead of time](#processes-and-keepready). A worker process
   that waits for runs does not keep your service alive. A program that [has not stopped](#programs-that-do-not-stop)
   when its run ended does, until it stops or its process ends. So does the making of a [compiled
-  form](#calling-the-same-function-many-times), usually some milliseconds. `close()` does not wait for it, unless a run
-  does.
+  form](#calling-the-same-function-many-times), usually some milliseconds, and [the memory of a large
+  program](memory.md#when-is-the-place-of-a-run-free-again) until it is free. `close()` waits for none of these, unless a
+  run does.
 - **The starter.** The first worker process brings another small one with it, which starts all workers of this
   `Isotape`: in `ps` it is `isotape-worker start`. So your service starts a process only once. The starter never sees a
   program, an input or a result, stays until `close()`, and does not keep your service alive. If it ends, all its
@@ -1734,6 +1954,31 @@ It works as in a browser, with these differences:
   Attempts count: `WebAssembly.validate` as compiling, a module or an instance that failed, and those that are gone. The
   types of a module count each time it is compiled. A `WebAssembly.Tag` counts as 25 types, so a program that defines
   nothing else can make 1,008.
+- **One instance can have 1,500 imports, and all instances of a program together 65,536**, of any kind. One with more is a
+  `RangeError` that says which. For the second bound those that failed or are gone count too, but not those that isotape
+  refused. So a program can make 78 instances of a module
+  with 834 imports, the most we found in 20 well-known packages, and 1,638 of one with 40, as sql.js has. The bound is
+  there for the [neighbours](neighbours.md#by-programs-that-work-together) in a process.
+- **All modules of a program together can have 1,310,720 functions.** One module more than fits is a `RangeError` that
+  says so. Those that failed or are gone count too, but not those that isotape refused for this. Of 76 npm packages the largest
+  module has 649,730, a pandoc: that one has 270 MiB, too large for the working memory of a program today. One with
+  617,490 small functions works. The next one of the packages, a clang, has 134,405, and three of five packages have fewer
+  than 16,384.
+- **The names of the functions in all modules of a program together can take 120 MiB.** V8 needs that much for them when an
+  error comes through functions of the modules. A name in the section `name` counts as 80 bytes, and the longest one there
+  for four times its length more. An import or export counts as 80 bytes too, and each byte of its entry as six. So there
+  is room for one and a half million short names in the section `name`. One module more than fits is a `RangeError` that
+  says so. Those that `WebAssembly.validate` has checked, that failed or that are gone count too, but not those that
+  isotape refused.
+- **All programs of a process share one table of functions, which cannot grow.** Each function that a module defines takes a
+  place there, and each import of an instance. The table has room for about 16 million. A module or an instance that may
+  find none is a `RangeError` that says so, and isotape then replaces the process: the same program can be run again at once.
+  It does not if there would be room but for what the program is still making itself: then make one after the other.
+  Small ones, a module with up to 500,000 functions or an instance with up to 80 imports, still find room when larger ones
+  no longer do. While other programs are in the middle of making a module or an instance, one that finds no room waits for
+  them, up to about a fifth of a second.
+- **V8 can have more places open than programs have.** isotape looks at that as well. When it is far more than the programs
+  need, the process takes no new ones and is replaced. Those in it go on.
 - **At most 128 memories and resizable buffers at a time**, and 1 TiB of addresses for them together. A memory without a
   `maximum` takes 4 GiB of addresses, however small it is; one with `address: 'i64'` takes 16.
 - **`WebAssembly.compile` and `instantiate` do their work at once**, on the program's thread, and answer with a promise.
@@ -1813,7 +2058,7 @@ export type IsotapeErrorCode =
 |---|---|---|
 | `ISOTAPE_BAD_OPTION` | an option is missing, unknown, of the wrong type or out of range; the message names it and what is allowed | fix the call |
 | `ISOTAPE_VALUE_CANNOT_CROSS` | `input` holds something that cannot be copied; the message names the place | convert it first |
-| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, it may be the second cause: call again, for that process takes no more runs |
+| `ISOTAPE_INPUT_TOO_LARGE` | `input` does not fit the program's memory, or has [more buffers](#memory-of-a-program) than there may be; or, rarely, the heaps of its process had [no large piece left](memory.md#why-did-a-run-end-with-lost) just then. No program code ran | raise `heapMiB` or `buffersMiB`, or use `shareBytes`; if that does not help, split large arrays and objects, and join small `Uint8Array`s. If the same `input` has fitted before with the same limits, the heaps may have had no large piece left: call again, for that process takes no more runs |
 | `ISOTAPE_SETUP_FAILED` | `trustedCode` failed, reached a limit, ended its process, or left something that cannot be kept; or its process was ended for another reason, which the message says | read the message and `output`; for an error in the setup, `cause` is a `ProgramError` |
 | `ISOTAPE_RELEASED` | the environment or the shared bytes were released before this call | release later, or make them again |
 | `ISOTAPE_CLOSED` | `close` was called before, or ended this setup | make a new `Isotape` |
@@ -1831,7 +2076,7 @@ Errors a program sees when a host call fails:
 | `Error` with your `code` | the function threw `ErrorForGuest` |
 | `Error`, `HOST_FUNCTION_FAILED` | the function threw anything else, or returned a value that cannot cross; or the system refused to map the shared bytes in it, which is not in `hostErrors` |
 | `TypeError`, `VALUE_CANNOT_CROSS` | the argument cannot cross, or there was more than one |
-| `RangeError`, `VALUE_TOO_LARGE` | the argument alone is larger than `valueBytes`, or the bytes in the answer do not fit `buffersMiB` |
+| `RangeError`, `VALUE_TOO_LARGE` | the argument alone is larger than `valueBytes`, or the bytes in the answer do not fit `buffersMiB`, or there are [too many buffers](#memory-of-a-program) |
 
 ## What a run costs
 
@@ -1845,7 +2090,8 @@ raises one has to say why. The [full table](memory.md#what-does-a-run-cost-in-de
   together](memory.md#how-much-can-the-answers-to-one-run-take) that go through the pipe.
 - **In V8,** each run takes one isolate and one context in it, and nothing of them is used again. It compiles the
   program and each module it imports, unless their [compiled form](#calling-the-same-function-many-times) is there. A
-  new isolate loads the prepared state once.
+  new isolate loads the prepared state once. Most functions in it that the setup never called are compiled when the
+  program calls them, in each run: [call them once in the setup](#call-once-what-programs-will-use).
 - **A run starts a process** only when none is there for it.
 - **`console`, clock, randomness, timers and `SharedBytes`** cost no message of their own.
 - **Give back large bytes in one array rather than in several.** The longest `Uint8Array` in a result is copied once, 64
@@ -1859,6 +2105,8 @@ run in that isolate. `wallMs` and `cpuMs` begin with the program, as always.
   large environment loaded too.
 - It is made when a run has ended, for a next run that is like the last two of its kind: with the same `heapMiB` and
   `buffersMiB`, and the same environment or none. Runs that always change get none.
+- The first run of a new tenant can find one too, in the [spare process](#processes-and-keepready): if it has the
+  default `heapMiB` and `buffersMiB` and no prepared environment.
 - **It helps a service with gaps between its runs, not a burst.** When many runs come to one process at once, nearly all
   make their own.
 - An environment that takes more than 64 MiB in memory, or of which isotape stores more than 32 MiB, is not loaded

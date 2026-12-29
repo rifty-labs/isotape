@@ -1,4 +1,5 @@
 import { Line } from "./line.ts";
+import { LEAST_HEAP_MIB } from "./options.ts";
 import { Separated } from "./separated.ts";
 import { numberOf } from "./tenant-number.ts";
 
@@ -6,6 +7,8 @@ import { numberOf } from "./tenant-number.ts";
 const HEAP_MIB = 3584;
 /** What V8 may take of it for one run beyond `heapMiB`. */
 const HEAP_MARGIN_MIB = 48;
+/** So many runs at most have room in one process at a time. The starter counts with the same number: `MOST_RUNS` in starter.rs. */
+export const MOST_RUNS_OF_A_PROCESS = Math.floor(HEAP_MIB / (LEAST_HEAP_MIB + HEAP_MARGIN_MIB));
 /** How many tenants a step looks at whose next run has no room in any process of all. Those behind them wait. */
 export const MOST_WITHOUT_ROOM = 100;
 /**
@@ -78,7 +81,7 @@ export interface Tenant<R> {
   readonly name: string;
   /** Lower is further ahead. */
   readonly turn: number;
-  /** Its runs that have a place in a process, and its programs that have ended and whose threads go on. */
+  /** Its runs that have a place in a process, and those that have ended and whose threads go on. */
   readonly running: number;
   /** How many runs had started, of all tenants, when it last came to wait with none of its own at work. */
   readonly since: number;
@@ -228,7 +231,7 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   }
 
   /** It is new, or its process has handed it back. Its place among those of its tenant is that of its `order`. */
-  wait(run: R): void {
+  wait(run: R): Tenant<R> {
     const name = run.request.tenant;
     let tenant = this.tenants.get(name);
     if (tenant === undefined) this.tenants.set(name, (tenant = new Member(name)));
@@ -237,7 +240,8 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
       if (tenant.running === 0) tenant.since = this.starts;
     }
     tenant.waiting.set(run, run.order);
-    this.#look(tenant);
+    if (tenant.next === run) this.#look(tenant);
+    return tenant;
   }
 
   /** It waits no more, and has not started. */
@@ -267,8 +271,9 @@ export class Turns<R extends Work, P extends { readonly domain: string }> {
   }
 
   /**
-   * It has given up its place. If its program did not stop, its thread `stays`: it takes a processor and holds its memory,
-   * so it counts for its tenant until `back`. Not for the others, or one tenant could take all of `maxRuns`.
+   * It has given up its place. If its program did not stop, or its memory is still being given back, its thread `stays`: it takes a
+   * processor and holds memory, so it counts for its tenant until `back`. Not for the others, or one tenant could take all of
+   * `maxRuns`.
    */
   left(run: R, stays = false): void {
     const { tenant } = run.request;
@@ -439,12 +444,13 @@ export function nextStep<R extends Work, P extends Place>(
       if (++withoutRoom >= mostWithoutRoom && !(waiting.kept !== undefined && waiting.kept.tenant.turn > tenant.turn)) break;
       continue;
     }
-    let other = room.others.next().value;
+    // If even the last owner in line is ahead, all idle processes stay for their owners, also on every later turn.
+    if (room.idle !== undefined && room.idleTurn >= tenant.turn) return { ...step, instead: room.idle };
+    let other = room.busy?.next().value;
     // A process stays for its own tenant if that is ahead.
-    while (other !== undefined && other.turn < tenant.turn) other = room.others.next().value;
+    while (other !== undefined && other.turn < tenant.turn) other = room.busy?.next().value;
     // Then every process is promised or stays for one ahead, and nobody behind can start but in one of its own.
     if (other === undefined) break;
-    if (other.isIdle) return { ...step, instead: other.process };
     promised.add(other.process);
   }
   // If there is no more room at all, one is idle, see `mostProcesses`. Its own tenant is ahead then and waits only until its
@@ -538,15 +544,17 @@ interface Room<P> {
   readonly mayGrow: boolean;
   /** One that is about to be gone, and whose place nobody has yet. */
   readonly ending: P | undefined;
-  /** Those that take runs. First the one to give up first. */
-  readonly others: Iterator<Candidate<P>, undefined>;
+  /** The idle process to give up first, and its owner's turn. Infinity if nobody waits for it. */
+  readonly idle: P | undefined;
+  readonly idleTurn: number;
+  /** In the order in which to promise them. */
+  readonly busy: ArrayIterator<Busy<P>> | undefined;
 }
 
-interface Candidate<P> {
+interface Busy<P> {
   readonly process: P;
   /** Of its tenant. Behind all if that has no run waiting for this process. */
   readonly turn: number;
-  readonly isIdle: boolean;
   readonly isReady: boolean;
   readonly busyUntil: number;
 }
@@ -564,7 +572,10 @@ function roomOf<R extends Work, P extends Place>(
   { tenants }: Waiting<R, P>,
   processes: Iterable<P>,
 ): Room<P> {
-  const others: Candidate<P>[] = [];
+  let idle: P | undefined;
+  let idleTurn = 0;
+  let busy: Busy<P>[] | undefined;
+  let taking = 0;
   let ending: P | undefined;
   let all = 0;
   let endings = 0;
@@ -576,28 +587,34 @@ function roomOf<R extends Work, P extends Place>(
       // One that `maxProcesses` counts first: only that one makes room there.
       if (ending === undefined || (ending.isForOne && !process.isForOne)) ending = process;
       if (!process.isForOne) endings++;
-    } else if (!process.isLeaving) others.push(candidate(rules, process, tenants.get(process.domain)));
+      continue;
+    }
+    if (process.isLeaving) continue;
+    taking++;
+    const owner = tenants.get(process.domain);
+    const next = owner?.next;
+    const turn = owner !== undefined && next !== undefined && !needsOwn(next, rules) ? owner.turn : Infinity;
+    if (!process.idle) {
+      // Before it is ready it does not even give back a run that was cancelled.
+      (busy ??= []).push({ process, turn, isReady: process.isReady, busyUntil: busyUntil(process) });
+      continue;
+    }
+    // At its maximum with runs elsewhere, the tenant cannot use this process. If it is making a form here, it can soon.
+    const elsewhere = owner !== undefined && owner.running >= rules.maxRunsPerTenant && !process.makesForms;
+    const at = elsewhere ? Infinity : turn;
+    // Keep the first on a full tie, as for busy processes.
+    if (idle === undefined || at > idleTurn || (at === idleTurn && process.idleSince < idle.idleSince)) {
+      idle = process;
+      idleTurn = at;
+    }
   }
   const { maxProcesses } = rules;
   const mayGrow = all < mostProcesses(rules);
-  const hasPlace = mayGrow && others.length + endings < maxProcesses;
-  if (!hasPlace) others.sort(byRoom);
-  return { hasPlace, mayTake: others.length < maxProcesses, mayGrow, ending, others: others.values() as Iterator<Candidate<P>, undefined> };
+  const hasPlace = mayGrow && taking + endings < maxProcesses;
+  if (!hasPlace) busy?.sort(byRoom);
+  return { hasPlace, mayTake: taking < maxProcesses, mayGrow, ending, idle, idleTurn, busy: busy?.values() };
 }
 
-function candidate<P extends Place>(rules: Rules, process: P, owner: Tenant<Work> | undefined): Candidate<P> {
-  const { idle, makesForms, isReady } = process;
-  // It is idle and its tenant ahead only if that is at its maximum: with runs elsewhere or programs that did not stop, which
-  // may take long, or until a form is made here, which does not.
-  const isElsewhere = idle && !makesForms && owner !== undefined && owner.running >= rules.maxRunsPerTenant;
-  const isAwaited = owner?.next !== undefined && !needsOwn(owner.next, rules) && !isElsewhere;
-  // Before it is ready it does not even give back a run that was cancelled.
-  return { process, turn: isAwaited ? owner.turn : Infinity, isIdle: idle, isReady, busyUntil: busyUntil(process) };
-}
-
-function byRoom<P extends Place>(a: Candidate<P>, b: Candidate<P>): number {
-  if (a.isIdle !== b.isIdle) return a.isIdle ? -1 : 1;
-  if (!a.isIdle) return Number(b.isReady) - Number(a.isReady) || a.busyUntil - b.busyUntil;
-  if (a.turn !== b.turn) return a.turn > b.turn ? -1 : 1;
-  return a.process.idleSince - b.process.idleSince;
+function byRoom<P>(a: Busy<P>, b: Busy<P>): number {
+  return Number(b.isReady) - Number(a.isReady) || a.busyUntil - b.busyUntil;
 }

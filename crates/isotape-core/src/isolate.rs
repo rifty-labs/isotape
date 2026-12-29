@@ -29,7 +29,16 @@ use crate::shared_bytes::Views;
 use crate::snapshot::Snapshot;
 use crate::spare;
 use crate::sys::{self, Semaphore};
+use crate::wasm_places;
 use crate::watchdog;
+
+/// Heap, buffers and working memory together from which on the place of a run is free only when its isolate is gone. Else its
+/// tenant could have a second program in memory for each place that it has.
+///
+/// The next run of the tenant waits for that if it has no other place, and there is one message more. So this is far above
+/// what most programs hold at their end, 1 to 10 MiB. Below it an isolate goes within a few milliseconds, also if all it
+/// holds are the smallest blocks: some 1 ms for each MiB of those, where an empty one takes 0.1 to 0.2 ms.
+const LARGE: usize = 16 << 20;
 
 /// What the callbacks below need. They get a raw pointer to it.
 pub(crate) struct Watched {
@@ -75,6 +84,12 @@ impl Watched {
         }
     }
 
+    /// Whether the program holds so much that its run keeps its place until the isolate is gone. To be asked on its thread.
+    pub(crate) fn is_large(&self) -> bool {
+        let memory = &self.running.control.memory;
+        self.share.counted_with_code() + self.array_buffers.used() + memory.working() >= LARGE
+    }
+
     /// Counts `len` bytes as an `ArrayBuffer` of the program. `None` if they go over its limit.
     pub(crate) fn hold(&self, len: usize) -> Option<Held> {
         self.array_buffers.hold(len)
@@ -89,7 +104,10 @@ pub(crate) fn watched(isolate: &v8::Isolate) -> Rc<Watched> {
 
 /// Everything V8 needs for the program is there. From here on its heap is bounded.
 pub(crate) fn begin(isolate: &mut v8::Isolate) {
-    watched(isolate).share.run(isolate);
+    let watched = watched(isolate);
+    watched.share.run(isolate);
+    // V8 can have come to its limit while it loaded the state. It interrupts only a program, and none has run.
+    watched.lower_limit(isolate);
 }
 
 /// The input is there too, and the program is about to run. Nothing of all that is garbage yet.
@@ -329,6 +347,7 @@ impl RunIsolate {
     /// Leaves it as it is, until the process ends. What it holds counts for nobody any more, and nor
     /// does what comes on this thread.
     pub(crate) fn abandon(self) {
+        wasm_places::this_thread_makes_none();
         drop((self.pages, self.heap, self.memory));
         std::mem::forget((self.isolate, self.watched, self._snapshot, self.is_here));
     }
@@ -342,7 +361,30 @@ pub(crate) fn made(make: impl FnOnce() -> v8::OwnedIsolate) -> v8::OwnedIsolate 
     // there yet, at address 0 plus an offset. No handler of ours can be set before that.
     let mut isolate = malloc::uncounted(|| sys::lost_at_zero(make));
     isolate.set_oom_error_handler(out_of_memory);
+    // Before all other callbacks. So their clocks do not run yet while a collection waits here, and what is promised for it is given back
+    // as soon as V8 is done.
+    isolate.add_gc_prologue_callback(full_begins, ptr::null_mut(), FULL_COLLECTION);
+    isolate.add_gc_epilogue_callback(full_ends, ptr::null_mut(), FULL_COLLECTION);
     isolate
+}
+
+/// See [`wasm_places::collection_begins`].
+unsafe extern "C" fn full_begins(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    _: *mut c_void,
+) {
+    wasm_places::collection_begins();
+}
+
+unsafe extern "C" fn full_ends(
+    _: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    _: *mut c_void,
+) {
+    wasm_places::collection_ends();
 }
 
 fn configure(isolate: &mut v8::Isolate) {
@@ -358,15 +400,20 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // SAFETY: `data` is the `Watched` of this isolate, which outlives it; V8 calls this on
     // the isolate's own thread.
     let watched = unsafe { &*data.cast::<Watched>() };
-    if watched.array_buffers.is_last_try() || watched.share.is_last_try() {
-        // The heap is fine. If collecting does not help, V8 throws a `RangeError` for a buffer, and for a piece
-        // of the range calls `out_of_memory`.
+    // The heap is fine. If collecting does not help, V8 throws a `RangeError` for a buffer, and for a piece
+    // of the range calls `out_of_memory`.
+    if watched.array_buffers.is_last_try() {
+        return current;
+    }
+    if watched.share.is_last_try() {
+        watched.share.gets_room_to_stop(current, true);
         return current;
     }
     // Maybe V8 is here because it finds no place in the range, also for a program at its own limit. The isolate that no run
     // waits for can still be on its way out of the only one. A look at the range would not do: a piece counts as closed a
     // moment before V8 can use its place.
     heap::wait_until_the_spare_is_gone(heap::For::AProgram);
+    watched.share.gets_room_to_stop(current, false);
     if watched.share.is_full(current) {
         // It is not to wait for room as well: its time to stop runs, and the collections take some of it.
         watched.share.needs_no_room_for_code();
@@ -390,7 +437,7 @@ unsafe extern "C" fn lower_limit(isolate: v8::UnsafeRawIsolatePtr, data: *mut c_
     watched.lower_limit(&mut isolate);
 }
 
-const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
+pub(crate) const FULL_COLLECTION: v8::GCType = v8::GCType::kGCTypeMarkSweepCompact;
 
 const COLLECTIONS: [v8::GCType; 3] = [
     v8::GCType::kGCTypeScavenge,
@@ -438,7 +485,8 @@ unsafe extern "C" fn collected(
     if after == After::CollectAllNow {
         after = match watched.share.may_collect_now() {
             Ok(_turn) => {
-                // V8 lets a callback collect garbage, and calls neither this one nor `collecting` for that.
+                // V8 lets a callback collect garbage, and calls none for that: neither this one nor `collecting`, nor those of `made`. The
+                // turn has promised that.
                 watched.collecting(true);
                 isolate.low_memory_notification();
                 took();
@@ -499,12 +547,17 @@ pub(crate) fn collect_if_asked(isolate: &mut v8::Isolate) {
             is_for_code = false;
             javascript.cannot_collect();
         }
+        let is_for_memory = control.memory.wants();
         // Else V8 has done so of its own accord meanwhile. What it says of machine code is not known then.
-        if is_for_code || control.garbage.worth() > 0 {
+        if is_for_code || is_for_memory || control.garbage.worth() > 0 {
             // Not `MemoryPressureLevel::Critical`, though that often collects only once: it also closes the pages that V8
             // keeps of ended programs, whoever they were. That can be hundreds of MiB, and this program would pay for it.
             counts::collects_when_asked();
             isolate.low_memory_notification();
+            // Also if only this one did.
+            control
+                .memory
+                .has_collected(control.garbage.may_take_long());
         }
         if is_for_code {
             javascript.has_collected();
@@ -619,6 +672,7 @@ pub(crate) fn catch_overflows() -> io::Result<()> {
 /// others.
 fn hand_over(why: Lost) {
     heap::this_thread_is_lost();
+    wasm_places::this_thread_makes_none();
     let running = RUNNING.try_with(|running| running.try_borrow().ok()?.clone());
     let running = match running.ok().flatten() {
         Some(running) => Arc::into_raw(running).cast_mut(),

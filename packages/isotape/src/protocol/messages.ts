@@ -27,7 +27,7 @@ export const Kind = {
 } as const;
 
 /** Raised with every change of the format; both sides must have the same. A test fails if vectors.json changes without it. */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 const GREETING = "isotape\0";
 
 /**
@@ -146,6 +146,8 @@ export interface Ended {
   readonly stays: boolean;
   /** The program has finished, and its thread makes the compiled forms for the next runs. `back` comes when that is done. */
   readonly makesForms: boolean;
+  /** The program has ended and held much, and its thread gives that back. `back` comes when it is gone. */
+  readonly clearsUp: boolean;
   /** In the process, until its code began to run or was given up. */
   readonly waitedMs: number;
   readonly wallMs: number;
@@ -298,6 +300,9 @@ export function readCall(body: Buffer, valueBytes: number, apart?: Apart): Call 
   return { call, fn, value, size };
 }
 
+/** The ends of a run of which something was in memory. */
+const hadBegun: ReadonlySet<Outcome["type"]> = new Set(["ok", "error", "limit", "cancelled", "input-too-large"]);
+
 export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ended {
   const reader = new Reader(body, apart);
   const outcome = readOutcome(reader, valueBytes);
@@ -305,8 +310,8 @@ export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ende
   const stderr = reader.bytes();
   const flags = reader.u8();
   const stays = (flags & 2) !== 0;
-  // The sum of 1, 2, 4 and 8, and 2 excludes 4 and 8.
-  if (flags > 13 || (stays && flags > 3)) throw new ProtocolError("bad-field");
+  // The sum of 1, 2, 4, 8 and 16, and 2 excludes 4, 8 and 16.
+  if (flags > 29 || (stays && flags > 3)) throw new ProtocolError("bad-field");
   const waitedMs = readDuration(reader);
   const wallMs = readDuration(reader);
   const cpuMs = readDuration(reader);
@@ -320,7 +325,9 @@ export function readEnded(body: Buffer, valueBytes: number, apart?: Apart): Ende
   const makesForms = (flags & 8) !== 0;
   // Only of a program that came to its result.
   if (makesForms && outcome.type !== "ok") throw new ProtocolError("bad-field");
-  return { outcome, stdout, stderr, truncated, stays, makesForms, waitedMs, wallMs, cpuMs, callsNotSent };
+  const clearsUp = (flags & 16) !== 0;
+  if (clearsUp && !hadBegun.has(outcome.type)) throw new ProtocolError("bad-field");
+  return { outcome, stdout, stderr, truncated, stays, makesForms, clearsUp, waitedMs, wallMs, cpuMs, callsNotSent };
 }
 
 function readOutcome(reader: Reader, valueBytes: number): Outcome {

@@ -24,9 +24,10 @@ use scenarios::{Measure, Scenario};
 const USAGE: &str = "\
 Measures what isotape costs over bare V8. See bench/README.md.
 
-usage: cargo run -p isotape-bench                       measure everything and write a result
+usage: cargo run -p isotape-bench                       measure the default suite and write a result
+       cargo run -p isotape-bench -- only SCENARIO...   measure just these and write a result
        cargo run -p isotape-bench -- try [scenario...]  a short run on any machine, never valid
-                                                        scenarios on request: host-call, host-call-full-heap
+                                                        on request with only or try: host-call, host-call-full-heap
        cargo run -p isotape-bench -- show FILE          print a result again
        cargo run -p isotape-bench -- check              build, then run every scenario once, no times
        cargo run --release -p isotape-bench -- spare    isolates made ahead, any machine, never valid";
@@ -120,8 +121,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args[..] {
-        [] => measure(FULL, scenarios::all(), true),
-        ["try", ref ids @ ..] => choose(ids).and_then(|scenarios| measure(TRIAL, scenarios, false)),
+        [] | ["only" | "try", ..] => measure(&args),
         ["show", file] => show(file),
         ["check"] => check(),
         ["engine", side] => engine::serve(side),
@@ -141,6 +141,24 @@ fn main() -> ExitCode {
     }
 }
 
+struct Selection {
+    strict: bool,
+    scenarios: Vec<Scenario>,
+}
+
+fn selection(args: &[&str]) -> Result<Selection, String> {
+    let (strict, scenarios) = match args {
+        [] => (true, scenarios::all()),
+        ["only"] => {
+            return Err("name at least one scenario after `only`. See bench/README.md".into());
+        }
+        ["only", ids @ ..] => (true, choose(ids)?),
+        ["try", ids @ ..] => (false, choose(ids)?),
+        _ => return Err(USAGE.into()),
+    };
+    Ok(Selection { strict, scenarios })
+}
+
 fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
     if ids.is_empty() {
         return Ok(scenarios::all());
@@ -148,14 +166,29 @@ fn choose(ids: &[&str]) -> Result<Vec<Scenario>, String> {
     let mut all = scenarios::every();
     if let Some(id) = ids.iter().find(|id| !all.iter().any(|one| one.id == **id)) {
         let known: Vec<&str> = all.iter().map(|one| one.id.as_str()).collect();
-        return Err(format!("no scenario {id}; there are {}", known.join(", ")));
+        return Err(format!(
+            "no scenario {id:?}; there are {}",
+            known.join(", ")
+        ));
     }
     all.retain(|one| ids.contains(&one.id.as_str()));
     Ok(all)
 }
 
+/// Save the selection in the heading. A later `show` need not know which scenarios
+/// were in the default suite at this commit.
+fn heading(args: &[&str], scenario: &Scenario) -> String {
+    if matches!(args, ["only", ..]) {
+        format!("selected scenario {}: {}", scenario.id, scenario.title)
+    } else {
+        scenario.title.clone()
+    }
+}
+
 /// A strict run writes a valid result or none. The other kind always says why it is not valid.
-fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), String> {
+fn measure(args: &[&str]) -> Result<(), String> {
+    let Selection { strict, scenarios } = selection(args)?;
+    let plan = if strict { FULL } else { TRIAL };
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     // Before anybody is told to install something for it.
     BUILDS[0].sha256(&platform)?;
@@ -179,7 +212,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         return Err(complaints.join("; "));
     }
     match std::env::var(BUILT_ANEW) {
-        Err(_) => return go_on_built_anew(&platform, &commit),
+        Err(_) => return go_on_built_anew(&platform, &commit, args),
         Ok(built) if built != commit => return Err(SOURCES_CHANGED.into()),
         Ok(_) => {}
     }
@@ -203,14 +236,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
         let mut measured = Vec::new();
         for scenario in &scenarios {
             eprintln!("measuring {} with {}", scenario.id, v8.name);
-            let mut sides: Vec<Side> = SIDES
-                .iter()
-                .map(|side| Side {
-                    name: side.name.into(),
-                    base: side.base,
-                    launches: Vec::new(),
-                })
-                .collect();
+            let mut sides = Side::for_measurement(SIDES);
             let mut samples_per_launch = 0;
             let mut number = 0;
             while number < plan.launches {
@@ -258,7 +284,7 @@ fn measure(plan: Plan, scenarios: Vec<Scenario>, strict: bool) -> Result<(), Str
             }
             measured.push(Measured {
                 id: scenario.id.clone(),
-                title: scenario.title.clone(),
+                title: heading(args, scenario),
                 samples_per_launch,
                 sides,
             });
@@ -437,14 +463,17 @@ const BUILT_ANEW: &str = "ISOTAPE_BENCH_BUILT_ANEW";
 /// The scenarios and the arithmetic are in this very program, and `cargo run` may have taken an old one
 /// for new, see [`Programs`]. So it is built like the engines, and the new one takes the place of this
 /// process. Only an error comes back.
-fn go_on_built_anew(platform: &str, commit: &str) -> Result<(), String> {
+fn go_on_built_anew(platform: &str, commit: &str, args: &[&str]) -> Result<(), String> {
     let [v8, ..] = &BUILDS;
     let programs = build(v8, v8.sha256(platform)?)?;
-    let error = Command::new(programs.harness())
-        .args(std::env::args_os().skip(1))
-        .env(BUILT_ANEW, commit)
-        .exec();
+    let error = rebuilt(programs.harness(), commit, args).exec();
     Err(format!("cannot start the harness built just now: {error}"))
+}
+
+fn rebuilt(harness: &Path, commit: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(harness);
+    command.args(args).env(BUILT_ANEW, commit);
+    command
 }
 
 /// The one file with settings that belongs to isotape: it says which V8 to take. It is in the commit, and
@@ -505,7 +534,9 @@ fn check() -> Result<(), String> {
             match scenario.measure {
                 Measure::NewProcess => engine.first_run(sys::now()).map(drop)?,
                 // Bare V8 to its result has made the isolate of the second run before.
-                Measure::RunAfterPause => engine.samples(2).map(drop)?,
+                Measure::RunAfterPause | Measure::NewTenantAfterPause => {
+                    engine.samples(2).map(drop)?
+                }
                 // A known program starts from what V8 compiled in the third run at the latest.
                 _ if scenario.is_known => engine.samples(4).map(drop)?,
                 _ => engine.samples(1).map(drop)?,
@@ -526,6 +557,146 @@ fn check() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_needs_at_least_one_name_and_every_name_must_match() {
+        for args in [
+            &["only"][..],
+            &["only", ""],
+            &["only", "host-call", "host-calls"],
+            &["only", "try", "empty"],
+            &["try", "host-calls"],
+        ] {
+            let error = selection(args).err().unwrap();
+            assert!(error.contains("scenario"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn only_runs_the_named_scenarios_once_each_in_suite_order() {
+        let args = [
+            "only",
+            "host-call-full-heap",
+            "empty",
+            "host-call",
+            "agent-turn-after-pause",
+            "empty",
+        ];
+        let run = selection(&args).unwrap();
+        assert!(run.strict);
+        let ids: Vec<_> = run.scenarios.iter().map(|one| one.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "empty",
+                "agent-turn-after-pause",
+                "host-call",
+                "host-call-full-heap"
+            ]
+        );
+        let trial = selection(&["try", "host-call"]).unwrap();
+        assert!(!trial.strict);
+        assert_eq!(trial.scenarios.len(), 1);
+        assert_eq!(trial.scenarios[0].id, "host-call");
+    }
+
+    #[test]
+    fn show_keeps_the_selection_even_for_a_scenario_in_the_default_suite() {
+        let args = ["only", "empty"];
+        let run = selection(&args).unwrap();
+        let example = fs::read_to_string(format!("src/format-{FORMAT}.json")).unwrap();
+        let mut report = Report::parse(&example).unwrap();
+        let measured = &mut report.builds[0].scenarios[0];
+        assert_eq!(measured.id, run.scenarios[0].id);
+        measured.title = heading(&args, &run.scenarios[0]);
+        let text = serde_json::to_string(&report).unwrap();
+        let shown = Report::parse(&text).unwrap().to_string();
+        assert!(shown.contains("selected scenario empty: fresh isolate, empty program"));
+        assert!(shown.contains("[NOT VALID]"));
+    }
+
+    #[test]
+    fn show_keeps_each_selected_scenarios_own_controls() {
+        let args = [
+            "only",
+            "agent-turn-after-pause",
+            "host-call",
+            "host-call-full-heap",
+        ];
+        let run = selection(&args).unwrap();
+        let example = || Report::parse(include_str!("format-6.json")).unwrap();
+        let mut report = example();
+        let measured = &mut report.builds[0].scenarios;
+        measured.clear();
+        for scenario in run.scenarios {
+            let mut entry = example().builds[0].scenarios.pop().unwrap();
+            entry.title = heading(&args, &scenario);
+            entry.id = scenario.id;
+            // Only the full-heap scenario fails its Node control.
+            if entry.id == "host-call-full-heap" {
+                let again = entry
+                    .sides
+                    .iter_mut()
+                    .find(|s| s.name == driver::RESULT_AGAIN.name)
+                    .unwrap();
+                again.launches.fill(7e6);
+            }
+            measured.push(entry);
+        }
+        let saved = serde_json::to_string(&report).unwrap();
+        let shown = Report::parse(&saved).unwrap().to_string();
+        let sections: Vec<_> = shown.split("selected scenario ").skip(1).collect();
+        assert_eq!(sections.len(), 3, "{shown}");
+        for (section, id) in sections.iter().zip(&args[1..]) {
+            assert!(section.starts_with(&format!("{id}: ")), "{shown}");
+            assert!(
+                section.contains("overhead +1.000 ms (1.20x), spread 0.010 ms"),
+                "{shown}"
+            );
+            if *id == "host-call-full-heap" {
+                assert!(
+                    section.contains("no result: bare V8 to its result measured twice"),
+                    "{shown}"
+                );
+                assert!(!section.contains("isotape from Node"), "{shown}");
+            } else {
+                assert!(
+                    section.contains("overhead +2.000 ms (1.50x), spread 0.200 ms"),
+                    "{shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neither_default_suite_includes_the_long_host_calls() {
+        for (args, strict) in [(&[][..], true), (&["try"][..], false)] {
+            let run = selection(args).unwrap();
+            assert_eq!(run.strict, strict);
+            assert_eq!(run.scenarios.len(), 13);
+            assert!(
+                run.scenarios
+                    .iter()
+                    .any(|one| one.id == "agent-turn-after-pause")
+            );
+            assert!(run.scenarios.iter().any(|one| one.id == "empty"));
+            for id in ["host-call", "host-call-full-heap"] {
+                assert!(!run.scenarios.iter().any(|one| one.id == id));
+            }
+        }
+    }
+
+    #[test]
+    fn the_rebuilt_harness_gets_the_selection_verbatim() {
+        let args = [
+            "only",
+            "host-call-full-heap",
+            "agent-turn-after-pause",
+            "host-call",
+        ];
+        let command = rebuilt(Path::new("isotape-bench"), "commit", &args);
+        assert!(command.get_args().eq(args.map(std::ffi::OsStr::new)));
+    }
 
     /// A new directory, gone again with all that is in it when the test ends.
     pub struct Scratch(pub PathBuf);

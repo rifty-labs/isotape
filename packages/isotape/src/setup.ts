@@ -139,7 +139,7 @@ export class Setup implements ChildOwner {
           case "process-memory":
           case "process-memory-of-all":
             return [
-              "The process of the setup held too much working memory, machine code or memory in all, and none of its `limits` is the reason. " +
+              "The process of the setup held too much working memory, machine code, memory in all or addresses for it, and none of its `limits` is the reason. " +
                 "Let the setup do less at once.",
             ];
           case "cpu":

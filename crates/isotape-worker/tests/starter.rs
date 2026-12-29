@@ -28,6 +28,10 @@ const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
 /// pipe is full, and waits then: closing descriptor 0 does not end it.
 const YES: &str = "/usr/bin/yes";
 
+#[cfg(target_os = "linux")]
+#[path = "starter/groups.rs"]
+mod groups;
+
 /// macOS cannot do it in one step. There a starter of another test may get a copy, which closes it at once.
 #[cfg(target_os = "linux")]
 const CLOSES_IN_CHILDREN: libc::c_int = libc::MSG_CMSG_CLOEXEC;
@@ -47,6 +51,8 @@ struct Starter {
     text: Vec<u8>,
     /// What it has said about the memory there is.
     total: Option<u64>,
+    /// Why it can give workers no groups, if it was told to. In most places where these tests run nobody lets it.
+    no_groups: Option<String>,
     /// Arrived, and the line about them not yet read.
     descriptors: Vec<OwnedFd>,
 }
@@ -59,6 +65,11 @@ struct Worker {
 impl Starter {
     fn new(program: &str) -> Self {
         Self::with(program, &[])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_groups(program: &str) -> Self {
+        Self::with(program, &["--groups"])
     }
 
     fn with(program: &str, options: &[&str]) -> Self {
@@ -118,6 +129,7 @@ impl Starter {
             socket: Some(socket),
             text: Vec::new(),
             total: None,
+            no_groups: None,
             descriptors: Vec::new(),
         }
     }
@@ -170,7 +182,7 @@ impl Starter {
         self.orders.as_mut().unwrap().write_all(&order).unwrap();
     }
 
-    /// The next line, but for that about all memory. Empty if the starter closed the socket.
+    /// The next line, but for those about all memory and about groups. Empty if the starter closed the socket.
     fn line(&mut self) -> String {
         loop {
             if let Some(end) = self.text.iter().position(|&byte| byte == b'\n') {
@@ -178,6 +190,11 @@ impl Starter {
                 if let Some(total) = line.strip_prefix(r#"{"total":"#) {
                     let total = total.trim_end().strip_suffix('}').unwrap().parse();
                     assert_eq!(self.total.replace(total.unwrap()), None, "it is said once");
+                    continue;
+                }
+                if let Some(why) = line.strip_prefix(r#"{"gap":"groups","why":""#) {
+                    let why = why.trim_end().strip_suffix(r#""}"#).unwrap().to_owned();
+                    assert_eq!(self.no_groups.replace(why), None, "it is said once");
                     continue;
                 }
                 return line.trim_end().into();
@@ -454,6 +471,14 @@ fn script(name: &str, text: &str) -> String {
     path.to_str().unwrap().into()
 }
 
+/// What a script that waits for a line does before that. On macOS the rules of the sandbox come first, behind their length. `dd`
+/// takes no byte more than it should.
+#[cfg(target_os = "macos")]
+const AFTER_THE_RULES: &str = "size=$(/bin/dd bs=1 count=4 2>/dev/null | /usr/bin/od -An -t u4)
+/bin/dd bs=1 count=$((size)) of=/dev/null 2>/dev/null\n";
+#[cfg(target_os = "linux")]
+const AFTER_THE_RULES: &str = "";
+
 #[test]
 fn a_worker_speaks_over_its_pipes_and_ends_when_they_close() {
     let mut starter = Starter::new(WORKER);
@@ -690,12 +715,20 @@ fn refuse_the_lock_of_a_worker() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 /// This call is an error from now on if the argument at this place is this number.
 fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
-    let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    answer_with(refused, call, place, true, number)
+}
+
+/// `how`: what the system does then. `is`: whether the argument is this number, or any other.
+#[cfg(target_os = "linux")]
+fn answer_with(how: u32, call: libc::c_long, place: u32, is: bool, number: u32) -> io::Result<()> {
+    let jump = |code: u32, if_so: u8, if_not: u8, value: u32| libc::sock_filter {
         code: code as u16,
-        jt: 0,
-        jf: jump_else,
+        jt: if_so,
+        jf: if_not,
         k: value,
     };
+    let step = |code: u32, if_not: u8, value: u32| jump(code, 0, if_not, value);
     let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
     let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
     let answer = libc::BPF_RET | libc::BPF_K;
@@ -704,8 +737,8 @@ fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
         step(load, 0, 0),
         step(equal, 3, call as u32),
         step(load, 0, 16 + 8 * place),
-        step(equal, 1, number),
-        step(answer, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        jump(equal, u8::from(!is), u8::from(is), number),
+        step(answer, 0, how),
         step(answer, 0, libc::SECCOMP_RET_ALLOW),
     ];
     let program = libc::sock_fprog {
@@ -1007,7 +1040,10 @@ os.read(0, 1)
 '"#;
     let cases = [("takes-memory", plain), ("hides-memory", hides)];
     for (name, takes) in cases {
-        let script = script(name, &format!("read line || exit\n{takes}"));
+        let script = script(
+            name,
+            &format!("{AFTER_THE_RULES}read line || exit\n{takes}"),
+        );
         let mut starter = Starter::with(&script, &["180", level.file()]);
         let stays = starter.start(1);
         // The first one has little, and is left alone at each level.
@@ -1049,7 +1085,10 @@ for _ in range(int(sys.argv[1]) - 1):
 os.write(1, b"up\n")
 os.read(0, 1)
 ' "$count""#;
-    let script = script("makes-threads", makes_threads);
+    let script = script(
+        "makes-threads",
+        &format!("{AFTER_THE_RULES}{makes_threads}"),
+    );
     let mut starter = Starter::new(&script);
     // 128, and 4 for its one run.
     let mut stays = starter.start(1);
@@ -1195,7 +1234,7 @@ ctypes.CDLL(None).syscall(SYS_exit, 0)
 #[test]
 fn a_worker_that_ended_by_itself_when_it_was_to_be_killed_did_not_end_for_its_memory() {
     let level = Level::new("just-over");
-    let script = script("just-ends", "read line\nexit 7");
+    let script = script("just-ends", &format!("{AFTER_THE_RULES}read line\nexit 7"));
     let mut starter = Starter::with(&script, &["0", level.file()]);
     let mut worker = starter.start(1);
     let mut asked = level.asked();
@@ -1211,7 +1250,10 @@ fn a_worker_that_ended_by_itself_when_it_was_to_be_killed_did_not_end_for_its_me
 #[test]
 fn a_worker_that_had_ended_by_itself_did_not_end_for_its_memory() {
     let level = Level::new("over");
-    let script = script("ends-by-itself", "read line\nexit 7");
+    let script = script(
+        "ends-by-itself",
+        &format!("{AFTER_THE_RULES}read line\nexit 7"),
+    );
     // Any memory is too much.
     let mut starter = Starter::with(&script, &["0", level.file()]);
     let mut worker = starter.start_without_answers(1);
@@ -1353,6 +1395,131 @@ fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
     }
 }
 
+/// Whether the worker was told that its programs have the same turn on a processor as the service.
+#[cfg(target_os = "linux")]
+fn has_the_same_turn(worker: &Worker) -> bool {
+    let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
+    line.split('\0').any(|word| word == "--same-turn")
+}
+
+/// A container may refuse the call, and a systemd unit may end whoever makes it. Programs then have the same turn on a processor as
+/// the service, which hears of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let ends = "a rule for system calls ends each process that makes this one (SIGSYS)";
+    let kills = libc::SECCOMP_RET_KILL_PROCESS;
+    let says_so = Some("Operation not permitted (os error 1)");
+    // The second argument is the thread, 0 for the one that asks. V8's threads are lowered by another one.
+    for (rule, why) in [
+        (None, None),
+        (Some((refused, 0, true)), says_so),
+        (Some((kills, 0, true)), Some(ends)),
+        (Some((refused, 1, false)), says_so),
+        (Some((kills, 1, false)), Some(ends)),
+    ] {
+        let before = move || match rule {
+            None => Ok(()),
+            Some((how, place, is)) => answer_with(how, libc::SYS_setpriority, place, is, 0),
+        };
+        let mut starter = Starter::under(before, WORKER, WORKER, &[]);
+        if let Some(why) = why {
+            let line = format!(r#"{{"gap":"priority","why":"{why}"}}"#);
+            assert_eq!(starter.line(), line);
+        }
+        // Both live until the end: of one that ends the starter would speak between the lines that are expected here.
+        for worker in &mut [starter.start(1), starter.start(2)] {
+            worker.greets();
+            assert_eq!(has_the_same_turn(worker), why.is_some());
+        }
+    }
+}
+
+/// The kernel cuts the name of a process after 15 bytes, here in the middle of a letter, and shows it so in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn programs_give_way_whatever_the_name_of_the_starter_and_the_worker() {
+    let (folder, id) = (env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    let name = format!("{folder}/worker-€€€-{id}");
+    let _ = fs::remove_file(&name);
+    std::os::unix::fs::symlink(WORKER, &name).unwrap();
+    for (program, worker) in [(WORKER, &name[..]), (&name[..], WORKER)] {
+        let mut starter = Starter::of(program, worker, &[]);
+        let mut worker = starter.start(1);
+        worker.greets();
+        assert!(!has_the_same_turn(&worker));
+    }
+    fs::remove_file(&name).unwrap();
+}
+
+/// The first start tries then whether programs can give way, and says nothing of it if there is still no room.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_starter_without_room_at_first_finds_out_later_whether_programs_can_give_way() {
+    // SAFETY: has no requirement.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("the system has no such bound for root");
+        return;
+    }
+    let mut own = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the call fills `own`.
+    let asked = unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &raw mut own) };
+    assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+    let before = move || {
+        let none = libc::rlimit { rlim_cur: 0, ..own };
+        // SAFETY: the call reads `none`.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut starter = Starter::under(before, WORKER, WORKER, &[]);
+    starter.order(START, 1);
+    starter.order(KILL, 1);
+    assert_eq!(
+        starter.line(),
+        format!(r#"{{"refused":1,"error":{NO_ROOM}}}"#)
+    );
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    starter.allow_tasks(own.rlim_cur);
+    let mut worker = starter.start(2);
+    worker.greets();
+    assert!(!has_the_same_turn(&worker));
+}
+
+/// Threads have other numbers in that `/proc`, which could be those of other processes. So nobody goes by them.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_hears_that_programs_cannot_give_way_with_the_proc_of_another_process_namespace() {
+    let apart = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/apart.sh");
+    let can = Command::new("unshare")
+        .args(["--user", "--pid", "--fork", "true"])
+        .status();
+    if !can.is_ok_and(|status| status.success()) {
+        assert!(std::env::var_os("ISOTAPE_TEST_APART").is_none());
+        println!("nobody may make a process namespace here");
+        return;
+    }
+    let mut starter = Starter::of(apart, WORKER, &[]);
+    let line = loop {
+        // Others come first: it cannot look at its workers there either.
+        let line = starter.line();
+        if line.contains(r#""gap":"priority""#) {
+            break line;
+        }
+        assert!(line.contains(r#""gap":"#), "{line}");
+    };
+    assert!(
+        line.contains("/proc is that of another process namespace"),
+        "{line}"
+    );
+    starter.start(1).greets();
+}
+
 /// Of a program that nobody may read, such as this copy, the system gives the files in `/proc` to root.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1415,6 +1582,44 @@ fn no_worker_is_used_if_nobody_shows_that_the_sandbox_works() {
     assert!(starter.line().contains("could not start: No such file"));
 }
 
+/// They are made once. What was tried out is what the workers have, and a worker has them before anything of the service.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_and_every_worker_get_the_same_rules_first() {
+    let level = Level::new("rules");
+    let file = |name| std::env::temp_dir().join(format!("isotape-{name}-{}", std::process::id()));
+    let (heard, told) = (file("heard"), file("told"));
+    let checker = script(
+        "checker-hears",
+        &format!(
+            "echo \"$@\" > '{}'; /bin/cat > '{}'; echo yes",
+            told.display(),
+            heard.display()
+        ),
+    );
+    let worker = script("says-it-back", "exec /bin/cat");
+    let mut starter = Starter::with(&worker, &["400", level.file(), &checker]);
+    let mut rules = Vec::new();
+    isotape_sandbox::Rules::make().send(&mut rules).unwrap();
+    for (number, what) in [(1, 1), (2, 2), (3, 3)] {
+        starter.order(what, number);
+        let mut worker = starter.started(number);
+        worker.waiting("stdin").write_all(b"hello").unwrap();
+        drop(worker.pipes.remove("stdin"));
+        let mut said = Vec::new();
+        worker.waiting("stdout").read_to_end(&mut said).unwrap();
+        assert_eq!(said, [&rules[..], b"hello"].concat());
+        let ended = format!(r#"{{"ended":{number},"code":0,"signal":null}}"#);
+        assert_eq!(starter.line(), ended);
+    }
+    assert_eq!(fs::read(&heard).unwrap(), rules);
+    // Without the option it would try out rules of its own, and say yes to those that no worker has.
+    assert_eq!(fs::read_to_string(&told).unwrap(), "check --rules\n");
+    for file in [checker.into(), worker.into(), heard, told] {
+        fs::remove_file(file).unwrap();
+    }
+}
+
 /// The real checker, where a lock cannot work: inside another sandbox.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1428,6 +1633,24 @@ fn the_checker_says_why_the_sandbox_does_not_work() {
     let all = "(version 1)(allow default)";
     let said = check("/usr/bin/sandbox-exec", &["-p", all, WORKER, "check"]);
     assert!(said.contains("in a sandbox already"), "{said}");
+}
+
+/// The proof is about the rules that the workers have. These are of the right form, but no rules.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_checker_tries_out_the_rules_that_it_was_sent() {
+    let mut checker = Command::new(WORKER)
+        .args(["check", "--rules"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let none = [&500_u32.to_le_bytes()[..], &[0; 500]].concat();
+    checker.stdin.take().unwrap().write_all(&none).unwrap();
+    let said = checker.wait_with_output().unwrap();
+    assert!(said.status.success(), "{said:?}");
+    let said = String::from_utf8(said.stdout).unwrap();
+    assert!(said.contains("macOS refused the rules"), "{said}");
 }
 
 /// Then nobody knows whether the sandbox works, and that is not the fault of the sandbox: the next order may find room. Once it

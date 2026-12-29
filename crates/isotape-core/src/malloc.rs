@@ -14,8 +14,11 @@
 //! some, by their address, and count each as `GRAIN` bytes, so that on average the sum is right. A
 //! program cannot choose which: it neither sees addresses nor knows [`SECRET`]. Those that count are
 //! in a [table](Table), and a block that is freed and not in there was not counted. So that the many
-//! others cost little, a filter in front of the table knows most of them, and the size of a small
+//! others cost little, two filters in front of the table know most of them, and the size of a small
 //! block comes from [a list](Sizes). They write nothing that another thread reads.
+//!
+//! What counts is all that a block takes, and that is more than the room in it: see [`source::takes`]. Of the smallest it is four times
+//! as much.
 //!
 //! **Two marks.** Past [`STOP_AT`] the watchdog stops the program, like one whose time is over.
 //! While V8 compiles, it does not look whether it should stop. If it goes on past [`LOSE_AT`],
@@ -25,7 +28,14 @@
 //! **What stays when a program is gone** are tables of V8 for the whole process. They are on nobody's account then,
 //! so they add up, and when it is too much the process is replaced: see [`too_much_left`]. But a table that grows
 //! is copied into a new block, and all of that is charged to the program that adds the one entry too many, until it is
-//! gone. That can be 100 MiB and more, and nothing of ours bounds it. The next one that needs much itself can be stopped for it.
+//! gone. That can be 100 MiB and more. The next one that needs much itself can be stopped for it. For the largest of them there is
+//! a bound: see [`ROOM_FOR_NOTES`].
+//!
+//! **The C++ halves of objects,** such as those of `Temporal`, are in pages of their own, see [`cpp_heap`]. They are in the same
+//! table, and count for what one program may have. V8 frees nothing there before a full collection, and what it holds does not say how
+//! much of it is garbage. So no program is stopped for these [before it was asked to collect](Account::has_to_collect). For what all
+//! programs may have together they do not count: nobody could say then whose garbage has to go first, or how long the others wait for
+//! it. There the bound of the [process](crate::process) sees them.
 //!
 //! What V8 allocates on its own threads belongs to nobody and is not counted. Nor is what it takes to
 //! make an isolate and load its snapshot: that is before the program, and for a very large snapshot
@@ -46,7 +56,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering, fence,
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
@@ -57,7 +67,8 @@ use crate::choose::{self, Holds};
 use crate::code::Code;
 use crate::isolate::AtWork;
 use crate::outcome::Limit;
-use crate::{counts, engine, isolate, process, watchdog};
+use crate::wasm_places::Mine;
+use crate::{addresses, counts, cpp_heap, engine, isolate, process, watchdog};
 
 // Where the calls come from, and `size` of a block.
 #[cfg(not(feature = "ptrcomp"))]
@@ -80,6 +91,18 @@ const STOP_AT: usize = 256 * MIB;
 /// [`SMALL_MORE`] later: see [`Account::may_go_on_to`]. The distance to `STOP_AT` lets a compilation end that is nearly done.
 const LOSE_AT: usize = 512 * MIB;
 
+/// What was left after the last collection, divided by this, is what a program has to grow by before it is asked for another one that
+/// it needs to go on. So it can be past [`STOP_AT`] by 16 MiB.
+const PART: usize = 16;
+
+/// The same for one whose collections [can take long](crate::garbage::Garbage::may_take_long), so it can be past [`STOP_AT`] by
+/// 128 MiB. Else a program that lives close to the bound collects most of the time, and is lost if it is told to stop then.
+const PART_IF_SLOW: usize = 2;
+
+/// What V8 may take at most in one step that it cannot be stopped in, if the program has heard before it that it has to collect. One that
+/// comes out of another such step can stand higher.
+pub(crate) const MOST_IN_ONE_STEP: usize = LOSE_AT - STOP_AT - STOP_AT / PART_IF_SLOW;
+
 /// Smaller blocks are asked for more often while V8 holds a lock that others need, and a lost thread
 /// keeps it. So they may go on for [`SMALL_MORE`], in which most programs ask for a large one.
 ///
@@ -92,14 +115,32 @@ const LARGE: usize = 8 * 1024;
 const SMALL_MORE: usize = 64 * MIB;
 
 /// The most that V8 needs to make one WebAssembly instance, whatever is in it. The program can hold all that it can have elsewhere when V8
-/// comes to it, so inside of that call its bound is as much higher. We know no way to more than about 155 MiB on x64. On top we count on
-/// 107 for a table of the whole process that has to grow just then, and 6 for V8's copy of the imports: see the test
-/// `the_most_expensive_instance_we_know_fits`, which holds all of it on ARM too. A limit that stays: the 107 are no bound, nothing of ours
-/// sets one. So a program can still be lost in there, and others of the process may then not get the time to finish.
+/// comes to it, so inside of that call its bound is as much higher. On top of what the instance needs itself there are [`ROOM_FOR_NOTES`],
+/// if that table has to grow just then: see the test `the_most_expensive_instance_we_know_fits`, which holds both on ARM too.
 ///
 /// While V8 compiles a piece of code for a type it takes much more for a moment, 324 MiB for the worst we know. A program can be lost there, but V8
 /// holds no lock then.
 pub(crate) const MOST_OF_AN_INSTANCE: usize = 320 * MIB;
+
+/// V8 remembers for each function that an instance imports which code calls it, in one table for the whole process, and never forgets a
+/// note. The program that adds the one too many pays for the whole new table. So this is how large that can get.
+pub(crate) const ROOM_FOR_NOTES: usize = 128 * MIB;
+
+/// A full table is copied into one with a prime number of places next to twice as many, 8 bytes each. With so many notes it is still
+/// some way below the room there is.
+pub(crate) const NOTES_THAT_FIT: usize = ROOM_FOR_NOTES / 16;
+
+/// What stays of a note when its program is gone, at the least. It is some 110 bytes: see the test `a_note_for_an_import_stays`. If a program
+/// that runs imports the same again, up to half of them are its own for as long as it runs. That costs it one of its imports, which adds no note
+/// then.
+pub(crate) const NOTE: usize = 80;
+
+/// When ended programs have left more than this, nothing begins any more in the process, not even what it has accepted. So those that run
+/// are the last to add notes, and each only [so many](crate::wasm::MAX_IMPORTS).
+const NOTHING_BEGINS_AT: isize = MOST_LEFT + 64 * MIB as isize;
+
+/// The most notes of ended programs in a process in which something can still begin.
+pub(crate) const MOST_NOTES_LEFT: usize = NOTHING_BEGINS_AT.cast_unsigned() / NOTE;
 
 /// A program that is in `Atomics.wait` gets a block of this size also past its bound. V8 takes it under a
 /// lock that it needs to stop any program, so nobody may be lost there.
@@ -134,13 +175,24 @@ static LEFT: AtomicIsize = AtomicIsize::new(0);
 static LEFT_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
 /// As much as one program may hold. V8 remembers which wrapper it made for an import, and never forgets it: a
-/// program can leave 170 MiB of that in two seconds.
+/// program can leave some 7 MiB of that in a moment, see [`MAX_IMPORTS`](crate::wasm::MAX_IMPORTS).
 const MOST_LEFT: isize = STOP_AT as isize;
 
-/// Whether the process has to be replaced for what programs left. Says so once.
-pub(crate) fn too_much_left() -> bool {
+/// Whether the process has to be replaced for what programs left.
+pub(crate) fn is_too_much_left() -> bool {
+    LEFT.load(Ordering::Relaxed) > MOST_LEFT
+}
+
+/// The same, but says so once. Also if `nothing_begins`, however much is left by now.
+pub(crate) fn too_much_left(nothing_begins: bool) -> bool {
     static SAID: AtomicBool = AtomicBool::new(false);
-    LEFT.load(Ordering::Relaxed) > MOST_LEFT && !SAID.swap(true, Ordering::Relaxed)
+    (nothing_begins || is_too_much_left()) && !SAID.swap(true, Ordering::Relaxed)
+}
+
+/// Whether they have left so much that nothing may begin any more. Only the end of a program adds to it. The process has been
+/// [worn out](too_much_left) before, or is now.
+pub(crate) fn nothing_may_begin() -> bool {
+    LEFT.load(Ordering::Relaxed) > NOTHING_BEGINS_AT
 }
 
 /// The tenant whose programs have left the most, those that are gone all together. `None` if nothing is left.
@@ -157,16 +209,20 @@ fn left_by_tenant() -> HashMap<u32, usize> {
     uncounted(|| {
         let mut tenants = HashMap::new();
         // Has room for a whole shard: nothing may be allocated under its lock.
-        let mut found = Vec::with_capacity(SLOTS);
-        for shard in &TABLE.shards {
-            shard.with(|entries| {
-                for entry in entries.slots.iter().filter(|entry| entry.address != 0) {
+        let mut found = Vec::with_capacity(FEW + SLOTS);
+        for shard in 0..SHARDS {
+            TABLE.with(shard, |few, entries| {
+                let all = few.iter().chain(&entries.slots);
+                for entry in all.filter(|entry| entry.address != 0) {
                     // SAFETY: the entry holds a count of its account, and goes only under this lock.
                     let account = unsafe { &*entry.owner };
                     if account.is_closed() {
                         // Not freed yet: `freed` takes the entry out before that.
+                        if cpp_heap::is_inside(entry.address) {
+                            continue;
+                        }
                         let size = source::size(ptr::with_exposed_provenance_mut(entry.address));
-                        found.push((account.tenant, weight(scatter(entry.address), size)));
+                        found.push((account.tenant, weight_of(entry.address, size)));
                     }
                 }
             });
@@ -201,6 +257,15 @@ pub(crate) struct Account {
     held: AtomicUsize,
     /// The part of `held` that is machine code of WebAssembly. Only the thread of the program uses it.
     code: AtomicUsize,
+    /// Bytes in pages for C++ halves. No part of `held`.
+    pages: AtomicUsize,
+    /// [All of it](Self::working) after the last collection it was asked for, or less if V8 has closed pages since. What it gives
+    /// back to `malloc` does not lower it: that would be one write more for each block.
+    left: AtomicUsize,
+    /// Whether its collections can take long, as of the last one it was asked for.
+    is_slow: AtomicBool,
+    /// Whether it has to collect to go on.
+    wants: AtomicBool,
     /// The machine code of its JavaScript, which is no part of `held`.
     pub(crate) javascript: Code,
     /// Why its program has to stop, one of these. The first reason stays.
@@ -209,6 +274,8 @@ pub(crate) struct Account {
     stage: AtomicU8,
     /// Its buffers, once it has an isolate.
     buffers: OnceLock<Arc<Budget>>,
+    /// Of V8's table of WebAssembly functions.
+    pub(crate) table: Mine,
     /// The programs of the process may be of several tenants.
     is_among_strangers: bool,
     /// See [`lets_begin_a_module`](Self::lets_begin_a_module): the function of V8, and how much the program may hold in it.
@@ -275,6 +342,7 @@ impl Account {
 
     /// It is gone, with all that it had.
     pub(crate) fn isolate_goes(&self) {
+        self.table.go(self.tenant);
         let before = self.stage.fetch_and(!IS_HERE, Ordering::Relaxed);
         process::one_is_gone(before & HAS_ENDED != 0);
     }
@@ -342,7 +410,7 @@ impl Account {
         !self.held.load(Ordering::Relaxed).is_multiple_of(2)
     }
 
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed) / 2
     }
 
@@ -351,9 +419,91 @@ impl Account {
         let held = self.held.fetch_add(bytes * 2, Ordering::Relaxed) / 2 + bytes;
         let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes + left();
         let is_new = held > STOP_AT && self.set_over(OVER_ITS_OWN);
+        if held <= STOP_AT && self.has_to_collect(held) {
+            watchdog::news();
+        }
         // The watchdog comes back by itself as long as there is too much in all.
         if is_new || total > PROCESS_STOP_AT && total - bytes <= PROCESS_STOP_AT {
             watchdog::wake();
+        }
+        addresses::say_if_new();
+    }
+
+    /// All of its working memory: what it holds of `malloc`, and pages for C++ halves.
+    pub(crate) fn working(&self) -> usize {
+        self.held() + self.pages.load(Ordering::Relaxed)
+    }
+
+    /// For one that holds no more than [`STOP_AT`] of `malloc`. Whether it is past that with its pages for C++ halves, and nobody knew.
+    ///
+    /// All in these can be garbage, also what has outlived the last collection: it can have been dropped since. But if it has not grown
+    /// since then, another one is no use.
+    fn has_to_collect(&self, held: usize) -> bool {
+        let working = held + self.pages.load(Ordering::Relaxed);
+        if working <= STOP_AT {
+            return false;
+        }
+        let left = self.left.load(Ordering::Relaxed);
+        let part = if self.is_slow.load(Ordering::Relaxed) {
+            PART_IF_SLOW
+        } else {
+            PART
+        };
+        if working.saturating_sub(left) < left / part {
+            return false;
+        }
+        // See `wants`: one of the two threads sees what the other has written.
+        fence(Ordering::SeqCst);
+        !self.wants.load(Ordering::Relaxed) && !self.wants.swap(true, Ordering::Relaxed)
+    }
+
+    /// V8 has opened a page for C++ halves. On the thread of the program.
+    fn add_page(&self, bytes: usize) {
+        self.pages.fetch_add(bytes, Ordering::Relaxed);
+        if self.has_to_collect(self.held()) {
+            watchdog::news();
+        }
+    }
+
+    fn take_page_off(&self, bytes: usize) {
+        self.pages.fetch_sub(bytes, Ordering::Relaxed);
+        self.left.fetch_min(self.working(), Ordering::Relaxed);
+    }
+
+    /// For tests.
+    #[cfg(all(test, feature = "ptrcomp", target_os = "linux"))]
+    pub(crate) fn in_pages(&self) -> usize {
+        self.pages.load(Ordering::Relaxed)
+    }
+
+    /// Whether it [has to collect](Self::has_to_collect), however long that takes: else it would have to stop. Not any more once it
+    /// has given back enough itself, such as what `JSON.stringify` worked with.
+    pub(crate) fn wants(&self) -> bool {
+        if !self.wants.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.working() > STOP_AT {
+            return true;
+        }
+        self.wants.store(false, Ordering::Relaxed);
+        // The program can have passed it again meanwhile, and have found that this was said already.
+        fence(Ordering::SeqCst);
+        let still = self.working() > STOP_AT;
+        if still {
+            self.wants.store(true, Ordering::Relaxed);
+        }
+        still
+    }
+
+    /// It has collected all, twice in a row. V8 frees what the first one finds before it begins the second. What is still there
+    /// counts like all else. On the thread of the program.
+    pub(crate) fn has_collected(&self, may_take_long: bool) {
+        self.is_slow.store(may_take_long, Ordering::Relaxed);
+        let working = self.working();
+        self.left.store(working, Ordering::Relaxed);
+        self.wants.store(false, Ordering::Relaxed);
+        if working > STOP_AT {
+            self.stop();
         }
     }
 
@@ -383,7 +533,7 @@ impl Account {
     /// Whether the program may have a block of `size` bytes more.
     pub(crate) fn has_room(&self, size: usize) -> bool {
         let more = if size < LARGE { SMALL_MORE } else { 0 };
-        let holds = self.held().saturating_add(size);
+        let holds = self.working().saturating_add(size);
         let all = || held_and_left().saturating_add(size);
         holds <= LOSE_AT + more && (!self.is_over() || all() <= PROCESS_LOSE_AT + more)
             || holds <= self.may_go_on_to()
@@ -399,7 +549,10 @@ impl Account {
     /// All together can pass [`PROCESS_LOSE_AT`] by what those have that are in such a call at one time, or in a collection: each up
     /// to its own bound. For that there is the bound of the [process](crate::process), as for programs that are not over yet.
     pub(crate) fn lets_begin_a_module(&self, needs: usize) {
-        let up_to = self.held().saturating_add(needs).saturating_add(SMALL_MORE);
+        let up_to = self
+            .working()
+            .saturating_add(needs)
+            .saturating_add(SMALL_MORE);
         self.module_up_to.store(up_to, Ordering::Relaxed);
         self.module.store(isolate::called_here(), Ordering::Relaxed);
     }
@@ -453,7 +606,18 @@ pub(crate) fn held_by_all() -> usize {
 /// For tests: does `body` as a program that is lost at the next block it asks for, however small.
 #[cfg(test)]
 pub(crate) fn without_room<R>(account: &Arc<Account>, body: impl FnOnce() -> R) -> R {
-    holding(account, LOSE_AT + SMALL_MORE, || {
+    without_room_past(account, LOSE_AT + SMALL_MORE, body)
+}
+
+/// For tests: the same for blocks of [`LARGE`] bytes and more, but it still gets small ones.
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) fn without_room_for_large<R>(account: &Arc<Account>, body: impl FnOnce() -> R) -> R {
+    without_room_past(account, LOSE_AT, body)
+}
+
+#[cfg(test)]
+fn without_room_past<R>(account: &Arc<Account>, bytes: usize, body: impl FnOnce() -> R) -> R {
+    holding(account, bytes, || {
         let before = owner::set(Arc::as_ptr(account));
         let result = body();
         owner::set(before);
@@ -474,6 +638,12 @@ pub(crate) fn holding<R>(account: &Account, bytes: usize, body: impl FnOnce() ->
 #[cfg(test)]
 pub(crate) fn pretend_left(bytes: usize) {
     LEFT.fetch_add(bytes.cast_signed(), Ordering::Relaxed);
+}
+
+/// For tests: so much of what programs have left was only [`hold`].
+#[cfg(test)]
+pub(crate) fn pretend_gone(bytes: usize) {
+    LEFT.fetch_sub(bytes.cast_signed(), Ordering::Relaxed);
 }
 
 /// For tests: does `body` while programs that are not there hold `bytes`.
@@ -766,6 +936,19 @@ pub(crate) fn from_here_uncounted() {
 /// ours. The program is not lost in it either, so whatever allocates under a lock of ours that others
 /// wait for belongs in here.
 ///
+/// What a program has a part in the size of, and what bounds it. Whoever takes something more in here adds a line:
+///
+/// - arguments of calls in flight, and one message being written: `value_bytes` each, and gone when it is sent (`host`, `codec`)
+/// - output: `output_bytes` for what is kept, and as much again for a line being made or the message of the end (`output`,
+///   `inspect`, `run`)
+/// - contents of `ArrayBuffer`s: `array_buffer_bytes` counts them (`allocator`)
+/// - the compiled form of a text, kept for the next run: some times the text, and a part of the bound of the process (`kept_text`)
+/// - hashes of the WebAssembly type sections seen: with the count of types, past which the process is replaced (`wasm`)
+/// - how much of V8's table of WebAssembly functions each tenant holds and has wasted: a line for each that has any (`wasm_places`)
+/// - what goes with an isolate whose program has ended: gone with it (`isolate`)
+///
+/// The rest is the service's, such as texts and states, or a few bytes under a lock.
+///
 /// Any depth of the stack will do if `body` itself takes little of it: see [`reach_ahead`].
 pub(crate) fn uncounted<R>(body: impl FnOnce() -> R) -> R {
     struct Restore(*const Account);
@@ -800,7 +983,12 @@ fn scatter_by(secret: u64, address: usize) -> u64 {
 /// Odd, and with its bits well mixed.
 const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// What a block counts for: 0 if it is not looked at.
+/// What the block at `address` counts for, with room for `size` bytes.
+fn weight_of(address: usize, size: usize) -> usize {
+    weight(scatter(address), source::takes(size))
+}
+
+/// What a block that takes `size` bytes counts for: 0 if it is not looked at.
 fn weight(scattered: u64, size: usize) -> usize {
     if size >= GRAIN {
         size
@@ -815,6 +1003,9 @@ const SHARDS: usize = 256;
 /// Per shard, three quarters of them used at most: all together have room for 6 GiB of blocks of
 /// `GRAIN` bytes.
 const SLOTS: usize = 8192;
+/// So many blocks of a shard lie in the [`Shard`] itself, close to those of the others. Behind them each block takes a page of memory
+/// for itself in most cases, which the process keeps: some 100 pages for a small program. With 7 a `Shard` has 128 bytes.
+const FEW: usize = 7;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -829,27 +1020,89 @@ const FREE: Entry = Entry {
     owner: ptr::null(),
 };
 
-/// A part of the table with a lock of its own. Not a `Mutex`: on some systems that allocates.
-struct Shard {
-    locked: AtomicBool,
-    inner: UnsafeCell<Entries>,
-}
-
 struct Entries {
     used: usize,
     slots: [Entry; SLOTS],
 }
 
-// SAFETY: `inner` is reached only through `Shard::with`, by one thread at a time. The pointers in it are
-// counted references to `Account`s, which are `Sync`.
-unsafe impl Sync for Shard {}
+/// A part of the table with a lock of its own. Not a `Mutex`: on some systems that allocates.
+///
+/// No two share a line of the processor's cache, on Apple's chips neither.
+#[repr(align(128))]
+struct Shard {
+    locked: AtomicBool,
+    /// For `few` what [`Table::filter`] is for `rest`: a byte for each place there, with the [`tag`] of its block. 0: none.
+    filter: AtomicU64,
+    few: UnsafeCell<[Entry; FEW]>,
+}
+
+const _: () = assert!(size_of::<Shard>() == 128);
 
 impl Shard {
+    /// Under the lock only.
+    fn set_tag(&self, at: usize, tag: u8) {
+        let mut tags = self.filter.load(Ordering::Relaxed).to_le_bytes();
+        tags[at] = tag;
+        self.filter
+            .store(u64::from_le_bytes(tags), Ordering::Relaxed);
+    }
+
+    fn has_tag(&self, tag: u8) -> bool {
+        const ONES: u64 = u64::from_le_bytes([1; 8]);
+        // Now a byte is 0 where the tag was. The next line is the usual way to ask whether any is: it can be wrong about which, not
+        // about whether.
+        let differs = self.filter.load(Ordering::Relaxed) ^ (ONES * u64::from(tag));
+        differs.wrapping_sub(ONES) & !differs & (ONES << 7) != 0
+    }
+}
+
+/// Which blocks belong to whom.
+struct Table {
+    /// All that a small program needs.
+    shards: [Shard; SHARDS],
+    /// So that a block that is not in the table costs one look here and one at its shard: how many entries there are in `rest`
+    /// whose search begins in this part of a shard. 0: none. [`MANY`]: any number, and it stays so.
+    ///
+    /// Both filters are written under the lock of the shard only, and read without it. A block is in the table before
+    /// `malloc` returns it, so whoever frees it does not read a 0 from before that. Until then it stays where it is.
+    filter: [[AtomicU8; PLACES]; SHARDS],
+    /// Of each shard the blocks that came when `few` was full.
+    rest: [UnsafeCell<Entries>; SHARDS],
+}
+
+// SAFETY: `few` and `rest` are reached only through `Table::with`, by one thread at a time for each shard. The pointers in them are
+// counted references to `Account`s, which are `Sync`.
+unsafe impl Sync for Table {}
+
+/// Parts of a shard that the filter tells apart.
+const PLACES: usize = 256;
+
+const MANY: u8 = u8::MAX;
+
+/// All zeros, so it takes no memory until it is used.
+static TABLE: Table = Table {
+    shards: [const {
+        Shard {
+            locked: AtomicBool::new(false),
+            filter: AtomicU64::new(0),
+            few: UnsafeCell::new([FREE; FEW]),
+        }
+    }; SHARDS],
+    filter: [const { [const { AtomicU8::new(0) }; PLACES] }; SHARDS],
+    rest: [const {
+        UnsafeCell::new(Entries {
+            used: 0,
+            slots: [FREE; SLOTS],
+        })
+    }; SHARDS],
+};
+
+impl Table {
     /// `body` must not allocate, free or panic.
-    fn with<R>(&self, body: impl FnOnce(&mut Entries) -> R) -> R {
+    fn with<R>(&self, shard: usize, body: impl FnOnce(&mut [Entry; FEW], &mut Entries) -> R) -> R {
+        let Shard { locked, few, .. } = &self.shards[shard];
         let mut tries = 0u32;
-        while self
-            .locked
+        while locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
@@ -860,50 +1113,26 @@ impl Shard {
                 std::hint::spin_loop();
             }
         }
-        // SAFETY: `locked` was false and is now true, set by us. `body` does not allocate, free or
-        // panic, so it neither comes back here nor leaves the lock behind.
-        let result = body(unsafe { &mut *self.inner.get() });
-        self.locked.store(false, Ordering::Release);
+        // SAFETY: `locked` was false and is now true, set by us, so nobody else has a reference to this one. `body` does not
+        // allocate, free or panic, so it neither comes back here nor leaves the lock behind.
+        let few = unsafe { &mut *few.get() };
+        // SAFETY: the same lock is for both.
+        let rest = unsafe { &mut *self.rest[shard].get() };
+        let result = body(few, rest);
+        locked.store(false, Ordering::Release);
         result
     }
-}
 
-/// Which blocks belong to whom.
-struct Table {
-    /// So that a block that is not in the table costs one look: how many entries there are whose search
-    /// begins in this part of a shard. 0: none. [`MANY`]: any number, and it stays so.
-    ///
-    /// Written under the lock of the shard only, and read without it. A block is in the table before
-    /// `malloc` returns it, so whoever frees it does not read a 0 from before that.
-    filter: [[AtomicU8; PLACES]; SHARDS],
-    shards: [Shard; SHARDS],
-}
-
-/// Parts of a shard that the filter tells apart.
-const PLACES: usize = 256;
-
-const MANY: u8 = u8::MAX;
-
-/// All zeros, so it takes no memory until it is used.
-static TABLE: Table = Table {
-    filter: [const { [const { AtomicU8::new(0) }; PLACES] }; SHARDS],
-    shards: [const {
-        Shard {
-            locked: AtomicBool::new(false),
-            inner: UnsafeCell::new(Entries {
-                used: 0,
-                slots: [FREE; SLOTS],
-            }),
-        }
-    }; SHARDS],
-};
-
-impl Table {
     /// Writes a block down. False if there is no room.
     fn enter(&self, entry: Entry) -> bool {
         let scattered = scatter(entry.address);
-        self.shards[shard(scattered)].with(|entries| {
-            let is_in = entries.insert(home(scattered), entry);
+        self.with(shard(scattered), |few, rest| {
+            if let Some(at) = few.iter().position(|entry| entry.address == 0) {
+                few[at] = entry;
+                self.shards[shard(scattered)].set_tag(at, tag(scattered));
+                return true;
+            }
+            let is_in = rest.insert(home(scattered), entry);
             if is_in {
                 let filter = self.filter(scattered);
                 let count = filter.load(Ordering::Relaxed);
@@ -915,20 +1144,28 @@ impl Table {
 
     /// False if a block is surely not in, which is so for most.
     fn may_have(&self, address: usize) -> bool {
-        self.filter(scatter(address)).load(Ordering::Relaxed) != 0
+        let scattered = scatter(address);
+        self.shards[shard(scattered)].has_tag(tag(scattered))
+            || self.filter(scattered).load(Ordering::Relaxed) != 0
     }
 
     /// Takes a block out. `None` if it is not in.
     fn leave(&self, address: usize) -> Option<*const Account> {
         let scattered = scatter(address);
-        self.shards[shard(scattered)].with(|entries| {
-            let owner = entries.remove(home(scattered), address)?;
+        self.with(shard(scattered), |few, rest| {
+            if let Some(at) = few.iter().position(|entry| entry.address == address) {
+                self.shards[shard(scattered)].set_tag(at, 0);
+                return Some(std::mem::replace(&mut few[at], FREE).owner);
+            }
             let filter = self.filter(scattered);
             let count = filter.load(Ordering::Relaxed);
+            if count == 0 {
+                // Without a look at `rest`: on macOS that alone takes a page.
+                return None;
+            }
+            let owner = rest.remove(home(scattered), address)?;
             if count != MANY {
-                // It is 1 at least. If it were 0 after all, it becomes `MANY`: that costs time, and denies no block.
-                // A panic would keep the lock.
-                filter.store(count.wrapping_sub(1), Ordering::Relaxed);
+                filter.store(count - 1, Ordering::Relaxed);
             }
             Some(owner)
         })
@@ -941,6 +1178,11 @@ impl Table {
 
 fn shard(scattered: u64) -> usize {
     (scattered >> 40) as usize % SHARDS
+}
+
+/// What stands for an address in [`Shard::filter`]: 1 to 255.
+fn tag(scattered: u64) -> u8 {
+    ((home(scattered) / (SLOTS / PLACES)) as u8).max(1)
 }
 
 /// Where the search for an address begins.
@@ -1013,7 +1255,7 @@ pub(crate) fn code_taken(bytes: usize) {
 pub(crate) fn would_fit(bytes: usize) -> bool {
     // SAFETY: as above.
     let account = unsafe { owner::get().as_ref() };
-    account.is_none_or(|account| account.held().saturating_add(bytes) <= STOP_AT)
+    account.is_none_or(|account| account.working().saturating_add(bytes) <= STOP_AT)
 }
 
 /// Whether a program that has come to its end can hold `bytes` more and the process is far from losing a thread for what
@@ -1037,6 +1279,9 @@ impl Sizes {
     }
 
     /// Asks the allocator that we have. Before the first program.
+    ///
+    /// Some 200 blocks are enough for both lists, not one for each number: whoever asks for more never gets a smaller block. So if one who asks for all that a
+    /// block has gets one like it, all between the two get it too.
     fn learn(&self, allocate: impl Fn(usize) -> *mut c_void) {
         let real = |asked| {
             let block = black_box(allocate(asked));
@@ -1045,12 +1290,22 @@ impl Sizes {
             unsafe { libc::free(block) };
             real
         };
-        for (step, size) in self.0.iter().enumerate() {
-            let [least, most] = [(step * 4).saturating_sub(3), step * 4].map(real);
-            // Otherwise the size does not follow from the step, or the block is no small one.
-            if least == most && most < GRAIN {
-                size.store(most as u16, Ordering::Relaxed);
+        let mut asked: usize = 0;
+        while asked < GRAIN {
+            let size = real(asked);
+            // Otherwise the size does not follow from what was asked for, or the block is no small one.
+            if (asked..GRAIN).contains(&size) && real(size) == size {
+                // The steps that lie between the two with all four of their numbers. The first has only the 0.
+                let first = if asked == 0 {
+                    0
+                } else {
+                    (asked + 3).div_ceil(4)
+                };
+                for known in self.0.iter().take(size / 4 + 1).skip(first) {
+                    known.store(size as u16, Ordering::Relaxed);
+                }
             }
+            asked = asked.max(size) + 1;
         }
     }
 
@@ -1081,32 +1336,55 @@ fn allocated(owner: *const Account, block: *mut c_void, size: impl FnOnce() -> O
         }
         None => source::size(block),
     };
-    let weight = weight(scatter(block.addr()), size);
+    let weight = weight_of(block.addr(), size);
     if weight == 0 {
         return;
     }
-    // SAFETY: `Owner` keeps the account alive while the pointer is set. This count is for the
-    // entry, `freed` gives it back.
+    // `left_by_tenant` makes a pointer of it again.
+    let address = block.expose_provenance();
+    // SAFETY: it is the owner of this thread and not null, and neither is `block`.
+    unsafe { enter(owner, address, |account| account.add(weight)) };
+}
+
+/// Writes down that what begins at `address` belongs to `owner`, and lets `count` add it there.
+///
+/// # Safety
+///
+/// `owner` is that of this thread, and neither it nor `address` is null.
+unsafe fn enter(owner: *const Account, address: usize, count: impl FnOnce(&Account)) {
+    // SAFETY: `Owner` keeps the account alive while the pointer is set, so until we return.
+    let account = unsafe { &*owner };
+    // SAFETY: as above. This count is for the entry, whoever takes that out gives it back.
     unsafe { Arc::increment_strong_count(owner) };
-    let entry = Entry {
-        // `left_by_tenant` makes a pointer of it again.
-        address: block.expose_provenance(),
-        owner,
-    };
-    let account = if TABLE.enter(entry) {
-        // SAFETY: as above.
-        unsafe { &*owner }
-    } else {
+    if !TABLE.enter(Entry { address, owner }) {
         // The table has room for more than all programs may hold, so this is one that takes small
         // blocks far past its mark, or a bug of ours. Stop it rather than lose count.
-        // SAFETY: the count taken above, which no entry holds.
+        // SAFETY: the count taken above, which no entry holds. `Owner` holds another.
         unsafe { Arc::decrement_strong_count(owner) };
-        // SAFETY: `Owner` holds another.
-        let account = unsafe { &*owner };
-        account.add(STOP_AT);
-        account
-    };
-    account.add(weight);
+        account.add(STOP_AT + 1);
+    }
+    count(account);
+}
+
+/// V8 is about to open a page for C++ halves, see [`cpp_heap`]. If a program runs on this thread, it is one of its own. Does not return if
+/// that is too much, as for a large block of `malloc`: V8 holds no lock here but one of the isolate. So one that takes little else is lost here,
+/// and not at a small block, for which there is [`SMALL_MORE`]. A limit stays, see [`LARGE`].
+pub(crate) fn page_opens(start: usize, bytes: usize) {
+    let owner = admit(bytes);
+    if owner.is_null() || start == 0 {
+        return;
+    }
+    // SAFETY: it is the owner of this thread, and neither is null.
+    unsafe { enter(owner, start, |account| account.add_page(bytes)) };
+}
+
+/// V8 has closed it, on any thread.
+pub(crate) fn page_closed(start: usize, bytes: usize) {
+    reach_ahead();
+    if let Some(owner) = TABLE.leave(start) {
+        // SAFETY: the count that `enter` took for the entry, which has just been removed.
+        unsafe { Arc::from_raw(owner) }.take_page_off(bytes);
+    }
 }
 
 /// `block` is about to be freed.
@@ -1132,12 +1410,12 @@ fn freed(block: *mut c_void) {
         return;
     }
     // Before the lock, which is a write to memory that other threads use: most blocks make none.
-    let weight = weight(scatter(block.addr()), source::size(block));
+    let weight = weight_of(block.addr(), source::size(block));
     if weight == 0 {
         return;
     }
     if let Some(owner) = TABLE.leave(block.addr()) {
-        // SAFETY: the count that `allocated` took for the entry, which has just been removed.
+        // SAFETY: the count that `enter` took for the entry, which has just been removed.
         let account = unsafe { Arc::from_raw(owner) };
         account.take_off(weight);
         // If it was the last count, this frees the account, and we come back here for its block.
@@ -1198,6 +1476,8 @@ pub(crate) fn install() -> bool {
             return false;
         }
         SECRET.store(u64::from_ne_bytes(random) | 1, Ordering::Relaxed);
+        // First, so that what follows looks at the memory that programs get. If it fails, `engine::configure` says so.
+        cache_per_thread();
         let works = owner::start() && source::install();
         if works {
             // SAFETY: plain use of the C functions.
@@ -1214,6 +1494,32 @@ pub(crate) fn install() -> bool {
 pub(crate) fn cache_per_thread() -> bool {
     static WORKS: OnceLock<bool> = OnceLock::new();
     *WORKS.get_or_init(source::cache_per_thread)
+}
+
+/// Whether we see how much of the addresses is taken that all blocks of the process come from. Once per process, after
+/// [`cache_per_thread`].
+pub(crate) fn finds_pool() -> bool {
+    static FINDS: OnceLock<bool> = OnceLock::new();
+    *FINDS.get_or_init(source::finds_pool)
+}
+
+#[cfg(all(test, feature = "ptrcomp"))]
+pub(crate) use source::pool_taken;
+/// The addresses that all blocks come from, how many of them are taken, and the largest block that keeps its own for ever. See
+/// [`addresses`].
+pub(crate) use source::{LARGEST_BLOCK, PIECE, POOL, pool_kept, pool_used, pool_used_after_a_look};
+
+/// For tests: as if so much more was taken.
+#[cfg(test)]
+pub(crate) static PRETENDED_OF_POOL: AtomicUsize = AtomicUsize::new(0);
+
+/// A block for `libc::free`, or null where `malloc` would end the process. With zeros in it if `is_zeroed`.
+pub(crate) fn block_or_null(len: usize, is_zeroed: bool) -> *mut c_void {
+    if is_zeroed {
+        source::zeroed_or_null(len)
+    } else {
+        source::unwritten_or_null(len)
+    }
 }
 
 /// A thread empties its cache before it frees one block more than this many, if it is not one [for runs](empties_by_itself).
@@ -1433,6 +1739,185 @@ mod tests {
         assert!(would_fit_after_the_end(100 * MIB));
         pretend_left(PROCESS_STOP_AT - 50 * MIB);
         assert!(!would_fit_after_the_end(100 * MIB));
+    }
+
+    /// Else the program would be stopped for a module or a form that it could have been refused.
+    #[test]
+    fn what_a_program_has_in_pages_is_no_room() {
+        let owner = Owner::enter(Arc::default());
+        assert!(would_fit(200 * MIB));
+        owner.0.add_page(100 * MIB);
+        assert!(would_fit(150 * MIB) && !would_fit(200 * MIB));
+        assert!(!would_fit_after_the_end(200 * MIB));
+    }
+
+    #[test]
+    fn nobody_stops_for_pages_before_a_collection() {
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        assert!(!account.wants());
+        account.add(100 * MIB);
+        assert!(account.wants() && !account.is_over());
+        // Most of it was garbage.
+        account.take_page_off(150 * MIB);
+        account.has_collected(false);
+        // Before anybody looks, else the watchdog does not hear of the next time.
+        assert!(!account.wants.load(Ordering::Relaxed) && !account.is_over());
+
+        // It holds 150 now.
+        account.add_page(100 * MIB);
+        assert!(!account.wants());
+        account.add_page(10 * MIB);
+        assert!(account.wants() && !account.is_over());
+        // None of it was garbage.
+        account.has_collected(false);
+        assert!(account.is_over());
+        assert_eq!(account.limit(), Some(Limit::Memory));
+        account.take_off(100 * MIB);
+    }
+
+    /// Else one that lives just below the mark does nothing but collect.
+    #[test]
+    fn nobody_collects_again_before_it_has_grown() {
+        let account = Account::default();
+        account.add_page(STOP_AT);
+        account.has_collected(false);
+        account.add_page(STOP_AT / PART - 1);
+        assert!(!account.wants() && !account.is_over());
+        account.add_page(1);
+        assert!(account.wants());
+    }
+
+    /// What it takes from `malloc` is known to be held.
+    #[test]
+    fn pages_are_no_excuse_for_all_else() {
+        let account = Account::default();
+        // V8 closes them and opens them again.
+        for _ in 0..10 {
+            account.add_page(50 * MIB);
+            account.take_page_off(50 * MIB);
+        }
+        account.add_page(50 * MIB);
+        account.add(STOP_AT);
+        assert!(!account.is_over());
+        account.add(1);
+        assert!(account.is_over());
+        account.take_page_off(50 * MIB);
+        account.take_off(STOP_AT + 1);
+    }
+
+    /// What all have together is what they hold of `malloc`, as nobody knows whose pages are garbage.
+    #[test]
+    fn nobody_goes_or_collects_for_the_pages_of_all() {
+        if !is_alone("malloc::tests::nobody_goes_or_collects_for_the_pages_of_all") {
+            return;
+        }
+        let accounts: Vec<Account> = (0..20).map(|_| Account::default()).collect();
+        for account in &accounts {
+            account.add(80 * MIB);
+            account.add_page(160 * MIB);
+        }
+        assert_eq!(held_and_left(), 20 * 80 * MIB);
+        let running: Vec<&Account> = accounts.iter().collect();
+        assert!(!looks_and_stops(&running));
+        assert!(!accounts.iter().any(|it| it.wants() || it.is_over()));
+        // Nor when it is too much without them.
+        accounts[0].add(170 * MIB);
+        accounts[1..]
+            .iter()
+            .for_each(|account| account.add(20 * MIB));
+        assert!(held_and_left() > PROCESS_STOP_AT);
+        assert!(looks_and_stops(&running));
+        assert!(accounts[0].is_over());
+        assert_eq!(accounts.iter().filter(|it| it.is_over()).count(), 1);
+    }
+
+    #[test]
+    fn a_program_is_lost_for_its_pages_too() {
+        let account = Account::default();
+        account.add_page(300 * MIB);
+        account.add(200 * MIB);
+        assert!(account.has_room(LARGE) && !account.is_over());
+        // What a module may take comes on top of them.
+        account.lets_begin_a_module(10 * MIB);
+        let up_to = account.module_up_to.load(Ordering::Relaxed);
+        assert_eq!(up_to, 510 * MIB + SMALL_MORE);
+        account.add_page(12 * MIB);
+        assert!(!account.has_room(LARGE));
+        account.take_off(200 * MIB);
+    }
+
+    /// One just below the mark can pass it and come back without end, and the watchdog looks at every run of every tenant when it is
+    /// woken. So this is only news to it.
+    #[test]
+    fn whoever_has_to_collect_does_not_wake_the_watchdog_each_time() {
+        if !is_alone("malloc::tests::whoever_has_to_collect_does_not_wake_the_watchdog_each_time") {
+            return;
+        }
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        assert!(!watchdog::take_news());
+        for _ in 0..2 {
+            account.add(100 * MIB);
+            assert!(watchdog::take_news());
+            account.take_off(100 * MIB);
+            assert!(!account.wants());
+        }
+        account.add_page(100 * MIB);
+        assert!(watchdog::take_news());
+    }
+
+    #[test]
+    fn nobody_collects_for_what_it_gave_back_itself() {
+        let account = Account::default();
+        account.add_page(100 * MIB);
+        account.add(200 * MIB);
+        assert!(account.wants());
+        account.take_off(200 * MIB);
+        assert!(!account.wants());
+        // And the watchdog hears of it the next time.
+        account.pages.fetch_add(200 * MIB, Ordering::Relaxed);
+        assert!(account.has_to_collect(0));
+        assert!(account.wants() && !account.is_over());
+    }
+
+    /// It does not hear that it has to stop while it collects.
+    #[test]
+    fn whoever_collects_slowly_is_asked_less_often() {
+        let account = Account::default();
+        account.add_page(STOP_AT);
+        account.has_collected(true);
+        account.add_page(STOP_AT / PART_IF_SLOW - 1);
+        assert!(!account.wants() && !account.is_over());
+        account.add_page(1);
+        assert!(account.wants() && !account.is_over());
+        // What it has left goes by the same bound as for all.
+        account.take_page_off(STOP_AT / PART_IF_SLOW);
+        account.has_collected(true);
+        assert!(!account.is_over());
+        account.add_page(1);
+        account.has_collected(true);
+        assert!(account.is_over());
+    }
+
+    /// Whatever it held after the last collection: it can have dropped that since.
+    #[test]
+    fn what_outlived_a_collection_can_be_garbage_at_the_next() {
+        let account = Account::default();
+        account.add_page(200 * MIB);
+        account.has_collected(false);
+        account.add(100 * MIB);
+        assert!(account.wants() && !account.is_over());
+        account.has_collected(false);
+        account.take_off(100 * MIB);
+
+        // V8 has collected by itself, and then it came again.
+        let account = Account::default();
+        account.add_page(250 * MIB);
+        account.has_collected(false);
+        account.take_page_off(150 * MIB);
+        account.add_page(157 * MIB);
+        assert!(account.wants());
     }
 
     #[test]
@@ -2006,6 +2491,7 @@ mod tests {
         install();
         // SAFETY: zeros are a valid `Table`: free slots, open locks, nothing in the filter.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        fill_few(&table);
         // Always the same series.
         let mut random = 1u64;
         let mut next = |below: usize| {
@@ -2050,16 +2536,113 @@ mod tests {
         }
     }
 
-    /// Each thread has its own blocks, and all are in one place of the filter.
+    /// Blocks that lie in the shard itself and blocks behind them, while they come and go in both.
+    #[test]
+    fn a_block_is_found_whether_it_came_early_or_late() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        // Some with the same tag are among them.
+        let addresses: Vec<usize> = (0..6).flat_map(|place| addresses(place).take(4)).collect();
+        let mut is_in = vec![false; addresses.len()];
+        let mut random = 1u64;
+        let mut was_behind = 0;
+        for _ in 0..50_000 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let at = (random >> 33) as usize % addresses.len();
+            let address = addresses[at];
+            if is_in[at] {
+                assert!(table.leave(address).is_some(), "{address} is lost");
+            } else {
+                let owner = ptr::null();
+                assert!(table.enter(Entry { address, owner }));
+            }
+            assert!(table.leave(address + 16).is_none());
+            is_in[at] ^= true;
+            for (address, is_in) in addresses.iter().zip(&is_in) {
+                assert!(!is_in || table.may_have(*address), "{address} is denied");
+            }
+            let count = is_in.iter().filter(|&&is_in| is_in).count();
+            let used = table.with(3, |few, rest| {
+                few.iter().filter(|entry| entry.address != 0).count() + rest.used
+            });
+            assert_eq!(used, count);
+            was_behind += usize::from(table.with(3, |_, rest| rest.used > 0));
+        }
+        assert!(was_behind > 0);
+        for (address, is_in) in addresses.iter().zip(is_in) {
+            assert_eq!(table.leave(*address).is_some(), is_in);
+        }
+        assert!(addresses.iter().all(|&address| !table.may_have(address)));
+    }
+
+    /// Else each of them would cost a look at its size, and some the lock.
+    #[test]
+    fn the_filter_of_the_shard_denies_blocks_that_are_not_in() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        // One for each tag. Those that differ in the last bit only lie side by side.
+        let addresses: Vec<usize> = (1..PLACES)
+            .map(|place| addresses(place).next().unwrap())
+            .collect();
+        for some in addresses.chunks(FEW) {
+            for &address in some {
+                let owner = ptr::null();
+                assert!(table.enter(Entry { address, owner }));
+            }
+            for gone in 0..=some.len() {
+                for address in &addresses {
+                    let is_in = some[gone..].contains(address);
+                    assert_eq!(table.may_have(*address), is_in, "{address}");
+                }
+                if let Some(address) = some.get(gone) {
+                    assert!(table.leave(*address).is_some());
+                }
+            }
+        }
+    }
+
+    /// The process keeps each page that was used once.
+    #[test]
+    fn the_blocks_of_a_small_program_lie_close_together() {
+        install();
+        // SAFETY: as above.
+        let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        for address in (1..=FEW * SHARDS).map(|at| at * 16) {
+            let shard = shard(scatter(address));
+            let has_place = table.with(shard, |few, _| few.iter().any(|e| e.address == 0));
+            let owner = ptr::null();
+            assert!(table.enter(Entry { address, owner }));
+            assert_eq!(table.with(shard, |_, rest| rest.used == 0), has_place);
+        }
+    }
+
+    /// Each thread has its own blocks, and all are in one place of the filter, first of the shard's own and then of the one behind.
     #[test]
     fn threads_that_change_one_place_of_the_filter_lose_no_block() {
         install();
         // SAFETY: as above.
         let table: Box<Table> = unsafe { Box::new_zeroed().assume_init() };
+        threads_change_one_place(&table);
+        fill_few(&table);
+        threads_change_one_place(&table);
+    }
+
+    /// From now on what comes to shard 3 lies behind it.
+    fn fill_few(table: &Table) {
+        for address in addresses(PLACES - 1).take(FEW) {
+            let owner = ptr::null();
+            assert!(table.enter(Entry { address, owner }));
+        }
+    }
+
+    fn threads_change_one_place(table: &Table) {
         let addresses: Vec<usize> = addresses(5).take(4).collect();
         assert_eq!(addresses.len(), 4);
-        let together = std::sync::Barrier::new(addresses.len());
-        let (table, together) = (&table, &together);
+        let together = &std::sync::Barrier::new(addresses.len());
         thread::scope(|scope| {
             for address in addresses {
                 scope.spawn(move || {
@@ -2120,7 +2703,7 @@ mod tests {
             #[link_name = "_ZdlPv"]
             fn delete(block: *mut c_void);
         }
-        // The lists come from the memory before the caches, and blocks from the one with them.
+        // Blocks come from the memory with the caches, as those of programs do.
         assert!(install() && cache_per_thread());
         // For a program, so that `allocated` compares too: it knows from which list each function gets the size.
         let _owner = Owner::enter(Arc::default());
@@ -2146,6 +2729,96 @@ mod tests {
             let unknown = (0..).find(|&asked| sizes.of(asked).is_none()).unwrap();
             assert!(unknown > GRAIN / 10 * 9, "{unknown}");
         }
+    }
+
+    /// Takes this many blocks, and says how far one is from the next: what each takes.
+    ///
+    /// That is right if at least two of them are neighbours. So only for a test that is [alone](is_alone) in its process: if another
+    /// one takes every second block at the same time, or has left only every second one free, no two of ours are neighbours, and each
+    /// seems to take twice as much.
+    #[cfg(feature = "ptrcomp")]
+    fn in_a_row(blocks: usize, allocate: impl Fn() -> *mut c_void) -> (Vec<*mut c_void>, usize) {
+        let mut blocks: Vec<_> = (0..blocks).map(|_| black_box(allocate())).collect();
+        blocks.sort_unstable();
+        let apart = blocks.windows(2).map(|two| two[1].addr() - two[0].addr());
+        let least = apart.min().unwrap();
+        (blocks, least)
+    }
+
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn we_know_what_a_block_takes() {
+        if !is_alone("malloc::tests::we_know_what_a_block_takes") {
+            return;
+        }
+        assert!(install() && cache_per_thread());
+        for asked in (0..GRAIN - 64).step_by(4) {
+            // SAFETY: plain use of `malloc` and `calloc`.
+            for allocate in [&|| unsafe { libc::malloc(asked) }, &|| unsafe {
+                libc::calloc(asked, 1)
+            }] as [&dyn Fn() -> *mut c_void; 2]
+            {
+                let (blocks, each) = in_a_row(300, allocate);
+                assert_eq!(source::takes(source::size(blocks[0])), each, "{asked}");
+                // SAFETY: each is from `malloc` or `calloc`, and freed once.
+                blocks
+                    .into_iter()
+                    .for_each(|block| unsafe { libc::free(block) });
+            }
+        }
+    }
+
+    /// The allocator keeps some bytes of its own in each block. A program that takes many small ones takes those too, and its tenant
+    /// has left as much if it ends without giving them back.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_pays_for_all_that_its_blocks_take() {
+        if !is_alone("malloc::tests::a_program_pays_for_all_that_its_blocks_take") {
+            return;
+        }
+        assert!(install());
+        const TENANT: u32 = 2_000_000_000;
+        for asked in [1, 16, 33, 100, 1000] {
+            let account = Arc::new(Account::of(TENANT));
+            let owner = Owner::enter(account.clone());
+            // SAFETY: plain use of `malloc`.
+            let (blocks, each) =
+                in_a_row(16 * MIB / asked.max(32), || unsafe { libc::malloc(asked) });
+            // Our list of them counts too.
+            let held = account.held() - blocks.capacity() * size_of::<*mut c_void>();
+            let real = blocks.len() * each;
+            assert!(
+                held.abs_diff(real) < real / 6,
+                "{asked}: {held} for {real}, {each} each"
+            );
+            drop(owner);
+            assert_eq!(left_by_tenant()[&TENANT], account.held(), "{asked}");
+            // SAFETY: each is from `malloc`, and freed once.
+            blocks
+                .into_iter()
+                .for_each(|block| unsafe { libc::free(block) });
+        }
+    }
+
+    /// Of allocators that we do not have.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_list_says_nothing_where_a_size_does_not_follow_from_what_was_asked_for() {
+        assert!(install());
+        // Whoever asks for all that a block has gets a larger one.
+        // SAFETY: plain use of the C function, whoever calls this frees the block. The same below.
+        let more = |asked| unsafe { libc::malloc(asked + 40) };
+        let sizes = Sizes::unknown();
+        sizes.learn(more);
+        assert!((0..GRAIN).all(|asked| sizes.of(asked).is_none()));
+
+        // The numbers of one step, 5 to 8, get blocks of different sizes.
+        // SAFETY: as above.
+        let within = |asked| unsafe { libc::malloc(if asked < 6 { 0 } else { 100 }) };
+        let sizes = Sizes::unknown();
+        sizes.learn(within);
+        assert!(sizes.of(4).is_some() && sizes.of(9).is_some());
+        assert!((5..9).all(|asked| sizes.of(asked).is_none()));
     }
 
     /// Of blocks around the size from which all are counted.
@@ -2186,11 +2859,12 @@ mod tests {
                 black_box(libc::realloc(block, size)).expose_provenance()
             })
         }
-        /// All of `size`, or nearly.
+        /// All of `size`, or nearly. A block takes up to a quarter more than was asked for.
         fn assert_holds(account: &Account, size: usize) {
             let held = account.held();
             let expected = BLOCKS * size;
-            assert!(held.abs_diff(expected) < expected / 4, "{size}: {held}");
+            let most = expected / 3 * 4;
+            assert!((expected / 4 * 3..most).contains(&held), "{size}: {held}");
         }
 
         assert!(install());
@@ -2376,7 +3050,7 @@ mod tests {
         ) {
             return;
         }
-        const NAMES: [&str; 11] = [
+        const NAMES: [&str; 12] = [
             "nothing",
             "uncounted",
             "machine code",
@@ -2384,6 +3058,7 @@ mod tests {
             "pages",
             "control",
             "spare",
+            "the turn to stop",
             "output",
             "a text",
             "watchdog",
@@ -2401,6 +3076,7 @@ mod tests {
                 "pages" => drop(crate::pages::lock_for_tests()),
                 "control" => drop(crate::control::tests::lock(control)),
                 "spare" => drop(crate::spare::lock_for_tests()),
+                "the turn to stop" => crate::to_stop::get_ready(),
                 "output" => drop(output.take()),
                 "a text" => text.was_refused(),
                 "watchdog" => drop(crate::watchdog::lock_for_tests()),

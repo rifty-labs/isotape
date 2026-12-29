@@ -8,7 +8,9 @@ import { cutBody, FrameReader } from "../src/protocol/frame.ts";
 import { Kind, TAKEN_STEP, writeHello } from "../src/protocol/messages.ts";
 import { writeValue } from "../src/protocol/value.ts";
 import { HEADER_BYTES, Reader, Writer } from "../src/protocol/wire.ts";
+import { skipRules } from "./skip-rules.ts";
 
+skipRules();
 const input = new Socket({ fd: 0, readable: true, writable: false });
 const output = new Socket({ fd: 1, readable: false, writable: true });
 
@@ -20,10 +22,10 @@ function send(kind: number, id: number, write: (writer: Writer) => void = () => 
 }
 
 /** An outcome without content, then no output and no times but how long it waited. */
-const ended = (run: number, outcome: Uint8Array, { stays = false, makesForms = false, waitedMs = 0 } = {}) =>
+const ended = (run: number, outcome: Uint8Array, { stays = false, makesForms = false, clearsUp = false, waitedMs = 0 } = {}) =>
   send(Kind.ended, run, (writer) => {
     writer.raw(outcome);
-    writer.raw(Uint8Array.of(0, 0, (stays ? 2 : 0) + (makesForms ? 8 : 0)));
+    writer.raw(Uint8Array.of(0, 0, (stays ? 2 : 0) + (makesForms ? 8 : 0) + (clearsUp ? 16 : 0)));
     writer.f64(waitedMs);
     writer.raw(new Uint8Array(16));
   });
@@ -235,6 +237,81 @@ const attacks: Record<string, () => void> = {
     onStart((run) => run === 1 && ended(run, Uint8Array.of(2, 1), { stays: true }));
     on(Kind.cancel, () => send(Kind.leaving, 0));
   },
+  /** Its first run goes on until it is cancelled. Of any other it says that its program goes on, and that it is back. Never that it takes no more. */
+  "goes on and is back": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 1) return;
+      ended(run, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.back, run);
+    });
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(3)));
+  },
+  /** With its fourth run it loses the programs of the first three, as a real one says it. The fourth goes on until it is cancelled. */
+  "loses three": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 4) return;
+      ended(1, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.leaving, 0);
+      for (const other of [2, 3]) ended(other, Uint8Array.of(2, 1), { stays: true });
+    });
+    on(Kind.cancel, (run) => ended(run, Uint8Array.of(3)));
+  },
+  /** Loses the program of any run when it is cancelled. */
+  "loses a cancelled one": () => {
+    send(Kind.hello, 0, writeHello);
+    on(Kind.cancel, (run) => {
+      output.cork();
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the programs of three at once when the last of them is cancelled. */
+  "loses three cancelled ones": () => {
+    send(Kind.hello, 0, writeHello);
+    const lost: number[] = [];
+    on(Kind.cancel, (run) => {
+      if (lost.push(run) < 3) return;
+      output.cork();
+      send(Kind.leaving, 0);
+      for (const one of lost) ended(one, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the program of a cancelled run, and its second run ends at once. */
+  "loses a cancelled one, and ends the second": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => run === 2 && ended(run, ok));
+    on(Kind.cancel, (run) => {
+      output.cork();
+      send(Kind.leaving, 0);
+      ended(run, Uint8Array.of(3), { stays: true });
+      output.uncork();
+    });
+  },
+  /** Loses the program of its first run, and then the other two have to go for the memory of the process. */
+  "loses one, and is too full": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 3) return;
+      ended(1, Uint8Array.of(2, 1), { stays: true });
+      send(Kind.leaving, 0);
+      for (const other of [2, 3]) ended(other, Uint8Array.of(2, 5));
+    });
+  },
+  /** Is too full for its three runs, and the program of the last does not stop then. */
+  "is too full, and loses one": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run !== 3) return;
+      wearOut(0);
+      for (const one of [1, 2]) ended(one, Uint8Array.of(2, 5));
+      ended(3, Uint8Array.of(2, 5), { stays: true });
+      send(Kind.leaving, 0);
+    });
+  },
   /** The same first program, but it is back when the second run is cancelled. */
   "comes back": () => {
     send(Kind.hello, 0, writeHello);
@@ -262,11 +339,35 @@ const attacks: Record<string, () => void> = {
       ended(run, ok, { makesForms: run === 1 });
     });
   },
+  /** The same, and its first program held much when it ended. */
+  "makes forms and clears up": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 2) send(Kind.back, 1);
+      ended(run, ok, { makesForms: run === 1, clearsUp: run === 1 });
+    });
+  },
   /** Its first program comes to its result, and its thread is done with the forms a little later. */
   "makes forms for a while": () => {
     send(Kind.hello, 0, writeHello);
     onStart((run) => {
       ended(run, ok, { makesForms: run === 1 });
+      if (run === 1) setTimeout(() => send(Kind.back, run), 500);
+    });
+  },
+  /** Its first program held much when it ended, and its thread gives that back until the second run is there. */
+  "clears up": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      if (run === 2) send(Kind.back, 1);
+      ended(run, ok, { clearsUp: run === 1 });
+    });
+  },
+  /** The same, and its thread is done with that a little later. */
+  "clears up for a while": () => {
+    send(Kind.hello, 0, writeHello);
+    onStart((run) => {
+      ended(run, ok, { clearsUp: run === 1 });
       if (run === 1) setTimeout(() => send(Kind.back, run), 500);
     });
   },

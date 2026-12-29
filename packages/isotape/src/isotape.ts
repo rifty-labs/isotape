@@ -1,9 +1,11 @@
 import { workerBinary } from "./binary.ts";
 import type { PreparedEnvironment } from "./environment.ts";
 import { Keeper } from "./kept.ts";
+import { warnOfFewMappings } from "./mappings.ts";
 import { checkNode } from "./node.ts";
 import { copyBytes, readCloseOptions, readPoolOptions, readPrepareOptions, readRunOptions } from "./options.ts";
 import { Pool } from "./pool.ts";
+import { MOST_RUNS_OF_A_PROCESS } from "./schedule.ts";
 import type { SharedBytes } from "./shared-bytes.ts";
 import { Starter } from "./starter.ts";
 import type { CloseOptions, Counts, IsotapeOptions, PrepareOptions, RunOptions, RunResult } from "./types.ts";
@@ -15,11 +17,12 @@ export class Isotape {
   constructor(options: IsotapeOptions = {}) {
     checkNode();
     const poolOptions = readPoolOptions(options);
-    const { cacheDirectory, maxRuns, maxRunsPerTenant, shared } = poolOptions;
+    const { cacheDirectory, maxRuns, maxRunsPerTenant, memoryGroups, shared } = poolOptions;
     const worker = workerBinary();
     const keeper = cacheDirectory === undefined ? undefined : new Keeper(cacheDirectory, worker);
-    const runsOfAWorker = shared ? maxRuns : Math.min(maxRuns, maxRunsPerTenant);
-    this.#pool = new Pool(poolOptions, new Starter(worker, worker, runsOfAWorker), keeper);
+    const runsOfAWorker = Math.min(maxRuns, shared ? maxRuns : maxRunsPerTenant, MOST_RUNS_OF_A_PROCESS);
+    this.#pool = new Pool(poolOptions, new Starter(worker, worker, runsOfAWorker, memoryGroups), keeper);
+    if (shared) warnOfFewMappings();
   }
 
   /** Resolves with whatever happens to the program. Rejects with an `IsotapeError` if nothing of it ran. */

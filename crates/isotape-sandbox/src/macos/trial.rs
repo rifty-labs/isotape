@@ -5,14 +5,17 @@
 
 use std::arch::asm;
 use std::ffi::c_int;
-use std::os::fd::BorrowedFd;
+use std::fs::File;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
+use std::os::fd::{BorrowedFd, FromRawFd};
 use std::time::Duration;
 
 use mach2::task::task_get_special_port;
 use mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
 use mach2::traps::mach_task_self;
 
-use super::{Crashes, close_inherited, lock_down};
+use super::{Crashes, Rules, close_inherited, failed, lock_down_by};
 
 /// So many seconds a trial may take, which are about 20 ms. After that it ends by itself.
 pub(super) const SECONDS: u32 = 10;
@@ -139,7 +142,12 @@ pub unsafe fn try_out(act: Act) -> ! {
     let keep = [0, 1, 2].map(|number| unsafe { BorrowedFd::borrow_raw(number) });
     // SAFETY: the caller promises it.
     let locked = unsafe {
-        close_inherited(&keep, Crashes::ToldToChecker).and_then(|()| lock_down(&[0, 1, 2]))
+        close_inherited(&keep, Crashes::ToldToChecker).and_then(|()| {
+            // Nobody has read from it before, or will.
+            let rules = Rules::receive(ManuallyDrop::new(File::from_raw_fd(0)).deref())
+                .map_err(failed("to receive the rules"))?;
+            lock_down_by(&[0, 1, 2], &rules)
+        })
     };
     if let Err(why) = locked {
         say(&[&[NOT_LOCKED], why.to_string().as_bytes()].concat());

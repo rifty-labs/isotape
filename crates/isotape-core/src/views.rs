@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
-use crate::engine;
+use crate::{addresses, engine};
 
 /// Whether each view that can still be reached points where its buffer says. Collects all garbage first, and changes
 /// the heap, so it is for an isolate that nobody needs afterwards.
@@ -18,7 +18,8 @@ pub(crate) fn all_point_into_their_buffers(
 ) -> bool {
     // V8 makes a handle for every object.
     v8::scope!(let scope, scope);
-    let buffer = v8::ArrayBuffer::new(scope, 64);
+    // V8 ends the process if it gets none.
+    let buffer = addresses::refuses_nobody(|| v8::ArrayBuffer::new(scope, 64));
     let data_view = v8::DataView::new(scope, buffer, 8, 8);
     let typed_array = v8::Uint8Array::new(scope, buffer, 8, 8).expect("8 is not too long");
     let mut look = Look {

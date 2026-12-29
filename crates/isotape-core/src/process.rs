@@ -21,7 +21,7 @@
 //! stop, the process ends a little later. It goes on only if [much](MEANWHILE) comes on top meanwhile, or if that [takes too
 //! long](PATIENCE): there can always be somebody on its way out.
 //!
-//! The same is true of a program that has come to its end. Its part of the bound goes when the end is said, and its memory a
+//! The same is true of a program that has come to its end. Its part of the bound goes when its last message is out, and its memory a
 //! little later: with its isolate, and with the pages that V8 [keeps](kept_pages) for the next one.
 //!
 //! The watchdog looks, so the process can pass the bound by what programs take between two looks and until they have
@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::heap::TO_STOP_ALONE;
 use crate::limits::{HEAP_CUSHION, Limits};
 use crate::malloc::{self, Account};
 use crate::{code, engine, kept_pages};
@@ -41,8 +42,9 @@ const MIB: usize = 1024 * 1024;
 
 /// For what no line of the table is for: V8's own tables, stacks, what `malloc` keeps for the next block, and the gaps that
 /// freed buffers leave. Twenty programs at once that do much with `Intl`, regular expressions and buffers had up to 470 MiB
-/// of it. The little more that V8 can give a stopped program comes from here too: 17 MiB for one. All can have some 256 together, which
-/// is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE) before that is over.
+/// of it. What a stopped program can get past its share comes from here too: 16 MiB for each, and [`TO_STOP_ALONE`] for one at a time, but no more than
+/// that for all together, and beside it 1 MiB for each in small pieces. That is more than is left beside those 470, but each of them is on its way out, and others do not go for so [much](MEANWHILE)
+/// before that is over, as long as nothing else comes on top. What the program had not taken of its own share does too.
 const REST: usize = 512 * MIB;
 
 /// The table in docs/api.md, under "Memory to plan for". The limits of the runs come on top.
@@ -86,6 +88,7 @@ const STEPS: usize = 8;
 /// What may come on top while a program is on its way out, before others go for it. Twice that for all who had to
 /// stop together, then all go: a tenant can always send another one to be stopped.
 const MEANWHILE: isize = NOT_FAR;
+const _: () = assert!(TO_STOP_ALONE.cast_signed() <= MEANWHILE);
 
 /// How long others wait for programs on their way out while the process is past its bound, or for the memory of those that have
 /// ended, all together. After that they go too, whoever leaves: programs that end one after the other could keep it there else.
@@ -169,8 +172,10 @@ static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
 /// Whether there is one, without the lock.
 static IS_BOUND: AtomicBool = AtomicBool::new(false);
 
-/// The runs that are here, and their `heap_bytes` and `array_buffer_bytes` added up. See [`Place`].
+/// The runs that are here, and what their [`Limits`] let them have, added up. See [`Place`].
 static RUNS: AtomicUsize = AtomicUsize::new(0);
+/// Those of them that can still take something here. The others have ended, and only their last message is on its way.
+static AT_WORK: AtomicUsize = AtomicUsize::new(0);
 static LIMITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Isolates whose program has ended. For a moment it can be one too few: the isolate can be gone before [`one_leaves`] is through.
@@ -257,47 +262,86 @@ pub(crate) fn first_look(now: Instant) -> Option<Instant> {
 /// One run, or a setup, that this process was given: its part of the bound.
 ///
 /// It is the service that sends runs, and it sends another one in the place of this one as soon as it may. So the part is
-/// here for as long as the service counts the run: until its end is said, or, if the end said that something of it stays, until
-/// the thread is [back](crate::Outlet::back). A program can neither have more than one nor keep it longer.
+/// here for as long as the service counts the run: until its last message has gone out. That is the end, or
+/// [`back`](crate::Outlet::back) if the end says that something of it stays. A program can neither have more than one nor keep it longer.
 pub(crate) struct Place {
     limits: usize,
+    /// Its [`Part`] was handed on.
     is_over: AtomicBool,
+}
+
+/// What a run may take of the [memory of the process](crate::bound_process), after its program has ended. See
+/// [`Outlet::ended_with`](crate::Outlet::ended_with). It is over when this is dropped.
+#[derive(Debug)]
+pub struct Part {
+    limits: usize,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // Whoever sees the bound fall has to see that somebody leaves or is gone, and that was said before.
+        RUNS.fetch_sub(1, Ordering::Release);
+        LIMITS.fetch_sub(self.limits, Ordering::Release);
+    }
+}
+
+/// What the limits let one run have.
+///
+/// Output and values count twice. A program can have arguments under way and write as many again, for a call that has to
+/// wait or as its result. What it has printed is copied into the message that says its end.
+fn allowed(limits: &Limits) -> usize {
+    // These two can be any number, and here they are added up: more than 1 TiB is no limit.
+    let any = |bytes: usize| bytes.min(1 << 40);
+    let messages = 2 * (any(limits.output_bytes) + limits.value_bytes as usize);
+    limits.heap_bytes + any(limits.array_buffer_bytes) + messages
 }
 
 impl Place {
     pub(crate) fn take(limits: &Limits) -> Self {
-        // `array_buffer_bytes` can be any number, and here they are added up: more than 1 TiB is no limit.
-        let limits = limits.heap_bytes + limits.array_buffer_bytes.min(1 << 40);
+        let limits = allowed(limits);
         LIMITS.fetch_add(limits, Ordering::Relaxed);
         // Whoever sees the run has to see its limits.
         RUNS.fetch_add(1, Ordering::Release);
+        AT_WORK.fetch_add(1, Ordering::Relaxed);
         Self {
             limits,
             is_over: AtomicBool::new(false),
         }
     }
 
-    /// Another one may come in its place.
-    pub(crate) fn is_free(&self) {
-        if !self.is_over.swap(true, Ordering::Relaxed) {
-            // Whoever sees the bound fall has to see that somebody leaves or is gone, and that was said before.
-            RUNS.fetch_sub(1, Ordering::Release);
-            LIMITS.fetch_sub(self.limits, Ordering::Release);
+    /// Another one may come in its place when this is dropped. `None` if somebody has it already.
+    pub(crate) fn hand_on(&self) -> Option<Part> {
+        if self.is_over.swap(true, Ordering::Relaxed) {
+            return None;
         }
+        AT_WORK.fetch_sub(1, Ordering::Relaxed);
+        let limits = self.limits;
+        Some(Part { limits })
     }
 }
 
 /// If it never began.
 impl Drop for Place {
     fn drop(&mut self) {
-        self.is_free();
+        drop(self.hand_on());
     }
 }
 
+/// How many runs are at work here now, and setups.
+pub(crate) fn runs() -> usize {
+    AT_WORK.load(Ordering::Relaxed)
+}
+
 /// How many runs have a part of the bound, and their limits together.
-#[cfg(test)]
-pub(crate) fn places() -> (usize, usize) {
+#[doc(hidden)]
+pub fn places() -> (usize, usize) {
     (RUNS.load(Ordering::Relaxed), LIMITS.load(Ordering::Relaxed))
+}
+
+/// Isolates that are there and whose program has ended.
+#[cfg(test)]
+pub(crate) fn leaving() -> isize {
+    LEAVING.load(Ordering::Acquire)
 }
 
 /// The program of an isolate that is there has ended.
@@ -1047,6 +1091,39 @@ mod tests {
         }
     }
 
+    /// A cache that was larger once: 546 MiB lie between what it keeps. That fits while another run has a part of the bound too. Now
+    /// and then there is none, only short ones that come and go. The figures and the looks are those of a real worker with a
+    /// low bound. The cache does no wrong, and it goes on only because the time comes back: docs/decisions.md, "The time past the
+    /// bound of a process comes back".
+    #[test]
+    fn a_program_with_gaps_lives_on_because_the_time_comes_back() {
+        const HELD: isize = 546 * MIB.cast_signed();
+        const ALONE: isize = 416 * MIB.cast_signed();
+        const WITH_ANOTHER: isize = 672 * MIB.cast_signed();
+        let (mut bound, start) = (bound(), Instant::now());
+        let (mut last, mut now, mut past) = (start, start, Duration::ZERO);
+        while now < start + 100 * PATIENCE {
+            let is_pause = (now - start).as_millis() % 1640 >= 1400;
+            let (may_have, leaves) = if is_pause {
+                (ALONE, Ended)
+            } else {
+                (WITH_ANOTHER, Nobody)
+            };
+            let found = Found {
+                excess: HELD - may_have,
+                held: HELD,
+            };
+            // As `step` does: each look counts for the time since the last one.
+            if found.excess > 0 {
+                past += now - last;
+            }
+            let (step, next) = bound.step(found, leaves, false, now);
+            assert_eq!(step, Step::Nothing, "after {past:?} past the bound");
+            (last, now) = (now, next);
+        }
+        assert!(past > 5 * PATIENCE, "{past:?}");
+    }
+
     /// The bound is high for as long as a tenant has many programs there, and they can be short.
     #[test]
     fn a_moment_far_from_the_bound_is_no_new_patience() {
@@ -1314,13 +1391,12 @@ mod tests {
         if !cfg!(feature = "ptrcomp") {
             return;
         }
-        let limits = Limits::default();
-        let limits = limits.heap_bytes + limits.array_buffer_bytes;
+        let limits = allowed(&Limits::default());
         // A Mac with an Apple chip has figures of its own there.
-        let documented = if cfg!(target_arch = "aarch64") {
-            [(1, 1.8), (8, 6.5), (20, 10.4)]
+        let documented = if cfg!(target_os = "macos") {
+            [(1, 1.8), (8, 6.6), (20, 10.8)]
         } else {
-            [(1, 2.0), (8, 6.7), (20, 10.6)]
+            [(1, 2.0), (8, 6.9), (20, 11.0)]
         };
         for (runs, expected) in documented {
             let sum = TABLE.sum(runs, runs * limits);
@@ -1341,13 +1417,15 @@ mod tests {
             Place::take(&Limits {
                 heap_bytes: heap,
                 array_buffer_bytes: buffers,
+                output_bytes: 0,
+                value_bytes: 0,
                 ..Limits::default()
             })
         };
         let (first, second) = (place(64, 5), place(100, 0));
         assert_eq!(places(), (2, 169));
-        first.is_free();
-        first.is_free();
+        drop(first.hand_on());
+        drop(first.hand_on());
         assert_eq!(places(), (1, 100));
         drop((first, second));
         assert_eq!(places(), (0, 0));
@@ -1355,6 +1433,30 @@ mod tests {
         let without = [(); 3].map(|()| place(0, usize::MAX));
         assert_eq!(places(), (3, 3 << 40));
         drop(without);
+    }
+
+    /// Whoever allows a program large values or much output allows the process that memory too.
+    #[test]
+    fn what_a_run_may_write_and_send_is_a_part_of_the_bound() {
+        if !is_alone("process::tests::what_a_run_may_write_and_send_is_a_part_of_the_bound") {
+            return;
+        }
+        let place = |output_bytes, value_bytes| {
+            Place::take(&Limits {
+                heap_bytes: 64,
+                array_buffer_bytes: 5,
+                output_bytes,
+                value_bytes,
+                ..Limits::default()
+            })
+        };
+        let run = place(1000, 100);
+        assert_eq!(places(), (1, 69 + 2 * 1100));
+        drop(run);
+        let without = [(); 3].map(|()| place(usize::MAX, u32::MAX));
+        assert!(places().1 < 1 << 50);
+        drop(without);
+        assert_eq!(places(), (0, 0));
     }
 
     /// A text that comes or goes while the system is asked is not on one side only.

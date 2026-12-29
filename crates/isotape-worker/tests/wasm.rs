@@ -3,11 +3,13 @@
 
 mod service;
 
+use std::io::Write as _;
+
 use service::hostile::{
     DID_NOT_STOP, FULL_OR_LATE, NEXT, NEXT_RESULT, STACK_FULL, assert_lost, hostile, hostile_job,
     lost_job,
 };
-use service::{Ended, Job, LONG, Message, Model, Outcome, Service, string};
+use service::{Ended, Job, LONG, Message, Model, Outcome, Service, show, string};
 
 /// Takes nothing of `buffersMiB`. `attempt` gives an error as a text instead of throwing it.
 const COUNT: &str = "
@@ -335,6 +337,15 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             "names",
             "T0, F0, section(10, [1, 2, 0, 0x0b]), section(0, [4, 110, 97, 109, 101], section(1, leb(n), times(n, [0, 0])))",
         ),
+        (
+            "hints for functions",
+            "section(0, [25], HINTS, leb(n), noHints(n))",
+        ),
+        // Sizes between those: each kind is tried only with twice as many as before.
+        (
+            "hints for more functions",
+            "section(0, [25], HINTS, leb(1.6 * n), noHints(1.6 * n))",
+        ),
     ];
     // Each in a process of its own, as many at a time as there are threads for tests of a small machine.
     std::thread::scope(|threads| {
@@ -343,6 +354,19 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
                 for (kind, sections) in part {
                     let source = script(&format!(
                         "const vec = (id, entry) => section(id, leb(n), times(n, entry));
+                         const HINTS = Array.from('metadata.code.branch_hint', (letter) => letter.charCodeAt());
+                         // For each function its number, one after the other, and that it has none.
+                         const noHints = (n) => {{
+                           const all = new Uint8Array(5 * n);
+                           let at = 0;
+                           for (let i = 0; i < n; i++) {{
+                             let rest = i;
+                             for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+                             all[at++] = rest;
+                             at++;
+                           }}
+                           return all.subarray(0, at);
+                         }};
                          let n = 1000, error;
                          while (!error && n < 2e7) {{
                            const bytes = wasm({sections});
@@ -369,6 +393,155 @@ fn a_huge_module_of_any_kind_is_refused_or_fits() {
             });
         }
     });
+}
+
+/// `named(n, step, len)`: a module with `n` empty names of functions, whose numbers are `step` apart. `len`: what the part with them says
+/// it has. It exports `f`, which calls its import.
+const NAMED: &str = "
+    const named = (n, step, len = 'names.length') => {
+      const all = new Uint8Array(5 * n);
+      let at = 0;
+      for (let i = 0; i < n; i++) {
+        let rest = Math.floor(i * step);
+        for (; rest > 127; rest >>= 7) all[at++] = rest | 128;
+        all[at++] = rest;
+        // An empty name.
+        at++;
+      }
+      const names = cat(leb(n), all.subarray(0, at));
+      return wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [1, 1, 102, 0, 1]),
+        section(10, [1, 4, 0, 0x10, 0, 0x0b]),
+        section(0, [4, 110, 97, 109, 101, 1], leb(len === 'names.length' ? names.length : len), names));
+    };
+    const link = (module, f) => new WebAssembly.Instance(module, { '': { '': f } }).exports.f;
+    let stack;
+    const get = () => { stack = new Error('x').stack };
+    // These take a good part of what a program may have beside the names.
+    const kept = [];
+    const fill = (n) => { for (let i = 0; i < n; i++) kept.push(new ArrayBuffer(1)) };
+    ";
+const TOO_MANY_NAMES: &str = "RangeError: too many or too long names in WebAssembly modules: those of the functions in all modules \
+    of a program together can take 120 MiB. Names of imports and exports count too. A module without the section `name` needs less, \
+    and so do fewer or shorter names";
+
+/// V8 makes a map of the names of functions when an error is made with such a function in its stack, long after it has made the module.
+#[test]
+fn names_of_functions_cost_no_thread() {
+    // V8 reads all of them, whatever length the part with them says it has.
+    let cases = [
+        ("6e6, 1", true),
+        ("6e6, 1, 0", true),
+        ("1.6e6, 1", true),
+        ("1.5e6, 1", false),
+        // V8 needs the most when they are just so far apart.
+        ("1.5e6, 4", false),
+        ("1.5e6, 4.1", false),
+    ];
+    for (names, is_refused) in cases {
+        let source = script(&format!(
+            "{NAMED}
+             const module = attempt(() => new WebAssembly.Module(named({names})));
+             if (typeof module === 'string') {{
+               module.split(':')[0];
+             }} else {{
+               fill(6e5);
+               link(module, get)();
+               typeof stack;
+             }}"
+        ));
+        // It fails if the process has gone.
+        let ended = hostile_job(&Job {
+            heap_mib: 1000,
+            buffers_mib: 1000,
+            ..Job::script(&source)
+        });
+        if is_refused {
+            ended.assert_value(r#""RangeError""#);
+        } else {
+            assert_is_text_or_memory(&ended);
+        }
+    }
+}
+
+fn assert_is_text_or_memory(ended: &Ended) {
+    let is_fine = match &ended.outcome {
+        Outcome::Ok(kind) => *kind == string("string"),
+        outcome => *outcome == Outcome::Limit("memory"),
+    };
+    assert!(is_fine, "{ended:?}");
+}
+
+/// One error can come through many modules. A module that is refused does not count, so a smaller one still fits.
+#[test]
+fn names_of_functions_count_together_for_all_modules() {
+    run(&format!(
+        "{NAMED}
+         const large = named(5e5, 1), small = named(6e4, 1);
+         const [made, error] = count(() => new WebAssembly.Module(large));
+         [made, error, count(() => WebAssembly.validate(small))[0]]"
+    ))
+    .assert_value(&format!(r#"[3,"{TOO_MANY_NAMES}",1]"#));
+
+    // As many as fit, beside much else.
+    for step in [1.0, 4.0, 4.1] {
+        let source = script(&format!(
+            "{NAMED}
+             const all = [];
+             for (let i = 0; i < 3; i++) all.push(new WebAssembly.Module(named(5e5 + i, {step})));
+             fill(1.2e6);
+             all.reduce((f, module) => link(module, f), get)();
+             typeof stack"
+        ));
+        assert_is_text_or_memory(&hostile_job(&Job {
+            heap_mib: 1000,
+            buffers_mib: 1000,
+            ..Job::script(&source)
+        }));
+    }
+}
+
+/// V8 copies the names of all functions that a module imports or exports, if one without a name of its own is in the stack of an error, and
+/// it makes a string of a name.
+#[test]
+fn long_names_count_together_for_all_modules_too() {
+    let import =
+        "wasm(T0, section(2, [1], leb(len), long, leb(len), long, [0, 0]), section(3, [1, 0]),
+        section(7, [1, 1, 102, 0, 1]), code)";
+    let export = "wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [2], leb(len), long, [0, 1], [1, 102, 0, 1]), code)";
+    let own = "cat(wasm(T0, section(2, [1, 0, 0, 0, 0]), section(3, [1, 0]), section(7, [1, 1, 102, 0, 1]), code),
+        section(0, [4, 110, 97, 109, 101, 1, 0, 1, 1], leb(len), wide))";
+    for (module, len, fit) in [
+        (import, 5e5, 20),
+        (export, 1e6, 20),
+        (own, 4e6, 7),
+        (own, 3e7, 1),
+    ] {
+        for buffers in [0.0, 6e5] {
+            let source = script(&format!(
+                "{NAMED}
+                 const len = {len}, long = new Uint8Array(len).fill(97), code = section(10, [1, 4, 0, 0x10, 0, 0x0b]);
+                 // One character that is not Latin-1, so V8 needs the most for it.
+                 const wide = long.slice();
+                 wide.set([0xc4, 0x81]);
+                 const all = [];
+                 const error = attempt(() => {{ for (;;) all.push(new WebAssembly.Module({module})) }});
+                 fill({buffers});
+                 const name = String.fromCharCode(...long.subarray(0, 1)).repeat(len);
+                 const from = (f) => ({{ '': {{ '': f }}, [name]: {{ [name]: f }} }});
+                 all.reduce((f, module) => new WebAssembly.Instance(module, from(f)).exports.f, get)();
+                 [all.length, error, typeof stack]"
+            ));
+            // It fails if the process has gone.
+            let ended = hostile_job(&Job {
+                heap_mib: 1000,
+                buffers_mib: 1000,
+                ..Job::script(&source)
+            });
+            if ended.outcome != Outcome::Limit("memory") || buffers == 0.0 {
+                ended.assert_value(&format!(r#"[{fit},"{TOO_MANY_NAMES}","string"]"#));
+            }
+        }
+    }
 }
 
 /// Each way to a module counts, those that only check one too.
@@ -406,38 +579,420 @@ fn a_program_can_make_only_so_many_modules_and_instances() {
     );
 }
 
-/// V8 cannot be stopped while it makes one of these. If the first import of each came from a function that makes the next one,
-/// they would all have begun before the first has taken its memory.
+/// `importing(n)`: a module that imports `n` functions, all of them `from['']['']`.
+const IMPORTING: &str = "
+    const importing = (n) => wasm(T0, section(2, leb(n), times(n, [0, 0, 0, 0])));
+    const from = { '': { '': () => {} } };
+    ";
+const TOO_MANY_IMPORTS: &str =
+    "RangeError: too many WebAssembly imports: all instances of a program together can have 65536";
+
+/// However it makes them, and also those that fail.
 #[test]
-fn instances_that_make_each_other_are_stopped_at_the_limit() {
+fn all_instances_of_a_program_have_only_so_many_imports() {
+    run(&format!(
+        "{IMPORTING}
+         const {{ Module, Instance, instantiate }} = WebAssembly, one = new Module(importing(1)), none = new Module(empty);
+         const large = importing(1500), module = new Module(large);
+         (async () => {{
+           const more = async () => {{ try {{ await instantiate(one, from) }} catch (error) {{ return String(error) }} }};
+           for (let i = 0; i < 40; i++) new Instance(module, from);
+           new (class extends Instance {{}})(module, from);
+           await instantiate(module, from);
+           const {{ instance }} = await instantiate(large, from);
+           new Instance(new Module(importing(1036)), from);
+           new Instance(none).exports.f();
+           return [instance instanceof Instance, attempt(() => new Instance(one, from)), await more(),
+             attempt(() => Reflect.construct(Instance, [one, from], Object))];
+         }})()"
+    ))
+    .assert_value(&format!(
+        r#"[true,"{TOO_MANY_IMPORTS}","{TOO_MANY_IMPORTS}","{TOO_MANY_IMPORTS}"]"#
+    ));
+    run(&format!(
+        "{IMPORTING}
+         const make = (n) => attempt(() => new WebAssembly.Instance(new WebAssembly.Module(importing(n)), {{}})).slice(0, 10);
+         const all = new Set(Array.from({{ length: 43 }}, () => make(1500)));
+         [...all, make(1035), make(2), make(1), make(1)]"
+    ))
+    .assert_value(r#"["TypeError:","TypeError:","RangeError","TypeError:","RangeError"]"#);
+}
+
+/// The largest module we know has 834. One that is refused does not count.
+#[test]
+fn an_instance_has_only_so_many_imports() {
+    run(&format!(
+        "{IMPORTING}
+         const make = (n) => new WebAssembly.Instance(new WebAssembly.Module(importing(n)), from) instanceof WebAssembly.Instance;
+         [...new Set(Array.from({{ length: 50 }}, () => attempt(() => make(1501)))), make(1500)]"
+    ))
+    .assert_value(
+        r#"["RangeError: too many WebAssembly imports: one instance can have 1500",true]"#,
+    );
+}
+
+/// V8 keeps something of each import for the whole process, in which other tenants have programs.
+#[test]
+fn a_program_that_imports_without_end_costs_its_neighbour_nothing() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..waits(
+            &format!("{IMPORTING} const module = new WebAssembly.Module(importing(100))"),
+            "new WebAssembly.Instance(module, from) instanceof WebAssembly.Instance",
+        )
+    });
+    let call = service.call_of(beside);
+    // A thousand types, and each instance gets a function with another number of parameters. So all of it is new to V8.
     let source = "
-        const T = 20000, A = 20, kinds = [0x7f, 0x7e, 0x7d, 0x7c];
-        const types = new Uint8Array(T * 11), imports = [];
-        for (let i = 0; i < T; i++) types.set([0x60, 8, ...[0, 1, 2, 3, 4, 5, 6, 7].map((k) => kinds[i >> 2 * k & 3]), 0], i * 11);
-        for (let a = 0; a < A; a++) {
-          const some = new Uint8Array(T * 7);
-          for (let i = 0; i < T; i++) some.set([0, 1, 65 + a, 0, i & 127 | 128, i >> 7 & 127 | 128, i >> 14], i * 7);
-          imports.push(some);
+        const kinds = [0x7f, 0x7e, 0x7d, 0x7c], types = [], imports = [];
+        for (let i = 0; i < 1000; i++) {
+          types.push(0x60, 5, ...[0, 1, 2, 3, 4].map((k) => kinds[i >> 2 * k & 3]), 0);
+          imports.push(0, 0, 0, ...leb(i));
         }
-        const module = new WebAssembly.Module(wasm(section(1, leb(T), types),
-          section(2, leb(T * A + 1), [0, 1, 0x67, 0, 0], ...imports)));
-        const taking = (n) => new Function(...Array.from({ length: n }, (_, i) => 'a' + i), '');
-        const all = [];
-        for (let depth = 0; depth < 12; depth++) {
-          const from = {};
-          for (let a = 0; a < A; a++) from[String.fromCharCode(65 + a)] = taking(9 + depth * A + a);
-          all.push(from);
-        }
-        const make = (depth) => {
-          Object.defineProperty(all[depth], 'g', { get() { if (depth < 11) make(depth + 1); return () => {} } });
-          return new WebAssembly.Instance(module, { '': all[depth] });
-        };
-        make(0)";
-    let ended = hostile_job(&Job {
-        heap_mib: 256,
+        const module = new WebAssembly.Module(wasm(section(1, leb(1000), types), section(2, leb(1000), imports)));
+        const names = [];
+        for (;; names.push('a' + names.length)) new WebAssembly.Instance(module, { '': { '': new Function(...names, '') } });";
+    let ended = service.run(&Job {
+        tenant: 2,
         ..job(source)
     });
-    assert_eq!(ended.outcome, Outcome::Limit("memory"));
+    let Outcome::Error(error) = &ended.outcome else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(
+        format!("{}: {}", error.name, error.message),
+        TOO_MANY_IMPORTS
+    );
+    service.answer(&call, &Model::Undefined);
+    service.end_of(beside).assert_value("true");
+    // And the process takes the next one.
+    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+    service.close().assert_quiet();
+}
+
+/// Alone and beside a program of another tenant, which goes on as if nothing had been. The process stays, whatever the program has done.
+///
+/// But for one thing, which is the promise of docs/api.md under "Programs that do not stop": among strangers a program has a second to
+/// stop in, and that is real time. If its thread did not get a processor for so long, the process is given up for that and for nothing
+/// else. The neighbour ends as always, and the next run is handed back. That is let pass once in the whole test, and the same program
+/// then has to stop in a new process. So a machine that stood still once passes, and a program that never stops does not, even if
+/// it is the only one here that does so.
+#[test]
+fn tables_that_grow_without_end_end_only_their_program() {
+    let grows = |element: &str, first: &str| {
+        script(&format!(
+            "for (const all = [];;) {{
+               const it = new WebAssembly.Table({{ element: '{element}', initial: {first} }});
+               all.push(it);
+               while (it.length <= 9_800_000) it.grow(200_000);
+             }}"
+        ))
+    };
+    let start = || {
+        let mut command = service::command();
+        command.arg("--shared-process");
+        let mut service = Service::with(command);
+        assert!(matches!(service.next(), Message::Hello));
+        service
+    };
+    let mut given_up: Option<(String, Ended)> = None;
+    for has_neighbour in [false, true] {
+        let mut service = start();
+        for element in ["anyfunc", "externref"] {
+            for heap_mib in [16, 32, 128] {
+                // In small steps, and as large as one can be in a single one.
+                for first in ["1000", "10_000_000"] {
+                    let what = format!(
+                        "{element}, {heap_mib} MiB, {first} at first, beside another: {has_neighbour}"
+                    );
+                    eprintln!("{what}");
+                    loop {
+                        let beside = has_neighbour.then(|| {
+                            let beside = service.start(&Job {
+                                tenant: 1,
+                                ..waits(
+                                    "const all = new WebAssembly.Table({ element: 'anyfunc', initial: 100_000 })",
+                                    "all.grow(100_000) + all.length",
+                                )
+                            });
+                            (beside, service.call_of(beside))
+                        });
+                        let ended = service.run(&Job {
+                            tenant: 2,
+                            heap_mib,
+                            ..Job::script(&grows(element, first))
+                        });
+                        if ended.outcome != Outcome::Limit("memory") {
+                            panic!("{what}: {ended:?}, {:?}", service.last_words());
+                        }
+                        if ended.stays {
+                            service.leaving();
+                        }
+                        if let Some((beside, call)) = beside {
+                            service.answer(&call, &Model::Undefined);
+                            service.end_of(beside).assert_value("300000");
+                        }
+                        if ended.stays {
+                            assert_lost(&service.close(), 0, DID_NOT_STOP);
+                            // With a processor for all that time it is most likely V8 that did not stop.
+                            assert!(ended.cpu_ms < 900.0, "{what}: {ended:?}");
+                            assert!(
+                                given_up.is_none(),
+                                "{what}: {ended:?}, and before it {given_up:?}"
+                            );
+                            // Not `eprintln!`: of a test that passes, `cargo test` would not show it.
+                            writeln!(
+                                std::io::stderr(),
+                                "given up once, now again: {what}: {ended:?}"
+                            )
+                            .unwrap();
+                            given_up = Some((what.clone(), ended));
+                            service = start();
+                            continue;
+                        }
+                        // Before the next program, or that one would be blamed for this one.
+                        let next = service.run(&Job::script(NEXT));
+                        if !matches!(&next.outcome, Outcome::Ok(value) if show(value) == NEXT_RESULT)
+                        {
+                            panic!(
+                                "after {what}: {ended:?}, {next:?}, {:?}",
+                                service.last_words()
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        service.close().assert_quiet();
+    }
+}
+
+/// `claiming(n)`: a module that has a type for each of `n` functions and no code. V8 looks at it and refuses it. `having(n)`: one that
+/// has the code too, and exports the first as `f`.
+const CLAIMING: &str = "
+    const functions = (n) => section(3, leb(n), new Uint8Array(n));
+    const claiming = (n) => wasm(T0, functions(n));
+    const claim = (n) => attempt(() => new WebAssembly.Module(claiming(n)));
+    const having = (n) => wasm(T0, functions(n), E0, section(10, leb(n), times(n, [2, 0, 0x0b])));
+    ";
+
+const TOO_MANY_FUNCTIONS: &str = "RangeError: too many WebAssembly functions: all modules of a program together can have 1310720";
+
+/// Also those that fail, and those that are only checked. A module that is refused does not count, so a smaller one still fits.
+#[test]
+fn all_modules_of_a_program_have_only_so_many_functions() {
+    run(&format!(
+        "{CLAIMING}
+         const large = claim(1e6).startsWith('CompileError');
+         [large, claim(310721), WebAssembly.validate(claiming(310719)), claim(2),
+           new WebAssembly.Instance(new WebAssembly.Module(empty)).exports.f(),
+           claim(1), attempt(() => WebAssembly.validate(empty)) === claim(1)]"
+    ))
+    .assert_value(&format!(
+        r#"[true,"{TOO_MANY_FUNCTIONS}",false,"{TOO_MANY_FUNCTIONS}",undefined,"{TOO_MANY_FUNCTIONS}",true]"#
+    ));
+}
+
+/// V8 never sees one of these.
+#[test]
+fn the_functions_of_a_module_that_is_too_large_do_not_count() {
+    run(&format!(
+        "{CLAIMING}
+         const large = wasm(T0, section(3, leb(1e6), new Uint8Array(3e6)));
+         const all = [0, 1].map(() => attempt(() => new WebAssembly.Module(large)).slice(0, 47));
+         [...all, claim(1e6).slice(0, 12)]"
+    ))
+    .assert_value(
+        r#"["RangeError: the WebAssembly module is too large","RangeError: the WebAssembly module is too large","CompileError"]"#,
+    );
+}
+
+/// About as many as the module with the most we know has. That one is refused for its size, 270 MiB, and not for its functions.
+#[test]
+fn a_module_with_about_as_many_functions_as_the_largest_we_know_works() {
+    run(&format!(
+        "{CLAIMING}
+         const {{ f }} = new WebAssembly.Instance(new WebAssembly.Module(having(617490))).exports;
+         f()"
+    ))
+    .assert_value("undefined");
+}
+
+/// V8 can open a part of its table for each import of an instance, and has asked the program for all of them by then. So what has begun has
+/// to find room, however long the program takes over its imports.
+#[test]
+fn an_instance_that_has_begun_keeps_its_room_and_a_small_one_beside_it_still_begins() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let stays = script(&format!(
+        "{IMPORTING} (host) => new WebAssembly.Instance(new WebAssembly.Module(importing(1500)), {{ '': {{ get ''() {{ host.wait(); for (;;); }} }} }})"
+    ));
+    let holds = service.start(&Job {
+        tenant: 2,
+        host: &["wait"],
+        input: string(&stays),
+        ..Job::new("export default (script, host) => void (0, eval)(script)(host)")
+    });
+    service.call_of(holds);
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..job(&format!(
+            "{CLAIMING}{IMPORTING}
+             const make = (bytes, from) => new WebAssembly.Instance(new WebAssembly.Module(bytes), from);
+             [attempt(() => void make(importing(834), from)), make(importing(40), from) instanceof WebAssembly.Instance,
+               make(having(16384)).exports.f()]"
+        ))
+    });
+    service
+        .end_of(beside)
+        .assert_value(&format!(r#"["{NO_ROOM}",true,undefined]"#));
+    assert_eq!(service.worn_out(), 2);
+    service.cancel(holds);
+    service.end_of(holds);
+    service.close().assert_quiet();
+}
+
+/// It has got nothing, and the other one keeps the room.
+#[test]
+fn who_asks_for_much_beside_one_that_stays_is_not_named() {
+    let mut command = service::command();
+    command.arg("--shared-process");
+    let mut service = Service::with(command);
+    assert!(matches!(service.next(), Message::Hello));
+    let stays = script(&format!(
+        "{IMPORTING} (host) => new WebAssembly.Instance(new WebAssembly.Module(importing(300)), {{ '': {{ get ''() {{ host.wait(); for (;;); }} }} }})"
+    ));
+    let holds = service.start(&Job {
+        tenant: 2,
+        host: &["wait"],
+        input: string(&stays),
+        ..Job::new("export default (script, host) => void (0, eval)(script)(host)")
+    });
+    service.call_of(holds);
+    let beside = service.start(&Job {
+        tenant: 1,
+        ..job(&format!(
+            "{IMPORTING} attempt(() => void new WebAssembly.Instance(new WebAssembly.Module(importing(1500)), from))"
+        ))
+    });
+    service
+        .end_of(beside)
+        .assert_value(&format!(r#""{NO_ROOM}""#));
+    assert_eq!(service.worn_out(), 2);
+    service.cancel(holds);
+    service.end_of(holds);
+    service.close().assert_quiet();
+}
+
+const NO_ROOM: &str = "RangeError: no room for more WebAssembly functions in this process. \
+     It takes no new programs now, so if this program is run again it gets another process";
+
+const NO_ROOM_BESIDE_ITS_OWN: &str = "RangeError: no room for more WebAssembly functions beside the modules and \
+     instances that this program is still making. Make this one when those are made";
+
+/// All eight programs have made their module before any starts its instances, and all are halfway before any can finish.
+/// Two such instances fit together. A third could spend its whole wait beside a succession of pairs.
+#[test]
+fn large_instances_at_the_same_time_all_begin() {
+    let mut service = Service::new();
+    let source = format!(
+        "{TOOLS}{IMPORTING}
+         export default async (_, host) => {{
+           const module = new WebAssembly.Module(importing(834));
+           await host.wait();
+           let made = 0;
+           for (let half = 0; half < 2; half++) {{
+             for (let i = 0; i < 10; i++) {{
+               if (new WebAssembly.Instance(module, from) instanceof WebAssembly.Instance) made++;
+             }}
+             await host.wait(made);
+           }}
+           return made;
+         }}"
+    );
+    let job = Job {
+        host: &["wait"],
+        ..Job::new(&source)
+    };
+    let runs = [(); 8].map(|()| service.start(&job));
+    let mut calls = runs.map(|run| service.call_of(run));
+    for made in [10.0, 20.0] {
+        for pair in calls.chunks_mut(2) {
+            service.at_once(|service| {
+                for call in pair.iter() {
+                    service.answer(call, &Model::Undefined);
+                }
+            });
+            for call in pair {
+                *call = service.call_of(call.run);
+                assert_eq!(call.value, Model::Number(made));
+            }
+        }
+    }
+    for call in calls {
+        service.answer(&call, &Model::Undefined);
+        service.end_of(call.run).assert_value("20");
+    }
+    service.run(&Job::script(NEXT)).assert_value(NEXT_RESULT);
+    service.close().assert_quiet();
+}
+
+/// `wasm_size::imports` of the core reads how many there are from the front of the section. If V8 takes this after an update, one entry can
+/// stand for many: count what is in the groups.
+#[test]
+fn v8_takes_no_groups_of_imports() {
+    for group in [
+        "[1, 0, 0, 0x7f, 2, 1, 97, 0, 0, 1, 98, 0, 0]",
+        "[1, 0, 0, 0x7e, 0, 0, 2, 1, 97, 1, 98]",
+    ] {
+        let said = format!(
+            "const said = attempt(() => new WebAssembly.Module(wasm(T0, section(2, {group}))));
+             [said.startsWith('CompileError'), said.includes('--wasm-compact-imports')]"
+        );
+        run(&said).assert_value("[true,true]");
+    }
+}
+
+/// V8 cannot be stopped while it makes one of these. If an import of each came from a function that makes the next one, they would all have
+/// begun before the first has taken its room.
+#[test]
+fn instances_that_make_each_other_begin_only_as_long_as_there_is_room_for_all() {
+    let made = |imports: u32| {
+        let mut service = Service::new();
+        let run = service.start(&job(&format!(
+            "{IMPORTING}
+             const module = new WebAssembly.Module(importing({imports}));
+             let depth = 0;
+             const make = () => {{
+               let isFirst = true;
+               depth++;
+               return new WebAssembly.Instance(module, {{ '': {{ get ''() {{
+                 if (isFirst) {{ isFirst = false; if (depth < 60) make(); }}
+                 return () => {{}};
+               }} }} }});
+             }};
+             [attempt(() => void make()), depth]"
+        )));
+        (service, run)
+    };
+    for (imports, depth) in [(1500, 2), (64, 31)] {
+        let (mut service, run) = made(imports);
+        service
+            .end_of(run)
+            .assert_value(&format!(r#"["{NO_ROOM_BESIDE_ITS_OWN}",{depth}]"#));
+        // Nothing is wrong with the process, so it stays.
+        service.close().assert_quiet();
+    }
+    let (mut service, run) = made(30);
+    service.end_of(run).assert_value("[undefined,60]");
+    service.close().assert_quiet();
 }
 
 /// One function `f` that calls the first import, `a.b`, and runs at once if `starts`.

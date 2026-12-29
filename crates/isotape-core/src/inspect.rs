@@ -27,6 +27,14 @@ pub(crate) struct Line {
     cut: bool,
 }
 
+/// Makes room for `more` bytes of output. It doubles, but never takes more than the `left` bytes that may still come. Most
+/// lines are short, and get their room at once.
+pub(crate) fn reserve(bytes: &mut Vec<u8>, more: usize, left: usize) {
+    if bytes.capacity() - bytes.len() < more {
+        bytes.reserve_exact(more.max(bytes.capacity().max(64).min(left)));
+    }
+}
+
 /// The objects around the one that is shown.
 struct Around<'a> {
     object: v8::Local<'a, v8::Object>,
@@ -91,6 +99,11 @@ impl Line {
         &self.bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn room_taken(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     /// Whether something did not fit.
     pub(crate) fn is_cut(&self) -> bool {
         self.cut
@@ -126,7 +139,8 @@ impl Line {
     /// Output has a limit of its own, which bounds this too.
     fn reserve(&mut self, more: usize) {
         if self.bytes.capacity() - self.bytes.len() < more {
-            malloc::uncounted(|| self.bytes.reserve(more));
+            let left = self.room - self.bytes.len();
+            malloc::uncounted(|| reserve(&mut self.bytes, more, left));
         }
     }
 
@@ -205,15 +219,44 @@ impl Line {
 
     fn quoted(&mut self, scope: &v8::PinScope<'_, '_>, text: v8::Local<v8::String>) {
         self.push("'");
-        for char in guest_error::cut(scope, text, LONGEST_STRING).chars() {
+        if self.cut || self.is_full() {
+            // Even the closing quote won't fit. Don't ask V8 for the string.
+            self.cut = true;
+            return;
+        }
+        let value = guest_error::cut(scope, text, LONGEST_STRING);
+        // Copy plain text in runs. Once the pending run fills the line, push clips the rest.
+        let mut start = 0;
+        for (at, char) in value.char_indices() {
+            if at - start >= self.room - self.bytes.len() {
+                break;
+            }
+            if char != '\'' && char != '\\' && !char.is_control() {
+                continue;
+            }
+            if start < at {
+                self.push(&value[start..at]);
+            }
             match char {
-                '\'' | '\\' => self.push(&format!("\\{char}")),
-                char if char.is_control() => self.push(&char.escape_default().to_string()),
-                char => self.push(char.encode_utf8(&mut [0; 4])),
+                '\'' => self.push("\\'"),
+                '\\' => self.push("\\\\"),
+                '\t' => self.push("\\t"),
+                '\n' => self.push("\\n"),
+                '\r' => self.push("\\r"),
+                _ => {
+                    for part in char.escape_default() {
+                        self.push(part.encode_utf8(&mut [0; 4]));
+                    }
+                }
             }
             if self.cut {
                 return;
             }
+            start = at + char.len_utf8();
+        }
+        self.push(&value[start..]);
+        if self.cut {
+            return;
         }
         self.push("'");
         if text.length() > LONGEST_STRING {
@@ -750,6 +793,27 @@ mod tests {
 
     use super::*;
     use crate::malloc::Account;
+
+    #[test]
+    fn quoted_strings_keep_the_utf8_prefix_that_fits_even_inside_an_escape() {
+        crate::engine::start(crate::engine::abort);
+        let isolate = &mut crate::counts::isolate(Default::default());
+        v8::scope!(let scope, isolate);
+        let context = crate::counts::context(scope);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let controls: String = ('\0'..='\u{9f}').filter(|c| c.is_control()).collect();
+        let escaped: String = controls.chars().flat_map(char::escape_default).collect();
+        let text = v8::String::new(scope, &format!("é'abc\\\"{controls}😀tail\t")).unwrap();
+        let expected = format!("'é\\'abc\\\\\"{escaped}😀tail\\t'");
+        for room in 0..=expected.len() + 1 {
+            let mut line = Line::new(room);
+            line.quoted(scope, text);
+            let end = expected.floor_char_boundary(room);
+            assert_eq!(line.bytes(), &expected.as_bytes()[..end], "room {room}");
+            assert_eq!(line.is_cut(), room < expected.len(), "room {room}");
+            assert!(line.room_taken() <= room);
+        }
+    }
 
     /// Such a list is as large as the object, however little room there is.
     #[test]

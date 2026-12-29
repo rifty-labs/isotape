@@ -21,14 +21,27 @@ function valueOf(result: RunResult): unknown {
 const failed = (message: string | RegExp) => ({ name: "IsotapeError", code: "ISOTAPE_SETUP_FAILED", message });
 const released = { name: "IsotapeError", code: "ISOTAPE_RELEASED" };
 
-test("the example of docs/api.md is a file, and does what it says", time, async (t) => {
-  const file = "../examples/prepared-environment.ts";
-  const docs = readFileSync(new URL("../../../docs/api.md", import.meta.url), "utf8");
-  const example = readFileSync(new URL(file, import.meta.url), "utf8");
-  assert.ok(docs.includes(`\`\`\`ts\n${example}\`\`\`\n`));
-  const run = t.mock.method(Isotape.prototype, "run");
-  await import(file);
-  assert.equal(valueOf(await run.mock.calls[0]!.result!), "12.50 EUR");
+for (const [name, value] of [["prepared-environment", "12.50 EUR"], ["called-once", "<b>Nuts &amp; bolts</b>"]] as const) {
+  test(`the example ${name} of docs/api.md is a file, and does what it says`, time, async (t) => {
+    const file = `../examples/${name}.ts`;
+    const docs = readFileSync(new URL("../../../docs/api.md", import.meta.url), "utf8");
+    const example = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.ok(docs.includes(`\`\`\`ts\n${example}\`\`\`\n`));
+    const run = t.mock.method(Isotape.prototype, "run");
+    await import(file);
+    assert.equal(valueOf(await run.mock.calls[0]!.result!), value);
+  });
+}
+
+// "Call once what programs will use" in docs/api.md stands on this.
+test("what the setup has called is in the state with its code", time, async (t) => {
+  const { isotape } = open(t);
+  // The text of the function is in the state either way.
+  const body = Array.from({ length: 10_000 }, (_, n) => `x=x*${n}+1;`).join("");
+  const bytesAfter = async (call: string) =>
+    stateOf(await isotape.prepare({ trustedCode: `globalThis.long = (x) => { if (x) return x; ${body} };\n${call}` }))!.bytes.length;
+  const [without, withCode] = [await bytesAfter("long;    "), await bytesAfter("long(1); ")];
+  assert.ok(withCode - without > 50_000, `${without} bytes, and ${withCode} after the call`);
 });
 
 // docs/protocol.md, "Heap": too little would be a breach, and the worker would end with all its runs.
@@ -172,6 +185,10 @@ test("a setup that fails rejects with a text for people", time, async (t) => {
     [{ trustedCode: "globalThis.WebAssembly = {}" }, /^The setup assigned to `WebAssembly`\. .* Do it on first use instead\.$/],
     [{ trustedCode: "Object.freeze(Date.prototype)" }, /^The setup froze or sealed `Date\.prototype`\. /],
     [{ trustedCode: "setTimeout(() => {}, 1000)" }, /^The setup left timers that are still waiting: 1\. /],
+    [
+      { trustedCode: "globalThis.all = Array.from({ length: 65 }, () => new ArrayBuffer(1 << 20))" },
+      /^The setup left too many ArrayBuffers: 65 of about 960 KiB or more, .* can have 64 of about 960 KiB or more, .*Make one large ArrayBuffer/,
+    ],
     [{ trustedCode: "globalThis.rules = new Intl.PluralRules('en')" }, /^It looks as if the setup left an `Intl\.PluralRules`, /],
     // V8 ends the process over this one.
     [

@@ -7,8 +7,8 @@ export interface IsotapeOptions {
   /** Programs running at once, all tenants together. Others wait. At least 1. Default 32. */
   readonly maxRuns?: number;
   /**
-   * Programs of one tenant running at once, with those that have ended for you but do not stop, and those whose compiled
-   * form is being made. Others wait. At least 1. Default 8.
+   * Programs of one tenant running at once, with those that have ended for you but do not stop, those whose compiled form
+   * is being made, and large ones whose memory is still being given back. Others wait. At least 1. Default 8.
    */
   readonly maxRunsPerTenant?: number;
   /**
@@ -29,6 +29,12 @@ export interface IsotapeOptions {
   readonly idleProcessMs?: number;
   /** A directory to keep prepared environments in between service starts, for this user only. Default: not kept. */
   readonly cacheDirectory?: string;
+  /**
+   * Ask Linux to limit each worker process and all workers together. This can save your service when memory runs
+   * out, but it can still end, and a worker can end sooner. Listen for ISOTAPE_NO_MEMORY_GROUPS before the first
+   * run or prepare. Programs can still run without the requested limits. Default false.
+   */
+  readonly memoryGroups?: boolean;
 }
 
 export interface RunOptions {
@@ -86,7 +92,7 @@ export interface ErrorResult extends ResultBase {
 /** The program was stopped: it reached a limit, or its process held too much memory. */
 export interface LimitResult extends ResultBase {
   readonly status: 'limit';
-  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code or memory in all. By itself that says nothing against this one. */
+  /** `'process-memory'`: the programs of its process held too much together, of working memory, machine code, memory in all or addresses for it. By itself that says nothing against this one. */
   readonly limit: 'memory' | 'cpu' | 'wall' | 'value' | 'process-memory';
   /** Only with `'process-memory'`: this was the only run in that process since the process started, so it is this program's doing. */
   readonly alone?: boolean;

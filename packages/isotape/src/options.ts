@@ -36,6 +36,9 @@ export function placesFor(machineBytes: number, containerBytes: number | undefin
  */
 export const MOST_NAME = 1000;
 
+/** The least that a program may ask for as `heapMiB`. */
+export const LEAST_HEAP_MIB = 8;
+
 /** Standard value, least, most. */
 type Range = readonly number[];
 
@@ -47,7 +50,7 @@ const poolRanges = {
 } satisfies { readonly [name in keyof IsotapeOptions]?: readonly number[] };
 
 const setupLimitRanges = {
-  heapMiB: [128, 8, 2048],
+  heapMiB: [128, LEAST_HEAP_MIB, 2048],
   buffersMiB: [128, 0, 65_536],
   cpuMs: [1000, 1, MAX_MS],
   wallMs: [10_000, 1, MAX_MS],
@@ -60,14 +63,14 @@ const limitRanges = {
   hostCalls: [64, 1, 1024],
 } satisfies { readonly [name in keyof Limits]-?: readonly number[] };
 
-const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory"];
+const poolNames = [...Object.keys(poolRanges), "placement", "keepReady", "cacheDirectory", "memoryGroups"];
 const runNames = ["tenant", "code", "modules", "input", "host", "limits", "environment", "signal"];
 const prepareNames = ["trustedCode", "modules", "limits", "keepReady"];
 const limitNames = Object.keys(limitRanges);
 const setupLimitNames = Object.keys(setupLimitRanges);
 
 /** `mostTenants` and `textRoom` are for tests: see process.ts. */
-export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
+export type PoolOptions = { readonly shared: boolean; readonly keepReady: KeepReady; readonly cacheDirectory: string | undefined; readonly memoryGroups: boolean; readonly mostTenants?: number; readonly textRoom?: TextRoom } & { readonly [name in keyof typeof poolRanges]: number };
 
 /** All that `run` was given, read, checked and copied. */
 export interface RunRequest {
@@ -87,7 +90,7 @@ export interface RunRequest {
 
 export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   checkNames(options, "The options of `new Isotape`", "", poolNames);
-  const { placement = "process-per-tenant", keepReady = "auto", cacheDirectory } = options;
+  const { placement = "process-per-tenant", keepReady = "auto", cacheDirectory, memoryGroups = false } = options;
   if (placement !== "process-per-tenant" && placement !== "shared-process") {
     throw wrong("placement", placement, "'process-per-tenant' or 'shared-process'");
   }
@@ -95,11 +98,13 @@ export function readPoolOptions(options: IsotapeOptions): PoolOptions {
   if (cacheDirectory !== undefined && (typeof cacheDirectory !== "string" || cacheDirectory === "" || cacheDirectory.includes("\0"))) {
     throw wrong("cacheDirectory", cacheDirectory, "a string, the path of a directory");
   }
+  if (typeof memoryGroups !== "boolean") throw wrong("memoryGroups", memoryGroups, "true or false");
   return {
     shared: placement === "shared-process",
     keepReady,
     // Now: the service may change its working directory later.
     cacheDirectory: cacheDirectory === undefined ? undefined : resolve(cacheDirectory),
+    memoryGroups,
     ...readNumbers(options, "", { ...poolRanges, maxProcesses: [placesFor(totalmem(), process.constrainedMemory()), 1, MAX_MS] }),
   };
 }

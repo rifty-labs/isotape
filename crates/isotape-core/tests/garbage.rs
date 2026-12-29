@@ -317,17 +317,18 @@ fn a_program_is_not_asked_each_time_for_what_it_has_just_dropped() {
     let before = collected();
     let drops = Actor::start(
         1,
-        "const make = () => Array.from({ length: 80_000 }, (_, i) => ({ a: i, b: [i, i + 1] }));
+        "const make = () => new Array(6_000_000).length;
         let n = 0;
-        for (let i = 0; i < 200; i++) { n += make().length; await host.go(); }
+        for (let i = 0; i < 200; i++) { n += make(); await host.go(); }
         return n",
     );
     for _ in 0..200 {
         drops.go(drops.waits());
     }
-    drops.assert_ends_with("16000000");
-    // Two. If all it has made before each wait counted, more than 60. With other sizes it can be asked about 60 times anyway:
-    // when a small collection comes while all of it is alive, each time.
+    drops.assert_ends_with("1200000000");
+    // Once. If all it has made before each wait counted, more than 100. One large array and not many small objects: V8 begins a small
+    // collection when it is to make the next one, and the last one is garbage by then. Among many small objects one can begin while
+    // all of them are alive. Then they count, and the program is asked again and again: #300.
     let asked = collected() - before;
     assert!(asked < 20, "{asked}");
     holds.go(call);

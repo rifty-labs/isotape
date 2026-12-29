@@ -7,6 +7,7 @@
 import { execFileSync } from "node:child_process";
 import { deepStrictEqual } from "node:assert/strict";
 import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 import { copyBytes, readPoolOptions, readPrepareOptions, readRunOptions } from "../../../packages/isotape/src/options.ts";
 import { Pool } from "../../../packages/isotape/src/pool.ts";
 import { Starter } from "../../../packages/isotape/src/starter.ts";
@@ -14,7 +15,7 @@ import type { RunOptions } from "../../../packages/isotape/src/types.ts";
 
 /** What this needs of `Scenario` in `scenarios.rs`. */
 interface Scenario {
-  readonly measure: "run" | "run_after_pause" | "new_process" | { readonly per_operation: { readonly count: number; readonly without: Program } };
+  readonly measure: "run" | "run_after_pause" | "new_process" | "new_tenant" | "new_tenant_after_pause" | { readonly per_operation: { readonly count: number; readonly without: Program } };
   readonly snapshot: string | null;
   readonly is_known: boolean;
   readonly shared_bytes: { readonly len: number } | null;
@@ -46,9 +47,9 @@ const bytes = Array.from({ length: shared === null ? 0 : scenario.program.shared
 
 let runs = 0;
 
-function options(program: Program): RunOptions {
+function options(program: Program, tenant: string): RunOptions {
   return {
-    tenant: "bench",
+    tenant,
     // A text that differs from all before is new to the worker: it is sent, and compiled.
     code: scenario.is_known ? program.source : `${program.source}\n// ${++runs}`,
     ...(environment && { environment }),
@@ -60,8 +61,8 @@ function options(program: Program): RunOptions {
 }
 
 /** Nanoseconds for one run. Its isolate may still be there. The result is checked after the clock has stopped. */
-async function time(pool: Pool, program: Program): Promise<number> {
-  const given = options(program);
+async function time(pool: Pool, program: Program, tenant = "bench"): Promise<number> {
+  const given = options(program, tenant);
   const started = process.hrtime.bigint();
   const result = await pool.run(readRunOptions(given));
   const elapsed = process.hrtime.bigint() - started;
@@ -76,6 +77,48 @@ async function timeFirst(): Promise<number> {
   const elapsed = await time(pool, scenario.program);
   await pool.close(false);
   return elapsed;
+}
+
+/** An `Isotape` that has had one tenant, and closes after the next: so there are never many processes that wait for old ones. */
+async function openWithOneTenant(): Promise<Pool> {
+  const pool = open();
+  await time(pool, scenario.program, "the one before");
+  return pool;
+}
+
+async function timeNewTenant(pool: Pool): Promise<number> {
+  const elapsed = await time(pool, scenario.program, "a new one");
+  await pool.close(false);
+  return elapsed;
+}
+
+/** At once after the one before, so no process is ready for it, nor on its way. */
+async function timeSecondTenant(): Promise<number> {
+  const pool = await openWithOneTenant();
+  if (pool.state.spare !== undefined) throw new Error("a process for the next tenant is there already");
+  return timeNewTenant(pool);
+}
+
+/** The process for the next tenant starts when the first run of the one before is over. */
+async function timeTenantWithProcessReady(): Promise<number> {
+  const pool = await openWithOneTenant();
+  while (pool.state.spare?.isReady !== true) await sleep(1);
+  // The worker then makes an isolate, and does not say when it has it. This is far longer than that takes.
+  await sleep(100);
+  return timeNewTenant(pool);
+}
+
+function timeOne(program: Program): Promise<number> {
+  switch (measure) {
+    case "new_process":
+      return timeFirst();
+    case "new_tenant":
+      return timeSecondTenant();
+    case "new_tenant_after_pause":
+      return timeTenantWithProcessReady();
+    default:
+      return time(pool, program);
+  }
 }
 
 /** The other program, which does none of the operations. */
@@ -93,7 +136,7 @@ for await (const line of lines) {
   const program = isWithout ? without! : scenario.program;
   const times: number[] = [];
   for (let left = Number(isWithout ? line.slice("without ".length) : line); left > 0; left--) {
-    times.push(await (measure === "new_process" ? timeFirst() : time(pool, program)));
+    times.push(await timeOne(program));
   }
   process.stdout.write(`${JSON.stringify(times)}\n`);
 }

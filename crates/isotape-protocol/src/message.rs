@@ -6,7 +6,7 @@ use crate::{
 
 /// Raised with every change of the format; both sides must have the same. A test in packages/isotape/test/protocol/messages.test.ts
 /// fails if `vectors.json` changes without it.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 const GREETING: &[u8; 8] = b"isotape\0";
 
 /// The longest name, message, stack or code of a program's error, in UTF-16 units. The writer
@@ -426,6 +426,7 @@ pub struct Ended<'a> {
     body: &'a mut Vec<u8>,
     stays: bool,
     makes_forms: bool,
+    clears_up: bool,
     calls_not_sent: u32,
 }
 
@@ -444,6 +445,7 @@ impl<'a> Ended<'a> {
             body,
             stays: false,
             makes_forms: false,
+            clears_up: false,
             calls_not_sent: 0,
         })
     }
@@ -495,6 +497,7 @@ impl<'a> Ended<'a> {
             body,
             stays: false,
             makes_forms: false,
+            clears_up: false,
             calls_not_sent: 0,
         }
     }
@@ -515,6 +518,16 @@ impl<'a> Ended<'a> {
     pub fn making_forms(self) -> Self {
         Self {
             makes_forms: true,
+            ..self
+        }
+    }
+
+    /// The program has ended and held much, and its thread goes on until that is given back. [`Kind::Back`] comes then, as after
+    /// [`staying`](Self::staying). Of a run that has begun, and never together with that.
+    #[must_use]
+    pub fn clearing_up(self) -> Self {
+        Self {
+            clears_up: true,
             ..self
         }
     }
@@ -545,7 +558,8 @@ impl<'a> Ended<'a> {
             u8::from(truncated)
                 | u8::from(self.stays) << 1
                 | u8::from(calls.is_some()) << 2
-                | u8::from(self.makes_forms) << 3,
+                | u8::from(self.makes_forms) << 3
+                | u8::from(self.clears_up) << 4,
         );
         for ms in [usage.waited_ms, usage.wall_ms, usage.cpu_ms] {
             body.extend(ms.max(0.0).to_le_bytes());

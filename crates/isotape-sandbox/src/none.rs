@@ -29,3 +29,8 @@ pub(crate) unsafe fn lock_down(_kept: &[RawFd]) -> Result<OwnMemory, Unavailable
 pub(crate) unsafe fn lock_starter() -> Result<(), Unavailable> {
     Err(Unavailable::Platform)
 }
+
+/// See [`crate::lock_group_keeper`].
+pub(crate) fn lock_group_keeper(_folder: RawFd, _socket: RawFd) -> Result<(), Unavailable> {
+    Err(Unavailable::Platform)
+}

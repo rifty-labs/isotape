@@ -12,7 +12,7 @@ use common::{Ended, Outcome, program, small, state};
 use isotape_core::{
     Answer, Counts, KeptText, Limits, Lost, Outlet, Program, Run, Setup, Snapshot, counts,
     has_spare, is_looking_after_kept_pages, is_making_a_spare, keep_a_spare, keep_a_spare_beside,
-    load_ahead, look_after_kept_pages_every, look_after_the_spare,
+    load_ahead, look_after_kept_pages_every, look_after_the_spare, warm_up,
 };
 use isotape_protocol::{KeepReady, Violation};
 
@@ -582,6 +582,132 @@ scenes! {
         assert_eq!(cost(program("export default 1")).1, MADE_ITS_OWN);
     }
 
+    /// And a tenant that never comes again keeps none.
+    fn the_first_run_finds_the_isolate_of_the_warm_up() {
+        first_run_after_the_warm_up(KeepReady::Auto);
+    }
+
+    /// Without a state there is nothing that could be kept for longer.
+    fn the_first_run_finds_it_too_if_everything_is_to_be_kept() {
+        first_run_after_the_warm_up(KeepReady::Everything);
+    }
+
+    /// V8 would take it down on another processor, and the run would be slower for that. After the run it is of no use.
+    fn a_first_run_with_other_limits_leaves_the_isolate_of_the_warm_up_until_it_is_over() {
+        first_run_of_another_kind(program(WAITS), false);
+    }
+
+    fn a_first_run_from_a_state_leaves_the_isolate_of_the_warm_up_until_it_is_over() {
+        let state = state_from_elsewhere("globalThis.one = 1");
+        first_run_of_another_kind(program(WAITS).limits(Limits::default()).snapshot(&state), false);
+    }
+
+    fn a_first_run_that_nothing_is_kept_for_leaves_the_isolate_of_the_warm_up_until_it_is_over() {
+        let first = program(WAITS).limits(Limits::default());
+        first_run_of_another_kind(first.keep_ready(KeepReady::Nothing), false);
+    }
+
+    /// Nor does it matter how that run ends.
+    fn a_first_run_that_is_stopped_makes_the_isolate_of_the_warm_up_go() {
+        first_run_of_another_kind(program(WAITS), true);
+    }
+
+    /// Nor whether it began at all.
+    fn a_first_run_that_is_refused_makes_the_isolate_of_the_warm_up_go() {
+        let state = state_from_elsewhere("globalThis.all = Array.from({ length: 300_000 }, (_, i) => ({ i }))");
+        warm_up().unwrap();
+        assert!(has_spare());
+        let limits = Limits { heap_bytes: Limits::MIN_HEAP_BYTES, ..Limits::default() };
+        let (ended, cost, has_one) = cost(program("export default 1").snapshot(&state).limits(limits));
+        assert!(!matches!(ended.outcome, Outcome::Ok(_)), "{ended:?}");
+        assert_eq!((cost, has_one), ([0, 0, 1], false));
+    }
+
+    /// As long as it is there, any run it fits may have it.
+    fn a_run_beside_the_first_finds_the_isolate_of_the_warm_up() {
+        warm_up().unwrap();
+        let (first, called) = waits(program(WAITS));
+        called.recv().unwrap();
+        assert!(has_spare());
+        assert_eq!(cost(program("export default 1").limits(Limits::default())).1, FOUND_ONE);
+        first.cancel();
+        drop(first);
+        assert!(called.recv().is_err());
+        assert_eq!(counts().spares_dropped, 0);
+    }
+
+    /// The end of the first run takes only what was made before it.
+    fn the_end_of_the_first_run_leaves_an_isolate_that_was_made_later() {
+        // A call comes a moment before its program waits, and until then that needs a processor.
+        keep_a_spare_beside(100);
+        warm_up().unwrap();
+        assert!(has_spare());
+        let (first, called) = waits(program(WAITS));
+        called.recv().unwrap();
+        // This one takes it and goes on. The next is the first to end, and like the one before it.
+        let (second, calls) = waits(program(WAITS).limits(Limits::default()));
+        calls.recv().unwrap();
+        let (_, cost, has_one) = cost(program("export default 1").limits(Limits::default()));
+        assert_eq!((cost, has_one), (MADE_ITS_OWN, true));
+        assert_eq!(counts().isolates_ahead, 2);
+        for (run, calls) in [(first, called), (second, calls)] {
+            run.cancel();
+            drop(run);
+            assert!(calls.recv().is_err());
+            assert!(has_spare());
+        }
+        assert_eq!(counts().spares_dropped, 0);
+    }
+
+    /// There is one place.
+    fn a_second_warm_up_makes_no_second_isolate_for_the_first_run() {
+        warm_up().unwrap();
+        warm_up().unwrap();
+        assert!(has_spare());
+        assert_eq!(cost(program("export default 1").limits(Limits::default())).1[2], 0);
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, 1);
+    }
+
+    /// The service cannot know when the process is warm. So the isolate can be there, or be made still, or its thread has not
+    /// begun.
+    fn a_state_takes_the_place_of_the_isolate_of_the_warm_up() {
+        let state = state_from_elsewhere("globalThis.one = 1");
+        warm_up().unwrap();
+        assert!(has_spare());
+        first_run_finds_its_state(&state);
+        // The third is for the next run.
+        assert_eq!((counts().isolates_ahead, counts().spares_dropped), (3, 1));
+    }
+
+    fn a_state_that_is_wanted_right_after_the_warm_up_is_there_for_the_first_run() {
+        let state = state_from_elsewhere("globalThis.one = 1");
+        warm_up().unwrap();
+        first_run_finds_its_state(&state);
+    }
+
+    /// It has the place, and the first run may come for it.
+    fn a_warm_up_leaves_a_state_that_was_loaded_before() {
+        let state = state_from_elsewhere("globalThis.one = 1");
+        load_ahead(&state, &small()).unwrap();
+        warm_up().unwrap();
+        assert!(has_spare());
+        // It warms up in one of its own then, beside this. That must not count as the run's.
+        while sums()[..2] != [1, 1] {
+            std::thread::yield_now();
+        }
+        let first = program("export default one").snapshot(&state).keep_ready(KeepReady::Everything);
+        assert_eq!(cost(first).1, FOUND_ONE);
+    }
+
+    /// What its runs need is known from them.
+    fn a_warm_up_after_a_run_keeps_no_isolate() {
+        assert_eq!(cost(program("export default 1")).1, MADE_ITS_OWN);
+        warm_up().unwrap();
+        assert!(!has_spare());
+        assert_eq!(counts().isolates_ahead, 0);
+    }
+
     /// The bound of [`KeepReady::Everything`], and limits that the state does not fit in.
     fn a_state_is_not_loaded_ahead_where_it_has_no_room() {
         let large_one = state_from_elsewhere("globalThis.all = Array.from({ length: 3 }, () => new Array(4 << 20).fill(null))");
@@ -1042,6 +1168,57 @@ fn first_run_with_other_limits(limits: Limits) {
     let (ended, cost, has_one) = cost(run.keep_ready(KeepReady::Everything));
     ended.assert_value("1");
     assert_eq!((cost, has_one), ([1, 1, 1], false));
+}
+
+/// Waits for the test with one call.
+const WAITS: &str = "export default (_, { go }) => go()";
+
+fn first_run_after_the_warm_up(keep_ready: KeepReady) {
+    warm_up().unwrap();
+    assert!(has_spare());
+    let run = || {
+        let run = program("export default 1").limits(Limits::default());
+        let (ended, cost, has_one) = cost(run.keep_ready(keep_ready));
+        ended.assert_value("1");
+        (cost, has_one)
+    };
+    assert_eq!(run(), (FOUND_ONE, false));
+    assert_eq!(run(), (MADE_ITS_OWN, true));
+}
+
+/// It cannot use the isolate of the warm-up.
+fn first_run_of_another_kind(first: Program, is_stopped: bool) {
+    warm_up().unwrap();
+    assert!(has_spare());
+    let before = sums();
+    let more = || {
+        let after = sums();
+        [0, 1, 2].map(|at| after[at] - before[at])
+    };
+    let (run, called) = waits(first);
+    let call = called.recv().unwrap();
+    assert!(has_spare(), "it goes beside the run");
+    assert_eq!(more(), MADE_ITS_OWN);
+    if is_stopped {
+        run.cancel();
+    } else {
+        let value = common::input(&common::string("go"));
+        run.answer(call, Answer::Value(value));
+    }
+    drop(run);
+    assert!(called.recv().is_err());
+    assert!(!has_spare());
+    assert_eq!(more(), [1, 1, 1]);
+}
+
+/// Though the isolate of the warm-up has the place, or is about to.
+fn first_run_finds_its_state(state: &Snapshot) {
+    load_ahead(state, &small()).unwrap();
+    assert!(has_spare());
+    let first = program("export default one").snapshot(state);
+    let (ended, cost, has_one) = cost(first.keep_ready(KeepReady::Everything));
+    ended.assert_value("1");
+    assert_eq!((cost, has_one), (FOUND_ONE, true));
 }
 
 /// For states of some MiB.

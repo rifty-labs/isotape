@@ -19,6 +19,7 @@ use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t};
 use mach2::task::task_set_exception_ports;
 use mach2::traps::mach_task_self;
 
+use super::Rules;
 use super::trial::{
     Act, FAILED, LOCKED, NOT_LOCKED, REFUSED, SECONDS as TRIAL_SECONDS, WENT_THROUGH, end_within,
 };
@@ -51,7 +52,8 @@ impl std::error::Error for NotShown {}
 
 /// Starts one trial for each [`Act`], all at the same time, and says what is wrong if this macOS does not end each of them for
 /// what it did. `trial` gives the command for one. It gets the [name](Act::name) of an act as its last argument, and the process has to
-/// call [`try_out`](super::try_out) with that act.
+/// call [`try_out`](super::try_out) with that act. `rules` gives those that the workers will have: it is called once the trials are
+/// under way, and each gets them on descriptor 0.
 ///
 /// For a process that does nothing else: it ends by SIGALRM after 12 seconds, whether this has returned or not. macOS writes no
 /// reports about the trials, which all end by a signal if all is well.
@@ -59,7 +61,7 @@ impl std::error::Error for NotShown {}
 /// ```standalone_crate,ignore-x86_64-apple,ignore-linux
 /// use std::process::Command;
 ///
-/// use isotape_sandbox::{Act, check, try_out};
+/// use isotape_sandbox::{Act, Rules, check, try_out};
 ///
 /// if let Some(name) = std::env::args().nth(1) {
 ///     let act = Act::named(&name).ok_or("there is no such act")?;
@@ -67,7 +69,7 @@ impl std::error::Error for NotShown {}
 ///     unsafe { try_out(act) }
 /// }
 /// let this = std::env::current_exe()?;
-/// check(|| Command::new(&this))?;
+/// check(|| Command::new(&this), || Ok(Rules::make()))?;
 /// // Now a worker can rely on its lock.
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -75,7 +77,10 @@ impl std::error::Error for NotShown {}
 /// # Errors
 ///
 /// Do not use a locked process then. After [`NotShown::NoRoom`] another try may go well.
-pub fn check(trial: impl Fn() -> Command) -> Result<(), NotShown> {
+pub fn check(
+    trial: impl Fn() -> Command,
+    rules: impl FnOnce() -> std::io::Result<Rules>,
+) -> Result<(), NotShown> {
     end_within(SECONDS);
     let not_shown = |what: String| NotShown::Because(not_shown(&what));
     let port = port_for_crashes().map_err(not_shown)?;
@@ -88,8 +93,18 @@ pub fn check(trial: impl Fn() -> Command) -> Result<(), NotShown> {
     // What is started from here on inherits it. This process itself must not have it any longer than that: it would wait for its
     // own answer if it crashed.
     tell_crashes_to(port).map_err(not_shown)?;
-    let trials = Act::ALL.map(|act| (act, start(trial(), act)));
+    let mut trials = Act::ALL.map(|act| (act, start(trial(), act)));
     tell_crashes_to(MACH_PORT_NULL).map_err(not_shown)?;
+    // While the trials start.
+    let rules = rules().map_err(|error| not_shown(format!("The rules did not come: {error}")))?;
+    for (_, trial) in &mut trials {
+        if let Ok(trial) = trial
+            && let Some(input) = trial.stdin.take()
+        {
+            // If it has ended meanwhile, its end says more.
+            let _ = rules.send(input);
+        }
+    }
     // All of them, so that none is left when this returns.
     let ends = trials.map(|(act, trial)| (act, trial.and_then(end)));
     let mut has_room = true;
@@ -116,7 +131,7 @@ pub fn check(trial: impl Fn() -> Command) -> Result<(), NotShown> {
 fn start(mut trial: Command, act: Act) -> std::io::Result<Child> {
     trial
         .arg(act.name())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

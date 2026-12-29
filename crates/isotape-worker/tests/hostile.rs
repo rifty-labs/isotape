@@ -227,10 +227,10 @@ fn filling_the_heap_inside_one_call_loses_the_thread_and_nothing_else() {
     ] {
         lost(LONG, source, FULL_OR_LATE).assert_limit("memory");
     }
-    // The runs beside it leave no room for the piece.
+    // V8 needs 768 MiB for this at once, and the runs beside it leave no room for that. With less it could go on until its time is over.
     let job = Job {
         wall_ms: LONG,
-        ..Job::script(ONE_PIECE)
+        ..Job::script("'\\u0400'.repeat(3 * 2 ** 27).indexOf('b')")
     };
     lost_beside(&[2048, 1024, 128], &job, OUT_OF_MEMORY).assert_limit("memory");
 }
@@ -246,13 +246,17 @@ fn a_leaked_program_keeps_what_it_wrote() {
     assert_eq!(report.stdout, b"before");
 }
 
-/// Flattening the string needs 256 MiB of heap in the middle of the write.
-const WRITE_TOO_LONG: &str = "isotape.write('stdout', 'before');
-    const long = 'ab'.repeat(2 ** 27), a = [];
-    for (let i = 0; i < 55; i++) { a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }
-    isotape.write('stdout', long)";
+/// Flattening the string needs so many MiB of heap in the middle of the write.
+fn write_too_long(mib: usize) -> String {
+    format!(
+        "isotape.write('stdout', 'before');
+        const long = 'ab'.repeat({mib} * 2 ** 19), a = [];
+        for (let i = 0; i < 55; i++) {{ a.push('x'.repeat(1 << 20) + i); a[i].charCodeAt(5) }}
+        isotape.write('stdout', long)"
+    )
+}
 
-/// The runs beside it leave no room for the string, so V8 runs out of heap inside the write. The handler
+/// The runs beside it leave no room for the string, which is larger than what a program gets to stop in, so V8 runs out of heap inside the write. The handler
 /// for that takes the output too: a lock held by the write would hang the caller.
 #[test]
 fn running_out_of_heap_inside_a_write_ends_the_run() {
@@ -260,7 +264,7 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
         &[2048, 1024, 128],
         &Job {
             wall_ms: LONG,
-            ..Job::script(WRITE_TOO_LONG)
+            ..Job::script(&write_too_long(500))
         },
         OUT_OF_MEMORY,
     );
@@ -272,7 +276,7 @@ fn running_out_of_heap_inside_a_write_ends_the_run() {
 #[cfg(feature = "ptrcomp")]
 #[test]
 fn reaching_the_heap_limit_inside_a_write_stops_the_program_alone() {
-    let report = hostile(LONG, WRITE_TOO_LONG);
+    let report = hostile(LONG, &write_too_long(256));
     report.assert_limit("memory");
     assert!(report.stdout.starts_with(b"beforeabab"));
 }
@@ -429,36 +433,43 @@ fn no_words_of_a_program_end_the_process() {
 fn nothing_beside_a_lost_program_waits_without_an_end() {
     let mut service = Service::new();
     let busy = compiles_and_holds(20);
-    let start = |service: &mut Service, wall_ms, source: &str| {
-        service.start(&Job {
-            heap_mib: 32,
-            wall_ms,
-            ..Job::script(source)
-        })
-    };
+    let mut runs = Vec::new();
     for _ in 0..4 {
-        start(&mut service, 3000, &busy);
-        start(&mut service, 3000, "while (true) new Uint8Array(1 << 20)");
-        start(
-            &mut service,
-            3000,
+        for source in [
+            &*busy,
+            "while (true) new Uint8Array(1 << 20)",
             "let a; while (true) a = { a: [a?.b, 'x'.repeat(100)] }",
-        );
+        ] {
+            runs.push(service.start(&Job {
+                heap_mib: 32,
+                wall_ms: 3000,
+                host: &["begins"],
+                input: string(source),
+                ..Job::new(
+                    "export default (script, host) => { host.begins(); return (0, eval)(script) }",
+                )
+            }));
+        }
+    }
+    // One that has not begun when the process goes is handed back.
+    for &run in &runs {
+        service.call_of(run);
     }
     // It has to get there, on a busy machine too.
-    let lost = start(&mut service, LONG, "'a'.repeat(2 ** 28).split('')");
+    let lost = service.start(&Job {
+        heap_mib: 32,
+        ..Job::script("'a'.repeat(2 ** 28).split('')")
+    });
     // New isolates, before and after.
-    let mut last = 0;
     for _ in 0..100 {
-        last = service.start(&Job::script("[1, 2].map((n) => n * 2)"));
-        let ended = service.end_of(last);
+        let ended = service.run(&Job::script("[1, 2].map((n) => n * 2)"));
         if ended.outcome == Outcome::NotBegun {
             break;
         }
         ended.assert_value("[2,4]");
     }
     service.end_of(lost).assert_limit("memory");
-    for run in (1..last).filter(|&run| run <= 12) {
+    for run in runs {
         service.end_of(run).assert_limit("wall");
     }
     assert_lost(&service.end(), 1, ARRAY_TOO_LONG);
@@ -591,6 +602,8 @@ fn a_tenant_who_fills_the_process_pays_for_it_and_not_the_neighbour() {
                 waiting.remove(&run);
                 stopped += 1;
             }
+            // The memory of the one that was stopped is free.
+            Message::Back(run) => assert_ne!(run, neighbour),
             other => panic!("{other:?}"),
         }
     }
@@ -729,6 +742,47 @@ fn one_buffer_too_large_for_malloc_is_refused() {
         )
     });
     report.assert_value(r#"[2032,30,["RangeError"],1]"#);
+}
+
+/// <https://github.com/rifty-labs/isotape/issues/414>: V8's `malloc` has 16 GiB of addresses for the whole process, and ends it when
+/// they are used up. Nothing writes to the buffers, so they take no memory.
+#[test]
+fn large_buffers_may_have_more_together_than_malloc_has_addresses() {
+    let report = hostile_job(&Job {
+        buffers_mib: 24 * 1024,
+        ..Job::script(
+            "const all = [];
+             let refused = 0;
+             for (let i = 0; i < 13; i++) {
+               try { all.push(new ArrayBuffer(2000 * 2 ** 20)) } catch (error) { refused += error instanceof RangeError }
+             }
+             const gone = all.splice(0, 6).map((one) => one.transfer(0).byteLength);
+             all.push(new ArrayBuffer(2000 * 2 ** 20), new ArrayBuffer(100));
+             [all.length, refused, gone.length]",
+        )
+    });
+    report.assert_value("[8,1,6]");
+}
+
+/// From 960 KiB on a buffer lies in pages of its own. It takes its bytes along when it moves there or away, and what is new
+/// in it is 0, whoever had the memory before.
+#[test]
+fn a_buffer_keeps_its_bytes_whatever_size_it_takes() {
+    let report = hostile_job(&Job::script(
+        "const KIB = 1024, wrong = [];
+         const sizes = [10, 959 * KIB, 960 * KIB - 8, 960 * KIB - 7, 960 * KIB, 961 * KIB, 3000 * KIB, 5000 * KIB + 1];
+         for (let round = 0; round < 3; round++) for (const from of sizes) for (const to of sizes) {
+           const bytes = new Uint8Array(from);
+           if (bytes.some((byte) => byte !== 0)) wrong.push(['new', from]);
+           bytes.fill(7);
+           const moved = new Uint8Array(bytes.buffer.transfer(to));
+           const kept = Math.min(from, to);
+           if (moved.length !== to || moved.some((byte, i) => byte !== (i < kept ? 7 : 0))) wrong.push([from, to]);
+           moved.fill(9).buffer.transfer(0);
+         }
+         wrong",
+    ));
+    report.assert_value("[]");
 }
 
 #[test]

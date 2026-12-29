@@ -204,6 +204,13 @@ fn the_hot_path_allocates_only_the_message() {
     });
     assert_eq!(with_more, alone, "small values after a large one");
 
+    // A message that grows bit by bit doubles its whole room, also what is free of it. Else the third would not fit.
+    let texts = [10_000, 8_000, 2_000].map(|length| Model::String(vec![b'x'.into(); length]));
+    let texts = Model::Array(texts.into());
+    let mut body = Vec::new();
+    let (_, calls, _) = count(|| encode_into(&mut body, &texts, u32::MAX).unwrap());
+    assert_eq!(calls, 3, "for the array, the first text and the second");
+
     // Also if the value is as large as it may be, when there is only what a message needs beside its value.
     let alone = three_mib();
     let alone = source(&alone);

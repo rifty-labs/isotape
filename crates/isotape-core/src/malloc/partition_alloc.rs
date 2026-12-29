@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{Account, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
+use super::{Account, GRAIN, MIB, Owner, SIZES, ZEROED_SIZES, admit, allocated, freed};
 
 // What PartitionAlloc calls on macOS.
 #[cfg(all(target_os = "macos", feature = "without-apple-frameworks"))]
@@ -99,6 +99,16 @@ pub(super) fn size(block: *mut c_void) -> usize {
         Some(estimate) => unsafe { estimate(block, ptr::null()) },
         None => 0,
     }
+}
+
+/// What PartitionAlloc keeps for itself in each block, at the least: `kInSlotMetadataSizeAdjustment`, on macOS too. In a block from
+/// `malloc` or `new` it is up to 4 more, see `GetExternalUsableSize`.
+const KEEPS: usize = 8;
+
+/// All that a small block takes, with room for `size` bytes. They are multiples of 16 bytes, which makes good what [`KEEPS`] leaves out.
+/// In a large one it is some bytes too many or too few.
+pub(super) fn takes(size: usize) -> usize {
+    (size + KEEPS).next_multiple_of(16)
 }
 
 /// The next table has a function where ours has one, or `install` would have refused.
@@ -382,7 +392,7 @@ mod thread_cache {
         std::hint::black_box(&below);
     }
 
-    /// Once per process, and best before it has other threads, as `engine::configure` does it. If there are some, they do
+    /// Once per process, and best before it has other threads, as `engine::start` does it. If there are some, they do
     /// without a cache until all is ready.
     #[cfg_attr(test, inline(never))]
     pub(super) fn switch_on() {
@@ -450,6 +460,169 @@ pub(super) fn cache_per_thread() -> bool {
 pub(super) fn empty_cache() {
     thread_cache::empty();
 }
+
+/// The addresses that all blocks of the process come from. PartitionAlloc takes them in pieces of 2 MiB and keeps each for ever,
+/// but for those of a block larger than [`LARGEST_BLOCK`], which go with it. When there are none left it ends the process.
+mod pool {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    // This reads a number in the middle of a struct of PartitionAlloc's.
+    const _: () = assert!(
+        crate::engine::is_v8([15, 8, 62, 113]),
+        "another V8. If you did not want one, docs/v8-bump.md says under `A build has another V8` where it can come from. Else look whether `POOL`, `PIECE`, `LARGEST_BLOCK` and `TOTALS_AT` here are still those of its PartitionAlloc, see docs/v8-bump.md, then change the numbers"
+    );
+
+    /// `kPoolMaxSize` in `partition_alloc_public_constants.h`.
+    pub(crate) const POOL: usize = 16 << 30;
+    /// `kSuperPageSize` in `partition_alloc_public_constants.h`.
+    pub(crate) const PIECE: usize = 2 << 20;
+    /// `kMaxBucketSize` in `bucket_lookup.h`, without the 8 bytes that PartitionAlloc has in each block for itself.
+    pub(crate) const LARGEST_BLOCK: usize = 960 * 1024 - 8;
+
+    /// `total_size_of_super_pages_` and `total_size_of_direct_mapped_pages_` in `partition_root.h`, one after the other: the addresses
+    /// that a partition has now, in bytes. The machine code of `PartitionRoot::OutOfMemory` begins with reading the two, and shows
+    /// where they are.
+    type Totals = [AtomicUsize; 2];
+    const TOTALS_AT: usize = if cfg!(target_os = "macos") {
+        0x19a0
+    } else {
+        0x1960
+    };
+
+    /// `kBRPPoolHandle` in `partition_alloc_public_constants.h`: the pool of a partition that counts references, as ours does.
+    const OURS: u32 = 2;
+    /// `std::bitset<8192>`.
+    type Pieces = [u64; POOL / PIECE / 64];
+
+    unsafe extern "C" {
+        /// `allocator_shim::internal::PartitionAllocMalloc::Allocator(size_t)`
+        #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc9AllocatorEm"]
+        fn root(index: usize) -> *mut c_void;
+        /// `allocator_shim::internal::PartitionAllocMalloc::OriginalAllocator(size_t)`: the partition that was there from the start, or null.
+        #[link_name = "_ZN14allocator_shim8internal20PartitionAllocMalloc17OriginalAllocatorEm"]
+        fn first_root(index: usize) -> *mut c_void;
+        /// `partition_alloc::internal::AddressPoolManager::GetInstance()`
+        #[link_name = "_ZN15partition_alloc8internal18AddressPoolManager11GetInstanceEv"]
+        fn pools() -> *mut c_void;
+        /// `partition_alloc::internal::AddressPoolManager::GetPoolUsedSuperPages(pool_handle, std::bitset<8192>&)`
+        #[link_name = "_ZN15partition_alloc8internal18AddressPoolManager21GetPoolUsedSuperPagesENS0_11pool_handleERNSt4__Cr6bitsetILm8192EEE"]
+        fn read_pieces(pools: *mut c_void, pool: u32, pieces: *mut Pieces);
+        /// `allocator_shim::UncheckedAlloc(size_t)`: null where `malloc` ends the process.
+        #[link_name = "_ZN14allocator_shim14UncheckedAllocEm"]
+        fn alloc_unchecked(len: usize) -> *mut c_void;
+        /// `allocator_shim::UncheckedCalloc(size_t, size_t)`
+        #[link_name = "_ZN14allocator_shim15UncheckedCallocEmm"]
+        fn calloc_unchecked(count: usize, len: usize) -> *mut c_void;
+    }
+
+    /// Those of the partition that all blocks come from. Set once, by [`finds`].
+    static TOTALS: AtomicPtr<Totals> = AtomicPtr::new(ptr::null_mut());
+    /// What [`used_by_others`] was at the last look. An embedder can have taken much before it started V8.
+    static OTHERS: AtomicUsize = AtomicUsize::new(0);
+
+    /// How many bytes of the pool are taken, by whomever. No lock, and no call.
+    pub(crate) fn used() -> usize {
+        read(sum) + OTHERS.load(Ordering::Relaxed)
+    }
+
+    /// The same, but also right if large blocks from before the start of V8 are gone. Can be called inside `malloc`.
+    pub(crate) fn used_after_a_look() -> usize {
+        OTHERS.store(used_by_others(), Ordering::Relaxed);
+        used()
+    }
+
+    /// The part of them that no block gives back.
+    pub(crate) fn kept() -> usize {
+        read(|[normal, _]| normal.load(Ordering::Relaxed))
+    }
+
+    fn read(what: impl FnOnce(&Totals) -> usize) -> usize {
+        // SAFETY: null, or set by `finds` to numbers of a partition, which is never freed. Others only write to them as to atomics.
+        let read = unsafe { TOTALS.load(Ordering::Acquire).as_ref() }.map_or(0, what);
+        #[cfg(test)]
+        let read = read + super::super::PRETENDED_OF_POOL.load(Ordering::Relaxed);
+        read
+    }
+
+    fn sum(totals: &Totals) -> usize {
+        // One of them can be from before and the other from after. They are for marks that are far apart.
+        let [normal, large] = totals.each_ref().map(|total| total.load(Ordering::Relaxed));
+        normal.wrapping_add(large)
+    }
+
+    /// What the pool itself says, which takes its lock.
+    pub(crate) fn taken() -> usize {
+        let mut pieces: Pieces = [0; _];
+        // SAFETY: fills the bits, which are as many as in the declaration, in words of 64. The pools are there as long as the process,
+        // and `OURS` is one of them.
+        unsafe { read_pieces(pools(), OURS, &mut pieces) };
+        let count: u32 = pieces.iter().map(|some| some.count_ones()).sum();
+        count as usize * PIECE
+    }
+
+    fn totals_of(root: *mut c_void) -> *mut Totals {
+        root.wrapping_byte_add(TOTALS_AT).cast()
+    }
+
+    /// What the partition has that was there from the start: some blocks from before [`thread_cache::switch_on`](super::thread_cache::switch_on),
+    /// and none after.
+    fn used_by_others() -> usize {
+        // SAFETY: gives out a pointer that it keeps, or null.
+        let first = unsafe { first_root(0) };
+        if first.is_null() {
+            return 0;
+        }
+        // SAFETY: as in `finds`.
+        unsafe { sum(&*totals_of(first)) }
+    }
+
+    /// Whether the numbers are where we look for them: then the partitions have together what the pool says is taken. Once,
+    /// after `thread_cache::switch_on`, which changes the partition.
+    pub(in super::super) fn finds() -> bool {
+        // SAFETY: gives out a pointer that it keeps.
+        let now = totals_of(unsafe { root(0) });
+        let is_so = || {
+            // SAFETY: the struct is far longer than `TOTALS_AT` in the version above, and never freed. There it has two
+            // `std::atomic<size_t>`, one after the other.
+            let ours = unsafe { &*now };
+            // This partition has small blocks by now. If that number were none, it would be another one, and the next the one for all.
+            ours[0].load(Ordering::Relaxed) > 0
+                && sum(ours).wrapping_add(used_by_others()) == taken()
+        };
+        // Another thread, if there is one, can take or give back a piece between the two. It gets the time to finish.
+        let finds = (0..100).any(|_| {
+            is_so() || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                false
+            }
+        });
+        if finds {
+            OTHERS.store(used_by_others(), Ordering::Relaxed);
+            TOTALS.store(now, Ordering::Release);
+        }
+        finds
+    }
+
+    pub(in super::super) fn zeroed_or_null(len: usize) -> *mut c_void {
+        // SAFETY: plain use of a `calloc`.
+        unsafe { calloc_unchecked(1, len) }
+    }
+
+    pub(in super::super) fn unwritten_or_null(len: usize) -> *mut c_void {
+        // SAFETY: plain use of a `malloc`.
+        unsafe { alloc_unchecked(len) }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use pool::taken as pool_taken;
+pub(crate) use pool::{
+    LARGEST_BLOCK, PIECE, POOL, kept as pool_kept, used as pool_used,
+    used_after_a_look as pool_used_after_a_look,
+};
+pub(super) use pool::{finds as finds_pool, unwritten_or_null, zeroed_or_null};
 
 /// What a thread keeps at most of blocks it has freed: the first and the last size, how far they are apart, and how many of
 /// each. All that is said about full caches follows from this.
@@ -564,8 +737,68 @@ pub(super) fn install() -> bool {
     complete && proves_itself()
 }
 
-/// What V8 and the C library use, one after the other.
+/// Asks for memory in every way that V8 and the C library use, one after the other.
+///
+/// Small blocks are enough for what is in our own binary: from there each function goes to the first table whatever the size is, see
+/// `shim_alloc_functions.h`. Only behind our hooks, in PartitionAlloc, a large block takes another way, and
+/// `a_block_of_any_size_counts_whoever_asks` tests that it counts. On macOS the functions of C are in a library of the
+/// system, which goes its own ways and can change under a finished binary. So they have to show it with a large block, too.
 fn proves_itself() -> bool {
+    /// From `GRAIN` on every block counts, and smaller ones only by chance.
+    const SMALL: usize = 2 * GRAIN;
+    /// Has a mapping of its own, as all of more than 960 KiB: `kMaxBucketSize` in `bucket_lookup.h`.
+    const LARGE: usize = MIB;
+    counts_from_c(SMALL)
+        && counts_from_cpp(SMALL)
+        && (!cfg!(target_os = "macos") || counts_from_c(LARGE))
+}
+
+/// A program that asks for blocks, one after the other.
+struct Asks {
+    account: Arc<Account>,
+    _owner: Owner,
+    seen: bool,
+}
+
+impl Asks {
+    fn new() -> Self {
+        let account = Arc::new(Account::default());
+        Self {
+            _owner: Owner::enter(account.clone()),
+            account,
+            seen: true,
+        }
+    }
+
+    /// Whether `block` counts, which has `len` bytes and takes up to twice as many, and does no more when it is gone.
+    fn look(&mut self, block: *mut c_void, len: usize, free: impl Fn(*mut c_void)) {
+        // Compilers know what these functions do, and leave out a block that nobody uses.
+        let block = black_box(block);
+        self.seen &= !block.is_null() && (len..=2 * len).contains(&self.account.held());
+        free(block);
+        self.seen &= self.account.held() == 0;
+    }
+}
+
+/// Whether blocks of `len` bytes from the functions of C count. `len` is at least `GRAIN`.
+fn counts_from_c(len: usize) -> bool {
+    let mut asks = Asks::new();
+    // SAFETY: plain use of the functions of C: every block is freed once, and none is used after.
+    unsafe {
+        let free = |block| libc::free(block);
+        asks.look(libc::malloc(len), len, free);
+        asks.look(libc::calloc(len, 1), len, free);
+        let grown = libc::realloc(black_box(libc::malloc(len)), 2 * len);
+        asks.look(grown, 2 * len, free);
+        let mut block = ptr::null_mut();
+        libc::posix_memalign(&mut block, 4096, len);
+        asks.look(block, len, free);
+    }
+    asks.seen
+}
+
+/// The same for those of C++.
+fn counts_from_cpp(len: usize) -> bool {
     unsafe extern "C" {
         #[link_name = "_Znwm"]
         fn new(size: usize) -> *mut c_void;
@@ -584,43 +817,19 @@ fn proves_itself() -> bool {
         #[link_name = "_ZdaPvSt11align_val_t"]
         fn delete_array_aligned(block: *mut c_void, alignment: usize);
     }
-    const LEN: usize = 3 * MIB;
-    let account = Arc::new(Account::default());
-    let is_counted = |len: usize| (len..len + MIB).contains(&account.held());
-    let mut seen = true;
-    let mut look = |block: *mut c_void, len, free: &dyn Fn(*mut c_void)| {
-        // Compilers know what these functions do, and leave out a block that nobody uses.
-        let block = black_box(block);
-        seen &= !block.is_null() && is_counted(len);
-        free(block);
-        seen &= account.held() == 0;
-    };
-    let _owner = Owner::enter(account.clone());
-    // SAFETY: plain use of the functions of C and C++: every block is freed once, by the function that
+    let mut asks = Asks::new();
+    // SAFETY: plain use of the functions of C++: every block is freed once, by the function that
     // belongs to the one it came from, and none is used after. A `nothrow_t` is empty.
     unsafe {
-        let free = |block| libc::free(block);
-        look(libc::malloc(LEN), LEN, &free);
-        look(libc::calloc(LEN, 1), LEN, &free);
-        look(
-            libc::realloc(black_box(libc::malloc(LEN)), 2 * LEN),
-            2 * LEN,
-            &free,
-        );
-        let mut block = ptr::null_mut();
-        libc::posix_memalign(&mut block, 4096, LEN);
-        look(block, LEN, &free);
-        let delete = |block| delete(block);
-        look(new(LEN), LEN, &delete);
-        look(new_or_null(LEN, &0), LEN, &delete);
-        let delete_array = |block| delete_array(block);
-        look(new_array(LEN), LEN, &delete_array);
-        look(new_array_or_null(LEN, &0), LEN, &delete_array);
-        look(new_array_aligned(LEN, 4096), LEN, &|block| {
+        asks.look(new(len), len, |block| delete(block));
+        asks.look(new_or_null(len, &0), len, |block| delete(block));
+        asks.look(new_array(len), len, |block| delete_array(block));
+        asks.look(new_array_or_null(len, &0), len, |block| delete_array(block));
+        asks.look(new_array_aligned(len, 4096), len, |block| {
             delete_array_aligned(block, 4096)
         });
     }
-    seen
+    asks.seen
 }
 
 #[cfg(test)]
@@ -657,5 +866,61 @@ mod tests {
         let InFront { table, behind } = unsafe { &*in_front };
         assert_eq!(table.next, first);
         assert_eq!(*behind, [0; 32]);
+    }
+
+    /// Of the ways a program has to memory, the proof at the start tries only small blocks, except for some on macOS.
+    #[test]
+    fn a_block_of_any_size_counts_whoever_asks() {
+        if !is_alone("malloc::source::tests::a_block_of_any_size_counts_whoever_asks") {
+            return;
+        }
+        // PartitionAlloc has slots up to 960 KiB, cuts them in another way from 16 pages on, and maps what is larger.
+        for shift in 12..26 {
+            for len in [(1 << shift) - 8, 1 << shift, 3 << (shift - 1)] {
+                let len = len.max(GRAIN);
+                assert!(counts_from_c(len), "C, {len}");
+                assert!(counts_from_cpp(len), "C++, {len}");
+            }
+        }
+    }
+
+    /// The `malloc` of this process says of each block that it has 1 byte, so blocks count only by chance.
+    #[test]
+    fn nothing_starts_if_blocks_do_not_count() {
+        const CHILD: &str = "ISOTAPE_TEST_UNCOUNTED";
+        const HEARD: i32 = 7;
+        static REAL: AtomicPtr<Dispatch> = AtomicPtr::new(ptr::null_mut());
+        /// 0 stays 0: so V8 tells macOS that a block is not its own.
+        unsafe extern "C" fn at_most_one(block: *mut c_void, context: Context) -> usize {
+            // SAFETY: set before anybody can call this, to a table that is never freed.
+            let real = unsafe { &*REAL.load(Ordering::Acquire) };
+            // SAFETY: the same arguments.
+            unsafe { real.size_estimate.expect("V8 has one")(block, context) }.min(1)
+        }
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: zeros are null pointers and `None`.
+            let mut table: Dispatch = unsafe { MaybeUninit::zeroed().assume_init() };
+            table.size_estimate = Some(at_most_one);
+            // SAFETY: as in `install`.
+            REAL.store(unsafe { first_dispatch() }.cast_mut(), Ordering::Release);
+            // SAFETY: as in `install`. The table is ours and stays for ever.
+            unsafe { insert_dispatch(Box::into_raw(Box::new(table))) };
+            crate::engine::start(|why| {
+                eprintln!("heard: {why}");
+                // SAFETY: ends the process, and nothing of V8 runs yet.
+                unsafe { libc::_exit(HEARD) }
+            });
+            panic!("it started");
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("malloc::source::tests::nothing_starts_if_blocks_do_not_count")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(HEARD), "{ended:?}");
+        let said = String::from_utf8(ended.stderr).unwrap();
+        let why = "heard: what V8 takes from `malloc` cannot be counted with this build of V8";
+        assert!(said.contains(why), "{said}");
     }
 }

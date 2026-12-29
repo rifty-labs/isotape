@@ -48,23 +48,26 @@ fn run(program: Program) -> Vec<Said> {
 }
 
 /// V8 remembers each pair of a signature that is imported and a number of parameters of the function that is
-/// given for it, once for the process, and never forgets one. This makes 0.6 million of them, some 60 MB,
+/// given for it, once for the process, and never forgets one. This makes 60,000 of them, nearly as many as one program can, some 6 MB,
 /// others for each `round`. The types are always the same.
 fn pairs(round: usize) -> String {
     format!(
         "const leb = (n) => {{ const out = []; do {{ const low = n % 128; n = Math.floor(n / 128); out.push(n ? low | 128 : low) }} while (n); return out }};
-         const N = 20000, types = leb(N), imports = leb(N), kinds = [0x7f, 0x7e, 0x7d, 0x7c];
-         for (let i = 0; i < N; i++) {{
-           types.push(0x60, 8);
-           for (let k = 0, n = i; k < 8; k++, n >>= 2) types.push(kinds[n & 3]);
-           types.push(0);
-           imports.push(0, 0, 0, ...leb(i));
+         const N = 20000, kinds = [0x7f, 0x7e, 0x7d, 0x7c], modules = [];
+         for (let from = 0; from < N; from += 1000) {{
+           const types = leb(1000), imports = leb(1000);
+           for (let i = 0; i < 1000; i++) {{
+             types.push(0x60, 8);
+             for (let k = 0, n = from + i; k < 8; k++, n >>= 2) types.push(kinds[n & 3]);
+             types.push(0);
+             imports.push(0, 0, 0, ...leb(i));
+           }}
+           modules.push(new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
+             1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports])));
          }}
-         const module = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
-           1, ...leb(types.length), ...types, 2, ...leb(imports.length), ...imports]));
-         for (let n = {round} * 30; n < {round} * 30 + 30; n++) {{
+         for (let n = {round} * 3; n < {round} * 3 + 3; n++) {{
            const f = new Function(...Array.from({{ length: n }}, (_, i) => 'a' + i), '');
-           new WebAssembly.Instance(module, {{ '': {{ '': f }} }});
+           for (const module of modules) new WebAssembly.Instance(module, {{ '': {{ '': f }} }});
          }}
          export default 1"
     )
@@ -89,12 +92,13 @@ fn what_programs_leave_behind_wears_the_process_out() {
                  for (let i = 0; i < 1000; i++) all.push(new Intl.NumberFormat(['de', 'en', 'fr'][i % 3]));
                  await new Promise(() => setTimeout(() => {}, 60_000))";
     let holds = isotape_core::start(program(holds).limits(limits()).tenant(1), Line(said)).unwrap();
-    // The second one leaves three times as much as those after it, who bring the rest. All it leaves is still far below
+    // The second one leaves much more than each of those after it, who bring the rest. All it leaves is still far below
     // the mark: what is left is for the most part estimated from some of the small blocks, a little differently in each process.
-    let mut tenants = [2, 2, 2, 3, 4, 5].into_iter();
+    let tenants = [[2; 24].as_slice(), &[3, 4, 5].repeat(12)].concat();
+    let mut tenants = tenants.into_iter();
     let mut rounds = 0;
     loop {
-        assert!(rounds < 6, "the process goes on");
+        assert!(rounds < 60, "the process goes on");
         let tenant = tenants.next().unwrap();
         let said = run(program(&pairs(rounds)).limits(limits()).tenant(tenant));
         rounds += 1;
