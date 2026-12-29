@@ -663,6 +663,9 @@ It is one number for the whole machine, so if your service is in a container, do
 fewer than that, your service hears the warning `ISOTAPE_FEW_MAPPINGS` once (`process.on('warning')`, by default on its error
 output), also if isotape cannot read the number. `--disable-warning=ISOTAPE_FEW_MAPPINGS` keeps it off that.
 
+In [gVisor](api.md#inside-gvisor) the number says nothing: it is always very high there, and the limit of the machine around the container may
+hold all the same. So set it on that machine.
+
 **How near do programs come?** What hostile programs reached in our tests, 19 of them at once in one process, which is nearly
 as many as [fit](api.md#placement) with the default `heapMiB`:
 
@@ -1316,7 +1319,8 @@ goes through the pipe, slower and with the same result.
 
 **Short:** on Linux worker processes end before every other program, and isotape ends one that has more than half of all
 memory a little earlier, if less than an eighth is left. On a Mac only isotape does, if macOS reports that the machine
-is short. Neither is a limit to plan with.
+is short. Neither is a limit to plan with. In gVisor only the second is there, and [the whole container can
+end](api.md#inside-gvisor).
 
 The [limits](api.md#limits) hold in the worker process, those of each program and that of the whole process, and a
 program that has broken out of V8 can pass them. Honest runs can also need more together than there is, and the bound of
@@ -1423,6 +1427,7 @@ move nothing of it to swap, and there is a memory limit around it. A machine wit
 | by hand on a machine, with swap or without | no: nobody has said that it may divide its group | the line "by hand" below |
 | a container or unit without a memory limit, on a machine with swap | no: the limit is missing too | the same as above, the limit included |
 | Kubernetes | no: a container may not divide its group. Swap is off, unless somebody has allowed it on the node (`LimitedSwap`), and then a `Guaranteed` pod still uses none | a setting of the node, see below |
+| a container with [gVisor](api.md#inside-gvisor) | no: gVisor writes down the limits of groups, and nobody is held to them | none. Requesting groups with `keepForServiceMiB` only emits a warning |
 
 On a machine without any swap the first of the three is enough. Swap that lies in memory, such as zram, counts as swap.
 

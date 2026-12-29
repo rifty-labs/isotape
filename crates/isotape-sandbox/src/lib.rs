@@ -2,8 +2,8 @@
 //!
 //! V8 has exploitable bugs several times a year, and whoever uses one owns the process V8 runs
 //! in. [`lock_down`] makes sure that such a process still cannot open a file or a network
-//! connection, start a program, or read or signal another process. What it can do is compute,
-//! ask for memory, start threads, and use the descriptors it was left with.
+//! connection, start a program, read the memory of another process or signal one. What it can do is
+//! compute, ask for memory, start threads, and use the descriptors it was left with.
 //!
 //! Linux on x64 and macOS on Apple silicon, for now; elsewhere it fails with
 //! [`Unavailable::Platform`]. It needs no root. On Linux it needs no capability and no user namespace
@@ -152,6 +152,24 @@
 //! thread, 2 settings, 3 to find the environment, 2 to report forbidden calls, 2 for the filter. After that the kernel runs the filter before each
 //! system call. Calling JavaScript makes none.
 //!
+//! # gVisor
+//!
+//! gVisor (`runsc`) runs a container on a kernel of its own that stands in for Linux. Seen there with release-20261228.0: the
+//! same filter, the same end by SIGSYS, and other processes cannot read the memory of this one. One before December 2026 does not
+//! say what [`OwnMemory`] needs, and the lock fails. Two things come another way:
+//!
+//! - **Where the environment is**: `/proc/self/stat` says 0 there. So each program that uses this crate notes the place before `main`, by
+//!   the list of variables that the kernel gave it. That is used only where the kernel says 0. Needs glibc, as isotape does.
+//!   A library that the system loads with the program runs before that. If it has changed a variable by the functions of the C library, the
+//!   place is not known, and the lock fails. What it has written straight into the memory can go unnoticed. Then a part of the
+//!   environment can stay there. And if it has written over the end of the last text, or has moved all texts together with the last argument, other
+//!   memory is erased. So if a library that you do not know is loaded with it, do not start a program that uses this crate with secrets in its
+//!   environment. isotape itself gives its processes `TZ` and `LC_ALL` only.
+//! - **What the process has**: `VmRSS` and `VmSwap`. That is more than on Linux and never less in what we tried: shared memory counts too, and
+//!   pieces of 2 MiB as a whole.
+//!
+//! [`in_gvisor`] says whether this process is in one.
+//!
 //! # macOS
 //!
 //! macOS has no filter that a process writes for itself, but a sandbox with rules by name,
@@ -283,6 +301,22 @@ pub unsafe fn close_inherited(keep: &[BorrowedFd<'_>]) -> Result<Closed, Unavail
     })
 }
 
+/// Whether this process runs in gVisor, by the name that the system gives itself (`uname`): it ends with `-gvisor` since April 2026. An older
+/// one is not noticed. One system call, and none that a locked process may make: ask before.
+///
+/// Some of what Linux offers can be called there and does nothing: priorities, limits of memory groups, and who ends first when no
+/// memory is left. So who relies on that has to ask here.
+///
+/// ```
+/// if isotape_sandbox::in_gvisor() {
+///     eprintln!("programs do not give way to the service here");
+/// }
+/// ```
+#[must_use]
+pub fn in_gvisor() -> bool {
+    system::in_gvisor()
+}
+
 /// How much memory this process has. A locked process cannot ask for that in the usual ways, so
 /// [`lock_down`] gives one of these.
 ///
@@ -307,7 +341,7 @@ pub struct OwnMemory(system::OwnMemory);
 
 impl OwnMemory {
     /// Bytes that nobody else has: neither the pages of program files count nor memory that is shared. On Linux
-    /// it is `RssAnon`, `VmSwap` and `VmPTE` of `/proc/self/status`, on macOS what the system calls the
+    /// it is `RssAnon`, `VmSwap` and `VmPTE` of `/proc/self/status` ([other lines](crate#gvisor) in gVisor), on macOS what the system calls the
     /// footprint. One system call.
     ///
     /// # Errors
@@ -482,7 +516,7 @@ pub enum Unavailable {
     NotAlone,
     /// [`lock_down`] was called on a thread other than the first one.
     NotMainThread,
-    /// `/proc/self` cannot be read, so descriptors and environment cannot be found.
+    /// `/proc/self` cannot be read or leaves something out, so descriptors, environment or memory cannot be found.
     Proc(io::Error),
     /// The system refused one of the settings that go with the filter.
     Setting {
@@ -519,6 +553,12 @@ impl fmt::Display for Unavailable {
             Self::NotMainThread => f.write_str(
                 "it has to be set up on the main thread of the worker. This is a mistake in \
                  isotape, please report it",
+            ),
+            // It could be read, and leaves something out.
+            Self::Proc(error) if error.kind() == io::ErrorKind::InvalidData => write!(
+                f,
+                "{error}. isotape needs Linux 4.18 or newer, or a release of gVisor from December 2026 \
+                 or later"
             ),
             Self::Proc(error) => write!(
                 f,

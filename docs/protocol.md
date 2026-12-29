@@ -430,6 +430,8 @@ Two more gaps with that option report the reserve. `"reserve"` gives the request
 `"floor"` means that the reserve leaves less than 8 MiB for all workers. On macOS `"groups"` always comes then.
 `"priority"`: the system lets no thread change its nice value, so the programs of all workers have [the same turn on a
 processor](api.md#who-has-the-processor-first) as the service, see [Which threads give way](#which-threads-give-way).
+`"gvisor"`: the name of the system says that it is gVisor, which accepts some of what isotape asks and does not do it. It comes before the first worker. [What is
+missing there](api.md#inside-gvisor).
 They can come at any time, and each at most once from one starter, which tries again all the same, but for `"priority"`. Workers run on, and the service emits a warning.
 Only on Linux: if macOS does not say what a worker has, the starter ends with an error, and its workers with it.
 
@@ -464,6 +466,7 @@ the starter is in. The service bounds [the files](#the-file) by it. It is left o
   whole container (`memory.oom.group`) or first moves everything to swap. `VmPTE` counts because one byte read in each 2 MiB fills the
   tables and no other number. The file by which a worker gets long bytes does not count for it either, and is bounded by the service. While the service stands still and has not read what the starter said about many starts, the starter
   waits for it and does not look, as on macOS. `RssShmem` does not count: 8 runs that read the same 64 MiB of shared bytes have 512 MiB there.
+  gVisor has neither `RssAnon` nor `VmPTE`. Only there, and only if the first is missing, `VmRSS` and `VmSwap` count, which shared bytes are in.
 
 A limit set ahead does not do: a worker has 74 GiB of addresses before its first run, so `RLIMIT_AS` would bound
 nothing, and `RLIMIT_DATA` counts neither shared memory nor what was made inaccessible.

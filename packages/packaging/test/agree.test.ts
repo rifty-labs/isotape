@@ -1,8 +1,10 @@
 // Facts that are written down in more than one place.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { globSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { OLDEST_NODE } from "../../isotape/src/node.ts";
 import { versionInLock } from "../src/new-v8.ts";
@@ -82,4 +84,67 @@ test("CI tests the old C library in the image that the packages are built in", (
   assert.match(images[0]!, /@sha256:[0-9a-f]{64}$/);
   assert.equal(images[0], images[1]);
   for (const text of [job, build]) assert.match(text, /docker run (?:.*\\\n)+ +"\$IMAGE" /);
+});
+
+test("a pull request builds the packages once, for all the paths that build them on main", () => {
+  const paths = (file: string) => {
+    const list = /^    paths:\n(?:      - .*\n)+/m.exec(read(`.github/workflows/${file}`))?.[0] ?? assert.fail(file);
+    return [...list.matchAll(/- "([^"]+)"/g)].map(([, path]) => path);
+  };
+  const packaging = read(".github/workflows/packaging.yml");
+  assert.doesNotMatch(packaging, /^  pull_request:/m);
+  assert.match(packaging, /^  push:\n    branches: \[main\]\n    paths:/m);
+  const release = read(".github/workflows/release.yml");
+  assert.match(release, /^  workflow_dispatch:\n  pull_request:/m);
+  assert.equal(release.match(/uses: \.\/\.github\/workflows\/packaging\.yml/g)?.length, 1);
+  assert.deepEqual(paths("release.yml").sort(), [...paths("packaging.yml"), ".github/workflows/release.yml"].sort());
+  // A missing output must never turn off the release checks. Manual runs always keep them.
+  assert.ok(packaging.includes("skip-release-checks: ${{ steps.changes.outputs.skip }}"));
+  assert.ok(packaging.includes("value: ${{ jobs.pack.outputs.skip-release-checks }}"));
+  assert.match(release, /^  dry-run:\n    needs: packages\n    if: github\.event_name != 'pull_request' \|\| needs\.packages\.outputs\.skip-release-checks != 'yes'$/m);
+});
+
+test("release checks follow the pull request from its merge base, even if main made the same change", (t) => {
+  const workflow = read(".github/workflows/packaging.yml");
+  const script = /- id: changes\n +if: github.event_name == 'pull_request'\n +run: \|\n((?: {10}.*\n)+)/.exec(workflow)?.[1]
+    ?? assert.fail("missing changes step");
+  const dir = mkdtempSync(join(tmpdir(), "isotape-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const cwd = join(dir, "repo");
+  mkdirSync(cwd);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+  function commit(file: string) {
+    mkdirSync(dirname(join(cwd, file)), { recursive: true });
+    writeFileSync(join(cwd, file), "change\n");
+    git("add", file);
+    git("commit", "-m", file);
+  }
+  function skip(repo: string) {
+    const output = join(dir, "output");
+    writeFileSync(output, "");
+    execFileSync("bash", ["-eo", "pipefail", "-c", script], { cwd: repo, stdio: "pipe", env: { ...process.env, GITHUB_OUTPUT: output } });
+    return readFileSync(output, "utf8").trim();
+  }
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("config", "commit.gpgsign", "false");
+  commit("README.md");
+  const fork = git("rev-parse", "HEAD");
+  const source = "packages/packaging/src/pack.ts";
+  commit(source);
+  const tests = "packages/packaging/test/agree.test.ts";
+  for (const file of [tests, ".github/workflows/release.yml", ".github/workflows/packaging.yml", "packages/packaging/notices/LICENSE.txt", source]) {
+    git("switch", "--detach", fork);
+    if (file === source) commit("Cargo.toml"); // The same edit as main, in a distinct commit.
+    commit(file);
+    const head = git("rev-parse", "HEAD");
+    git("switch", "main");
+    git("merge", "--no-ff", "--no-edit", head);
+    assert.equal(skip(cwd), file === tests ? "skip=yes" : "", file);
+  }
+  // Both parents are available, but their common ancestor is missing.
+  const shallow = join(dir, "shallow");
+  git("clone", "--no-local", "--depth=2", cwd, shallow);
+  assert.equal(skip(shallow), "");
 });

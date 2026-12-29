@@ -104,6 +104,11 @@ pub fn sees_limits() -> io::Result<()> {
     Ok(())
 }
 
+/// It stands in for Linux only.
+pub fn in_gvisor() -> bool {
+    false
+}
+
 /// Whether the system has less memory than it would like: its level is 1 as long as all is well, then 2, then 4.
 /// `stand_in` is a file with the level, for tests.
 pub fn is_short_of_memory(stand_in: Option<&Path>, _: bool) -> io::Result<bool> {

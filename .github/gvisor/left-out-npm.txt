@@ -1,0 +1,5 @@
+# As left-out.txt, for the tests of the npm package: the name | why.
+an answer to a cancelled program is not made: no room in the file, and no shared bytes on their way | no O_TMPFILE there: large bytes go by the pipe
+the places of a program that goes on are nobody else's until its thread is back or its process gone | as above
+a thread that makes forms keeps no places: it reads nothing there any more | as above
+a thread that clears up keeps no places: it reads nothing there any more | as above

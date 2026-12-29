@@ -5,6 +5,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::NotShown;
@@ -23,6 +24,12 @@ pub const HAS_ANOTHER_BOUND: bool = true;
 
 /// Less than one part of so many is left: then memory is short.
 const SHORT_PART: u64 = 8;
+
+/// Whether gVisor stands in for Linux here. It has to be asked once before the lock, which refuses the question.
+pub fn in_gvisor() -> bool {
+    static IN_GVISOR: LazyLock<bool> = LazyLock::new(isotape_sandbox::in_gvisor);
+    *IN_GVISOR
+}
 
 /// Where a system says which groups this process is in, and what each may have. Tests have files of their own.
 struct Groups<'a> {
@@ -86,7 +93,12 @@ pub fn may_give_way() -> io::Result<()> {
 
 /// Whether [`memory`] can see a limit of the group this process is in. Without that only the machine counts, and a container
 /// may be full long before. A limit above what a container can see at all is not noticed.
+///
+/// In gVisor the machine of `/proc/meminfo` is the container: it has the size of its limit. The groups there are of its own making.
 pub fn sees_limits() -> io::Result<()> {
+    if in_gvisor() {
+        return Ok(());
+    }
     let Groups { own, root } = Groups::of_this_system();
     sees_limits_of(&own_groups(own)?, root)
 }
@@ -177,19 +189,20 @@ pub struct Held {
 /// 2 MiB fills them, and counts nowhere else. Not what it shares, because the kernel counts that once for each place it
 /// is mapped at, such as shared bytes for each run that reads them. So code that has broken out of V8 can hide memory
 /// here, as it can in a file in memory that it does not map. Then only [`FirstToEnd`] helps.
+///
+/// gVisor does not say it like that. There all that is in memory counts, also what it shares, and pieces of 2 MiB as a whole.
 pub fn held_by(process: u32) -> io::Result<Held> {
     held_in(&PathBuf::from(format!("/proc/{process}")))
 }
 
 fn held_in(folder: &Path) -> io::Result<Held> {
     let about = status_in(folder)?;
-    let bytes: [Option<u64>; 3] = ["RssAnon", "VmSwap", "VmPTE"].map(|name| number(&about, name));
     let threads = line(&about, "Threads").and_then(|threads| threads.parse::<u64>().ok());
     // The state is that of the first thread.
     let first_has_ended = line(&about, "State").is_some_and(|state| state.starts_with('Z'));
     match threads {
         Some(threads) if threads > 1 || !first_has_ended => Ok(Held {
-            bytes: bytes.into_iter().sum(),
+            bytes: bytes_in(&about, in_gvisor),
             threads,
             is_headless: first_has_ended && !is_marked_killed(&about),
         }),
@@ -197,6 +210,17 @@ fn held_in(folder: &Path) -> io::Result<Held> {
     }
 }
 
+/// The other lines count only where the first is missing for every process. On Linux that means that this one is about to end.
+fn bytes_in(about: &[u8], in_gvisor: impl FnOnce() -> bool) -> Option<u64> {
+    let sum = |names: &[&str]| names.iter().map(|name| number(about, name)).sum();
+    if line(about, "RssAnon").is_none() && in_gvisor() {
+        return sum(&["VmRSS", "VmSwap"]);
+    }
+    sum(&["RssAnon", "VmSwap", "VmPTE"])
+}
+
+/// What the kernel says of a process, from its state on. Before that stands its name, which it gives itself and which may hold anything, also
+/// what looks like a line of the kernel's. So the last line about the state is the right one: behind it nothing is the choice of the process.
 fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
     let status = File::open(folder.join("status"))?;
     let mut room = vec![0; 4096];
@@ -206,6 +230,10 @@ fn status_in(folder: &Path) -> io::Result<Vec<u8>> {
         let length = status.read_at(&mut room, 0)?;
         if length < room.len() {
             room.truncate(length);
+            const STATE: &[u8] = b"\nState:";
+            if let Some(end_of_name) = room.windows(STATE.len()).rposition(|text| text == STATE) {
+                room.drain(..=end_of_name);
+            }
             return Ok(room);
         }
         room.resize(room.len() * 2, 0);
@@ -780,6 +808,21 @@ mod tests {
     }
 
     #[test]
+    fn only_in_gvisor_all_that_is_in_memory_counts() {
+        let full = b"VmRSS:\t 9 kB\nRssAnon:\t 5 kB\nVmPTE:\t 1 kB\nVmSwap:\t 2 kB\n";
+        let short = b"VmRSS:\t 9 kB\nVmSwap:\t 2 kB\n";
+        assert_eq!(bytes_in(full, || false), Some(8 << 10));
+        assert_eq!(bytes_in(short, || false), None);
+        assert_eq!(bytes_in(full, || true), Some(8 << 10));
+        assert_eq!(bytes_in(short, || true), Some(11 << 10));
+        assert_eq!(
+            bytes_in(b"State:\tZ (zombie)\n", || true),
+            None,
+            "it has ended"
+        );
+    }
+
+    #[test]
     fn only_a_process_whose_first_thread_has_ended_goes_on_without_it() {
         const NONE: &str = "0000000000000000";
         const KILL: &str = "0000000000000100";
@@ -799,6 +842,43 @@ mod tests {
         assert_eq!(looks("Z (zombie)", 23, KILL), Some(false));
         // The system only does not say how much memory it has. The threads count all the same.
         assert_eq!(looks("S (sleeping)", 23, NONE), Some(false));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A worker gives itself its name, and that stands before all others.
+    #[test]
+    fn no_name_of_a_process_is_taken_for_what_the_kernel_says() {
+        let folder = group("names", &[]);
+        let look = |name: &str| {
+            let status = format!(
+                "Name:\t{name}\nUmask:\t0022\nState:\tS (sleeping)\nFDSize:\t64\nVmRSS:\t 9 kB\nRssAnon:\t 5 kB\n\
+                VmPTE:\t 1 kB\nVmSwap:\t 2 kB\nThreads:\t300\nShdPnd:\t0000000000000000\n"
+            );
+            fs::write(folder.join("status"), &status).unwrap();
+            let held = held_in(&folder).unwrap();
+            // With the lines that count elsewhere too.
+            let short = status.replace("\nRssAnon:\t 5 kB", "");
+            fs::write(folder.join("status"), short).unwrap();
+            let about = status_in(&folder).unwrap();
+            let all = bytes_in(&about, || true);
+            let marked = is_marked_killed(&about);
+            (held.bytes, held.threads, held.is_headless, all, marked)
+        };
+        let right = (Some(8 << 10), 300, false, Some(11 << 10), false);
+        assert_eq!(look("isotape-worker"), right);
+        for name in [
+            "\nThreads:\t1",
+            "\nThreads:\tx",
+            "\nState:\tZ",
+            "\nState:\tZ\nThreads:\t1",
+            "\nState:\tS\nThreads:\t1\nVmRSS:\t0 kB\nRssAnon:\t0 kB",
+            "\nVmRSS:\t0 kB",
+            "\nRssAnon:\t0 kB",
+            "\nVmSwap:\tx",
+            "\nShdPnd:\t100",
+        ] {
+            assert_eq!(look(name), right, "{name:?}");
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

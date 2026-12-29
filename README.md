@@ -286,6 +286,8 @@ the system then ends a worker process first, and your service usually goes on, i
 - **With `'shared-process'`, set `vm.max_map_count` to 1048576 or more.** With less, hostile programs of one tenant can end the process with
   the runs of all others in it, and the warning `ISOTAPE_FEW_MAPPINGS` says so. [How, and why that
   many](docs/memory.md#how-many-mappings-can-a-process-have).
+- **In gVisor, choose [a setting that leaves room for the worst](docs/api.md#a-safe-setting-in-gvisor).** A hostile program can end the whole
+  container there, your service too, and the warning `ISOTAPE_IN_GVISOR` says so. [What else is different](docs/api.md#inside-gvisor).
 
 On a Mac the system does not help like this, see [there](docs/api.md#macos). More, and whose runs are lost:
 [When memory runs out](docs/api.md#when-memory-runs-out).

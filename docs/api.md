@@ -1127,7 +1127,7 @@ Some systems do not let threads change their nice value, for example a systemd u
 same turn as your service, and it hears the warning `ISOTAPE_NO_PRIORITY` once. It says what to change.
 
 On macOS all have the same turn. Of what the system offers there, the milder ways changed nothing, and the strong one had honest
-programs end by their time.
+programs end by their time. [In gVisor](#inside-gvisor) all have the same turn too.
 
 ## Host functions
 
@@ -1654,8 +1654,8 @@ memory and fewer starts of processes.
 | Processor side channels (Spectre) | harder: separate address spaces | possible in principle within one process |
 | Cost | a process per active tenant, and by default a [spare one](#processes-and-keepready) | mostly one process, more while the heaps of the runs need them, and old ones that take no more runs until theirs have ended |
 
-**In both,** a worker process cannot open files or network connections, start programs, or read or signal other
-processes: V8 runs in an operating system sandbox there. The sandbox needs no root and no user namespaces. On Linux it
+**In both,** a worker process cannot open files or network connections, start programs, read the memory of
+other processes or signal them: V8 runs in an operating system sandbox there. The sandbox needs no root and no user namespaces. On Linux it
 is a filter on system calls (seccomp) that a process puts on itself, which ordinary containers allow, and the
 [starter](#life-cycle) locks itself too, as far as its work allows. On macOS it is the one browsers use there, and
 [weaker](#macos) than on Linux. Where a lock cannot be set up, `run` rejects `ISOTAPE_SANDBOX_UNAVAILABLE`. It never
@@ -1764,6 +1764,9 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 from isotape's last resort ([#101](https://github.com/rifty-labs/isotape/issues/101)), and can outlive your service if
 the starter is killed too.
 
+**[Inside gVisor](#inside-gvisor)** a hostile tenant can end the whole container by its memory, unless you leave [room for
+the worst](#a-safe-setting-in-gvisor), and can compute for several times its `cpuMs`.
+
 isotape does not defend against what your host functions do, what you do with results, holes in the kernel of the
 operating system, and side channels of the processor: see [the README](../README.md#what-isotape-protects-against).
 
@@ -1793,6 +1796,8 @@ What you have to know:
   worker groups and a reserve that conflicts or does not fit. Both come by `process.on('warning')` and by default on your service's error output. Programs can still run.
 - **On a Mac** the system does not help, and code that has broken out of V8 can hide memory from isotape: see
   [macOS](#macos).
+- **In gVisor** only the second of the two is there, and it can come too late. Then the whole container ends: see
+  [Inside gVisor](#inside-gvisor).
 
 What to do about it: lower `maxRuns`, `maxRunsPerTenant` and the limits, give fewer shared bytes, or give the service
 more memory. The whole story, with what we tried: [What happens when the machine runs out of
@@ -1880,6 +1885,92 @@ behind `Its last line` can come from a program that has broken out of V8, and wh
 
 If this happens with programs you trust, please open an [issue](https://github.com/rifty-labs/isotape/issues) with your
 version of macOS and everything the command prints; look through it first, it has paths of your machine.
+
+### Inside gVisor
+
+[gVisor](https://gvisor.dev) is a wall around a whole container: its `runsc` takes the place of the usual runtime, and
+answers the system calls of the container itself. isotape works in it, with the same two placements, a lock on system
+calls and limits for each run. **It takes a release of gVisor from December 2026 or later:** we ran it with
+20261207.4 and 20261228.0. An older one does not say how much memory a process has. isotape then has no way to hold [the
+bound of a process](#a-whole-process-has-a-bound), and `run` rejects with an error that names the missing line.
+
+gVisor accepts some of what isotape asks of Linux and does not do it. So your service hears the warning
+`ISOTAPE_IN_GVISOR` once. Listen by `process.on('warning')`. What you have to know:
+
+- **A hostile program can end the whole container, your service too.** When memory runs out, Linux ends the worker
+  process that took too much, and your service usually goes on. gVisor ends the container. What limits the memory of
+  a run and of a process holds, but [all processes together can take more](#memory-to-plan-for) than there is. In
+  our test with the default options 8 hostile tenants filled the memory with 4 programs each, and a container of 1, 2 or
+  4 GiB ended every time. [isotape's own safeguard](#when-memory-runs-out) is there in gVisor too: it was enough against
+  one hostile tenant in 2 GiB, and too slow against eight. Choose [a setting that leaves room for the
+  worst](#a-safe-setting-in-gvisor).
+- **A hostile program can compute for several times its `cpuMs`.** gVisor counts processor time less exactly
+  than Linux, and we know no way around it. `wallMs` holds.
+- **Programs have the same right to the processor as your service.** gVisor accepts a [nice
+  value](#who-has-the-processor-first) and does nothing with it. So your service may answer later while programs compute.
+- **A stopped program needs longer to come to its end.** The limits are noticed as on Linux, but clearing a full heap
+  took two to three times as long in our tests on GitHub's runners: with 1000 MiB up to 0.9 seconds, and 1.7 with others
+  beside it. So it is sooner [too late](#programs-that-do-not-stop), and then its process ends. A smaller `heapMiB`
+  helps.
+- **In `'shared-process'` a hostile program may end the process with the runs of all tenants** by its [memory
+  mappings](memory.md#how-many-mappings-can-a-process-have). A process may have fewer than gVisor says, and isotape
+  cannot tell how many.
+- **A process counts for more than on Linux.** gVisor counts what a process shares as its own, and memory in pieces of 2
+  MiB. So [shared bytes](#shared-bytes) count again for each run that reads them, as on a Mac. An honest program that
+  leaves many holes in its memory can end with `'process-memory'` a little sooner.
+- **There are no [memory groups](memory.md#a-memory-group-for-each-worker-process).** If you set
+  `memoryGroups: { keepForServiceMiB: 512 }`, your service hears `ISOTAPE_NO_MEMORY_GROUPS` and programs run without groups.
+- **[Large bytes](#large-bytes) go to a program through its pipe** and not by a file, because gVisor has none without a
+  name. They arrive all the same, with one copy more.
+
+What to do:
+
+- **Let something start the container again when it ends,** such as `--restart=always` of Docker.
+- **Give tenants who must not harm each other a container each.** The runs of all tenants in a container end with it.
+
+#### A safe setting in gVisor
+
+With these options there are never more than `maxRuns` + 1 worker processes, each with one program:
+
+```ts
+import { Isotape } from 'isotape';
+
+// In a container of 8 GiB and what your service needs.
+await using isotape = new Isotape({
+  maxRuns: 2,
+  maxProcesses: 2,
+  maxRunsPerTenant: 1,
+  keepReady: 'nothing',
+});
+
+const result = await isotape.run({
+  tenant: 'customer-42',
+  code: 'export default (x) => x * 2',
+  input: 21,
+}); // result.value is 42
+```
+
+Take the default placement, and give the container at least
+
+> what your service needs + 256 MiB + (`maxRuns` + 1) × (`heapMiB` + `buffersMiB` + 2.3 GiB)
+
+With the default limits and two programs at once that is about 8 GiB, and what your service needs on top. The 2.3 GiB
+are the 1.8 of the [sum for a process](#memory-to-plan-for) and the 512 MiB by which a tenant can keep it [above
+that](memory.md#how-far-can-a-process-be-above-it) for a while. If you raise `outputBytes` or `valueBytes`, add twice as
+much. Add what you give a process once for each of them too: source texts with their compiled forms, [shared
+bytes](#shared-bytes) and the [prepared environment](#prepared-environment). Call `prepare` before your service takes
+programs.
+
+The sum does not hold for what a program takes in [less than half a second](memory.md#how-far-can-a-process-be-above-it):
+in our test on Linux one process came to 2.8 GiB like that, where the sum has 2.55 for it. So leave some room above it. Nor does it hold in
+[one case](memory.md#how-far-can-a-process-be-above-it), for which we know no bound, and for code that [has broken out of
+V8](../README.md#when-v8-has-a-hole).
+
+**What we saw is less, and that is a test and no promise.** With the options above, but 4 for `maxRuns` and
+`maxProcesses`, a container of 4 GiB went on under three kinds of hostile programs that fill memory, 8 tenants with 4
+programs each. At least 2 GiB were free all the time.
+
+**The price:** only 2 to 4 programs run at once, and while somebody attacks, honest tenants wait long for their turn.
 
 ## Life cycle
 
