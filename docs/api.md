@@ -931,6 +931,10 @@ Which programs do that:
   `new ArrayBuffer`. A small function of the program in the loop does not change that: V8 copies it into the loop. An
   ordinary program hardly ever consists of such a loop. A hostile one can, and it costs what is said above: its thread,
   and in `'shared-process'` the other runs of the process if they need more than 10 seconds.
+- **A loop that calls a host function without waiting for answers can take time to notice a stop.** Calls still waiting
+  for room when the program ends [never reach your service](#calls-that-were-never-sent). Others can start just as the
+  run ends. In your [host functions](#host-functions), count calls to limit the work you accept and use `signal` to
+  cancel unfinished work.
 - **One that takes too much memory in one step,** such as `JSON.parse` of a text whose values do not fit into the heap,
   or making a WebAssembly instance that has three tables of functions with ten million places each, or modules that
   export names from one another in a chain of ten thousand and more. If it passes the limit and does not come to its end soon after, its run
