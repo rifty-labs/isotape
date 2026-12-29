@@ -167,6 +167,74 @@ test("a new process takes the runs that wait for it side by side, also if anothe
   assert.equal(started.count, 6);
 });
 
+test("queueing behind tenants at their maximum does not scan the line, even with a free place", time, async (t) => {
+  const options = readPoolOptions({ placement: "shared-process", maxRuns: 3, maxRunsPerTenant: 1 });
+  const pool = new Pool(options, new Starter(workerBinary()));
+  t.after(() => pool.close(true));
+  const release = Promise.withResolvers<void>();
+  const both = Promise.withResolvers<void>();
+  let waiting = 0;
+  const wait = () => {
+    if (++waiting === 2) both.resolve();
+    return release.promise;
+  };
+  const held = ["a", "b"].map((tenant) =>
+    pool.run(readRunOptions({ tenant, code: "export default (_, host) => host.wait()", host: { wait }, limits: { wallMs: 20_000 } })),
+  );
+  await both.promise;
+  const began: string[] = [];
+  const see = (name: string, signal?: AbortSignal) => {
+    const host = { see: () => void began.push(name) };
+    return pool.run(readRunOptions({ tenant: name[0]!, code: "export default (_, host) => host.see()", host, signal }));
+  };
+  const controller = new AbortController();
+  const { line } = pool.state.turns;
+  const iterate = line[Symbol.iterator];
+  let scans = 0;
+  line[Symbol.iterator] = () => {
+    scans++;
+    return iterate.call(line);
+  };
+  const cancelled = see("a0", controller.signal);
+  const queued = [see("b1"), see("a1"), see("a2"), see("b2")];
+  line[Symbol.iterator] = iterate;
+  assert.equal(scans, 0);
+
+  controller.abort();
+  assert.equal(pool.state.isUpdatingSoon, true);
+  queued.push(see("a3"));
+  assert.equal(pool.state.isUpdatingSoon, false);
+  assert.equal((await cancelled).status, "cancelled");
+  assert.equal((await see("c")).status, "ok");
+  assert.deepEqual(began, ["c"]);
+  release.resolve();
+  for (const result of await Promise.all([...held, ...queued])) assert.equal(result.status, "ok");
+  assert.deepEqual(began.filter((run) => run.startsWith("a")), ["a1", "a2", "a3"]);
+  assert.deepEqual(began.filter((run) => run.startsWith("b")), ["b1", "b2"]);
+  assert.equal((await see("a4")).status, "ok");
+});
+
+test("a run can go first even if a listener put a later run of the same tenant in line", time, async (t) => {
+  const { run, held } = open(t, { placement: "shared-process", maxProcesses: 1 });
+  const other = await held("a", { heapMiB: 2048, wallMs: 20_000 });
+  const started = starts(t);
+  const { signal } = new AbortController();
+  const listen = signal.addEventListener.bind(signal);
+  let large: ReturnType<typeof run> | undefined;
+  signal.addEventListener = (...args: Parameters<typeof listen>) => {
+    listen(...args);
+    large = run("b", { limits: { heapMiB: 2048 } });
+  };
+  // Only the earlier, smaller run has room beside the one that is at work.
+  const small = run("b", { signal });
+  assert.ok(large);
+  assert.deepEqual(started.tenants, ["b"]);
+  assert.equal((await small).status, "ok");
+  other.end();
+  assert.equal((await other.result).status, "ok");
+  assert.equal((await large).status, "ok");
+});
+
 test("a tenant at its own maximum does not hold back the others", time, async (t) => {
   const { run, held } = open(t, { maxRunsPerTenant: 1 });
   const ended: string[] = [];

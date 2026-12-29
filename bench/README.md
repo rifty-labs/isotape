@@ -19,20 +19,36 @@ Needs linux-x64 or macOS 15.8 or newer on Apple silicon, Node 24 from 24.14.1 on
 the same processor, a commit without local changes, no `config.toml` for cargo but the one of the repository
 (such as `~/.cargo/config.toml`, or `.cargo/config.toml` above the repository), and a quiet machine: close everything else first, plug a
 laptop in, and turn Low Power Mode off. On macOS it cannot run inside another sandbox, such as that of a coding
-agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures all
-scenarios, prints the table and writes it to `results/`. That takes well over half an hour; about 29 minutes of it are the
-[pauses](#after-a-pause).
+agent. It builds isotape as it is released, once with pointer compression in V8 and once without, measures the
+default set of [scenarios](#the-scenarios), prints the table and writes it to `results/`.
+
+`only` measures just the scenarios you name, with the same two builds, 12 starts, checks and [result files](#results).
+For example, to see what keeping 80 MiB on the heap does to the cost of a host call, run this on a quiet machine.
+
+```sh
+cargo run -p isotape-bench -- only host-call host-call-full-heap
+```
+
+Give at least one name from either scenario table below. An unknown name stops the harness before it builds the
+engines. Each scenario appears once per build, in table order. Its heading says `selected scenario` and gives its
+name, also when read back with `show`.
 
 ```sh
 cargo run -p isotape-bench -- try              # any machine, short, never valid
 cargo run -p isotape-bench -- try empty        # one scenario
 cargo run -p isotape-bench -- try host-call    # one that is measured only on request
 cargo run -p isotape-bench -- show FILE.json   # print a result again
+cargo run -p isotape-bench -- show bench/src/format-6.json  # try the table with invented numbers
 cargo run -p isotape-bench -- check            # build, then run every scenario once, no times
 ```
 
 A GitHub-hosted runner will not do: a process of the runner's own wakes up whenever isolates or processes are
 made and takes a good part of the machine. The harness refuses such a machine, and it is right to.
+
+`new-tenant` may be refused on a Mac that nobody uses. On an Apple M2 other activity took about 0.33 processors while
+it ran, and 0.25 are allowed: see
+[what was seen](results/2026-12-27-resource-control.md#no-valid-overhead-over-bare-v8). A full run has that scenario in
+it, so name the others with `only`. To see whether a change makes the start slower, measure before and after in turns.
 
 Use `try` while you work on the harness. Every line with a time ends in `[NOT VALID]`, and it writes to
 `target/bench/`, not to `results/`. Do not quote its figures.
@@ -97,13 +113,18 @@ Two more lines follow:
 - **bare V8 to its result** is what that line is compared with. The worker sends the result before it takes the
   isolate down, and the service does not wait for that. So this baseline stops its clock at the same place. It
   still takes the isolate down before the next run.
+- For **spread 0.200 ms**, only the repeat of `bare V8 to its result` can widen the spread of the Node
+  comparison. This holds for every scenario, including `first-run`, `new-tenant`, `new-tenant-ready` and
+  the host calls measured with `only`.
+  The repeat of `bare V8` sets the minimum spread for the core and the cost of flags.
 
 Three other endings:
 
 - **no difference found: it is within the spread**: the starts do not agree well enough to name an overhead.
   There may be one, smaller than the spread. This is not the same as "no overhead".
-- **no result: bare V8 measured twice differs from itself**: bare V8 is measured against itself in every
-  scenario. If that shows a difference, the method failed there, and nothing is said about isotape.
+- **no result: bare V8 measured twice differs from itself** means the two runs of that baseline differ
+  by more than their spread. The table omits the core and the cost of flags. If the message names
+  `bare V8 to its result`, the table omits the Node comparison. Each baseline can fail independently.
 - **faster than its baseline**: the two sides do not do the same work. The scenario or the baseline is wrong. For
   `isotape from Node` in runs right after each other there is a known reason, see [After a pause](#after-a-pause).
 
@@ -126,9 +147,11 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
 | `empty` | An isolate and a context from nothing | |
-| `snapshot` | The same from a startup snapshot with a few helpers and tables; the program reads one global | Building the snapshot |
+| `empty-after-pause` | `empty` with a pause of 10 ms before each run, see [below](#after-a-pause) | The pause, and what an engine does in it |
+| `snapshot` | An isolate and a context from a startup snapshot with a few helpers and tables. The program reads one global | Building the snapshot |
 | `function` | Compiling and running a function of about 20 lines that prices an order of 40 items; the input is part of the source | What the first run in a process costs on top. Every run is one of a program that is new: from Node its text is sent each time |
-| `empty-after-pause`, `function-after-pause` | `empty` and `function`, with a pause of 10 ms before each run, see [below](#after-a-pause) | The pause, and what an engine does in it |
+| `function-after-pause` | `function` with a pause of 10 ms before each run, see [below](#after-a-pause) | The pause, and what an engine does in it |
+| `agent-turn-after-pause` | One turn for a returning tenant in a warm service. Each side compiles a fresh module, maps two 512 KiB shared arrays and returns the CRC-32 of each 64-byte header in a small log. The turn marks the first header and updates the prepared log. `check` runs it twice per side to verify both start fresh. Try `cargo run -p isotape-bench -- try agent-turn-after-pause` | All sides prepare [the same runtime](scenarios/runtime.js) and store the data before sampling. Node and its bare V8 baseline can make the isolate [during the pause](#after-a-pause). The measurement excludes the pause, startup, first delivery and transfer of history between turns |
 | `function-again` | The same function when the process has run it many times. Both sides start from what V8 compiled before (its code cache) | Making the code cache, once for a program: isotape does it when a run has ended |
 | `hot-functions` | Making, parsing and summing up 3000 rows of a sales export: long enough for V8 to compile the hot functions, which is where the two flags about the compiler matter | |
 | `native-call` | One call of `performance.now()`, out of 100 000 in a loop | The isolate: the same run without calls is subtracted. There is a [pause](#after-a-pause) before each of the two |
@@ -137,8 +160,8 @@ isolate down again. V8 is already started, and so is isotape's thread.
 | `new-tenant` | The first run of a tenant of an `Isotape` that has just run the first one of another, up to the result of `1 + 1`. No process is ready for it, so one is started, with V8, isotape and the sandbox. Bare V8 and `isotape-core` know no tenants: there it is a run in the process they have, so the overhead of `isotape from Node` is what a process of its own costs | The run of the other tenant, and the end of both processes |
 | `new-tenant-ready` | The same when the process for the next tenant is ready: with the default `keepReady` it starts when the first run of the one before is over. There is a [pause](#after-a-pause) before each run | The start of that process |
 
-Two more are measured only by `try` with their names, since they would make a full run far longer. So there are no valid
-figures of them; `check` runs them.
+These two would make the default run far longer. Name them with `only` for a measurement or `try` for a trial.
+`check` always runs both tables.
 
 | Scenario | What it includes | What it leaves out |
 |---|---|---|
@@ -221,7 +244,9 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
 
 - **Same conditions.** Each of the 12 starts runs every side in a process of its own. The sides take turns, 10
   runs each (in `first-run`: 2 processes each), first in one order and then in the other. Only one is at work
-  at a time; the others wait. All warm up with the same number of runs.
+  at a time; the others wait. All warm up with the same number of runs. With seven sides, including the two
+  repeats, each takes 14 turns per start. That gives 140 samples per side, or 28 in `first-run`, after dropping
+  the first sample of each turn.
 - **A quiet machine.** Before the run others may take at most a quarter of one processor, and on Linux the
   load average must be at most 1. Others are all other processes and, on a virtual machine, the time its host
   gave to somebody else ("stolen"). The harness waits up to 5 minutes for that, then gives up. On macOS the
@@ -260,13 +285,30 @@ With many runs at once nearly every one makes its own isolate, and no scenario h
 `results/<UTC time>-<platform>-<commit>.json` holds the median of every start for every side, with the commit,
 the V8 version, its features and flags, the processor, the operating system, how much was measured and what
 counted as quiet. The `.txt` next to it is the table, made from the `.json`. Commit both, unedited, in a commit
-of their own. `src/report.rs` describes the fields; `src/format-4.json` is an example with invented numbers.
+of their own. `src/report.rs` describes the fields. [Format 6](src/format-6.json) has an example with invented
+numbers. Each baseline has a separate repeat, named with `again`. Its `base` is the zero-based position of that
+baseline in the scenario, just as for each comparison. The table folds the repeats into the spreads.
+`show` checks that all seven sides are present, the launch and sample counts match the plan, and both
+groups use the same V8. Only the default-flags side can use different flags.
 
-So far there are two summaries, written by hand, and without those two files:
+`show` also reads [format 4](src/format-4.json). Those runs repeated only `bare V8`. Where a file includes
+Node, the table shows the recorded medians and says `no result: bare V8 to its result was not repeated`.
+The old table used the other baseline's repeat for Node, so its spread and its conclusion about the difference
+cannot be checked against the right control.
+
+These are summaries, written by hand, and without those two files:
 
 - [isotape over bare V8 on macOS arm64](results/2026-12-25-macos-arm64-73a85e5c.md): the first valid measurement.
+- [Three scenarios over bare V8 on macOS arm64](results/2026-12-27-macos-arm64-71065586.md): an agent's turn and calls of
+  a host function. Valid.
 - [What each protection costs](results/2026-12-26-price-of-protections.md): with one switched off at a time, on Linux
   and macOS. Not valid in the harness's sense: starts that something disturbed are in it, and Linux is only a hint.
+- [Before and after the work on resource control](results/2026-12-27-resource-control.md): whether #408 to #484 made
+  anything slower or larger. Not valid in the same sense.
+- [Three changes before and after](results/2026-12-27-queue-bigint-console.md): #463, #459 and #464, in six pairs each.
+  Not valid in the same sense.
+- [Long bytes on macOS](results/2026-12-29-macos-long-bytes.md): #516, with two sizes of the pipes' room. Not valid in
+  the same sense.
 
 Up to #102 a debug build of the harness started the engines; now it is a release build. Its own work counts in one
 place: in `first-run`, on every line but `isotape from Node`, the clock starts just before the harness starts the

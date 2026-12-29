@@ -13,7 +13,7 @@ use crate::serve::{Open, Worker};
 
 /// The calls of one run on their way. The first that a program makes goes out at once. Those it makes
 /// before it waits again are held, and go out in one write when it does. If it goes on computing
-/// instead, [`Late`] sends them. The end of the run takes along what is held.
+/// instead, [`Late`] sends them. The end of the run goes along with what is held if it is small.
 pub struct Calls {
     pub worker: &'static Worker,
     run: u32,
@@ -389,13 +389,15 @@ mod tests {
         ] {
             let (worker, mut pipe) = worker();
             let line = Line(Arc::new(Calls::new(worker, RUN)));
-            for number in [1, 2] {
-                line.call(number.into(), &mut vec![number]);
-            }
+            // Read in between: a pipe can be as small as two writes.
+            line.call(1, &mut vec![1]);
+            let mut written = writes(&mut pipe);
+            line.call(2, &mut vec![2]);
             let mut end = Vec::with_capacity(capacity);
             end.push(9);
             line.ended(end);
-            assert_eq!(writes(&mut pipe), expected);
+            written.extend(writes(&mut pipe));
+            assert_eq!(written, expected);
         }
     }
 
@@ -406,9 +408,11 @@ mod tests {
         let line = Line(Arc::new(Calls::new(worker, RUN)));
         let call = |number: u8| line.call(number.into(), &mut vec![number]);
         (1..=2).for_each(call);
+        // Read in between: a pipe can be as small as two writes.
+        assert_eq!(writes(&mut pipe).len(), 1);
         line.waits();
         call(3);
-        assert_eq!(writes(&mut pipe).len(), 3, "each of them at once");
+        assert_eq!(writes(&mut pipe).len(), 2, "each of them at once");
         line.0.late();
         (4..=5).for_each(call);
         line.0.late();

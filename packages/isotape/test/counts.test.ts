@@ -152,7 +152,10 @@ test("a worker costs the service one order, and only the first one a process tha
   const take = () => orders.splice(0).map((order) => [order.length, order.readUInt32LE(0), order.readUInt32LE(4)]);
   await isotape.prepare({ trustedCode: "globalThis.x = 1" });
   // Its end is one more. The numbers go up, so no order means another worker than the one it was given for.
-  assert.deepEqual(take(), [[12, 1, 1], [12, 0, 1]]);
+  // On macOS the starter also has to hear when the pipes are closed: until then they hold memory of the system.
+  const its = [[12, 1, 1], [12, 0, 1], ...(process.platform === "darwin" ? [[12, 5, 1]] : [])];
+  await until(() => orders.length >= its.length);
+  assert.deepEqual(take(), its);
   await run("a");
   await until(() => orders.length === 2);
   assert.deepEqual(take(), [[12, 1, 2], [12, 2, 3]], "the second stands ready for the next tenant");

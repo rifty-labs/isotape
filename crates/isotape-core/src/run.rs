@@ -3123,6 +3123,89 @@ pub(crate) mod tests {
         process.says(Said::Ended("beside", OK));
     }
 
+    /// An ordinary mistake in a program: it ends that program and leaves the process to the next one. V8 needs the
+    /// old table and one of twice the size at the same time, which is far more than the limit.
+    ///
+    /// Here no time makes a thread lost, so a slow machine changes nothing, and only the thread itself says the end. If V8
+    /// does not stop such a program, it goes on growing: it is lost for that, or has far more open at its end. With a
+    /// larger heap a `Map` would not: its next table is the largest that V8 makes.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn what_grows_without_end_stops_before_it_grows_again() {
+        use std::io::Write as _;
+
+        const HEAP: usize = 64 << 20;
+        /// Says the outcome, and what is open in the range while the program, whose code this is, still has all of it.
+        struct Opens(mpsc::Sender<([u8; 2], usize)>, &'static str);
+        impl Outlet for Opens {
+            fn call(&self, _: u32, _: &mut Vec<u8>) {}
+            fn leaving(&self, why: Lost) {
+                // Nothing begins any more in this process, and nobody may hear a panic on this thread. What `eprintln!`
+                // says in a test is kept until its end, which does not come.
+                _ = writeln!(std::io::stderr(), "lost, {why:?}: {}", self.1);
+                std::process::exit(1);
+            }
+            fn worn_out(&self, _: u32) {
+                panic!("nothing was left behind");
+            }
+            fn ended(&self, body: Vec<u8>) {
+                let outcome = *body.first_chunk().unwrap();
+                self.0.send((outcome, heap::heap_range().1)).unwrap();
+            }
+            fn broken(&self, violation: Violation) -> ! {
+                panic!("{violation}")
+            }
+        }
+        if !is_alone("run::tests::what_grows_without_end_stops_before_it_grows_again") {
+            return;
+        }
+        let grace = Grace {
+            end: HOURS,
+            work: HOURS,
+            wall: HOURS,
+        };
+        let limits = Limits {
+            wall_time: HOURS,
+            cpu_time: HOURS,
+            ..Limits::default()
+        };
+        for code in [
+            "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
+            "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
+            "const all = []; for (let i = 0;; i++) all.push(i)",
+            "const all = []; for (;;) all.push([])",
+            // Calls beyond the 64 in flight wait on the heap.
+            "for (;;) host.go(1)",
+        ] {
+            let before = heap::heap_range().1;
+            let (says, hears) = mpsc::channel();
+            let program = Program::new(format!("export default (_, host) => {{ {code} }}"));
+            let program = program.host_function("go").limits(Limits {
+                heap_bytes: HEAP,
+                ..limits
+            });
+            let run = start_with(program, Opens(says, code), grace).unwrap();
+            let (outcome, open) = hears.recv().unwrap();
+            assert_eq!(
+                outcome,
+                [LIMIT, isotape_protocol::Limit::Memory as u8],
+                "{code}"
+            );
+            // What fits into the limit, and one more table of twice that size: 192 MiB. At the end of the object and of the
+            // `Map` most is open, 171 MiB, with what V8 keeps of the program before. If nothing stops them, it is 339 for the
+            // `Map` and 945 for the array of numbers, and the other three are lost for their memory.
+            let opened = open.saturating_sub(before);
+            assert!(opened <= 3 * HEAP, "{} MiB: {code}", opened >> 20);
+            // Until its isolate is gone.
+            drop(run);
+            assert!(hears.recv().is_err());
+            let process = Process::new();
+            let next = Program::new("export default 1").limits(limits.clone());
+            process.start("next", next, grace, || {});
+            process.says(Said::Ended("next", OK));
+        }
+    }
+
     /// V8 keeps the places where programs wait in a list under one lock, and needs that lock to stop any
     /// program. The list has room for 16. With one more it takes memory for all of them, and then for each,
     /// until the process ends. If this fails after an update of V8, look at `WAITER` in malloc.rs and at
@@ -3236,6 +3319,40 @@ pub(crate) mod tests {
             malloc::without_room(&running.control.memory, || {
                 takes_a_small_block.call(scope, undefined, &[])
             });
+        });
+        assert_eq!(hears.recv(), Ok("leaving"));
+    }
+
+    /// And not only at one of the small blocks that come with the page: V8 can hold a lock of the whole process there.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_program_is_lost_at_a_page_for_c_plus_plus_halves() {
+        if !is_alone("run::tests::a_program_is_lost_at_a_page_for_c_plus_plus_halves") {
+            return;
+        }
+        let hears = on_a_thread(|running| {
+            let share = running.share().unwrap();
+            let mut isolate = RunIsolate::new(&Program::new(""), running.clone(), share);
+            v8::scope!(let scope, &mut isolate.isolate);
+            let context = counts::context(scope);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // More than fit one page, and far too few to come to the bound with their small blocks.
+            let makes_some = function(
+                scope,
+                "const some = Array(10_000).fill(0);
+                 () => { for (let i = 0; i < some.length; i++) some[i] = new Temporal.PlainTime(); }",
+            );
+            let undefined = v8::undefined(scope).into();
+            // V8 takes large blocks to compile it, and later to do so better.
+            for _ in 0..10 {
+                assert!(makes_some.call(scope, undefined, &[]).is_some());
+            }
+            malloc::without_room_for_large(&running.control.memory, || {
+                makes_some.call(scope, undefined, &[])
+            });
+            // Otherwise this test would wait for ever.
+            eprintln!("The program was not lost.");
+            std::process::exit(1);
         });
         assert_eq!(hears.recv(), Ok("leaving"));
     }

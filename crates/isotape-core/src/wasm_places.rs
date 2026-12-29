@@ -1447,6 +1447,72 @@ mod tests {
         }
     }
 
+    /// Two programs stop in their first import. Both stay alive even after their constructors return,
+    /// so we can see exactly when a third gets room.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn a_third_large_instance_fits_when_one_returns() {
+        if !is_alone("wasm_places::tests::a_third_large_instance_fits_when_one_returns") {
+            return;
+        }
+        let hold = |places| {
+            let (says, hears) = mpsc::channel();
+            let (go_on, waits) = mpsc::channel();
+            let program = Program::new(
+                "export default (_, host) => {
+                     // 834 imports, four bytes each and two for their count.
+                     const module = new WebAssembly.Module(new Uint8Array([
+                         0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0,
+                         2, 0x8a, 26, 0xc2, 6, ...new Uint8Array(4 * 834)
+                     ]));
+                     let first = true;
+                     new WebAssembly.Instance(module, { '': { get ''() {
+                         if (first) { first = false; host.call(); }
+                         return () => {};
+                     } } });
+                     host.call();
+                 }",
+            )
+            .tenant(7)
+            .host_function("call");
+            let run = start(program, Hears(says, Mutex::new(waits))).unwrap();
+            assert_eq!(hears.recv(), Ok(("call", places, places)));
+            (run, go_on, hears)
+        };
+        let (first, resume_first, from_first) = hold(834);
+        let (second, resume_second, from_second) = hold(2 * 834);
+        let (third, hears) = running(1);
+        with_webassembly_in(&third, |scope, _| {
+            evaluate(scope, CLAIMING);
+            evaluate(
+                scope,
+                "const module = new WebAssembly.Module(withImports(1, 834, 0));
+                 const f = () => {};
+                 const make = () => new WebAssembly.Instance(module, { '': { 0: f, '': f } });
+                 says(why(make), 'RangeError: no room for more WebAssembly functions in this process'); 0",
+            );
+            assert_eq!(hears.try_recv(), Ok("worn out by 7"));
+            assert_eq!(promised(), 2 * 834);
+            resume_first.send(()).unwrap();
+            assert_eq!(from_first.recv(), Ok(("call", 2 * 834, 834)));
+            evaluate(
+                scope,
+                "check('made', make() instanceof WebAssembly.Instance); 0",
+            );
+            assert_eq!(promised(), 834);
+            resume_second.send(()).unwrap();
+            assert_eq!(from_second.recv(), Ok(("call", 3 * 834, 0)));
+        });
+        for (_run, go_on, hears) in [
+            (first, resume_first, from_first),
+            (second, resume_second, from_second),
+        ] {
+            go_on.send(()).unwrap();
+            assert_eq!(hears.recv().unwrap().0, "ended");
+        }
+        assert_eq!(promised(), 0);
+    }
+
     /// In the middle of an instance with five imports, and with its thread away. The end is said before the thread is back.
     #[test]
     fn a_program_that_is_gone_keeps_no_room() {
@@ -1491,6 +1557,9 @@ mod tests {
     /// In each full collection V8 takes the whole list of free places away, and a module that is being made then opens a segment
     /// it does not need. Here there is just enough room for all that begins, a collection of each program included. So those can open no more
     /// than one each, all together, as long as any module is being made.
+    ///
+    /// Some places are free before, since V8 takes the list away only if it is long. A module can find them all taken away, and no promise counts on
+    /// them. So neither does this.
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn modules_beside_programs_that_collect_all_the_time_open_no_more_than_there_is() {
@@ -1583,7 +1652,7 @@ mod tests {
             open
         });
         let opened = open - begun;
-        let needed = segments(MAKERS * FUNCTIONS - HOLES * (table::PLACES_IN_A_SEGMENT - 1));
+        let needed = segments(MAKERS * FUNCTIONS);
         assert!(
             opened <= needed + COLLECT,
             "{opened} for {needed} beside {COLLECT} programs that collect"
@@ -1900,6 +1969,94 @@ mod tests {
         }
         let module = Call::module(1);
         assert_eq!(has_the_store_emptied_in_its_turn_beside(module), [false; 2]);
+    }
+
+    /// A program finds no place that it would leave, while another one makes a module. What V8 keeps for nobody can be in the way. Whether it
+    /// stands still for the module to have that back.
+    #[cfg(feature = "ptrcomp")]
+    fn waits_for_a_module_to_find_a_place(has_the_turn: bool) -> bool {
+        let module = Call::module(1);
+        leave_room_for(module.opens + 1);
+        let neighbour = Mine::default();
+        assert_eq!(neighbour.begin(1, module), Ok(()));
+        let waits = thread::scope(|threads| {
+            let stops = threads.spawn(|| {
+                let (running, _hears) = running(2);
+                with_webassembly_in(&running, |scope, _| {
+                    let share = isolate::watched(scope).share.clone();
+                    crate::heap::tests::finds_no_place_for(&share, 200 << 20);
+                    if has_the_turn {
+                        share.gets_room_to_stop(0, true);
+                    }
+                    assert_eq!(to_stop::is_taken(), has_the_turn);
+                    isolate::guarded(&running, || {
+                        let full = v8::GarbageCollectionType::Full;
+                        scope.request_garbage_collection_for_testing(full);
+                    });
+                });
+            });
+            until(|| stops.is_finished() || WAITING.load(Ordering::SeqCst) == 1);
+            let waits = !stops.is_finished();
+            this_thread_makes_none();
+            stops.join().unwrap();
+            waits
+        });
+        neighbour.have_returned(1);
+        assert_eq!(HAVE_WAITED.load(Ordering::SeqCst) > 0, waits);
+        waits
+    }
+
+    /// Its time to stop runs, and others wait for the turn.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_waits_for_no_module_to_find_a_place() {
+        if is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_waits_for_no_module_to_find_a_place",
+            GC,
+        ) {
+            assert!(!waits_for_a_module_to_find_a_place(true));
+        }
+    }
+
+    /// V8 collects several times for one last try.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_the_turn_finds_a_place_once_a_module_is_made() {
+        if !is_alone_with_flag(
+            "wasm_places::tests::whoever_has_the_turn_finds_a_place_once_a_module_is_made",
+            GC,
+        ) {
+            return;
+        }
+        let module = Call::module(1);
+        leave_room_for(module.opens + 1);
+        let neighbour = Mine::default();
+        assert_eq!(neighbour.begin(1, module), Ok(()));
+        let [has_collected, is_made] = [(); 2].map(|()| AtomicBool::new(false));
+        thread::scope(|threads| {
+            let collects = threads.spawn(|| {
+                crate::heap::tests::has_kept_pages_given_back_after_a_module(|| {
+                    has_collected.store(true, Ordering::SeqCst);
+                    until(|| is_made.load(Ordering::SeqCst));
+                });
+            });
+            until(|| collects.is_finished() || has_collected.load(Ordering::SeqCst));
+            this_thread_makes_none();
+            neighbour.have_returned(1);
+            is_made.store(true, Ordering::SeqCst);
+        });
+    }
+
+    /// Else it would be stopped for what is nobody's.
+    #[test]
+    #[cfg(feature = "ptrcomp")]
+    fn whoever_has_no_turn_waits_for_a_module_to_find_a_place() {
+        if is_alone_with_flag(
+            "wasm_places::tests::whoever_has_no_turn_waits_for_a_module_to_find_a_place",
+            GC,
+        ) {
+            assert!(waits_for_a_module_to_find_a_place(false));
+        }
     }
 
     /// A program can stay as long as it likes in the middle of an instance. Nobody has to stand still for that.

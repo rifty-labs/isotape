@@ -20,7 +20,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
 use isotape_protocol::{Kind, write_hello};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_isotape-worker");
@@ -715,12 +714,20 @@ fn refuse_the_lock_of_a_worker() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 /// This call is an error from now on if the argument at this place is this number.
 fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
-    let step = |code: u32, jump_else: u8, value: u32| libc::sock_filter {
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    answer_with(refused, call, place, true, number)
+}
+
+/// `how`: what the system does then. `is`: whether the argument is this number, or any other.
+#[cfg(target_os = "linux")]
+fn answer_with(how: u32, call: libc::c_long, place: u32, is: bool, number: u32) -> io::Result<()> {
+    let jump = |code: u32, if_so: u8, if_not: u8, value: u32| libc::sock_filter {
         code: code as u16,
-        jt: 0,
-        jf: jump_else,
+        jt: if_so,
+        jf: if_not,
         k: value,
     };
+    let step = |code: u32, if_not: u8, value: u32| jump(code, 0, if_not, value);
     let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
     let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
     let answer = libc::BPF_RET | libc::BPF_K;
@@ -729,8 +736,8 @@ fn refuse(call: libc::c_long, place: u32, number: u32) -> io::Result<()> {
         step(load, 0, 0),
         step(equal, 3, call as u32),
         step(load, 0, 16 + 8 * place),
-        step(equal, 1, number),
-        step(answer, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        jump(equal, u8::from(!is), u8::from(is), number),
+        step(answer, 0, how),
         step(answer, 0, libc::SECCOMP_RET_ALLOW),
     ];
     let program = libc::sock_fprog {
@@ -1387,6 +1394,131 @@ fn a_starter_that_cannot_take_its_own_number_back_says_so_and_workers_go_on() {
     }
 }
 
+/// Whether the worker was told that its programs have the same turn on a processor as the service.
+#[cfg(target_os = "linux")]
+fn has_the_same_turn(worker: &Worker) -> bool {
+    let line = fs::read_to_string(format!("/proc/{}/cmdline", worker.id)).unwrap();
+    line.split('\0').any(|word| word == "--same-turn")
+}
+
+/// A container may refuse the call, and a systemd unit may end whoever makes it. Programs then have the same turn on a processor as
+/// the service, which hears of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_go_on_if_programs_cannot_give_way_and_the_service_hears_of_it() {
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let ends = "a rule for system calls ends each process that makes this one (SIGSYS)";
+    let kills = libc::SECCOMP_RET_KILL_PROCESS;
+    let says_so = Some("Operation not permitted (os error 1)");
+    // The second argument is the thread, 0 for the one that asks. V8's threads are lowered by another one.
+    for (rule, why) in [
+        (None, None),
+        (Some((refused, 0, true)), says_so),
+        (Some((kills, 0, true)), Some(ends)),
+        (Some((refused, 1, false)), says_so),
+        (Some((kills, 1, false)), Some(ends)),
+    ] {
+        let before = move || match rule {
+            None => Ok(()),
+            Some((how, place, is)) => answer_with(how, libc::SYS_setpriority, place, is, 0),
+        };
+        let mut starter = Starter::under(before, WORKER, WORKER, &[]);
+        if let Some(why) = why {
+            let line = format!(r#"{{"gap":"priority","why":"{why}"}}"#);
+            assert_eq!(starter.line(), line);
+        }
+        // Both live until the end: of one that ends the starter would speak between the lines that are expected here.
+        for worker in &mut [starter.start(1), starter.start(2)] {
+            worker.greets();
+            assert_eq!(has_the_same_turn(worker), why.is_some());
+        }
+    }
+}
+
+/// The kernel cuts the name of a process after 15 bytes, here in the middle of a letter, and shows it so in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn programs_give_way_whatever_the_name_of_the_starter_and_the_worker() {
+    let (folder, id) = (env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    let name = format!("{folder}/worker-€€€-{id}");
+    let _ = fs::remove_file(&name);
+    std::os::unix::fs::symlink(WORKER, &name).unwrap();
+    for (program, worker) in [(WORKER, &name[..]), (&name[..], WORKER)] {
+        let mut starter = Starter::of(program, worker, &[]);
+        let mut worker = starter.start(1);
+        worker.greets();
+        assert!(!has_the_same_turn(&worker));
+    }
+    fs::remove_file(&name).unwrap();
+}
+
+/// The first start tries then whether programs can give way, and says nothing of it if there is still no room.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_starter_without_room_at_first_finds_out_later_whether_programs_can_give_way() {
+    // SAFETY: has no requirement.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("the system has no such bound for root");
+        return;
+    }
+    let mut own = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the call fills `own`.
+    let asked = unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &raw mut own) };
+    assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+    let before = move || {
+        let none = libc::rlimit { rlim_cur: 0, ..own };
+        // SAFETY: the call reads `none`.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut starter = Starter::under(before, WORKER, WORKER, &[]);
+    starter.order(START, 1);
+    starter.order(KILL, 1);
+    assert_eq!(
+        starter.line(),
+        format!(r#"{{"refused":1,"error":{NO_ROOM}}}"#)
+    );
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    starter.allow_tasks(own.rlim_cur);
+    let mut worker = starter.start(2);
+    worker.greets();
+    assert!(!has_the_same_turn(&worker));
+}
+
+/// Threads have other numbers in that `/proc`, which could be those of other processes. So nobody goes by them.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_hears_that_programs_cannot_give_way_with_the_proc_of_another_process_namespace() {
+    let apart = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/apart.sh");
+    let can = Command::new("unshare")
+        .args(["--user", "--pid", "--fork", "true"])
+        .status();
+    if !can.is_ok_and(|status| status.success()) {
+        assert!(std::env::var_os("ISOTAPE_TEST_APART").is_none());
+        println!("nobody may make a process namespace here");
+        return;
+    }
+    let mut starter = Starter::of(apart, WORKER, &[]);
+    let line = loop {
+        // Others come first: it cannot look at its workers there either.
+        let line = starter.line();
+        if line.contains(r#""gap":"priority""#) {
+            break line;
+        }
+        assert!(line.contains(r#""gap":"#), "{line}");
+    };
+    assert!(
+        line.contains("/proc is that of another process namespace"),
+        "{line}"
+    );
+    starter.start(1).greets();
+}
+
 /// Of a program that nobody may read, such as this copy, the system gives the files in `/proc` to root.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1724,4 +1856,165 @@ fn many_orders_in_one_write_are_all_followed() {
     for number in 1..=COUNT {
         assert_eq!(starter.line(), format!(r#"{{"killed":{number}}}"#));
     }
+}
+
+/// The most bytes that lie unread in a pipe of a worker, if it has room for more than the system gives by itself.
+#[cfg(target_os = "macos")]
+const ROOM: usize = 128 * 1024;
+/// What the system gives by itself.
+#[cfg(target_os = "macos")]
+const LITTLE: usize = 8 * 1024;
+#[cfg(target_os = "macos")]
+const PIPES_CLOSED: u32 = 5;
+
+/// So many workers get pipes with more room: all that these can hold in pieces of 513 bytes, each in a block of 2 KiB, is an eighth
+/// of the blocks. The system keeps two thirds of its memory for sockets in such blocks.
+#[cfg(target_os = "macos")]
+fn most_with_large_pipes() -> u32 {
+    let all = ask("/usr/sbin/sysctl", &["-n", "kern.ipc.nmbclusters"]);
+    let blocks = all.trim().parse::<usize>().unwrap() / 3 * 2;
+    (blocks / 8 / (2 * ROOM.div_ceil(513))) as u32
+}
+
+#[cfg(target_os = "macos")]
+impl Worker {
+    /// How many bytes its input takes while it reads none. The rules of its sandbox, less than 1 KiB, lie there already.
+    fn room(&self) -> usize {
+        let mut input = &self.pipes["stdin"];
+        let mut taken = 0;
+        loop {
+            match input.write(&[7; 1000]) {
+                Ok(some) => taken += some,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return taken,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn assert_room(&self, room: usize) {
+        let taken = self.room();
+        assert!((room - 2048..=room).contains(&taken), "{taken} of {room}");
+    }
+
+    /// Waits until its output has no room, and holds so many bytes. The system leaves up to 2 KiB of the room empty rather than
+    /// wake whoever writes for so little.
+    #[track_caller]
+    fn wait_for_output(&self, room: usize) {
+        let mut waits = 0;
+        loop {
+            let mut unread: libc::c_int = 0;
+            // SAFETY: the socket is open, and the kernel writes one number, for which there is room.
+            let done = unsafe {
+                libc::ioctl(
+                    self.pipes["stdout"].as_raw_fd(),
+                    libc::FIONREAD,
+                    &raw mut unread,
+                )
+            };
+            assert_eq!(done, 0, "{}", io::Error::last_os_error());
+            // It does nothing but write, so it sleeps only when there is no room.
+            if unread as usize > room - 2048 && self.state() == Some('S') {
+                assert!(unread as usize <= room, "{unread} of {room}");
+                return;
+            }
+            // Only for a pipe without that room: it never holds so many.
+            waits += 1;
+            assert!(waits < 6000, "its output holds {unread} of {room}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// What a hostile worker can hold of the memory that all sockets of the machine share is bounded by this.
+#[cfg(target_os = "macos")]
+#[test]
+fn only_so_many_workers_get_pipes_with_more_room_and_a_place_is_free_when_the_pipes_are_closed() {
+    let most = most_with_large_pipes();
+    assert!(most > 0);
+    // Writes until its output is full, and reads nothing.
+    let mut starter = Starter::new(YES);
+    let mut workers: Vec<_> = (1..=most).map(|number| starter.start(number)).collect();
+    for worker in &workers {
+        worker.assert_room(ROOM);
+        worker.wait_for_output(ROOM);
+    }
+    let little = starter.start(most + 1);
+    little.assert_room(LITTLE);
+    little.wait_for_output(LITTLE);
+
+    // The process is gone, but not what it wrote.
+    starter.order(KILL, 1);
+    assert_eq!(starter.line(), r#"{"killed":1}"#);
+    assert_eq!(starter.line(), r#"{"ended":1,"code":null,"signal":9}"#);
+    // All are kept until the end. One whose pipes are closed ends, and the starter says so between the lines about the next.
+    let next = starter.start(most + 2);
+    next.assert_room(LITTLE);
+
+    drop(workers.remove(0));
+    starter.order(PIPES_CLOSED, 1);
+    let in_its_place = starter.start(most + 3);
+    in_its_place.assert_room(ROOM);
+    let last = starter.start(most + 4);
+    last.assert_room(LITTLE);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_worker_that_lives_does_not_give_its_place_back() {
+    let mut starter = Starter::new(YES);
+    let _worker = starter.start(1);
+    starter.order(PIPES_CLOSED, 1);
+    starter.assert_refuses("worker 1 has not ended");
+}
+
+/// With the room that the system gives by itself each write takes 8 KiB at most, so there are 4096 or more, and for many the
+/// event loop of the service has to come round first.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_long_input_goes_to_a_worker_in_few_writes() {
+    const SHARED_BYTES: u16 = 7;
+    let mut starter = Starter::new(WORKER);
+    let mut worker = starter.start(1);
+    worker.greets();
+    let body = vec![7; 32 << 20];
+    let mut writes = 0;
+    let mut send = |mut rest: &[u8]| {
+        let input = &worker.pipes["stdin"];
+        while !rest.is_empty() {
+            match (&*input).write(rest) {
+                Ok(some) => {
+                    writes += 1;
+                    rest = &rest[some..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pipe = libc::pollfd {
+                        fd: input.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: `pipe` is one valid entry. The next write finds out whatever ended the wait.
+                    unsafe { libc::poll(&raw mut pipe, 1, -1) };
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    // Each frame in one piece, as Node writes it.
+    let hello = Kind::Hello
+        .frames(0, &write_hello())
+        .map(whole)
+        .collect::<Vec<_>>();
+    let long = isotape_protocol::frames(SHARED_BYTES, 1, &body).map(whole);
+    hello.into_iter().chain(long).for_each(|frame| send(&frame));
+    // The worker reads a frame in two reads, and each can make room for one write more.
+    assert!((513..2500).contains(&writes), "{writes} writes");
+    // It has read all of it, and found nothing wrong.
+    drop(worker.pipes.remove("stdin"));
+    assert_eq!(starter.line(), r#"{"ended":1,"code":0,"signal":null}"#);
+}
+
+#[cfg(target_os = "macos")]
+fn whole(frame: isotape_protocol::Frame<'_>) -> Vec<u8> {
+    [&frame.header, frame.payload].concat()
 }

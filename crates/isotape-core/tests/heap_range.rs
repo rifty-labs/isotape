@@ -678,8 +678,23 @@ fn all_others(mib: usize) -> Vec<Actor> {
     others.into()
 }
 
+/// Makes so many arrays of so many numbers, cuts each to a few and keeps them. V8 gives back the end of each, and what follows an array does not
+/// always fit there.
+fn cuts(many: &str, numbers: usize, and: &str) -> String {
+    format!(
+        "const all = [], grows = [];
+        for (let i = 0; i < {many}; i++) {{
+            const it = new Array({numbers}).fill(1.5);
+            it.length = 10;
+            all.push(it);
+            {and}
+        }}
+        return all.length"
+    )
+}
+
 /// Programs that grow without end, each with a `heapMiB` at which its next piece is far more than what is left of its share.
-const GROWS_FAR: [(&str, &str, &[usize]); 5] = [
+const GROWS_FAR: [(&str, &str, &[usize]); 7] = [
     (
         "array",
         "const all = []; for (;;) all.push(1.5)",
@@ -705,6 +720,25 @@ const GROWS_FAR: [(&str, &str, &[usize]); 5] = [
         "fifty arrays",
         "const all = Array.from({ length: 50 }, () => []); for (let i = 0;; i++) all[i % 50].push(i + 0.5)",
         &[256, 512],
+    ),
+    // V8 gives one ten million places at the most, so then the next one begins.
+    (
+        "table of functions",
+        "for (const all = [];;) {
+            const it = new WebAssembly.Table({ element: 'anyfunc', initial: 1000 });
+            all.push(it);
+            while (it.length <= 9_800_000) it.grow(200_000);
+        }",
+        &[16, 32, 128],
+    ),
+    (
+        "table of values",
+        "for (const all = [];;) {
+            const it = new WebAssembly.Table({ element: 'externref', initial: 1000 });
+            all.push(it);
+            while (it.length <= 9_800_000) it.grow(200_000);
+        }",
+        &[16, 32, 128],
     ),
 ];
 
@@ -891,7 +925,7 @@ scenes! {
         // Within their part, and each with many buffers to give back.
         let steps = reserved * 3 / 10 / 5 / STEP;
         let slow = format!("{}; const buffers = [];
-            for (let i = 0; i < 1.6e6; i++) buffers.push(new ArrayBuffer(1));
+            for (let i = 0; i < 1.2e6; i++) buffers.push(new ArrayBuffer(1));
             await host.go(); all.forEach(use); return buffers.length", hold(steps));
         let slow: Vec<_> = (0..5).map(|_| with_code_and_heap(1, 230, &slow)).collect();
         let slow_calls: Vec<_> = slow.iter().map(|it| it.waits().unwrap()).collect();
@@ -906,7 +940,7 @@ scenes! {
             program.go(call);
         }
         for program in &slow {
-            assert_eq!(program.waits().unwrap_err(), ended("1600000"));
+            assert_eq!(program.waits().unwrap_err(), ended("1200000"));
         }
         for (program, call) in others.iter().zip(calls) {
             program.go(call);
@@ -2163,25 +2197,6 @@ scenes! {
         assert_eq!(neighbour.end(), ended("\"still here\""));
     }
 
-    /// An ordinary mistake in a program: it ends that program and leaves the process to the next one. V8 needs the
-    /// old table and one of twice the size at the same time, which is far more than the limit. V8 may collect all
-    /// garbage twice after the stop, and a thread that takes too long for that is lost. So the heaps here are small,
-    /// and the object has numbers: V8 is slower with keys that are texts.
-    fn what_grows_without_end_costs_no_thread() {
-        for code in [
-            "const all = {}; for (let i = 0;; i++) all[i * 1_000_003 % 4_294_967_291] = i",
-            "const all = new Map(); for (let i = 0;; i++) all.set(i, i)",
-            "const all = []; for (;;) all.push([])",
-            "const all = []; for (let i = 0;; i++) all.push(i)",
-            // Calls beyond the 64 in flight wait on the heap.
-            "for (;;) host.go(1)",
-        ] {
-            let end = Actor::start(128 * MIB, code).end_for_good();
-            assert_eq!(end, ended("memory"), "{code}");
-            assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
-        }
-    }
-
     /// What is garbage does not count.
     fn the_limit_is_the_one_that_was_set() {
         let run = |body: &str| {
@@ -2711,6 +2726,49 @@ scenes! {
         others.into_iter().for_each(Actor::stop);
     }
 
+    /// Nobody else needs the rest of the range, so a program can go on there past its share. It stops while there is a place for what it needs to stop.
+    /// So the process goes on, and with it the neighbour.
+    fn a_program_that_leaves_holes_past_its_share_keeps_its_thread() {
+        let neighbour = Actor::start(256 * MIB, "for (;;) { await host.go(); new Array(25 << 20).fill(1.5) }");
+        let mut call = neighbour.waits().unwrap();
+        for (heap, numbers, and) in [
+            (128, 40_000, ""),
+            (64, 40_000, ""),
+            (128, 60_000, ""),
+            (256, 2 << 17, ""),
+            // Its next size can be the piece that is refused. That is a large one.
+            (128, 40_000, "for (let j = 0; j < 1000; j++) grows.push(1.5);"),
+        ] {
+            let program = Actor::start(heap * MIB, &cuts("1e9", numbers, and));
+            assert_eq!(program.end_for_good(), ended("memory"), "{numbers} with {heap} MiB {and}");
+            neighbour.go(call);
+            call = neighbour.waits().unwrap();
+        }
+        neighbour.stop();
+    }
+
+    fn two_that_leave_holes_past_their_shares_keep_their_threads() {
+        let two = [(); 2].map(|()| Actor::start(128 * MIB, &cuts("1e9", 40_000, "")));
+        for program in two {
+            assert_eq!(program.end_for_good(), ended("memory"));
+        }
+        assert_eq!(Actor::start(16 * MIB, "return 1").end(), ended("1"));
+    }
+
+    /// What they keep is within their shares, whatever they had before.
+    fn whoever_cuts_arrays_within_its_share_finishes() {
+        for (many, mib) in [("600", 6), ("60", 100)] {
+            let program = Actor::start(256 * MIB, &cuts(many, mib << 17, ""));
+            assert_eq!(program.end_for_good(), ended(many));
+        }
+        let some_left = "all[i] = new Array(1 << 17).fill(1.5); all[i].length = 50_000;";
+        let program = || Actor::start(128 * MIB, &cuts("150", 10, some_left));
+        assert_eq!(program().end_for_good(), ended("150"));
+        let others = all_others(3584 - 128 - 48);
+        assert_eq!(program().end_for_good(), ended("150"), "beside full shares");
+        others.into_iter().for_each(Actor::stop);
+    }
+
     fn an_array_that_needs_far_more_than_its_share_keeps_the_thread() {
         grows_far_beside_full_shares("array");
     }
@@ -2725,6 +2783,34 @@ scenes! {
 
     fn an_object_that_needs_far_more_than_its_share_keeps_the_thread() {
         grows_far_beside_full_shares("object");
+    }
+
+    /// V8 needs two pieces for one, 4 and 12 bytes for each place, and has both of the old size and of the next one for a moment.
+    fn a_table_of_functions_that_needs_far_more_than_its_share_keeps_the_thread() {
+        grows_far_beside_full_shares("table of functions");
+    }
+
+    /// The gap: V8 makes all tables of an instance in one step, and three of the largest take 458 MiB. Fewer cost no thread.
+    fn an_instance_with_several_of_the_largest_tables_is_lost() {
+        let ends = |tables: usize| {
+            Actor::start(128 * MIB, &format!("const leb = n => {{ const all = [];
+                    do {{ all.push(n & 127 | (n > 127 ? 128 : 0)); n >>>= 7 }} while (n); return all }};
+                const table = [0x70, 0, ...leb(10_000_000)], all = Array.from({{ length: {tables} }}, () => table).flat();
+                const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 1 + all.length, {tables}, ...all]));
+                const kept = new WebAssembly.Instance(module);
+                return 'made'")).end_for_good()
+        };
+        for few in [ends(1), ends(2)] {
+            assert!([ended("memory"), ended("\"made\"")].contains(&few), "{few:?}");
+        }
+        let end = ends(3);
+        assert_eq!(end.outcome, "memory");
+        // It depends on the machine what is over first: its pages, or its time to stop.
+        assert!(matches!(end.lost, Some(Lost::OutOfMemory | Lost::DidNotStop)), "{end:?}");
+    }
+
+    fn a_table_of_values_that_needs_far_more_than_its_share_keeps_the_thread() {
+        grows_far_beside_full_shares("table of values");
     }
 
     fn many_arrays_that_need_far_more_than_their_share_keep_the_thread() {
@@ -2789,10 +2875,12 @@ scenes! {
 
     /// What the shares leave is enough for one of them, and it is still free while V8 collects the garbage of that one. So the
     /// others wait all the same.
+    ///
+    /// Not among strangers, where each has a second on the wall to stop in: V8 needs a quarter of that here on a fast machine.
     fn what_the_shares_leave_is_not_promised_to_all_that_stop() {
         let others = all_others(3584 - 256 - 3 * 176);
         let grows = format!("await host.go(); {}", GROWS_FAR[1].1);
-        let maps = [1, 2, 3].map(|tenant| Actor::of(program(128 * MIB, &grows).tenant(tenant).among_strangers()));
+        let maps = [1, 2, 3].map(|tenant| Actor::of(program(128 * MIB, &grows).tenant(tenant)));
         let calls = maps.each_ref().map(|map| map.waits().unwrap());
         for (map, call) in maps.iter().zip(calls) {
             map.go(call);

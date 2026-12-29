@@ -85,8 +85,12 @@ Recurrence across rounds decides how big the fix is:
 
 - A class seen for the first time: the smallest fix. Delete or narrow before adding a flag,
   guard, lock or helper.
-- A class an earlier round fixed comes back: the design is likely wrong one level up. Weigh a
-  change that removes the class (a contract, a seam, a structure) and tell the manager.
+- **Stop and look at the design** before the next fix when one of these holds: a class an
+  earlier round fixed comes back; a blocker sits in a fix from an earlier round; an honest
+  program is worse off than on `main`; three rounds each raised a new confirmed blocker. Send
+  the manager one page: what `main` promises today; what the simplest limit, or an honest
+  sentence in the docs, would cost; what the rule has to guess. Fix nothing until the manager
+  answers: another design, or "the design is right, go on".
 
 Before the next round, cut what review added and no longer needs.
 
@@ -96,7 +100,7 @@ A round is one full pass by the reviewers whose "When" is each round; a fresh re
 fixes starts a new round. They score the work out of 10; Neon gives no score. Edits wait until
 no reviewer reads the checkout.
 
-After every round send the manager a few lines and go on: confirmed findings, how many were
+After every round send the manager a few lines and go on, unless a design decision is pending: confirmed findings, how many were
 in your own fixes, a class that came back, CI, rounds you expect.
 
 Done when a round on the final head raises no blocker or should you confirm, Neon has read
