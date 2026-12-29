@@ -1494,7 +1494,7 @@ fn the_largest_of_all_workers_ends_whoever_has_started_it() {
         fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
         return case.run(name);
     };
-    resize_with_two_starters(group, false);
+    resize_with_two_starters(group, Resize::Ordinary);
 }
 
 #[test]
@@ -1505,14 +1505,39 @@ fn a_worker_leaving_the_common_group_costs_no_other_worker() {
         fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
         return case.run("a_worker_leaving_the_common_group_costs_no_other_worker");
     };
-    resize_with_two_starters(group, true);
+    resize_with_two_starters(group, Resize::OnExit);
 }
 
-fn resize_with_two_starters(group: PathBuf, look_on_exit: bool) {
+#[test]
+#[ignore = "needs in-groups.sh"]
+fn two_workers_leaving_common_cost_no_other_worker() {
+    let Some(group) = inside() else {
+        let case = Case::new("two-leaving-common", 500);
+        fs::write(case.group.join("cgroup.max.descendants"), "3").unwrap();
+        return case.run("two_workers_leaving_common_cost_no_other_worker");
+    };
+    resize_with_two_starters(group, Resize::TwoExits);
+}
+
+enum Resize {
+    Ordinary,
+    OnExit,
+    TwoExits,
+}
+
+fn resize_with_two_starters(group: PathBuf, when: Resize) {
     let program = takes("whoever");
+    // With two exits, leave 96 MiB for workers so the excess lasts through both
+    // the renewal after the first exit and the inspection that follows it.
+    let reserve = if matches!(when, Resize::TwoExits) {
+        224
+    } else {
+        128
+    };
+    let options = ["--groups", &reserve.to_string()];
     let mut starters = [
-        Starter::with(&program, &["--groups", "128"]),
-        Starter::with(&program, &["--groups", "128"]),
+        Starter::with(&program, &options),
+        Starter::with(&program, &options),
     ];
     let mut workers = Vec::new();
     for (starter, mib) in starters.iter_mut().zip([60, 150]) {
@@ -1527,20 +1552,29 @@ fn resize_with_two_starters(group: PathBuf, look_on_exit: bool) {
     for worker in &workers {
         assert_eq!(group_of(worker.id) == common, is_common);
     }
-    if look_on_exit {
+    if !matches!(when, Resize::Ordinary) {
         assert!(is_common);
         // Have the smaller worker's starter look as the larger one leaves cgroup.procs.
         // Linux can still be returning its memory at that point.
+        let finishing = matches!(when, Resize::TwoExits).then(|| start_taker(&mut starters[0], 2));
         let small = starters[0].process.id() as i32;
         // SAFETY: the starter is our unreaped child.
         assert_eq!(unsafe { libc::kill(small, libc::SIGSTOP) }, 0);
         looks(&group, 3);
+        if let Some(mut finishing) = finishing {
+            // The starter collects this worker before its already due look at workers.
+            finishing.pipes.remove("stdin");
+            until(|| finishing.state() == Some('Z'));
+        }
         resize(&group, 320);
         while processes(&common).contains(&workers[1].id) {
             thread::yield_now();
         }
         // SAFETY: the starter is still our unreaped child.
         assert_eq!(unsafe { libc::kill(small, libc::SIGCONT) }, 0);
+        if matches!(when, Resize::TwoExits) {
+            assert_eq!(starters[0].line(), r#"{"ended":2,"code":0,"signal":null}"#);
+        }
     } else {
         resize(&group, 320);
     }
@@ -1557,7 +1591,7 @@ fn resize_with_two_starters(group: PathBuf, look_on_exit: bool) {
         "large {line}, small {}",
         starters[0].line()
     );
-    assert_eq!(budget(&group), 192 * MIB);
+    assert_eq!(budget(&group), (320 - reserve) * MIB);
     tell(&mut workers[0], 1, "own");
     hear(&mut workers[0]);
     let mut next = start_taker(&mut starters[1], 2);
