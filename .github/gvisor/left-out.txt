@@ -1,6 +1,6 @@
 # Tests that do not run in gVisor: the name, and why. All others of the same programs do. Each passes in the same container without gVisor.
 
-arguments_are_checked                                  not checked in gVisor
+arguments_of_clocks_are_checked                        not checked in gVisor
 
 # gVisor does something else, and isotape is told or loses nothing by it.
 it_cannot_wake_others                                  shows that a wait at a file of a program reaches another process, which it does not in gVisor
