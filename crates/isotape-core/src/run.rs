@@ -3132,14 +3132,17 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "ptrcomp")]
     fn what_grows_without_end_stops_before_it_grows_again() {
+        use std::io::Write as _;
+
         const HEAP: usize = 64 << 20;
-        /// Says the outcome, and what is open in the range while the program still has all of it.
-        struct Opens(mpsc::Sender<([u8; 2], usize)>);
+        /// Says the outcome, and what is open in the range while the program, whose code this is, still has all of it.
+        struct Opens(mpsc::Sender<([u8; 2], usize)>, &'static str);
         impl Outlet for Opens {
             fn call(&self, _: u32, _: &mut Vec<u8>) {}
             fn leaving(&self, why: Lost) {
-                // Nothing begins any more in this process, and nobody may hear a panic on this thread.
-                eprintln!("its thread is lost: {why:?}");
+                // Nothing begins any more in this process, and nobody may hear a panic on this thread. What `eprintln!`
+                // says in a test is kept until its end, which does not come.
+                _ = writeln!(std::io::stderr(), "lost, {why:?}: {}", self.1);
                 std::process::exit(1);
             }
             fn worn_out(&self, _: u32) {
@@ -3181,16 +3184,16 @@ pub(crate) mod tests {
                 heap_bytes: HEAP,
                 ..limits
             });
-            let run = start_with(program, Opens(says), grace).unwrap();
+            let run = start_with(program, Opens(says, code), grace).unwrap();
             let (outcome, open) = hears.recv().unwrap();
             assert_eq!(
                 outcome,
                 [LIMIT, isotape_protocol::Limit::Memory as u8],
                 "{code}"
             );
-            // What fits into the limit, and one more table of twice that size. The object and the `Map` come nearest, with
-            // 171 MiB of these 192. If nothing stops them, the `Map` has 339 at its end and the array of numbers 945, and the
-            // other three are lost for their memory.
+            // What fits into the limit, and one more table of twice that size: 192 MiB. At the end of the object and of the
+            // `Map` most is open, 171 MiB, with what V8 keeps of the program before. If nothing stops them, it is 339 for the
+            // `Map` and 945 for the array of numbers, and the other three are lost for their memory.
             let opened = open.saturating_sub(before);
             assert!(opened <= 3 * HEAP, "{} MiB: {code}", opened >> 20);
             // Until its isolate is gone.
