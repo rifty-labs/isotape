@@ -748,6 +748,9 @@ whose next runs may find less room. It can also cost the others, for as long, be
 large inputs may go through the pipe, and so may what your host functions return to them. That is slower, and never
 fails or waits for it.
 
+On macOS there are no such files, and [the first processes have faster pipes](api.md#large-bytes) than the others. A
+tenant whose processes hold these places can cost the others that speed.
+
 ### By large strings and arrays, in `'shared-process'`
 
 **A program that takes more than its [part of the heaps](memory.md#how-are-heaps-counted) interrupts the others for a

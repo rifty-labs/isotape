@@ -1729,7 +1729,8 @@ process](memory.md#why-did-a-run-end-with-lost) too, in either placement.
 - **All tenants share your event loop.** [Reading values](#values-and-your-event-loop) holds it, and so do [very many
   modules](neighbours.md#by-pushing-out-their-source-texts) in a run and host functions that compute.
 - **All tenants share the room for [source texts](neighbours.md#by-pushing-out-their-source-texts) and [large
-  bytes](neighbours.md#by-large-bytes) in your service.** Who loses it loses speed.
+  bytes](neighbours.md#by-large-bytes) in your service**, and on macOS the [faster pipes](#large-bytes). Who loses it
+  loses speed.
 - **One customer with many tenant names** gets around most bounds between tenants. isotape cannot know: bound the names.
 - **How often a program calls your functions** in all is [not limited](#host-functions).
 - **Nobody has a right to the [spare process](neighbours.md#for-the-spare-process).** One tenant can keep it from the
@@ -1809,6 +1810,9 @@ programs, reading or signalling other processes. It is weaker in these points:
   service read `/dev/null`: isotape tries with that file, and no worker process starts without.
 - **Two worker processes that programs have broken out in can pass each other bits,** and such a program can learn some
   numbers about the processes of the system: [which](neighbours.md#when-a-program-has-broken-out-of-v8).
+- **Programs that have broken out of V8 can fill memory that all network connections of the Mac share.** With the default
+  options those of one `Isotape` can hold up to about a third of it, and those of three or four all: then other connections
+  find no room. So have few `Isotape`s on one Mac, best one for all tenants. [The bound](protocol.md#the-starter).
 - When a worker process crashes, macOS may keep a crash report with parts of its memory, such as registers and stacks,
   on the machine. It counts as a crash too when the system ends a process for something the sandbox forbids.
 
@@ -2131,6 +2135,11 @@ need not do anything for that, and a program cannot tell.
   large: `docker run --shm-size=512m`, or `shm_size` in a Compose file. In Kubernetes mount an `emptyDir` with
   `medium: Memory` there.
 - **What finds no room goes through the pipe:** slower, and with the same result. So do all large bytes on macOS.
+- **On macOS the pipes of the first worker processes are faster than those of the others.** On an Apple M2 a run with an
+  input of 1 MiB took about half the time with them, and one with 32 MiB a fifth. They are for 10 processes of each
+  `Isotape` on a Mac with 8 GB of memory, 21 with 16 GB, 42 with 32 GB or more. A process keeps its place until it ends, so tenants who keep
+  theirs busy can leave the slower ones to others. That costs speed and nothing else.
+  [Why not all](protocol.md#the-starter).
 - **Through the pipe** a `Uint8Array` of 64 KiB or more costs no copy in the worker process beyond the one out of the
   pipe, if the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of
   modules and host functions are in that message too. So give large bytes alone, or with little beside them.

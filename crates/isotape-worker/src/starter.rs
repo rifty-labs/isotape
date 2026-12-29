@@ -2,6 +2,9 @@
 //! tables of its whole memory for each start. This process is small, so it is quick. It runs no program of a
 //! guest, does not start V8, and is given nothing to read but the orders below. docs/protocol.md, "The starter".
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "starter/large_pipes.rs"]
+mod large_pipes;
 #[cfg(target_os = "linux")]
 #[path = "starter/seat.rs"]
 mod seat;
@@ -36,6 +39,10 @@ const NO_FILE: u32 = u32::MAX;
 const KILL: u32 = 0;
 /// The other orders start a worker, with these options.
 const OPTIONS: [&[&str]; 3] = [&[], &["--ahead"], &["--shared-process"]];
+
+/// Not in [`OPTIONS`]: both ends of all pipes of a worker that has ended are closed.
+#[cfg(target_os = "macos")]
+const PIPES_CLOSED: u32 = 5;
 
 /// The threads of a worker beside those of its runs. We count 87 at most: 16 of V8, the first one, those by the names
 /// `isotape-lost`, `-leave`, `-write`, `-late`, `-watch` and `-pages`, and 64 on which the isolate of a run that is over
@@ -219,6 +226,9 @@ struct Starter {
     same_turn: Option<bool>,
     /// What every worker locks itself by, and the checker tries out. Made once, when the first of them are under way.
     rules: Option<system::Rules>,
+    /// Which workers have pipes with more room.
+    #[cfg(target_os = "macos")]
+    large_pipes: large_pipes::LargePipes,
 }
 
 /// Why no worker may be used.
@@ -329,6 +339,8 @@ impl Starter {
             checker,
             same_turn: None,
             rules: None,
+            #[cfg(target_os = "macos")]
+            large_pipes: large_pipes::LargePipes::new(system::socket_memory()),
         }
     }
 
@@ -668,6 +680,14 @@ impl Starter {
             self.killed.push(number);
             return self.tell_killed();
         }
+        #[cfg(target_os = "macos")]
+        if what == PIPES_CLOSED {
+            if self.workers.contains_key(&number) {
+                return Err(format!("worker {number} has not ended"));
+            }
+            self.large_pipes.closed(number);
+            return Ok(());
+        }
         let sort = what - 1;
         if OPTIONS.get(sort as usize).is_none() {
             return Err(format!("there is no order {what}"));
@@ -749,7 +769,7 @@ impl Starter {
         } else {
             system::Checker::start(self.checker.as_deref())
         };
-        let (mut spawned, place, no_group) = self.start(sort, file.as_ref())?;
+        let (mut spawned, place, no_group) = self.start(number, sort, file.as_ref())?;
         if let Some(error) = no_group {
             self.tell_gap("group", &error)?;
         }
@@ -779,6 +799,11 @@ impl Starter {
             && let Some(groups) = &mut self.groups
         {
             groups.ended(number);
+        }
+        // The service never gets these pipes, and they are closed before the next ones are made.
+        #[cfg(target_os = "macos")]
+        if spawned.is_err() || !matches!(is_shown, Ok(true)) {
+            self.large_pipes.closed(number);
         }
         match spawned {
             Ok((mut worker, _)) if !matches!(is_shown, Ok(true)) => {
@@ -851,12 +876,21 @@ impl Starter {
     }
 
     /// Starts a worker, in a group of its own if there can be one, and says why if not. The service gets its ends of the pipes.
-    fn start(&mut self, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
+    #[cfg_attr(target_os = "linux", expect(unused_variables))]
+    fn start(&mut self, number: u32, sort: u8, file: Option<&File>) -> Result<InGroup, String> {
         if let Err(no_room) = self.look_who_has_the_turn()? {
             return Ok((Err(no_room), None, None));
         }
         match pipes() {
             Ok((ours, theirs)) => {
+                // Those that are written to: the service's end of the input, and the worker's end of the output.
+                #[cfg(target_os = "macos")]
+                if self.large_pipes.take(number) {
+                    let [input, _, _] = &ours;
+                    let [_, output, _] = &theirs;
+                    large_pipes::make_room(input.as_fd());
+                    large_pipes::make_room(output.as_fd());
+                }
                 let (worker, place, no_group) = self.start_in_group(sort, theirs, file)?;
                 Ok((worker.map(|worker| (worker, ours)), place, no_group))
             }
