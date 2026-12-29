@@ -177,6 +177,12 @@ pub fn start(program: OsString, runs: &str, reserve: Option<u32>, for_tests: &[&
 /// With too many files open Node cannot take a pipe. On Linux it says so and goes on, on macOS it closes the socket.
 const CLOSED: &str = "the service closed its socket. It may have too many files open (`ulimit -n`)";
 
+enum Check {
+    Renewal,
+    ForRoom,
+    Scheduled,
+}
+
 struct Starter {
     program: OsString,
     service: UnixStream,
@@ -425,7 +431,7 @@ impl Starter {
 
     /// Beside the looks: with short runs there may never be one.
     fn renew_limits(&mut self) -> Result<(), String> {
-        if let Err(error) = self.bound_groups(false) {
+        if let Err(error) = self.bound_groups(Check::Renewal) {
             self.cannot_look(&error)?;
         }
         self.tell_of_limits()
@@ -512,7 +518,7 @@ impl Starter {
                 self.look()?;
             }
             if self.looks_again_in() == Some(Duration::ZERO) {
-                self.look_at_workers()?;
+                self.look_at_workers(Check::Scheduled)?;
                 self.start_waiting()?;
             }
         }
@@ -535,14 +541,16 @@ impl Starter {
     ///
     /// Of threads an honest one never has so many. Much memory is a reason only while the machine is short of it: honest
     /// programs may need that much together, and macOS counts shared bytes again for each run that reads them.
-    fn look_at_workers(&mut self) -> Result<(), String> {
+    fn look_at_workers(&mut self, check: Check) -> Result<(), String> {
         self.looked = Instant::now();
         self.pause = pause();
         #[cfg(target_os = "linux")]
         {
             self.no_seat = false;
         }
-        if let Err(error) = self.end_those_with_too_much() {
+        let workers = self.end_those_with_too_much();
+        let groups = self.bound_groups(check);
+        if let Err(error) = workers.and(groups) {
             self.cannot_look(&error)?;
         }
         self.tell_of_limits()
@@ -612,21 +620,18 @@ impl Starter {
                 }
             }
         }
-        if let Err(error) = self.bound_groups(true) {
-            failed.get_or_insert(error);
-        }
         failed.map_or(Ok(()), Err)
     }
 
     /// Sets what the workers may have by what is left now, and ends one if they have some of what is kept for the service.
-    fn bound_groups(&mut self, looking_at_workers: bool) -> io::Result<()> {
+    fn bound_groups(&mut self, check: Check) -> io::Result<()> {
         let Some(groups) = &mut self.groups else {
             return Ok(());
         };
         let bounded = groups.bound();
-        let waited = std::mem::take(&mut self.waiting_for_memory) && looking_at_workers;
+        let waiting = std::mem::take(&mut self.waiting_for_memory);
         let ended = if groups.is_too_much() {
-            self.end_fullest(waited)
+            self.end_fullest(check, waiting)
         } else {
             Ok(())
         };
@@ -636,7 +641,7 @@ impl Starter {
     }
 
     /// One, and the next only when the memory of that one is back. If there are several starters, only the one that has it.
-    fn end_fullest(&mut self, waited: bool) -> io::Result<()> {
+    fn end_fullest(&mut self, check: Check, waiting: bool) -> io::Result<()> {
         let Some(groups) = &self.groups else {
             return Ok(());
         };
@@ -674,11 +679,12 @@ impl Starter {
                 most.and_then(|(id, bytes)| {
                     let number = self.workers.iter().find(|(_, one)| one.id == id)?.0;
                     // Linux can remove the largest worker from cgroup.procs before its memory
-                    // is back. Its threads still count in pids.current. Wait for the next look
-                    // at workers, not just a start or end. A zombie awaiting a pipe acknowledgement
-                    // can count indefinitely, so a persistent difference must not stop that look.
-                    if missing > 0 && !waited {
-                        self.waiting_for_memory = true;
+                    // is back. Its threads still count in pids.current. A start or end can
+                    // happen just before a scheduled look. Only a look at workers starts
+                    // the pause, and only a scheduled look means that pause has passed.
+                    // A zombie awaiting acknowledgement can count indefinitely.
+                    if missing > 0 && !(waiting && matches!(check, Check::Scheduled)) {
+                        self.waiting_for_memory = waiting || !matches!(check, Check::Renewal);
                         return None;
                     }
                     Some((*number, bytes))
@@ -759,7 +765,7 @@ impl Starter {
     /// Looks at once: whoever has taken all the room has it now, and could give it back before the next look.
     fn wait_for_room(&mut self, order: Order) -> Result<(), String> {
         self.waiting.push_back(order);
-        self.look_at_workers()
+        self.look_at_workers(Check::ForRoom)
     }
 
     /// Tries again to start those that the system had no room for. After a look, which has killed whoever took all of it.
@@ -1528,7 +1534,7 @@ mod tests {
         let (worker, _input) = cat();
         starter.workers.insert(1, worker);
         assert!(starter.looks_again_in().is_some());
-        starter.look_at_workers().unwrap();
+        starter.look_at_workers(Check::Scheduled).unwrap();
         assert_eq!(starter.most_memory, Some(system::most_memory().unwrap()));
         starter.kill_all();
         starter.workers.remove(&1).unwrap().wait().unwrap();
