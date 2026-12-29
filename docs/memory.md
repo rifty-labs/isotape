@@ -1536,8 +1536,11 @@ toward worker usage here. Shared memory and the kernel's records of the workers'
 #### What else is there to know?
 
 - **What a `'lost'` result tells you.** "It wanted more memory than one process may have here now" means the
-  worker's own group recorded an out-of-memory event. "Short of memory" means isotape ended a worker under
-  memory pressure. Neither tells you which run was responsible. A plain `SIGKILL` with "Often the system does
+  worker's own group recorded an out-of-memory event. With groups, "short of memory" means either the machine
+  or container was short of memory, or the workers together exceeded their budget. The starter reports both
+  the same way. Check the outer limit and compare the active `keepForServiceMiB` with your service's peak usage.
+  Make sure the remaining memory covers all workers, including idle ones.
+  Neither message tells you which run was responsible. A plain `SIGKILL` with "Often the system does
   that because no memory is left" does not even establish that memory ran out. The worker's own group may
   already be gone when you get the result. Check the kernel log and track `oom` in
   `isotape-workers/memory.events.local`. An increase means the workers together hit their limit. It cannot

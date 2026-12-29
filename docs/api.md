@@ -715,7 +715,7 @@ if they can bear a second call, and only once: a program that crashes its proces
 |---|---|
 | A program crashed the process, or drove it past its limits. Or one [did not stop](#programs-that-do-not-stop) when told and took it along | repeat it at most once; with `alone: true` it was this program |
 | The operating system ended it, often [for want of memory](#when-memory-runs-out) | lower the limits or `maxRuns`, or give the service more memory |
-| isotape ended it because [memory was short](#when-memory-runs-out): `reason` says "short of memory" | something else may have filled the machine, and a repeat may succeed |
+| isotape ended it and `reason` says ["short of memory"](#when-memory-runs-out) | check for memory pressure. With memory groups, also check whether the outer limit leaves enough for all workers after the service reserve |
 | It had [more threads](memory.md#how-many-processes-and-threads-can-there-be) than isotape ever starts there, or had ended its first one and went on | a program has probably broken out of V8: do not repeat the run |
 | The [starter](#life-cycle) ended | no program is to blame |
 
@@ -1781,7 +1781,9 @@ resort below can come first. Two things outside the worker process are a last re
   The runs in the process resolve `'lost'`.
 - **isotape ends a worker process** that has more than half of all memory there is, if less than an eighth is left. With
   [memory groups](memory.md#a-memory-group-for-each-worker-process) it can also end the largest worker if a lower
-  outer limit leaves too little room for the workers together. The reason says "short of memory".
+  outer limit leaves too little room for the workers together, even if the machine has memory to spare.
+  The reason says "short of memory" in both cases. With groups it lists both possibilities because the
+  starter reports them the same way.
 
 What you have to know:
 

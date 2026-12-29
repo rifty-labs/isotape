@@ -297,6 +297,17 @@ fn resize(group: &Path, mib: u64) {
     fs::write(group.join("memory.max"), (mib * MIB).to_string()).unwrap();
 }
 
+/// A look already in progress can copy the new limit after reading the old one for workers.
+/// Wait for a complete look by the single starter in these tests.
+fn resize_and_observe(group: &Path, mib: u64) {
+    resize(group, mib);
+    looks(group, 2);
+    assert_eq!(
+        read(group.join(SERVICE).join("memory.max")),
+        (mib * MIB).to_string()
+    );
+}
+
 fn budget(group: &Path) -> u64 {
     read(group.join(WORKERS).join("memory.max"))
         .parse()
@@ -392,10 +403,7 @@ fn each_worker_has_a_group_and_the_service_another() {
     // A program that looks at its own group only, as Node does, sees what it saw before.
     assert_eq!(read(service.join("memory.max")), (400 * MIB).to_string());
     for outer in [390, 520] {
-        resize(&group, outer);
-        // A look already in progress can copy the new limit after reading the old one for workers.
-        looks(&group, 2);
-        assert_eq!(read(service.join("memory.max")), (outer * MIB).to_string());
+        resize_and_observe(&group, outer);
         assert_eq!(budget(&group), (outer - 48) * MIB);
     }
 }
@@ -1593,15 +1601,15 @@ fn a_worker_may_have_half_of_a_new_limit() {
     let program = takes("half-new");
     let mut starter = Starter::with_groups(&program);
     let mut worker = start_taker(&mut starter, 1);
-    fs::write(group.join("memory.max"), (900 * MIB).to_string()).unwrap();
-    until(|| read(group.join(SERVICE).join("memory.max")) == (900 * MIB).to_string());
+    resize_and_observe(&group, 900);
+    assert_eq!(budget(&group), (900 - 48) * MIB);
     tell(&mut worker, 200, "own");
     hear(&mut worker);
     // Less than an eighth is left.
     let has = vec![1_u8; 600 * MIB as usize];
-    for _ in 0..200 {
-        assert!(!wait_for(&starter), "{}", starter.line());
-    }
+    looks(&group, 2);
+    tell(&mut worker, 0, "own");
+    hear(&mut worker);
     let _next = start_taker(&mut starter, 2);
     assert!(has.iter().all(|byte| *byte == 1));
     fs::remove_file(program).unwrap();
@@ -1627,8 +1635,7 @@ fn a_worker_that_has_ended_is_not_ended_again() {
     let limit: u64 = read(own.join("memory.max")).parse().unwrap();
     // The new limits must not replace the one that ended this worker.
     for outer in [700, 300, 100] {
-        resize(&group, outer);
-        looks(&group, 2);
+        resize_and_observe(&group, outer);
         assert_eq!(budget(&group), (outer - 48) * MIB);
     }
     assert_eq!(worker.state(), Some('Z'));

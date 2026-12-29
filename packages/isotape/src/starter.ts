@@ -433,12 +433,20 @@ function warn(gap: keyof typeof gaps | keyof typeof noGroups | "priority" | "gvi
   process.emitWarning(what, { code: "ISOTAPE_MEMORY_NOT_WATCHED" });
 }
 
-/** No limit of a program, and maybe the fault of none in it: what has filled the machine is not known. */
+/** The starter reports the same field for memory pressure and for exceeding the combined worker budget. */
 function shortOfMemory(bytes: number, inGroups: boolean): string {
   const isMac = process.platform === "darwin";
+  if (inGroups && !isMac) {
+    return (
+      "Either the machine or its container was short of memory, or the workers exceeded their combined limit. " +
+      `The starter reported ${Math.round(bytes / 2 ** 20)} MiB for this worker. ` +
+      "Check the outer limit, compare the active `keepForServiceMiB` with your service's peak usage and leave enough room for all workers. " +
+      'See docs/memory.md, "A memory group for each worker process".'
+    );
+  }
   return (
     `${isMac ? "The machine is" : "The machine or its container is"} short of memory, and ${isMac ? "macOS" : "Linux"} counts ` +
-    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then${inGroups ? ", or the most of all worker processes" : ""}. ` +
+    `${Math.round(bytes / 2 ** 20)} MiB for this process, more than one may have then. ` +
     `That need not be the fault of its programs: something else may have filled ${isMac ? "the machine, and shared bytes count once for each run" : "it"}. ` +
     "A repeat may succeed. If this comes again, lower the limits, or for runs `maxRuns`: docs/api.md, \"When memory runs out\"."
   );

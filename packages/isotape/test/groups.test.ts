@@ -80,7 +80,7 @@ test("the memory groups example runs in a delegated group without withdrawing re
 // A program meets the limit of its own, where an eighth of all is left. If the service takes a little more just then, isotape may come
 // before Linux, for a process with more than half. In both cases it is this process and no other.
 const alone = "It wanted more memory than one process may have here now, \\d+ MiB, and Linux ended it\\. No other process was ended";
-const short = "The machine or its container is short of memory, and Linux counts \\d+ MiB for this process";
+const short = "Either the machine or its container was short of memory, or the workers exceeded their combined limit\\. The starter reported \\d+ MiB for this worker";
 const itself = `isotape ended the worker process\\. (${alone}|${short})`;
 /** Linux can also end a worker when the group fills. The signal alone does not tell us why. */
 const anyOfAll = "The worker process ended with signal SIGKILL\\. Often the system does that because no memory is left";
@@ -130,6 +130,41 @@ test("a service that leaves much garbage goes on, and workers can also be lost t
   const { hostile, neighbour } = besideOneThatFills("garbage", "Buffer.alloc(8 * 2 ** 20, 1)");
   for (const line of hostile) assert.match(line, new RegExp(`^lost (${itself}|${anyOfAll})`));
   assert.match(neighbour, new RegExp(`^(ok|lost (${itself}|${anyOfAll}).*)$`));
+});
+
+test("a smaller worker budget can cost a run even with free memory, and restoring it lets the service go on", time, () => {
+  const { stdout, stderr } = serve("resize", 700, `
+    import { readFileSync, writeFileSync } from "node:fs";
+    import { dirname, join } from "node:path";
+    import { memoryGroupPath, until } from ${JSON.stringify(new URL("./processes.ts", import.meta.url).href)};
+    const { Isotape } = await import(${index});
+    const iso = new Isotape({ memoryGroups: { keepForServiceMiB: 400 }, keepReady: "nothing" });
+    const answer = Promise.withResolvers();
+    let group;
+    const host = { resize() {
+      const own = memoryGroupPath(readFileSync("/proc/self/cgroup", "utf8"));
+      group = join("/sys/fs/cgroup", dirname(own));
+      // Leave 24 MiB for workers while this one holds 32 MiB.
+      writeFileSync(join(group, "memory.max"), String(424 * 2 ** 20));
+      return answer.promise;
+    }};
+    const code = "export default async (_, host) => { const data = new Uint8Array(32 * 2 ** 20).fill(1); await host.resize(); return data[0]; }";
+    const result = await iso.run({ tenant: "a", code, host });
+    answer.resolve();
+    console.log(result.status, result.reason);
+    const budget = () => Number(readFileSync(join(group, "isotape-workers/memory.max")));
+    await until(() => budget() === 24 * 2 ** 20);
+    writeFileSync(join(group, "memory.max"), String(700 * 2 ** 20));
+    await until(() => budget() === 300 * 2 ** 20);
+    const next = await iso.run({ tenant: "a", code: "export default x => x + 1", input: 41 });
+    console.log(next.status, next.value);
+    await iso.close();
+  `);
+  assert.equal(stderr, "");
+  const [lost, next] = stdout.trim().split("\n");
+  assert.match(lost!, /^lost isotape ended the worker process\. Either the machine or its container was short of memory, or the workers exceeded their combined limit\. /);
+  assert.match(lost!, /\d+ MiB.*outer limit.*keepForServiceMiB.*peak.*all workers/);
+  assert.equal(next, "ok 42");
 });
 
 test("starters share one reserve until the last closes and report a different request", time, () => {
