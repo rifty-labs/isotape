@@ -2131,9 +2131,10 @@ need not do anything for that, and a program cannot tell.
   large: `docker run --shm-size=512m`, or `shm_size` in a Compose file. In Kubernetes mount an `emptyDir` with
   `medium: Memory` there.
 - **What finds no room goes through the pipe:** slower, and with the same result. So do all large bytes on macOS.
-- **On macOS the pipes of the first worker processes are faster than those of the others,** by several times for a MiB or
-  more: 10 processes on a Mac with 8 GB of memory, 21 with 16 GB, 42 with 32 GB or more. A process keeps its place until
-  it ends, so tenants who keep theirs busy can leave the slower ones to others. That costs speed and nothing else.
+- **On macOS the pipes of the first worker processes are faster than those of the others.** On an Apple M2 a run with an
+  input of 1 MiB took about half the time with them, and one with 32 MiB a fifth. They are for 10 processes on a Mac with
+  8 GB of memory, 21 with 16 GB, 42 with 32 GB or more. A process keeps its place until it ends, so tenants who keep
+  theirs busy can leave the slower ones to others. That costs speed and nothing else.
   [Why not all](protocol.md#the-starter).
 - **Through the pipe** a `Uint8Array` of 64 KiB or more costs no copy in the worker process beyond the one out of the
   pipe, if the rest of the whole message it comes in is at most a sixteenth of its size. With an input, the names of
