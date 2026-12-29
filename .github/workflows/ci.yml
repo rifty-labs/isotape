@@ -233,10 +233,11 @@ jobs:
       - run: cargo build --locked -p isotape-worker
       - run: pnpm install --frozen-lockfile
       - name: The test programs
+        shell: bash # with pipefail: a build that fails must not leave its tests out in silence
         run: |
           build() {
             cargo test --locked "$@" --no-run --message-format=json |
-              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | (.manifest_path | rtrimstr("/Cargo.toml")) + " " + .executable' >> target/programs
+              jq -er 'select(.reason == "compiler-artifact" and .profile.test and .executable) | (.manifest_path | rtrimstr("/Cargo.toml")) + " " + .executable' >> target/programs
           }
           build -p isotape-sandbox
           build -p isotape-worker

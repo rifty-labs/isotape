@@ -12,6 +12,6 @@ done < .github/gvisor/left-out.txt
 failed=0
 while read -r folder program; do
   echo "=== $program"
-  (cd "$folder" && "$program" "${skip[@]}") || failed=1
+  (cd "$folder" && "$program" "${skip[@]}" < /dev/null) || failed=1
 done < "$1"
 exit $failed
